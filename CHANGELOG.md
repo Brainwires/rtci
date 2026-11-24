@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- Audit only: three SHOULD rows whose notes predated the code they describe are now `tested`
+  (`conf/audit-10-should-stale-rows`, no engine change): TWCC-3.1.1-2 (a packet reported not
+  received is held for one more feedback, `rtpfb/history.rs`), RFC7587-5-1 (congestion control
+  is in the standard interceptor set) and RFC8834-7.1-4 (`RTCRtpTransceiver::set_receive_bandwidth`
+  writes `b=TIAS` / `b=AS`). Each cited test was checked against a mutation of the behaviour.
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x
