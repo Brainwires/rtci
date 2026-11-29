@@ -237,6 +237,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as soon as the reporting SSRC retires: silently when no description carried it yet (the
   usual case), else as after an SSRC collision (`previous-ssrc` in the next offer,
   negotiation-needed).
+- `MediaEngine::register_codec` refuses a FlexFEC format (`video/flexfec`, `video/flexfec-03`)
+  whose clock rate is not larger than 1000 Hz, with `Error::SdpInvalidValue` (RFC 8627 5.1 and
+  draft-03 5.1: the `rate` "SHALL be larger than 1000 Hz"). A remote FlexFEC format is negotiated
+  only at a registered rate, so none of 1000 Hz or less is offered or answered. The default codecs
+  (90 kHz) are unchanged (`conf/audit-12-must-row-verdicts`).
 
 ### Added
 
@@ -363,6 +368,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was listed twice); `RTCRtpSender::dtmf()` implements it. The status block of
   `docs/conformance/audit/rfc4733.md` now says what exists: the telephone-event type, the
   default formats and the DTMF sender.
+- Audit only (`conf/audit-11-should-decisions`, no engine change), the coordinator's SHOULD
+  decisions of 2026-11-29: five rows `n/a` as superseded for this endpoint by a named clause
+  (FLEXFEC03-5.2.1-1 by RFC 8627 5.2.1; RFC4588-3.1-1 by RFC 8834 6.1 and RFC 9429 5.2.1;
+  RFC8866-5.8-3 by RFC 9429 5.10; RFC8839-4.4.2-2 and -4.4.2-3 by RFC 9429 5.8);
+  RFC8854-5.2-1 from `conflict` to `partial`, the verdict of RFC8854-5.1-1 (RFC 8627 1.1.7 is
+  not a governing text in RULES.md's sense); hook notes on MDNSICE-3.2.1-4, RFC6762-5.5-1/-2;
+  the REMB part of RFC4585-4.2-9's note corrected (REMB is generated). `draft-work.md` #27 to
+  #30, `spec-issues.md` rows 31 and 32.
+- Audit only (`conf/dtls-35-bad-record-rows`, no engine change): the DTLS rows on a peer that
+  persistently sends bad messages (RFC 6347 4.2.7, RFC 9147 5.10) are split in two. Records that
+  fail authentication are `n/a`, superseded by the discard clause of the same RFC (4.1.2.7 /
+  4.5.2): new rows RFC6347-4.2.7-4 and RFC9147-5.10-5. Messages the peer is shown to have sent:
+  RFC9147-5.10-2 is `tested` (every authenticated error is a fatal alert at once);
+  RFC6347-4.2.7-3 stays `partial`, because DTLS 1.2 still drops three kinds of authenticated
+  handshake record without an alert or a count (the row names them). Recorded as
+  `draft-work.md` #26 and `spec-issues.md` row 30, with the DTLS 1.3 bis draft's resolution
+  (`tlswg/dtls13-spec` #283, PR #330).
+- Audit (`conf/audit-12-must-row-verdicts`): MUST verdicts re-read against the code, which raises
+  the open MUST rows from 3 to 6. Now open: RFC9429-5.8.2-8 `violated` (the `a=remote-candidates`
+  values give an answer its default destination, where RFC 9429 5.8 ignores them; RFC8839-4.4.2-4
+  goes from `tested` to `n/a`, superseded by that clause as its siblings were in audit-11);
+  RFC6347-4.1.1.1-5 and RFC9147-4.4-7 `missing` (no input carries a PMTU-exceeded indication to
+  DTLS and its upper layer, though the engine takes ICMP for ICE). From `n/a` to `tested`, the
+  clause binding code in this repository: RFC4588-4-19 (padding-only RTX probes, new test
+  `a_probe_on_the_rtx_stream_is_padded_as_any_rtp_packet`), RFC4585-6.3.1.1-2 and
+  RFC5104-4.3.1.2-4 (`rtci-video` holds a requested key frame through a congestion pause, new test
+  for FIR), RFC3550-5.1-13 (`rtci-video` timestamps from the capture clock), FLEXFEC03-5.1-1 and
+  RFC8627-5.1-1 (the rate check above). SHOULD RFC4588-6.3-2 `partial` to `tested`: `rtci-video`
+  gives the NACK generator its playout horizon by default. Each pending its mutation run.
 
 ### Testing
 
