@@ -454,7 +454,10 @@ pub(crate) fn parse_certificate_request(
     reader.finish().map_err(decode_error)?;
     let extensions = read_extensions(block).map_err(decode_error)?;
     let Some(schemes) = find_extension(&extensions, EXT_SIGNATURE_ALGORITHMS) else {
-        return Ok((context, vec![], vec![]));
+        return Err(refuse(
+            alert::MISSING_EXTENSION,
+            Error::ErrNoAvailableSignatureSchemes,
+        ));
     };
     let oid_filters = match find_extension(&extensions, EXT_OID_FILTERS) {
         Some(data) => parse_oid_filters(data).map_err(decode_error)?,

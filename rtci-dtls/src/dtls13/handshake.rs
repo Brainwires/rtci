@@ -211,7 +211,8 @@ impl Conn13 {
             (
                 HandshakeState::ClientWaitCertificateOrRequest
                 | HandshakeState::ClientWaitCertificate
-                | HandshakeState::ServerWaitCertificate,
+                | HandshakeState::ServerWaitCertificate
+                | HandshakeState::ServerWaitFinished,
                 CERTIFICATE,
             ) => self.on_certificate(body),
             (
