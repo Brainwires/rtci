@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **An RTX stream nothing declares is associated with the original stream whose request it
+  answers** (`conf/rtx-3-association-by-request`; RFC 4588 section 5.3, RFC 5576 section 5;
+  audit rows RFC4588-5.3-1, RFC4588-5.3-2, and RFC5576-5-6 in part). In a receiver of several
+  original streams (an `a=ssrc-group:SIM` section without `a=ssrc-group:FID`, or rid layers when
+  the RepairedRtpStreamId is not negotiated), an RTX packet from an unknown SSRC was dropped
+  for good. The receiver now remembers the NACKs it sends for those streams and associates the
+  RTX SSRC with the one stream that has the packet's original sequence number outstanding (3 s
+  after the last request at most; CNAMEs, when known, must agree). Never on a guess: no match,
+  two matches or a padding-only probe associates nothing. RFC 4588's MUST NOT comes with it:
+  while such streams await association, a NACK leaves without the sequence numbers another of
+  them has outstanding, and asks for them once that request is answered, lapsed or resolved.
+  Unchanged: streams with a declared RTX stream (FID, as browsers write it), rid layers with the
+  RepairedRtpStreamId, and receivers of one stream (associated by `apt`). No setting: the old
+  behaviour dropped the RTX stream.
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x
