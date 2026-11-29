@@ -918,7 +918,8 @@ pub(crate) fn rtcp_feedback_intersection(
     // XR generator answers (`interceptor::XrReportInterceptor`). It is not repeated in this
     // endpoint's own `a=rtcp-xr` (`add_transceiver_sdp`), where it would ask the peer for blocks.
     for b_feedback in b {
-        if b_feedback.typ == interceptor::RTCP_FB_XR
+        if false
+            && b_feedback.typ == interceptor::RTCP_FB_XR
             && is_unilateral_xr_format(&b_feedback.parameter)
             && !out.contains(b_feedback)
         {
