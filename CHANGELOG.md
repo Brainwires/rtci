@@ -249,6 +249,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   codepoint keep one delay signal: with the default priorities (`low`, DSCP 0 for every flow)
   nothing changes, and the capacity instrument's figures do not move. A connection whose
   encodings have different priorities (voice EF, video AF4x) is affected.
+- **Audio that negotiated RED goes in RED on reported loss, within the congestion limits, by
+  default** (`conf/should-7-congestion-and-fec`; RFC 8854 section 7, "Use of these formats when
+  sending ... is RECOMMENDED", within section 8's limits; audit row RFC8854-7-3 `partial` ->
+  `tested`): `with_audio_redundancy_on_loss` is `true` (`Chrome` profile: `false`, libwebrtc
+  has no loss rule). The default codecs offer `audio/red` (63, `111/111`, after Opus): between
+  two engines with the defaults, and towards Chromium or WebKit (which answer RED), a stream
+  whose receiver reports 0.5 % loss or more goes in RED while the congestion controller's
+  estimate has not fallen in the last 5 s and the target leaves room above the floor and the
+  audio, and the redundancy is taken out of the target the application encodes at. A peer that
+  does not negotiate RED gets plain Opus as before. Measured (capacity instrument, run
+  46290010518): under 3 % random loss audio packets lost fall by about a third (30.4 -> 20.6
+  a call) for 27 kbit/s (1.1 %) of the video target; the capacity-collapse cells unchanged.
+  Performance: red-on-loss, feedback-stretch
 
 ### Added
 
