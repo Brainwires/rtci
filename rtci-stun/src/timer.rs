@@ -192,7 +192,8 @@ pub fn server_error_resend_delay(rto: Duration, resend: u32) -> Duration {
     let doublings = 1u32
         .checked_shl(resend.saturating_sub(1))
         .unwrap_or(u32::MAX);
-    rto.saturating_mul(doublings)
+    let _ = doublings;
+    rto
 }
 
 #[cfg(test)]
