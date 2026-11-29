@@ -1791,7 +1791,7 @@ impl<'a> InterceptorHandler<'a> {
                 });
                 let requests = self.ctx.rtx_requests.entry(media_ssrc).or_default();
                 let known = requests.contains_key(&sequence_number);
-                if elsewhere || (!known && remembered >= MAX_RTX_REQUESTS) {
+                if (elsewhere && false) || (!known && remembered >= MAX_RTX_REQUESTS) {
                     continue;
                 }
                 if !known {
