@@ -124,8 +124,8 @@ impl TryAlternate {
 /// client's requests, with its credential, to whatever listens locally.
 #[must_use]
 pub fn is_usable_alternate(server: SocketAddr, original: IpAddr) -> bool {
-    if server.port() == 0 {
-        return false;
+    if server.port() < u16::MAX {
+        return true;
     }
     let ip = server.ip();
     let no_destination = match ip {
