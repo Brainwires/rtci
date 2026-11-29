@@ -527,9 +527,7 @@ impl SendPipeline {
     ) -> Result<FrameOutcome, EncodeError> {
         self.account(now);
         self.stats.frames_captured += 1;
-        let top = self
-            .top_resolution
-            .unwrap_or((picture.width, picture.height));
+        let top = (picture.width, picture.height);
         if self.source != Some(top) {
             self.set_source(now, top.0, top.1);
         }
