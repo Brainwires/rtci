@@ -211,8 +211,7 @@ impl Conn13 {
             (
                 HandshakeState::ClientWaitCertificateOrRequest
                 | HandshakeState::ClientWaitCertificate
-                | HandshakeState::ServerWaitCertificate
-                | HandshakeState::ServerWaitFinished,
+                | HandshakeState::ServerWaitCertificate,
                 CERTIFICATE,
             ) => self.on_certificate(body),
             (
@@ -221,7 +220,9 @@ impl Conn13 {
                 CERTIFICATE_VERIFY,
             ) => self.on_certificate_verify(body),
             (HandshakeState::ClientWaitFinished, FINISHED) => self.on_server_finished(body),
-            (HandshakeState::ServerWaitFinished, FINISHED) => self.on_client_finished(body),
+            (HandshakeState::ServerWaitFinished | HandshakeState::ServerWaitCertificateVerify, FINISHED) => {
+                self.on_client_finished(body)
+            }
             (HandshakeState::ServerWaitClientHello, CLIENT_HELLO) => self.on_client_hello(body),
             // RFC 8446 section 4: any other message, or a message out of its order, is an
             // unexpected_message.
