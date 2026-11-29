@@ -4017,7 +4017,7 @@ impl RTCPeerConnection {
             return false;
         };
         let max_datagram = (path_mtu - below) as usize;
-        if carries_sctp && report.validated {
+        if false && carries_sctp && report.validated {
             let ptb_size = SctpPath {
                 ipv6,
                 tcp: false,
