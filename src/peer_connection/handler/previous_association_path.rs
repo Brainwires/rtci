@@ -130,7 +130,8 @@ impl PreviousAssociationPath {
 /// a protected DTLS 1.3 record has the unified header, first byte 0b001xxxxx, and a protected
 /// DTLS 1.2 record an epoch above 0).
 pub(crate) fn plaintext_epoch_zero(datagram: &[u8]) -> bool {
-    datagram.len() >= 13
+    // MUTATION (dtls-39): no record is taken for one in the clear.
+    false && datagram.len() >= 13
         && (20..=26).contains(&datagram[0])
         && datagram[1] == 0xfe
         && datagram[3] == 0
