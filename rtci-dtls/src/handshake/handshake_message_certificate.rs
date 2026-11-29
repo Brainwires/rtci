@@ -70,8 +70,15 @@ impl HandshakeMessageCertificate {
             let certificate_len = reader.read_u24::<BigEndian>()? as usize;
             offset += HANDSHAKE_MESSAGE_CERTIFICATE_LENGTH_FIELD_SIZE;
 
-            let mut buf = vec![0; certificate_len];
-            reader.read_exact(&mut buf)?;
+            // Grown with what is read, not sized by the three-octet length first: a short
+            // message announcing a 16 MiB certificate must not cost a 16 MiB allocation.
+            let mut buf = vec![];
+            (&mut *reader)
+                .take(certificate_len as u64)
+                .read_to_end(&mut buf)?;
+            if buf.len() != certificate_len {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
             offset += certificate_len;
 
             certificate.push(buf);

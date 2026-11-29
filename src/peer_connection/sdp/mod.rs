@@ -339,7 +339,7 @@ use crate::peer_connection::transport::ice::parameters::RTCIceParameters;
 use crate::rtp_transceiver::direction::RTCRtpTransceiverDirection;
 use crate::rtp_transceiver::rtp_sender::rtp_codec::{
     CodecMatch, RTCRtpCodec, RtpCodecKind, codec_parameters_fuzzy_search, codec_parameters_search,
-    is_fec_mime_type, repair_family, rtcp_feedback_intersection,
+    is_fec_mime_type, is_unilateral_xr_format, repair_family, rtcp_feedback_intersection,
 };
 use crate::rtp_transceiver::rtp_sender::rtp_codec_parameters::RTCRtpCodecParameters;
 use crate::rtp_transceiver::rtp_sender::rtp_coding_parameters::RTCRtpRidRestrictions;
@@ -1642,7 +1642,20 @@ impl RTCPeerConnection {
                 }
                 // XR formats are `a=rtcp-xr` (below), never `a=rtcp-fb` lines.
                 if feedback.typ == RTCP_FB_XR {
-                    if !xr_formats.contains(&feedback.parameter) {
+                    // RFC 3611 section 5.2: a unilateral format in this endpoint's description
+                    // asks the peer to send those blocks. One the remote description asked for
+                    // is in the negotiated feedback so that this endpoint sends the blocks
+                    // (`rtcp_feedback_intersection`); it is written here only when this
+                    // endpoint registered it itself.
+                    let own = || {
+                        media_engine
+                            .registered_codecs_by_kind(transceiver.kind())
+                            .iter()
+                            .any(|c| c.rtp_codec.rtcp_feedback.contains(feedback))
+                    };
+                    if !xr_formats.contains(&feedback.parameter)
+                        && (!is_unilateral_xr_format(&feedback.parameter) || own())
+                    {
                         xr_formats.push(feedback.parameter.clone());
                     }
                     continue;
@@ -2216,6 +2229,9 @@ impl RTCPeerConnection {
                 media.with_value_attribute(SDP_ATTRIBUTE_SIMULCAST.to_owned(), sc_attr.join(" "));
         }
 
+        // RFC 6184 section 8.2.2 (Table 6), RFC 7798 section 7.2.2 (Table 1): the H.264 and
+        // H.265 parameters the section's direction cannot use are not written.
+        written_for_direction(&mut media, direction, is_offer);
         media = media.with_property_attribute(direction.to_string());
 
         for fingerprint in dtls_fingerprints {
@@ -2382,6 +2398,53 @@ impl RTCPeerConnection {
 
         Ok(media)
     }
+}
+
+/// Rewrites the `a=fmtp` lines of the section's H.264 and H.265 formats to the parameters a
+/// section of `direction` uses ([`fmtp::written_parameters`](crate::rtp_transceiver::fmtp::written_parameters):
+/// no receiver capability when it only sends, no property of a sent stream when it only
+/// receives, no `recv-sub-layer-id` in an offer); a line left empty is removed.
+fn written_for_direction(
+    media: &mut MediaDescription,
+    direction: RTCRtpTransceiverDirection,
+    is_offer: bool,
+) {
+    let names: HashMap<String, String> = media
+        .attributes
+        .iter()
+        .filter(|a| a.key == "rtpmap")
+        .filter_map(|a| {
+            let (pt, encoding) = a.value.as_deref()?.split_once(' ')?;
+            let name = encoding.split('/').next()?;
+            Some((pt.to_owned(), format!("video/{name}")))
+        })
+        .collect();
+    media.attributes.retain_mut(|attribute| {
+        if attribute.key != "fmtp" {
+            return true;
+        }
+        let Some((pt, line)) = attribute.value.as_deref().and_then(|v| v.split_once(' ')) else {
+            return true;
+        };
+        let Some(mime_type) = names.get(pt) else {
+            return true;
+        };
+        let written = crate::rtp_transceiver::fmtp::written_parameters(
+            mime_type,
+            line,
+            direction.has_send(),
+            direction.has_recv(),
+            is_offer,
+        );
+        if written == line {
+            return true;
+        }
+        if written.is_empty() {
+            return false;
+        }
+        attribute.value = Some(format!("{pt} {written}"));
+        true
+    });
 }
 
 /// The source attributes of one of a sender's SSRCs (RFC 5576 section 4.1): `cname` (section

@@ -384,6 +384,7 @@ impl RTCPeerConnection {
         .with_rto(setting_engine.sctp_rto)
         .with_max_retransmissions(setting_engine.sctp_max_retransmissions)
         .with_handshake_timers_back_off_rto(setting_engine.sctp_handshake_timers_back_off_rto)
+        .with_zero_window_renege(setting_engine.sctp_zero_window_renege)
         .with_path_mtu_discovery(setting_engine.sctp_path_mtu_discovery.unwrap_or(Some(
             crate::peer_connection::transport::sctp::SctpPath::DEFAULT_MAX_IP_PACKET,
         )))
@@ -424,7 +425,10 @@ impl RTCPeerConnection {
             interceptor_handler_context: InterceptorHandlerContext::default()
                 .with_source_departure_ending_tracks(setting_engine.source_departure_ends_track)
                 .with_rtp_timeout_muting(setting_engine.rtp_timeout_mutes_track)
-                .with_wall_clock(setting_engine.wall_clock),
+                .with_wall_clock(setting_engine.wall_clock)
+                .with_sdes_header_extensions_on_every_packet(
+                    setting_engine.sdes_header_extensions_on_every_packet,
+                ),
             endpoint_handler_context: EndpointHandlerContext::default(),
             media_read_outs: VecDeque::new(),
             data_read_outs: VecDeque::new(),
@@ -671,17 +675,26 @@ impl RTCPeerConnection {
 
     /// What a description this side makes says of the pair ICE selected (RFC 8839 sections
     /// 4.2.1.2, 4.3.4, 4.4.1.2.2 and 4.4.2): the `m=` / `c=` destination of the sections that
-    /// carry the candidates, the selected pair's local candidate (in an answer to an offer
-    /// with `a=remote-candidates`, the local candidate it names), and, in an offer of the
+    /// carry the candidates, the selected pair's local candidate, and, in an offer of the
     /// controlling agent, the `a=remote-candidates` values: the pair's remote candidate.
     /// Nothing while no pair is selected, or while an ICE restart is staged (its description
     /// is an initial one again).
+    ///
+    /// The values of a received `a=remote-candidates` are ignored (RFC 9429 section 5.8); with
+    /// `with_answer_destination_from_remote_candidates`, an answer's destination is the local
+    /// candidate they name instead (RFC 8839 section 4.4.2). Two lite agents: the controlled
+    /// one's pair is cleared while it takes the named one (`apply_remote_transport`), and its
+    /// answer lists that candidate alone (`offered_local_candidates`), which makes it the
+    /// destination.
     fn selected_pair_in_sdp(&self, offer: bool) -> (Option<(std::net::IpAddr, u16)>, Vec<String>) {
         let ice = self.ice_transport();
         if ice.has_pending_restart() {
             return (None, vec![]);
         }
         if !offer
+            && self
+                .setting_engine
+                .answer_destination_from_remote_candidates
             && let Some((address, port)) = self
                 .remote_description()
                 .and_then(|r| r.parsed.as_ref())
@@ -2171,6 +2184,14 @@ impl RTCPeerConnection {
             });
             self.rtp_transceivers[i].set_remote_rtcp_xr(rtcp_xr);
             self.rtp_transceivers[i].set_remote_packet_time(media_packet_time(media));
+            // RFC 9429 section 5.8.2: "Other attributes that are not relevant to JSEP may
+            // also be present, and implementations SHOULD process any that they recognize":
+            // `a=framerate` (RFC 8866 section 6.13) and `a=content` (RFC 4796 section 5) are
+            // kept for the application, which applies them to its encoder and its layout.
+            self.rtp_transceivers[i].set_remote_media_hints(
+                media.framerate().ok().flatten().map(|f| f.value()),
+                media.content().ok().flatten().map(|c| c.tags),
+            );
             let application_specific = of("AS").map(|kbps| kbps.saturating_mul(1000));
             self.rtp_transceivers[i].set_remote_bandwidth(RTCRemoteBandwidth {
                 // RFC 9429 section 5.10: "TIAS = AS * 1000 * 0.95 - (50 * 40 * 8)".
@@ -2476,6 +2497,13 @@ impl RTCPeerConnection {
         use interceptor::{NackControl, RtcpBandwidth, RtcpSessionControl};
         use std::time::Duration;
 
+        // RFC 7941 section 4.2.4.1, RFC 9143 section 15: after a negotiation the MID and RID go
+        // out again until the receiver reports on each stream (`SdesSendPolicy::restart`).
+        self.pipeline_context
+            .interceptor_handler_context
+            .sdes_send_policy
+            .restart();
+
         let live = |t: &&RTCRtpTransceiverInternal| t.mid().is_some() && !t.stopped();
         let sum = |values: Vec<Option<u64>>| -> Option<u64> {
             if values.is_empty() {
@@ -2768,6 +2796,14 @@ impl RTCPeerConnection {
             }
         }
         controls.push(interceptor::StreamsNotSending { ssrcs: not_sending }.into_packet(now));
+        // The encodings' priorities, for the pacer's share among the streams waiting in it
+        // (RFC 8835 section 4.1): the SSRCs are known from here on.
+        controls.push(
+            interceptor::PacerPriorities::new(crate::peer_connection::priority::pacer_priorities(
+                &self.rtp_transceivers,
+            ))
+            .into_packet(now),
+        );
         for control in controls {
             self.interceptor.handle_write(control)?;
         }
@@ -2898,6 +2934,8 @@ impl RTCPeerConnection {
     }
 
     pub(super) fn start_rtp_senders(&mut self) -> Result<()> {
+        // RFC 8108 6.2: a sender is not started on a reporting SSRC that said BYE.
+        self.redraw_retired_reporting_ssrcs();
         // The FEC sessions as this negotiation left them (RFC 5109 section 14.1): the
         // protected senders' streams are bound, below, with where their FEC goes.
         self.sync_fec_sessions();
@@ -3723,6 +3761,10 @@ impl RTCPeerConnection {
             self.pipeline_context
                 .event_outs
                 .push_back(RTCPeerConnectionEvent::OnSsrcCollision(old));
+            // The pacer weighs streams by media SSRC (RFC 8835 section 4.1).
+            if let Err(err) = self.write_pacer_priorities() {
+                log::warn!("pacer priorities after the collision of ssrc {old}: {err}");
+            }
         }
     }
 
@@ -3767,6 +3809,11 @@ impl RTCPeerConnection {
             codec.rtp_codec.clock_rate
         );
         self.stats_mut().replace_outbound_rtp_stream(old, new);
+        // The pacer weighs streams by media SSRC (RFC 8835 section 4.1): the new SSRC takes
+        // the encoding's priority.
+        if let Err(err) = self.write_pacer_priorities() {
+            log::warn!("pacer priorities after ssrc {old} moved to {new}: {err}");
+        }
         let repair = info.as_ref().and_then(|info| info.ssrc_rtx);
         let mut controls = vec![];
         if self.pipeline_context.transports.len() > 1
@@ -3885,6 +3932,61 @@ impl RTCPeerConnection {
             return reporting;
         }
         self.unused_ssrc(minted)
+    }
+
+    /// RFC 8108 section 6.2: "If an endpoint needs to restart an RTP stream after sending an
+    /// RTCP BYE for its SSRC, it needs to generate a new SSRC value for that stream". The
+    /// RTCP session retired its reporting SSRC with a BYE because another local stream bound
+    /// first, while the sender that was to start on it (`unused_media_ssrc`) waited: that
+    /// sender gets a new SSRC now, before it is bound. One no description carried yet changes
+    /// silently; one a description carried moves as after a collision (`previous-ssrc`,
+    /// negotiation-needed).
+    pub(crate) fn redraw_retired_reporting_ssrcs(&mut self) {
+        let retired = std::mem::take(
+            &mut self
+                .pipeline_context
+                .interceptor_handler_context
+                .retired_reporting_ssrcs,
+        );
+        if retired.is_empty() {
+            return;
+        }
+        for &old in &retired {
+            if self.ssrc_history.len() < MAX_SSRC_HISTORY {
+                self.ssrc_history.insert(old);
+            }
+        }
+        let mut minted = retired.clone();
+        for old in retired {
+            for i in 0..self.rtp_transceivers.len() {
+                let transceiver = &self.rtp_transceivers[i];
+                let waiting = !transceiver.stopped()
+                    && transceiver
+                        .sender()
+                        .as_ref()
+                        .is_some_and(|sender| !sender.has_sent() && sender.holds_ssrc(old));
+                if !waiting {
+                    continue;
+                }
+                let new = self.unused_ssrc(&mut minted);
+                let Some(sender) = self.rtp_transceivers[i].sender_mut() else {
+                    continue;
+                };
+                if sender.is_negotiated() {
+                    if sender.replace_ssrc(old, new).is_some() {
+                        self.pipeline_context
+                            .interceptor_handler_context
+                            .ssrcs_replaced = true;
+                        // The pacer weighs streams by media SSRC (RFC 8835 section 4.1).
+                        if let Err(err) = self.write_pacer_priorities() {
+                            log::warn!("pacer priorities after ssrc {old} moved to {new}: {err}");
+                        }
+                    }
+                } else {
+                    sender.redraw_ssrc(old, new);
+                }
+            }
+        }
     }
 
     /// The SSRCs a new local SSRC must differ from: `minted`, every local stream's (with

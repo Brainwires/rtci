@@ -592,6 +592,39 @@ fn a_flexfec_format_registered_without_a_repair_window_gets_the_default_one() {
     }
 }
 
+/// RFC 8627 section 5.1 and draft-03 section 5.1: the FlexFEC `rate` "SHALL be larger than
+/// 1000 Hz". A FlexFEC format of 1000 Hz or less (0 among them) is refused when registered;
+/// 1001 Hz and the 90 kHz of the default codecs are taken. A remote FlexFEC format is
+/// negotiated only at a registered format's rate (rate 0, the wildcard of the codec search,
+/// is no `a=rtpmap` integer), so no format of 1000 Hz or less is offered or answered.
+#[test]
+fn a_flexfec_format_of_1000_hz_or_less_is_not_registered() {
+    for mime_type in [MIME_TYPE_FLEX_FEC, MIME_TYPE_FLEX_FEC03] {
+        for (rate, taken) in [(0, false), (1000, false), (1001, true), (90000, true)] {
+            let mut m = MediaEngine::default();
+            let result = m.register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: codec(mime_type, rate, 0, "repair-window=200000"),
+                    payload_type: 118,
+                },
+                RtpCodecKind::Video,
+            );
+            assert_eq!(
+                result.is_ok(),
+                taken,
+                "{mime_type} at {rate} Hz: {result:?}"
+            );
+            assert_eq!(
+                m.video_codecs
+                    .iter()
+                    .any(|c| c.rtp_codec.mime_type == mime_type),
+                taken,
+                "{mime_type} at {rate} Hz"
+            );
+        }
+    }
+}
+
 /// Opus and RED (`red/48000/2`, `a=fmtp:63 111/111`, as browsers register it).
 fn opus_and_red() -> MediaEngine {
     let mut m = MediaEngine::default();

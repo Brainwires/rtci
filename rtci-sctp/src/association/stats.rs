@@ -13,6 +13,7 @@ pub struct AssociationStats {
     n_fast_retrans_abandoned: u64,
     t3_wait_ms: u64,
     n_sack_losses: u64,
+    n_reneged: u64,
 }
 
 impl AssociationStats {
@@ -153,6 +154,20 @@ impl AssociationStats {
         self.n_sack_losses
     }
 
+    /// Counts one DATA chunk this receiver dropped from those it held above its cumulative TSN.
+    pub fn inc_reneged(&mut self) {
+        self.n_reneged += 1;
+    }
+
+    /// The DATA chunks this receiver reneged on (RFC 9260 6.2.1): held above its cumulative TSN,
+    /// which a SACK reports in a Gap Ack Block, and dropped, so the peer has to send them again.
+    /// Only
+    /// `TransportConfig::with_zero_window_renege` does so (RFC 9260 6.2: a chunk filling a
+    /// gap through a closed window takes the place of the largest TSN held for reordering).
+    pub fn get_num_reneged(&mut self) -> u64 {
+        self.n_reneged
+    }
+
     /// Zeroes every counter.
     pub fn reset(&mut self) {
         self.n_datas = 0;
@@ -167,5 +182,6 @@ impl AssociationStats {
         self.n_fast_retrans_abandoned = 0;
         self.t3_wait_ms = 0;
         self.n_sack_losses = 0;
+        self.n_reneged = 0;
     }
 }

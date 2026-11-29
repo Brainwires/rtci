@@ -46,6 +46,7 @@ use rtci::peer_connection::configuration::media_engine::{
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::{RTCPeerConnectionEvent, RTCTrackEvent};
 use rtci::peer_connection::message::RTCMessage;
+use rtci::peer_connection::sdp::RTCVideoResolutionRange;
 use rtci::peer_connection::state::RTCPeerConnectionState;
 use rtci::peer_connection::transport::{
     CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
@@ -62,7 +63,7 @@ use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use rtci_video::codec::vp8::{Vp8Decoder, Vp8Encoder};
 use rtci_video::decoder::{DecodeError, VideoDecoder};
 use rtci_video::encoder::{EncodeError, VideoEncoder};
-use rtci_video::engine::{RtpStart, VideoReceiver, VideoSender};
+use rtci_video::engine::{DEFAULT_RTP_MTU, RtpStart, VideoReceiver, VideoSender};
 use rtci_video::picture::{I420Buffer, TestSource, psnr};
 use rtci_video::send::{FrameOutcome, KeyFrameDecision, SendConfig, SendStats};
 use rtci_video::stats::ReceiveStats;
@@ -189,6 +190,7 @@ fn build_pc(
     seed: u64,
     send: bool,
     backlog: Option<PacerBacklog>,
+    receive_limits: Option<RTCVideoResolutionRange>,
 ) -> Result<(
     RTCPeerConnection,
     DefaultInterceptorHandles,
@@ -232,13 +234,13 @@ fn build_pc(
     handles
         .congestion_control
         .set_session_bitrate_limit(Some(MAX_BPS));
+    let mut settings = SettingEngineBuilder::new().with_crypto_provider(provider);
+    if let Some(limits) = receive_limits {
+        settings = settings.with_video_receive_limits(limits);
+    }
     let mut pc = RTCPeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new().build())
-        .with_setting_engine(
-            SettingEngineBuilder::new()
-                .with_crypto_provider(provider)
-                .build(),
-        )
+        .with_setting_engine(settings.build())
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .build(start)?;
@@ -322,6 +324,8 @@ struct Call {
     /// When each `OnPacerDiscard` of the sender came.
     pacer_discards: Vec<Duration>,
     queue_drops: u64,
+    /// The largest RTP datagram (SRTP) the sender put on the link.
+    largest_rtp_datagram: usize,
     /// Receiving side.
     receiver_id: Option<RTCRtpReceiverId>,
     receiver: Option<VideoReceiver>,
@@ -349,8 +353,20 @@ impl Call {
         config: SendConfig,
         backlog: Option<PacerBacklog>,
     ) -> Result<Self> {
-        let (spc, shandles, track) = build_pc(seed, true, backlog)?;
-        let (rpc, _, _) = build_pc(seed ^ 0xabcd, false, backlog)?;
+        Self::with_options(link, seed, config, backlog, None)
+    }
+
+    /// The call with, besides, the receiver's video receive limits (its `a=imageattr recv`
+    /// lines, `SettingEngineBuilder::with_video_receive_limits`; `None`: no line).
+    fn with_options(
+        link: Link,
+        seed: u64,
+        config: SendConfig,
+        backlog: Option<PacerBacklog>,
+        receive_limits: Option<RTCVideoResolutionRange>,
+    ) -> Result<Self> {
+        let (spc, shandles, track) = build_pc(seed, true, backlog, None)?;
+        let (rpc, _, _) = build_pc(seed ^ 0xabcd, false, backlog, receive_limits)?;
         let now = Instant::now();
         let mut call = Self {
             now,
@@ -380,6 +396,7 @@ impl Call {
             decisions: Vec::new(),
             pacer_discards: Vec::new(),
             queue_drops: 0,
+            largest_rtp_datagram: 0,
             receiver_id: None,
             receiver: None,
             decoder: Vp8Decoder::new(),
@@ -496,6 +513,9 @@ impl Call {
             self.send_frame()?;
         }
         while let Some(msg) = self.spc.poll_write() {
+            if self.media && is_rtp(&msg.message) {
+                self.largest_rtp_datagram = self.largest_rtp_datagram.max(msg.message.len());
+            }
             let at = if self.media && is_rtp(&msg.message) {
                 self.uplink(msg.message.len())
             } else {
@@ -904,6 +924,42 @@ fn cap_run(
     Ok((call, o))
 }
 
+/// RFC 7941 section 4.2.2 and RFC 8852 section 3.3: the payload is made smaller by the header
+/// extensions the engine adds (MID, the transport-wide sequence number, abs-send-time ...;
+/// `RTCRtpSender::max_packet_expansion`), so the RTP packet on the wire stays within
+/// `DEFAULT_RTP_MTU`: the SRTP datagram within it plus the authentication tag (16 octets at
+/// most). The key frames fill packets to the size, which the run asserts first.
+#[test]
+fn the_packets_on_the_wire_stay_within_the_mtu_with_the_engines_extensions() -> Result<()> {
+    let mut call = Call::new(Link::open(), 5, SendConfig::default())?;
+    let expansion = call
+        .spc
+        .rtp_sender(call.sender_id)
+        .expect("sender")
+        .max_packet_expansion();
+    call.run_for(Duration::from_secs(5))?;
+    println!(
+        "MEASURE mtu: largest RTP datagram {} octets; expansion {expansion}",
+        call.largest_rtp_datagram
+    );
+    // Preconditions: the engine adds extensions, and the pictures filled packets to the size.
+    assert!(
+        expansion >= 8,
+        "MID and the congestion control extensions are negotiated: {expansion}"
+    );
+    assert!(
+        call.largest_rtp_datagram >= DEFAULT_RTP_MTU - 32,
+        "full-size packets were sent: {}",
+        call.largest_rtp_datagram
+    );
+    assert!(
+        call.largest_rtp_datagram <= DEFAULT_RTP_MTU + 16,
+        "the largest RTP datagram {} exceeds the MTU {DEFAULT_RTP_MTU} and an SRTP tag",
+        call.largest_rtp_datagram
+    );
+    Ok(())
+}
+
 /// An open link: the target climbs, the encoder follows it (encoded bitrate within 15 % of
 /// the target over 10 s windows once the target is above what the source needs), nothing
 /// degrades, every picture decodes close to its source.
@@ -1200,5 +1256,113 @@ fn measure_the_capacity_cap_over_seeds() -> Result<()> {
     {
         cap_run(seed, SendConfig::default(), None, "seeds")?;
     }
+    Ok(())
+}
+
+/// The receiver's limits: at least `min`, at most `max`.
+fn limits(min: (u32, u32), max: (u32, u32)) -> RTCVideoResolutionRange {
+    RTCVideoResolutionRange {
+        min_width: min.0,
+        min_height: min.1,
+        max_width: max.0,
+        max_height: max.1,
+    }
+}
+
+/// RFC 7742 section 6: "Senders SHOULD interpret and honor this attribute by limiting the
+/// encoded resolution to the indicated maximum size, as the receiver may not be capable of
+/// handling higher resolutions" (RFC 9429 section 3.6.2). The receiver states at most 320x180
+/// (`a=imageattr:* recv [x=[48:320],y=[48:180],q=1.0]` in its answer); the 640x360 camera is
+/// encoded at 320x180 (the aspect ratio kept), and every picture decodes at that size.
+#[test]
+fn the_sender_keeps_within_the_receivers_imageattr() -> Result<()> {
+    let mut call = Call::with_options(
+        Link::open(),
+        7,
+        SendConfig::default(),
+        None,
+        Some(limits((48, 48), (320, 180))),
+    )?;
+    let answer = call
+        .spc
+        .remote_description()
+        .ok_or_else(|| anyhow!("no answer"))?
+        .sdp
+        .clone();
+    assert!(
+        answer.contains("a=imageattr:* recv [x=[48:320],y=[48:180]"),
+        "the precondition: the answer states the limits\n{answer}"
+    );
+    let sender = call.sender_id;
+    assert_eq!(
+        call.spc
+            .rtp_sender(sender)
+            .ok_or_else(|| anyhow!("no sender"))?
+            .send_resolution(WIDTH, HEIGHT)?,
+        (320, 180),
+        "the precondition: the engine works out 320x180 for the camera"
+    );
+    call.run_for(Duration::from_secs(3))?;
+    let receive = call.receive_stats();
+    let sizes: Vec<(u32, u32)> = call.frames.iter().map(|f| (f.3, f.4)).collect();
+    println!(
+        "MEASURE imageattr: {} pictures sent, sizes {:?}, decoded {} at {:?}",
+        sizes.len(),
+        sizes.iter().collect::<std::collections::BTreeSet<_>>(),
+        receive.frames_decoded,
+        receive.frame_size
+    );
+    assert!(sizes.len() > 60, "{} pictures sent", sizes.len());
+    assert!(
+        sizes.iter().all(|&(w, h)| w <= 320 && h <= 180),
+        "within the limits: {sizes:?}"
+    );
+    assert!(sizes.contains(&(320, 180)), "at the largest size permitted");
+    assert_eq!(call.decode_errors, 0);
+    assert!(
+        receive.frames_decoded > 60,
+        "decoded {}",
+        receive.frames_decoded
+    );
+    assert_eq!(receive.frame_size, Some((320, 180)));
+    Ok(())
+}
+
+/// RFC 9429 section 3.6.2: "If none of the supplied attributes can be processed successfully,
+/// the encoding MUST NOT be transmitted". The receiver wants at least 1280x720 and the
+/// camera gives 640x360 (the engine does not upscale): the picture is refused with an error,
+/// nothing is encoded and no RTP is written.
+#[test]
+fn a_picture_no_imageattr_set_permits_is_not_sent() -> Result<()> {
+    let mut call = Call::with_options(
+        Link::open(),
+        8,
+        SendConfig::default(),
+        None,
+        Some(limits((1280, 720), (1920, 1080))),
+    )?;
+    let sender = call.sender_id;
+    assert_eq!(
+        call.spc
+            .rtp_sender(sender)
+            .ok_or_else(|| anyhow!("no sender"))?
+            .send_resolution(1280, 720)?,
+        (1280, 720),
+        "the precondition: the answer's line permits a larger picture"
+    );
+    let picture = call.source.next_picture();
+    let now = call.now;
+    let video = call.video.as_mut().expect("bound");
+    let refused = video.send_frame(&mut call.spc, now, now, &picture.view());
+    match refused {
+        Err(rtci_video::engine::Error::Engine(message)) => assert!(
+            message.contains("imageattr"),
+            "refused for the imageattr: {message}"
+        ),
+        other => bail!("not refused: {other:?}"),
+    }
+    let stats = video.pipeline().stats(now);
+    assert_eq!(stats.frames_captured, 0, "the pipeline never saw it");
+    assert_eq!(stats.packets_sent, 0);
     Ok(())
 }

@@ -1138,7 +1138,9 @@ impl MediaEngine {
     /// and [`Error::SdpInvalidValue`] for a payload type of 64 to 95: RFC 5761 section 4,
     /// "RTP payload types in the range 64-95 MUST NOT be used". With the marker bit set such
     /// a packet has the second octet of an RTCP packet (types 192 to 223), and this endpoint
-    /// always multiplexes RTP and RTCP on one port.
+    /// always multiplexes RTP and RTCP on one port. Also [`Error::SdpInvalidValue`] for a
+    /// FlexFEC format ([`MIME_TYPE_FLEX_FEC`], [`MIME_TYPE_FLEX_FEC03`]) whose clock rate is
+    /// not larger than 1000 Hz (RFC 8627 section 5.1).
     pub fn register_codec(
         &mut self,
         codec: RTCRtpCodecParameters,
@@ -1162,6 +1164,17 @@ impl MediaEngine {
                 "payload type {} of {}: ULPFEC takes a dynamic payload type (RFC 5109 section \
                  14.1), not one of RFC 3551's static numbers",
                 codec.payload_type, codec.rtp_codec.mime_type
+            )));
+        }
+        // RFC 8627 section 5.1 (draft-03 section 5.1): the FlexFEC `rate` "SHALL be larger
+        // than 1000 Hz to provide sufficient resolution to RTCP operations". A remote format
+        // is negotiated only at the rate of a registered one (an `a=rtpmap` clock rate is at
+        // least 1), so this check covers both directions.
+        if !flexfec_rate_fits(&codec) {
+            return Err(Error::SdpInvalidValue(format!(
+                "clock rate {} of {}: a FlexFEC rate is larger than 1000 Hz (RFC 8627 section \
+                 5.1)",
+                codec.rtp_codec.clock_rate, codec.rtp_codec.mime_type
             )));
         }
         // RFC 8627 section 5.1 (draft-03 section 5.1): `repair-window` is required. A FlexFEC
@@ -3359,6 +3372,14 @@ mod register_feedback_test {
         assert_eq!(1, count(&me, "transport-cc", ""));
         assert!(me.audio_codecs[0].rtp_codec.rtcp_feedback.is_empty());
     }
+}
+
+/// Whether `codec`, when it is a FlexFEC format (RFC 8627 or draft-03), has a clock rate above
+/// 1000 Hz (section 5.1 of both: the `rate` "SHALL be larger than 1000 Hz"). Any other format
+/// passes.
+pub(crate) fn flexfec_rate_fits(codec: &RTCRtpCodecParameters) -> bool {
+    !crate::rtp_transceiver::rtp_sender::rtp_codec::is_fec_mime_type(&codec.rtp_codec.mime_type)
+        || codec.rtp_codec.clock_rate > 1000
 }
 
 /// Whether `codec`, when it is a ULPFEC format (RFC 5109), has a clock rate above 1000 Hz that

@@ -547,6 +547,9 @@ pub struct SettingEngine {
     /// [`SettingEngineBuilder::with_sctp_handshake_timers_back_off_rto`]. `true` (the
     /// default) is RFC 9260 5.1's.
     pub(crate) sctp_handshake_timers_back_off_rto: bool,
+    /// [`SettingEngineBuilder::with_sctp_zero_window_renege`]. `false` is the default (the
+    /// gap filler is taken with nothing dropped); `true` is RFC 9260 6.2's SHOULD.
+    pub(crate) sctp_zero_window_renege: bool,
     /// [`SettingEngineBuilder::with_ice_failed_without_end_of_candidates`]. `false` (the
     /// default) is W3C webrtc-pc 5.6.4's "failed".
     pub(crate) ice_failed_without_end_of_candidates: bool,
@@ -593,6 +596,8 @@ pub struct SettingEngine {
     pub(crate) w3c_simulcast_answer: bool,
     /// [`SettingEngineBuilder::with_nominated_candidates_only`].
     pub(crate) nominated_candidates_only: bool,
+    /// [`SettingEngineBuilder::with_answer_destination_from_remote_candidates`].
+    pub(crate) answer_destination_from_remote_candidates: bool,
     /// [`SettingEngineBuilder::with_msid_appdata`]`(false)`: `a=msid` lines without the
     /// track id (inverted so that the derived default writes it).
     pub(crate) msid_appdata_omitted: bool,
@@ -604,6 +609,8 @@ pub struct SettingEngine {
     /// Whether `write_rtp` sends header extension elements whose id is not negotiated; see
     /// [`SettingEngineBuilder::with_unnegotiated_header_extensions`].
     pub(crate) unnegotiated_header_extensions: bool,
+    /// [`SettingEngineBuilder::with_sdes_header_extensions_on_every_packet`].
+    pub(crate) sdes_header_extensions_on_every_packet: bool,
     /// [`SettingEngineBuilder::with_ssrc_per_clock_rate`]: a codec of another clock rate moves
     /// the stream to a new SSRC (RFC 7160 section 4.1). Off by default: one SSRC across clock
     /// rates, which every browser receiver follows.
@@ -611,6 +618,10 @@ pub struct SettingEngine {
     /// [`SettingEngineBuilder::with_audio_redundancy`]: when an audio stream that negotiated
     /// RED (RFC 2198) is sent in it.
     pub(crate) audio_redundancy: interceptor::AudioRedundancy,
+    /// [`SettingEngineBuilder::with_audio_redundancy_depth`]: earlier packets per RED packet.
+    pub(crate) audio_redundancy_depth: usize,
+    /// [`SettingEngineBuilder::with_audio_redundancy_on_loss`]: RED while the loss asks for it.
+    pub(crate) audio_redundancy_on_loss: bool,
     pub(crate) write_ssrc_attributes_for_simulcast: bool,
     /// The application's socket layer reports each received datagram's ECN codepoint and
     /// applies the one each sent datagram carries ([`SettingEngineBuilder::with_ecn`]).
@@ -767,6 +778,7 @@ impl SettingEngine {
             sctp_rto: Default::default(),
             sctp_max_retransmissions: Default::default(),
             sctp_handshake_timers_back_off_rto: true,
+            sctp_zero_window_renege: false,
             ice_failed_without_end_of_candidates: false,
             sctp_message_size_limit_without_interleaving: Default::default(),
             data_channel_max_buffer_size: Default::default(),
@@ -786,10 +798,12 @@ impl SettingEngine {
             strict_sdp_attribute_grammar: Default::default(),
             w3c_simulcast_answer: Default::default(),
             nominated_candidates_only: Default::default(),
+            answer_destination_from_remote_candidates: Default::default(),
             msid_appdata_omitted: Default::default(),
             video_receive_limits: Default::default(),
             codec_video_receive_limits: Default::default(),
             unnegotiated_header_extensions: Default::default(),
+            sdes_header_extensions_on_every_packet: Default::default(),
             ssrc_per_clock_rate: Default::default(),
             // Train 11's fields, at the value the derive gave them.
             msid_appdata_change_renews_track: Default::default(),
@@ -816,6 +830,8 @@ impl SettingEngine {
             // Master's fields of the train-12 merge, at the value the derive gave them.
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
+            audio_redundancy_depth: interceptor::RED_AUDIO_DEFAULT_REDUNDANCY,
+            audio_redundancy_on_loss: false,
             // Train 13's field (sctp-15), at the value the derive gave it.
             sctp_inbound_reassembly_limit: Default::default(),
             // Train 13's field (mt-9), at the value the derive gave it.
@@ -3342,6 +3358,25 @@ impl SettingEngineBuilder {
         self
     }
 
+    /// Whether the SCTP association, having advertised a closed receive window (a_rwnd 0),
+    /// takes a DATA chunk that fills a gap below the largest TSN it holds by dropping the
+    /// largest TSN held for reordering: RFC 9260 section 6.2, "if the new incoming DATA chunk
+    /// holds a TSN value less than the largest TSN received so far, then the receiver SHOULD
+    /// drop the largest TSN held for reordering and accept the new incoming DATA chunk". Off
+    /// by default (and in the `Rfc`, `Chrome` and `Performance` profiles); on in `StrictRfc`.
+    ///
+    /// The dropped chunk was reported in a Gap Ack Block, so this is a renege (RFC 9260
+    /// 6.2.1): the sender has to send it again. libwebrtc's dcSCTP (the SCTP stack of
+    /// Chromium, WebKit and, since Firefox 146, Firefox) never sends again a chunk a Gap Ack
+    /// Block acknowledged, so a reliable channel from any of them stops
+    /// for good at the dropped chunk: that is why it is off. Off, the gap filler is taken with
+    /// nothing dropped, up to one message beyond the receive buffer. See
+    /// `sctp::TransportConfig::with_zero_window_renege`.
+    pub fn with_sctp_zero_window_renege(mut self, enabled: bool) -> Self {
+        self.0.sctp_zero_window_renege = enabled;
+        self
+    }
+
     /// Whether a message over 16 KB is refused when the SCTP association does not interleave
     /// user messages. On by default: RFC 8831 section 6.6 says "As long as message
     /// interleaving is not supported, the sender SHOULD limit the maximum message size to
@@ -3791,6 +3826,26 @@ impl SettingEngineBuilder {
         self
     }
 
+    /// An answer to an offer with `a=remote-candidates` takes the local candidate it names as
+    /// its `m=` / `c=` destination (RFC 8839 section 4.4.2: the answerer "MUST set the default
+    /// destination for media to the candidates in the "remote-candidates" attribute from the
+    /// offer"), the form for a peer that is an ICE agent of RFC 8839 rather than a JSEP
+    /// endpoint. The default is `false`: the values are parsed and ignored, as RFC 9429
+    /// section 5.8 requires of a JSEP endpoint ("Any "a=remote-candidates" attributes MUST be
+    /// parsed as specified in \[RFC8839\], Section 5.2, but their values are ignored"), and the
+    /// answer names the pair this side's ICE agent selected; libwebrtc does not parse the
+    /// attribute and Firefox does not use it. Either way the answer of a full agent lists
+    /// every candidate, the named one included.
+    ///
+    /// Two lite agents are outside this setting: the controlled one never runs checks and
+    /// learns the controlling agent's choice from the values alone (RFC 8445 section 8.2, RFC
+    /// 8839 section 4.4.2.2), so it always takes the pair they name and answers with that
+    /// candidate.
+    pub fn with_answer_destination_from_remote_candidates(mut self, named: bool) -> Self {
+        self.0.answer_destination_from_remote_candidates = named;
+        self
+    }
+
     /// The video frame sizes this endpoint can receive, with every video codec (its decoder's
     /// limits, or a policy): descriptions state them in `a=imageattr:* recv [x=...,y=...,q=1.0]`
     /// lines of their receiving video sections (RFC 9429 section 3.6.1, RFC 6236). A range
@@ -3830,6 +3885,25 @@ impl SettingEngineBuilder {
     /// them through.
     pub fn with_unnegotiated_header_extensions(mut self, pass_through: bool) -> Self {
         self.0.unnegotiated_header_extensions = pass_through;
+        self
+    }
+
+    /// Keeps the SDES header extensions (MID, RtpStreamId, RepairedRtpStreamId) on every RTP
+    /// packet a sender sends. The default is `false`. (Its RTX stream carries them on every
+    /// packet either way.)
+    ///
+    /// RFC 7941 section 4.2.3: "The general recommendation is to only send header extensions
+    /// when needed", until feedback ("The normal RTCP report blocks") shows they reached the
+    /// receiver; RFC 9143 section 15: the MID goes "in some RTP packets at the start of the
+    /// session and whenever the SSRC changes". By default each SSRC's packets carry the
+    /// elements until the peer's SR or RR reports a sequence number at or past the first
+    /// packet that carried their current values, then go without them; a new SSRC, or new
+    /// values, starts over. That is when libwebrtc stops too (or later: it stops at the first
+    /// report naming the SSRC), and browsers keep the SSRC they bound. `true` keeps them on
+    /// every packet, libwebrtc's `always_send_mid_and_rid`: for a receiver (a middlebox) that
+    /// needs them on each packet.
+    pub fn with_sdes_header_extensions_on_every_packet(mut self, every: bool) -> Self {
+        self.0.sdes_header_extensions_on_every_packet = every;
         self
     }
 
@@ -3884,6 +3958,32 @@ impl SettingEngineBuilder {
     /// decides with its own interceptor.
     pub fn with_audio_redundancy(mut self, audio_redundancy: interceptor::AudioRedundancy) -> Self {
         self.0.audio_redundancy = audio_redundancy;
+        self
+    }
+
+    /// How many earlier packets each RED packet of a local audio stream carries (RFC 2198):
+    /// one by default ([`RED_AUDIO_DEFAULT_REDUNDANCY`](interceptor::RED_AUDIO_DEFAULT_REDUNDANCY),
+    /// as Chromium sends), so a RED stream rebuilds one lost packet in a row; two rebuild two
+    /// in a row, and so on (`RedAudioBuilder::with_redundancy`). RFC 8854 section 4.1: where
+    /// "multi-packet protection is needed, the aforementioned redundant encoding with
+    /// reduced-bitrate Opus encodings SHOULD be used": the copies are the packets as written,
+    /// or the lower-bitrate encoding the application puts on each packet
+    /// ([`RedundantEncoding`](interceptor::RedundantEncoding)).
+    pub fn with_audio_redundancy_depth(mut self, depth: usize) -> Self {
+        self.0.audio_redundancy_depth = depth;
+        self
+    }
+
+    /// Under [`AudioRedundancy::WhenPreferred`](interceptor::AudioRedundancy::WhenPreferred),
+    /// also send a local audio stream that negotiated RED in RED while the loss its receiver
+    /// reports is 0.5% or more (smoothed), back to the codec under half of it (RFC 8854
+    /// section 5: FEC "should only be activated if network conditions warrant it"; section 7:
+    /// "Use of these formats when sending ... is RECOMMENDED";
+    /// `RedAudioBuilder::with_redundancy_on_loss`). Off by default: RED about doubles the audio
+    /// rate, and RFC 8854 section 8 warns that under congestion loss the redundant data "may
+    /// actually make the situation worse".
+    pub fn with_audio_redundancy_on_loss(mut self, on_loss: bool) -> Self {
+        self.0.audio_redundancy_on_loss = on_loss;
         self
     }
 

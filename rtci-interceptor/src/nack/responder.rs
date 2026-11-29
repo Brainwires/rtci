@@ -383,6 +383,8 @@ impl NackResponderBuilder {
 const RTP_STREAM_ID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 /// The repaired-RID header extension (RFC 8852 3.2), which an RTX packet carries instead.
 const REPAIRED_RTP_STREAM_ID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
+/// The MID header extension (RFC 9143 section 15).
+const MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 
 /// The one-byte or two-byte id `info` negotiated for `uri`.
 fn extension_id(info: &StreamInfo, uri: &str) -> Option<u8> {
@@ -476,6 +478,14 @@ struct LocalStream {
     rid_extension_id: Option<u8>,
     /// The repaired-RID extension id, if negotiated.
     repaired_rid_extension_id: Option<u8>,
+    /// The MID extension id, if negotiated.
+    mid_extension_id: Option<u8>,
+    /// The MID and RID elements (id, value) of the newest packet written that carried them.
+    /// The sender stops putting them on its packets once the receiver has reported on the
+    /// stream (RFC 7941 section 4.2.3), but its RTX stream is a new SSRC to the receiver
+    /// (section 4.2.4.1): each RTX packet carries them (the RID as the repaired RID), also
+    /// when the packet it repairs went without them.
+    identifiers: Vec<(u8, bytes::Bytes)>,
     /// Retransmissions this stream may still send: one more for each original packet sent, up
     /// to the send buffer's size, and one less per retransmission. A NACK naming the whole buffer
     /// may be answered once in full, but repeated NACKs cannot make the stream retransmit faster
@@ -661,6 +671,10 @@ const MAX_PROBE_FILL_OCTETS: usize = crate::cc::probe::PROBE_MAX_OCTETS;
 /// The most packets one probe cluster is filled with.
 const MAX_PROBE_FILL_PACKETS: usize = 128;
 
+/// The most probe clusters left to a FEC encoder that are remembered until it says how much of
+/// each it filled.
+const MAX_FEC_PROBE_PENDING: usize = 8;
+
 /// The padding octets of one probe packet: the most RFC 3550 section 5.1 padding holds (its
 /// count is one octet).
 pub const PROBE_PADDING_OCTETS: u8 = 255;
@@ -792,6 +806,14 @@ pub struct NackResponderInterceptor {
     /// The streams that may not send ([`StreamsNotSending`](crate::StreamsNotSending)): no
     /// NACK for them is answered and no probe is padded on their RTX streams.
     not_sending: HashSet<u32>,
+    /// The streams a FEC encoder fills probe clusters for
+    /// ([`FecProbeFiller`](crate::cc::probe::FecProbeFiller)): while one of them sends, a
+    /// cluster the pacer sends is left to the FEC encoder (RFC 8854 section 8).
+    fec_probe_streams: HashSet<u32>,
+    /// The clusters left to the FEC encoder, newest last, until it says how much of each it
+    /// filled ([`FecProbeFilled`](crate::cc::probe::FecProbeFilled)): the request, the pacer's
+    /// fill and the request's RTP session.
+    fec_probe_pending: VecDeque<(ProbeRequest, usize, Option<usize>)>,
 
     /// See [`NackResponderBuilder::with_rate_limit`].
     rate_limit: RetransmissionRateLimit,
@@ -850,6 +872,8 @@ impl NackResponderInterceptor {
             retransmissions_queued: 0,
             sessions: HashMap::new(),
             not_sending: HashSet::new(),
+            fec_probe_streams: HashSet::new(),
+            fec_probe_pending: VecDeque::new(),
             rate_limit: RetransmissionRateLimit::default(),
             target_bps: None,
             minimum_bps: None,
@@ -1186,6 +1210,7 @@ impl NackResponderInterceptor {
                 rtx_packet(
                     &mut stream.rtx_sequence_number,
                     (stream.rid_extension_id, stream.repaired_rid_extension_id),
+                    &stream.identifiers,
                     original_packet,
                     ssrc_rtx,
                     pt_rtx,
@@ -1400,6 +1425,61 @@ impl NackResponderInterceptor {
     ) {
         let sessions = &self.sessions;
         let not_sending = &self.not_sending;
+        let in_session = |ssrc: &u32| match session {
+            Some(session) if !sessions.is_empty() => sessions.get(ssrc) == Some(&session),
+            _ => true,
+        };
+        // RFC 8854 section 8: "when probing bandwidth ... FEC data SHOULD be used as the
+        // additional data". A FEC encoder that fills clusters for a stream of the session that
+        // sends gets the request next and fills it; the pacer (`fill`) sends what it makes.
+        // What its repair packets leave unfilled is padded when it says how much it filled
+        // (`fec_probe_filled`): the cluster is always the size asked for.
+        if let Some(fill) = fill
+            && self
+                .fec_probe_streams
+                .iter()
+                .any(|ssrc| in_session(ssrc) && !not_sending.contains(ssrc))
+        {
+            if self.fec_probe_pending.len() == MAX_FEC_PROBE_PENDING {
+                self.fec_probe_pending.pop_front();
+            }
+            self.fec_probe_pending.push_back((*request, fill, session));
+            return;
+        }
+        self.pad_probe(now, request, fill, session);
+    }
+
+    /// The FEC encoder filled `filled.octets` of a cluster left to it: the rest of what the
+    /// pacer asked to be filled is padded here.
+    fn fec_probe_filled(&mut self, now: Instant, filled: &crate::cc::probe::FecProbeFilled) {
+        let Some(at) = self
+            .fec_probe_pending
+            .iter()
+            .position(|(request, _, _)| request.cluster == filled.cluster)
+        else {
+            return;
+        };
+        let Some((request, fill, session)) = self.fec_probe_pending.remove(at) else {
+            return;
+        };
+        let rest = fill.min(request.octets).saturating_sub(filled.octets);
+        if rest > 0 {
+            self.pad_probe(now, &request, Some(rest), session);
+        }
+    }
+
+    /// Pads `request`'s cluster on the RTX stream of the session's media stream that sent
+    /// most recently: `fill` octets when a pacer sends it, the whole cluster otherwise (see
+    /// `fill_probe`).
+    fn pad_probe(
+        &mut self,
+        now: Instant,
+        request: &ProbeRequest,
+        fill: Option<usize>,
+        session: Option<usize>,
+    ) {
+        let sessions = &self.sessions;
+        let not_sending = &self.not_sending;
         let Some(stream) = self
             .streams
             .iter_mut()
@@ -1454,6 +1534,7 @@ impl NackResponderInterceptor {
             let packet = padding_packet(
                 &mut stream.rtx_sequence_number,
                 (stream.rid_extension_id, stream.repaired_rid_extension_id),
+                &stream.identifiers,
                 &template,
                 ssrc_rtx,
                 pt_rtx,
@@ -2143,6 +2224,7 @@ impl NackResponderInterceptor {
 fn rtx_packet(
     rtx_sequence_number: &mut u16,
     rid_extension_ids: (Option<u8>, Option<u8>),
+    identifiers: &[(u8, bytes::Bytes)],
     original_packet: &rtp::Packet,
     ssrc_rtx: u32,
     pt_rtx: u8,
@@ -2169,6 +2251,13 @@ fn rtx_packet(
     header.sequence_number = rtx_seq;
     header.padding = false;
     header.padding_size = 0;
+    // RFC 7941 section 4.2.4.1: the stream's MID and RID go on every RTX packet, also when the
+    // original went without them (its stream was acknowledged).
+    for (id, value) in identifiers {
+        if header.get_extension(*id).is_none() {
+            let _ = header.set_extension_upgrading(*id, value.clone());
+        }
+    }
     // RFC 8852 3.2: a repair packet names the stream it repairs with the repaired-RID, not
     // the RID, so a receiver never takes the RTX SSRC for a simulcast layer of its own.
     if let Some(rid_id) = rid_extension_id
@@ -2192,6 +2281,7 @@ fn rtx_packet(
 fn padding_packet(
     rtx_sequence_number: &mut u16,
     rid_extension_ids: (Option<u8>, Option<u8>),
+    identifiers: &[(u8, bytes::Bytes)],
     template: &rtp::Packet,
     ssrc_rtx: u32,
     pt_rtx: u8,
@@ -2199,6 +2289,7 @@ fn padding_packet(
     let mut packet = rtx_packet(
         rtx_sequence_number,
         rid_extension_ids,
+        identifiers,
         template,
         ssrc_rtx,
         pt_rtx,
@@ -2365,6 +2456,19 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                 self.sessions.insert(*ssrc, assignment.session);
             }
         }
+        if let Some(filler) = msg.message.custom::<crate::cc::probe::FecProbeFiller>() {
+            self.fec_probe_streams.insert(filler.ssrc);
+        }
+        // How much of a cluster left to it the FEC encoder filled: the rest is padded. The
+        // carrier ends here.
+        if let Some(filled) = msg
+            .message
+            .custom::<crate::cc::probe::FecProbeFilled>()
+            .copied()
+        {
+            self.fec_probe_filled(msg.now, &filled);
+            return Ok(());
+        }
         // Streams that may not send from now on: what was sent of them is forgotten, so that
         // nothing of it is sent again, now or once they send again.
         if let Some(notice) = msg.message.custom::<crate::StreamsNotSending>() {
@@ -2399,6 +2503,21 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         if let Packet::Rtp(ref rtp_packet) = msg.message.packet
             && let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc)
         {
+            for id in [stream.mid_extension_id, stream.rid_extension_id]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(value) = rtp_packet.header.get_extension(id) {
+                    match stream
+                        .identifiers
+                        .iter_mut()
+                        .find(|(known, _)| *known == id)
+                    {
+                        Some(entry) => entry.1 = value,
+                        None => stream.identifiers.push((id, value)),
+                    }
+                }
+            }
             stream.send_buffer.add(rtp_packet.clone());
             stream.last_sent = Some((rtp_packet.header.sequence_number, msg.now));
             stream.written += 1;
@@ -2494,6 +2613,8 @@ impl Interceptor for NackResponderInterceptor {
                     last_retransmit: HashMap::new(),
                     rid_extension_id: extension_id(info, RTP_STREAM_ID_URI),
                     repaired_rid_extension_id: extension_id(info, REPAIRED_RTP_STREAM_ID_URI),
+                    mid_extension_id: extension_id(info, MID_URI),
+                    identifiers: Vec::new(),
                     retransmit_budget: usize::from(self.size),
                     retransmit_budget_max: usize::from(self.size),
                     sent_at: vec![None; usize::from(self.size).max(1)],
@@ -2509,6 +2630,7 @@ impl Interceptor for NackResponderInterceptor {
     }
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.fec_probe_streams.remove(&info.ssrc);
         if let Some(stream) = self.streams.remove(&info.ssrc)
             && let Some(ssrc_rtx) = stream.ssrc_rtx
         {

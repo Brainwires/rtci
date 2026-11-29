@@ -25,6 +25,7 @@ mod openssl_kat_test;
 mod openssl_recordings;
 #[cfg(test)]
 mod rfc5246_rows_test;
+mod sent_datagrams;
 
 use crate::alert::*;
 use crate::application_data::*;
@@ -236,6 +237,14 @@ pub struct DTLSConn {
     /// Client: how many times the handshake has started over with a new ClientHello after
     /// the server refused the cookie of its second one (RFC 9147 section 5.1).
     fresh_client_hellos: u8,
+    /// The largest datagram the transport reported the path to carry (RFC 6347 4.1.1.1, RFC
+    /// 9147 section 4.4): see [`Self::datagram_too_big`]. Only ever lowered.
+    datagram_limit: Option<usize>,
+    /// The current flight has been sent again, at once, for a report of a datagram that was
+    /// too big; not again before its timer or a new flight.
+    pub(crate) resent_for_too_big: bool,
+    /// The beginnings of the datagrams sent last, which a quote in a report is checked against.
+    sent_datagrams: sent_datagrams::SentDatagrams,
 }
 
 /// The most datagrams a client holds for a DTLS 1.3 handshake whose ServerHello is late.
@@ -348,6 +357,9 @@ impl DTLSConn {
             unverified_until: None,
             early_dtls13_datagrams: vec![],
             fresh_client_hellos: 0,
+            datagram_limit: None,
+            resent_for_too_big: false,
+            sent_datagrams: sent_datagrams::SentDatagrams::default(),
         }
     }
 
@@ -361,6 +373,9 @@ impl DTLSConn {
         let Some(v13) = &mut self.v13 else {
             return;
         };
+        if let Some(limit) = self.datagram_limit {
+            v13.limit_datagrams(limit);
+        }
         self.authenticated_records = v13.authenticated_records;
         self.closed_by_peer = v13.closed_by_peer;
         self.state.resumed = v13.resumed;
@@ -453,7 +468,10 @@ impl DTLSConn {
         self.current_retransmit_timer = None;
         self.current_retransmit_count = 0;
         self.current_retransmit_interval = self.handshake_config.retransmit_interval;
-        self.handshake_mtu = self.handshake_config.maximum_transmission_unit;
+        self.handshake_mtu = self
+            .handshake_config
+            .maximum_transmission_unit
+            .min(self.datagram_limit.unwrap_or(usize::MAX));
         self.fatal_alert_sent = None;
         self.fatal_alert_received = None;
         self.retransmit = false;
@@ -842,6 +860,14 @@ impl DTLSConn {
 
     /// Takes the next datagram the caller should send.
     pub fn outgoing_raw_packet(&mut self) -> Option<BytesMut> {
+        let datagram = self.next_outgoing_datagram();
+        if let Some(datagram) = &datagram {
+            self.sent_datagrams.record(datagram);
+        }
+        datagram
+    }
+
+    fn next_outgoing_datagram(&mut self) -> Option<BytesMut> {
         // What the DTLS 1.2 code queued before DTLS 1.3 was selected (nothing, as a rule)
         // goes first.
         if let Some(datagram) = self.outgoing_compacted_raw_packets.pop_front() {
@@ -858,6 +884,79 @@ impl DTLSConn {
             );
         }
         self.outgoing_compacted_raw_packets.pop_front()
+    }
+
+    /// Whether `quoted`, the beginning of a datagram as a transport report quotes it, is the
+    /// beginning of one of the datagrams this association sent last. `None` for a quote too
+    /// short to tell (less than a DTLS 1.2 record header).
+    pub fn sent_datagram_begins_with(&self, quoted: &[u8]) -> Option<bool> {
+        self.sent_datagrams.begins_with(quoted)
+    }
+
+    /// The transport reported that a datagram to the peer was too big for the path (an ICMP
+    /// Packet Too Big or Fragmentation Needed, or a send refused for its size), and that the
+    /// path carries datagrams of `max_datagram` bytes (UDP payload). RFC 6347 4.1.1.1 and RFC
+    /// 9147 section 4.4: "If there is a transport protocol indication [...], then the DTLS
+    /// record layer MUST inform the upper layer protocol of the error", and for the handshake
+    /// as an upper layer, "If the DTLS record layer informs the DTLS handshake layer that a
+    /// message is too big, it SHOULD immediately attempt to fragment it, using any existing
+    /// information about the PMTU."
+    ///
+    /// The handshake's records are cut for `max_datagram` from now on, and records are packed
+    /// into datagrams of at most that size. A flight waiting for its answer is sent again at
+    /// once, cut for the new size, at most once until its retransmission timer fires or a new
+    /// flight replaces it: a report is not authenticated, so a stream of them earns no more
+    /// than the timer would send. A report never raises the size (RFC 8201 section 4: "A node
+    /// MUST NOT increase its estimate of the Path MTU in response to the contents of a Packet
+    /// Too Big message"); one at or above the size in use changes nothing. The size never
+    /// goes below the backoff floor of 228 bytes. Returns whether the size went down.
+    pub fn datagram_too_big(&mut self, now: Instant, max_datagram: usize) -> Result<bool> {
+        let max_datagram = max_datagram.max(FALLBACK_HANDSHAKE_MTU);
+        let in_use = self
+            .datagram_limit
+            .unwrap_or(self.handshake_config.maximum_transmission_unit);
+        if max_datagram >= in_use {
+            return Ok(false);
+        }
+        self.datagram_limit = Some(max_datagram);
+        let cut_larger = self.handshake_mtu > max_datagram;
+        self.handshake_mtu = self.handshake_mtu.min(max_datagram);
+        self.state.clock = Some(now);
+        if let Some(v13) = &mut self.v13 {
+            v13.clock = self.state.clock;
+            v13.limit_datagrams(max_datagram);
+            v13.resend_flight_for_too_big()?;
+            self.drive_dtls13(now, false)?;
+            return Ok(true);
+        }
+        if cut_larger
+            && !self.resent_for_too_big
+            && self.retransmit
+            && self.current_handshake_state == HandshakeState::Waiting
+            && !self.is_handshake_completed()
+            && !self.failed
+        {
+            debug!(
+                "[handshake:{}] {}: a datagram was too big; sending the flight again in records for {} bytes",
+                srv_cli_str(self.is_client),
+                self.current_flight,
+                max_datagram
+            );
+            self.resent_for_too_big = true;
+            self.current_handshake_state = HandshakeState::Sending;
+            if let Err(err) = self.handshake_steps(now) {
+                self.fail();
+                return Err(err);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The largest datagram the association sends: the configured MTU, or the smaller size
+    /// a transport report gave (see [`Self::datagram_too_big`]).
+    pub fn max_datagram(&self) -> usize {
+        self.datagram_limit
+            .unwrap_or(self.handshake_config.maximum_transmission_unit)
     }
 
     // Write writes p to the DTLS connection
@@ -1969,13 +2068,56 @@ impl DTLSConn {
                     None,
                 );
             }
+            if h.epoch != 0 {
+                // Any other authenticated handshake record is the peer's doing (RFC 6347
+                // 4.2.7: a peer that keeps sending bad messages is given up on). Fragments of
+                // messages already received (part of its last flight again, however it is cut)
+                // are a retransmission and dropped; a new message has no place after the
+                // handshake: unexpected_message, and fragments that do not decode:
+                // decode_error (RFC 5246 7.2.2). DTLS 1.3 answers the same way.
+                let next = self.fragment_buffer.next_message_sequence();
+                return match handshake_fragment_sequences(&pkt[RECORD_LAYER_HEADER_SIZE..]) {
+                    Ok(sequences) if sequences.iter().all(|sequence| *sequence < next) => {
+                        (false, None, None)
+                    }
+                    Ok(_) => (
+                        false,
+                        Some(Alert {
+                            alert_level: AlertLevel::Fatal,
+                            alert_description: AlertDescription::UnexpectedMessage,
+                        }),
+                        Some(Error::ErrUnhandledContextType),
+                    ),
+                    Err(err) => (
+                        false,
+                        Some(Alert {
+                            alert_level: AlertLevel::Fatal,
+                            alert_description: AlertDescription::DecodeError,
+                        }),
+                        Some(err),
+                    ),
+                };
+            }
             return (false, None, None);
         }
 
         let is_handshake = match self.fragment_buffer.push(&pkt) {
             Ok(is_handshake) => is_handshake,
+            // Authenticated, handshake fragments that do not decode are the peer's error:
+            // decode_error (RFC 5246 7.2.2), as DTLS 1.3 answers. A full buffer is a bound of
+            // this side's, not something the peer did wrong, and stays a discard.
+            Err(err) if h.epoch != 0 && !matches!(err, Error::ErrFragmentBufferOverflow { .. }) => {
+                return (
+                    false,
+                    Some(Alert {
+                        alert_level: AlertLevel::Fatal,
+                        alert_description: AlertDescription::DecodeError,
+                    }),
+                    Some(err),
+                );
+            }
             Err(err) => {
-                // Decode error must be silently discarded
+                // Unauthenticated, a decode error must be silently discarded
                 // [RFC6347 Section-4.1.2.7]
                 debug!(
                     "{}: defragment failed: {}",
@@ -2052,7 +2194,20 @@ impl DTLSConn {
                             srv_cli_str(self.is_client),
                             err
                         );
-                        // A message that does not parse is forged or corrupt. Its sequence number
+                        // Authenticated, it is the peer's: decode_error (RFC 5246 7.2.2). Not
+                        // reached today: the only message taken protected is a Finished, whose
+                        // body is whatever bytes it holds.
+                        if epoch != 0 {
+                            return (
+                                true,
+                                Some(Alert {
+                                    alert_level: AlertLevel::Fatal,
+                                    alert_description: AlertDescription::DecodeError,
+                                }),
+                                Some(err),
+                            );
+                        }
+                        // In epoch 0 a message that does not parse is forged or corrupt. Its sequence number
                         // is handed out again, so the genuine message, when the peer retransmits
                         // it, is still taken instead of being dropped as already seen.
                         self.fragment_buffer.unpop();
@@ -2307,6 +2462,21 @@ fn split_bytes(bytes: &[u8], split_len: usize) -> Vec<Vec<u8>> {
     }
 
     splits
+}
+
+/// The message sequence numbers of the handshake fragments a record carries, one or more, each
+/// a header and its `fragment_length` bytes (RFC 6347 4.2.3); the error when they do not decode.
+fn handshake_fragment_sequences(mut payload: &[u8]) -> Result<Vec<u16>> {
+    let mut sequences = vec![];
+    while !payload.is_empty() {
+        let header = HandshakeHeader::unmarshal(&mut payload)?;
+        let Some(rest) = payload.get(header.fragment_length as usize..) else {
+            return Err(Error::ErrBufferTooSmall);
+        };
+        payload = rest;
+        sequences.push(header.message_sequence);
+    }
+    Ok(sequences)
 }
 
 /// The real content type of a DTLSInnerPlaintext (RFC 9146 section 4: the content, its type,

@@ -18,6 +18,20 @@ const METRIC_BLOCK_SIZE: usize = 2;
 /// arrivals, far more than one reporting interval holds at any rate this engine carries.
 pub const MAX_REPORTS_PER_CALL: usize = 8;
 
+/// How many packets each of `stream_count` report blocks may describe in a report of at most
+/// `max_size` bytes: the bytes left after the overheads, split evenly, so one busy stream
+/// cannot crowd out the rest.
+fn per_stream_share(max_size: usize, stream_count: usize) -> usize {
+    if stream_count == 0 {
+        return 0;
+    }
+    let budget = max_size
+        .saturating_sub(REPORT_OVERHEAD)
+        .saturating_sub(BLOCK_OVERHEAD * stream_count)
+        / METRIC_BLOCK_SIZE;
+    (budget / stream_count).min(MAX_REPORTS_PER_BLOCK)
+}
+
 /// Records packet arrivals per stream and builds feedback reports from them.
 #[derive(Debug, Default)]
 pub struct CcFeedbackRecorder {
@@ -41,6 +55,22 @@ impl CcFeedbackRecorder {
     /// Whether anything is waiting to be reported.
     pub fn is_empty(&self) -> bool {
         self.streams.values().all(StreamLog::is_empty)
+    }
+
+    /// Whether the next report of at most `max_size` bytes is full: a stream has as many
+    /// packets waiting as its share of that report holds, so one more would have to go in a
+    /// second feedback packet (RFC 8888 section 3.1).
+    ///
+    /// Packets that arrived count, not the sequence numbers they span: a peer that jumps its
+    /// sequence numbers would otherwise fill a report with every packet and force one report
+    /// per packet it sends.
+    pub(crate) fn fills_a_report(&self, max_size: usize) -> bool {
+        let share = per_stream_share(max_size, self.streams.len());
+        share > 0
+            && self
+                .streams
+                .values()
+                .any(|stream| stream.arrivals_waiting() >= share as u64)
     }
 
     /// Build one feedback report for what has not been reported yet, within `max_size` bytes.
@@ -116,12 +146,7 @@ impl CcFeedbackRecorder {
             return report;
         }
 
-        // Split the remaining bytes evenly, so one busy stream cannot crowd out the rest.
-        let budget = max_size
-            .saturating_sub(REPORT_OVERHEAD)
-            .saturating_sub(BLOCK_OVERHEAD * stream_count)
-            / METRIC_BLOCK_SIZE;
-        let per_stream = (budget / stream_count).min(MAX_REPORTS_PER_BLOCK);
+        let per_stream = per_stream_share(max_size, stream_count);
 
         for ssrc in ssrcs {
             let Some(stream) = self.streams.get_mut(&ssrc) else {
@@ -236,6 +261,36 @@ mod tests {
         );
         assert!(reports.iter().all(|report| report.sender_ssrc == 9));
         assert!(recorder.is_empty());
+    }
+
+    /// RFC 8888 section 3.1 (the interval keeps feedback inside the path MTU): the next report
+    /// is full once a stream has its share of it waiting, and not one packet before; with two
+    /// streams the share is what each block gets. A full report is built whole, unsplit.
+    #[test]
+    fn the_next_report_is_full_when_a_stream_has_its_share_waiting() {
+        let now = Instant::now();
+        let mut recorder = CcFeedbackRecorder::new();
+        assert!(!recorder.fills_a_report(40), "nothing waits");
+        // 12 report overhead + 8 block overhead leaves 20 bytes, i.e. 10 metric blocks.
+        for sequence_number in 0..9u16 {
+            recorder.add_packet(now, 1, sequence_number, Ecn::NotEct);
+        }
+        assert!(!recorder.fills_a_report(40), "9 of 10");
+        recorder.add_packet(now, 1, 9, Ecn::NotEct);
+        assert!(recorder.fills_a_report(40), "10 of 10");
+        let reports = recorder.build_reports(now, 0, 0, 40);
+        assert_eq!(1, reports.len(), "one report, not split");
+        assert_eq!(10, reports[0].report_blocks[0].metric_blocks.len());
+        assert!(!recorder.fills_a_report(40), "reported");
+
+        // A second stream: 12 + 8 * 2 = 28 overhead, 12 bytes left, 3 metric blocks each.
+        recorder.add_packet(now, 2, 0, Ecn::NotEct);
+        for sequence_number in 10..12u16 {
+            recorder.add_packet(now, 1, sequence_number, Ecn::NotEct);
+        }
+        assert!(!recorder.fills_a_report(40), "2 of 3");
+        recorder.add_packet(now, 1, 12, Ecn::NotEct);
+        assert!(recorder.fills_a_report(40), "3 of 3");
     }
 
     /// A report has to fit the path: one report never describes more than the budget holds.

@@ -37,8 +37,10 @@ use crate::send::{
     SendStats,
 };
 
-/// The largest RTP packet the sender writes, header included (the engine's default MTU leaves
-/// room for SRTP, the header extensions and an RTX header within 1280 octets of IPv6).
+/// The largest RTP packet the sender puts on the wire, header and the engine's header
+/// extensions included (it leaves room for SRTP within 1280 octets of IPv6). The pipeline's
+/// packets are made smaller by what the engine may add to them
+/// (`RTCRtpSender::max_packet_expansion`, RFC 7941 section 4.2.2, RFC 8852 section 3.3).
 pub const DEFAULT_RTP_MTU: usize = 1200;
 
 /// Where the RTP stream starts (RFC 3550 5.1: both random).
@@ -96,6 +98,10 @@ impl VideoSender {
         let payloader = s
             .payloader(&codec.rtp_codec)
             .map_err(|e| Error::Engine(e.to_string()))?;
+        // RFC 7941 section 4.2.2: the payload leaves room for the header extensions (and the
+        // RTX original sequence number) the engine adds, so the packet on the wire stays
+        // within DEFAULT_RTP_MTU.
+        let expansion = s.max_packet_expansion();
         let pipeline = SendPipeline::new(
             factory,
             payloader,
@@ -104,7 +110,7 @@ impl VideoSender {
                 payload_type: codec.payload_type,
                 first_sequence_number: start.first_sequence_number,
                 first_timestamp: start.first_timestamp,
-                mtu: DEFAULT_RTP_MTU,
+                mtu: DEFAULT_RTP_MTU.saturating_sub(expansion),
             },
             config,
         );
@@ -178,9 +184,19 @@ impl VideoSender {
 
     /// Encodes `picture` (captured at `capture`) and writes its packets to the sender.
     ///
+    /// The picture is encoded at most at the size the peer's `a=imageattr recv` lines permit
+    /// (`RTCRtpSender::send_resolution`: RFC 7742 section 6 "Senders SHOULD interpret and
+    /// honor this attribute by limiting the encoded resolution to the indicated maximum
+    /// size", RFC 9429 section 3.6.2), scaled down with its picture aspect ratio kept; the
+    /// pipeline's resolution steps start from that size
+    /// ([`SendPipeline::set_top_resolution`]). Without such a line the picture's own size.
+    ///
     /// # Errors
     ///
-    /// [`Error::Encode`] from the encoder; [`Error::Engine`] when the sender refuses a packet.
+    /// [`Error::Encode`] from the encoder; [`Error::Engine`] when the sender refuses a packet,
+    /// and when no `a=imageattr` set of the peer can be satisfied with this picture (below
+    /// every minimum, or non-square pixels only: RFC 9429 section 3.6.2, the encoding "MUST
+    /// NOT be transmitted"); nothing is encoded or sent then.
     pub fn send_frame(
         &mut self,
         pc: &mut RTCPeerConnection,
@@ -188,6 +204,14 @@ impl VideoSender {
         capture: Instant,
         picture: &I420<'_>,
     ) -> Result<FrameOutcome, Error> {
+        let size = (picture.width, picture.height);
+        let top = pc
+            .rtp_sender(self.sender)
+            .ok_or(Error::NoReceiver)?
+            .send_resolution(size.0, size.1)
+            .map_err(|e| Error::Engine(e.to_string()))?;
+        self.pipeline
+            .set_top_resolution((top != size).then_some(top));
         let outcome = self.pipeline.send_frame(now, capture, picture)?;
         if let FrameOutcome::Sent(frame) = &outcome {
             let mut s = pc.rtp_sender(self.sender).ok_or(Error::NoReceiver)?;

@@ -793,9 +793,12 @@ fn with_rtcp_session(registry: Registry, setting_engine: &SettingEngine) -> Regi
     if registry.holds(interceptor::Slot::Redundancy) {
         registry
     } else {
-        configuration::interceptor_registry::configure_audio_redundancy_with(
+        configuration::interceptor_registry::configure_audio_redundancy_with_builder(
             registry,
-            setting_engine.audio_redundancy,
+            interceptor::RedAudioBuilder::new()
+                .with_audio_redundancy(setting_engine.audio_redundancy)
+                .with_redundancy(setting_engine.audio_redundancy_depth)
+                .with_redundancy_on_loss(setting_engine.audio_redundancy_on_loss),
         )
     }
 }
@@ -1020,6 +1023,8 @@ impl RTCPeerConnection {
         // A FEC session with no media left to protect (RFC 5109 section 14.1) is offered
         // rejected.
         self.stop_fec_sessions_without_media()?;
+        // RFC 8108 6.2: a sender is not offered on a reporting SSRC that said BYE.
+        self.redraw_retired_reporting_ssrcs();
 
         // Staging, not restarting: the offer must advertise fresh ICE credentials, but JSEP
         // requires `createOffer` to be free of side effects, and inbound STUN is still being
@@ -1306,6 +1311,8 @@ impl RTCPeerConnection {
             return Err(Error::ErrIncorrectSignalingState);
         }
 
+        // RFC 8108 6.2: a sender is not answered on a reporting SSRC that said BYE.
+        self.redraw_retired_reporting_ssrcs();
         let mut connection_role = self.setting_engine.answering_dtls_role.to_connection_role();
         // RFC 5763 §5: "The answerer MUST use either a setup attribute value of setup:active or
         // setup:passive." `actpass` is an offer-only value, so an answering role of
@@ -3904,6 +3911,140 @@ impl RTCPeerConnection {
             .handle_transport_error(now, transport, error)
     }
 
+    /// Reports that a datagram the connection sent exceeded the path MTU: an ICMPv6 Packet
+    /// Too Big or ICMPv4 Fragmentation Needed came back for it, or the socket refused to send
+    /// it for its size (`EMSGSIZE`). RFC 6347 4.1.1.1 and RFC 9147 section 4.4: "If there is
+    /// a transport protocol indication [...], then the DTLS record layer MUST inform the
+    /// upper layer protocol of the error."
+    ///
+    /// - `transport`: the datagram's context as [`poll_write`](sansio::Protocol::poll_write)
+    ///   handed it out (its local address and destination). Only a report for the path a
+    ///   transport sends DTLS on now (its selected UDP pair) is taken; over TCP there is no
+    ///   PMTU limit (RFC 6347 4.1.1.1).
+    /// - `path_mtu`: the MTU the report gives, as an IP packet (the next-hop MTU of the ICMP
+    ///   message), or `None` when it gives none (a refused send, an ICMPv4 message of a router
+    ///   that does not fill it in). `None` is taken as the family's minimum, 576 or 1280.
+    /// - `quoted`: the beginning of the datagram as the ICMP message quotes it (its UDP
+    ///   payload, after the quoted IP and UDP headers), or the datagram the send refused.
+    ///
+    /// The guards, from the texts: a reported MTU below the family's minimum is ignored (RFC
+    /// 9147 section 4.4: "implementations SHOULD ignore any such messages that indicate PMTUs
+    /// below the IPv4 and IPv6 minimums of 576 and 1280 bytes"); a quote that is not the
+    /// beginning of one of the DTLS datagrams sent last makes the report ignored (RFC 8899
+    /// section 4.6.1, RFC 8201 section 4); a report never raises a size (RFC 8201 section 4,
+    /// RFC 8899 section 4.6.2). Taken, it reaches the DTLS handshake, which cuts its records
+    /// for the new size and sends a waiting flight again at once; SCTP, only when the quote
+    /// was checked (RFC 8899 section 6.2.3.4: SCTP cannot check one itself; section 4.6.2:
+    /// a validated report "MUST NOT be used directly to set the PLPMTU"); and the application,
+    /// as [`RTCPeerConnectionEvent::OnPathMtuExceeded`]. Returns whether it was taken.
+    ///
+    /// The headers taken off the MTU are the IP header, UDP's and, on a relayed local
+    /// candidate, TURN ChannelData's 4 bytes. A report for a relayed path is matched on the
+    /// path the connection sends on (local address and remote candidate), not on the TURN
+    /// server's address.
+    pub fn handle_datagram_too_big(
+        &mut self,
+        now: Instant,
+        transport: shared::TransportContext,
+        path_mtu: Option<u32>,
+        quoted: Option<&[u8]>,
+    ) -> bool {
+        use crate::peer_connection::transport::sctp::SctpPath;
+        let ipv6 = transport.peer_addr.is_ipv6();
+        let Some(path_mtu) = reported_path_mtu(ipv6, path_mtu) else {
+            return false;
+        };
+        if transport.transport_protocol != shared::TransportProtocol::UDP {
+            return false;
+        }
+        let data_transport = self.pipeline_context.transports.data_transport_id();
+        let mut taken = None;
+        for bundle in self.pipeline_context.transports.iter_mut() {
+            let agent = &bundle.ice_handler_context.ice_transport.agent;
+            let on_path = agent.media_path().is_some_and(|path| {
+                path.local_addr == transport.local_addr
+                    && path.peer_addr == transport.peer_addr
+                    && path.transport_protocol == shared::TransportProtocol::UDP
+            });
+            if !on_path {
+                continue;
+            }
+            let relayed = agent
+                .get_selected_candidate_pair()
+                .is_some_and(|(local, _)| {
+                    local.candidate_type() == ::ice::candidate::CandidateType::Relay
+                });
+            let below = if ipv6 { 40 } else { 20 } + 8 + if relayed { 4 } else { 0 };
+            let dtls = &mut bundle.dtls_handler_context;
+            let Some(endpoint) = dtls.dtls_transport.dtls_endpoint.as_mut() else {
+                return false;
+            };
+            let remote = shared::TransportContext::default().peer_addr;
+            let max_datagram = (path_mtu - below) as usize;
+            let report = match endpoint.datagram_too_big(now, remote, max_datagram, quoted) {
+                Ok(Some(report)) => report,
+                Ok(None) => return false,
+                Err(err) => {
+                    log::debug!("datagram too big: {err}");
+                    return false;
+                }
+            };
+            while let Some(transmit) = endpoint.poll_transmit() {
+                use crate::peer_connection::message::internal::{
+                    DTLSMessage, RTCMessageInternal, TaggedRTCMessageInternal,
+                };
+                dtls.write_outs.push_back(TaggedRTCMessageInternal {
+                    now: transmit.now,
+                    transport: transmit.transport,
+                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
+                });
+            }
+            let overhead = endpoint.record_overhead(remote);
+            // The path's estimate is what the reports gave, the smallest of them on this path.
+            // It is not the DTLS association's own datagram size (`report.max_datagram`): that
+            // is the configured MTU or less, which the handshake keeps to, while the records
+            // of application data (SCTP's packets) are as large as the upper layer makes them.
+            let path = (transport.local_addr, transport.peer_addr);
+            let path_mtu = match dtls.reported_path_mtu {
+                Some((local, peer, earlier)) if (local, peer) == path => earlier.min(path_mtu),
+                _ => path_mtu,
+            };
+            dtls.reported_path_mtu = Some((path.0, path.1, path_mtu));
+            taken = Some((
+                path_mtu,
+                bundle.id == data_transport,
+                report,
+                below,
+                relayed,
+                overhead,
+            ));
+            break;
+        }
+        let Some((path_mtu, carries_sctp, report, below, relayed, overhead)) = taken else {
+            return false;
+        };
+        let max_datagram = (path_mtu - below) as usize;
+        if carries_sctp && report.validated {
+            let ptb_size = SctpPath {
+                ipv6,
+                tcp: false,
+                relayed,
+                dtls_record_overhead: overhead.unwrap_or(SctpPath::DEFAULT_DTLS_RECORD_OVERHEAD),
+            }
+            .packet_budget_within(path_mtu);
+            self.get_sctp_handler().packet_too_big(ptb_size);
+        }
+        self.pipeline_context.event_outs.push_back(
+            event::RTCPeerConnectionEvent::OnPathMtuExceeded {
+                path_mtu,
+                max_datagram,
+                max_write: overhead.map(|overhead| max_datagram.saturating_sub(overhead)),
+                validated: report.validated,
+            },
+        );
+        true
+    }
+
     /// Adds a local ICE candidate to the peer connection.
     ///
     /// This has no W3C counterpart: a browser's ICE agent gathers its own candidates, but this
@@ -4828,8 +4969,10 @@ impl RTCPeerConnection {
 
     /// Removes the track of a sender (W3C `removeTrack`).
     ///
-    /// The sender's track becomes null and it stops sending (an RTCP BYE goes out for each of
-    /// its streams); the sender itself stays, with its parameters and streams, and still
+    /// The sender's track becomes null and it stops sending media; its streams stay
+    /// participants of the RTP session and go on reporting, with no RTCP BYE (RFC 8108
+    /// section 6.2: a BYE is final, and the SSRCs are kept for a track given again; the BYE
+    /// goes when the transceiver stops). The sender itself stays, with its parameters and streams, and still
     /// appears in [`get_senders`](Self::get_senders). The transceiver's direction loses
     /// "send" (sendrecv becomes recvonly, sendonly becomes inactive) and the
     /// negotiation-needed flag is updated. Nothing happens when the transceiver is stopping
@@ -4861,7 +5004,7 @@ impl RTCPeerConnection {
         if !sender.has_track() {
             return Ok(());
         }
-        sender.detach_track(&mut self.interceptor);
+        sender.detach_track();
 
         let has_recv = transceiver.direction().has_recv();
         transceiver.set_direction(RTCRtpTransceiverDirection::from_send_recv(false, has_recv));
@@ -7458,5 +7601,32 @@ a=rtcp-mux\r\n";
         let offer = pc.create_offer(None).unwrap();
         assert!(offer.sdp.contains("a=mid:m0\r\n"), "{}", offer.sdp);
         assert!(offer.sdp.contains("a=mid:m1\r\n"), "{}", offer.sdp);
+    }
+}
+
+/// The path MTU a datagram-too-big report gives, as `RTCPeerConnection::handle_datagram_too_big`
+/// takes it: `None` (ignored) below the family's minimum, RFC 9147 section 4.4:
+/// "implementations SHOULD ignore any such messages that indicate PMTUs below the IPv4 and IPv6
+/// minimums of 576 and 1280 bytes"; that minimum when the report gives no MTU.
+fn reported_path_mtu(ipv6: bool, path_mtu: Option<u32>) -> Option<u32> {
+    let minimum = if ipv6 { 1280 } else { 576 };
+    let path_mtu = path_mtu.unwrap_or(minimum);
+    (path_mtu >= minimum).then_some(path_mtu)
+}
+
+#[cfg(test)]
+mod datagram_too_big_test {
+    use super::reported_path_mtu;
+
+    /// RFC 9147 section 4.4: reports below 576 (IPv4) and 1280 (IPv6) are ignored; one
+    /// without an MTU stands for the family's minimum.
+    #[test]
+    fn a_reported_mtu_below_the_family_minimum_is_ignored() {
+        assert_eq!(reported_path_mtu(false, Some(575)), None);
+        assert_eq!(reported_path_mtu(false, Some(576)), Some(576));
+        assert_eq!(reported_path_mtu(true, Some(1279)), None);
+        assert_eq!(reported_path_mtu(true, Some(1280)), Some(1280));
+        assert_eq!(reported_path_mtu(false, None), Some(576));
+        assert_eq!(reported_path_mtu(true, None), Some(1280));
     }
 }

@@ -35,6 +35,7 @@ use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The RTCP feedback type a stream's negotiated `a=rtcp-xr` unilateral formats arrive under
@@ -56,6 +57,18 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(1);
 /// The Gmin of the VoIP Metrics burst model (RFC 3611 section 4.7.2 recommends 16).
 pub const DEFAULT_GMIN: u8 = 16;
 
+/// The largest size, in octets, of a Loss RLE, Duplicate RLE or Packet Receipt Times block
+/// when the stream's `xr-format` gives none, and the default of
+/// [`XrReportBuilder::with_max_block_size`]. RFC 3611 section 7: "applications SHOULD place
+/// an upper limit on the size of the XR report blocks they employ", and "the "thinning"
+/// techniques described in Section 4.1 permit the packet-by-packet report blocks to adhere
+/// to a predefined size limit". At 256 octets a stream's Loss RLE, Duplicate RLE and one
+/// Packet Receipt Times block, its Statistics Summary (40) and VoIP Metrics (36) blocks and a
+/// compound packet's report and SDES fit the RTCP session's default 1200-octet packet. Without
+/// it, a block could cover 65,533 sequence numbers (section 4.1): a Packet Receipt Times
+/// block of four octets each.
+pub const DEFAULT_MAX_BLOCK_SIZE: usize = 256;
+
 /// The largest sequence-number range one block reports on (RFC 3611 section 4.1: "MUST NOT
 /// report on a sequence number range of 65,534 or more").
 const MAX_RANGE: u64 = 65_533;
@@ -74,6 +87,94 @@ pub struct JitterBufferMetrics {
     pub maximum_ms: u16,
     /// Absolute maximum delay in milliseconds.
     pub absolute_maximum_ms: u16,
+}
+
+/// The call quality figures of the VoIP Metrics block (RFC 3611 section 4.7.5), which come
+/// from a call quality model of the decoded media (ITU-T G.107 / ETSI TS 101 329-5): the
+/// application's to compute, as the engine does not decode. Given to
+/// [`XrReportHandle::set_call_quality`]. `None`, or a value outside the field's range, is
+/// sent as 127, "unavailable" (section 4.7.5: other values "MUST not be sent").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallQuality {
+    /// The R factor of the segment carried over this RTP session, 0 to 100.
+    pub r_factor: Option<u8>,
+    /// The external R factor (a network segment beyond the RTP one), 0 to 100.
+    pub external_r_factor: Option<u8>,
+    /// MOS-LQ, listening quality without the effects of delay, MOS x 10: 10 to 50.
+    pub mos_lq: Option<u8>,
+    /// MOS-CQ, conversational quality with the effects of delay, MOS x 10: 10 to 50.
+    pub mos_cq: Option<u8>,
+}
+
+impl CallQuality {
+    /// The four octets as the block carries them: each value in its range, 127 otherwise.
+    fn octets(&self) -> (u8, u8, u8, u8) {
+        let unavailable = rtcp::extended_report::vm::VOIP_METRIC_UNAVAILABLE;
+        let r = |value: Option<u8>| value.filter(|v| *v <= 100).unwrap_or(unavailable);
+        let mos = |value: Option<u8>| {
+            value
+                .filter(|v| (10..=50).contains(v))
+                .unwrap_or(unavailable)
+        };
+        (
+            r(self.r_factor),
+            r(self.external_r_factor),
+            mos(self.mos_lq),
+            mos(self.mos_cq),
+        )
+    }
+}
+
+/// The application's way to give the XR generator what only it knows, while the connection
+/// runs: the call quality figures of each received stream's VoIP Metrics block (RFC 3611
+/// section 4.7.5). Built with [`XrReportBuilder::build_with_handle`]; clones share the state.
+///
+/// ```
+/// use rtci_interceptor::{CallQuality, Registry, Slot, XrReportBuilder, XrReportHandle};
+///
+/// let handle = XrReportHandle::new();
+/// let chain = Registry::new()
+///     .with(Slot::ExtendedReports, XrReportBuilder::new().build_with_handle(&handle))
+///     .build();
+/// // From the application's own call quality model of the stream it plays out:
+/// handle.set_call_quality(
+///     0x1234_5678,
+///     CallQuality { r_factor: Some(88), mos_lq: Some(41), mos_cq: Some(40), ..Default::default() },
+/// );
+/// # let _ = chain;
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct XrReportHandle {
+    call_quality: Arc<Mutex<HashMap<u32, CallQuality>>>,
+}
+
+impl XrReportHandle {
+    /// A handle with no interceptor yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The call quality figures for the remote stream `ssrc`, sent in its next VoIP Metrics
+    /// blocks until replaced or cleared.
+    pub fn set_call_quality(&self, ssrc: u32, quality: CallQuality) {
+        self.lock().insert(ssrc, quality);
+    }
+
+    /// Forgets the figures for `ssrc`: its blocks say "unavailable" again.
+    pub fn clear_call_quality(&self, ssrc: u32) {
+        self.lock().remove(&ssrc);
+    }
+
+    /// The figures last given for `ssrc`.
+    pub fn call_quality(&self, ssrc: u32) -> Option<CallQuality> {
+        self.lock().get(&ssrc).copied()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, CallQuality>> {
+        self.call_quality
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// What a stream's negotiated XR formats ask for.
@@ -172,6 +273,7 @@ pub struct XrReportBuilder {
     gmin: u8,
     jitter_buffer: JitterBufferMetrics,
     sender_ssrc: Option<u32>,
+    max_block_size: usize,
 }
 
 impl Default for XrReportBuilder {
@@ -182,6 +284,7 @@ impl Default for XrReportBuilder {
             gmin: DEFAULT_GMIN,
             jitter_buffer: JitterBufferMetrics::default(),
             sender_ssrc: None,
+            max_block_size: DEFAULT_MAX_BLOCK_SIZE,
         }
     }
 }
@@ -225,8 +328,23 @@ impl XrReportBuilder {
         self
     }
 
+    /// The largest size, in octets, of a Loss RLE, Duplicate RLE or Packet Receipt Times
+    /// block (RFC 3611 section 7); a smaller size a stream's `xr-format` gives wins. Thinning
+    /// (section 4.1) brings a block under it. [`DEFAULT_MAX_BLOCK_SIZE`] unless set; at least
+    /// the 16 octets of a block with one entry.
+    pub fn with_max_block_size(mut self, octets: usize) -> Self {
+        self.max_block_size = octets.max(16);
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> XrReportInterceptor {
+        self.build_with_handle(&XrReportHandle::new())
+    }
+
+    /// Build the interceptor, taking what the application gives through `handle` (the call
+    /// quality figures, RFC 3611 section 4.7.5).
+    pub fn build_with_handle(self, handle: &XrReportHandle) -> XrReportInterceptor {
         XrReportInterceptor {
             interval: self.interval,
             formats: self
@@ -234,6 +352,8 @@ impl XrReportBuilder {
                 .map(|f| XrFormats::parse(f.iter().map(String::as_str))),
             gmin: self.gmin,
             jitter_buffer: self.jitter_buffer,
+            max_block_size: self.max_block_size,
+            handle: handle.clone(),
             configured_ssrc: self.sender_ssrc,
             receiver_ssrc: random_ssrc(),
             local_ssrcs: vec![],
@@ -408,6 +528,8 @@ pub struct XrReportInterceptor {
     formats: Option<XrFormats>,
     gmin: u8,
     jitter_buffer: JitterBufferMetrics,
+    max_block_size: usize,
+    handle: XrReportHandle,
     configured_ssrc: Option<u32>,
     receiver_ssrc: u32,
     local_ssrcs: Vec<u32>,
@@ -438,6 +560,13 @@ impl XrReportInterceptor {
         let jitter_buffer = self.jitter_buffer;
         let round_trip = self.round_trip;
         let gmin = self.gmin;
+        let max_block_size = self.max_block_size;
+        let call_quality = self.handle.call_quality(ssrc).unwrap_or_default();
+        // RFC 3611 section 7: every per-packet block within a limit, the stream's own
+        // (section 5.1) when it is smaller.
+        let limit = |signalled: Option<usize>| -> usize {
+            signalled.map_or(max_block_size, |size| size.min(max_block_size))
+        };
         let Some(stream) = self.streams.get_mut(&ssrc) else {
             return vec![];
         };
@@ -469,12 +598,14 @@ impl XrReportInterceptor {
         }
 
         let mut blocks: Vec<Box<dyn rtcp::Packet>> = vec![];
-        if let Some(limit) = stream.formats.loss_rle {
+        if let Some(signalled) = stream.formats.loss_rle {
+            let limit = limit(signalled);
             blocks.push(Box::new(rle_block(true, ssrc, begin, end, limit, &|seq| {
                 stream.arrivals.contains_key(&seq)
             })));
         }
-        if let Some(limit) = stream.formats.duplicate_rle {
+        if let Some(signalled) = stream.formats.duplicate_rle {
+            let limit = limit(signalled);
             blocks.push(Box::new(rle_block(
                 false,
                 ssrc,
@@ -484,7 +615,8 @@ impl XrReportInterceptor {
                 &|seq| stream.arrivals.get(&seq).is_some_and(|a| a.copies > 1),
             )));
         }
-        if let Some(limit) = stream.formats.receipt_times {
+        if let Some(signalled) = stream.formats.receipt_times {
+            let limit = limit(signalled);
             // RFC 3611 4.3: "At least one packet MUST have been received for each sequence
             // number reported upon in this block": one block per run of received packets.
             let mut run: Vec<(u64, Instant)> = vec![];
@@ -559,6 +691,7 @@ impl XrReportInterceptor {
                 Some(true) => 3,
             };
             let jitter_buffer_rx_config = (jba << 4) | (jitter_buffer.rate & 0x0F);
+            let (rfactor, ext_rfactor, mos_lq, mos_cq) = call_quality.octets();
             blocks.push(Box::new(VoIPMetricsReportBlock {
                 ssrc,
                 loss_rate: rate(stream.lost_total, stream.expected_total),
@@ -586,7 +719,12 @@ impl XrReportInterceptor {
                 noise_level: RemoteStream::mean_level(stream.noise_levels),
                 // RFC 3611 4.7.5: R factor, external R factor, MOS-LQ and MOS-CQ come from a
                 // call quality model (ITU-T G.107) of the decoded media, which is the
-                // application's; they stay 127, "unavailable", as the section allows.
+                // application's: what it gave through the handle, 127 ("unavailable")
+                // where it gave nothing.
+                rfactor,
+                ext_rfactor,
+                mos_lq,
+                mos_cq,
                 ..Default::default()
             }));
         }
@@ -599,14 +737,14 @@ impl XrReportInterceptor {
     }
 }
 
-/// A Loss or Duplicate RLE block for `begin..end`, thinned until it fits `limit` octets when
-/// one was signalled (RFC 3611 5.1: "the largest size the whole report block SHOULD have").
+/// A Loss or Duplicate RLE block for `begin..end`, thinned until it fits `limit` octets (RFC
+/// 3611 5.1: "the largest size the whole report block SHOULD have"; section 7).
 fn rle_block(
     is_loss_rle: bool,
     ssrc: u32,
     begin: u64,
     end: u64,
-    limit: Option<usize>,
+    limit: usize,
     flag: &dyn Fn(u64) -> bool,
 ) -> RLEReportBlock {
     let mut t = 0u8;
@@ -614,7 +752,7 @@ fn rle_block(
         let flags: Vec<bool> = reported(begin, end, t).into_iter().map(flag).collect();
         let block =
             RLEReportBlock::from_flags(is_loss_rle, ssrc, begin as u16, end as u16, t, &flags);
-        if limit.is_none_or(|limit| block.marshal_size() <= limit) || t == 15 {
+        if block.marshal_size() <= limit || t == 15 {
             return block;
         }
         t += 1;
@@ -634,7 +772,7 @@ fn receipt_times_block(
     stream: &RemoteStream,
     ssrc: u32,
     run: &[(u64, Instant)],
-    limit: Option<usize>,
+    limit: usize,
 ) -> PacketReceiptTimesReportBlock {
     let begin = run[0].0;
     let end = run[run.len() - 1].0 + 1;
@@ -653,7 +791,7 @@ fn receipt_times_block(
             end_seq: end as u16,
             receipt_time,
         };
-        if limit.is_none_or(|limit| block.marshal_size() <= limit) || t == 15 {
+        if block.marshal_size() <= limit || t == 15 {
             return block;
         }
         t += 1;

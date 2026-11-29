@@ -379,6 +379,25 @@ impl RTCRtpTransceiver<'_> {
         self.peer_connection.rtp_transceivers[self.id].remote_packet_time()
     }
 
+    /// The maximum video frame rate the remote description states for this transceiver's
+    /// media section (`a=framerate`, RFC 8866 section 6.13: "a recommendation for the encoding
+    /// of video data"), in frames per second. `None` before a remote description states one.
+    /// It is reported, not applied: an application that honours it caps its encoder, or the
+    /// sender's encodings with
+    /// [`RTCRtpEncodingParameters::max_framerate`](crate::rtp_transceiver::rtp_sender::RTCRtpEncodingParameters::max_framerate).
+    pub fn remote_framerate(&self) -> Option<f64> {
+        self.peer_connection.rtp_transceivers[self.id].remote_framerate()
+    }
+
+    /// The tags of the `a=content` attribute the remote description states for this
+    /// transceiver's media section (RFC 4796 section 5), in order, such as `["slides"]` or
+    /// `["main"]`: what the remote side's stream shows. Any token is reported; RFC 4796 says a
+    /// tag the application does not know is ignored. `None` before a remote description
+    /// states one.
+    pub fn remote_content(&self) -> Option<&[String]> {
+        self.peer_connection.rtp_transceivers[self.id].remote_content()
+    }
+
     /// Whether the last answer negotiated reduced-size RTCP for this transceiver's media
     /// section (`a=rtcp-rsize` in the offer and in the answer, RFC 5506 section 5).
     pub fn rtcp_reduced_size(&self) -> bool {

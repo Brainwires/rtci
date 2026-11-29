@@ -735,3 +735,64 @@ fn a_small_buffer_read_in_parts_announces_its_window_as_soon_as_it_is_read() -> 
     assert!(took < Duration::from_secs(4), "{took:?}");
     Ok(())
 }
+
+/// A reader that drains slowly is never stalled by the RFC 9260 6.2 drop (new DATA above the
+/// largest TSN once a_rwnd 0 was advertised, silly window avoidance included): 120 messages
+/// of 1000 bytes into an 8 KiB buffer, read whole one every 20 ms. The window is advertised
+/// closed with space left again and again (precondition); each read that reopens it is
+/// announced at once (6.2) and the sender goes on. All arrive, in order, within a bound in
+/// virtual time (2.4 s of reading; a stall fails the bound instead of hanging).
+#[test]
+fn a_slow_reader_gets_every_message_through_a_window_closed_with_space_left() -> Result<()> {
+    const COUNT: u32 = 120;
+    const SIZE: usize = 1000;
+    let mut link = Link::new(
+        sender(64 * 1024, false),
+        receiver(8192, 64 * 1024, false),
+        5,
+    );
+    link.server.auto_read = false;
+    link.connect();
+    let start = link.now;
+    let ppi = PayloadProtocolIdentifier::Binary;
+    let mut stream = link.client.conn().open_stream(1, ppi)?;
+    for id in 0..COUNT {
+        stream.write_sctp(start, &message(id, SIZE), ppi)?;
+    }
+    let deadline = start + Duration::from_secs(60);
+    let mut read = 0u32;
+    let mut closed_with_space_left = false;
+    while read < COUNT {
+        assert!(
+            link.now < deadline,
+            "stalled: {read} of {COUNT} read after {:?}",
+            link.now - start
+        );
+        let until = link.now + Duration::from_millis(20);
+        link.run_until(until, |l| {
+            let conn = l.server.conn();
+            closed_with_space_left |=
+                conn.last_advertised_window == 0 && conn.get_my_receiver_window_credit() > 0;
+            false
+        });
+        link.now = link.now.max(until);
+        let conn = link.server.conn();
+        if let Ok(mut stream) = conn.stream(1)
+            && let Some(chunks) = stream.read_sctp()?
+        {
+            let mut buf = vec![0u8; chunks.len()];
+            let n = chunks.read(&mut buf)?;
+            assert_eq!(
+                &buf[..n],
+                &message(read, SIZE)[..],
+                "message {read} in order"
+            );
+            read += 1;
+        }
+    }
+    assert!(
+        closed_with_space_left,
+        "precondition: the window was advertised closed with space left"
+    );
+    Ok(())
+}

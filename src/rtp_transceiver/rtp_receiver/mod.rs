@@ -701,6 +701,48 @@ impl RTCRtpReceiver<'_> {
         ))
     }
 
+    /// The orientation of a received video frame: the Coordination of Video Orientation
+    /// element (`urn:3gpp:video-orientation`, 3GPP TS 26.114 section 7.4.5) of `packets`, the
+    /// RTP packets `poll_read` delivered for the frame (or a single packet). RFC 7742 section
+    /// 4: "All implementations SHOULD support interpretation of the R0 and R1 bits and MAY
+    /// support the other CVO bits"; all of them are read (camera, flip, rotation).
+    ///
+    /// The element of the last packet that carries one (TS 26.114 puts it in the frame's last
+    /// packet, the one with the marker bit). `None` when no packet carries it, when the
+    /// receiver does not read the extension (RFC 8834 section 10: only an extension the
+    /// section negotiated for receiving is read), and for an audio receiver. A frame without
+    /// the element does not change the orientation: the renderer keeps the one it last
+    /// applied. The engine does not render: turning the picture by
+    /// [`VideoOrientationExtension::rotation`](rtp::extension::video_orientation_extension::VideoOrientationExtension::rotation)
+    /// (and mirroring it when `flip`) is the application's.
+    ///
+    /// Not a W3C method: a fork addition (the sending side is
+    /// [`RTCRtpSender::write_rtp_with_video_orientation`](crate::rtp_transceiver::rtp_sender::RTCRtpSender::write_rtp_with_video_orientation)).
+    pub fn video_orientation(
+        &self,
+        packets: &[rtp::Packet],
+    ) -> Option<rtp::extension::video_orientation_extension::VideoOrientationExtension> {
+        use shared::marshal::Unmarshal;
+        let receiver = self.receiver();
+        if receiver.kind() != RtpCodecKind::Video
+            || !receiver.reads_header_extension(::sdp::extmap::VIDEO_ORIENTATION_URI)
+        {
+            return None;
+        }
+        let id = self
+            .peer_connection
+            .media_engine
+            .receive_header_extension_id(::sdp::extmap::VIDEO_ORIENTATION_URI);
+        let id = u8::try_from(id).ok().filter(|id| *id != 0)?;
+        packets.iter().rev().find_map(|p| {
+            let payload = p.header.get_extension(id)?;
+            rtp::extension::video_orientation_extension::VideoOrientationExtension::unmarshal(
+                &mut payload.as_ref(),
+            )
+            .ok()
+        })
+    }
+
     /// webrtc-encoded-transform 6.5 "send request key frame" (`sendKeyFrameRequest()` of a
     /// receiver's transform): sends a Full Intra Request (RFC 5104 4.3.1) for the streams
     /// this receiver receives.

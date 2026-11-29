@@ -824,6 +824,18 @@ governed_behaviours! {
         read: |s: &SettingEngine| s.sctp_handshake_timers_back_off_rto,
     },
     {
+        id: "sctp.zero-window-renege",
+        setting: "SettingEngineBuilder::with_sctp_zero_window_renege",
+        clause: "RFC 9260 6.2 (SHOULD)",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc net/dcsctp/socket/dcsctp_socket.cc::DcSctpSocket::HandleDataCommon @ a222406d: above the reassembly queue's watermark only a chunk that advances the cumulative TSN (`will_increase_cum_ack_tsn`) is taken, and nothing held is dropped for it; a full queue with no message ready ends the association. dcSCTP never reneges, and its sender never sends again a chunk a Gap Ack Block acknowledged (net/dcsctp/tx/outstanding_data.cc: `NackItem` returns for `is_acked()`, `NackAll` skips them), so a reliable channel from Chromium to a receiver that reneges stops at the dropped chunk",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_sctp_zero_window_renege(v),
+        read: |s: &SettingEngine| s.sctp_zero_window_renege,
+    },
+    {
         id: "datachannel.send-before-ack",
         setting: "SettingEngineBuilder::with_data_channel_send_before_ack",
         clause: "RFC 8832 6 (MAY), W3C webrtc-pc 6.2 send()",
@@ -1016,7 +1028,7 @@ governed_behaviours! {
         chrome: false => "false",
         strict_rfc: false => "false",
         performance: true => "true",
-        performance_note: "RFC 3550 6.2: RTCP, feedback included, is 5% of the session bandwidth; the regular interval computed with what the congestion control feedback (sent and received, last 2 s) leaves is applied as a T_rr_interval (RFC 4585 3.5.3: suppression only), at most 5 s (RFC 4585 5). Measured with the next three rows, 30 s, a=rtcp-rsize: 24 kbit/s audio (38.5 kbit/s on the wire) RTCP 12.15% -> 4.49% of the media, without rsize 14.34% -> 6.06% (the minimal compound around each feedback packet is larger than the cadence counts); 100 kbit/s audio and video (203 kbit/s on the wire) 5.96% -> 2.75%. Cost: at 24 kbit/s one regular report every 5 s (report blocks 1.9/s -> 0.2/s, longest gap 657 ms -> 5.2 s); the circuit breaker's RTCP timeout (3 Td, Td at most 5 s) still holds. With RED on audio by default (RFC 2198, train 11) the 24 kbit/s call is 64.5 kbit/s on the wire: 7.46% -> 3.57%. The 5% is an average (RFC 3550 6.3.1 randomises each interval over [0.5, 1.5] and divides by e - 3/2 so that the long-run mean is the budget): over 10 s at 24 kbit/s (one to three regular reports) 200 seed pairs gave mean 4.74%, max 5.16%, 1% of draws above 5%; over 25 s mean 4.71%, max 4.89%; over 55 s max 4.83% (tests/rtcp_rate_trace_rtc2rtc.rs rtcp_share_over_seed_pairs, run 46064872094). Checked as the mean of 16 seeded draws and per draw on 25 s (the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average)",
+        performance_note: "RFC 3550 6.2: RTCP, feedback included, is 5% of the session bandwidth; the regular interval computed with what the congestion control feedback (sent and received, last 2 s) leaves is applied as a T_rr_interval (RFC 4585 3.5.3: suppression only), at most 5 s (RFC 4585 5). Measured with the next three rows, 30 s, a=rtcp-rsize: 24 kbit/s audio (38.5 kbit/s on the wire) RTCP 12.15% -> 4.49% of the media, without rsize 14.34% -> 6.06% (the minimal compound around each feedback packet is larger than the cadence counts); 100 kbit/s audio and video (203 kbit/s on the wire) 5.96% -> 2.75%. Cost: at 24 kbit/s one regular report every 5 s (report blocks 1.9/s -> 0.2/s, longest gap 657 ms -> 5.2 s); the circuit breaker's RTCP timeout (3 Td, Td at most 5 s) still holds. With RED on audio by default (RFC 2198, train 11) the 24 kbit/s call is 64.5 kbit/s on the wire: 7.46% -> 3.57%. The 5% is an average (RFC 3550 6.3.1 randomises each interval over [0.5, 1.5] and divides by e - 3/2 so that the long-run mean is the budget): over 10 s at 24 kbit/s (one to three regular reports) 200 seed pairs gave mean 4.74%, max 5.16%, 1% of draws above 5%; over 25 s mean 4.71%, max 4.89%; over 55 s max 4.83% (tests/rtcp_rate_trace_rtc2rtc.rs rtcp_share_over_seed_pairs, run 46064872094). Checked as the mean of 16 seeded draws on 10 s and of 4 on 25 s (the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average). Since rtp-12 (no MID after the first report: 4 octets fewer a packet) the 24 kbit/s call's RTCP sits at its floors (feedback every 500 ms, regular reports 5 s apart, about 222 octets/s) and the 25 s draws average 4.96%, one at 5.04% (run 46234749663)",
         chrome_source: "libwebrtc modules/remote_bitrate_estimator/transport_sequence_number_feedback_generator.cc::OnSendBandwidthEstimateChanged @ a222406d: transport feedback is sized to 5% of the send estimate on its own, and rtcp_sender.cc::RTCPSender::ComputeTimeUntilNextReport spaces the reports by their fixed interval whatever the feedback takes",
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.rtcp_congestion_feedback_in_budget = v,
@@ -1147,6 +1159,18 @@ governed_behaviours! {
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.ulpfec_zero_mutable_extensions = v,
         read: |o: &DefaultInterceptorOptions| o.ulpfec_zero_mutable_extensions,
+    },
+    {
+        id: "fec.latency-budget",
+        setting: "DefaultInterceptorOptions::fec_latency_budget",
+        clause: "RFC 8854 8 (SHOULD; the budget is the application's)",
+        rfc: Some(Duration::from_millis(150)) => "Some(150ms)",
+        chrome: Some(Duration::from_millis(20)) => "Some(20ms)",
+        strict_rfc: Some(Duration::from_millis(150)) => "Some(150ms)",
+        chrome_source: "libwebrtc modules/video_coding/fec_controller_default.cc::FecControllerDefault::SetProtectionMethod @ a222406d (lines 170-181): FEC and NACK both on is kNackFec, whose VCMNackFecMethod::ProtectionFactor (media_opt_util.cc lines 121-122) sets the delta-frame FEC rate to zero while the round trip is under kLowRttNackMs, 20 ms (media_opt_util.h line 46, fetched from webrtc.googlesource.com at that revision), and keeps it above. Not modelled: key frames keep their FEC there, and libwebrtc needs NACK only where the engine's rule needs RTX too. The Rfc value, 150 ms when the application names no budget, is ITU-T G.114's one-way delay acceptable to most interactive applications",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.fec_latency_budget = v,
+        read: |o: &DefaultInterceptorOptions| o.fec_latency_budget,
     },
     {
         id: "fec.video-flexfec",
@@ -1477,6 +1501,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "off: RFC 9429 5.2.2 (every gathered candidate), as Chromium; RFC 8839 4.4.1.2.2 says the opposite",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_answer_destination_from_remote_candidates",
+        class: NotGovernedClass::Same,
+        note: "off: a received a=remote-candidates is parsed and its values ignored (RFC 9429 5.8), the answer names this side's selected pair; RFC 8839 4.4.2 says the opposite. libwebrtc does not parse the attribute (api/webrtc_sdp.cc @ a222406d has no remote-candidates line) and Firefox parses it without using it (dom/media/webrtc/sdp SdpAttribute kRemoteCandidatesAttribute, nothing in jsep/). Two lite agents take the named pair in every profile (RFC 8445 8.2, RFC 8839 4.4.2.2)",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_dtls_new_association_without_ice_restart",
         class: NotGovernedClass::Same,
         note: "off (RFC 9429 5.8.3, 5.11); Chromium never asks for a new association",
@@ -1485,6 +1514,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_unnegotiated_header_extensions",
         class: NotGovernedClass::Same,
         note: "off: only negotiated ids are sent (RFC 8285 4.1.2), as libwebrtc",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_sdes_header_extensions_on_every_packet",
+        class: NotGovernedClass::Same,
+        note: "off: MID / RID until the peer's report acknowledges them (RFC 7941 4.2.3, 4.2.4), as libwebrtc (always_send_mid_and_rid false, modules/rtp_rtcp/source/rtp_sender.cc AttachMidAndRid @ a222406d; it stops at the first report naming the SSRC, the engine at one covering the first packet with the current values)",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_unnegotiated_rtcp_feedback",
@@ -1881,6 +1915,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "tuning with NO specification behind it, off in every profile (opt-in): this endpoint's own SSRCs schedule their regular reports with at most 5% of a session in which every endpoint sends at this endpoint's congestion-controlled rate (5% x send rate x members / local SSRCs), so the endpoint behind a link that collapsed one way stops spending the other direction's share on it; the intervals calculated for the peer are untouched. RFC 3550 6.2 sizes the RTCP bandwidth from the session bandwidth and 6.3.1 shares it equally among the members, whatever each direction carries; RFC 4585 4.3 leaves an asymmetric link to the application's b=RS / b=RR. Not a Performance value: that profile's T_rr_interval of 1 s already takes regular RTCP to about 22 kbit/s on such a link, and measured beside it the option adds nothing (CHANGELOG, docs/capacity-instrument.md). libwebrtc computes no RTCP bandwidth (modules/rtp_rtcp/source/rtcp_sender.cc::RTCPSender::ComputeTimeUntilNextReport @ a222406d: a fixed report interval, 1 s video, 5 s audio), so there is no share to follow",
     },
     NotGoverned {
+        setting: "DefaultInterceptorOptions::rtcp_report_aggregation_limit",
+        class: NotGovernedClass::Input,
+        note: "RFC 8108 5.3.1: whether peers that predate RFC 8108 are a concern is the application's knowledge of its deployment (\"If compatibility with non-updated endpoints is a concern, the number of reports from different SSRCs aggregated into a single compound RTCP packet SHOULD either be limited to two reports or aggregation ought not be used at all\"); `None` (every SSRC whose report fits the MTU, RFC 8108 5.3) in every profile, `Some(2)` or `Some(1)` when the application has such peers. libwebrtc aggregates nothing: each RtpRtcp module's RTCPSender writes its compound packets from its own SSRC alone (modules/rtp_rtcp/source/rtcp_sender.cc::BuildSR / BuildRR, SetSenderSsrc(ssrc_), branch m137_release of the webrtc-sdk mirror), so a Chrome peer reads either form",
+    },
+    NotGoverned {
         setting: "DefaultInterceptorOptions::circuit_breaker_automatic_restart",
         class: NotGovernedClass::EngineOnly,
         note: "RFC 8083 4.5: a ceased flow is restarted by the breaker on the receiver's reports that the cause has gone, on in every profile that has a breaker (cb.enabled); off leaves every restart to the application. libwebrtc has no circuit breaker",
@@ -1904,6 +1943,16 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_audio_redundancy",
         class: NotGovernedClass::Same,
         note: "WhenPreferred in every profile: a local audio stream is sent in RED (RFC 2198) only when the remote description lists RED ahead of the primary (RFC 3264 5.1, 6.1). libwebrtc the same: media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d (lines 1507-1641) looks for RED only among the codecs before the send codec (lines 1610-1622: \"RED codec needs to be negotiated before the actual codec they reference\", for (i = 0; i < send_codec_position; ++i))",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_audio_redundancy_depth",
+        class: NotGovernedClass::Same,
+        note: "one earlier packet per RED packet in every profile, as libwebrtc sends Opus RED: modules/audio_coding/codecs/red/audio_encoder_copy_red.cc @ a222406d (lines 46-61: kRedNumberOfRedundantEncodings 1, unless the WebRTC-Audio-Red-For-Opus field trial names 0 to 9)",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
+        class: NotGovernedClass::EngineOnly,
+        note: "RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), off in every profile: libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), and the default waits for a measurement under congestion (RFC 8854 section 8: redundancy against congestion loss \"may actually make the situation worse\")",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_own_payload_types_in_answers",

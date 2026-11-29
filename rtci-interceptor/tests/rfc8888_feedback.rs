@@ -731,3 +731,154 @@ fn a_retransmission_is_reported_under_the_rtx_ssrc_and_sequence_number() {
         "11 stays lost on the media stream; the RTX stream's 900 arrived"
     );
 }
+
+/// RFC 8888 section 3.1: "The RTCP reporting interval SHOULD be chosen such that feedback
+/// packets are sent often enough that they are small enough to fit within the path MTU." A
+/// burst of 2000 packets of one stream, one every 10 us (100 ms interval, 1200-octet reports:
+/// one holds 590 packets), is reported each time a report fills, at the arrival that fills it,
+/// whole, and the rest at the interval after the last of those; not as four reports split at
+/// the interval. Every packet is reported once.
+#[test]
+fn a_report_is_sent_early_when_waiting_would_exceed_the_path_mtu() {
+    let mut harness = Harness::new();
+    harness.bind(SSRC);
+    let mut sent: Vec<(Duration, usize, usize)> = Vec::new();
+    let drain = |harness: &mut Harness, at: Duration, sent: &mut Vec<(Duration, usize, usize)>| {
+        for report in harness.drain_reports() {
+            sent.push((
+                at,
+                report.report_blocks[0].metric_blocks.len(),
+                report.marshal_size(),
+            ));
+        }
+    };
+    for n in 0..2000u16 {
+        let at = Duration::from_micros(10 * u64::from(n));
+        harness.arrive(at, SSRC, n);
+        if harness.next_timeout().is_some_and(|due| due <= at) {
+            harness.tick(at);
+            drain(&mut harness, at, &mut sent);
+        }
+    }
+    let due = harness.next_timeout().expect("armed");
+    harness.tick(due);
+    drain(&mut harness, due, &mut sent);
+
+    // Precondition: a report of 590 packets is exactly the 1200-octet budget (12 + 8 + 2 * 590).
+    let us = Duration::from_micros;
+    assert_eq!(
+        vec![
+            (us(5_890), 590, 1200),
+            (us(11_790), 590, 1200),
+            (us(17_690), 590, 1200),
+            (us(117_690), 230, 480),
+        ],
+        sent,
+        "(sent at, packets, octets): each report leaves when it is full, none split"
+    );
+}
+
+/// The most reports one build sends (the recorder's `MAX_REPORTS_PER_CALL`).
+const MAX_REPORTS_PER_BUILD: usize = 8;
+
+/// Feed `arrivals` (at, sequence number) to a harness bound to `SSRC`, building whatever falls
+/// due on the way and once more at the next deadline after the last arrival; returns (built at,
+/// octets) for every report.
+fn reports_for(arrivals: impl IntoIterator<Item = (Duration, u16)>) -> Vec<(Duration, usize)> {
+    let mut harness = Harness::new();
+    harness.bind(SSRC);
+    let mut sent = Vec::new();
+    let mut last = Duration::ZERO;
+    for (at, sequence_number) in arrivals {
+        harness.arrive(at, SSRC, sequence_number);
+        last = at;
+        if harness.next_timeout().is_some_and(|due| due <= at) {
+            harness.tick(at);
+            for report in harness.drain_reports() {
+                sent.push((at, report.marshal_size()));
+            }
+        }
+    }
+    let due = harness.next_timeout().expect("armed").max(last);
+    harness.tick(due);
+    for report in harness.drain_reports() {
+        sent.push((due, report.marshal_size()));
+    }
+    sent
+}
+
+/// A peer that jumps its sequence number by 16000 with every packet stretches the sequence
+/// span a report must cover by 16000 per packet. The early report of RFC 8888 section 3.1 (a
+/// report that would not fit is sent at once) counts packets that arrived, not that span, so
+/// 200 such packets over 200 ms get the interval's reports (at most eight 1200-octet reports
+/// per build, the cap that already holds) and not one burst per packet received.
+#[test]
+fn a_peer_jumping_its_sequence_numbers_cannot_force_a_report_per_packet() {
+    let sent = reports_for((0..200u32).map(|n| {
+        (
+            Duration::from_millis(u64::from(n)),
+            (n * 16_000 % 65_536) as u16,
+        )
+    }));
+    assert!(!sent.is_empty(), "precondition: the stream is reported on");
+    let builds: std::collections::BTreeSet<Duration> = sent.iter().map(|(at, _)| *at).collect();
+    let octets: usize = sent.iter().map(|(_, octets)| octets).sum();
+    assert!(
+        builds.iter().all(|at| at.as_millis() % 100 == 0),
+        "only the interval builds reports: {builds:?}"
+    );
+    assert!(
+        sent.len() <= 3 * MAX_REPORTS_PER_BUILD && octets <= 3 * MAX_REPORTS_PER_BUILD * 1200,
+        "{} reports, {octets} octets for 200 packets",
+        sent.len()
+    );
+}
+
+/// One forward jump of 16000 sequence numbers in an otherwise ordinary stream: no report is
+/// sent before the interval, and the interval's build stays within the per-build cap rather
+/// than a burst of some 27 back-to-back reports.
+#[test]
+fn a_single_sequence_number_jump_does_not_send_a_burst_of_early_reports() {
+    let arrivals = (0..11u16)
+        .chain(16_010..16_021u16)
+        .enumerate()
+        .map(|(n, sequence_number)| (ms(n as u64), sequence_number));
+    let sent = reports_for(arrivals);
+    assert!(!sent.is_empty(), "precondition: the stream is reported on");
+    assert!(
+        sent.iter().all(|(at, _)| *at == INTERVAL),
+        "every report at the interval: {sent:?}"
+    );
+    assert!(
+        sent.len() <= MAX_REPORTS_PER_BUILD,
+        "{} reports",
+        sent.len()
+    );
+}
+
+/// RFC 8888 section 3.1's early report has a floor: however fast the reports fill (here 20000
+/// packets one microsecond apart, a 1200-octet report filling every 590 us), reports built
+/// before the interval are at least 5 ms apart.
+#[test]
+fn early_reports_are_at_least_five_milliseconds_apart() {
+    let sent = reports_for((0..20_000u16).map(|n| (Duration::from_micros(u64::from(n)), n)));
+    let early: Vec<Duration> = sent
+        .iter()
+        .map(|(at, _)| *at)
+        .filter(|at| *at < INTERVAL)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert!(
+        early.len() >= 3,
+        "precondition: reports are sent early: {early:?}"
+    );
+    for pair in early.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= ms(5),
+            "early builds at {:?} and {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+}

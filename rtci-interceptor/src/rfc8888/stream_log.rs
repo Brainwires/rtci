@@ -57,6 +57,13 @@ pub(crate) struct StreamLog {
     /// Where each past report ended (exclusive) and when it was built, oldest first: what
     /// moves `floor` once the reordering window has passed.
     reported: VecDeque<(Instant, u64)>,
+    /// The end (exclusive) of the furthest report so far: arrivals at or above it are new to
+    /// the sender.
+    reported_high: u64,
+    /// How many packets in `log` are at or above `reported_high`: packets that arrived and no
+    /// report has described yet. What makes the next report full, rather than the sequence
+    /// span, which a peer can stretch at will by jumping its sequence numbers.
+    arrivals_waiting: u64,
     initialised: bool,
     log: HashMap<u64, PacketReport>,
 }
@@ -70,6 +77,8 @@ impl StreamLog {
             highest_received: 0,
             floor: 0,
             reported: VecDeque::new(),
+            reported_high: 0,
+            arrivals_waiting: 0,
             initialised: false,
             log: HashMap::new(),
         }
@@ -105,6 +114,9 @@ impl StreamLog {
             Entry::Vacant(slot) => {
                 slot.insert(PacketReport { arrival, ecn });
                 self.next_to_report = self.next_to_report.min(extended);
+                if extended >= self.reported_high {
+                    self.arrivals_waiting += 1;
+                }
             }
         }
         self.highest_received = self.highest_received.max(extended);
@@ -187,11 +199,28 @@ impl StreamLog {
 
         self.next_to_report = end;
         self.reported.push_back((reference, end));
+        self.reported_high = self.reported_high.max(end);
+        let reported_high = self.reported_high;
+        self.arrivals_waiting = self
+            .log
+            .keys()
+            .filter(|&&sequence_number| sequence_number >= reported_high)
+            .count() as u64;
 
         CcFeedbackReportBlock {
             media_ssrc: self.ssrc,
             begin_sequence: begin as u16,
             metric_blocks,
+        }
+    }
+
+    /// How many packets arrived that no report has described yet: received packets, not the
+    /// sequence span they cover (a late arrival a report already passed is not counted again).
+    pub(crate) fn arrivals_waiting(&self) -> u64 {
+        if self.is_empty() {
+            0
+        } else {
+            self.arrivals_waiting
         }
     }
 

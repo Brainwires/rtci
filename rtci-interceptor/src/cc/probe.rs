@@ -25,7 +25,10 @@
 //!   it on the read leg, the pacer releases the next packets at its rate and marks them
 //!   ([`ProbePacket`]), and the NACK responder fills the cluster with padding-only packets on
 //!   the RTX stream when the application's own media is not enough: they carry no media, so a
-//!   receiver never has a packet twice.
+//!   receiver never has a packet twice. With an RFC 8627 FlexFEC encoder in the chain the
+//!   encoder fills it with repair packets instead (RFC 8854 section 8: "FEC data SHOULD be used
+//!   as the additional data"; `FlexFecSendBuilder::with_probe_fill`), and the responder pads
+//!   what they leave unfilled.
 //! - [`probe_estimate`] turns the receiver's reports on a cluster into a bit rate.
 //!
 //! In a chain without a pacer nothing releases a cluster at its rate. The NACK responder's
@@ -155,6 +158,44 @@ impl ProbeRequest {
         TaggedPacket {
             now,
             transport: TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![]))
+                .with(Attribute::Custom(Arc::new(self))),
+        }
+    }
+}
+
+/// Said by a FEC encoder that fills probe clusters with repair packets of `ssrc`'s stream
+/// (RFC 8854 section 8: "when probing bandwidth ... FEC data SHOULD be used as the additional
+/// data"), on the first packet of the stream it passes: the NACK responder, which the
+/// [`ProbeRequest`] reaches first, then leaves a cluster the pacer sends while that stream
+/// sends to the encoder, which fills it as the request goes on to it, and pads what the
+/// encoder's repair packets leave ([`FecProbeFilled`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FecProbeFiller {
+    /// The protected stream.
+    pub(crate) ssrc: u32,
+}
+
+/// Said by a FEC encoder after it filled a probe cluster ([`FecProbeFiller`]): how many octets
+/// of repair packets it made for it, on an empty RTCP packet written wire-ward after them
+/// ([`FecProbeFilled::into_packet`]). The NACK responder, which left the cluster to the encoder,
+/// pads what the repair packets did not fill (RFC 8854 section 8: FEC is the additional data
+/// where it can be; the encoder makes at most one repair packet per source packet it still
+/// holds, and with a layered codec those are only the newest base-layer frame's few).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FecProbeFilled {
+    /// The cluster ([`ProbeRequest::cluster`]).
+    pub(crate) cluster: u32,
+    /// The repair packets made for it, octets on the wire.
+    pub(crate) octets: usize,
+}
+
+impl FecProbeFilled {
+    /// The packet that carries this wire-ward from where it is written at `now`.
+    pub(crate) fn into_packet(self, now: Instant, transport: TransportContext) -> TaggedPacket {
+        TaggedPacket {
+            now,
+            transport,
             message: AttributedPacket::new(Packet::Rtcp(vec![]))
                 .with(Attribute::Custom(Arc::new(self))),
         }

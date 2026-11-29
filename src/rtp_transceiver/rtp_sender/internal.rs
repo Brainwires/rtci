@@ -675,13 +675,18 @@ impl RTCRtpSenderInternal {
     }
 
     /// W3C `removeTrack` / `replaceTrack(null)`: `[[SenderTrack]]` becomes null and the sender
-    /// stops sending (an RTCP BYE goes out for each stream it sent, as the streams are
-    /// unbound). The encodings, their SSRCs, the msid and the associated streams stay.
-    pub(crate) fn detach_track(&mut self, interceptor: &mut dyn Interceptor) {
+    /// stops sending media. The encodings, their SSRCs, the msid and the associated streams
+    /// stay, and so do the streams' bindings: each SSRC stays a participant of the RTP session
+    /// and goes on reporting, and no BYE is sent. RFC 8108 section 6.2: "Temporary suspension
+    /// of media transmission using a particular RTP stream (SSRC) needs to maintain that SSRC
+    /// as an active participant, by continuing RTCP transmission for it", and a BYE is final
+    /// ("If an endpoint needs to restart an RTP stream after sending an RTCP BYE for its SSRC,
+    /// it needs to generate a new SSRC value for that stream"), while a track given again
+    /// (`replaceTrack`) is sent with the SSRCs the encodings keep (W3C webrtc-pc 5.2). The
+    /// BYE goes when the sender stops ([`Self::stop`]).
+    pub(crate) fn detach_track(&mut self) {
         self.attached_track = None;
         self.track_removed = true;
-        self.unbind_local_streams(interceptor);
-        self.sent = false;
         self.sync_tracks();
     }
 
@@ -1291,6 +1296,42 @@ impl RTCRtpSenderInternal {
         primary
     }
 
+    /// Whether an encoding sends from `ssrc` (its media, RTX or FEC flow).
+    pub(crate) fn holds_ssrc(&self, ssrc: SSRC) -> bool {
+        self.send_encodings.iter().any(|encoding| {
+            let coding = &encoding.rtp_coding_parameters;
+            coding.ssrc == Some(ssrc)
+                || coding.rtx.as_ref().is_some_and(|rtx| rtx.ssrc == ssrc)
+                || coding.fec.as_ref().is_some_and(|fec| fec.ssrc == ssrc)
+        })
+    }
+
+    /// Gives the encoding flow that has `old` the SSRC `new` before anything was sent or
+    /// described with it (no `previous-ssrc`, unlike [`Self::replace_ssrc`]). Whether one had
+    /// `old`.
+    pub(crate) fn redraw_ssrc(&mut self, old: SSRC, new: SSRC) -> bool {
+        let mut found = false;
+        for encoding in &mut self.send_encodings {
+            let coding = &mut encoding.rtp_coding_parameters;
+            let slots = [
+                coding.ssrc.as_mut(),
+                coding.rtx.as_mut().map(|rtx| &mut rtx.ssrc),
+                coding.fec.as_mut().map(|fec| &mut fec.ssrc),
+            ];
+            for slot in slots.into_iter().flatten() {
+                if *slot == old {
+                    *slot = new;
+                    found = true;
+                }
+            }
+        }
+        if found {
+            self.last_returned_parameters = None;
+            self.sync_tracks();
+        }
+        found
+    }
+
     /// The SSRCs `ssrc` replaced after collisions (`replace_ssrc`), oldest first.
     pub(crate) fn previous_ssrcs(&self, ssrc: SSRC) -> &[SSRC] {
         self.previous_ssrcs
@@ -1497,6 +1538,15 @@ impl RTCRtpSenderInternal {
         media_engine: &MediaEngine,
         interceptor: &mut dyn Interceptor,
     ) -> bool {
+        // A sender whose track was removed keeps its streams as they were bound (see
+        // `detach_track`): what changed is bound when it has a track again. An SSRC its
+        // encodings no longer have (an SSRC collision moved it) is not kept: RFC 3550 8.2, the
+        // old SSRC says BYE, so its stream is unbound (the RTCP session sends the BYE and stops
+        // reporting from it). A stream that lost only its RTX or FEC SSRC stays bound, without
+        // that flow.
+        if self.track_removed {
+            return self.unbind_replaced_ssrcs(interceptor);
+        }
         let infos = self.local_stream_infos(media_engine);
         if infos == self.bound_streams {
             return false;
@@ -1523,6 +1573,35 @@ impl RTCRtpSenderInternal {
         self.bound_streams = infos;
         self.bound_fec_session_streams = fec;
         true
+    }
+
+    /// For a sender without a track: unbinds each bound stream with an SSRC the encodings no
+    /// longer hold, binding it again without the lost RTX / FEC flow when its media SSRC is
+    /// still held. Whether anything changed.
+    fn unbind_replaced_ssrcs(&mut self, interceptor: &mut dyn Interceptor) -> bool {
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(self.bound_streams.len());
+        for info in std::mem::take(&mut self.bound_streams) {
+            let held = |ssrc: &SSRC| self.holds_ssrc(*ssrc);
+            if held(&info.ssrc)
+                && info.ssrc_rtx.as_ref().is_none_or(held)
+                && info.ssrc_fec.as_ref().is_none_or(held)
+            {
+                kept.push(info);
+                continue;
+            }
+            changed = true;
+            interceptor.unbind_local_stream(&info);
+            if held(&info.ssrc) {
+                let mut info = info;
+                info.ssrc_rtx = info.ssrc_rtx.filter(held);
+                info.ssrc_fec = info.ssrc_fec.filter(held);
+                interceptor.bind_local_stream(&info);
+                kept.push(info);
+            }
+        }
+        self.bound_streams = kept;
+        changed
     }
 
     /// The SSRCs a renegotiation must replace because the codec its stream is sent with now

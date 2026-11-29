@@ -1869,6 +1869,112 @@ fn after_a_closed_window_is_advertised_new_data_above_the_largest_tsn_is_dropped
     Ok(())
 }
 
+/// RFC 9260 6.2, "When the receiver's advertised window is 0, the receiver MUST drop any new
+/// incoming DATA chunk with a TSN larger than the largest TSN received so far", where the
+/// window advertised is 0 by silly window avoidance with space left: three 1 KiB chunks in a
+/// 4 KiB buffer leave 1 KiB free, less than a full chunk (1388 bytes), so a_rwnd is 0. A new
+/// chunk above the largest TSN that would still fit is dropped and left out of the SACK; one
+/// that fills the gap below it is taken.
+#[test]
+fn after_silly_window_avoidance_advertised_a_closed_window_new_data_above_the_largest_tsn_is_dropped()
+-> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    // `first + 2` is missing: a gap below the largest TSN.
+    for offset in [0u32, 1, 3] {
+        a.handle_data(&ordered_fragment(
+            first.wrapping_add(offset),
+            offset == 0,
+            false,
+        ))?;
+    }
+    assert_eq!(a.bytes_in_reassembly_queues(), 3 * FULL_BUFFER_CHUNK);
+    let free = a.get_my_receiver_window_credit() as usize;
+    assert!(
+        free >= FULL_BUFFER_CHUNK,
+        "the next chunk fits: {free} bytes free"
+    );
+    let sack = a.create_selective_ack_chunk();
+    assert_eq!(
+        sack.advertised_receiver_window_credit, 0,
+        "silly window avoidance closes the window"
+    );
+
+    a.immediate_ack_triggered = false;
+    a.handle_data(&ordered_fragment(first.wrapping_add(4), false, false))?;
+    assert_eq!(
+        a.bytes_in_reassembly_queues(),
+        3 * FULL_BUFFER_CHUNK,
+        "dropped: above the largest TSN"
+    );
+    assert!(a.immediate_ack_triggered, "a SACK at once");
+    let sack = a.create_selective_ack_chunk();
+    assert_eq!(sack.cumulative_tsn_ack, first.wrapping_add(1));
+    let blocks: Vec<(u16, u16)> = sack
+        .gap_ack_blocks
+        .iter()
+        .map(|block| (block.start, block.end))
+        .collect();
+    assert_eq!(blocks, vec![(2, 2)], "only what was accepted");
+
+    a.handle_data(&ordered_fragment(first.wrapping_add(2), false, false))?;
+    assert_eq!(
+        a.peer_last_tsn,
+        first.wrapping_add(3),
+        "the gap filler is taken"
+    );
+    Ok(())
+}
+
+/// RFC 9260 6.2: the window advertised as closed stays closed until it has space to reopen.
+/// Once the application has read enough, the SACK that announces the window is due at once
+/// ("When the window opens up, an SCTP receiver SHOULD send additional SACK chunks"), and a
+/// chunk that arrives before that SACK is built is taken, not dropped.
+#[test]
+fn a_chunk_that_arrives_once_the_window_has_reopened_is_taken_before_the_window_update()
+-> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    let whole = |tsn: u32| {
+        let mut c = ordered_fragment(tsn, true, true);
+        c.unordered = true;
+        c
+    };
+    for offset in 0..3u32 {
+        a.handle_data(&whole(first.wrapping_add(offset)))?;
+    }
+    assert_eq!(
+        a.create_selective_ack_chunk()
+            .advertised_receiver_window_credit,
+        0
+    );
+    assert!(
+        a.get_my_receiver_window_credit() > 0,
+        "closed with space left"
+    );
+
+    // Above the largest TSN while the window is closed: dropped.
+    a.handle_data(&whole(first.wrapping_add(3)))?;
+    assert_eq!(
+        a.bytes_in_reassembly_queues(),
+        3 * FULL_BUFFER_CHUNK,
+        "dropped"
+    );
+
+    // The application reads one message: the window reopens and its SACK is due.
+    assert!(a.stream(0)?.read_sctp()?.is_some());
+    assert!(a.advertised_window() > 0, "space to reopen");
+    assert_eq!(a.last_advertised_window, 0, "not announced yet");
+    a.handle_data(&whole(first.wrapping_add(3)))?;
+    assert_eq!(
+        a.bytes_in_reassembly_queues(),
+        3 * FULL_BUFFER_CHUNK,
+        "taken before the window update"
+    );
+    assert_eq!(a.peer_last_tsn, first.wrapping_add(3));
+    Ok(())
+}
+
 #[path = "message_selection_test.rs"]
 mod message_selection_test;
 
@@ -2309,6 +2415,9 @@ mod undelivered_test;
 
 #[path = "zero_window_progress_test.rs"]
 mod zero_window_progress_test;
+
+#[path = "zero_window_renege_test.rs"]
+mod zero_window_renege_test;
 
 #[path = "reset_reuse_test.rs"]
 mod reset_reuse_test;

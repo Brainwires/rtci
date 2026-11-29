@@ -11,7 +11,7 @@
 
 use rtci_interceptor::{
     Attribute, AttributedPacket, CircuitBreakerNotice, CircuitBreakerReason, Interceptor,
-    LocalKeyFrameRequest, MinimumTarget, PacerBuilder, PacerDiscard, PacerPause,
+    LocalKeyFrameRequest, MinimumTarget, PacerBuilder, PacerDiscard, PacerPause, PacerPriorities,
     PacerQueueOverflow as QueueOverflow, Packet, Registry, RetransmissionsLeft, Slot, StreamInfo,
     TaggedPacket,
 };
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 struct Released {
     sequence_number: u16,
     at: Duration,
+    ssrc: u32,
 }
 
 struct Marker {
@@ -58,6 +59,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Marker {
             self.released.lock().unwrap().push(Released {
                 sequence_number: rtp.header.sequence_number,
                 at: msg.now.saturating_duration_since(self.epoch),
+                ssrc: rtp.header.ssrc,
             });
         }
         self.write_queue.push_back(msg);
@@ -520,6 +522,156 @@ fn retransmissions_of_a_stream_leave_oldest_packet_first() {
     harness.advance_to(ms(200));
     let order: Vec<u16> = harness.schedule().iter().map(|(seq, _)| *seq).collect();
     assert_eq!(vec![1, 500, 10, 20, 30, 501, 65_535, 0, 2], order);
+}
+
+// ---------------------------------------------------------------------------------------
+// The share by priority (RFC 8835 section 4.1)
+// ---------------------------------------------------------------------------------------
+
+/// How many of the packets released were of each of the streams `ssrcs`.
+fn released_by_stream(harness: &Harness, ssrcs: &[u32]) -> Vec<usize> {
+    let released = harness.released();
+    ssrcs
+        .iter()
+        .map(|ssrc| released.iter().filter(|r| r.ssrc == *ssrc).count())
+        .collect()
+}
+
+/// The sequence numbers released of the stream `ssrc`, in the order they left.
+fn released_of(harness: &Harness, ssrc: u32) -> Vec<u16> {
+    harness
+        .released()
+        .iter()
+        .filter(|r| r.ssrc == ssrc)
+        .map(|r| r.sequence_number)
+        .collect()
+}
+
+/// Writes `count` full-sized packets of the stream `ssrc` at 0 ms, sequence numbers from
+/// `first`, a frame each.
+fn write_stream(harness: &mut Harness, ssrc: u32, first: u16, count: u16) {
+    for n in 0..count {
+        let sequence_number = first + n;
+        harness.send_of(ms(0), ssrc, sequence_number, u32::from(n) * 3000);
+    }
+    harness.drain();
+}
+
+/// Tells the pacer the streams' weights, as the peer connection does.
+fn give_priorities(harness: &mut Harness, weights: Vec<(u32, f64)>) {
+    harness
+        .chain
+        .handle_write(PacerPriorities::new(weights).into_packet(harness.epoch))
+        .expect("handle_write");
+    harness.drain();
+}
+
+/// RFC 8835 section 4.1: with packets of several streams waiting, "each stream at each level
+/// of priority is being given approximately twice the transmission capacity (measured in
+/// payload bytes) of the level below". A high-priority stream (weight 8, SSRC 10) and a
+/// low-priority one (weight 2, SSRC 20), a hundred full-sized packets each written at 0 ms,
+/// all of the low one's first. The low one's first packet leaves at once (nothing waits, the
+/// budget covers it); of the 49 the clock lets out by 490 ms (one per 10 ms at 1.2 Mbit/s) the
+/// share gives the low stream one and then the high stream four, over and over: 10 and 39,
+/// so 11 and 39 of the 50 (4 : 1 within one packet). Each stream leaves in the order written.
+/// A single queue in the order written would have sent 50 of the low stream and none of the
+/// high.
+#[test]
+fn waiting_streams_share_the_rate_by_priority() {
+    let mut harness = Harness::new();
+    give_priorities(&mut harness, vec![(10, 8.0), (20, 2.0)]);
+    write_stream(&mut harness, 20, 0, 100);
+    write_stream(&mut harness, 10, 0, 100);
+    harness.advance_to(ms(495));
+    let counts = released_by_stream(&harness, &[10, 20]);
+    assert_eq!(50, harness.released().len(), "one packet per 10 ms");
+    assert_eq!(vec![39, 11], counts, "high 4 : low 1");
+    for ssrc in [10, 20] {
+        let order = released_of(&harness, ssrc);
+        assert!(
+            order.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+            "{ssrc} in the order written: {order:?}"
+        );
+    }
+}
+
+/// Streams of one priority share equally whatever order they were written in: without a
+/// [`PacerPriorities`] every stream weighs as `low`. Two streams of a hundred packets each, all
+/// of one (SSRC 20) written before the other's (SSRC 10): 20's first leaves at once, then the
+/// two take turns, 20 first (the older on a tie): 26 and 24 of the first 50. A single queue in
+/// the order written would send 50 of the first and none of the second.
+#[test]
+fn waiting_streams_of_one_priority_share_equally() {
+    let mut harness = Harness::new();
+    write_stream(&mut harness, 20, 0, 100);
+    write_stream(&mut harness, 10, 0, 100);
+    harness.advance_to(ms(495));
+    assert_eq!(50, harness.released().len(), "one packet per 10 ms");
+    assert_eq!(vec![24, 26], released_by_stream(&harness, &[10, 20]));
+}
+
+/// A stream's retransmissions keep their place ahead of new media (libwebrtc's order), and
+/// their payload is charged to the stream's share: the repairs of a low-priority stream change
+/// which packet goes first, not what each stream gets. The streams of
+/// `waiting_streams_share_the_rate_by_priority` (high 10, low 20), and ten retransmissions
+/// under the low stream's SSRC written at 0 ms after them. The low stream's first packet leaves
+/// at once; the ten repairs leave next (10 to 100 ms), charged to the low stream (ten packets
+/// of payload at weight 2, as much share as forty of the high stream's); the high stream then
+/// has the next 39. Low 11 (1 + 10 repairs), high 39: 4 : 1 again. Were the repairs not
+/// charged, the low stream would have had 19 and the high 31.
+#[test]
+fn a_streams_retransmissions_are_charged_to_its_share() {
+    let mut harness = Harness::new();
+    give_priorities(&mut harness, vec![(10, 8.0), (20, 2.0)]);
+    write_stream(&mut harness, 20, 0, 100);
+    write_stream(&mut harness, 10, 0, 100);
+    for n in 0..10u16 {
+        harness.send_retransmission_of(ms(0), 20, 1000 + n);
+    }
+    harness.advance_to(ms(495));
+    assert_eq!(50, harness.released().len(), "one packet per 10 ms");
+    let first: Vec<(u32, u16)> = harness
+        .released()
+        .iter()
+        .take(11)
+        .map(|r| (r.ssrc, r.sequence_number))
+        .collect();
+    let mut expected = vec![(20, 0)];
+    expected.extend((1000..1010).map(|seq| (20, seq)));
+    assert_eq!(expected, first, "the repairs leave ahead of new media");
+    assert_eq!(vec![39, 11], released_by_stream(&harness, &[10, 20]));
+}
+
+/// A bound stream's FEC stream is one flow with the stream it protects: stream 1 (FEC stream
+/// 11) writes 50 packets and 50 of FEC, interleaved, and stream 2 a hundred, all at 0 ms, both
+/// at the default priority. Stream 1's first packet leaves at once; then stream 1 with its FEC
+/// and stream 2 take turns, stream 1's flow first (the older): 26 of the 50 for stream 1 and
+/// its FEC together, 24 for stream 2. Were the FEC stream a flow of its own, stream 1 and its
+/// FEC would have two shares to stream 2's one (34 and 16).
+#[test]
+fn a_bound_streams_fec_is_one_flow_with_it() {
+    let mut harness = Harness::new();
+    harness.chain.bind_local_stream(&StreamInfo {
+        ssrc: 1,
+        ssrc_fec: Some(11),
+        mime_type: "video/VP8".to_owned(),
+        clock_rate: 90_000,
+        ..Default::default()
+    });
+    for n in 0..50u16 {
+        harness.send_of(ms(0), 1, n, u32::from(n) * 3000);
+        harness.send_of(ms(0), 11, 1000 + n, u32::from(n) * 3000);
+    }
+    harness.drain();
+    write_stream(&mut harness, 2, 2000, 100);
+    harness.advance_to(ms(495));
+    assert_eq!(50, harness.released().len(), "one packet per 10 ms");
+    let counts = released_by_stream(&harness, &[1, 11, 2]);
+    assert_eq!(
+        (26, 24),
+        (counts[0] + counts[1], counts[2]),
+        "stream 1 with its FEC, stream 2: {counts:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1664,32 +1816,45 @@ fn a_flow_the_circuit_breaker_ceased_is_not_charged_to_the_budget() {
         harness.chain.handle_read(msg).expect("handle_read");
         while harness.chain.poll_read().is_some() {}
     };
-    let media_left_at = |ceased: bool| {
+    // The schedule of ten full packets of the flow (120 000 bits: 100 ms of the 1.2 Mb/s
+    // budget) and then stream 1's packet, all written at 0 ms.
+    let schedule = |ceased: bool| {
         let mut harness = Harness::new();
         if ceased {
             notice(&mut harness, Some(CircuitBreakerReason::MediaTimeout));
         }
-        // Ten full packets of the flow, 120 000 bits: 100 ms of the 1.2 Mb/s budget.
         for sequence_number in 100..110 {
             harness.send_of(ms(0), 7, sequence_number, 0);
         }
         harness.send(ms(0), 1);
         harness.advance_to(ms(300));
-        harness
-            .schedule()
-            .into_iter()
+        harness.schedule()
+    };
+    let media_left_at = |schedule: &[(u16, Duration)]| {
+        schedule
+            .iter()
             .find(|(sequence_number, _)| *sequence_number == 1)
-            .map(|(_, at)| at)
+            .map(|(_, at)| *at)
             .expect("the media packet left")
     };
-    assert!(
-        media_left_at(false) >= ms(80),
-        "behind ten packets of a flow that sends: {:?}",
-        media_left_at(false)
+    // A flow that sends is charged: its first packet spends the budget at once, the two
+    // streams then take turns (RFC 8835 section 4.1, one priority), so stream 1's packet
+    // leaves second in line, at 20 ms, and the eleven packets take 100 ms of budget.
+    let sending = schedule(false);
+    assert_eq!(11, sending.len(), "{sending:?}");
+    assert_eq!(ms(20), media_left_at(&sending), "{sending:?}");
+    assert_eq!(
+        Some(ms(100)),
+        sending.iter().map(|(_, at)| *at).max(),
+        "every packet of a flow that sends is metered: {sending:?}"
     );
-    assert_eq!(ms(0), media_left_at(true), "the ceased flow costs nothing");
+    assert_eq!(
+        ms(0),
+        media_left_at(&schedule(true)),
+        "the ceased flow costs nothing"
+    );
 
-    // Restarted: metered again.
+    // Restarted: metered again, the schedule of a flow that sends.
     let mut harness = Harness::new();
     notice(&mut harness, Some(CircuitBreakerReason::MediaTimeout));
     notice(&mut harness, None);
@@ -1698,10 +1863,9 @@ fn a_flow_the_circuit_breaker_ceased_is_not_charged_to_the_budget() {
     }
     harness.send(ms(0), 1);
     harness.advance_to(ms(300));
-    let (_, at) = harness
-        .schedule()
-        .into_iter()
-        .find(|(sequence_number, _)| *sequence_number == 1)
-        .expect("the media packet left");
-    assert!(at >= ms(80), "{at:?}");
+    assert_eq!(
+        sending,
+        harness.schedule(),
+        "metered again after the restart"
+    );
 }

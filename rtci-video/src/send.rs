@@ -358,6 +358,7 @@ pub struct SendPipeline {
     last_key_frame: Option<Instant>,
     last_request_served: Option<Instant>,
     source: Option<(u32, u32)>,
+    top_resolution: Option<(u32, u32)>,
     resolutions: Vec<(u32, u32)>,
     framerates: Vec<f64>,
     path: Vec<Step>,
@@ -395,6 +396,7 @@ impl SendPipeline {
             last_key_frame: None,
             last_request_served: None,
             source: None,
+            top_resolution: None,
             resolutions: Vec::new(),
             framerates: Vec::new(),
             path: Vec::new(),
@@ -429,6 +431,18 @@ impl SendPipeline {
     /// Whether the next picture encoded will be a key frame.
     pub fn key_frame_pending(&self) -> bool {
         self.key_pending
+    }
+
+    /// The resolution the highest step encodes the pictures at, in place of their own size:
+    /// the size a receiver permits for them. `engine::VideoSender` (feature `engine`) sets it
+    /// before each picture from the engine's `RTCRtpSender::send_resolution`, the
+    /// peer's `a=imageattr` (RFC 7742 section 6: "Senders SHOULD interpret and honor this
+    /// attribute by limiting the encoded resolution to the indicated maximum size"; RFC 9429
+    /// section 3.6.2). The lower steps are worked out from it and every picture is scaled to
+    /// its step, as for a source of that size. `None` (the default): the pictures' own size.
+    /// A size larger than the pictures upscales them: give at most the pictures' size.
+    pub fn set_top_resolution(&mut self, top: Option<(u32, u32)>) {
+        self.top_resolution = top;
     }
 
     /// The resolution and frame rate of the current degradation step, once a picture has
@@ -513,8 +527,11 @@ impl SendPipeline {
     ) -> Result<FrameOutcome, EncodeError> {
         self.account(now);
         self.stats.frames_captured += 1;
-        if self.source != Some((picture.width, picture.height)) {
-            self.set_source(now, picture.width, picture.height);
+        let top = self
+            .top_resolution
+            .unwrap_or((picture.width, picture.height));
+        if self.source != Some(top) {
+            self.set_source(now, top.0, top.1);
         }
         if self.paused {
             self.stats.frames_dropped_paused += 1;

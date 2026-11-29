@@ -18,7 +18,7 @@
 //! video.update_stats(&mut pc, now);               // getStats()
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use rtci::media_stream::MediaStreamTrackId;
@@ -27,8 +27,10 @@ use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndicatio
 use rtci::rtp::codec::dependency_descriptor::{
     DEPENDENCY_DESCRIPTOR_URI, DependencyDescriptorReader,
 };
+use rtci::rtp::extension::video_orientation_extension::VideoOrientationExtension;
 use rtci::rtp_transceiver::RTCRtpReceiverId;
 use rtci::statistics::DecoderStatsUpdate;
+use shared::marshal::Unmarshal;
 
 use crate::frame::{Codec, VideoPacket};
 use crate::keyframe::KeyFrameReason;
@@ -39,6 +41,10 @@ pub use crate::engine_send::{DEFAULT_RTP_MTU, RtpStart, VideoSender};
 
 /// The playout-delay extension's URI (a webrtc.org experiment, no RFC).
 pub const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+
+/// How many frames' orientations a stream remembers (see [`VideoReceiver::video_orientation`]):
+/// more than a jitter buffer holds at any frame rate WebRTC uses.
+const MAX_ORIENTATIONS: usize = 512;
 
 /// Errors of the glue.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +65,9 @@ struct Stream {
     descriptors: DependencyDescriptorReader,
     /// The NACK horizon last given to the engine.
     horizon_sent: Option<u16>,
+    /// The Coordination of Video Orientation element of the latest frames that carried one,
+    /// by RTP timestamp, oldest first.
+    orientations: VecDeque<(u32, VideoOrientationExtension)>,
 }
 
 /// The receive pipelines of one video `RTCRtpReceiver`: one per SSRC it receives.
@@ -70,6 +79,7 @@ pub struct VideoReceiver {
     pli: bool,
     dd_id: Option<u8>,
     playout_delay_id: Option<u8>,
+    video_orientation_id: Option<u8>,
     streams: HashMap<u32, Stream>,
     plis_sent: u32,
     rtt: Option<Duration>,
@@ -115,6 +125,7 @@ impl VideoReceiver {
             pli,
             dd_id: ext(DEPENDENCY_DESCRIPTOR_URI),
             playout_delay_id: ext(PLAYOUT_DELAY_URI),
+            video_orientation_id: ext(rtci::rtp::extension::VIDEO_ORIENTATION_URI),
             streams: HashMap::new(),
             config,
             plis_sent: 0,
@@ -161,8 +172,28 @@ impl VideoReceiver {
                 pipeline,
                 descriptors: DependencyDescriptorReader::new(),
                 horizon_sent: None,
+                orientations: VecDeque::new(),
             }
         });
+        if let Some(orientation) = self
+            .video_orientation_id
+            .and_then(|id| h.get_extension(id))
+            .and_then(|b| VideoOrientationExtension::unmarshal(&mut b.as_ref()).ok())
+        {
+            // One entry per frame: the frame's last element counts.
+            if let Some(i) = stream
+                .orientations
+                .iter()
+                .rposition(|(ts, _)| *ts == h.timestamp)
+            {
+                stream.orientations[i].1 = orientation;
+            } else {
+                if stream.orientations.len() == MAX_ORIENTATIONS {
+                    stream.orientations.pop_front();
+                }
+                stream.orientations.push_back((h.timestamp, orientation));
+            }
+        }
         let mut dependency_descriptor = None;
         if let Some(id) = self.dd_id
             && let Some(bytes) = h.get_extension(id)
@@ -196,6 +227,30 @@ impl VideoReceiver {
             playout_delay_ms,
             retransmitted: false,
         });
+    }
+
+    /// The orientation of the frame of `ssrc` with the RTP timestamp `rtp_timestamp` (a
+    /// [`DecodeRequest`]'s `frame.frame.rtp_timestamp`): the Coordination of Video Orientation
+    /// element (`urn:3gpp:video-orientation`, 3GPP TS 26.114 section 7.4.5) its packets
+    /// carried, when the receiver negotiated the extension. RFC 7742 section 4: "All
+    /// implementations SHOULD support interpretation of the R0 and R1 bits and MAY support the
+    /// other CVO bits"; all of them are read (camera, flip, rotation).
+    ///
+    /// `None` when the frame carried none (or is older than the last 512 frames that did): the
+    /// orientation is unchanged, and the renderer keeps the one it last applied. Turning the
+    /// decoded picture (and mirroring it when `flip`) is the renderer's.
+    pub fn video_orientation(
+        &self,
+        ssrc: u32,
+        rtp_timestamp: u32,
+    ) -> Option<VideoOrientationExtension> {
+        self.streams
+            .get(&ssrc)?
+            .orientations
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts == rtp_timestamp)
+            .map(|(_, orientation)| *orientation)
     }
 
     /// The NACK horizon last given to the engine for `ssrc` (see [`poll`](Self::poll)).

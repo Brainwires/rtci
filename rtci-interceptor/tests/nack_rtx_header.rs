@@ -166,3 +166,65 @@ fn the_padding_of_the_original_is_not_retransmitted() {
     assert_eq!(0, wire[0] & 0x20, "no P bit on the wire");
     assert_eq!(&[0x00, 200, 0xAA, 0xBB], &wire[wire.len() - 4..]);
 }
+
+/// RFC 7941 section 4.2.4.1 with section 4.2.3: once its receiver has reported on the media
+/// stream the sender writes its packets without the MID and the RID, but the RTX stream is a
+/// new SSRC to the receiver. Its packets carry the stream's MID and, for the RID, the
+/// repaired RID, taken from the stream's earlier packets, also when the packet repaired went
+/// without them; a packet that carries its own keeps it.
+#[test]
+fn an_rtx_packet_carries_the_streams_mid_and_rid_when_the_original_went_without() {
+    const MID_ID: u8 = 3;
+    let mut info = stream_info();
+    info.rtp_header_extensions.push(RTPHeaderExtension {
+        uri: "urn:ietf:params:rtp-hdrext:sdes:mid".to_string(),
+        id: u16::from(MID_ID),
+    });
+    let mut chain = Registry::new()
+        .with(Slot::NackResponder, NackResponderBuilder::new().build())
+        .build();
+    chain.bind_local_stream(&info);
+
+    let now = Instant::now();
+    // The first packets carry the MID and the RID.
+    for sequence_number in 300..303u16 {
+        let mut packet = original(now, sequence_number);
+        if let Packet::Rtp(p) = &mut packet.message.packet {
+            p.header
+                .set_extension(MID_ID, Bytes::from_static(b"v1"))
+                .unwrap();
+        }
+        chain.handle_write(packet).unwrap();
+    }
+    // Then the stream was acknowledged: no MID, no RID.
+    for sequence_number in 303..306u16 {
+        let mut packet = original(now, sequence_number);
+        if let Packet::Rtp(p) = &mut packet.message.packet {
+            p.header.del_extension(RID_ID).unwrap();
+            // Precondition: what is repaired carries neither.
+            assert_eq!(None, p.header.get_extension(MID_ID));
+            assert_eq!(None, p.header.get_extension(RID_ID));
+        }
+        chain.handle_write(packet).unwrap();
+    }
+    while chain.poll_write().is_some() {}
+
+    chain.handle_read(nack(now, 304)).unwrap();
+    while chain.poll_read().is_some() {}
+    let rtx = std::iter::from_fn(|| chain.poll_write())
+        .find_map(|tagged| match tagged.message.packet {
+            Packet::Rtp(packet) if packet.header.ssrc == RTX_SSRC => Some(packet),
+            _ => None,
+        })
+        .expect("a retransmission on the RTX SSRC");
+    assert_eq!(&[0x01, 0x30], &rtx.payload[..2], "the OSN of packet 304");
+    assert_eq!(
+        Some(Bytes::from_static(b"v1")),
+        rtx.header.get_extension(MID_ID)
+    );
+    assert_eq!(None, rtx.header.get_extension(RID_ID));
+    assert_eq!(
+        Some(Bytes::from_static(b"q")),
+        rtx.header.get_extension(REPAIRED_RID_ID)
+    );
+}

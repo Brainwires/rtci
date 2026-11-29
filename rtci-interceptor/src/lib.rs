@@ -232,6 +232,7 @@ pub(crate) mod adaptive_jitter_buffer;
 pub(crate) mod audio_red;
 pub(crate) mod cc;
 pub(crate) mod circuit_breaker;
+pub(crate) mod fec_layer;
 pub(crate) mod fec_sent;
 pub(crate) mod fec_session;
 pub(crate) mod first_transmission;
@@ -266,10 +267,12 @@ pub use adaptive_jitter_buffer::{
 };
 pub use audio_red::{
     AudioRedundancy, RED_AUDIO_DEFAULT_MAX_PAYLOAD_SIZE, RED_AUDIO_DEFAULT_REDUNDANCY,
-    RedAudioBuilder, RedAudioInterceptor,
+    RED_AUDIO_LOSS_ON, RedAudioBuilder, RedAudioInterceptor, RedundantEncoding,
 };
 pub use cc::estimator::{BandwidthEstimator, ConstantBitrate, EstimatorStats};
-pub use cc::fec_rate::{FecRate, MIN_LOSS as FEC_MIN_LOSS};
+pub use cc::fec_rate::{
+    FEC_DEFAULT_LATENCY_BUDGET, FecRate, LossPattern as FecLossPattern, MIN_LOSS as FEC_MIN_LOSS,
+};
 pub use cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
 pub use cc::feedback_cadence::{
     CongestionFeedbackCadence, PER_FRAME_INTERVAL, PER_FRAME_MAX_INTERVAL,
@@ -396,14 +399,14 @@ pub use pacing::sender::{
     Backlog as PacerBacklog, DEFAULT_BITRATE as PACER_DEFAULT_BITRATE,
     DEFAULT_QUEUE_LIMIT as PACER_DEFAULT_QUEUE_LIMIT,
     DEFAULT_QUEUE_TIME_LIMIT as PACER_DEFAULT_QUEUE_TIME_LIMIT, PacerBuilder, PacerDiscard,
-    PacerFlush, PacerInterceptor, PacerPause, QueueOverflow as PacerQueueOverflow,
+    PacerFlush, PacerInterceptor, PacerPause, PacerPriorities, QueueOverflow as PacerQueueOverflow,
     RetransmissionsLeft, StreamsNotSending,
 };
 pub use packet::{Attribute, AttributedPacket, Packet, TaggedPacket};
 pub use pass_through::PassThroughInterceptor;
 pub use pause_resume::{
-    PAUSE_DEFAULT_REPORT_INTERVAL, PAUSE_DEFAULT_ROUND_TRIP_TIME, PAUSED_REPETITIONS,
-    PauseCapability, PauseResumeBuilder, PauseResumeControl, PauseResumeHandle,
+    PAUSE_DEFAULT_REPORT_INTERVAL, PAUSE_DEFAULT_ROUND_TRIP_TIME, PAUSE_MEDIA_BOUNDARY_MAX_WAIT,
+    PAUSED_REPETITIONS, PauseCapability, PauseResumeBuilder, PauseResumeControl, PauseResumeHandle,
     PauseResumeInterceptor, PauseState, RTCP_FB_CCM_PAUSE, RemotePauseState, pause_config_answer,
 };
 pub use registry::{Registry, Slot};
@@ -454,8 +457,9 @@ pub use ulpfec::{
 };
 pub use wire_image::{MAX_HELD_WIRE_IMAGES, WireImageTap, WireImages, wire_image_tap};
 pub use xr::{
-    DEFAULT_GMIN as XR_DEFAULT_GMIN, DEFAULT_INTERVAL as XR_DEFAULT_INTERVAL, JitterBufferMetrics,
-    RTCP_FB_NACK_ECN, RTCP_FB_XR, RTCP_XR_ECN_SUMMARY, XrReportBuilder, XrReportInterceptor,
+    CallQuality, DEFAULT_GMIN as XR_DEFAULT_GMIN, DEFAULT_INTERVAL as XR_DEFAULT_INTERVAL,
+    DEFAULT_MAX_BLOCK_SIZE as XR_DEFAULT_MAX_BLOCK_SIZE, JitterBufferMetrics, RTCP_FB_NACK_ECN,
+    RTCP_FB_XR, RTCP_XR_ECN_SUMMARY, XrReportBuilder, XrReportHandle, XrReportInterceptor,
 };
 
 /// One interceptor of packet processing.

@@ -22,6 +22,14 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(100);
 /// Byte budget for one report, chosen to sit inside a conservative path MTU.
 pub const DEFAULT_MAX_REPORT_SIZE: usize = 1200;
 
+/// The least time between a report and an early one (a report sent before the interval because
+/// what waits fills it, RFC 8888 section 3.1). Without a floor the arrivals of a remote peer
+/// alone decide how often this endpoint sends a 1200-octet report. Five milliseconds allows 200
+/// early reports a second, twenty times the default interval's rate; a stream that fills a
+/// report faster than that (over 118,000 packets a second at the default report size) has the
+/// rest split into a second feedback packet instead.
+const MIN_EARLY_REPORT_SPACING: Duration = Duration::from_millis(5);
+
 /// The RFC 8888 marking for the codepoint a datagram arrived with (`None` is Not-ECT).
 fn ecn_of(codepoint: Option<EcnCodepoint>) -> Ecn {
     match codepoint {
@@ -148,7 +156,9 @@ impl Rfc8888Builder {
     ///
     /// A report larger than the path MTU is fragmented or dropped, and feedback that does not
     /// arrive is worth nothing, so feedback that exceeds the budget is split into several
-    /// reports (RFC 8888 section 3.1).
+    /// reports (RFC 8888 section 3.1). The interval is cut short when the packets waiting fill
+    /// one report, so the report leaves whole instead (section 3.1: the interval "SHOULD be
+    /// chosen such that feedback packets ... fit within the path MTU").
     pub fn with_max_report_size(mut self, max_report_size: usize) -> Self {
         self.max_report_size = max_report_size;
         self
@@ -217,6 +227,8 @@ pub struct Rfc8888Interceptor {
     /// Remote streams being reported on.
     streams: HashSet<u32>,
     next_timeout: Option<Instant>,
+    /// When reports were last built: an early report waits [`MIN_EARLY_REPORT_SPACING`] after it.
+    last_report: Option<Instant>,
     /// Wall-clock reference, captured from the first instant handed over, so a monotonic `Instant`
     /// can be turned into the NTP timestamp a report carries.
     epoch: Option<SystemInstant>,
@@ -242,6 +254,7 @@ impl Rfc8888Interceptor {
             recorder: CcFeedbackRecorder::new(),
             streams: HashSet::new(),
             next_timeout: None,
+            last_report: None,
             epoch: None,
             write_queue: VecDeque::new(),
         }
@@ -256,6 +269,14 @@ impl Rfc8888Interceptor {
     }
 
     /// The middle 32 bits of the NTP timestamp for `now`, which is what a report carries.
+    ///
+    /// Stamped in the two seconds around the end of a month too, where RFC 7164 section 5
+    /// says generating NTP timestamps "SHOULD be avoided": the reports are congestion
+    /// control's input, and holding them two seconds would cut the sender's rate (RFC 8836
+    /// requirement 10, the feedback timeout). A departure, recorded in
+    /// docs/conformance/draft-work.md ("RFC 7164 section 5 and RFC 8888 report timestamps");
+    /// this timeline counts seconds uniformly (one wall-clock reading plus monotonic time), so
+    /// the difference between two report timestamps stays right across the window.
     fn report_timestamp(&mut self, now: Instant) -> u32 {
         let epoch = self.epoch.get_or_insert_with(|| SystemInstant::shared(now));
         (epoch.ntp(now) >> 16) as u32
@@ -264,6 +285,7 @@ impl Rfc8888Interceptor {
     /// Builds the reports on what arrived since the last ones.
     fn build_reports(&mut self, now: Instant) {
         self.cadence.reported(now);
+        self.last_report = Some(now);
         if self.recorder.is_empty() {
             return;
         }
@@ -333,6 +355,18 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
                 if frame_ended {
                     self.next_timeout = Some(msg.now + self.cadence.interval(msg.now));
                     self.build_reports(msg.now);
+                } else if !self.cadence.is_off()
+                    && self.recorder.fills_a_report(self.max_report_size)
+                {
+                    // RFC 8888 section 3.1: the reporting interval SHOULD keep a report inside
+                    // the path MTU. Once what waits fills one, the report is due now rather
+                    // than at the interval, where it would have to be split; the interval
+                    // starts again when it is sent. Never sooner than the floor after the last
+                    // report, and never later than the report already due.
+                    let early = self
+                        .last_report
+                        .map_or(msg.now, |last| msg.now.max(last + MIN_EARLY_REPORT_SPACING));
+                    self.next_timeout = Some(self.next_timeout.map_or(early, |due| due.min(early)));
                 }
             }
         }
