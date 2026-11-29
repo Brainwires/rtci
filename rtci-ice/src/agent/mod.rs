@@ -252,9 +252,9 @@ impl UnpairedRemote {
 pub(crate) struct PreviousGeneration {
     /// The local credentials of the replaced generation: the peer's consent requests on the
     /// old pair name this fragment and are signed with this password.
-    pub(crate) local_credentials: Credentials,
+    pub(crate) local_credentials: ErasedCredentials,
     /// The peer's credentials of the replaced generation, for our own consent requests.
-    pub(crate) remote_credentials: Credentials,
+    pub(crate) remote_credentials: ErasedCredentials,
     /// The PRIORITY attribute of the consent requests.
     pub(crate) priority: u32,
     /// When the peer last consented (a lite agent: when it last sent an authenticated request).
@@ -304,17 +304,66 @@ pub struct Credentials {
     pub pwd: String,
 }
 
+/// [`Credentials`] as the agent keeps them: the password (the `MESSAGE-INTEGRITY` key) is
+/// overwritten when the value is dropped or replaced, so no copy the agent held is freed with
+/// it (the crate's key-erasure rule, docs/key-erasure.md). The public [`Credentials`] keeps its
+/// public fields; this wrapper is how the agent stores them.
+#[derive(Default, Clone)]
+pub(crate) struct ErasedCredentials(Credentials);
+
+impl From<Credentials> for ErasedCredentials {
+    fn from(credentials: Credentials) -> Self {
+        Self(credentials)
+    }
+}
+
+impl std::ops::Deref for ErasedCredentials {
+    type Target = Credentials;
+    fn deref(&self) -> &Credentials {
+        &self.0
+    }
+}
+
+/// Overwrites the passwords (TURN credentials) of `urls` in place, before they are freed.
+pub(crate) fn erase_url_passwords(urls: &mut [Url]) {
+    for url in urls {
+        zeroize::Zeroize::zeroize(&mut url.password);
+    }
+}
+
+/// The agent's copies of the TURN passwords are overwritten when it is dropped (its ICE
+/// passwords are in [`ErasedCredentials`]).
+impl Drop for Agent {
+    fn drop(&mut self) {
+        erase_url_passwords(&mut self.urls);
+    }
+}
+
+/// Tests set a field in place; the agent itself replaces whole values, which erases the old.
+#[cfg(test)]
+impl std::ops::DerefMut for ErasedCredentials {
+    fn deref_mut(&mut self) -> &mut Credentials {
+        &mut self.0
+    }
+}
+
+impl Drop for ErasedCredentials {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0.pwd);
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct UfragPwd {
-    pub(crate) local_credentials: Credentials,
-    pub(crate) remote_credentials: Option<Credentials>,
+    pub(crate) local_credentials: ErasedCredentials,
+    pub(crate) remote_credentials: Option<ErasedCredentials>,
     /// Credentials generated for an ICE restart that has not been applied yet.
     ///
     /// JSEP requires `createOffer` to be free of side effects, so the offer advertises these
     /// while the live session keeps authenticating with `local_credentials`. They are installed
     /// by [`Agent::apply_restart`] when the local description is set. If the offer is discarded,
     /// they are simply dropped and the existing session is undisturbed.
-    pub(crate) pending_local_credentials: Option<Credentials>,
+    pub(crate) pending_local_credentials: Option<ErasedCredentials>,
 }
 
 /// RFC 8445 Section 7.3: "the agent MUST consider the username to be valid if it consists of
@@ -1269,6 +1318,7 @@ impl Agent {
             );
             self.mdns_known_public.clear();
         }
+        erase_url_passwords(&mut self.urls);
         self.urls = urls;
     }
 
@@ -2222,10 +2272,13 @@ impl Agent {
             return Err(Error::ErrRemotePwdEmpty);
         }
 
-        self.ufrag_pwd.remote_credentials = Some(Credentials {
-            ufrag: remote_ufrag,
-            pwd: remote_pwd,
-        });
+        self.ufrag_pwd.remote_credentials = Some(
+            Credentials {
+                ufrag: remote_ufrag,
+                pwd: remote_pwd,
+            }
+            .into(),
+        );
 
         // Checks can start: the pairs formed so far get their initial states (RFC 8445
         // Section 6.1.2.6).
@@ -2240,7 +2293,7 @@ impl Agent {
 
     /// Returns the remote credentials.
     pub fn get_remote_credentials(&self) -> Option<&Credentials> {
-        self.ufrag_pwd.remote_credentials.as_ref()
+        self.ufrag_pwd.remote_credentials.as_deref()
     }
 
     /// Returns the local credentials.
@@ -2918,7 +2971,7 @@ impl Agent {
 
         check_local_credentials(&ufrag, &pwd)?;
 
-        self.ufrag_pwd.pending_local_credentials = Some(Credentials { ufrag, pwd });
+        self.ufrag_pwd.pending_local_credentials = Some(Credentials { ufrag, pwd }.into());
 
         Ok(())
     }
