@@ -425,6 +425,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **FlexFEC probe fill no longer under-fills probe clusters** (RFC 8854 section 8: FEC as the
+  additional data of a probe; audit row RFC8854-8-3). With an RFC 8627 FlexFEC encoder and its
+  probe fill on (`FlexFecSendBuilder::with_probe_fill`, the default; the default chain has no
+  FlexFEC, `video_flexfec` is off), the NACK responder left every paced cluster to the encoder,
+  which makes at most one repair packet per source packet of the newest base-layer run. On a
+  VP8 / VP9 / AV1 / H.265 stream with temporal layers (base layer only, the default) that run is
+  the newest base-layer frame, one to three packets: clusters went out with a few packets
+  instead of up to 64 kB, `probe_estimate` measured nothing from them, and probing found no
+  capacity. The encoder now says how many octets of repair packets it made for each cluster and
+  the responder pads the rest on the RTX stream, so a cluster always has the octets asked for;
+  one that FEC fills entirely gets no padding. Tests:
+  `rtci-interceptor/tests/fec_probe_fill.rs::a_probe_cluster_fec_cannot_fill_is_padded_to_its_size`,
+  `::a_probe_cluster_fec_fills_gets_no_padding`.
+
 - **RFC 7728 PAUSED sent before any packet names the next packet** (RFC 7728 section 8.2 as
   corrected by Verified erratum 5540: "or, if no packet has been sent, the value one less than
   the sequence number that will be chosen for the next packet sent (modulo 2^32)"; audit row

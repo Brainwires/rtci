@@ -6,16 +6,18 @@
 //! FEC encoder. With the pacer's `ProbeFill` on it (the padding the cluster needs beyond the
 //! media the pacer holds), an RFC 8627 FlexFEC encoder fills it with repair packets over the
 //! newest source packets, and the responder, told by the encoder that it fills that stream's
-//! clusters, pads none of it. Without `ProbeFill` (no pacer in the chain) the responder pads
-//! as before.
+//! clusters, leaves it to the encoder, then pads what the repair packets did not fill (the
+//! encoder says how much it filled): the cluster always has the octets asked for. Without
+//! `ProbeFill` (no pacer in the chain) the responder pads as before.
 
 use bytes::Bytes;
 use rtci_interceptor::{
     Attribute, AttributedPacket, FlexFecHeader, FlexFecSendBuilder, Interceptor,
-    NackResponderBuilder, Packet, ProbeFill, ProbeRequest, RTCPFeedback, Registry, Slot,
-    StreamInfo, TaggedPacket,
+    NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill, ProbeRequest, RTCPFeedback,
+    Registry, Slot, StreamInfo, TaggedPacket,
 };
 use shared::TransportContext;
+use shared::marshal::MarshalSize;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -178,4 +180,145 @@ fn a_probe_protects_only_what_is_inside_the_repair_window() {
     assert_eq!(protected, (4..10u16).collect::<BTreeSet<_>>());
     let (fec, _, _) = probe(&mut chain, epoch + Duration::from_millis(500), true);
     assert_eq!(fec, 0, "nothing inside the window");
+}
+
+/// A VP8 packet of temporal layer `tid` (RFC 7741 section 4.2: `X`, then `T`, then
+/// `TID|Y|KEYIDX`), 1212 octets on the wire.
+fn layered(now: Instant, sequence_number: u16, tid: u8) -> TaggedPacket {
+    let mut payload = vec![0u8; 1200];
+    payload[0] = 0x90;
+    payload[1] = 0x20;
+    payload[2] = tid << 6;
+    TaggedPacket {
+        now,
+        transport: TransportContext::default(),
+        message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+            header: rtp::header::Header {
+                version: 2,
+                payload_type: 96,
+                sequence_number,
+                timestamp: u32::from(sequence_number) * 3000,
+                ssrc: SSRC,
+                ..Default::default()
+            },
+            payload: Bytes::from(payload),
+        })),
+    }
+}
+
+/// Writes `(sequence number, temporal layer)` packets 5 ms apart from `epoch`, and drops what
+/// they made.
+fn send_layered(chain: &mut impl Interceptor, epoch: Instant, packets: &[(u16, u8)]) {
+    for (i, &(sequence_number, tid)) in packets.iter().enumerate() {
+        chain
+            .handle_write(layered(
+                epoch + Duration::from_millis(i as u64 * 5),
+                sequence_number,
+                tid,
+            ))
+            .unwrap();
+        while chain.poll_write().is_some() {}
+    }
+}
+
+/// What a paced cluster of `octets` left with.
+#[derive(Debug, Default)]
+struct Cluster {
+    fec_packets: usize,
+    fec_octets: usize,
+    padding_packets: usize,
+    padding_octets: usize,
+    /// Empty RTCP carriers that came out of the chain.
+    carriers: usize,
+}
+
+/// A cluster of `octets` at `at` with the pacer's `ProbeFill` of all of it.
+fn paced_probe(chain: &mut impl Interceptor, at: Instant, octets: usize) -> Cluster {
+    let mut request = ProbeRequest {
+        cluster: 7,
+        bits_per_second: 3_000_000.0,
+        octets,
+    }
+    .into_packet(at);
+    request.message.add(Attribute::Custom(Arc::new(ProbeFill {
+        cluster: 7,
+        octets,
+    })));
+    chain.handle_read(request).unwrap();
+    while chain.poll_read().is_some() {}
+    let mut cluster = Cluster::default();
+    while let Some(out) = chain.poll_write() {
+        match &out.message.packet {
+            Packet::Rtp(packet) if packet.header.ssrc == REPAIR_SSRC => {
+                cluster.fec_packets += 1;
+                cluster.fec_octets += packet.marshal_size();
+            }
+            Packet::Rtp(packet) if packet.header.ssrc == RTX_SSRC => {
+                cluster.padding_packets += 1;
+                cluster.padding_octets += packet.marshal_size();
+            }
+            Packet::Rtcp(packets) if packets.is_empty() => cluster.carriers += 1,
+            _ => {}
+        }
+    }
+    cluster
+}
+
+/// A VP8 stream of two temporal layers, base-layer frames protected only (the default): every
+/// layer-1 packet breaks the run of base-layer packets, so the encoder holds only the newest
+/// base-layer packet and makes one repair packet for a cluster of 12000 octets. The responder
+/// pads the rest: the cluster leaves with all its octets and with the packets a probe estimate
+/// needs (at least `PROBE_MIN_PACKETS`; `probe_estimate` measures nothing from fewer than four).
+#[test]
+fn a_probe_cluster_fec_cannot_fill_is_padded_to_its_size() {
+    let epoch = Instant::now();
+    let mut chain = make_chain(true);
+    // TL0, TL1, TL0, TL1, ...: the last base-layer packet is 18, then 19 of layer 1.
+    let packets: Vec<(u16, u8)> = (0..20u16).map(|seq| (seq, (seq % 2) as u8)).collect();
+    send_layered(&mut chain, epoch, &packets);
+    let cluster = paced_probe(&mut chain, epoch + Duration::from_millis(100), 12_000);
+    // The precondition: FEC takes part and cannot fill the cluster alone.
+    assert_eq!(
+        cluster.fec_packets, 1,
+        "one repair packet over one base-layer packet"
+    );
+    assert!(cluster.fec_octets < 12_000, "{cluster:?}");
+    assert!(
+        cluster.padding_packets > 0,
+        "the rest is padded: {cluster:?}"
+    );
+    assert!(
+        cluster.fec_octets + cluster.padding_octets >= 12_000,
+        "the cluster has the octets asked for: {cluster:?}"
+    );
+    assert!(
+        cluster.fec_packets + cluster.padding_packets >= PROBE_MIN_PACKETS,
+        "enough packets to measure: {cluster:?}"
+    );
+    assert_eq!(
+        cluster.carriers, 0,
+        "the encoder's report ends at the responder"
+    );
+}
+
+/// The same stream after a key frame of ten base-layer packets: the encoder holds the ten and
+/// fills a cluster of 6000 octets with repair packets alone, and nothing is padded.
+#[test]
+fn a_probe_cluster_fec_fills_gets_no_padding() {
+    let epoch = Instant::now();
+    let mut chain = make_chain(true);
+    let mut packets: Vec<(u16, u8)> = (0..10u16).map(|seq| (seq, 0)).collect();
+    packets.push((10, 1));
+    send_layered(&mut chain, epoch, &packets);
+    let cluster = paced_probe(&mut chain, epoch + Duration::from_millis(100), 6000);
+    assert!(cluster.fec_packets >= 4, "{cluster:?}");
+    assert!(
+        cluster.fec_octets >= 6000,
+        "FEC fills the cluster: {cluster:?}"
+    );
+    assert_eq!(cluster.padding_packets, 0, "no padding: {cluster:?}");
+    assert_eq!(
+        cluster.carriers, 0,
+        "the encoder's report ends at the responder"
+    );
 }
