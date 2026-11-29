@@ -19,3 +19,6 @@
 pub(crate) mod acknowledgement;
 pub(crate) mod convert;
 pub(crate) mod history;
+
+#[cfg(test)]
+mod wrap_soak_test;

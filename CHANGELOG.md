@@ -150,6 +150,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Transport-wide feedback: a message too full for the next packet ends with its last received
+  packet** (`conf/wrap-1-feedback-edges-and-wrap-soaks`; audit row TWCC-3.1.5-6). The size of a
+  message was checked after the "not received" run in front of a packet had been added (the
+  estimate's term for that run was computed afterwards and was always 0), so a packet refused
+  for size left the run in the message, where the next message reported it again, and a run of
+  more than 8191 could take the message past `MAX_FEEDBACK_OCTETS` by a few chunks. The size is
+  now estimated with the chunks the run takes before anything is added (libwebrtc
+  `TransportFeedbackRespectsMaxSize`). Feedback on the wire changes only in that case. Test:
+  `rtci-interceptor/src/twcc/recorder_test.rs::a_full_message_ends_with_its_last_received_packet`.
+- **TWCC status chunks refuse what their fields cannot hold** (audit rows TWCC-3.1.3-1,
+  TWCC-3.1.4-1). `RunLengthChunk` marshalled a run longer than 8191 as its low 13 bits (8192 went
+  out as a run of 0) and a one-bit `StatusVectorChunk` marshalled a large delta as "not
+  received", leaving its two delta octets to shift every later delta at the reader; both now
+  return `Error::InvalidSizeOrStartIndex`. The engine's builder never made either. Tests:
+  `rtci-rtcp/src/transport_feedbacks/transport_layer_cc/chunk_limits_test.rs`.
+- **RFC 8888: a packet from before a stream's first packet, across the wrap, is not that packet**
+  (audit row RFC8888-3.1-21). With the first packet numbered 0, a late 65535 was clamped to 0 by
+  the sequence extender and recorded as a second copy of packet 0, so an ECN-CE mark on it was
+  reported for packet 0. It is now dropped, as every packet below the first is. Test:
+  `rtci-interceptor/src/rfc8888/stream_log.rs::a_packet_from_before_the_first_across_the_wrap_is_not_taken_for_it`.
 - **A FORWARD TSN for a stream the receiver has not seen yet is no longer lost**
   (`conf/sctp-33-peer-misbehaviour-tests`; RFC 3758 3.6, RFC 8260 2.3.1; audit rows
   RFC3758-3.6-7, RFC8260-2.3.1-5). rtci-sctp applied a FORWARD TSN's (or I-FORWARD-TSN's) stream
@@ -168,6 +188,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **Feedback edge tests and wraparound soaks** (`conf/wrap-1-feedback-edges-and-wrap-soaks`,
+  test audit packages 9 and 12). TWCC builder and codec: the longest and shortest runs, one- to
+  two-bit vector splits, 250 us aliasing, the delta limits, messages across the sequence wrap,
+  backward wraps, reordering across the wrap, jumps of half the sequence space, the feedback
+  packet count and reference time wraps, padding without the P bit; RFC 8888: begin_seq across
+  the wrap with a split and the 16384-report cap after a jump. Each libwebrtc RTCP feedback,
+  arrival-map, feedback-generator and feedback-adapter test is accounted for in the new ledger
+  `docs/conformance/libwebrtc-feedback-parity.md` (have / added / n-a). Soaks, deterministic and
+  in virtual time: SCTP TSNs across 2^32 with the SSN or (I-DATA) MID wrapping under loss and
+  PR-SCTP abandonment; SRTP across five ROC boundaries (packet indexes 2^16 and 2^32 among them)
+  with late packets from the previous ROC and replays at the boundary, SRTCP across its 2^31
+  index wrap; TWCC across 0xFFFF four times through recorder, wire and history; abs-send-time
+  across its 64 s wrap; reception statistics across 18 sequence cycles and the RTP timestamp's
+  2^31 and 2^32 edges; round trips across the NTP middle-32 wrap. No default change.
 - **Fuzzing has seed corpora, round-trip oracles and replayed regressions**
   (`conf/fuzz-3-corpora-oracles-regressions`; test audit package 6). Committed seed corpora
   (`<crate>/fuzz/corpus/<target>/`, 3178 inputs, 0.9 MB) from libwebrtc's fuzzer corpora (its

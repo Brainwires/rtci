@@ -292,3 +292,76 @@ fn a_packet_sent_again_as_it_was_keeps_its_abs_send_time() {
     // The same sequence number on a packet that is not a retransmission: a new stamp.
     assert_eq!(3 << 17, pass(1_500, SSRC, 100, false));
 }
+
+/// Abs-send-time is 6.18 fixed-point seconds in 24 bits: it wraps every 64 s. The receiver's
+/// send clock follows the shorter way round: a step across the wrap is forwards, a packet sent
+/// before the wrap and read after it is a step back, and the count runs on over many wraps.
+#[test]
+fn the_send_clock_follows_abs_send_time_across_its_wrap_both_ways() {
+    let tick = 1.0 / ABS_SEND_TIME_HZ;
+    let mut clock = SendClock::new(ABS_SEND_TIME_HZ, ABS_SEND_TIME_MODULUS);
+    let before = clock.seconds(0xFF_FF00);
+    let after = clock.seconds(0x00_0100);
+    assert_eq!(
+        512.0 * tick,
+        after - before,
+        "across the wrap: 512 ticks on"
+    );
+    let late = clock.seconds(0xFF_FF80);
+    assert_eq!(
+        384.0 * tick,
+        after - late,
+        "sent before the wrap: 384 ticks back"
+    );
+
+    // Three wraps in quarter seconds (65536 ticks each).
+    let mut clock = SendClock::new(ABS_SEND_TIME_HZ, ABS_SEND_TIME_MODULUS);
+    let start = clock.seconds(0x80_0000);
+    let mut raw = 0x80_0000u64;
+    let mut last = start;
+    for _ in 0..3 * 64 * 4 {
+        raw = (raw + 65_536) % ABS_SEND_TIME_MODULUS;
+        last = clock.seconds(raw);
+    }
+    assert_eq!(192.0, last - start);
+
+    // The stamp itself wraps at 64 s.
+    let mut stamp = AbsSendTimeInterceptor::new();
+    let epoch = Instant::now();
+    assert_eq!([0, 0, 0], stamp.stamp(epoch));
+    assert_eq!(
+        [0, 0, 1],
+        stamp.stamp(epoch + Duration::from_secs(64) + Duration::from_micros(4))
+    );
+}
+
+/// Long-run soak, draft-ietf-rmcat-gcc-02 receive-side variant: 140 s of a steady 800 kbit/s
+/// over a 10 Mbit/s path (no queue) crosses the 64 s abs-send-time wrap twice. The send times
+/// run on across each wrap, so the delay estimator sees no jump and the estimate holds: no REMB
+/// in the ten seconds after a wrap is lower than 97 % of the last one before it, the
+/// "congestion" mark `congestion_sends_a_lower_remb_at_once` uses.
+#[test]
+fn the_estimate_holds_across_two_abs_send_time_wraps() {
+    let rembs = run(&remote(true, false, true), 140, 10_000_000.0, |_| 800_000.0);
+    for wrap in [64.0, 128.0] {
+        let before = rembs
+            .iter()
+            .rev()
+            .find(|(at, _)| *at < wrap - 1.0)
+            .map(|(_, remb)| f64::from(remb.bitrate))
+            .expect("an estimate before the wrap");
+        let after: Vec<(f64, f64)> = rembs
+            .iter()
+            .filter(|(at, _)| (wrap..wrap + 10.0).contains(at))
+            .map(|(at, remb)| (*at, f64::from(remb.bitrate)))
+            .collect();
+        assert!(
+            after.len() >= 9,
+            "REMBs after the wrap at {wrap} s: {after:?}"
+        );
+        assert!(
+            after.iter().all(|(_, bitrate)| *bitrate >= 0.97 * before),
+            "wrap at {wrap} s, {before} before: {after:?}"
+        );
+    }
+}

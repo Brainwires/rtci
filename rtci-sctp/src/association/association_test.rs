@@ -2451,3 +2451,6 @@ mod etsi_purposes_test;
 
 #[path = "pr_sctp_misbehaviour_test.rs"]
 mod pr_sctp_misbehaviour_test;
+
+#[path = "wrap_soak_test.rs"]
+mod wrap_soak_test;

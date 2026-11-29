@@ -753,4 +753,99 @@ mod tests {
         assert_eq!(rr.reports[0].last_sequence_number, 3009);
         assert_eq!(rr.reports[0].cumulative_lost(), 2998);
     }
+
+    /// Long-run soak, RFC 3550 Appendix A.1 (sequence cycles) and A.8 (interarrival jitter):
+    /// 90 kHz video, a packet every 20 ms, from 20 s before the RTP timestamp crosses 2^31 to
+    /// 20 s after it wraps at 2^32: about 1.2 million packets, 18 cycles of the sequence number,
+    /// 1 % lost and 1 % swapped with the next. Arrivals alternate 0 and 2 ms late, so the jitter
+    /// settles near 180 timestamp units (2 ms at 90 kHz), and the swaps lift it for a few
+    /// packets. At each checkpoint (every 65536 packets and just after each timestamp edge) the
+    /// extended highest sequence number and the cumulative number lost are exact and the jitter
+    /// is in its band: a timestamp step taken unsigned or unwrapped at either edge would put a
+    /// difference of about 2^32 into it.
+    #[test]
+    fn reception_statistics_hold_across_sequence_cycles_and_both_timestamp_edges() {
+        const STEP: u64 = 1_800;
+        const FIRST_SEQUENCE: u64 = 65_000;
+        let first_timestamp = (1u64 << 31) - 1_000 * STEP;
+        let packets = ((1u64 << 32) - first_timestamp) / STEP + 1_000;
+        let timestamp = |i: u64| (first_timestamp + i * STEP) as u32;
+        let arrival_us = |i: u64| i * 20_000 + (i % 2) * 2_000;
+        let lost = |i: u64| i % 97 == 13;
+        let swapped = |i: u64| i % 101 == 50 && !lost(i) && !lost(i + 1);
+
+        let after_sign_edge = 1_000 + 50;
+        let after_wrap = ((1u64 << 32) - first_timestamp).div_ceil(STEP) + 50;
+        let mut checkpoints: Vec<u64> = (1..)
+            .map(|n| n * 65_536)
+            .take_while(|&n| n < packets - 2)
+            .chain([after_sign_edge, after_wrap])
+            .collect();
+        checkpoints.sort_unstable();
+
+        let mut stream = ReceiverStream::new(123456, 90_000);
+        let epoch = Instant::now();
+        let deliver = |stream: &mut ReceiverStream, i: u64, at_us: u64| {
+            stream.process_rtp(
+                epoch + Duration::from_micros(at_us),
+                &make_rtp_packet((FIRST_SEQUENCE + i) as u16, timestamp(i)),
+            );
+        };
+        let mut delivered = 0u64;
+        let mut highest = 0u64;
+        let mut edges_seen = [false; 2];
+        let mut next_check = 0;
+        let mut i = 0u64;
+        while i < packets - 2 {
+            if lost(i) {
+                i += 1;
+            } else if swapped(i) {
+                let at = arrival_us(i + 1);
+                deliver(&mut stream, i + 1, at);
+                deliver(&mut stream, i, at + 500);
+                delivered += 2;
+                highest = i + 1;
+                i += 2;
+            } else {
+                deliver(&mut stream, i, arrival_us(i));
+                delivered += 1;
+                highest = i;
+                i += 1;
+            }
+            if next_check < checkpoints.len() && i > checkpoints[next_check] {
+                next_check += 1;
+                let receiver_report = stream.generate_report(epoch);
+                let report = &receiver_report.reports[0];
+                assert_eq!(
+                    (FIRST_SEQUENCE + highest) as u32,
+                    report.last_sequence_number,
+                    "packet {i}"
+                );
+                assert_eq!(
+                    (highest + 1 - delivered) as i32,
+                    report.cumulative_lost(),
+                    "packet {i}"
+                );
+                assert!(
+                    (150..=600).contains(&report.jitter),
+                    "packet {i}, timestamp {:#x}: jitter {}",
+                    timestamp(highest),
+                    report.jitter
+                );
+                let now_at = timestamp(highest);
+                edges_seen[0] |= (0x8000_0000..0x8100_0000).contains(&now_at);
+                edges_seen[1] |= now_at < 0x0100_0000 && highest > 1_000;
+            }
+        }
+        assert_eq!(
+            checkpoints.len(),
+            next_check,
+            "every checkpoint was reached"
+        );
+        assert_eq!(
+            [true, true],
+            edges_seen,
+            "checked just past both timestamp edges"
+        );
+    }
 }
