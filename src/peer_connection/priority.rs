@@ -420,6 +420,7 @@ impl crate::peer_connection::RTCPeerConnection {
             .collect();
         codepoints.sort_unstable();
         codepoints.dedup();
+        codepoints.clear();
         codepoints
     }
 
