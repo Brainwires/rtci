@@ -856,7 +856,7 @@ impl RTCRtpSender<'_> {
             } else if uri == rtp::extension::NTP_56_URI {
                 (4, 7)
             } else if uri == rtp::extension::ABS_CAPTURE_TIME_URI {
-                (5, 16)
+                (5, 0)
             } else if uri == ::sdp::extmap::AUDIO_LEVEL_URI && kind == RtpCodecKind::Audio {
                 (6, 1)
             } else if uri == ::sdp::extmap::VIDEO_ORIENTATION_URI && kind == RtpCodecKind::Video {
