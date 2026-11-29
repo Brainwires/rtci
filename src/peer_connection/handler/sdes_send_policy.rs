@@ -137,7 +137,6 @@ impl SdesSendPolicy {
             // RFC 7941 section 4.2.4.3: new values go out until they are acknowledged.
             stream.values = values;
             stream.first = extended;
-            stream.acknowledged = false;
             return false;
         }
         if !stream.acknowledged {
