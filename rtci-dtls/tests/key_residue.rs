@@ -1604,8 +1604,8 @@ mod residue_tests {
         check(&inventory);
         assert_eq!(
             0,
-            inventory.gcm_record_keys + inventory.cbc_cipher_keys + inventory.cbc_mac_keys,
-            "record keys of an AES-GCM or AES-CBC suite left in dead stack frames (the FORM \
+            inventory.of_class(Class::RecordKey),
+            "record keys of any suite, ChaCha20-Poly1305 included, left in dead stack frames (the FORM \
              lines above name each)"
         );
         check_ccm(&inventory);
