@@ -369,6 +369,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The ring provider's RSA signing keys are erased when dropped** (`conf/must-4-key-erasure-scope`).
+  ring 0.17.14 frees an RSA key pair's private primes, CRT exponents and `qInv` (and the
+  intermediates of a private-key operation) without overwriting them. The workspace now uses
+  `rtci-ring` 0.17.14 (https://github.com/Brainwires/rtci-ring), rtci's fork of ring 0.17.14 whose
+  only code change is a `Drop` for those allocations (library name still `ring`; own `links` key
+  and C symbol prefix, so it links beside upstream ring, which rustls and rcgen keep using). New
+  test `ring_key_object_erasure.rs::ring_rsa_signing_key_limbs_are_erased_when_dropped`.
 - **`RTCCertificate::from_key_pair` no longer frees a plain copy of the private key**
   (`conf/must-4-key-erasure-scope`): the PKCS#8 bytes it takes from the `rcgen::KeyPair` to
   import the key are held in `Zeroizing` and overwritten before they are freed. (rcgen's own copy

@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # The crates whose source the evidence cites, at the versions it cites.
 CITED = {
-    "ring": "0.17.14",
+    "rtci-ring": "0.17.14",
     "aws-lc-sys": "0.47.0",
     "aws-lc-rs": "1.19.0",
     "aes": "0.8.4",
