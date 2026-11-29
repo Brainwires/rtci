@@ -671,3 +671,7 @@ mod tests {
         assert_eq!(700, covered);
     }
 }
+
+#[cfg(test)]
+#[path = "recorder_test.rs"]
+mod recorder_test;

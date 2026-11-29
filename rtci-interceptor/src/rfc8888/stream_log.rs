@@ -468,6 +468,44 @@ mod tests {
         );
     }
 
+    /// RFC 8888 section 3.1: a report block "MUST NOT include more than 16384 packet metric
+    /// blocks". After a forward jump of 20000 the block describes the newest 16384 sequence
+    /// numbers, ending with the packet that arrived; the ones before it are reports of packets
+    /// never received, and the packet before the jump is not described again. The block
+    /// marshals, and reads back the same.
+    #[test]
+    fn a_jump_beyond_a_quarter_of_the_sequence_space_reports_the_newest_16384() {
+        use rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport;
+        use shared::marshal::{Marshal, Unmarshal};
+
+        let now = Instant::now();
+        let mut log = StreamLog::new(1);
+        log.add(now, 100, Ecn::NotEct);
+        log.add(now, 20_100, Ecn::Ect1);
+
+        let block = log.metrics_after(now, MAX_REPORTS_PER_BLOCK);
+        assert_eq!(20_100 - 16_383, block.begin_sequence);
+        assert_eq!(MAX_REPORTS_PER_BLOCK, block.metric_blocks.len());
+        let (last, before) = block.metric_blocks.split_last().unwrap();
+        assert!(last.received);
+        assert_eq!(Ecn::Ect1, last.ecn);
+        assert!(before.iter().all(|metric| !metric.received));
+        assert!(
+            log.is_empty(),
+            "everything up to the newest packet was described"
+        );
+
+        let report = CcFeedbackReport {
+            sender_ssrc: 9,
+            report_blocks: vec![block],
+            report_timestamp: 0,
+        };
+        let mut raw = report
+            .marshal()
+            .expect("16384 metric blocks are within the limit");
+        assert_eq!(report, CcFeedbackReport::unmarshal(&mut raw).unwrap());
+    }
+
     // ---------------------------------------------------------------------------------------
     // Arrival-time offsets
     // ---------------------------------------------------------------------------------------
