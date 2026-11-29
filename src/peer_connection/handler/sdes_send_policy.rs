@@ -87,8 +87,9 @@ pub(crate) struct SdesSendPolicy {
 impl SdesSendPolicy {
     /// `every_packet`: `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet`.
     pub(crate) fn new(every_packet: bool) -> Self {
+        let _ = every_packet;
         Self {
-            every_packet,
+            every_packet: false,
             streams: HashMap::new(),
         }
     }
