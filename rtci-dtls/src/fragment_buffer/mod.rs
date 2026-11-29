@@ -143,6 +143,12 @@ impl FragmentBuffer {
         Ok((content, epoch))
     }
 
+    /// The message sequence number [`Self::pop`] hands out next: every one below it has been
+    /// received.
+    pub(crate) fn next_message_sequence(&self) -> u16 {
+        self.current_message_sequence_number
+    }
+
     /// Hands the sequence number [`Self::pop`] last returned out again. The message it returned
     /// did not parse, so it was forged or corrupt; the genuine one, when the peer retransmits it,
     /// must still be taken rather than kept forever as already seen.
