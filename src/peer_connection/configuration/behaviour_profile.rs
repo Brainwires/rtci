@@ -1061,6 +1061,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.congestion_feedback_cadence,
     },
     {
+        id: "cc.rfc8888-leap-second-window",
+        setting: "DefaultInterceptorOptions::rfc8888_leap_second_window",
+        clause: "RFC 7164 5, 5.1",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc modules/remote_bitrate_estimator/congestion_control_feedback_generator.cc::SendFeedback @ a222406d: every report is stamped CompactNtp(ConvertTimestampToNtpTime(now)) whenever feedback is due, with no leap-second check; the engine's default is the same",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.rfc8888_leap_second_window = v,
+        read: |o: &DefaultInterceptorOptions| o.rfc8888_leap_second_window,
+    },
+    {
         id: "cc.feedback-share",
         setting: "DefaultInterceptorOptions::congestion_feedback_share",
         clause: "RFC 8888 4, RFC 3550 6.2",

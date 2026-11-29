@@ -582,6 +582,17 @@ pub struct DefaultInterceptorOptions {
     /// `ReceivedMedia` and `SendEstimate` cadences. 250 ms by default. See
     /// [`TwccReceiverBuilder::with_max_adaptive_interval`](interceptor::TwccReceiverBuilder::with_max_adaptive_interval).
     pub congestion_feedback_max_interval: Duration,
+    /// RFC 7164 section 5's form for RFC 8888 report timestamps ("generating or using NTP
+    /// timestamps during the entire last second of a day on which a positive leap second has
+    /// been scheduled SHOULD be avoided", one assumed at the end of every month): no RFC 8888
+    /// report is generated in the two seconds around a month end, and a received one stamped
+    /// there gives loss and arrival but no timing. `false` by default (the reports are congestion
+    /// control's input: two seconds without them cut the sender's rate, measured in audit row
+    /// RFC7164-5-3); `true` in the `StrictRfc` profile. See
+    /// [`Rfc8888Builder::with_leap_second_window`](interceptor::Rfc8888Builder::with_leap_second_window)
+    /// and
+    /// [`CongestionControlBuilder::with_leap_second_window`](interceptor::CongestionControlBuilder::with_leap_second_window).
+    pub rfc8888_leap_second_window: bool,
     /// Where the RTCP sessions draw their random numbers from (the report interval's
     /// variation, RFC 3550 section 6.3.1; the dither of early feedback, RFC 4585 section
     /// 3.5.2; their SSRC and CNAME): the provider's `random()` when one is given, as ICE, DTLS
@@ -705,6 +716,10 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 "congestion_feedback_max_interval",
                 &self.congestion_feedback_max_interval,
             )
+            .field(
+                "rfc8888_leap_second_window",
+                &self.rfc8888_leap_second_window,
+            )
             .field("nack_max_nacks_per_packet", &self.nack_max_nacks_per_packet)
             .field(
                 "nack_retransmission_rate_limit",
@@ -761,6 +776,7 @@ impl DefaultInterceptorOptions {
             congestion_feedback_cadence: interceptor::CongestionFeedbackCadence::ReceivedMedia,
             congestion_feedback_share: 0.05,
             congestion_feedback_max_interval: Duration::from_millis(250),
+            rfc8888_leap_second_window: false,
             rtcp_random: None,
             nack_max_nacks_per_packet: 0,
             nack_retransmission_rate_limit: interceptor::RetransmissionRateLimit::default(),
@@ -976,18 +992,25 @@ pub fn register_default_interceptors_with_options(
         let one_decrease_per_round_trip = options.gcc_one_decrease_per_round_trip;
         let received_rate_bound = options.gcc_received_rate_bound;
         let send_rate_told_to_rtcp = options.rtcp_share_follows_send_rate;
+        let leap_second_window = options.rfc8888_leap_second_window;
+        let wall_clock = options.wall_clock;
         move |session: usize| {
             let estimator = Gcc::new(start, min, max)
                 .with_threshold_time_base(threshold_time_base)
                 .with_one_decrease_per_round_trip(one_decrease_per_round_trip)
                 .with_received_rate_bound(received_rate_bound);
-            CongestionControlBuilder::new(estimator)
+            let builder = CongestionControlBuilder::new(estimator)
                 .with_circuit_breaker(transports.breaker_for(session))
                 .with_unnegotiated_tmmbr(unnegotiated_tmmbr)
                 .with_bandwidth_probing(bandwidth_probing)
                 .with_after_drop_probe(probe_after_drop)
                 .with_recovery_probing(recovery_probing)
                 .with_send_rate_told_to_rtcp(send_rate_told_to_rtcp)
+                .with_leap_second_window(leap_second_window);
+            match wall_clock {
+                Some(anchor) => builder.with_wall_clock(anchor),
+                None => builder,
+            }
         }
     };
     let (congestion_control, handle) = congestion_control_builder(0).build_with_handle();
@@ -1355,6 +1378,7 @@ fn with_congestion_feedback_recorders(
     let share = options.congestion_feedback_share;
     let max_interval = options.congestion_feedback_max_interval;
     let wall_clock = options.wall_clock;
+    let leap_second_window = options.rfc8888_leap_second_window;
     // Each transport's arrivals are reported on that transport (the remote numbers each
     // transport on its own).
     let registry = if feedback.offers_twcc() {
@@ -1379,7 +1403,8 @@ fn with_congestion_feedback_recorders(
                 let builder = Rfc8888Builder::new()
                     .with_cadence(cadence)
                     .with_feedback_share(share)
-                    .with_max_adaptive_interval(max_interval);
+                    .with_max_adaptive_interval(max_interval)
+                    .with_leap_second_window(leap_second_window);
                 match wall_clock {
                     Some(anchor) => builder.with_wall_clock(anchor),
                     None => builder,
