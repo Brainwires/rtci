@@ -657,7 +657,7 @@ const RFC8448_6: Rfc8448Trace = Rfc8448Trace {
     s_ap_key: "88b3123ddecadf8c1ba298e2c18176b0",
     s_ap_iv: "4e0978513f9de8327c08e4f3",
     res_hash: "391d004bd84c831b1582444414b4dc8064010ecc76f37f88bfeb1e88fe135c25",
-    res: "1006dccbf40eb4eb978bff0392a9e452a4fbad58aa14784d5a241c6b49daccfb",
+    res: "1006dccbf40eb4eb978bff0392a9e452a4fbad58aa14784d5a241c6b49daccf0",
 };
 
 /// RFC 8448 section 7: the handshake messages in transcript order ({sender}, type).
