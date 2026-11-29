@@ -10,6 +10,8 @@ repository.workspace = true
 keywords = ["webrtc", "crypto", "dtls", "srtp", "sans-io"]
 categories = ["cryptography", "network-programming"]
 readme = "README.md"
+# The Wycheproof vectors (about 4.7 MB) and the test that reads them stay in the repository.
+exclude = ["tests/vectors/", "tests/wycheproof.rs"]
 
 [package.metadata.docs.rs]
 features = ["crypto-ring", "crypto-aws-lc-rs", "test-support"]
@@ -43,6 +45,8 @@ openssl = { version = "0.10.72", optional = true }
 
 [dev-dependencies]
 pem.workspace = true
+# Reads the Wycheproof JSON files (tests/wycheproof.rs).
+serde_json.workspace = true
 # The SHA-2 compression function, to compute the HMAC states ring keeps
 # (tests/ring_key_object_erasure.rs).
 sha2 = { workspace = true, features = ["compress"] }
