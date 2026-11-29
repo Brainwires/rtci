@@ -31,6 +31,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has not seen before sends PAUSED with the current PauseID and asks the session to carry it in
   the next two Regular packets (the section 6.4 count for a local pause).
 
+### Fixed
+
+- **RFC 7728 PAUSED sent before any packet names the next packet** (RFC 7728 section 8.2 as
+  corrected by Verified erratum 5540: "or, if no packet has been sent, the value one less than
+  the sequence number that will be chosen for the next packet sent (modulo 2^32)"; audit row
+  RFC7728-8.2-3). A stream paused before it sent anything (a pause asked for early, or a
+  stream bound initially paused, RFC 8853) said 0. `PauseResumeInterceptor` now chooses the
+  first sequence number itself, at random as RFC 3550 5.1 has it: every PAUSED names it minus
+  one, and the first packet sent carries it, whatever number the application wrote (later
+  packets keep the same offset). Streams that sent before pausing are unchanged.
+
 ### Added
 
 - `rtci_interceptor::PAUSE_MEDIA_BOUNDARY_MAX_WAIT` (200 ms): the longest a

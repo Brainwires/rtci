@@ -493,6 +493,9 @@ struct SenderStream {
     /// The packets not sent while paused: later sequence numbers are lowered by this many,
     /// so that the first packet after a pause follows the last one sent (section 6.1).
     dropped: u16,
+    /// The sequence number chosen for the first packet sent, when a PAUSED had to name it
+    /// before anything was sent (erratum 5540 to section 8.2).
+    first: Option<u16>,
     /// The extended sequence number of the last packet sent.
     highest: Option<u32>,
     /// PAUSED indications still owed, and when the next one is (without the RTCP session's
@@ -540,6 +543,19 @@ impl SenderStream {
                 | SenderState::Pausing { .. }
                 | SenderState::PausingAtBoundary { .. }
         )
+    }
+
+    /// The parameter of PAUSED (section 8.2): the extended sequence number of the last packet
+    /// sent "or, if no packet has been sent, the value one less than the sequence number that
+    /// will be chosen for the next packet sent (modulo 2^32)" (erratum 5540, Verified). The
+    /// interceptor renumbers what it sends (section 6.1), so it chooses that number itself:
+    /// random, as RFC 3550 5.1 has the first sequence number, kept for every later PAUSED and
+    /// given to the first packet sent (`handle_write`).
+    fn paused_sequence_number(&mut self) -> u32 {
+        match self.highest {
+            Some(highest) => highest,
+            None => u32::from(*self.first.get_or_insert_with(rand::random)).wrapping_sub(1),
+        }
     }
 
     /// Section 6.3: the stream is at "an appropriate place to pause", a media boundary:
@@ -717,10 +733,11 @@ impl PauseResumeInterceptor {
             return;
         };
         stream.state = state;
-        let entry = PauseResumeEntry::paused(ssrc, stream.pause_id, stream.highest.unwrap_or(0));
         if !stream.capability.peer_receives(PauseResumeType::Paused) {
             return;
         }
+        let entry =
+            PauseResumeEntry::paused(ssrc, stream.pause_id, stream.paused_sequence_number());
         if in_regular {
             stream.paused_left = 0;
             stream.next_paused = None;
@@ -1079,7 +1096,7 @@ impl PauseResumeInterceptor {
                     paused_due.push(PauseResumeEntry::paused(
                         *ssrc,
                         stream.pause_id,
-                        stream.highest.unwrap_or(0),
+                        stream.paused_sequence_number(),
                     ));
                 }
             }
@@ -1299,6 +1316,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                 stream.state = SenderState::Paused { requester };
                 let (ssrc, state) = (stream.ssrc, stream.state);
                 self.enter_paused(now, ssrc, state, PAUSED_REPETITIONS);
+                // The handle reads the new state at once, not at the next read or timeout.
+                self.publish();
             }
             let Some(stream) = self.senders.get_mut(&packet.header.ssrc) else {
                 return Ok(());
@@ -1307,6 +1326,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                 // Paused: nothing is sent (sections 6.3, 6.4). Keepalives are ICE's.
                 stream.dropped = stream.dropped.wrapping_add(1);
                 return Ok(());
+            }
+            if stream.highest.is_none()
+                && let Some(first) = stream.first
+            {
+                // The first packet sent carries the number a PAUSED announced (erratum 5540).
+                stream.dropped = packet.header.sequence_number.wrapping_sub(first);
             }
             packet.header.sequence_number =
                 packet.header.sequence_number.wrapping_sub(stream.dropped);
@@ -1324,6 +1349,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
         if let Some((ssrc, state)) = pause_after {
             // After the packet that ended the frame, which PAUSED names.
             self.enter_paused(now, ssrc, state, PAUSED_REPETITIONS);
+            self.publish();
         }
         Ok(())
     }
@@ -1410,6 +1436,7 @@ impl Interceptor for PauseResumeInterceptor {
                 audio,
                 last_timestamp: None,
                 frame_ended: false,
+                first: None,
             });
             stream.capability = capability;
             stream.audio = audio;
