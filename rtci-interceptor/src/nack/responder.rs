@@ -1412,7 +1412,8 @@ impl NackResponderInterceptor {
         // RFC 8854 section 8: "when probing bandwidth ... FEC data SHOULD be used as the
         // additional data". A FEC encoder that fills clusters for a stream of the session that
         // sends gets the request next and fills it; the pacer (`fill`) sends what it makes.
-        if fill.is_some()
+        if false
+            && fill.is_some()
             && self
                 .fec_probe_streams
                 .iter()
