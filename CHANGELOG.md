@@ -17,6 +17,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RFC8842-5.5-3 (data accepted on the old and the new association while a new one forms) moves
   from `missing` to `partial`: the SRTP half is implemented and tested (the previous keys still
   read late packets); the DTLS-record half is still missing (the endpoint is replaced at once).
+- `docs/conformance.md` no longer lists `RTCDTMFSender` as "Not implemented, on purpose" (it
+  was listed twice); `RTCRtpSender::dtmf()` implements it. The status block of
+  `docs/conformance/audit/rfc4733.md` now says what exists: the telephone-event type, the
+  default formats and the DTMF sender.
+
+### Testing
+
+- **Five SHOULD rows closed by tests of behaviour that already existed**
+  (`conf/media-26-should-tests`; no code change, no default change):
+  - AV1RTP-10-2 and RFC8852-5-1: between two peers built with the defaults the Dependency
+    Descriptor, MID and RtpStreamId header extensions leave encrypted under Cryptex (offered and
+    answered by default), and the RTCP SDES items (CNAME, MID, RtpStreamId) in encrypted SRTCP
+    (`tests/header_extension_encryption_by_default_rtc2rtc.rs`).
+  - RFC3264-5.1-7: an offer of each direction lists formats the offerer sends, receives or
+    both, and only what the codec preferences keep (`tests/jsep_offer_formats_by_direction.rs`).
+  - RFC3389-4-1: a comfort noise packet carries the timestamp of the start of its noise period
+    (`a_comfort_noise_packet_carries_the_start_of_its_noise_period`).
+  - RFC4733-2.5.1.4-3: in a session that negotiated RED for telephone events, with RED sent
+    whenever negotiated, every DTMF event packet leaves as plain telephone-event
+    (`event_packets_leave_plain_in_a_session_that_negotiated_red_for_events`).
 
 ## [0.3.0] - 2026-11-29
 

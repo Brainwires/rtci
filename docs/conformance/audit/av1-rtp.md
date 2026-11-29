@@ -9,7 +9,7 @@ and A.10 carry no normative keyword. MUST NOT / SHALL / REQUIRED count as MUST, 
 as SHOULD, OPTIONAL as MAY.
 
 - MUST: tested 59 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 12
-- SHOULD: tested 13 / untested 0 / partial 1 / missing 0 / violated 0 / n-a 1
+- SHOULD: tested 14 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 1
 - MAY: tested 7 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 3
 
 96 clauses (71 MUST, 15 SHOULD, 10 MAY), counted from the table.
@@ -97,7 +97,7 @@ produces, or what a decoder does, are `n-a` and say so.
 | AV1RTP-8.1-2 | 8.1 | MAY | Sender also starts new coded video sequences on the other simulcast encodings | n-a | | | Application drives the encoders |
 | AV1RTP-8.2-1 | 8.2 | MUST | Layer Refresh Requests use the VP9 LRR format with the SID high bit 0 | tested | `rtci-rtcp/src/payload_feedbacks/layer_refresh_request.rs` (`LrrEntry::av1`, `LrrEntry::vp9`) | `an_av1_layer_refresh_request_uses_the_vp9_format_with_a_two_bit_sid` | The VP9 layout with the SID's high bit 0. `ccm lrr` is not offered by default (JSEP) |
 | AV1RTP-10-1 | 10 | SHOULD | Data origin authentication and integrity protection of the RTP packet (for example SRTP) | tested | `rtci-srtp/src/context/srtp.rs` | `rtci-srtp/src/context/srtp_test.rs::test_rtp_invalid_auth` | Always SRTP in WebRTC; clause detail in `rfc3711.md` |
-| AV1RTP-10-2 | 10 | SHOULD | Header extensions such as the Dependency Descriptor are encrypted (RFC 6904 or a successor) | partial | `src/peer_connection/cryptex.rs` | | RFC 6904 is not implemented (`rfc6904.md`); Cryptex (RFC 9335) is, and covers any header extension when negotiated (`rfc9335.md` for its tested status). No Dependency Descriptor exists to protect |
+| AV1RTP-10-2 | 10 | SHOULD | Header extensions such as the Dependency Descriptor are encrypted (RFC 6904 or a successor) | tested | `src/peer_connection/cryptex.rs` (`RTCRtpHeaderEncryptionPolicy::Negotiate`, the default), `configure_default_header_extensions` (the Dependency Descriptor) | `tests/header_extension_encryption_by_default_rtc2rtc.rs::two_default_peers_send_the_dependency_descriptor_encrypted` | media-26: the old note was stale ("no Dependency Descriptor exists"): `rtci-rtp/src/codec/dependency_descriptor` exists and the default header extensions negotiate it for video. Cryptex (RFC 9335, a successor of RFC 6904 for this purpose) is offered and answered by default (W3C webrtc-extensions 10.2's "negotiate"): between two default peers a packet with a Dependency Descriptor element leaves with the Cryptex profile (0xC0DE / 0xC2DE) and none of the element's bytes in the datagram, and the receiver reads it as written. Mutation (`#[default]` on `Disable`) fails the test. Against a peer without Cryptex (browsers today) the element goes in the clear: the peer decides. RFC 6904 is implemented in `rtci-srtp` but a peer connection negotiates it for the audio levels only (`rfc6904.md`) |
 | AV1RTP-10-3 | 10 | MUST | Decoders discard reserved OBU types and reserved metadata OBU types | n-a | | | Decoder's job. The depacketizer passes reserved types through (`depacketizer.rs:159-168`) |
 | AV1RTP-10-4 | 10 | SHOULD | Temporal delimiter and tile list OBUs carried in the RTP payload are filtered out | tested | `depacketizer.rs:162-168` | `test_skip_temporal_delimiter`, `tile_list_and_temporal_delimiter_obus_are_ignored` | Both halves tested |
 | AV1RTP-10-5 | 10 | SHOULD NOT | Middle boxes do not parse OBUs they do not support | n-a | | | Endpoint, not SFU |
@@ -197,8 +197,8 @@ registering the Dependency Descriptor URI (A.9-1), the SDP tests of gap 7 (7.2.1
    `AV1/90000`.
 8. **FIR handling detail (S).** AV1RTP-8.1-1: filter by FCI SSRC and drop repeated sequence numbers
    before delivery (same work package as `rfc5104.md`).
-9. **Header extension encryption (S, decision).** AV1RTP-10-2: record that Cryptex is the chosen
-   mechanism and RFC 6904 is not implemented on purpose.
+9. **Header extension encryption.** Done (media-26): AV1RTP-10-2 is `tested`; Cryptex is
+   negotiated by default.
 
 ## Bugs found
 

@@ -234,6 +234,46 @@ fn a_comfort_noise_packet_never_carries_the_marker() -> Result<()> {
     Ok(())
 }
 
+/// RFC 3389 section 4: "The RTP header for the comfort noise packet SHOULD be constructed as
+/// if the comfort noise were an independent codec. Thus, the RTP timestamp designates the
+/// beginning of the comfort noise period." A CN packetizer stamps each CN packet with the
+/// stream's timestamp at the instant the packet is given, the start of the noise period it
+/// describes, whatever its length: a noise period of 800 samples is announced at its start,
+/// an update 400 samples into it carries those 400 samples later, and after the talkspurt the
+/// caller skipped (1600 samples of speech sent in another format), the packet of the next
+/// noise period carries that period's start, not the instant the previous one was announced
+/// nor the end of the period it describes. The level and the coefficients of a payload (here
+/// order 4, five octets) do not move the timestamp: CN is not a sample-based format.
+#[test]
+fn a_comfort_noise_packet_carries_the_start_of_its_noise_period() -> Result<()> {
+    let now = Instant::now();
+    let mut cn = packetizer(1200, Box::new(ComfortNoisePayloader), 8000);
+    let payload = Bytes::from_static(&[40, 127, 100, 140, 127]);
+
+    let first = cn.packetize(now, &payload, 400)?;
+    assert_eq!(1, first.len());
+    let start = first[0].header.timestamp;
+    let update = cn.packetize(now, &payload, 400)?;
+    assert_eq!(1, update.len());
+    assert_eq!(
+        start.wrapping_add(400),
+        update[0].header.timestamp,
+        "an update 400 samples into the noise period"
+    );
+
+    // Speech for 1600 samples, sent in another format; then a new noise period.
+    cn.skip_samples(1600);
+    let next = cn.packetize(now, &payload, 800)?;
+    assert_eq!(1, next.len());
+    assert_eq!(
+        start.wrapping_add(400 + 400 + 1600),
+        next[0].header.timestamp,
+        "the next noise period starts after the first (800) and the talkspurt (1600)"
+    );
+    assert_eq!(payload, next[0].payload, "the CN payload, one per packet");
+    Ok(())
+}
+
 /// RFC 3550 section 5.1: "The initial value of the timestamp SHOULD be random, as for the
 /// sequence number." Packetizers made one after another stamp their first packet with
 /// timestamps spread over the whole 32-bit space.
