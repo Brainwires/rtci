@@ -231,7 +231,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `DefaultInterceptorOptions::rtcp_share_follows_send_rate` | tuning with NO specification behind it, off in every profile (opt-in): this endpoint's own SSRCs schedule their regular reports with at most 5% of a session in which every endpoint sends at this endpoint's congestion-controlled rate (5% x send rate x members / local SSRCs), so the endpoint behind a link that collapsed one way stops spending the other direction's share on it; the intervals calculated for the peer are untouched. RFC 3550 6.2 sizes the RTCP bandwidth from the session bandwidth and 6.3.1 shares it equally among the members, whatever each direction carries; RFC 4585 4.3 leaves an asymmetric link to the application's b=RS / b=RR. Not a Performance value: that profile's T_rr_interval of 1 s already takes regular RTCP to about 22 kbit/s on such a link, and measured beside it the option adds nothing (CHANGELOG, docs/capacity-instrument.md). libwebrtc computes no RTCP bandwidth (modules/rtp_rtcp/source/rtcp_sender.cc::RTCPSender::ComputeTimeUntilNextReport @ a222406d: a fixed report interval, 1 s video, 5 s audio), so there is no share to follow |
 | `DefaultInterceptorOptions::circuit_breaker_automatic_restart` | RFC 8083 4.5: a ceased flow is restarted by the breaker on the receiver's reports that the cause has gone, on in every profile that has a breaker (cb.enabled); off leaves every restart to the application. libwebrtc has no circuit breaker |
 
-## Examined: the default is libwebrtc's too, or already the RFC's (48)
+## Examined: the default is libwebrtc's too, or already the RFC's (49)
 
 | Setting | Note |
 |---|---|
@@ -248,6 +248,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `SettingEngineBuilder::with_sdp_media_level_fingerprints` | media level, as Chromium writes them (fixtures) |
 | `SettingEngineBuilder::with_implicit_rollback` | on, as browsers (perfect negotiation); RFC 9429 does not forbid it |
 | `SettingEngineBuilder::with_nominated_candidates_only` | off: RFC 9429 5.2.2 (every gathered candidate), as Chromium; RFC 8839 4.4.1.2.2 says the opposite |
+| `SettingEngineBuilder::with_answer_destination_from_remote_candidates` | off: a received a=remote-candidates is parsed and its values ignored (RFC 9429 5.8), the answer names this side's selected pair; RFC 8839 4.4.2 says the opposite. libwebrtc does not parse the attribute (api/webrtc_sdp.cc @ a222406d has no remote-candidates line) and Firefox parses it without using it (dom/media/webrtc/sdp SdpAttribute kRemoteCandidatesAttribute, nothing in jsep/). Two lite agents take the named pair in every profile (RFC 8445 8.2, RFC 8839 4.4.2.2) |
 | `SettingEngineBuilder::with_dtls_new_association_without_ice_restart` | off (RFC 9429 5.8.3, 5.11); Chromium never asks for a new association |
 | `SettingEngineBuilder::with_unnegotiated_header_extensions` | off: only negotiated ids are sent (RFC 8285 4.1.2), as libwebrtc |
 | `SettingEngineBuilder::with_unnegotiated_rtcp_feedback` | off: only negotiated feedback (RFC 4585 4.2), as libwebrtc |

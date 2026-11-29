@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   draft-03 5.1: the `rate` "SHALL be larger than 1000 Hz"). A remote FlexFEC format is negotiated
   only at a registered rate, so none of 1000 Hz or less is offered or answered. The default codecs
   (90 kHz) are unchanged (`conf/audit-12-must-row-verdicts`).
+- The values of a received `a=remote-candidates` are ignored (RFC 9429 5.8: "MUST be parsed ...
+  but their values are ignored"): an answer to an offer carrying the attribute names the pair
+  this side's ICE agent selected as its `m=` / `c=` destination, no longer the local candidate
+  the offer names. The two differ only when the offer and the agent disagree (the race of
+  RFC 8839 Appendix B); both are listed as candidates either way. Browsers never send the
+  attribute (libwebrtc does not parse it; Firefox parses it and does not use it). New, additive:
+  `SettingEngineBuilder::with_answer_destination_from_remote_candidates(true)` restores the
+  RFC 8839 4.4.2 form for a peer that is an RFC 8839 ICE agent rather than a JSEP endpoint (no
+  profile turns it on). Two lite agents are unchanged: the controlled one still takes the pair
+  the values name and answers with that candidate alone, the only way it learns the
+  controlling agent's choice (RFC 8445 8.2, RFC 8839 4.4.2.2). Rows: RFC9429-5.8.2-8
+  `violated` to `tested`, RFC8839-4.4.2-4 `n/a` to `conflict`; `draft-work.md` #29 updated and
+  #31, `spec-issues.md` row 32 (`conf/jsep-100-remote-candidates-ignored`).
 
 ### Documentation
 

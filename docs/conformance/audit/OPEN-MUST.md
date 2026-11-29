@@ -6,25 +6,25 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 655; rows that
-  apply: 5105.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5099 of 5105 (99.9 %).
-- Tested as the default (`tested`): 5061 of 5105 (99.1 %); `setting`: 27; `conflict` (two specifications conflict, the governing one's form is the default): 11.
-- Open (not tested in any form): 6: 0 untested, 3 partial, 2 missing, 1 violated.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 654; rows that
+  apply: 5106.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5101 of 5106 (99.9 %).
+- Tested as the default (`tested`): 5062 of 5106 (99.1 %); `setting`: 27; `conflict` (two specifications conflict, the governing one's form is the default): 12.
+- Open (not tested in any form): 5: 0 untested, 3 partial, 2 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 27 | 20 |
 | B | implemented, lacking a test that fails without it | 0 | 0 |
-| C | partly implemented | 2 | 0 |
+| C | partly implemented | 1 | 0 |
 | D | not implemented | 2 | 0 |
-| E | cannot be met or observed inside this engine | 13 | 6 |
+| E | cannot be met or observed inside this engine | 14 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
 | all | | 44 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 4 rows, 1 of size S, 3 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 3 rows, 1 of size S, 2 of size M, 0 of size L. They are listed below by owner and size.
 - Owner decisions (class E with a proposal: `n/a`, or an engine-side guarantee to test): 2 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows:
 
@@ -38,7 +38,6 @@ become `setting` only if such a cell is named, or close when the default changes
 |---|---|---|---|---|---|---|---|---|---|
 | dtls-srtp | 0 | 0 | 2 | 1 | 0 | 3 | 1 | 2 | 0 |
 | dtls-srtp / crypto | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 1 | 0 |
-| jsep | 0 | 1 | 0 | 0 | 0 | 1 | 0 | 1 | 0 |
 | media (media-25) | 0 | 1 | 0 | 0 | 0 | 1 | 1 | 0 | 0 |
 
 ## Rows
@@ -74,12 +73,12 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| RFC9429-5.8.2-8 | `rfc9429.md` | a=remote-candidates is parsed, value ignored | violated | C | audit-12: ignore a=remote-candidates values by default (the answer's destination from this side's selected pair); RFC 8839 4.4.2's use behind a setting, then RFC8839-4.4.2-4 conflict; decide first whether the lite-to-lite update (RFC 8445 8.2, RFC8839-4.4.2.2-1) keeps the values | M | jsep |
 | RFC6184-7.2.2-1 | `rfc6184.md` | De-interleaving process (DON-ordered output, ... | partial | C | Owner decision 2026-11-26, a standing departure: this default does not follow RFC 6184 section 7.2 (PDON starts at the DON before the earliest buffered one, not 0, which would deliver a DON 0 last); the RFC form is `MediaEngine::set_h264_literal_pdon(true)`, set by `StrictRfc` (`H264DeinterleavingBuffer::with_literal_pdon(true)` in rtci-rtp) | S | media (media-25) |
 | RFC6347-4.1.1.1-5 | `rfc6347.md` | Inform the upper layer of a transport PMTU-exceeded indication | missing | D | audit-12: an input for a datagram that exceeded the path MTU (refused send, ICMP Packet Too Big), as handle_ice_transport_error takes ICMP for ICE, carried to the DTLS connection and from it to SCTP (set_path_mtu) and the application | M | dtls-srtp |
 | RFC9147-4.4-7 | `rfc9147.md` | If there is a transport protocol indication that the PMTU was ... | missing | D | audit-12: as RFC6347-4.1.1.1-5 (one input serves DTLS 1.2 and 1.3) | M | dtls-srtp |
 | RFC6347-4.2.1-8 | `rfc6347.md` | Server uses the same version in HelloVerifyRequest as in ServerHello | partial | E | Cannot be met: RFC 6347 4.2.1 contradicts itself (SHOULD DTLS 1.0 in the HelloVerifyRequest, MUST the ServerHello version). Coordinator ruling 2026-11-26: the default keeps the SHOULD, as OpenSSL does; the MUST form is with_hello_verify_request_version(PROTOCOL_VERSION1_2), StrictRfc not on it; listed under Standing departures from a MUST (dtlsrows2) | S | dtls-srtp |
 | RFC7714-13.1-3 | `rfc7714.md` | All keys erased when no longer needed | partial | E | Tested (default provider ring, optimised build, x86-64 Linux with the oldest supported compiler and stable, AArch64 macOS, CI job key_residue): no key an SRTP session derives is found in any form in the dead stack frames of the thread after building, packets, re-keying or tearing down, nor (Linux) anywhere else in the process after the teardown; either provider, unoptimised and optimised builds, the same compilers: building and tearing down leave nothing on the stack (the overwrite is 128 KiB deep unoptimised, 32 KiB optimised) and every heap copy is erased. Not met or not shown: the AWS-LC provider's packet path leaves HMAC-SHA1 states and a GHASH table entry in dead stack frames for every packet (its own frames; known_limit_with_aws_lc_the_packet_path_leaves_keys_in_dead_stack_frames, ignored); the packet path of a build with `debug_assertions` off for rtci-crypto but `aes` unoptimised; CPU registers and what saves them (signal frames, lazy thread-local set-up); Windows and other architectures not measured; a provider deeper than the overwrite. DTLS (measured, zeroize-5): no secret of key derivation in a dead stack frame after any step, either provider, every build and compiler measured; not shown: the record path (ring ChaCha20-Poly1305 per record, AWS-LC GHASH / HMAC-SHA1), AES-CCM below rustc 1.99.1 optimised (1 to 3 round keys), IVs; the unoptimised record path is overwritten (dtls-34) and asserted. Unproven for both: registers and signal frames, the Windows stack (heap side only), AWS-LC internals. Closes by the AWS-LC packet / record path erased or the provider taken out of the claim, the ChaCha20 / old-compiler AES-CCM record residue erased or accepted, and the owner accepting the remaining items as outside the clause for an engine | M | dtls-srtp / crypto |
+| RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the owner changes the default | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the owner changes the default | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the owner changes the default | S | jsep |
 | RFC8445-10-1 | `rfc8445.md` | A compliant agent tells its peer with the ice2 ICE option | conflict | E | `conflict` (jsep-98): as RFC8839-4.3.2-3; offers always say `ice2` | S | jsep (jsep-98) |

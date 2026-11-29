@@ -671,17 +671,26 @@ impl RTCPeerConnection {
 
     /// What a description this side makes says of the pair ICE selected (RFC 8839 sections
     /// 4.2.1.2, 4.3.4, 4.4.1.2.2 and 4.4.2): the `m=` / `c=` destination of the sections that
-    /// carry the candidates, the selected pair's local candidate (in an answer to an offer
-    /// with `a=remote-candidates`, the local candidate it names), and, in an offer of the
+    /// carry the candidates, the selected pair's local candidate, and, in an offer of the
     /// controlling agent, the `a=remote-candidates` values: the pair's remote candidate.
     /// Nothing while no pair is selected, or while an ICE restart is staged (its description
     /// is an initial one again).
+    ///
+    /// The values of a received `a=remote-candidates` are ignored (RFC 9429 section 5.8); with
+    /// `with_answer_destination_from_remote_candidates`, an answer's destination is the local
+    /// candidate they name instead (RFC 8839 section 4.4.2). Two lite agents: the controlled
+    /// one's pair is cleared while it takes the named one (`apply_remote_transport`), and its
+    /// answer lists that candidate alone (`offered_local_candidates`), which makes it the
+    /// destination.
     fn selected_pair_in_sdp(&self, offer: bool) -> (Option<(std::net::IpAddr, u16)>, Vec<String>) {
         let ice = self.ice_transport();
         if ice.has_pending_restart() {
             return (None, vec![]);
         }
         if !offer
+            && self
+                .setting_engine
+                .answer_destination_from_remote_candidates
             && let Some((address, port)) = self
                 .remote_description()
                 .and_then(|r| r.parsed.as_ref())

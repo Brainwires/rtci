@@ -1,6 +1,6 @@
 //! What later descriptions say of the candidate pair ICE selected, between two `rtci` peers on
 //! a simulated UDP network in virtual time (RFC 8839 sections 4.2.1.2, 4.3.4, 4.4.1.2.2,
-//! 4.4.1.3, 4.4.2, 5.1 and 5.2; RFC 8445 section 8.2).
+//! 4.4.1.3, 4.4.2, 5.1 and 5.2; RFC 8445 section 8.2; RFC 9429 section 5.8).
 
 use anyhow::{Result, bail};
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
@@ -222,7 +222,8 @@ fn destination(sdp: &str) -> (String, String) {
 /// Before ICE selects a pair the default candidate (the server-reflexive one) is the
 /// destination; once it has, the selected pair's local candidate is, in the offer and in the
 /// answer, and the controlling agent's offer names the pair's remote candidate in
-/// `a=remote-candidates`, which the answerer takes as its destination.
+/// `a=remote-candidates`. (Here the answerer's selected pair and the named candidate agree;
+/// `an_answer_ignores_the_candidate_remote_candidates_names` makes them differ.)
 #[test]
 fn once_ice_selected_a_pair_descriptions_name_it() -> Result<()> {
     let mut world = World {
@@ -288,6 +289,148 @@ fn once_ice_selected_a_pair_descriptions_name_it() -> Result<()> {
         "never in an answer (RFC 8839 section 4.4.2): {}",
         answer.sdp
     );
+    world.peers[1]
+        .pc
+        .set_local_description(now, answer.clone())?;
+    world.peers[0].pc.set_remote_description(now, answer)?;
+    world.run("still connected", |peers| peers.iter().all(|p| p.connected))
+}
+
+/// A candidate's transport address, as the (address, port) of its SDP line.
+type Candidate = (String, String);
+
+/// The answerer's selected pair, as (address, port) of its local candidate.
+fn selected_local(peer: &Peer) -> Option<Candidate> {
+    peer.pc
+        .sctp()
+        .and_then(|sctp| {
+            sctp.transport()
+                .ice_transport()
+                .get_selected_candidate_pair()
+        })
+        .map(|pair| (pair.local().address.clone(), pair.local().port.to_string()))
+}
+
+/// Two full agents, the answerer (peer 1) with two host candidates. Once connected, the
+/// controlling offerer's later offer names the answerer's selected candidate in
+/// `a=remote-candidates`; the offer peer 1 is given names its other candidate instead. Returns
+/// the answer, the answerer's selected local candidate and the candidate the offer named, both
+/// as (address, port).
+fn answer_to_an_offer_naming_the_other_candidate(
+    answerer: SettingEngineBuilder,
+) -> Result<(World, RTCSessionDescription, Candidate, Candidate)> {
+    let mut world = World {
+        peers: vec![
+            Peer::new(&["10.0.0.1:5000"], false)?,
+            Peer::with_settings(&["10.0.0.2:5000", "10.0.0.3:5000"], answerer)?,
+        ],
+        now: Instant::now(),
+    };
+    let a = world.peers[0].addrs[0];
+    let (b, c) = (world.peers[1].addrs[0], world.peers[1].addrs[1]);
+    world.negotiate([vec![host(&a)?], vec![host(&b)?, host(&c)?]])?;
+    world.run("the connection", |peers| {
+        peers.iter().all(|p| p.connected && p.channel_open)
+    })?;
+
+    let selected = selected_local(&world.peers[1]).expect("the answerer selected a pair");
+    let offer = world.peers[0].pc.create_offer(None)?;
+    // Preconditions: the offer carries the attribute, naming the answerer's selected candidate.
+    let named = attributes(&offer.sdp, "remote-candidates");
+    assert_eq!(
+        named,
+        vec![format!("1 {} {}", selected.0, selected.1)],
+        "the controlling agent's offer names the pair: {}",
+        offer.sdp
+    );
+    let other = [b, c]
+        .into_iter()
+        .map(|addr| (addr.ip().to_string(), addr.port().to_string()))
+        .find(|candidate| *candidate != selected)
+        .expect("the answerer's other candidate");
+    assert_ne!(
+        other, selected,
+        "the named candidate is not the selected one"
+    );
+    let edited = offer.sdp.replace(
+        &format!("a=remote-candidates:{}", named[0]),
+        &format!("a=remote-candidates:1 {} {}", other.0, other.1),
+    );
+    assert_eq!(
+        attributes(&edited, "remote-candidates"),
+        vec![format!("1 {} {}", other.0, other.1)],
+        "{edited}"
+    );
+
+    let now = world.now;
+    world.peers[0]
+        .pc
+        .set_local_description(now, offer.clone())?;
+    world.peers[1]
+        .pc
+        .set_remote_description(now, RTCSessionDescription::offer(edited)?)?;
+    let answer = world.peers[1].pc.create_answer(None)?;
+    // A full agent's answer lists every candidate, the named one included (RFC 9429 section
+    // 5.3.2; RFC 8839 section 4.4.2: "a "candidate" attribute in the answer for each
+    // candidate in the "remote-candidates" attribute").
+    let listed = attributes(&answer.sdp, "candidate");
+    assert_eq!(listed.len(), 2, "{}", answer.sdp);
+    assert!(
+        listed
+            .iter()
+            .any(|line| line.contains(&format!(" {} {} typ host", other.0, other.1))),
+        "{}",
+        answer.sdp
+    );
+    assert!(
+        attributes(&answer.sdp, "remote-candidates").is_empty(),
+        "{}",
+        answer.sdp
+    );
+    Ok((world, answer, selected, other))
+}
+
+/// RFC 9429 section 5.8: "Any "a=remote-candidates" attributes MUST be parsed as specified in
+/// [RFC8839], Section 5.2, but their values are ignored." An offer naming another candidate
+/// of the answerer than the one its ICE agent selected leaves the answer's `m=` / `c=`
+/// destination at the selected pair's local candidate, and the connection goes on.
+#[test]
+fn an_answer_ignores_the_candidate_remote_candidates_names() -> Result<()> {
+    let (mut world, answer, selected, _) =
+        answer_to_an_offer_naming_the_other_candidate(SettingEngineBuilder::new())?;
+    assert_eq!(
+        destination(&answer.sdp),
+        (selected.1.clone(), selected.0.clone()),
+        "the selected pair's local candidate, not the named one: {}",
+        answer.sdp
+    );
+    let now = world.now;
+    world.peers[1]
+        .pc
+        .set_local_description(now, answer.clone())?;
+    world.peers[0].pc.set_remote_description(now, answer)?;
+    world.run("still connected", |peers| peers.iter().all(|p| p.connected))?;
+    assert_eq!(selected_local(&world.peers[1]), Some(selected));
+    Ok(())
+}
+
+/// RFC 8839 section 4.4.2 with `with_answer_destination_from_remote_candidates(true)`: the
+/// answerer "MUST set the default destination for media to the candidates in the
+/// "remote-candidates" attribute from the offer", here the candidate its ICE agent did not
+/// select.
+#[test]
+fn an_answer_takes_the_candidate_remote_candidates_names_when_asked() -> Result<()> {
+    let (mut world, answer, selected, other) = answer_to_an_offer_naming_the_other_candidate(
+        SettingEngineBuilder::new().with_answer_destination_from_remote_candidates(true),
+    )?;
+    assert_eq!(
+        destination(&answer.sdp),
+        (other.1.clone(), other.0.clone()),
+        "the named candidate: {}",
+        answer.sdp
+    );
+    assert_ne!(destination(&answer.sdp), (selected.1, selected.0));
+    let now = world.now;
     world.peers[1]
         .pc
         .set_local_description(now, answer.clone())?;
