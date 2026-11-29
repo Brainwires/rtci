@@ -145,7 +145,7 @@ impl<T> Parked<T> {
 
     /// The addresses of the dead frames: the area below the floor.
     pub fn dead_range(&self) -> Range<usize> {
-        self.area.start..self.floor
+        self.floor..self.floor
     }
 
     /// The area below the floor: the dead frames of the work, down to the area's low end.
