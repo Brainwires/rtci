@@ -5,7 +5,7 @@
 mod rtcp_session_common;
 
 use rtci_interceptor::{Interceptor, RtcpBandwidth, RtcpSessionControl};
-use rtcp::extended_report::{ExtendedReport, ReceiverReferenceTimeReportBlock};
+use rtcp::extended_report::{DLRRReportBlock, ExtendedReport, ReceiverReferenceTimeReportBlock};
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::sender_report::SenderReport;
 use rtcp_session_common::*;
@@ -148,6 +148,63 @@ fn a_sender_report_from_near_a_leap_second_is_ignored() {
     assert!(
         blocks.iter().all(|&block| block == lsr),
         "{blocks:?} against {lsr}"
+    );
+}
+
+/// RFC 7164 section 5: "generating or using NTP timestamps during the entire last second of a
+/// day on which a positive leap second has been scheduled SHOULD be avoided", for an XR
+/// receiver reference time (RFC 3611 4.4) as for a sender report's timestamp (section 5.1). A
+/// reference time stamped 23:59:59.5 on the last day of a month does not replace the one
+/// before it: the DLRR block (RFC 3611 4.5) keeps answering that one.
+#[test]
+fn a_receiver_reference_time_from_near_a_leap_second_is_not_answered() {
+    let base = Instant::now();
+    let mut chain = chain(builder().with_bandwidth(busy_session()));
+    chain.bind_local_stream(&video(100));
+    control(&mut chain, base, RtcpSessionControl::Start);
+    chain.handle_write(rtp(base, 100, 1, 0)).unwrap();
+    let rrtr = |seconds: u64, millis: u64| -> Box<dyn rtcp::Packet> {
+        Box::new(ExtendedReport {
+            sender_ssrc: 300,
+            reports: vec![Box::new(ReceiverReferenceTimeReportBlock {
+                ntp_timestamp: SystemInstant::unix2ntp(Duration::from_millis(
+                    seconds * 1000 + millis,
+                )),
+            })],
+        })
+    };
+    let earlier = SystemInstant::unix2ntp(Duration::from_secs(LAST_SECOND - 10));
+    assert!(!near_leap_second(earlier));
+    assert!(near_leap_second(SystemInstant::unix2ntp(
+        Duration::from_millis(LAST_SECOND * 1000 + 500)
+    )));
+    chain
+        .handle_read(rtcp(base, vec![rrtr(LAST_SECOND - 10, 0)]))
+        .unwrap();
+    chain
+        .handle_read(rtcp(
+            base + Duration::from_millis(100),
+            vec![rrtr(LAST_SECOND, 500)],
+        ))
+        .unwrap();
+    read(&mut chain);
+    let sent = run(&mut chain, base + Duration::from_secs(3));
+    let answered: Vec<u32> = sent
+        .iter()
+        .flat_map(|sent| sent.get::<ExtendedReport>())
+        .flat_map(|xr| {
+            xr.reports
+                .iter()
+                .filter_map(|block| block.as_any().downcast_ref::<DLRRReportBlock>())
+                .flat_map(|dlrr| dlrr.reports.iter().map(|r| r.last_rr))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(!answered.is_empty(), "the reference time is answered");
+    let lrr = (earlier >> 16) as u32;
+    assert!(
+        answered.iter().all(|&last| last == lrr),
+        "{answered:?} against {lrr}"
     );
 }
 

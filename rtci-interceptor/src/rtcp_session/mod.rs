@@ -2042,9 +2042,12 @@ impl RtcpSessionInterceptor {
                 self.observe_report_blocks(now, &rr.reports);
             } else if let Some(xr) = any.downcast_ref::<ExtendedReport>() {
                 for block in &xr.reports {
+                    // RFC 7164 section 5: a receiver reference time from near a leap second is
+                    // not used either; the DLRR block keeps answering the last one before it.
                     if let Some(rrtr) = block
                         .as_any()
                         .downcast_ref::<ReceiverReferenceTimeReportBlock>()
+                        && !near_leap_second(rrtr.ntp_timestamp)
                         && (self.reference_times.len() < MAX_REFERENCE_TIMES
                             || self.reference_times.contains_key(&xr.sender_ssrc))
                     {
