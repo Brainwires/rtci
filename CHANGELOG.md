@@ -23,10 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the SSRC they bound once the elements stop. Setting for the old form:
   `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet(true)` (for a middlebox
   that needs them on every packet).
+- **rtci-video's `VideoSender` leaves room for the engine's header extensions**
+  (`conf/rtp-13-header-extension-mtu-budget`; RFC 7941 section 4.2.2, RFC 8852 section 3.3;
+  audit rows RFC7941-4.2.2-1 and RFC8852-3.3-4, now `tested`). It gave its pipeline the whole
+  `DEFAULT_RTP_MTU` (1200) for the RTP packet, and the engine then added the MID, the
+  transport-wide sequence number, abs-send-time and the rest on top: key frames went out in
+  packets of up to about 1216 octets of RTP (and 2 more as RTX). Its payloads are now smaller by
+  `RTCRtpSender::max_packet_expansion` (about 18 octets with the default extensions and RTX), so
+  the RTP packet on the wire stays within `DEFAULT_RTP_MTU`. No setting: a `SendPipeline` made
+  directly keeps the `mtu` its `RtpStreamConfig` gives.
 
 ### Added
 
 - `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet` (rtp-12, above).
+- `RTCRtpSender::max_packet_expansion` (rtp-13): the most octets the engine adds to a packet
+  the sender writes (the header extension elements it stamps, with the block header and
+  padding, and RTX's original sequence number), for sizing payloads to an MTU (RFC 7941
+  section 4.2.2).
 
 ## [0.3.0] - 2026-11-29
 

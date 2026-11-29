@@ -37,8 +37,10 @@ use crate::send::{
     SendStats,
 };
 
-/// The largest RTP packet the sender writes, header included (the engine's default MTU leaves
-/// room for SRTP, the header extensions and an RTX header within 1280 octets of IPv6).
+/// The largest RTP packet the sender puts on the wire, header and the engine's header
+/// extensions included (it leaves room for SRTP within 1280 octets of IPv6). The pipeline's
+/// packets are made smaller by what the engine may add to them
+/// (`RTCRtpSender::max_packet_expansion`, RFC 7941 section 4.2.2, RFC 8852 section 3.3).
 pub const DEFAULT_RTP_MTU: usize = 1200;
 
 /// Where the RTP stream starts (RFC 3550 5.1: both random).
@@ -96,6 +98,10 @@ impl VideoSender {
         let payloader = s
             .payloader(&codec.rtp_codec)
             .map_err(|e| Error::Engine(e.to_string()))?;
+        // RFC 7941 section 4.2.2: the payload leaves room for the header extensions (and the
+        // RTX original sequence number) the engine adds, so the packet on the wire stays
+        // within DEFAULT_RTP_MTU.
+        let expansion = s.max_packet_expansion();
         let pipeline = SendPipeline::new(
             factory,
             payloader,
@@ -104,7 +110,7 @@ impl VideoSender {
                 payload_type: codec.payload_type,
                 first_sequence_number: start.first_sequence_number,
                 first_timestamp: start.first_timestamp,
-                mtu: DEFAULT_RTP_MTU,
+                mtu: DEFAULT_RTP_MTU.saturating_sub(expansion),
             },
             config,
         );

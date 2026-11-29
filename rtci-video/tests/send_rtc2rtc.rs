@@ -62,7 +62,7 @@ use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use rtci_video::codec::vp8::{Vp8Decoder, Vp8Encoder};
 use rtci_video::decoder::{DecodeError, VideoDecoder};
 use rtci_video::encoder::{EncodeError, VideoEncoder};
-use rtci_video::engine::{RtpStart, VideoReceiver, VideoSender};
+use rtci_video::engine::{DEFAULT_RTP_MTU, RtpStart, VideoReceiver, VideoSender};
 use rtci_video::picture::{I420Buffer, TestSource, psnr};
 use rtci_video::send::{FrameOutcome, KeyFrameDecision, SendConfig, SendStats};
 use rtci_video::stats::ReceiveStats;
@@ -322,6 +322,8 @@ struct Call {
     /// When each `OnPacerDiscard` of the sender came.
     pacer_discards: Vec<Duration>,
     queue_drops: u64,
+    /// The largest RTP datagram (SRTP) the sender put on the link.
+    largest_rtp_datagram: usize,
     /// Receiving side.
     receiver_id: Option<RTCRtpReceiverId>,
     receiver: Option<VideoReceiver>,
@@ -380,6 +382,7 @@ impl Call {
             decisions: Vec::new(),
             pacer_discards: Vec::new(),
             queue_drops: 0,
+            largest_rtp_datagram: 0,
             receiver_id: None,
             receiver: None,
             decoder: Vp8Decoder::new(),
@@ -496,6 +499,9 @@ impl Call {
             self.send_frame()?;
         }
         while let Some(msg) = self.spc.poll_write() {
+            if self.media && is_rtp(&msg.message) {
+                self.largest_rtp_datagram = self.largest_rtp_datagram.max(msg.message.len());
+            }
             let at = if self.media && is_rtp(&msg.message) {
                 self.uplink(msg.message.len())
             } else {
@@ -902,6 +908,42 @@ fn cap_run(
         );
     }
     Ok((call, o))
+}
+
+/// RFC 7941 section 4.2.2 and RFC 8852 section 3.3: the payload is made smaller by the header
+/// extensions the engine adds (MID, the transport-wide sequence number, abs-send-time ...;
+/// `RTCRtpSender::max_packet_expansion`), so the RTP packet on the wire stays within
+/// `DEFAULT_RTP_MTU`: the SRTP datagram within it plus the authentication tag (16 octets at
+/// most). The key frames fill packets to the size, which the run asserts first.
+#[test]
+fn the_packets_on_the_wire_stay_within_the_mtu_with_the_engines_extensions() -> Result<()> {
+    let mut call = Call::new(Link::open(), 5, SendConfig::default())?;
+    let expansion = call
+        .spc
+        .rtp_sender(call.sender_id)
+        .expect("sender")
+        .max_packet_expansion();
+    call.run_for(Duration::from_secs(5))?;
+    println!(
+        "MEASURE mtu: largest RTP datagram {} octets; expansion {expansion}",
+        call.largest_rtp_datagram
+    );
+    // Preconditions: the engine adds extensions, and the pictures filled packets to the size.
+    assert!(
+        expansion >= 8,
+        "MID and the congestion control extensions are negotiated: {expansion}"
+    );
+    assert!(
+        call.largest_rtp_datagram >= DEFAULT_RTP_MTU - 32,
+        "full-size packets were sent: {}",
+        call.largest_rtp_datagram
+    );
+    assert!(
+        call.largest_rtp_datagram <= DEFAULT_RTP_MTU + 16,
+        "the largest RTP datagram {} exceeds the MTU {DEFAULT_RTP_MTU} and an SRTP tag",
+        call.largest_rtp_datagram
+    );
+    Ok(())
 }
 
 /// An open link: the target climbs, the encoder follows it (encoded bitrate within 15 % of

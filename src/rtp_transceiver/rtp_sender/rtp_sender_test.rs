@@ -1276,3 +1276,147 @@ fn a_packet_that_carries_its_mid_is_not_stamped_again() -> Result<()> {
     );
     pair.close()
 }
+
+/// RFC 7941 section 4.2.2's arithmetic (RFC 8285 section 4): a 4-octet block header, 1 + n
+/// octets an element in the one-byte form, the block padded to 32 bits; the two-byte form (2 +
+/// n) as soon as one id is above 14 or one value above 16 octets; 2 more for an RTX
+/// retransmission's original sequence number (RFC 4588 section 4).
+#[test]
+fn the_packet_expansion_is_the_extension_block_and_the_rtx_header() {
+    assert_eq!(0, packet_expansion(&[], false));
+    assert_eq!(2, packet_expansion(&[], true));
+    // MID "0" (1 + 1), transport-cc (1 + 2), abs-send-time (1 + 3): 9 octets, padded to 12.
+    assert_eq!(16, packet_expansion(&[(1, 1), (3, 2), (2, 3)], false));
+    assert_eq!(18, packet_expansion(&[(1, 1), (3, 2), (2, 3)], true));
+    // Exactly a word: no padding.
+    assert_eq!(8, packet_expansion(&[(1, 3)], false));
+    // An id above 14: every element takes the two-byte form (2 + 1, 2 + 2, 2 + 3 = 12).
+    assert_eq!(16, packet_expansion(&[(15, 1), (3, 2), (2, 3)], false));
+    // A value over 16 octets: the two-byte form too (2 + 17 = 19, padded to 20).
+    assert_eq!(24, packet_expansion(&[(1, 17)], false));
+}
+
+/// The stream identifiers and the default header extensions, and abs-capture-time for video.
+fn media_engine_with_capture_time() -> Result<MediaEngine> {
+    let mut media_engine = media_engine_with_stream_ids()?;
+    media_engine.register_header_extension(
+        crate::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionCapability {
+            uri: rtp::extension::ABS_CAPTURE_TIME_URI.to_owned(),
+        },
+        RtpCodecKind::Video,
+        None,
+    )?;
+    Ok(media_engine)
+}
+
+/// RFC 7941 section 4.2.2, RFC 8852 section 3.3: what `max_packet_expansion` says covers
+/// what the engine adds. For a video sender with the MID, the video orientation and the
+/// abs-capture-time negotiated (and no interceptor) it is exactly those three elements and
+/// the RTX header. A packet written without extensions, with the abs-capture-time and its
+/// clock offset (the largest element the engine writes), arrives with its header grown by no
+/// more than the expansion (less the RTX header, for a media packet).
+#[test]
+fn the_engine_adds_no_more_than_the_packet_expansion() -> Result<()> {
+    let (mut offerer, mut answerer) = new_pair_with(
+        media_engine_with_capture_time()?,
+        media_engine_with_capture_time()?,
+    )?;
+    let ssrc = 0x0d0d_0001;
+    let sender_id = offerer.add_track(track(MIME_TYPE_VP8, "", Some(ssrc)))?;
+    signal_pair(&mut offerer, &mut answerer)?;
+    let mut pair = Pair::new(offerer, answerer);
+    pair.connect()?;
+
+    let mid = pair.offerer.rtp_transceivers[sender_id.0]
+        .mid()
+        .clone()
+        .expect("a mid");
+    let (payload_type, mid_id, expansion, rtx, expected) = {
+        let mut sender = pair.offerer.rtp_sender(sender_id).expect("sender");
+        let capture_id = negotiated_extension_id(&mut sender, rtp::extension::ABS_CAPTURE_TIME_URI);
+        let orientation_id =
+            negotiated_extension_id(&mut sender, ::sdp::extmap::VIDEO_ORIENTATION_URI);
+        let mid_id = negotiated_extension_id(&mut sender, ::sdp::extmap::SDES_MID_URI);
+        let rtx = sender
+            .get_parameters()
+            .rtp_parameters
+            .codecs
+            .iter()
+            .any(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_RTX));
+        let expected = packet_expansion(
+            &[
+                (u16::from(mid_id), mid.len()),
+                (u16::from(orientation_id), 1),
+                (u16::from(capture_id), 16),
+            ],
+            rtx,
+        );
+        (
+            negotiated_payload_type(&mut sender, MIME_TYPE_VP8),
+            mid_id,
+            sender.max_packet_expansion(),
+            rtx,
+            expected,
+        )
+    };
+    assert_eq!(
+        expected, expansion,
+        "MID, orientation, abs-capture-time, RTX"
+    );
+
+    let payload = bytes::Bytes::from(vec![0xe5; 1200 - 12 - expansion]);
+    let header = rtp::header::Header {
+        version: 2,
+        payload_type,
+        sequence_number: 77,
+        timestamp: 7700,
+        ssrc,
+        ..Default::default()
+    };
+    let now = pair.now;
+    pair.offerer
+        .rtp_sender(sender_id)
+        .expect("sender")
+        .write_rtp_with_capture_time(
+            now,
+            rtp::Packet {
+                header,
+                payload: payload.clone(),
+            },
+            0x1234_5678_9abc_def0,
+            Some(-5),
+        )?;
+    let seen = |pair: &mut Pair| {
+        pair.answerer_seen
+            .reads
+            .iter()
+            .any(|m| matches!(m, RTCMessage::RtpPacket(_, p) if p.payload.first() == Some(&0xe5)))
+    };
+    assert!(pair.run_until(std::time::Duration::from_secs(2), seen)?);
+    let received = pair
+        .answerer_seen
+        .reads
+        .iter()
+        .find_map(|m| match m {
+            RTCMessage::RtpPacket(_, p) if p.payload.first() == Some(&0xe5) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("seen");
+    assert!(
+        received.header.get_extension(mid_id).is_some(),
+        "precondition: the engine stamped the MID"
+    );
+    assert!(
+        received.header.extensions.len() >= 2,
+        "precondition: and the abs-capture-time"
+    );
+    use shared::marshal::MarshalSize;
+    let added = received.header.marshal_size() - 12;
+    let budget = expansion.saturating_sub(if rtx { 2 } else { 0 });
+    assert!(
+        added <= budget,
+        "the engine added {added} octets; the expansion allows {budget}"
+    );
+    assert!(received.marshal_size() <= 1200);
+    pair.close()
+}
