@@ -920,7 +920,6 @@ impl DTLSConn {
         }
         self.datagram_limit = Some(max_datagram);
         let cut_larger = self.handshake_mtu > max_datagram;
-        self.handshake_mtu = self.handshake_mtu.min(max_datagram);
         self.state.clock = Some(now);
         if let Some(v13) = &mut self.v13 {
             v13.clock = self.state.clock;
