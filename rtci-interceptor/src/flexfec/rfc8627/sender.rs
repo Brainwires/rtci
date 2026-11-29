@@ -375,6 +375,14 @@ pub struct FlexFecSendInterceptor {
 }
 
 impl FlexFecSendInterceptor {
+    /// Tells the FEC rate whether every protected stream can be repaired by retransmission, so
+    /// that no FEC is reserved out of the target while none will be sent.
+    fn update_retransmission_repairable(&mut self) {
+        let repairable =
+            !self.streams.is_empty() && self.streams.values().all(|stream| stream.retransmission);
+        self.rate.set_retransmission_repairable(repairable);
+    }
+
     /// The source SSRCs currently being protected.
     pub fn protected_streams(&self) -> impl Iterator<Item = u32> + '_ {
         self.streams.keys().copied()
@@ -855,6 +863,7 @@ impl Interceptor for FlexFecSendInterceptor {
         if let Some(images) = &self.wire {
             images.watch(info.ssrc);
         }
+        self.update_retransmission_repairable();
     }
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
@@ -870,6 +879,7 @@ impl Interceptor for FlexFecSendInterceptor {
                 self.repair_streams.remove(&stream.repair_ssrc);
             }
         }
+        self.update_retransmission_repairable();
     }
 
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

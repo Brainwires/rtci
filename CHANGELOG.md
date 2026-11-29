@@ -387,6 +387,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The FEC encoders' target reservation no longer pauses the application for FEC that will not
+  be sent, and gives the room back** (`conf/fec-19-flexfec-offered-by-default`; RFC 8627
+  section 8 with RFC 8854 section 8). Since fec-18 the target reaching the application was
+  lowered by the FEC the loss asked for, computed on the protected source of the last second.
+  At a capacity collapse that was the old, high rate: the target went to zero and the source
+  paused (1.7 s in the capacity instrument's pacer-less 100 ms-queue cell with FlexFEC, 11.7 s
+  with FlexFEC and RTX both, where the controller's estimate then stayed flat and nothing
+  announced the target again; timeline run 46322346624). Now: nothing is reserved while every
+  protected stream is left to retransmission within the latency budget (RTX, or FlexFEC
+  retransmissions; the encoder says so); the FEC asked for is that of a source at most the
+  target; and a reservation that goes is announced on the next inbound packet, as a lowering
+  is. Chains whose FEC is sent (the round trip above the budget, or a stream without
+  retransmission) keep the RFC 8627 section 8 rule.
 - **`SessionDescription::marshal_bytes` writes a description in the character set it names**
   (`conf/fuzz-3-corpora-oracles-regressions`; RFC 8866 section 6.10; audit rows RFC8866-6.10-1,
   6.10-2). `unmarshal` decodes the bytes it reads by `a=charset` (ISO-8859-1, US-ASCII, an
