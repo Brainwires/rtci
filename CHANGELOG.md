@@ -62,7 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responder padded them. Now both fill a cluster the way the RFC 8627 encoder does (the media
   the pacer holds first, then FEC over the newest base-layer packets of the stream that sent
   last, the responder padding only what the FEC leaves, a stream without RTX filled whole, a
-  pacer-less cluster marked): draft-03 on its repair stream; ULPFEC on a FEC stream of its own,
+  pacer-less cluster marked): draft-03 on its repair stream; ULPFEC on a FEC stream of its own in
+  the media's RTP session (not in a FEC session of its own, which has another transport),
   or in RED as packets of their own (`RedPlacement::OwnPacket`) in the media stream's next
   sequence numbers, between frames only. ULPFEC as a redundant block of the next media packet
   (`RedPlacement::WithNextMedia`) still pads: RFC 5109 section 14.2, "the FEC MUST NOT be sent
@@ -72,8 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `video_red_ulpfec` outside the `Chrome` profile, or a draft-03 encoder, now probes with FEC.
   New, additive: `UlpfecSendBuilder::with_probe_fill`, `FlexFec03SendBuilder::with_probe_fill`
   (default `true`), `DefaultInterceptorOptions::fec_probe_fill` (governed row `fec.probe-fill`:
-  `false` in the `Chrome` profile, whose probes are RTX padding as libwebrtc's). Tests:
-  `rtci-interceptor/tests/fec_probe_fill.rs`.
+  `false` in the `Chrome` profile, whose probes are RTX padding as libwebrtc's). A stream
+  with no RTX stream (NACK answered on the media SSRC) now has its clusters filled whole with
+  FEC where before nothing could carry them; `tests/fec_statistics_rtc2rtc.rs` and
+  `tests/ulpfec_across_srtp_rekeying_rtc2rtc.rs`, which count and name the FEC of their blocks,
+  turn the fill off for that. Tests: `rtci-interceptor/tests/fec_probe_fill.rs`.
 - **Stronger FEC waits until the source rate has been reduced**
   (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
   FEC protection MAY be applied only after the source rate has been reduced"; audit row
