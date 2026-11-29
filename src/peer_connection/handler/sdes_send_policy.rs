@@ -164,6 +164,17 @@ impl SdesSendPolicy {
         }
     }
 
+    /// A negotiation completed (an answer applied, either role): every stream starts over,
+    /// as a new SSRC does (RFC 7941 section 4.2.4.1; RFC 9143 section 15: "at the start of the
+    /// session"). A receiver may rebuild its demultiplexing at a new description and need the
+    /// MID again: Firefox builds its MID filter only for a section in a BUNDLE group
+    /// (`RTCRtpReceiver::UpdateTransport`, dom/media/webrtc/jsapi/RTCRtpReceiver.cpp at
+    /// mozilla-firefox/firefox 924ba8a8, `HasBundleLevel`), so a section that joins a group by
+    /// renegotiation starts with no MID binding for an SSRC it was receiving unbundled.
+    pub(crate) fn restart(&mut self) {
+        self.streams.clear();
+    }
+
     /// Whether the receiver of `ssrc` has acknowledged its current values.
     #[cfg(test)]
     pub(crate) fn acknowledged(&self, ssrc: SSRC) -> bool {

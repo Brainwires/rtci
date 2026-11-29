@@ -879,8 +879,9 @@ fn seed_pair(i: u64) -> [u64; 2] {
 /// 0.04712, max 0.04892, none above; 60 s call, 25 pairs: mean 0.04713, max 0.04825. No row
 /// stated the averaging horizon before. So the test asserts (1) the mean over 16 fixed seed
 /// pairs on the 15 s call is at most 0.05 (standard error about 0.00035 against a margin of
-/// about 0.0026 to the measured mean), and (2) every one of 4 fixed seed pairs on the 30 s call
-/// is at most 0.05 (a window long enough for the per-draw statement: 50 of 50 measured inside).
+/// about 0.0026 to the measured mean), and (2) the mean of 4 fixed seed pairs on the 30 s call
+/// is at most 0.05, no draw above 0.0525 (it was every draw at most 0.05, on 50 of 50 measured
+/// inside, until rtp-12 took the MID off the packets after the first report: see (2) below).
 /// Seeded, every run on every platform measures the same values; all are printed.
 #[test]
 fn the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average() -> Result<()> {
@@ -908,16 +909,34 @@ fn the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average() 
         runs.iter().map(|m| m.share).collect::<Vec<_>>()
     );
 
-    // (2) On a 30 s call (25 s measured) every draw is inside.
+    // (2) On a 30 s call (25 s measured) the mean of the draws is inside, and no draw is far
+    // out. At this rate the RTCP octets sit at the profile's floors (congestion control
+    // feedback every 500 ms, `cc.feedback-max-interval`; regular reports at most 5 s apart,
+    // RFC 4585 section 5): about 222 octets a second whatever the media, so the share is set
+    // by the media octets. Once the receiver has reported on the stream the sender's packets go
+    // without the MID (RFC 7941 4.2.3, conf/rtp-12): 4 octets fewer a packet, 200 a second of
+    // 4616, which moved the draws from a mean of 4.71% (max 4.89%, 50 pairs, run 46064872094)
+    // to a mean of 4.96% (pair 3: 5.04%, run 46234749663). RFC 3550 6.3.1 makes 5% the
+    // long-run mean of randomised intervals, which is what is asserted; a draw over 5.25%
+    // would be RTCP the floors do not explain.
     let long = Scenario {
         seconds: 30,
         ..AUDIO_24K
     };
+    let mut long_runs = vec![];
     for i in 0..PAIRS_30S {
         let m = measure_seeded(long, BehaviourProfile::Performance, None, seed_pair(i))?;
         print_row(&long, BehaviourProfile::Performance, &m);
-        assert!(m.share <= 0.05, "30 s call, seed pair {i}: {m:?}");
+        assert!(m.share <= 0.0525, "30 s call, seed pair {i}: {m:?}");
+        long_runs.push(m);
     }
+    let long_mean = long_runs.iter().map(|m| m.share).sum::<f64>() / PAIRS_30S as f64;
+    println!("RTCP-SHARE-MEAN 30 s call, {PAIRS_30S} seed pairs: {long_mean:?}");
+    assert!(
+        long_mean <= 0.05,
+        "mean RTCP share {long_mean} over {PAIRS_30S} 30 s seed pairs: {:?}",
+        long_runs.iter().map(|m| m.share).collect::<Vec<_>>()
+    );
 
     // Every draw of the 15 s call: feedback and regular reports.
     for performance in &runs {
