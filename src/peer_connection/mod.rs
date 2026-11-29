@@ -2390,7 +2390,8 @@ impl RTCPeerConnection {
                 // 5.1) by this side's refused addresses (the default: a new 3-tuple), by order on
                 // the old one's TCP connection, or by the records themselves on a UDP 5-tuple both
                 // may use (the opt-outs), from the path the old one ran on.
-                let keep_previous_until = Some(now + PREVIOUS_ASSOCIATION_MAX);
+                // MUTATION (dtls-39): kept only with an ICE restart.
+                let keep_previous_until = ice_restart.then(|| now + PREVIOUS_ASSOCIATION_MAX);
                 let replaced_path = self.ice_transport().agent.media_path();
                 let replaced_established =
                     self.dtls_transport().state() == RTCDtlsTransportState::Connected;
