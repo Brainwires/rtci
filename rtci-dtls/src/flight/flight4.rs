@@ -304,9 +304,7 @@ impl Flight for Flight4 {
                 state.verified_certificate_verify = Some(verified_key);
             }
         } else if !state.peer_certificates.is_empty() {
-            // A certificate was received, but we haven't seen a CertificateVerify
-            // keep reading until we receive one
-            return Err((None, None));
+            // MUTATION (dtls-38-cv): a client certificate without CertificateVerify goes on.
         }
 
         {
