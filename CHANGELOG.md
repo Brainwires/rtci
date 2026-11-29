@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   received is held for one more feedback, `rtpfb/history.rs`), RFC7587-5-1 (congestion control
   is in the standard interceptor set) and RFC8834-7.1-4 (`RTCRtpTransceiver::set_receive_bandwidth`
   writes `b=TIAS` / `b=AS`). Each cited test was checked against a mutation of the behaviour.
+  RFC8842-5.5-3 (data accepted on the old and the new association while a new one forms) moves
+  from `missing` to `partial`: the SRTP half is implemented and tested (the previous keys still
+  read late packets); the DTLS-record half is still missing (the endpoint is replaced at once).
 
 ## [0.3.0] - 2026-11-29
 
