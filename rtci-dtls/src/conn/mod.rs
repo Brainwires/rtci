@@ -2334,7 +2334,8 @@ impl DTLSConn {
                 };
 
                 if invalid_cipher_suite {
-                    if enqueue {
+                    // MUTATION (dtls-38-early-ccs): an early ChangeCipherSpec is dropped.
+                    if enqueue && false {
                         debug!(
                             "{}: CipherSuite not initialized, queuing packet",
                             srv_cli_str(self.is_client)
