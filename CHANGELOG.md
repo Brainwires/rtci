@@ -32,6 +32,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Audio above its share of the pacer is held to it** (`conf/should-8-pacer-audio-and-fec-probe`;
+  RFC 8835 section 4.1: "each stream at each level of priority is being given approximately
+  twice the transmission capacity (measured in payload bytes) of the level below ... This
+  prioritization is independent of the media type"; audit row RFC8835-4.1-1, `partial` ->
+  `tested`). The pacer never queued audio: every audio packet left when written and its octets
+  were charged to the budget, so an audio stream writing above its share of the target took
+  what it wrote from the video waiting behind it. Now, while other streams have packets waiting,
+  audio is a flow of the pacer's share by priority (start-time fair queuing over payload octets,
+  weights from `PacerPriorities`): an audio packet whose start tag is past the waiting streams'
+  waits for its turn (each audio stream in the order written), so a `low` voice written at
+  800 kbit/s beside `high` video into 1.2 Mbit/s leaves 1 : 4 of the payload, not 2 : 1. Audio
+  within its share is never delayed (its tags lag the virtual time the waiting streams'
+  service moves; a `very-low` 40 kbit/s voice beside a `high` video backlog leaves each packet
+  the instant it is written), and with nothing else waiting nothing is held. Held audio leaves
+  by the budget once nothing else waits, at once at a flush, and is dropped (with a
+  `PacerDiscard`, no key-frame request) after the queue time bound. **Behaviour change**
+  (pacing): only for an audio source above its share while other streams wait in the pacer.
+  New, additive: `PacerBuilder::with_audio_in_share` (default `true`),
+  `DefaultInterceptorOptions::pacer_audio_in_share` (governed row `pacer.audio-in-share`:
+  `false` in the `Chrome` profile, libwebrtc paces no audio). Tests: `tests/pacing.rs`
+  (`an_audio_stream_above_its_share_is_held_to_it_and_the_others_get_theirs`,
+  `ordinary_audio_within_its_share_is_not_delayed`).
 - **Stronger FEC waits until the source rate has been reduced**
   (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
   FEC protection MAY be applied only after the source rate has been reduced"; audit row
