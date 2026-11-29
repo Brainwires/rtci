@@ -117,8 +117,21 @@ const HANDSHAKE: u8 = 22;
 // (W3C webrtc 5.5.1 RTCDtlsTransport "failed", RFC 5246 7.2.2).
 // ---------------------------------------------------------------------------------------------
 
+/// The (level, description) of every alert record of `datagram` sent in epoch 0, in the clear.
+fn plaintext_alerts(datagram: &[u8]) -> Vec<(u8, u8)> {
+    crate::record_layer::unpack_datagram(datagram)
+        .expect("a datagram splits into records")
+        .into_iter()
+        .filter(|record| record[0] == ALERT && record[3..5] == [0, 0] && record.len() == 15)
+        .map(|record| (record[13], record[14]))
+        .collect()
+}
+
 /// A client that rejects the server's certificate (as a WebRTC fingerprint mismatch does) sends a
-/// fatal alert and fails; the server, receiving it, fails too.
+/// fatal alert and fails; the server, receiving it, fails too. RFC 8122 section 6.2: the alert
+/// is bad_certificate. The DTLS 1.2 client rejects the certificate as it reads the server's
+/// first flight, before either side changed cipher spec, so the alert travels in epoch 0 and
+/// its level and description are read off the wire.
 #[test]
 fn a_rejected_certificate_fails_both_associations() -> Result<()> {
     let now = Instant::now();
@@ -143,12 +156,20 @@ fn a_rejected_certificate_fails_both_associations() -> Result<()> {
     let mut client_failed = false;
     let mut server_failed = false;
     let mut client_sent_alert = false;
+    let mut alerts = vec![];
     for _ in 0..16 {
         let to_server = take_transmits(&mut client);
         client_sent_alert |= client_failed
             && to_server
                 .iter()
                 .any(|datagram| record_content_types(datagram).contains(&ALERT));
+        if client_failed {
+            alerts.extend(
+                to_server
+                    .iter()
+                    .flat_map(|datagram| plaintext_alerts(datagram)),
+            );
+        }
         for datagram in to_server {
             let _ = server.read(now, client_addr(), None, datagram);
             server_failed |= server.is_connection_failed(&client_addr());
@@ -169,6 +190,11 @@ fn a_rejected_certificate_fails_both_associations() -> Result<()> {
     assert!(
         client_sent_alert,
         "the client told the server with a fatal alert"
+    );
+    // fatal(2), bad_certificate(42), and no other alert.
+    assert!(
+        !alerts.is_empty() && alerts.iter().all(|alert| *alert == (2, 42)),
+        "RFC 8122 6.2: the client ends the handshake with bad_certificate, not {alerts:?}"
     );
     assert!(
         server_failed,

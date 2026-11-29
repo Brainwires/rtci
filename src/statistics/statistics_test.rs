@@ -1073,6 +1073,11 @@ fn test_stats_selector_sender_includes_remote_inbound() {
 }
 
 /// Test that receiver filter includes remote outbound stats.
+///
+/// W3C webrtc-pc 8.5, the stats selection algorithm: for a receiver, the inbound streams of
+/// that receiver "plus everything they reference" (the remote-outbound object of each), and
+/// nothing of another receiver. Two receivers, each with a stream an SR has reported on: each
+/// selection holds its own stream and remote-outbound object only.
 #[test]
 fn test_stats_selector_receiver_includes_remote_outbound() {
     let now = Instant::now();
@@ -1093,21 +1098,59 @@ fn test_stats_selector_receiver_includes_remote_outbound() {
     inbound.on_rtp_received(12, 1200, now);
     inbound.on_rtcp_sr_received(500, 600000, 0, now);
 
-    // Snapshot with Receiver selector
-    let report = master.snapshot_with_selector(now, StatsSelector::Receiver(RTCRtpReceiverId(0)));
+    // Another receiver's stream, reported on too: never part of receiver 0's selection.
+    let other = master.get_or_create_inbound_rtp_streams(
+        33333333,
+        RtpCodecKind::Audio,
+        "audio-track",
+        "1",
+        None,
+        None,
+        1,
+    );
+    other.on_rtp_received(7, 700, now);
+    other.on_rtcp_sr_received(900, 90000, 0, now);
 
-    // Should have remote outbound stats derived from RTCP SR
-    let remote_outbound: Vec<_> = report
-        .iter()
-        .filter(|e| matches!(e, RTCStatsReportEntry::RemoteOutboundRtp(_)))
-        .collect();
-    assert_eq!(remote_outbound.len(), 1);
+    // Without a selector both are there: the exclusion below is the selector's.
+    let everything = master.snapshot_with_selector(now, StatsSelector::None);
+    assert_eq!(everything.inbound_rtp_streams().count(), 2);
+    assert_eq!(
+        everything
+            .iter()
+            .filter(|e| matches!(e, RTCStatsReportEntry::RemoteOutboundRtp(_)))
+            .count(),
+        2
+    );
 
-    if let RTCStatsReportEntry::RemoteOutboundRtp(stats) = remote_outbound[0] {
-        assert_eq!(stats.sent_rtp_stream_stats.packets_sent, 500);
-        assert_eq!(stats.sent_rtp_stream_stats.bytes_sent, 600000);
-    } else {
-        panic!("Expected RemoteOutboundRtp");
+    for (receiver, ssrc, packets_sent, bytes_sent) in
+        [(0, 22222222, 500, 600000), (1, 33333333, 900, 90000)]
+    {
+        let report =
+            master.snapshot_with_selector(now, StatsSelector::Receiver(RTCRtpReceiverId(receiver)));
+
+        let inbound: Vec<_> = report
+            .inbound_rtp_streams()
+            .map(|stats| stats.received_rtp_stream_stats.rtp_stream_stats.ssrc)
+            .collect();
+        assert_eq!(
+            inbound,
+            vec![ssrc],
+            "receiver {receiver}: its inbound stream only"
+        );
+
+        // Should have remote outbound stats derived from RTCP SR
+        let remote_outbound: Vec<_> = report
+            .iter()
+            .filter_map(|e| match e {
+                RTCStatsReportEntry::RemoteOutboundRtp(stats) => Some(stats),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remote_outbound.len(), 1, "receiver {receiver}");
+        let stats = remote_outbound[0];
+        assert_eq!(stats.sent_rtp_stream_stats.rtp_stream_stats.ssrc, ssrc);
+        assert_eq!(stats.sent_rtp_stream_stats.packets_sent, packets_sent);
+        assert_eq!(stats.sent_rtp_stream_stats.bytes_sent, bytes_sent);
     }
 }
 

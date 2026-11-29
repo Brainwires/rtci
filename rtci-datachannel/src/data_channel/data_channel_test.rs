@@ -211,6 +211,9 @@ fn test_data_channel_negotiated_opens_stream_without_dcep_handshake() -> Result<
 
 /// Non-negotiated (in-band) channels must send a regular DCEP DataChannelOpen
 /// that can be accepted by the peer.
+///
+/// RFC 8832 section 6: DCEP messages are sent with the PPID 50 ("WebRTC DCEP", RFC 8831
+/// section 8); the number itself is checked, for the OPEN and for the ACK that answers it.
 #[test]
 fn test_data_channel_non_negotiated_sends_dcep() -> Result<()> {
     let (a0, a1) = create_new_association_pair()?;
@@ -226,6 +229,11 @@ fn test_data_channel_non_negotiated_sends_dcep() -> Result<()> {
 
     let msg = dc0.poll_write().ok_or(Error::ErrAssociationNotExisted)?;
     assert_eq!(msg.ppi, PayloadProtocolIdentifier::Dcep);
+    assert_eq!(msg.ppi as u32, 50, "the OPEN goes with PPID 50");
+    assert_eq!(
+        Message::unmarshal(&mut &msg.payload[..])?.message_type(),
+        MessageType::DataChannelOpen
+    );
     // In-band channel: negotiated flag must be false so the SCTP handler sends
     // the DCEP payload over the wire.
     assert!(
@@ -242,6 +250,12 @@ fn test_data_channel_non_negotiated_sends_dcep() -> Result<()> {
         &msg.payload,
     )?;
     assert_eq!(dc1.config(), &cfg, "remote config should match");
+    let ack = dc1.poll_write().ok_or(Error::ErrAssociationNotExisted)?;
+    assert_eq!(ack.ppi as u32, 50, "the ACK goes with PPID 50");
+    assert_eq!(
+        Message::unmarshal(&mut &ack.payload[..])?.message_type(),
+        MessageType::DataChannelAck
+    );
 
     dc0.close()?;
     dc1.close()?;

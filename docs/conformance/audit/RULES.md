@@ -41,6 +41,16 @@ states something true and checkable.
 | `violated` | The code does the opposite. |
 | `n/a` | Does not bind this engine; the note says why (sans-I/O, server role, the application's job, superseded for this kind of endpoint by a named clause, ...). |
 
+A MUST row that is newly given `tested`, or re-judged and left `tested`, records its mutation
+evidence in the Note (test audit, 2026-11-29): the mutation branch and its run
+(`mut/<branch>` at its SHA, the run id), the test it made fail named, or a `mutants.yml` run id
+in which no mutant of the code the row names was missed (`docs/mutation-testing.md`). Without
+it the verdict is not `tested`: a test that has never been seen to fail is not known to "fail
+if the behaviour broke". A recorded mutation that the row's test survives, or a missed mutant
+of a cargo-mutants run in the behaviour the row is about, re-judges the row (`untested`, the
+mutant named) until a test catches it. Rows given `tested` before this rule are not relabelled
+for lacking the record; they are re-judged when a run finds a survivor in their code.
+
 A `setting` row's note starts in this form, which `audit-count.py` checks:
 
     Setting: `SettingEngineBuilder::with_x(true)`. RFC test: `tests/x.rs::the_rfc_form`.

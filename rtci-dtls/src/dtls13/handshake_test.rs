@@ -790,6 +790,351 @@ fn a_client_certificate_is_requested_and_verified() -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// What each client-authentication step refuses (RFC 8446 sections 4.3.2, 4.4.2, 4.4.3). The
+// association is brought to the state under test by a real handshake; the message that does
+// not belong is then handed to the handshake's dispatch, as the record layer would hand it,
+// and the alert it is refused with is the one asserted. Each refusal has a control: the
+// message that does belong, taken in the same state.
+// ---------------------------------------------------------------------------------------------
+
+/// A server that has answered the ClientHello and waits for the client's flight.
+fn server_after_its_flight(server: ConfigBuilder, client: ConfigBuilder) -> Result<Pair> {
+    let mut pair = Pair::new(client, server.with_cookie_exchange(false))?;
+    let client_hello = take(&mut pair.client);
+    pair.deliver_to_server(client_hello);
+    assert!(pair.server_error.is_none(), "{:?}", pair.server_error);
+    Ok(pair)
+}
+
+/// A client that has taken the ServerHello (and holds the handshake keys), put in `state`
+/// as the rest of the server's flight would have put it.
+fn client_after_server_hello(client: ConfigBuilder, state: HandshakeState) -> Result<Pair> {
+    let mut pair = Pair::new(
+        client,
+        server_builder()
+            .with_cookie_exchange(false)
+            .with_client_auth(ClientAuthType::RequireAnyClientCert),
+    )?;
+    let client_hello = take(&mut pair.client);
+    pair.deliver_to_server(client_hello);
+    let flight = take(&mut pair.server);
+    let split = 13 + u16::from_be_bytes([flight[0][11], flight[0][12]]) as usize;
+    pair.deliver_to_client(vec![BytesMut::from(&flight[0][..split])]);
+    assert_eq!(
+        pair.client_conn().state,
+        HandshakeState::ClientWaitEncryptedExtensions
+    );
+    pair.client_conn().state = state;
+    Ok(pair)
+}
+
+fn refusal_of(result: std::result::Result<(), super::messages::Refusal>) -> Option<u8> {
+    result.err().map(|refusal| refusal.alert)
+}
+
+fn der_of(certificate: &Certificate) -> Vec<u8> {
+    certificate.certificate[0].as_ref().to_vec()
+}
+
+/// RFC 8446 section 4.3.2: "certificate_request_context [...] SHALL be zero length unless
+/// used for the post-handshake authentication exchanges". A CertificateRequest in the
+/// handshake with a context is an illegal_parameter; the same request without one is taken.
+#[test]
+fn a_certificate_request_with_a_context_in_the_handshake_is_an_illegal_parameter() -> Result<()> {
+    use super::messages::{CERTIFICATE_REQUEST, certificate_request};
+    for context in [&[0x01][..], &[0x01, 0x02, 0x03, 0x04]] {
+        let mut pair = client_after_server_hello(
+            client_builder(),
+            HandshakeState::ClientWaitCertificateOrRequest,
+        )?;
+        let conn = pair.client_conn();
+        assert_eq!(
+            refusal_of(conn.on_handshake_message(
+                CERTIFICATE_REQUEST,
+                &certificate_request(context, &[0x0403]),
+                EPOCH_HANDSHAKE
+            )),
+            Some(alert::ILLEGAL_PARAMETER),
+            "a context of {} bytes",
+            context.len()
+        );
+        assert!(conn.certificate_requested.is_none());
+        assert_eq!(conn.state, HandshakeState::ClientWaitCertificateOrRequest);
+    }
+    let mut pair = client_after_server_hello(
+        client_builder(),
+        HandshakeState::ClientWaitCertificateOrRequest,
+    )?;
+    let conn = pair.client_conn();
+    assert_eq!(
+        refusal_of(conn.on_handshake_message(
+            CERTIFICATE_REQUEST,
+            &certificate_request(&[], &[0x0403]),
+            EPOCH_HANDSHAKE
+        )),
+        None
+    );
+    assert_eq!(
+        conn.certificate_requested
+            .as_ref()
+            .map(|(schemes, _)| schemes.clone()),
+        Some(vec![0x0403])
+    );
+    assert_eq!(conn.state, HandshakeState::ClientWaitCertificate);
+    Ok(())
+}
+
+/// RFC 8446 section 4.3.2: "The "signature_algorithms" extension MUST be specified". A
+/// CertificateRequest without it (with no extension, or with another one only) is refused
+/// with missing_extension.
+#[test]
+fn a_certificate_request_without_signature_algorithms_is_a_missing_extension() -> Result<()> {
+    use super::messages::CERTIFICATE_REQUEST;
+    let no_extension: &[u8] = &[0x00, 0x00, 0x00];
+    // One extension of an unassigned type, empty.
+    let another_extension: &[u8] = &[0x00, 0x00, 0x04, 0x7a, 0x7a, 0x00, 0x00];
+    for body in [no_extension, another_extension] {
+        let mut pair = client_after_server_hello(
+            client_builder(),
+            HandshakeState::ClientWaitCertificateOrRequest,
+        )?;
+        let conn = pair.client_conn();
+        assert_eq!(
+            refusal_of(conn.on_handshake_message(CERTIFICATE_REQUEST, body, EPOCH_HANDSHAKE)),
+            Some(alert::MISSING_EXTENSION),
+            "{body:02x?}"
+        );
+        assert!(conn.certificate_requested.is_none());
+    }
+    // The control: the same unassigned extension next to signature_algorithms is ignored.
+    let with_both: &[u8] = &[
+        0x00, 0x00, 0x0e, // no context; 14 bytes of extensions
+        0x7a, 0x7a, 0x00, 0x00, // the unassigned one
+        0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x07, // signature_algorithms
+    ];
+    let mut pair = client_after_server_hello(
+        client_builder(),
+        HandshakeState::ClientWaitCertificateOrRequest,
+    )?;
+    let conn = pair.client_conn();
+    assert_eq!(
+        refusal_of(conn.on_handshake_message(CERTIFICATE_REQUEST, with_both, EPOCH_HANDSHAKE)),
+        None
+    );
+    assert_eq!(
+        conn.certificate_requested
+            .as_ref()
+            .map(|(schemes, _)| schemes.clone()),
+        Some(vec![0x0403, 0x0807])
+    );
+    Ok(())
+}
+
+/// RFC 8446 section 4.4.2: "The client MUST send a Certificate message if and only if the
+/// server has requested client authentication via a CertificateRequest message". A client
+/// that holds a certificate does not send it to a server that did not ask (that server
+/// would refuse it: the handshake completing shows it was not sent), and a server that did
+/// not ask refuses a Certificate with unexpected_message.
+#[test]
+fn a_certificate_that_was_not_requested_is_neither_sent_nor_taken() -> Result<()> {
+    use super::messages::{CERTIFICATE, certificate};
+    let client_certificate =
+        Certificate::generate_self_signed(vec!["client".to_owned()], provider().crypto())?;
+    let der = der_of(&client_certificate);
+
+    let mut pair = Pair::new(
+        client_builder().with_certificates(vec![client_certificate.clone()]),
+        server_builder(),
+    )?
+    .complete();
+    assert!(pair.server_error.is_none() && pair.client_error.is_none());
+    assert!(pair.server_conn().peer_certificates.is_empty());
+    assert_eq!(
+        pair.client_sends(b"no certificate"),
+        vec![b"no certificate".to_vec()]
+    );
+
+    let mut pair = server_after_its_flight(
+        server_builder(),
+        client_builder().with_certificates(vec![client_certificate]),
+    )?;
+    let conn = pair.server_conn();
+    assert_eq!(conn.state, HandshakeState::ServerWaitFinished);
+    assert_eq!(
+        refusal_of(conn.on_handshake_message(
+            CERTIFICATE,
+            &certificate(&[], &[der.as_slice()]),
+            EPOCH_HANDSHAKE
+        )),
+        Some(alert::UNEXPECTED_MESSAGE)
+    );
+    assert!(conn.peer_certificates.is_empty());
+    // An empty Certificate is no different: none was asked for.
+    assert_eq!(
+        refusal_of(conn.on_handshake_message(CERTIFICATE, &certificate(&[], &[]), EPOCH_HANDSHAKE)),
+        Some(alert::UNEXPECTED_MESSAGE)
+    );
+
+    // The control: a server that asked takes the same Certificate.
+    let client_certificate =
+        Certificate::generate_self_signed(vec!["client".to_owned()], provider().crypto())?;
+    let der = der_of(&client_certificate);
+    let mut pair = server_after_its_flight(
+        server_builder().with_client_auth(ClientAuthType::RequireAnyClientCert),
+        client_builder().with_certificates(vec![client_certificate]),
+    )?;
+    let conn = pair.server_conn();
+    assert_eq!(conn.state, HandshakeState::ServerWaitCertificate);
+    assert_eq!(
+        refusal_of(conn.on_handshake_message(
+            CERTIFICATE,
+            &certificate(&[], &[der.as_slice()]),
+            EPOCH_HANDSHAKE
+        )),
+        None
+    );
+    assert_eq!(conn.peer_certificates, vec![der]);
+    Ok(())
+}
+
+/// RFC 8446 section 4.4.3: CertificateVerify, "when sent, [...] MUST appear immediately
+/// after the Certificate message and immediately prior to the Finished message". After a
+/// non-empty Certificate, a Finished or another Certificate in its place is an
+/// unexpected_message, at the server (the client's flight) and at the client (the server's).
+#[test]
+fn only_a_certificate_verify_follows_a_certificate() -> Result<()> {
+    use super::messages::{CERTIFICATE, FINISHED, certificate};
+    let client_certificate =
+        Certificate::generate_self_signed(vec!["client".to_owned()], provider().crypto())?;
+    let der = der_of(&client_certificate);
+    for (handshake_type, body) in [
+        (FINISHED, vec![0u8; 32]),
+        (CERTIFICATE, certificate(&[], &[der.as_slice()])),
+    ] {
+        let mut pair = server_after_its_flight(
+            server_builder().with_client_auth(ClientAuthType::RequireAnyClientCert),
+            client_builder().with_certificates(vec![client_certificate.clone()]),
+        )?;
+        let conn = pair.server_conn();
+        assert_eq!(
+            refusal_of(conn.on_handshake_message(
+                CERTIFICATE,
+                &certificate(&[], &[der.as_slice()]),
+                EPOCH_HANDSHAKE
+            )),
+            None
+        );
+        assert_eq!(conn.state, HandshakeState::ServerWaitCertificateVerify);
+        assert_eq!(
+            refusal_of(conn.on_handshake_message(handshake_type, &body, EPOCH_HANDSHAKE)),
+            Some(alert::UNEXPECTED_MESSAGE),
+            "message type {handshake_type} after the client's Certificate"
+        );
+        assert!(conn.peer_signature_scheme.is_none());
+
+        let mut pair = client_after_server_hello(
+            client_builder(),
+            HandshakeState::ClientWaitCertificateVerify,
+        )?;
+        assert_eq!(
+            refusal_of(pair.client_conn().on_handshake_message(
+                handshake_type,
+                &body,
+                EPOCH_HANDSHAKE
+            )),
+            Some(alert::UNEXPECTED_MESSAGE),
+            "message type {handshake_type} after the server's Certificate"
+        );
+    }
+    // The control: in a whole handshake the CertificateVerify is taken in that place.
+    let mut pair = Pair::new(
+        client_builder().with_certificates(vec![client_certificate]),
+        server_builder().with_client_auth(ClientAuthType::RequireAnyClientCert),
+    )?
+    .complete();
+    assert!(pair.server_conn().peer_signature_scheme.is_some());
+    Ok(())
+}
+
+/// RFC 8446 section 4.4.3: "If sent by a client, the signature algorithm used in the
+/// signature MUST be one of those present in the supported_signature_algorithms field of the
+/// "signature_algorithms" extension in the CertificateRequest message." The client picks
+/// from the request's list, and has no certificate to send when nothing in it fits its key;
+/// the server, whose request lists its own schemes, refuses a CertificateVerify under any
+/// other scheme with illegal_parameter before looking at the signature, and checks the
+/// signature of one it listed.
+#[test]
+fn a_client_signs_with_a_scheme_the_certificate_request_listed() -> Result<()> {
+    use super::messages::{CERTIFICATE, CERTIFICATE_VERIFY, certificate, certificate_verify};
+    use crate::signature_hash_algorithm::SignatureScheme;
+    let client_certificate =
+        Certificate::generate_self_signed(vec!["client".to_owned()], provider().crypto())?;
+    let der = der_of(&client_certificate);
+
+    // The client side: an ECDSA P-256 key answers a request that lists its scheme, and only
+    // such a request.
+    let mut pair = client_after_server_hello(
+        client_builder().with_certificates(vec![client_certificate.clone()]),
+        HandshakeState::ClientWaitCertificateOrRequest,
+    )?;
+    let conn = pair.client_conn();
+    assert!(conn.client_credentials_for_test(&[0x0807, 0x0403], &[]));
+    assert!(!conn.client_credentials_for_test(&[0x0807], &[]));
+    assert!(!conn.client_credentials_for_test(&[0x0503, 0x0804], &[]));
+
+    // A whole handshake against a server that lists one scheme: the client signs with it.
+    let mut pair = Pair::new(
+        client_builder().with_certificates(vec![client_certificate.clone()]),
+        server_builder()
+            .with_signature_schemes(vec![SignatureScheme::EcdsaWithP256AndSha256])
+            .with_client_auth(ClientAuthType::RequireAnyClientCert),
+    )?
+    .complete();
+    assert_eq!(
+        pair.server_conn()
+            .peer_signature_scheme
+            .map(|scheme| scheme.scheme_code()),
+        Some(0x0403)
+    );
+
+    // The server side: a scheme it did not list, though one TLS 1.3 signs with, is refused
+    // whatever the signature; one it listed has its signature checked (a wrong one is a
+    // decrypt_error).
+    for (scheme, expected) in [
+        (0x0503u16, alert::ILLEGAL_PARAMETER),
+        (0x0807, alert::ILLEGAL_PARAMETER),
+        (0x0403, alert::DECRYPT_ERROR),
+    ] {
+        let mut pair = server_after_its_flight(
+            server_builder()
+                .with_signature_schemes(vec![SignatureScheme::EcdsaWithP256AndSha256])
+                .with_client_auth(ClientAuthType::RequireAnyClientCert),
+            client_builder().with_certificates(vec![client_certificate.clone()]),
+        )?;
+        let conn = pair.server_conn();
+        assert_eq!(
+            refusal_of(conn.on_handshake_message(
+                CERTIFICATE,
+                &certificate(&[], &[der.as_slice()]),
+                EPOCH_HANDSHAKE
+            )),
+            None
+        );
+        assert_eq!(
+            refusal_of(conn.on_handshake_message(
+                CERTIFICATE_VERIFY,
+                &certificate_verify(scheme, &[0x30; 70]),
+                EPOCH_HANDSHAKE
+            )),
+            Some(expected),
+            "scheme {scheme:#06x}"
+        );
+        assert!(conn.peer_signature_scheme.is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn the_certificate_can_be_ed25519_or_ecdsa() -> Result<()> {
     let provider = provider();

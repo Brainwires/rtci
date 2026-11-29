@@ -969,8 +969,44 @@ fn test_candidate_type_filtering() -> Result<()> {
     Ok(())
 }
 
-// Verify that check_keepalive sends a STUN ping even when media traffic has
-// recently updated the candidate timestamps (RFC 7675).
+/// The keepalives of the selected pair (RFC 8445 section 11, RFC 7675 section 5.1): sent
+/// every interval while media flows, whatever the candidates last saw. Each is decoded: a
+/// STUN Binding request (the format every ICE peer answers) to the selected remote
+/// candidate, authenticated as a connectivity check is (USERNAME "remote:local",
+/// MESSAGE-INTEGRITY with the peer's password, FINGERPRINT), and a new transaction each time
+/// (RFC 7675 section 5.1: consent requests are not retransmitted).
+fn keepalives(a: &mut Agent) -> Vec<Message> {
+    let remote: SocketAddr = "1.2.3.4:12340".parse().unwrap();
+    let username = format!("remoteufrag:{}", a.ufrag_pwd.local_credentials.ufrag);
+    a.write_outs
+        .drain(..)
+        .map(|out| {
+            assert_eq!(
+                out.transport.peer_addr, remote,
+                "sent to the selected remote"
+            );
+            let mut m = Message {
+                raw: out.message.to_vec(),
+                ..Message::default()
+            };
+            m.decode().expect("a STUN message");
+            assert_eq!(m.typ, BINDING_REQUEST);
+            assert_eq!(
+                TextAttribute::get_from_as(&m, ATTR_USERNAME).map(|u| u.text),
+                Ok(username.clone())
+            );
+            MessageIntegrity::check(
+                &mut m.clone(),
+                b"remotepwd",
+                test_crypto_provider().crypto(),
+            )
+            .expect("MESSAGE-INTEGRITY with the remote password");
+            FINGERPRINT.check(&m).expect("FINGERPRINT");
+            m
+        })
+        .collect()
+}
+
 #[test]
 fn test_keepalive_sent_during_media_flow() -> Result<()> {
     let mut a = Agent::new(
@@ -1032,8 +1068,10 @@ fn test_keepalive_sent_during_media_flow() -> Result<()> {
 
     // First call should send a consent ping immediately
     a.check_keepalive(base);
-    assert!(
-        !a.write_outs.is_empty(),
+    let first = keepalives(&mut a);
+    assert_eq!(
+        first.len(),
+        1,
         "check_keepalive must send a STUN ping even when media timestamps are fresh"
     );
 
@@ -1052,9 +1090,15 @@ fn test_keepalive_sent_during_media_flow() -> Result<()> {
     // Advance virtual time past the longest interval (1.2 times 5 seconds): the next ping goes
     // out, instantly and reproducibly.
     a.check_keepalive(base + Duration::from_millis(6001));
-    assert!(
-        !a.write_outs.is_empty(),
+    let second = keepalives(&mut a);
+    assert_eq!(
+        second.len(),
+        1,
         "check_keepalive must send again once the consent interval has elapsed"
+    );
+    assert_ne!(
+        first[0].transaction_id, second[0].transaction_id,
+        "each keepalive is a new transaction"
     );
 
     a.close()?;

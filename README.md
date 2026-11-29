@@ -861,6 +861,8 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 - [Conformance](docs/conformance.md) - Every claim with its spec section and test, and what is not implemented
 - [Test exclusions](docs/test-exclusions.md) and [upstream test parity](docs/upstream-test-parity.md) - Every test runs,
   and every upstream test is accounted for
+- [Mutation testing](docs/mutation-testing.md) - The `mutants.yml` gate: how a cargo-mutants run is started and read,
+  and how missed mutants are taken into the clause audit
 - [Examples](examples/) - Working code examples
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
 - [FORK.md](FORK.md) - What this code base carries over upstream, and why
