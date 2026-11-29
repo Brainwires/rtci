@@ -49,33 +49,29 @@ impl Flight for Flight4 {
         cache: &HandshakeCache,
         cfg: &HandshakeConfig,
     ) -> Result<Box<dyn Flight>, (Option<Alert>, Option<Error>)> {
-        // RFC 5246 7.4.6: the client sends a Certificate (empty if it has none) when, and only
-        // when, it was asked for one.
-        let certificate = HandshakeCachePullRule {
-            typ: HandshakeType::Certificate,
-            epoch: cfg.initial_epoch,
-            is_client: true,
-            optional: false,
-        };
-        let client_key_exchange = HandshakeCachePullRule {
-            typ: HandshakeType::ClientKeyExchange,
-            epoch: cfg.initial_epoch,
-            is_client: true,
-            optional: false,
-        };
-        let certificate_verify = HandshakeCachePullRule {
-            typ: HandshakeType::CertificateVerify,
-            epoch: cfg.initial_epoch,
-            is_client: true,
-            optional: true,
-        };
-        let requested = [certificate, client_key_exchange, certificate_verify];
-        let rules = if requests_client_certificate(state, cfg) {
-            &requested[..]
-        } else {
-            &requested[1..]
-        };
-        let (seq, msgs) = match cache.full_pull_map(state.handshake_recv_sequence, rules) {
+        let (seq, msgs) = match cache.full_pull_map(
+            state.handshake_recv_sequence,
+            &[
+                HandshakeCachePullRule {
+                    typ: HandshakeType::Certificate,
+                    epoch: cfg.initial_epoch,
+                    is_client: true,
+                    optional: true,
+                },
+                HandshakeCachePullRule {
+                    typ: HandshakeType::ClientKeyExchange,
+                    epoch: cfg.initial_epoch,
+                    is_client: true,
+                    optional: false,
+                },
+                HandshakeCachePullRule {
+                    typ: HandshakeType::CertificateVerify,
+                    epoch: cfg.initial_epoch,
+                    is_client: true,
+                    optional: true,
+                },
+            ],
+        ) {
             Ok((seq, msgs)) => (seq, msgs),
             Err(err) => return Err(pull_failure(err)),
         };
@@ -838,12 +834,6 @@ pub(crate) fn server_hello_extensions(state: &mut State, cfg: &HandshakeConfig) 
         extensions.push(crate::resumption::session_ticket_extension(&[]));
     }
     extensions
-}
-
-/// Whether this server's flight carries a CertificateRequest (`Flight4::generate`): with a
-/// client authentication mode that asks for a certificate, and a suite other than PSK.
-fn requests_client_certificate(state: &State, cfg: &HandshakeConfig) -> bool {
-    !state.is_cipher_suite_psk() && cfg.client_auth as u8 > ClientAuthType::NoClientCert as u8
 }
 
 /// RFC 5246 7.4.9: checks the client's Finished against the handshake messages this server

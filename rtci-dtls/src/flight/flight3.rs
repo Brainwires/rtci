@@ -138,13 +138,11 @@ impl Flight for Flight3 {
                         is_client: false,
                         optional: false,
                     },
-                    // RFC 5246 7.4.2: every suite but the PSK ones authenticates the server
-                    // with its certificate, so the message is required.
                     HandshakeCachePullRule {
                         typ: HandshakeType::Certificate,
                         epoch: cfg.initial_epoch,
                         is_client: false,
-                        optional: false,
+                        optional: true,
                     },
                     HandshakeCachePullRule {
                         typ: HandshakeType::ServerKeyExchange,
