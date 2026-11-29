@@ -1259,6 +1259,23 @@ impl RTCRtpSender<'_> {
             }
         }
 
+        let sdes_ids = {
+            let id = |uri: &str| {
+                parameters
+                    .rtp_parameters
+                    .header_extensions
+                    .iter()
+                    .find(|negotiated| negotiated.uri == uri)
+                    .and_then(|negotiated| u8::try_from(negotiated.id).ok())
+                    .unwrap_or(0)
+            };
+            crate::peer_connection::handler::sdes_send_policy::SdesExtensionIds {
+                mid: id(::sdp::extmap::SDES_MID_URI),
+                rid: id(::sdp::extmap::SDES_RTP_STREAM_ID_URI),
+                rrid: id(::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI),
+            }
+        };
+
         // RFC 8285 sections 4.1.2 and 6: without `a=extmap-allow-mixed` on both sides, a
         // stream is all one-byte or all two-byte. It is two-byte throughout when the session
         // negotiated an id above 14 for it (section 4.1.2: a transmitter that intends the
@@ -1290,6 +1307,21 @@ impl RTCRtpSender<'_> {
         }
 
         let track_id = sender.track().track_id().to_string();
+
+        // RFC 7941 sections 4.2.3 and 4.2.4: the MID and RID leave the packets of an SSRC its
+        // receiver has reported on (`handler::sdes_send_policy`). Decided here, before the
+        // interceptor chain, so that what the chain keeps and builds from the packet is the
+        // packet as it goes out: the FEC that protects it (RFC 5109, FlexFEC: the header
+        // extension is protected data), the copy the NACK responder sends again as it was
+        // (SRTP protects one packet index once, RFC 3711 3.3.1), the sizes the pacer and the
+        // congestion controller count. After the DTMF renumbering: the sequence number is
+        // the one on the wire. The RTX stream takes them back (the NACK responder).
+        self.peer_connection
+            .pipeline_context
+            .interceptor_handler_context
+            .sdes_send_policy
+            .on_send(&mut packet.header, sdes_ids);
+
         self.peer_connection.handle_write(TaggedRTCMessage {
             now,
             message: RTCMessage::RtpPacket(track_id, packet),

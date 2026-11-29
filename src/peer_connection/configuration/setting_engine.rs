@@ -3837,7 +3837,8 @@ impl SettingEngineBuilder {
     }
 
     /// Keeps the SDES header extensions (MID, RtpStreamId, RepairedRtpStreamId) on every RTP
-    /// packet a sender and its repair flow send. The default is `false`.
+    /// packet a sender sends. The default is `false`. (Its RTX stream carries them on every
+    /// packet either way.)
     ///
     /// RFC 7941 section 4.2.3: "The general recommendation is to only send header extensions
     /// when needed", until feedback ("The normal RTCP report blocks") shows they reached the

@@ -10,19 +10,22 @@
 //! included in some RTP packets at the start of the session and whenever the SSRC changes".
 //!
 //! The policy: `RTCRtpSender::write_rtp` stamps the elements on every packet it writes, and
-//! the NACK responder's repair packets carry them as the packet they repair did (the RtpStreamId
-//! turned into a RepairedRtpStreamId). On the way out of the interceptor chain, each SSRC's
-//! packets keep the elements until a report block for that SSRC (an SR or RR from the peer)
-//! reports an extended highest sequence number at or past the first packet that carried the
-//! values it carries now; from then on the elements are taken out of that SSRC's packets. A
-//! new SSRC (a new stream, a repair stream, an SSRC a collision or a clock rate change moved
-//! to) starts over, and so does a stream whose values change (section 4.2.4.3): until the
-//! receiver has reported on a packet that carried the new values.
+//! then, before the interceptor chain, each SSRC's packets keep them until a report block for
+//! that SSRC (an SR or RR from the peer, read by the interceptor handler) reports an extended
+//! highest sequence number at or past the first packet that carried the values it carries now;
+//! from then on `write_rtp` takes them out of that SSRC's packets. A new SSRC (a new stream,
+//! an SSRC a collision or a clock rate change moved to) starts over, and so does a stream whose
+//! values change (section 4.2.4.3): until the receiver has reported on a packet that carried
+//! the new values. Deciding before the chain keeps what the chain builds from a packet
+//! consistent with the packet as sent: FEC protects the header extension, the NACK responder
+//! sends a packet again byte for byte when no RTX is negotiated, and the pacer and the
+//! congestion controller count its size.
 //!
 //! Every packet before the acknowledgement carries the elements, so a report on any of them
 //! means the receiver had one that carried them: the margin of section 4.2.4.1 is the
-//! receiver's own report. Each repair stream is acknowledged on its own SSRC: its packets keep
-//! the MID and RepairedRtpStreamId until the receiver reports on the repair stream.
+//! receiver's own report. The RTX stream (a new SSRC to the receiver) is not acknowledged
+//! here: the NACK responder puts the stream's MID and RepairedRtpStreamId on every RTX packet,
+//! also when the packet it repairs went without them.
 //!
 //! libwebrtc (Chrome, Firefox's and WebKit's senders) stops at the first report block naming
 //! the SSRC whatever sequence number it reports (`RTPSender::OnReceivedAckOnSsrc`,
@@ -30,7 +33,8 @@
 //! defaults to false in `RtpRtcpInterface::Configuration`), and its receivers keep the SSRC
 //! they bound once the elements stop (call/rtp_demuxer.cc `latch_ssrc_id`; Firefox's
 //! `MediaPipelineFilter::Filter` and `Update` keep `mRemoteMidBindings`). This policy stops no
-//! earlier than libwebrtc does.
+//! earlier than libwebrtc does. (libwebrtc also stops on its RTX stream once that SSRC is
+//! reported on; here the RTX packets always carry them, a few octets on the repairs only.)
 //!
 //! `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet(true)` keeps the elements
 //! on every packet (libwebrtc's `always_send_mid_and_rid`).
@@ -158,6 +162,14 @@ impl SdesSendPolicy {
         if reported >= stream.first {
             stream.acknowledged = true;
         }
+    }
+
+    /// Whether the receiver of `ssrc` has acknowledged its current values.
+    #[cfg(test)]
+    pub(crate) fn acknowledged(&self, ssrc: SSRC) -> bool {
+        self.streams
+            .get(&ssrc)
+            .is_some_and(|stream| stream.acknowledged)
     }
 
     /// The report blocks of the SRs and RRs in a compound RTCP packet the peer sent.

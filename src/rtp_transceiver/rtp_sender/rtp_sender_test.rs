@@ -1276,3 +1276,69 @@ fn a_packet_that_carries_its_mid_is_not_stamped_again() -> Result<()> {
     );
     pair.close()
 }
+
+/// RFC 7941 sections 4.2.3 and 4.2.4, end to end between two peers: the first packets carry
+/// the MID; once the answerer's report on the stream has reached the offerer, `write_rtp`
+/// sends the stream's packets without it, and the answerer, which bound the SSRC from the
+/// first ones, still delivers them to the track.
+#[test]
+fn the_mid_stops_once_the_peer_has_reported_on_the_stream_and_the_media_still_arrives() -> Result<()>
+{
+    let (mut offerer, mut answerer) = new_pair_with(
+        media_engine_with_stream_ids()?,
+        media_engine_with_stream_ids()?,
+    )?;
+    let ssrc = 0x0e0e_0001;
+    let sender_id = offerer.add_track(track(MIME_TYPE_VP8, "", Some(ssrc)))?;
+    signal_pair(&mut offerer, &mut answerer)?;
+    let mut pair = Pair::new(offerer, answerer);
+    pair.connect()?;
+
+    let (payload_type, mid_id) = {
+        let mut sender = pair.offerer.rtp_sender(sender_id).expect("sender");
+        (
+            negotiated_payload_type(&mut sender, MIME_TYPE_VP8),
+            negotiated_extension_id(&mut sender, ::sdp::extmap::SDES_MID_URI),
+        )
+    };
+    let mut sequence_number = 500;
+    let first = send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xc1,
+        &mut sequence_number,
+    );
+    assert!(
+        first.header.get_extension(mid_id).is_some(),
+        "the first packets carry the MID"
+    );
+
+    let acknowledged = |pair: &mut Pair| {
+        pair.offerer
+            .pipeline_context
+            .interceptor_handler_context
+            .sdes_send_policy
+            .acknowledged(ssrc)
+    };
+    assert!(
+        pair.run_until(std::time::Duration::from_secs(15), acknowledged)?,
+        "precondition: the answerer reported on the stream"
+    );
+
+    let later = send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xc2,
+        &mut sequence_number,
+    );
+    assert_eq!(
+        None,
+        later.header.get_extension(mid_id),
+        "after the report the MID is not sent"
+    );
+    pair.close()
+}
