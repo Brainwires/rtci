@@ -214,6 +214,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to pad on now carry FEC. The repair packets are not taken out of the media target. The default
   chain (no FEC encoder), ULPFEC and FlexFEC draft-03 chains, and chains without a pacer still
   pad. The 0.3 form: `FlexFecSendBuilder::with_probe_fill(false)`.
+- **Stronger FEC waits until the source rate has been reduced**
+  (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
+  FEC protection MAY be applied only after the source rate has been reduced"; audit row
+  RFC8627-8-2, `missing` -> `tested`). The FEC encoders raised the amount of FEC at the next
+  block when the reported loss rose, and took the FEC sent out of the target for the
+  application only afterwards, so for up to a second media and FEC together went above the
+  congestion controller's target. Now, once a target has gone by, more FEC than is in force
+  waits until the source packets handed to the encoder in the last second plus the FEC the
+  higher amount adds fit within the target (5% tolerance; for RFC 8627 rows and columns the
+  whole shape), the target for the application is lowered by the FEC asked for (and, when no
+  target goes by, the lowered one rides up on the next inbound packet), and the stronger FEC
+  goes once the source has slowed. Less FEC is never held; a source below its target gets the
+  stronger FEC at once when both fit. Affects every FEC encoder (FlexFEC draft-03, RFC 8627
+  FlexFEC, ULPFEC: `configure_ulpfec_sessions`, `DefaultInterceptorOptions::video_flexfec` (on
+  in `StrictRfc`) and `video_red_ulpfec` (on in `Chrome`)); the default chain runs none and is
+  unchanged, as is a chain without a congestion controller. The 0.3 form:
+  `with_source_rate_first(false)` on the builders.
 - **`replaceTrack(null)` and `removeTrack` no longer say RTCP BYE** (`conf/rtp-14-bye-and-report-aggregation`;
   RFC 8108 section 6.2: "Temporary suspension of media transmission using a particular RTP
   stream (SSRC) needs to maintain that SSRC as an active participant, by continuing RTCP
@@ -376,6 +393,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FlexFec03SendBuilder` and `UlpfecSendBuilder` (`rtci-interceptor`). `rtci`:
   `DefaultInterceptorOptions::fec_latency_budget` (the struct is `#[non_exhaustive]`),
   `configure_ulpfec_sessions_with`. Additive (`conf/fec-16-rfc8854-fec-policy`).
+- `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
+  `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
+  `UlpfecSendBuilder` (`rtci-interceptor`). Additive
+  (`conf/fec-18-stronger-fec-after-rate-reduction`).
 - **`audio/tone` sender with RFC 2198 redundancy and a loss-driven packetization interval**
   (`conf/media-28-tone-payload-sender`; RFC 4733 sections 4.4.1 and 4.4.3; audit rows
   RFC4733-4.4.1-2 and RFC4733-4.4.3-1, both SHOULD, `missing` -> `tested`). New in

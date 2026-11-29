@@ -526,15 +526,15 @@ fn within_the_latency_budget_a_stream_with_rtx_is_left_to_retransmission() {
 /// RFC 8627 section 8: "the applications MUST NOT arbitrarily increase the amount of FEC
 /// protection since doing so may lead to a congestion collapse. If desired, stronger FEC
 /// protection MAY be applied only after the source rate has been reduced." With a congestion
-/// controller's target of 850 kbit/s and a source of about 810 kbit/s (100 packets of 1012
-/// octets a second), the 20% loss the receiver reports asks for four repair packets per block
+/// controller's target of 800 kbit/s and a source at it (100 packets of 1012 octets a second,
+/// about 810 kbit/s), the 20% loss the receiver reports asks for four repair packets per block
 /// of ten: about 324 kbit/s more, which the target has no room for while the source sends as it
 /// did. No stronger FEC leaves; the application is told a target that leaves room for it
-/// (850 kbit/s less the FEC asked for). Once the source has halved its rate the stronger FEC
+/// (800 kbit/s less the FEC asked for). Once the source has halved its rate the stronger FEC
 /// fits within the target, and goes. Each of the three FEC senders.
 #[test]
 fn stronger_fec_waits_until_the_source_rate_has_been_reduced() {
-    const TARGET: f64 = 850_000.0;
+    const TARGET: f64 = 800_000.0;
     for (mime_type_fec, chain) in adaptive_senders(None) {
         let mut h = Harness::new(chain, &stream(mime_type_fec));
         assert_eq!(
