@@ -948,8 +948,8 @@ impl RTCRtpTransceiverInternal {
         self.remote_bandwidth = saved.remote_bandwidth;
         self.remote_rtcp_xr.clone_from(&saved.remote_rtcp_xr);
         self.remote_packet_time = saved.remote_packet_time;
-        self.remote_framerate = saved.remote_framerate;
-        self.remote_content.clone_from(&saved.remote_content);
+        // MUTATION: a rollback keeps the rolled-back offer's a=framerate / a=content.
+        let _ = (&saved.remote_framerate, &saved.remote_content);
         if let (Some(sender), Some(saved)) = (self.sender.as_mut(), saved.sender.as_ref()) {
             sender.restore_negotiated_state(saved);
         }
