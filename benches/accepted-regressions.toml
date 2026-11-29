@@ -37,6 +37,12 @@ ledger = "must-3-record-erasure"
 note = "record overwrite after ring's ChaCha20-Poly1305 (4 KiB); x1.080, rounds 1.064-1.126 (train 38 run 46295133610)"
 
 [[accepted]]
+bench = "DTLS/Encrypt/CHACHA20-POLY1305/ring"
+max_ratio = 1.2
+ledger = "must-3-record-erasure"
+note = "record overwrite after ring's ChaCha20-Poly1305 (4 KiB), the encrypt side; x1.072, rounds 1.065-1.118 (train 38 run 46311736142)"
+
+[[accepted]]
 bench = "DTLS/Decrypt/AES-128-GCM/aws-lc-rs"
 max_ratio = 1.25
 ledger = "must-3-record-erasure"
