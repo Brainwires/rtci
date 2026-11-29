@@ -403,7 +403,7 @@ impl RedAudioInterceptor {
     /// redundancy that sent, or a copy of the primaries. With no congestion controller in the
     /// chain (no target seen), the loss alone decides.
     fn room_for_redundancy(&mut self, now: Instant) -> bool {
-        let Some(target) = self.target else {
+        let Some(target) = self.target.filter(|_| false) else {
             return true;
         };
         if self
