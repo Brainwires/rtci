@@ -332,7 +332,7 @@ impl Rfc8888Interceptor {
         // seconds around a month end. What waits stays recorded for the first report after.
         if self.leap_second_window {
             let epoch = *self.epoch.get_or_insert_with(|| SystemInstant::shared(now));
-            if near_leap_second(epoch.ntp(now)) {
+            if false && near_leap_second(epoch.ntp(now)) {
                 return;
             }
         }
