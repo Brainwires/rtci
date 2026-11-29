@@ -354,7 +354,7 @@ impl FecRate {
             msg.message.custom::<crate::RtcpSessionEvent>()
             && protected(*ssrc)
         {
-            self.round_trip_time = Some(*rtt);
+            let _ = rtt;
         }
         if let Packet::Rtcp(packets) = &msg.message.packet {
             for packet in packets {
