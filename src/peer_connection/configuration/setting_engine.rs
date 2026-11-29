@@ -596,6 +596,8 @@ pub struct SettingEngine {
     pub(crate) w3c_simulcast_answer: bool,
     /// [`SettingEngineBuilder::with_nominated_candidates_only`].
     pub(crate) nominated_candidates_only: bool,
+    /// [`SettingEngineBuilder::with_answer_destination_from_remote_candidates`].
+    pub(crate) answer_destination_from_remote_candidates: bool,
     /// [`SettingEngineBuilder::with_msid_appdata`]`(false)`: `a=msid` lines without the
     /// track id (inverted so that the derived default writes it).
     pub(crate) msid_appdata_omitted: bool,
@@ -794,6 +796,7 @@ impl SettingEngine {
             strict_sdp_attribute_grammar: Default::default(),
             w3c_simulcast_answer: Default::default(),
             nominated_candidates_only: Default::default(),
+            answer_destination_from_remote_candidates: Default::default(),
             msid_appdata_omitted: Default::default(),
             video_receive_limits: Default::default(),
             codec_video_receive_limits: Default::default(),
@@ -3817,6 +3820,26 @@ impl SettingEngineBuilder {
     /// "a=candidate" line MUST be added") and browsers do.
     pub fn with_nominated_candidates_only(mut self, only: bool) -> Self {
         self.0.nominated_candidates_only = only;
+        self
+    }
+
+    /// An answer to an offer with `a=remote-candidates` takes the local candidate it names as
+    /// its `m=` / `c=` destination (RFC 8839 section 4.4.2: the answerer "MUST set the default
+    /// destination for media to the candidates in the "remote-candidates" attribute from the
+    /// offer"), the form for a peer that is an ICE agent of RFC 8839 rather than a JSEP
+    /// endpoint. The default is `false`: the values are parsed and ignored, as RFC 9429
+    /// section 5.8 requires of a JSEP endpoint ("Any "a=remote-candidates" attributes MUST be
+    /// parsed as specified in \[RFC8839\], Section 5.2, but their values are ignored"), and the
+    /// answer names the pair this side's ICE agent selected; libwebrtc does not parse the
+    /// attribute and Firefox does not use it. Either way the answer of a full agent lists
+    /// every candidate, the named one included.
+    ///
+    /// Two lite agents are outside this setting: the controlled one never runs checks and
+    /// learns the controlling agent's choice from the values alone (RFC 8445 section 8.2, RFC
+    /// 8839 section 4.4.2.2), so it always takes the pair they name and answers with that
+    /// candidate.
+    pub fn with_answer_destination_from_remote_candidates(mut self, named: bool) -> Self {
+        self.0.answer_destination_from_remote_candidates = named;
         self
     }
 

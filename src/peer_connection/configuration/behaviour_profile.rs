@@ -1501,6 +1501,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "off: RFC 9429 5.2.2 (every gathered candidate), as Chromium; RFC 8839 4.4.1.2.2 says the opposite",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_answer_destination_from_remote_candidates",
+        class: NotGovernedClass::Same,
+        note: "off: a received a=remote-candidates is parsed and its values ignored (RFC 9429 5.8), the answer names this side's selected pair; RFC 8839 4.4.2 says the opposite. libwebrtc does not parse the attribute (api/webrtc_sdp.cc @ a222406d has no remote-candidates line) and Firefox parses it without using it (dom/media/webrtc/sdp SdpAttribute kRemoteCandidatesAttribute, nothing in jsep/). Two lite agents take the named pair in every profile (RFC 8445 8.2, RFC 8839 4.4.2.2)",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_dtls_new_association_without_ice_restart",
         class: NotGovernedClass::Same,
         note: "off (RFC 9429 5.8.3, 5.11); Chromium never asks for a new association",

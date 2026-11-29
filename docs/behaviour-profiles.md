@@ -234,7 +234,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `DefaultInterceptorOptions::circuit_breaker_automatic_restart` | RFC 8083 4.5: a ceased flow is restarted by the breaker on the receiver's reports that the cause has gone, on in every profile that has a breaker (cb.enabled); off leaves every restart to the application. libwebrtc has no circuit breaker |
 | `SettingEngineBuilder::with_audio_redundancy_on_loss` | RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), off in every profile: libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), and the default waits for a measurement under congestion (RFC 8854 section 8: redundancy against congestion loss "may actually make the situation worse") |
 
-## Examined: the default is libwebrtc's too, or already the RFC's (49)
+## Examined: the default is libwebrtc's too, or already the RFC's (50)
 
 | Setting | Note |
 |---|---|
@@ -251,6 +251,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `SettingEngineBuilder::with_sdp_media_level_fingerprints` | media level, as Chromium writes them (fixtures) |
 | `SettingEngineBuilder::with_implicit_rollback` | on, as browsers (perfect negotiation); RFC 9429 does not forbid it |
 | `SettingEngineBuilder::with_nominated_candidates_only` | off: RFC 9429 5.2.2 (every gathered candidate), as Chromium; RFC 8839 4.4.1.2.2 says the opposite |
+| `SettingEngineBuilder::with_answer_destination_from_remote_candidates` | off: a received a=remote-candidates is parsed and its values ignored (RFC 9429 5.8), the answer names this side's selected pair; RFC 8839 4.4.2 says the opposite. libwebrtc does not parse the attribute (api/webrtc_sdp.cc @ a222406d has no remote-candidates line) and Firefox parses it without using it (dom/media/webrtc/sdp SdpAttribute kRemoteCandidatesAttribute, nothing in jsep/). Two lite agents take the named pair in every profile (RFC 8445 8.2, RFC 8839 4.4.2.2) |
 | `SettingEngineBuilder::with_dtls_new_association_without_ice_restart` | off (RFC 9429 5.8.3, 5.11); Chromium never asks for a new association |
 | `SettingEngineBuilder::with_unnegotiated_header_extensions` | off: only negotiated ids are sent (RFC 8285 4.1.2), as libwebrtc |
 | `SettingEngineBuilder::with_unnegotiated_rtcp_feedback` | off: only negotiated feedback (RFC 4585 4.2), as libwebrtc |
