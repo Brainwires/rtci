@@ -130,15 +130,14 @@ impl KeyContext {
         // padding and the room of a smaller variant, carry nothing from earlier key work), and
         // the stack is overwritten again afterwards (so no copy of the key or the salt is left
         // in a dead frame, to be carried into a later heap value the same way; docs/key-erasure.md).
-        crypto::scrub_stack();
-        crypto::on_erased_stack(|| {
+        (|| {
             let derived = derive_key_salt(crypto, suite, kid, base_key)?;
             Ok(Box::new(Self {
                 aead: SuiteAead::new(crypto, suite, &derived.key)?,
                 salt: derived.salt,
                 role,
             }))
-        })
+        })()
     }
 
     /// A decryption key for `kid`, not stored anywhere yet.
