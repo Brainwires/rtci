@@ -1446,6 +1446,99 @@ fn no_two_streams_awaiting_association_have_one_sequence_number_outstanding() {
     );
 }
 
+/// The outstanding requests are bounded (`MAX_RTX_REQUESTS`), so what no longer needs
+/// remembering has to go: a stream that stops awaiting association by request because a later
+/// description declares its retransmission stream (`a=ssrc-group:FID`) takes its outstanding
+/// requests with it, and the requests of a stream still awaiting association go out.
+#[test]
+fn requests_of_a_stream_that_no_longer_awaits_association_do_not_fill_the_bound() {
+    use rtcp::transport_feedbacks::transport_layer_nack::{
+        TransportLayerNack, nack_pairs_from_sequence_numbers,
+    };
+    let mut transceivers = sim_section();
+    let media_engine = media_engine();
+    let mut stats = RTCStatsAccumulator::new();
+    let mut ctx = InterceptorHandlerContext {
+        is_dtls_handshake_complete: true,
+        ..Default::default()
+    };
+    let mut chain = Registry::new().build();
+    let now = Instant::now();
+    // The sequence numbers of a NACK to `ssrc` that left the handler.
+    let nack = |handler: &mut InterceptorHandler<'_>, ssrc: u32, sequence_numbers: &[u16]| {
+        handler
+            .handle_write(TaggedRTCMessageInternal {
+                now,
+                transport: TransportContext::default(),
+                message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(vec![Box::new(
+                    TransportLayerNack {
+                        sender_ssrc: 1,
+                        media_ssrc: ssrc,
+                        nacks: nack_pairs_from_sequence_numbers(sequence_numbers),
+                    },
+                )]))),
+            })
+            .expect("handle_write");
+        let mut asked = vec![];
+        while let Some(out) = handler.poll_write() {
+            if let RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets))) = out.message
+            {
+                for packet in &packets {
+                    if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
+                        asked.extend(nack.nacks.iter().flat_map(|pair| pair.packet_list()));
+                    }
+                }
+            }
+        }
+        asked
+    };
+    let fill: Vec<u16> = (0..MAX_RTX_REQUESTS as u16).collect();
+    {
+        let mut handler = InterceptorHandler::new(
+            &mut ctx,
+            &mut transceivers,
+            &media_engine,
+            &mut chain,
+            &mut stats,
+            None,
+        );
+        assert_eq!(nack(&mut handler, L1, &fill).len(), MAX_RTX_REQUESTS);
+        assert_eq!(
+            nack(&mut handler, L2, &[60_000]),
+            Vec::<u16>::new(),
+            "precondition: the bound is reached"
+        );
+    }
+    assert_eq!(ctx.rtx_requests[&L1].len(), MAX_RTX_REQUESTS);
+
+    // A renegotiation declares L1's retransmission stream.
+    let receiver = transceivers[1].receiver_mut().as_mut().unwrap();
+    let mut codings = receiver.get_coding_parameters().to_vec();
+    assert_eq!(codings[0].ssrc, Some(L1));
+    codings[0].rtx = Some(RTCRtpRtxParameters { ssrc: 0x7101 });
+    receiver.set_coding_parameters(codings);
+
+    {
+        let mut handler = InterceptorHandler::new(
+            &mut ctx,
+            &mut transceivers,
+            &media_engine,
+            &mut chain,
+            &mut stats,
+            None,
+        );
+        assert_eq!(
+            nack(&mut handler, L2, &[60_000]),
+            vec![60_000],
+            "L2 still awaits association and its request goes"
+        );
+    }
+    assert!(
+        !ctx.rtx_requests.contains_key(&L1),
+        "L1's requests are forgotten"
+    );
+}
+
 /// The hold is for streams awaiting association by request only. Where the description
 /// declares each stream's retransmission stream (`a=ssrc-group:FID`, as browsers write it),
 /// or the receiver has one stream (associated by `apt`), every request goes as written.

@@ -433,6 +433,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first sequence number itself, at random as RFC 3550 5.1 has it: every PAUSED names it minus
   one, and the first packet sent carries it, whatever number the application wrote (later
   packets keep the same offset). Streams that sent before pausing are unchanged.
+- **RFC 8888 early reports could be forced by a remote peer** (train 37 review, from
+  ccrows-14). The early report of RFC 8888 section 3.1 (a report that would not fit is sent at
+  once) was triggered by the sequence span waiting, so a peer jumping its sequence number by
+  about 16000 per packet forced up to eight 1200-octet reports per packet received, and one
+  forward jump a burst of some 27. The test now counts packets that arrived and no report has
+  described, and an early report is never built sooner than 5 ms after the previous build.
+- **An SSRC collision on a sender without a track sent no BYE** (train 37 review, from
+  rtp-14; RFC 3550 8.2: "MUST send an RTCP BYE packet for the old identifier"). After
+  `removeTrack` / `replaceTrack(null)` the sender's streams stay bound and report (RFC 8108
+  6.2), but the collision handler looked for the SSRC in the signalled track, which has no
+  codings then, and `rebind_local_streams` returned early for such a sender: the old SSRC went
+  on reporting. The handler now looks in the encodings, and a sender without a track unbinds
+  each stream whose SSRC its encodings no longer hold (BYE), keeping a stream that lost only
+  its RTX / FEC SSRC bound without that flow.
+- **Stale retransmission requests could fill their bound and hold back NACKs** (train 37
+  review, from rtx-3; RFC 4588 5.3). The requests remembered for the association of an RTX
+  stream by request were aged out only for the streams awaiting association in the receiver
+  being asked; a stream that stopped awaiting another way (a later description declaring its
+  `a=ssrc-group:FID`) kept its entries for good, and once they reached the 8192 bound every
+  new request of a stream still awaiting association was held. Every lapsed request, and every
+  request of a stream no longer awaiting association, is now dropped before a NACK is checked.
+- **Pacer priorities went stale when a sender's SSRC changed mid-call** (train 37 review, from
+  pacer-5; RFC 8835 section 4.1). The pacer weighs waiting streams by media SSRC, and the
+  weights were written only when a description was applied and after `setParameters`; a
+  sender moved to a new SSRC by an RTCP-detected collision (RFC 3550 8.2), a signalled one
+  (RFC 5576 5), an RFC 7160 clock-rate switch or a retired reporting SSRC (RFC 8108 6.2) was
+  weighed as an unnamed `low` stream until the next negotiation. Each of those now writes the
+  weights again.
 
 ### Documentation
 

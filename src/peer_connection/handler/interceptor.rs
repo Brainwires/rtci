@@ -1044,15 +1044,13 @@ impl<'a> InterceptorHandler<'a> {
                 // stream is unbound), its statistics start over under the new one, and the
                 // next description signals it with `previous-ssrc` (negotiation-needed). The
                 // application is told, once per SSRC.
+                // The encodings, not the signalled track: a sender whose track was removed
+                // signals none, but its streams stay bound and report (`detach_track`).
                 let is_sender = self.rtp_transceivers.iter().any(|transceiver| {
-                    transceiver.sender().as_ref().is_some_and(|sender| {
-                        sender.track().codings().iter().any(|coding| {
-                            let coding = &coding.rtp_coding_parameters;
-                            coding.ssrc == Some(*ssrc)
-                                || coding.rtx.as_ref().is_some_and(|rtx| rtx.ssrc == *ssrc)
-                                || coding.fec.as_ref().is_some_and(|fec| fec.ssrc == *ssrc)
-                        })
-                    })
+                    transceiver
+                        .sender()
+                        .as_ref()
+                        .is_some_and(|sender| sender.holds_ssrc(*ssrc))
                 });
                 log::warn!("ssrc collision: a remote source uses the local ssrc {ssrc}");
                 if Some(*ssrc) == self.ctx.reporting_ssrc {
@@ -1071,6 +1069,16 @@ impl<'a> InterceptorHandler<'a> {
                             self.stats.replace_outbound_rtp_stream(*ssrc, *replacement);
                         }
                         self.ctx.ssrcs_replaced = true;
+                    }
+                    // The pacer weighs streams by media SSRC (RFC 8835 section 4.1): the new
+                    // SSRC takes the encoding's priority.
+                    let weights =
+                        crate::peer_connection::priority::pacer_priorities(self.rtp_transceivers);
+                    if let Err(err) = self
+                        .interceptor
+                        .handle_write(interceptor::PacerPriorities::new(weights).into_packet(now))
+                    {
+                        log::warn!("pacer priorities after the collision of ssrc {ssrc}: {err}");
                     }
                     self.ctx.event_outs.push_back(TaggedRTCEventInternal {
                         now,
@@ -1985,9 +1993,13 @@ impl<'a> InterceptorHandler<'a> {
                 continue;
             };
             let media_ssrc = nack.media_ssrc;
-            let Some(awaiting) = (0..self.rtp_transceivers.len())
+            let every_awaiting: Vec<Vec<SSRC>> = (0..self.rtp_transceivers.len())
                 .map(|index| self.awaiting_rtx_association(index))
+                .collect();
+            let Some(awaiting) = every_awaiting
+                .iter()
                 .find(|awaiting| awaiting.contains(&media_ssrc))
+                .cloned()
             else {
                 continue;
             };
@@ -1996,13 +2008,18 @@ impl<'a> InterceptorHandler<'a> {
                 .iter()
                 .flat_map(|pair| pair.packet_list())
                 .collect();
-            for original in &awaiting {
-                if let Some(requests) = self.ctx.rtx_requests.get_mut(original) {
-                    requests.retain(|_, sent| {
-                        now.saturating_duration_since(*sent) < RTX_REQUEST_LIFETIME
-                    });
+            // Every request that lapsed goes, and so does every stream's that no longer awaits
+            // association (another description declared its retransmission stream, say): left
+            // in, they would count against `MAX_RTX_REQUESTS` for good and hold back the
+            // requests of the streams that still await it.
+            self.ctx.rtx_requests.retain(|original, requests| {
+                if !every_awaiting.iter().any(|ssrcs| ssrcs.contains(original)) {
+                    return false;
                 }
-            }
+                requests
+                    .retain(|_, sent| now.saturating_duration_since(*sent) < RTX_REQUEST_LIFETIME);
+                !requests.is_empty()
+            });
             let mut remembered: usize = self.ctx.rtx_requests.values().map(HashMap::len).sum();
             let mut sent = Vec::with_capacity(asked.len());
             for sequence_number in asked {

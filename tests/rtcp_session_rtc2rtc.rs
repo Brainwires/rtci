@@ -3081,3 +3081,127 @@ fn with_reduced_size_negotiated_only_feedback_leaves_reduced_size() -> Result<()
     }
     Ok(())
 }
+
+/// Wire-ward of a peer's RTCP session: once `target` is set, every receiver report the session
+/// writes leaves with `target` as its sender SSRC, as from another source that took that SSRC
+/// (RFC 3550 8.2). `rewritten` counts them.
+struct Impersonator {
+    target: Arc<Mutex<Option<u32>>>,
+    rewritten: Arc<Mutex<usize>>,
+    read_queue: VecDeque<TaggedPacket>,
+    write_queue: VecDeque<TaggedPacket>,
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for Impersonator {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.read_queue.pop_front()
+    }
+    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Error> {
+        let target = *self.target.lock().expect("target");
+        if let (Some(target), Packet::Rtcp(packets)) = (target, &mut msg.message.packet) {
+            for packet in packets.iter_mut() {
+                if let Some(rr) = packet.as_any().downcast_ref::<ReceiverReport>() {
+                    *packet = Box::new(ReceiverReport {
+                        ssrc: target,
+                        ..rr.clone()
+                    });
+                    *self.rewritten.lock().expect("rewritten") += 1;
+                }
+            }
+        }
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.write_queue.pop_front()
+    }
+}
+
+impl Interceptor for Impersonator {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
+/// RFC 3550 8.2: a source that finds another using its SSRC "MUST send an RTCP BYE packet for
+/// the old identifier and choose another one". A sender whose track was removed keeps its
+/// streams bound and reporting (RFC 8108 6.2, `detach_track`); when a remote source then
+/// reports under its SSRC, that SSRC still says BYE and reports no more: no SR, RR or SDES of
+/// it follows the BYE.
+#[test]
+fn a_sender_without_a_track_says_bye_for_an_ssrc_that_collided() -> Result<()> {
+    let (offerer, tap) = Peer::tapped("10.0.0.1:5000", false)?;
+    let target = Arc::new(Mutex::new(None));
+    let rewritten = Arc::new(Mutex::new(0usize));
+    let mut media_engine = Peer::media_engine(false)?;
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?.with(
+        Slot::Custom(100),
+        Impersonator {
+            target: target.clone(),
+            rewritten: rewritten.clone(),
+            read_queue: VecDeque::new(),
+            write_queue: VecDeque::new(),
+        },
+    );
+    let answerer = Peer::built(
+        "10.0.0.2:5000",
+        media_engine,
+        registry,
+        SettingEngineBuilder::new().build(),
+    )?;
+    let (mut world, sender) = World::connected_peers([offerer, answerer])?;
+    let (ssrc, _, _) = world.sender_stream(sender);
+    world.peers[0]
+        .pc
+        .rtp_sender(sender)
+        .expect("sender")
+        .replace_track(Some(a_track()))?;
+    world.send_media(sender, FIRST_SEQ, 25)?;
+    let until = world.now + Duration::from_secs(2);
+    world.run_until(until)?;
+    assert!(
+        reports(&tap)
+            .iter()
+            .any(|report| report.ssrc == ssrc && report.sender),
+        "precondition: the stream's SSRC {ssrc} reports while it sends"
+    );
+
+    world.peers[0].pc.remove_track(sender)?;
+    let until = world.now + Duration::from_secs(2);
+    world.run_until(until)?;
+    assert!(
+        !goodbyes(&tap).contains(&ssrc),
+        "precondition: removing the track says no BYE"
+    );
+
+    *target.lock().expect("target") = Some(ssrc);
+    let until = world.now + Duration::from_secs(4);
+    world.run_until(until)?;
+    assert!(
+        *rewritten.lock().expect("rewritten") > 0,
+        "precondition: the remote side reported under {ssrc}"
+    );
+    assert_eq!(
+        world.peers[0].collisions,
+        vec![ssrc],
+        "the collision is told"
+    );
+    assert!(
+        goodbyes(&tap).contains(&ssrc),
+        "the collided SSRC {ssrc} said BYE: {:?}",
+        goodbyes(&tap)
+    );
+    assert_eq!(Vec::<u32>::new(), heard_after_bye(&tap));
+    Ok(())
+}
