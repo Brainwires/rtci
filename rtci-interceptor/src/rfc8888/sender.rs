@@ -258,6 +258,14 @@ impl Rfc8888Interceptor {
     }
 
     /// The middle 32 bits of the NTP timestamp for `now`, which is what a report carries.
+    ///
+    /// Stamped in the two seconds around the end of a month too, where RFC 7164 section 5
+    /// says generating NTP timestamps "SHOULD be avoided": the reports are congestion
+    /// control's input, and holding them two seconds would cut the sender's rate (RFC 8836
+    /// requirement 10, the feedback timeout). A departure, recorded in
+    /// docs/conformance/draft-work.md ("RFC 7164 section 5 and RFC 8888 report timestamps");
+    /// this timeline counts seconds uniformly (one wall-clock reading plus monotonic time), so
+    /// the difference between two report timestamps stays right across the window.
     fn report_timestamp(&mut self, now: Instant) -> u32 {
         let epoch = self.epoch.get_or_insert_with(|| SystemInstant::shared(now));
         (epoch.ntp(now) >> 16) as u32

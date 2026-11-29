@@ -12,7 +12,9 @@
 //! 3.3 lets a sender include it in "any RTP packets" it chooses and asks for it on video random
 //! access points and the audio packets beside them: the engine cannot tell a random access
 //! point in every payload format, and the once-a-second frames stand in for them. Regular SRs
-//! go on whatever this does ("regular RTCP SR packets MUST be sent").
+//! go on whatever this does ("regular RTCP SR packets MUST be sent"). No packet is stamped in
+//! the two seconds around the end of a month, where a positive leap second could fall (RFC 7164
+//! section 5, as the RTCP session's sender reports).
 //!
 //! The timestamp is the instant the packet passes, on the clock the RTCP session's sender
 //! reports take theirs from ([`SystemInstant::shared`], or the anchor
@@ -36,7 +38,7 @@ use rtp::extension::ntp_timestamp_extension::{
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::Marshal;
-use shared::time::SystemInstant;
+use shared::time::{SystemInstant, near_leap_second};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -206,11 +208,18 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                 }
             } else {
                 let mut written = None;
-                if self.wanted(&mut stream, packet.header.timestamp, msg.now) {
-                    let ntp = self
-                        .wall_clock
-                        .unwrap_or_else(|| SystemInstant::shared(msg.now))
-                        .ntp(msg.now);
+                let ntp = self
+                    .wall_clock
+                    .unwrap_or_else(|| SystemInstant::shared(msg.now))
+                    .ntp(msg.now);
+                // RFC 7164 section 5: "generating or using NTP timestamps during the entire
+                // last second of a day on which a positive leap second has been scheduled
+                // SHOULD be avoided". In the two seconds around the end of a month (section
+                // 5.1's assumption, as for sender reports) no packet is stamped; the schedule
+                // of the stamped frames is left as it was.
+                if !near_leap_second(ntp)
+                    && self.wanted(&mut stream, packet.header.timestamp, msg.now)
+                {
                     let value = if stream.short {
                         Ntp56Extension::new(ntp).marshal()
                     } else {

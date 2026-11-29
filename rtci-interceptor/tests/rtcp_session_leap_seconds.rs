@@ -150,3 +150,45 @@ fn a_sender_report_from_near_a_leap_second_is_ignored() {
         "{blocks:?} against {lsr}"
     );
 }
+
+/// RFC 7164 section 5: "POSIX clocks that use a warping technique to accommodate leap seconds
+/// ... SHOULD not be used to timestamp RTP streams." A sender report's NTP time is one
+/// wall-clock reading plus the monotonic time the caller hands over, so it counts seconds
+/// uniformly through a month end, where a smearing clock slows down: every sender report from
+/// 23:59:49 to 00:00:09 on the last day of a month is stamped exactly the anchor plus the time
+/// since it, before and after the two seconds it skips.
+#[test]
+fn sender_report_times_count_seconds_uniformly_through_a_month_end() {
+    let base = Instant::now();
+    let start = Duration::from_secs(LAST_SECOND - 10);
+    let mut chain = chain(
+        builder()
+            .with_wall_clock(SystemInstant::at(base, start))
+            .with_bandwidth(busy_session()),
+    );
+    chain.bind_local_stream(&video(100));
+    control(&mut chain, base, RtcpSessionControl::Start);
+    let mut reports = vec![];
+    for step in 0..1000u32 {
+        let now = base + Duration::from_millis(20) * step;
+        chain
+            .handle_write(rtp(now, 100, step as u16, step * 1800))
+            .unwrap();
+        for sent in run(&mut chain, now) {
+            for sr in sent.get::<SenderReport>() {
+                reports.push((sent.at - base, sr.ntp_time));
+            }
+        }
+    }
+    let leap = Duration::from_secs(10)..Duration::from_secs(12);
+    let before = reports.iter().filter(|(at, _)| *at < leap.start).count();
+    let after = reports.iter().filter(|(at, _)| *at >= leap.end).count();
+    assert!(before >= 3 && after >= 3, "{reports:?}");
+    for (at, ntp) in &reports {
+        assert_eq!(
+            SystemInstant::unix2ntp(start + *at),
+            *ntp,
+            "the SR at {at:?}"
+        );
+    }
+}
