@@ -1284,3 +1284,141 @@ fn an_unrequested_client_certificate_is_an_unexpected_message() {
         "the server asked for no certificate"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Malformed messages at the connection (RFC 6347 4.1.2.7, RFC 5246 7.2.2)
+// ---------------------------------------------------------------------------------------------
+
+const HELLO_VERIFY_REQUEST: u8 = 3;
+
+fn with_a_byte_more(body: &[u8]) -> Vec<u8> {
+    [body, &[0]].concat()
+}
+
+fn with_a_byte_less(body: &[u8]) -> Vec<u8> {
+    body[..body.len() - 1].to_vec()
+}
+
+/// Sends, ahead of message `typ`, a copy changed by `change` under the same sequence number.
+fn malformed_copy_first(
+    typ: u8,
+    change: fn(&[u8]) -> Vec<u8>,
+) -> impl FnMut(&mut Vec<Item>, &mut DTLSConn) {
+    move |items, _| {
+        let at = index_of(items, typ);
+        let Item::Message { typ, seq, body } = items[at].clone() else {
+            unreachable!()
+        };
+        items.insert(
+            at,
+            Item::Message {
+                typ,
+                seq,
+                body: change(&body),
+            },
+        );
+    }
+}
+
+/// The edited flight carries message `typ` twice under one sequence number, the first copy
+/// not the second.
+fn assert_copy_sent(items: &[Item], typ: u8) {
+    let copies: Vec<&Item> = items
+        .iter()
+        .filter(|item| matches!(item, Item::Message { typ: t, .. } if *t == typ))
+        .collect();
+    match copies.as_slice() {
+        [
+            Item::Message {
+                seq: a,
+                body: first,
+                ..
+            },
+            Item::Message {
+                seq: b,
+                body: second,
+                ..
+            },
+        ] => {
+            assert_eq!(a, b, "one sequence number");
+            assert_ne!(first, second, "the first copy is changed");
+        }
+        other => panic!("two copies of type {typ} were sent: {other:?}"),
+    }
+}
+
+type Change = (&'static str, fn(&[u8]) -> Vec<u8>);
+
+const CHANGES: [Change; 2] = [
+    ("a byte more", with_a_byte_more),
+    ("a byte less", with_a_byte_less),
+];
+
+/// RFC 6347 4.1.2.7: a plaintext handshake message that does not parse (a byte more or less
+/// than its fields say) is dropped without an alert, and without taking the place of the
+/// genuine message under the same sequence number: the handshake completes. Anyone can send a
+/// plaintext record from the peer's address, so answering it would let them end the handshake.
+/// The client's side: every message of the server's flights.
+#[test]
+fn a_malformed_server_message_in_the_clear_is_dropped_and_the_genuine_one_taken() {
+    let cases = [
+        HELLO_VERIFY_REQUEST,
+        SERVER_HELLO,
+        CERTIFICATE,
+        SERVER_KEY_EXCHANGE,
+        CERTIFICATE_REQUEST,
+        SERVER_HELLO_DONE,
+    ];
+    let mut ran = 0;
+    for typ in cases {
+        for (name, change) in CHANGES {
+            if typ == SERVER_HELLO_DONE && name == "a byte less" {
+                continue; // an empty body has no byte to take
+            }
+            let run = run(
+                certified_client(self_signed()),
+                requiring_server(),
+                Side::Server,
+                flight_with(typ),
+                malformed_copy_first(typ, change),
+            );
+            assert_copy_sent(run.edited(), typ);
+            assert!(
+                run.client.is_handshake_completed() && run.server.is_handshake_completed(),
+                "type {typ}, {name}: client {:?}, server {:?}",
+                run.client_err,
+                run.server_err
+            );
+            run.assert_completed();
+            ran += 1;
+        }
+    }
+    assert_eq!(ran, 11);
+}
+
+/// The server's side: every message of the client's last flight in the clear.
+#[test]
+fn a_malformed_client_message_in_the_clear_is_dropped_and_the_genuine_one_taken() {
+    let mut ran = 0;
+    for typ in [CERTIFICATE, CLIENT_KEY_EXCHANGE, CERTIFICATE_VERIFY] {
+        for (name, change) in CHANGES {
+            let run = run(
+                certified_client(self_signed()),
+                requiring_server(),
+                Side::Client,
+                flight_with(CLIENT_KEY_EXCHANGE),
+                malformed_copy_first(typ, change),
+            );
+            assert_copy_sent(run.edited(), typ);
+            assert!(
+                run.client.is_handshake_completed() && run.server.is_handshake_completed(),
+                "type {typ}, {name}: client {:?}, server {:?}",
+                run.client_err,
+                run.server_err
+            );
+            run.assert_completed();
+            ran += 1;
+        }
+    }
+    assert_eq!(ran, 6);
+}

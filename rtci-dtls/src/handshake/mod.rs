@@ -42,6 +42,8 @@ pub mod handshake_random;
 
 #[cfg(test)]
 mod handshake_test;
+#[cfg(test)]
+mod malformed_message_test;
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -283,55 +285,61 @@ impl Handshake {
     /// Fails if `reader` is truncated or its contents are not a valid encoding.
     pub fn unmarshal<R: Read>(reader: &mut R) -> Result<Self> {
         let handshake_header = HandshakeHeader::unmarshal(reader)?;
+        if matches!(
+            handshake_header.handshake_type,
+            HandshakeType::HelloRequest | HandshakeType::Invalid
+        ) {
+            return Err(Error::ErrNotImplemented);
+        }
 
+        // Each parser is given exactly the `length` bytes the header announces (a hello may or
+        // may not end with an extensions block, RFC 5246 7.4.1.2 and 7.4.1.3, so its parser has
+        // to know where the message ends), and bytes a message's own fields leave over are an
+        // error: the message is not the one its sender meant, or not well formed (RFC 5246
+        // 7.2.2 decode_error: "the length of the message was incorrect").
+        let body = read_body(reader, handshake_header.length)?;
+        let mut rest = body.as_slice();
         let handshake_message = match handshake_header.handshake_type {
-            // A hello may or may not end with an extensions block (RFC 5246 7.4.1.2, 7.4.1.3),
-            // so its parser has to know where the message ends: it is given exactly the
-            // `length` bytes the header announces, and bytes it leaves over are an error.
             HandshakeType::ClientHello => {
-                let body = read_body(reader, handshake_header.length)?;
-                HandshakeMessage::ClientHello(HandshakeMessageClientHello::unmarshal(
-                    &mut body.as_slice(),
-                )?)
+                HandshakeMessage::ClientHello(HandshakeMessageClientHello::unmarshal(&mut rest)?)
             }
             HandshakeType::ServerHello => {
-                let body = read_body(reader, handshake_header.length)?;
-                HandshakeMessage::ServerHello(HandshakeMessageServerHello::unmarshal(
-                    &mut body.as_slice(),
-                )?)
+                HandshakeMessage::ServerHello(HandshakeMessageServerHello::unmarshal(&mut rest)?)
             }
             HandshakeType::HelloVerifyRequest => HandshakeMessage::HelloVerifyRequest(
-                HandshakeMessageHelloVerifyRequest::unmarshal(reader)?,
+                HandshakeMessageHelloVerifyRequest::unmarshal(&mut rest)?,
             ),
-            HandshakeType::NewSessionTicket => {
-                let body = read_body(reader, handshake_header.length)?;
-                HandshakeMessage::NewSessionTicket(HandshakeMessageNewSessionTicket::unmarshal(
-                    &mut body.as_slice(),
-                )?)
-            }
+            HandshakeType::NewSessionTicket => HandshakeMessage::NewSessionTicket(
+                HandshakeMessageNewSessionTicket::unmarshal(&mut rest)?,
+            ),
             HandshakeType::Certificate => {
-                HandshakeMessage::Certificate(HandshakeMessageCertificate::unmarshal(reader)?)
+                HandshakeMessage::Certificate(HandshakeMessageCertificate::unmarshal(&mut rest)?)
             }
             HandshakeType::ServerKeyExchange => HandshakeMessage::ServerKeyExchange(
-                HandshakeMessageServerKeyExchange::unmarshal(reader)?,
+                HandshakeMessageServerKeyExchange::unmarshal(&mut rest)?,
             ),
             HandshakeType::CertificateRequest => HandshakeMessage::CertificateRequest(
-                HandshakeMessageCertificateRequest::unmarshal(reader)?,
+                HandshakeMessageCertificateRequest::unmarshal(&mut rest)?,
             ),
             HandshakeType::ServerHelloDone => HandshakeMessage::ServerHelloDone(
-                HandshakeMessageServerHelloDone::unmarshal(reader)?,
+                HandshakeMessageServerHelloDone::unmarshal(&mut rest)?,
             ),
             HandshakeType::CertificateVerify => HandshakeMessage::CertificateVerify(
-                HandshakeMessageCertificateVerify::unmarshal(reader)?,
+                HandshakeMessageCertificateVerify::unmarshal(&mut rest)?,
             ),
             HandshakeType::ClientKeyExchange => HandshakeMessage::ClientKeyExchange(
-                HandshakeMessageClientKeyExchange::unmarshal(reader)?,
+                HandshakeMessageClientKeyExchange::unmarshal(&mut rest)?,
             ),
             HandshakeType::Finished => {
-                HandshakeMessage::Finished(HandshakeMessageFinished::unmarshal(reader)?)
+                HandshakeMessage::Finished(HandshakeMessageFinished::unmarshal(&mut rest)?)
             }
-            _ => return Err(Error::ErrNotImplemented),
+            HandshakeType::HelloRequest | HandshakeType::Invalid => {
+                return Err(Error::ErrNotImplemented);
+            }
         };
+        if !rest.is_empty() {
+            return Err(Error::ErrInvalidPacketLength);
+        }
 
         Ok(Handshake {
             handshake_header,

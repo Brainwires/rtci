@@ -105,6 +105,10 @@ impl HandshakeMessageServerKeyExchange {
         }
 
         let public_key_length = data[3] as usize;
+        // RFC 8422 5.4: ECPoint point<1..2^8-1>.
+        if public_key_length == 0 {
+            return Err(Error::ErrInvalidPacketLength);
+        }
         let mut offset = 4 + public_key_length;
         if data.len() < offset {
             return Err(Error::ErrBufferTooSmall);
@@ -130,6 +134,10 @@ impl HandshakeMessageServerKeyExchange {
         offset += 2;
         if data.len() < offset + signature_length {
             return Err(Error::ErrBufferTooSmall);
+        }
+        // The signature ends the message (RFC 8422 5.4).
+        if data.len() > offset + signature_length {
+            return Err(Error::ErrInvalidPacketLength);
         }
         let signature = data[offset..offset + signature_length].to_vec();
 

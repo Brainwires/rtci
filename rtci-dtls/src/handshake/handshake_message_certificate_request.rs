@@ -65,6 +65,10 @@ impl HandshakeMessageCertificateRequest {
     /// Fails if `reader` is truncated or its contents are not a valid encoding.
     pub fn unmarshal<R: Read>(reader: &mut R) -> Result<Self> {
         let certificate_types_length = reader.read_u8()?;
+        // RFC 5246 7.4.4: ClientCertificateType certificate_types<1..2^8-1>.
+        if certificate_types_length == 0 {
+            return Err(Error::ErrInvalidPacketLength);
+        }
 
         let mut certificate_types = vec![];
         for _ in 0..certificate_types_length {
@@ -73,13 +77,35 @@ impl HandshakeMessageCertificateRequest {
         }
 
         let signature_hash_algorithms_length = reader.read_u16::<BigEndian>()?;
+        // SignatureAndHashAlgorithm supported_signature_algorithms<2..2^16-2>: pairs.
+        if signature_hash_algorithms_length == 0 || signature_hash_algorithms_length % 2 != 0 {
+            return Err(Error::ErrInvalidPacketLength);
+        }
 
         let mut signature_hash_algorithms = vec![];
-        for _ in (0..signature_hash_algorithms_length).step_by(2) {
+        for _ in 0..signature_hash_algorithms_length / 2 {
             let hash = reader.read_u8()?.into();
             let signature = reader.read_u8()?.into();
 
             signature_hash_algorithms.push(SignatureHashAlgorithm { hash, signature });
+        }
+
+        // DistinguishedName certificate_authorities<0..2^16-1>, each opaque<1..2^16-1>. This
+        // client chooses its certificate by type and algorithm only, so the names are checked
+        // for their form and not kept.
+        let authorities_length = reader.read_u16::<BigEndian>()? as usize;
+        let mut authorities = vec![0; authorities_length];
+        reader.read_exact(&mut authorities)?;
+        let mut rest = authorities.as_slice();
+        while !rest.is_empty() {
+            if rest.len() < 2 {
+                return Err(Error::ErrInvalidPacketLength);
+            }
+            let name_length = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+            if name_length == 0 || 2 + name_length > rest.len() {
+                return Err(Error::ErrInvalidPacketLength);
+            }
+            rest = &rest[2 + name_length..];
         }
 
         Ok(HandshakeMessageCertificateRequest {
