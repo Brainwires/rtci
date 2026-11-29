@@ -803,6 +803,7 @@ fn a_ticket_is_offered_only_to_the_server_name_it_came_from() -> Result<()> {
     Ok(())
 }
 
+// vector-set rfc8448-4: 1 case
 /// RFC 8448 section 4: the binder of the resumed ClientHello, from the resumption secret of
 /// section 3 (`"tls13 "` labels).
 #[test]

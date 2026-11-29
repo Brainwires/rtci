@@ -37,6 +37,7 @@ fn obus_of(payload: &Bytes) -> Vec<(u8, Option<u8>)> {
     obus
 }
 
+// vector-set av1-rtp-5.1: 1 case
 /// AV1 RTP 5.1, the specification's own example: of
 /// `TD SH MD MD(0,0) FH(0,0) TG(0,0) MD(0,1) FH(0,1) TG(0,1)` the temporal delimiter is
 /// dropped and the grouping is `[ SH MD MD(0,0) FH(0,0) TG(0,0) ] [ MD(0,1) FH(0,1) TG(0,1) ]`;

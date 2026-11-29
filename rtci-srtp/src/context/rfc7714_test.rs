@@ -38,6 +38,7 @@ fn vector_context(profile: ProtectionProfile) -> Context {
     Context::from_cipher(profile, Box::new(cipher))
 }
 
+// vector-set rfc7714-16.x.1-2: 4 cases
 /// Sections 16.1.1 / 16.1.2 and 16.2.1 / 16.2.2: SRTP encryption and decryption.
 #[test]
 fn srtp_aead_aes_gcm_matches_rfc_7714_section_16() {
@@ -61,6 +62,7 @@ fn srtp_aead_aes_gcm_matches_rfc_7714_section_16() {
     }
 }
 
+// vector-set rfc7714-17.1-17.2: 2 cases
 /// Sections 17.1 (AES-128) and 17.2 (AES-256): SRTCP encryption and tagging, verification and
 /// decryption, with SRTCP index 0x5d4.
 #[test]
@@ -89,6 +91,7 @@ fn srtcp_aead_aes_gcm_matches_rfc_7714_sections_17_1_and_17_2() {
     }
 }
 
+// vector-set rfc7714-17.3-17.4: 2 cases
 /// Sections 17.3 (AES-128) and 17.4 (AES-256), and section 9.3: an SRTCP packet with the E flag
 /// clear is authenticated as a whole (the packet and the ESRTCP word are the associated data),
 /// carries its tag before the ESRTCP word, and is not decrypted.

@@ -28,6 +28,7 @@ const AES128: Suite13 = Suite13 {
     id: CipherSuiteId::Tls_Aes_128_Gcm_Sha256,
 };
 
+// vector-set rfc8448-3: 1 case
 #[test]
 fn the_key_schedule_reproduces_the_rfc_8448_trace() -> Result<()> {
     let provider = provider();

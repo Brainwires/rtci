@@ -377,6 +377,7 @@ mod rfc5769 {
     ];
 }
 
+// vector-set rfc5769-2.1-2.3: 3 cases
 /// RFC 5769 sections 2.1 to 2.3 (short-term credentials, password
 /// "VOkJxbRl1RmTxUk/WvJxBt"): the MESSAGE-INTEGRITY and FINGERPRINT of the sample request and
 /// of both sample responses verify, and the attributes read back as the RFC gives them.
@@ -464,6 +465,7 @@ fn test_rfc5769_short_term_sample_messages_verify() -> Result<()> {
     Ok(())
 }
 
+// vector-set rfc5769-2.4: 1 case
 /// RFC 5769 section 2.4 (long-term credentials: the user name of six katakana, password
 /// "TheMatrIX", realm "example.org"): the MESSAGE-INTEGRITY verifies under the key of RFC
 /// 8489 section 9.2.2.
