@@ -721,7 +721,9 @@ impl ConfigBuilder {
         mut self,
         verify_peer_certificate: Option<VerifyPeerCertificateFn>,
     ) -> Self {
-        self.verify_peer_certificate = verify_peer_certificate;
+        // MUTATION (dtls-38-identity): the peer-certificate check is never installed.
+        let _ = verify_peer_certificate;
+        self.verify_peer_certificate = None;
         self
     }
 
