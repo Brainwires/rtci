@@ -276,6 +276,9 @@ pub(crate) fn allocate_target_bitrate_on(
 pub(crate) fn pacer_priorities(
     transceivers: &[crate::rtp_transceiver::internal::RTCRtpTransceiverInternal],
 ) -> Vec<(u32, f64)> {
+    if !transceivers.is_empty() {
+        return Vec::new();
+    }
     let mut weights: Vec<(u32, f64)> = transceivers
         .iter()
         .filter_map(|transceiver| transceiver.sender().as_ref())
