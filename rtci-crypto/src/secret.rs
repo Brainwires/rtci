@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -164,4 +165,64 @@ pub(crate) fn scrub_record_stack() {
     unsafe { std::ptr::write_bytes(area.as_mut_ptr().cast::<u8>(), 0, SCRUB_RECORD_STACK_BYTES) };
     std::hint::black_box(&mut area);
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the record paths whose provider leaves key copies in its own stack frames overwrite
+/// the stack after each record ([`set_record_stack_erasure`]). On unless turned off.
+static RECORD_STACK_ERASURE: AtomicBool = AtomicBool::new(true);
+
+/// Turns on or off, for the whole process, the stack overwrite after each record operation of
+/// the paths that leave key copies in dead stack frames of code the crate cannot change: the
+/// AWS-LC provider's AEAD (its AES-GCM leaves a GHASH table entry) and HMAC (each MAC is
+/// computed on a copy of the keyed context, HMAC-SHA1 for SRTP and the DTLS AES-CBC suites);
+/// the ring provider's ChaCha20-Poly1305 (the key is copied to the stack per record); and
+/// AES-CCM (RustCrypto's `aes` under `ccm`, which left round keys with compilers older than
+/// rustc 1.99.1 in an optimised build). Each such call then runs in a frame of its own and the
+/// stack below it is overwritten afterwards ([`crate::on_erased_stack`], [`scrub_stack`]'s
+/// depth: 32 KiB optimised, 128 KiB unoptimised), so no key is left in a dead stack frame
+/// (RFC 7714 section 13.1: "All keys MUST be properly erased when no longer needed";
+/// `rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`). On by default.
+///
+/// Off, those copies stay until later calls on the same thread overwrite them, and an
+/// application that cares calls [`scrub_stack`] from that thread when a session ends. The
+/// cost is one overwrite per record on those paths only (docs/performance.md); ring's AES-GCM,
+/// RustCrypto's AES-CTR and AES-CBC and the ring provider's HMAC were measured to leave nothing
+/// and are not affected.
+pub fn set_record_stack_erasure(enabled: bool) {
+    RECORD_STACK_ERASURE.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether the stack overwrite after each record of [`set_record_stack_erasure`] is on.
+#[must_use]
+pub fn record_stack_erasure() -> bool {
+    RECORD_STACK_ERASURE.load(Ordering::Relaxed)
+}
+
+/// One record operation of a path [`set_record_stack_erasure`] covers: under
+/// [`crate::on_erased_stack`] while the setting is on, as it is otherwise.
+#[inline(always)]
+pub(crate) fn erased_record_call<R>(work: impl FnOnce() -> R) -> R {
+    if record_stack_erasure() {
+        crate::on_erased_stack(work)
+    } else {
+        work()
+    }
+}
+
+#[cfg(test)]
+mod record_stack_erasure_tests {
+    use super::*;
+
+    /// On by default; the setting turns it off and on again, and a record call returns its
+    /// work's value either way.
+    #[test]
+    fn the_record_stack_erasure_is_on_by_default_and_can_be_turned_off() {
+        assert!(record_stack_erasure(), "on by default");
+        set_record_stack_erasure(false);
+        assert!(!record_stack_erasure());
+        assert_eq!(erased_record_call(|| 7), 7);
+        set_record_stack_erasure(true);
+        assert!(record_stack_erasure());
+        assert_eq!(erased_record_call(|| 8), 8);
+    }
 }

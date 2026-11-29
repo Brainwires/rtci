@@ -193,6 +193,20 @@ fn record_work<R>(work: impl FnOnce() -> R) -> R {
     }
 }
 
+/// One AES-CCM record: [`record_work`], and with [`crate::set_record_stack_erasure`] on (the
+/// default) under [`crate::on_erased_stack`] in an optimised build too. With rustc 1.89 an
+/// optimised AES-CCM record path left one to three round keys of a DTLS 1.3 AES-CCM record key
+/// in dead stack frames, none with 1.99.1 or 1.100 (`rtci-dtls/tests/key_residue.rs`): what a
+/// compiler keeps in registers is its choice, so the overwrite does not depend on it.
+#[inline(always)]
+fn ccm_record_work<R>(work: impl FnOnce() -> R) -> R {
+    if crate::record_stack_erasure() {
+        crate::on_erased_stack(work)
+    } else {
+        record_work(work)
+    }
+}
+
 /// AES counter mode over a key schedule expanded once.
 ///
 /// Delegates to the `ctr` crate rather than driving `encrypt_block` once per 16-byte block, which
@@ -332,7 +346,7 @@ impl AeadCipher for CommonCcm {
         plaintext_and_ciphertext: &mut [u8],
         tag_out: &mut [u8],
     ) -> Result<(), CryptoError> {
-        record_work(|| {
+        ccm_record_work(|| {
             check_nonce_len(CCM_NONCE_LEN, nonce.len())?;
             check_tag_len(self.tag_len(), tag_out.len())?;
             match self {
@@ -368,7 +382,7 @@ impl AeadCipher for CommonCcm {
         ciphertext_and_plaintext: &mut [u8],
         tag: &[u8],
     ) -> Result<(), CryptoError> {
-        record_work(|| {
+        ccm_record_work(|| {
             check_nonce_len(CCM_NONCE_LEN, nonce.len())?;
             check_tag_len(self.tag_len(), tag.len())?;
             match self {

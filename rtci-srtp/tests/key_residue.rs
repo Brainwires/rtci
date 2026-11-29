@@ -543,9 +543,17 @@ mod residue_tests {
         }
     }
 
-    /// Every profile and variant with the provider named `name`, printed.
-    fn measure(test: u8, name: &str) -> Inventory {
+    /// Every profile and variant with the provider named `name`, printed, with the stack
+    /// overwrite after each record of `crypto::set_record_stack_erasure` on or off.
+    fn measure(test: u8, name: &str, record_overwrite: bool) -> Inventory {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crypto::set_record_stack_erasure(record_overwrite);
+        let inventory = measure_serially(test, name);
+        crypto::set_record_stack_erasure(true);
+        inventory
+    }
+
+    fn measure_serially(test: u8, name: &str) -> Inventory {
         check_local_primitives();
         let mut inventory = Inventory {
             forms: 0,
@@ -672,7 +680,7 @@ mod residue_tests {
     #[cfg(feature = "crypto-ring")]
     #[test]
     fn with_ring_key_handling_leaves_no_key_in_dead_stack_frames() {
-        let inventory = measure(1, "ring");
+        let inventory = measure(1, "ring", true);
         check(&inventory);
         assert_eq!(
             0, inventory.forms,
@@ -686,25 +694,39 @@ mod residue_tests {
     #[cfg(feature = "crypto-aws-lc-rs")]
     #[test]
     fn with_aws_lc_building_and_tearing_down_leave_no_key_in_dead_stack_frames() {
-        check(&measure(2, "aws-lc-rs"));
+        check(&measure(2, "aws-lc-rs", true));
     }
 
-    /// A KNOWN LIMIT of the AWS-LC provider (docs/test-exclusions.md, docs/key-erasure.md):
-    /// AWS-LC computes each HMAC on a copy of the keyed context in its own stack frame and
-    /// its AES-GCM leaves a GHASH table entry in one, so protecting or unprotecting a packet
-    /// leaves the SRTP / SRTCP HMAC-SHA1 states and a form of the GCM key in dead stack
-    /// frames, in every build. The engine does not overwrite the stack after every packet.
-    /// This is the requirement as a test: it fails while any key form is found after any
-    /// step. Run with `-- --ignored known_limit_ --nocapture`.
+    /// RFC 7714 section 13.1 with the AWS-LC provider, every step: AWS-LC computes each HMAC on
+    /// a copy of the keyed context in its own stack frame and its AES-GCM leaves a GHASH table
+    /// entry in one, so before must-3 every protected or unprotected packet left the SRTP /
+    /// SRTCP HMAC-SHA1 states or a form of the GCM key in dead stack frames (78 key forms
+    /// optimised, 24 unoptimised; the known limit this test replaces). Each such provider call
+    /// now runs under a stack overwrite (`crypto::set_record_stack_erasure`, on by default), and
+    /// no key the session derives is found, in any form, after any step, in any build.
     #[cfg(feature = "crypto-aws-lc-rs")]
     #[test]
-    #[ignore = "known limit: the AWS-LC provider's packet path leaves keys in dead stack frames (docs/test-exclusions.md)"]
-    fn known_limit_with_aws_lc_the_packet_path_leaves_keys_in_dead_stack_frames() {
-        let inventory = measure(4, "aws-lc-rs");
+    fn with_aws_lc_key_handling_leaves_no_key_in_dead_stack_frames() {
+        let inventory = measure(4, "aws-lc-rs", true);
         check(&inventory);
         assert_eq!(
             0, inventory.forms,
             "key forms left in dead stack frames (the FORM lines above name each)"
+        );
+    }
+
+    /// The overwrite is what erases them, and the measurement sees the packet path: with
+    /// `crypto::set_record_stack_erasure(false)` the AWS-LC packet path leaves key forms in dead
+    /// stack frames again (and building and tearing down still leave none).
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    #[test]
+    fn with_aws_lc_and_the_record_overwrite_off_the_packet_path_leaves_keys() {
+        let inventory = measure(5, "aws-lc-rs", false);
+        check(&inventory);
+        assert!(
+            inventory.forms > 0,
+            "with the overwrite off the AWS-LC packet path left nothing: the measurement no \
+             longer shows what the overwrite does"
         );
     }
 

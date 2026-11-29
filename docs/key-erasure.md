@@ -39,7 +39,7 @@ has no erasure clause: its section 3.2.1 has the master key "kept secret").
 | What building an SRTP context, re-deriving session keys and adding a master key leave on the stack (the master key and both of its AES schedules, session round keys, GHASH key, HMAC states) | dead stack frames of the calling thread | no | yes: run under `crypto::on_erased_stack` | `key_residue.rs` (build, rekey steps) |
 | SFrame `base_key`, `sframe_key`, `sframe_salt`, ratchet base keys, HKDF intermediates | `SenderKeyRatchet.base_key` (`SecretVec`), `KeySalt` / `KeyContext.salt` (`Zeroizing`), `hkdf_extract` / `hkdf_expand` blocks (`Zeroizing` arrays), the keyed AEAD / AES-CTR / HMAC objects of the provider (`SuiteAead`) | not tested | yes, by type (no test before must-3) | `rtci-sframe/tests/key_erasure.rs::sframe_keys_are_erased_when_dropped_with_every_provider` (heap: every suite, every provider of the build; AWS-LC's C allocations not seen) |
 | STUN `MESSAGE-INTEGRITY` keys, TURN long-term key and password | `MessageIntegrity.key`, `LongTermCredentials.password`, the session key, the TURN client's `Session.key` (`SecretVec`) | yes | yes | by type; not searched for |
-| ICE password (`a=ice-pwd`), `RTCIceServer.credential` | `Credentials.pwd` (rtci-ice), `RTCIceServer::credential`: public `String` fields | no | **no** (must-3 audit): plain `String`s, and the ICE password is also in every local and remote description's SDP text. Not key material of RFC 7714 13.1 (a credential both peers exchange through the application's signalling in the clear); changing the public fields' types is an API break, and erasing them alone would leave the SDP copies | none |
+| ICE password (`a=ice-pwd`), TURN password (`RTCIceServer.credential`, `Url::password`) | the ICE agent's credential slots (local, remote, pending restart, the restart undo, the previous generation); the agent's TURN `Url`s; the peer connection's configuration; also the application's own `Credentials` / `RTCIceServer` / `AgentConfig` values, the session descriptions' SDP text, and transient `Url` lists and configuration copies inside the peer connection | no | must-3: the agent's slots (`ErasedCredentials`, overwritten on drop and on replacement), the agent's TURN `Url`s (on drop and in `set_ice_servers`) and the peer connection's configuration (on drop and in `set_configuration`). **Not erased** (1.0 items, they need public types changed): `Credentials::pwd`, `RTCIceServer::credential`, `Url::password` and `AgentConfig::local_pwd` are public `String` fields, so the values the application holds are its own and a value of those types cannot erase itself; the ICE password is also in every local and remote description's SDP string. **Not yet erased, internal (no API break needed; follow-up):** the `Url` lists the peer connection builds from its configuration (validation, `set_configuration`'s comparison, the reflexive and TURN engines' copies, `EngineSrflx` / `EngineTurn`) and configuration clones (`get_ice_servers`). Not RFC 7714 keys: exchanged through the application's signalling in the clear | `rtci-ice/tests/credential_erasure.rs::the_agents_ice_and_turn_passwords_are_erased` (heap) |
 | `Debug`/log output | `SecretVec`, sessions, `SessionKeys`, `CryptoPrivateKey`: redacted | `EncryptionKeys`, `SerializedState` printed keys | redacted / no `Debug` | review |
 
 ## The ring provider's key objects
@@ -181,7 +181,11 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
 
 **What is not guaranteed**
 
-- **The AWS-LC provider's packet path.** AWS-LC computes each HMAC on a copy of the keyed
+- **The AWS-LC provider's packet path: erased since must-3.** Each AWS-LC AEAD and HMAC call now
+  runs in a frame of its own with the stack below overwritten afterwards
+  (`crypto::set_record_stack_erasure`, on by default; `with_aws_lc_key_handling_leaves_no_key_in_dead_stack_frames`
+  asserts every step; `with_aws_lc_and_the_record_overwrite_off_the_packet_path_leaves_keys` shows
+  the residue returns with it off). Before: AWS-LC computes each HMAC on a copy of the keyed
   context in a stack frame of its own, and its AES-GCM leaves a GHASH table entry in one: every
   protected or unprotected packet leaves the SRTP / SRTCP HMAC-SHA1 states (AES-CM and NULL
   profiles) or a form of the GCM key in dead stack frames, 78 key forms over the profiles in an
@@ -209,7 +213,12 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
   stack (seen once during this work: one AES-GCM round key of the ring provider, when a
   thread-local was first used in a thread right after a packet). The engine's packet path uses
   no thread-local and installs no signal handler; it cannot speak for the application's.
-- **Windows; architectures other than x86-64 and AArch64.** The code is the same and the heap
+- **Windows; architectures other than x86-64 and AArch64** (must-3: no Windows stack measurement was
+  built: Windows is not the only gap left, since processors without the AES and SHA instructions
+  run portable code that nothing measures either; and a sound harness needs a stack the test owns
+  and reads while the thread waits, which on Windows means a fiber or a thread on a stack mapped
+  by the test, with the guard page and stack probes of the platform's own threads to get right,
+  not something to build without running it). The code is the same and the heap
   searches run on Windows, but the stack measurement needs a thread on a stack of the test's
   own (`pthread_attr_setstack`) and has run on x86-64 Linux and AArch64 macOS only. On
   processors without the AES and SHA instructions the portable routines of `aes`, `sha1` and
@@ -221,7 +230,19 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
   that to build a key object leaves what lies deeper.
 - **DTLS.** Measured the same way since zeroize-5: the next section.
 
-For an application: nothing is asked of it for SRTP with the default provider. With the AWS-LC
+**The record overwrite (must-3).** `crypto::set_record_stack_erasure(bool)`, on by default, makes
+each call of the paths above (AWS-LC's AEAD and HMAC, ring's ChaCha20-Poly1305, AES-CCM) run under
+`on_erased_stack`: one 32 KiB overwrite per record in an optimised build (128 KiB unoptimised). Why
+an overwrite and not a zeroizing buffer, per path: in each the copy is made inside code the crate
+does not control (AWS-LC's C frames for HMAC contexts and the GHASH table; ring's ChaCha20 key
+copy; RustCrypto's `aes` round keys under `ccm`), so there is no buffer of the crate's to hold
+it. ring's AES-GCM, RustCrypto's AES-CTR and AES-CBC, and the ring provider's HMAC were measured
+to leave nothing and are untouched. The cost is measured by `scripts/bench-compare.sh` on
+`rtci-srtp:bench` and `rtci-dtls:record_protection` (with `BENCH_FEATURES=crypto-aws-lc-rs` for the
+AWS-LC benchmarks); if a path costs more than the benchmark gate allows, its overwrite becomes
+an opt-in and that is recorded here and in docs/performance.md.
+
+Before must-3: for an application nothing was asked of it for SRTP with the default provider. With the AWS-LC
 provider, the thread that protects and unprotects packets keeps HMAC-SHA1 states or a GCM key
 form in its dead stack frames until later calls on that thread overwrite them; call
 `crypto::scrub_stack()` from that thread when a session ends if that matters.
@@ -347,17 +368,22 @@ once per process, the frames otherwise the same) both tests fail unoptimised wit
 
 **What is not guaranteed**
 
-- **ring's ChaCha20-Poly1305 record path.** It copies the key to the stack for every record:
+- **ring's ChaCha20-Poly1305 record path: erased since must-3** (each ChaCha20-Poly1305 record of
+  the ring provider runs under the overwrite of `crypto::set_record_stack_erasure`; the ring
+  DTLS test asserts every record key). Before: it copies the key to the stack for every record:
   DTLS 1.2 key-block bytes of the write keys after the deliveries that seal or open records, the
   records and the close (8 to 10 forms optimised, at most 17.8 KB deep; up to 25.8 KB
   unoptimised).
   Removing the suite set-up's wrap did not change them: they come from the records.
-- **AWS-LC's record path.** A GHASH table entry of the AES-GCM key for every record (33 to 36
+- **AWS-LC's record path: erased since must-3** (as its SRTP packet path above; the AWS-LC DTLS
+  test asserts every record key). Before: a GHASH table entry of the AES-GCM key for every record (33 to 36
   forms optimised, DTLS 1.2 and 1.3), and the HMAC-SHA1 states of the AES-CBC suite's MAC key
   (10 forms, 22.7 KB deep optimised, 38.2 KB unoptimised), from AWS-LC's own frames.
   `known_limit_with_aws_lc_the_dtls_record_path_leaves_keys_in_dead_stack_frames` (ignored) is
   the limit as a test.
-- **AES-CCM with rustc older than 1.99.1, optimised.** AES-CCM is RustCrypto's AES in
+- **AES-CCM with rustc older than 1.99.1, optimised: erased since must-3** (each AES-CCM record
+  runs under the overwrite of `crypto::set_record_stack_erasure` in an optimised build too, and
+  `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone: asserted with every compiler). Before: AES-CCM is RustCrypto's AES in
   rtci-crypto with either provider. With rustc 1.89 its record path left one to three round keys
   of a DTLS 1.3 AES-CCM record key in the delivery that opens the server's flight, 16.4 to 16.7
   KB below the floor (one, round key 4, with the 14-wrap build, run 46012389383; two with

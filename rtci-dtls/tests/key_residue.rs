@@ -1358,9 +1358,17 @@ mod residue_tests {
         }
     }
 
-    /// Every scenario with the provider named `name`, printed.
-    fn measure(name: &str) -> Inventory {
+    /// Every scenario with the provider named `name`, printed, with the stack overwrite after
+    /// each record of `crypto::set_record_stack_erasure` on or off.
+    fn measure(name: &str, record_overwrite: bool) -> Inventory {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crypto::set_record_stack_erasure(record_overwrite);
+        let inventory = measure_serially(name);
+        crypto::set_record_stack_erasure(true);
+        inventory
+    }
+
+    fn measure_serially(name: &str) -> Inventory {
         check_local_primitives();
         let mut inventory = Inventory {
             forms: 0,
@@ -1555,91 +1563,77 @@ mod residue_tests {
         );
     }
 
-    /// The environment variable that moves the AES-CCM record path from asserted to printed:
-    /// `1` for a compiler on which it was measured to leave a key (rustc 1.89, optimised: one
-    /// round key of a DTLS 1.3 AES-CCM record key, run 46012389383; none with 1.99.1 and
-    /// 1.100). `scripts/key-residue-report.sh` and the `key_residue` CI job set it for
-    /// compilers older than 1.99.1, the first measured to hold.
-    const CCM_KNOWN_LIMIT: &str = "RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT";
-
-    /// The AES-CCM record path (RustCrypto's AES in rtci-crypto, with either provider):
-    /// asserted to leave no key form; in an optimised build unless [`CCM_KNOWN_LIMIT`] is `1`,
-    /// then printed with its count and depth. (In an unoptimised build rtci-crypto overwrites
-    /// the stack after every RustCrypto AES record operation, `scrub_record_stack`, so the
-    /// compiler does not matter there.)
+    /// The AES-CCM record path (RustCrypto's AES in rtci-crypto, with either provider): no key
+    /// form, with every compiler and in every build. Before must-3 an optimised build with
+    /// rustc 1.89 left one to three round keys of a DTLS 1.3 AES-CCM record key (run
+    /// 46012389383; none with 1.99.1 and 1.100), and `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT=1` printed
+    /// them instead; each AES-CCM record now runs under the stack overwrite of
+    /// `crypto::set_record_stack_erasure` in an optimised build too, and the variable is gone.
     fn check_ccm(inventory: &Inventory) {
-        if !cfg!(debug_assertions) && std::env::var_os(CCM_KNOWN_LIMIT).is_some_and(|v| v == "1") {
-            println!(
-                "NOT ASSERTED ({CCM_KNOWN_LIMIT}=1): {} AES-CCM record-key forms, the deepest \
-                 {} bytes below the floor: {}",
-                inventory.ccm_record_keys, inventory.ccm_deepest.0, inventory.ccm_deepest.1
-            );
-        } else {
-            assert_eq!(
-                0, inventory.ccm_record_keys,
-                "AES-CCM record keys left in dead stack frames (the FORM lines above name each; \
-                 in an optimised build {CCM_KNOWN_LIMIT}=1 states this as the limit of a \
-                 compiler older than rustc 1.99.1)"
-            );
-        }
+        assert_eq!(
+            0, inventory.ccm_record_keys,
+            "AES-CCM record keys left in dead stack frames (the FORM lines above name each; the \
+             deepest {} bytes below the floor: {})",
+            inventory.ccm_deepest.0, inventory.ccm_deepest.1
+        );
     }
 
     /// RFC 7714 section 13.1, RFC 5246 section 8.1, RFC 8446 section 7.1, with the ring
-    /// provider (the default): a DTLS association's key derivation leaves none of its secrets
-    /// in the dead stack frames of the thread that ran it. For DTLS 1.2 with each cipher
-    /// suite family (AES-GCM, AES-CCM, ChaCha20-Poly1305, AES-CBC with HMAC-SHA1), DTLS 1.3
-    /// with AES-GCM, AES-CCM and ChaCha20-Poly1305 and key updates, and ticket resumption in
-    /// both: after every step no (EC)DHE, premaster, master, PRF, HKDF, Finished, binder,
-    /// cookie secret or exported keying material is found in any form, and after the steps
-    /// that protect no record, no key at all ([`check`]). In every build also no record key of
-    /// an AES suite after any step: AES-GCM, AES-CBC (cipher and MAC keys) and AES-CCM
-    /// ([`check_ccm`]: in an optimised build printed instead with
-    /// `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT=1`, set for compilers older than rustc 1.99.1). Not
-    /// asserted: ring's ChaCha20-Poly1305 record path, which copies the key to the stack for
-    /// every record, and the IVs (a record's nonce is its IV at sequence number 0).
+    /// provider (the default): a DTLS association leaves none of its keys in the dead stack
+    /// frames of the thread that ran it. For DTLS 1.2 with each cipher suite family (AES-GCM,
+    /// AES-CCM, ChaCha20-Poly1305, AES-CBC with HMAC-SHA1), DTLS 1.3 with AES-GCM, AES-CCM and
+    /// ChaCha20-Poly1305 and key updates, and ticket resumption in both: after every step no
+    /// secret of key derivation ([`check`]) and no record key of any suite, in every build and
+    /// with every compiler ([`check_ccm`]). ring's ChaCha20-Poly1305 copies the key to the stack
+    /// for every record, and AES-CCM left round keys with rustc 1.89 optimised: both now run
+    /// under the stack overwrite of `crypto::set_record_stack_erasure` (must-3). Not asserted:
+    /// the IVs (a record's nonce is its IV at sequence number 0; not keys).
     #[cfg(feature = "crypto-ring")]
     #[test]
     fn with_ring_dtls_key_handling_leaves_no_key_in_dead_stack_frames() {
-        let inventory = measure("ring");
+        let inventory = measure("ring", true);
         check(&inventory);
-        assert_eq!(
-            0,
-            inventory.gcm_record_keys + inventory.cbc_cipher_keys + inventory.cbc_mac_keys,
-            "record keys of an AES-GCM or AES-CBC suite left in dead stack frames (the FORM \
-             lines above name each)"
-        );
         check_ccm(&inventory);
-    }
-
-    /// The same with the AWS-LC provider ([`check`]), and in every build no form of a key of
-    /// the record path rtci-crypto composes from RustCrypto's AES with either provider: the
-    /// AES-CBC cipher keys and AES-CCM ([`check_ccm`]). AWS-LC's own record path
-    /// leaves a GHASH table entry of the AES-GCM key and the HMAC-SHA1 states of the AES-CBC MAC
-    /// key for every record: the known limit below.
-    #[cfg(feature = "crypto-aws-lc-rs")]
-    #[test]
-    fn with_aws_lc_dtls_key_handling_leaves_no_key_in_dead_stack_frames() {
-        let inventory = measure("aws-lc-rs");
-        check(&inventory);
-        assert_eq!(
-            0, inventory.cbc_cipher_keys,
-            "AES-CBC cipher keys left in dead stack frames (the FORM lines above name each)"
-        );
-        check_ccm(&inventory);
-    }
-
-    /// The requirement as a test with the AWS-LC provider: no key form after any step, the
-    /// record path included (IVs left out). Run with `-- --ignored known_limit_ --nocapture`.
-    #[cfg(feature = "crypto-aws-lc-rs")]
-    #[test]
-    #[ignore = "known limit: the AWS-LC provider's record path leaves keys in dead stack frames (docs/test-exclusions.md)"]
-    fn known_limit_with_aws_lc_the_dtls_record_path_leaves_keys_in_dead_stack_frames() {
-        let inventory = measure("aws-lc-rs");
-        check(&inventory);
         assert_eq!(
             0,
             inventory.of_class(Class::RecordKey),
             "record keys left in dead stack frames (the FORM lines above name each)"
         );
+    }
+
+    /// The same with the AWS-LC provider: no secret of key derivation and no record key of any
+    /// suite after any step, in every build. AWS-LC's own record path left a GHASH table entry
+    /// of the AES-GCM key and the HMAC-SHA1 states of the AES-CBC MAC key for every record
+    /// (the known limit this replaces); its AEAD and HMAC calls now run under the stack
+    /// overwrite of `crypto::set_record_stack_erasure` (must-3).
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    #[test]
+    fn with_aws_lc_dtls_key_handling_leaves_no_key_in_dead_stack_frames() {
+        let inventory = measure("aws-lc-rs", true);
+        check(&inventory);
+        check_ccm(&inventory);
+        assert_eq!(
+            0,
+            inventory.of_class(Class::RecordKey),
+            "record keys left in dead stack frames (the FORM lines above name each)"
+        );
+    }
+
+    /// The overwrite is what erases them, and the measurement sees the record path: with
+    /// `crypto::set_record_stack_erasure(false)` record keys are left in dead stack frames again
+    /// by each provider's record path (ring: ChaCha20-Poly1305; AWS-LC: AES-GCM and AES-CBC),
+    /// while no secret of key derivation is.
+    #[test]
+    fn with_the_record_overwrite_off_the_record_path_leaves_keys() {
+        for provider in providers() {
+            let inventory = measure(provider.name(), false);
+            check(&inventory);
+            assert!(
+                inventory.of_class(Class::RecordKey) > 0,
+                "{}: with the overwrite off the record path left no key: the measurement no \
+                 longer shows what the overwrite does",
+                provider.name()
+            );
+        }
     }
 }

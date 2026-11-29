@@ -277,11 +277,15 @@ impl Mac for AwsLcRsHmac {
 
     fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
         common::check_tag_len(self.output_len, output.len())?;
-        let mut context = hmac::Context::with_key(&self.key);
-        for part in input {
-            context.update(part);
-        }
-        output.copy_from_slice(context.sign().as_ref());
+        // AWS-LC computes the MAC on a copy of the keyed context (both padded-key states) in its
+        // own stack frames: overwritten after the call (`set_record_stack_erasure`).
+        crate::secret::erased_record_call(|| {
+            let mut context = hmac::Context::with_key(&self.key);
+            for part in input {
+                context.update(part);
+            }
+            output.copy_from_slice(context.sign().as_ref());
+        });
         Ok(())
     }
 
@@ -361,12 +365,16 @@ impl AeadCipher for AwsLcRsAead {
                 actual: nonce.len(),
             }
         })?;
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
-            .map_err(|_| CryptoError::AuthenticationFailed)?;
-        tag_out.copy_from_slice(tag.as_ref());
-        Ok(())
+        // AWS-LC's AES-GCM leaves a GHASH table entry in its own stack frames: overwritten
+        // after the call (`set_record_stack_erasure`).
+        let key = &self.key;
+        crate::secret::erased_record_call(|| {
+            let tag = key
+                .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
+                .map_err(|_| CryptoError::AuthenticationFailed)?;
+            tag_out.copy_from_slice(tag.as_ref());
+            Ok(())
+        })
     }
 
     fn open_in_place(
@@ -384,10 +392,17 @@ impl AeadCipher for AwsLcRsAead {
                 actual: nonce.len(),
             }
         })?;
-        self.key
-            .open_in_place_separate_tag(nonce, aead::Aad::from(aad), tag, ciphertext_and_plaintext)
+        let key = &self.key;
+        crate::secret::erased_record_call(|| {
+            key.open_in_place_separate_tag(
+                nonce,
+                aead::Aad::from(aad),
+                tag,
+                ciphertext_and_plaintext,
+            )
             .map(|_| ())
             .map_err(|_| CryptoError::AuthenticationFailed)
+        })
     }
 }
 

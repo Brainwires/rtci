@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Keys left in dead stack frames by the record paths are erased** (`conf/must-3-last-open-rows`;
+  RFC 7714 section 13.1: "All keys MUST be properly erased when no longer needed"; audit row
+  RFC7714-13.1-3, still `partial`). Each record call of the paths measured to leave key copies in
+  stack frames of code the crate cannot change now runs in a frame of its own with the stack
+  below overwritten afterwards: the AWS-LC provider's AEAD (SRTP AES-GCM, DTLS AES-GCM /
+  ChaCha20-Poly1305) and HMAC (SRTP HMAC-SHA1, the DTLS AES-CBC suites' MAC, every HMAC-based
+  derivation), the ring provider's ChaCha20-Poly1305, and AES-CCM with either provider in an
+  optimised build too. Cost: one 32 KiB overwrite per such record (128 KiB unoptimised); ring's
+  AES-GCM and the SRTP AES-CM / HMAC path of the ring provider are untouched. New
+  `rtci_crypto::set_record_stack_erasure(bool)` (process-wide, on by default) and
+  `record_stack_erasure()`; `scripts/bench-compare.sh` takes `BENCH_FEATURES`. The residue tests
+  assert every record key with both providers and every compiler (the AWS-LC known-limit tests are
+  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone).
+- **ICE and TURN passwords the engine keeps are erased** (`conf/must-3-last-open-rows`). The ICE
+  agent keeps its local, remote, pending-restart and previous-generation credentials in a wrapper
+  that overwrites the password on drop and on replacement, overwrites its TURN `Url` passwords on
+  drop and in `set_ice_servers`, and `RTCPeerConnection` overwrites its configuration's TURN
+  credentials on drop and in `set_configuration` (new `rtci-ice/tests/credential_erasure.rs`).
+  No public type changed; the application's own values and the SDP text are not covered (a 1.0
+  item: public `String` fields), nor yet the peer connection's transient `Url` lists
+  (docs/key-erasure.md).
 - **DTLS 1.2 server: the HelloVerifyRequest carries the ServerHello's version, DTLS 1.2**
   (`conf/must-3-last-open-rows`; on the wire; RFC 6347 4.2.1: "The server MUST use the same
   version number in the HelloVerifyRequest that it would use when sending a ServerHello"; owner
