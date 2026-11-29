@@ -400,7 +400,7 @@ impl FecRate {
         let protected = self.protected_bitrate(now);
         let source = self
             .target
-            .map_or(protected, |target| protected.min(target));
+            .map_or(protected, |_| protected);
         let asked = self.wanted_overhead() * source;
         sent.max(asked)
     }
