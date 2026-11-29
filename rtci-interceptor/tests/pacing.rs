@@ -1816,32 +1816,45 @@ fn a_flow_the_circuit_breaker_ceased_is_not_charged_to_the_budget() {
         harness.chain.handle_read(msg).expect("handle_read");
         while harness.chain.poll_read().is_some() {}
     };
-    let media_left_at = |ceased: bool| {
+    // The schedule of ten full packets of the flow (120 000 bits: 100 ms of the 1.2 Mb/s
+    // budget) and then stream 1's packet, all written at 0 ms.
+    let schedule = |ceased: bool| {
         let mut harness = Harness::new();
         if ceased {
             notice(&mut harness, Some(CircuitBreakerReason::MediaTimeout));
         }
-        // Ten full packets of the flow, 120 000 bits: 100 ms of the 1.2 Mb/s budget.
         for sequence_number in 100..110 {
             harness.send_of(ms(0), 7, sequence_number, 0);
         }
         harness.send(ms(0), 1);
         harness.advance_to(ms(300));
-        harness
-            .schedule()
-            .into_iter()
+        harness.schedule()
+    };
+    let media_left_at = |schedule: &[(u16, Duration)]| {
+        schedule
+            .iter()
             .find(|(sequence_number, _)| *sequence_number == 1)
-            .map(|(_, at)| at)
+            .map(|(_, at)| *at)
             .expect("the media packet left")
     };
-    assert!(
-        media_left_at(false) >= ms(80),
-        "behind ten packets of a flow that sends: {:?}",
-        media_left_at(false)
+    // A flow that sends is charged: its first packet spends the budget at once, the two
+    // streams then take turns (RFC 8835 section 4.1, one priority), so stream 1's packet
+    // leaves second in line, at 20 ms, and the eleven packets take 100 ms of budget.
+    let sending = schedule(false);
+    assert_eq!(11, sending.len(), "{sending:?}");
+    assert_eq!(ms(20), media_left_at(&sending), "{sending:?}");
+    assert_eq!(
+        Some(ms(100)),
+        sending.iter().map(|(_, at)| *at).max(),
+        "every packet of a flow that sends is metered: {sending:?}"
     );
-    assert_eq!(ms(0), media_left_at(true), "the ceased flow costs nothing");
+    assert_eq!(
+        ms(0),
+        media_left_at(&schedule(true)),
+        "the ceased flow costs nothing"
+    );
 
-    // Restarted: metered again.
+    // Restarted: metered again, the schedule of a flow that sends.
     let mut harness = Harness::new();
     notice(&mut harness, Some(CircuitBreakerReason::MediaTimeout));
     notice(&mut harness, None);
@@ -1850,10 +1863,9 @@ fn a_flow_the_circuit_breaker_ceased_is_not_charged_to_the_budget() {
     }
     harness.send(ms(0), 1);
     harness.advance_to(ms(300));
-    let (_, at) = harness
-        .schedule()
-        .into_iter()
-        .find(|(sequence_number, _)| *sequence_number == 1)
-        .expect("the media packet left");
-    assert!(at >= ms(80), "{at:?}");
+    assert_eq!(
+        sending,
+        harness.schedule(),
+        "metered again after the restart"
+    );
 }
