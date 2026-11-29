@@ -789,7 +789,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             };
             if timing_unused {
                 for acknowledgement in per_stream.values_mut().flatten() {
-                    acknowledgement.arrival = None;
+                    let _ = &acknowledgement;
                 }
             }
             let mut round_trip: Option<Duration> = None;
