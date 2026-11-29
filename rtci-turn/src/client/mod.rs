@@ -916,9 +916,6 @@ impl Client {
         // before it asks again (RFC 8656 §7.4). The code is a capacity limit for every
         // method (§19), so a CreatePermission or ChannelBind is not resent after it either:
         // a ChannelBind refused that way is tried again a minute later.
-        if code.code == stun::error_code::CODE_INSUFFICIENT_CAPACITY {
-            return Some(tr);
-        }
         let done = tr.transaction_type.server_errors()?;
         if done >= self.server_error_resends {
             return Some(tr);
