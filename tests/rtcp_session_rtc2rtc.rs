@@ -1148,15 +1148,37 @@ fn reading_extended_reports(addr: &str) -> Result<Peer> {
     )
 }
 
-/// The XR packets a peer read.
-fn extended_reports_read(peer: &Peer) -> usize {
-    peer.read_rtcp
-        .iter()
-        .filter(|p| {
-            p.as_any()
-                .is::<rtci::rtcp::extended_report::ExtendedReport>()
-        })
-        .count()
+/// What a tap below a peer's RTCP session saw leave: (XR packets, Loss RLE blocks about
+/// `ssrc`, VoIP Metrics blocks about `ssrc`).
+fn xr_sent_about(tap: &Tap, ssrc: u32) -> (usize, usize, usize) {
+    use rtci::rtcp::extended_report::{ExtendedReport, RLEReportBlock, VoIPMetricsReportBlock};
+    let tap = tap.lock().expect("tap");
+    let mut found = (0, 0, 0);
+    for left in tap.iter() {
+        let Left::Rtcp(packets) = left else { continue };
+        for xr in packets
+            .iter()
+            .filter_map(|p| p.as_any().downcast_ref::<ExtendedReport>())
+        {
+            found.0 += 1;
+            for block in &xr.reports {
+                let any = block.as_any();
+                if any
+                    .downcast_ref::<RLEReportBlock>()
+                    .is_some_and(|b| b.is_loss_rle && b.ssrc == ssrc)
+                {
+                    found.1 += 1;
+                }
+                if any
+                    .downcast_ref::<VoIPMetricsReportBlock>()
+                    .is_some_and(|b| b.ssrc == ssrc)
+                {
+                    found.2 += 1;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The Loss RLE and VoIP Metrics blocks (RFC 3611 4.1, 4.7) about `ssrc` among the RTCP
@@ -1204,12 +1226,6 @@ fn the_answerer_sends_the_unilateral_xr_blocks_the_offer_asks_for() -> Result<()
         )
     }
     // The offerer's application reads the XR it receives (see `DeliverExtendedReports`).
-    let offerers = || -> Result<[Peer; 2]> {
-        Ok([
-            reading_extended_reports("10.0.0.1:5000")?,
-            Peer::new("10.0.0.2:5000", false)?,
-        ])
-    };
     // The answerer with a tap below its RTCP session: what it sends, before SRTCP.
     let (answerer, tap) = Peer::tapped_with("10.0.0.2:5000", |_| {})?;
     let peers = [reading_extended_reports("10.0.0.1:5000")?, answerer];
@@ -1249,58 +1265,38 @@ fn the_answerer_sends_the_unilateral_xr_blocks_the_offer_asks_for() -> Result<()
         );
     }
     // 2. Generation: the answerer's RTCP session sent both blocks about the stream.
-    let sent = {
-        use rtci::rtcp::extended_report::{ExtendedReport, RLEReportBlock, VoIPMetricsReportBlock};
-        let tap = tap.lock().expect("tap");
-        let mut found = (0usize, 0usize);
-        for left in tap.iter() {
-            let Left::Rtcp(packets) = left else { continue };
-            for xr in packets
-                .iter()
-                .filter_map(|p| p.as_any().downcast_ref::<ExtendedReport>())
-            {
-                for block in &xr.reports {
-                    let any = block.as_any();
-                    if any
-                        .downcast_ref::<RLEReportBlock>()
-                        .is_some_and(|b| b.is_loss_rle && b.ssrc == ssrc)
-                    {
-                        found.0 += 1;
-                    }
-                    if any
-                        .downcast_ref::<VoIPMetricsReportBlock>()
-                        .is_some_and(|b| b.ssrc == ssrc)
-                    {
-                        found.1 += 1;
-                    }
-                }
-            }
-        }
-        found
-    };
+    let (_, sent_loss, sent_voip) = xr_sent_about(&tap, ssrc);
     assert!(
-        sent.0 > 0 && sent.1 > 0,
-        "sent by the answerer: Loss RLE {}, VoIP Metrics {}",
-        sent.0,
-        sent.1
+        sent_loss > 0 && sent_voip > 0,
+        "sent by the answerer: Loss RLE {sent_loss}, VoIP Metrics {sent_voip}"
     );
     // 3. Delivery: the offerer's application reads them.
     let (loss, voip) = xr_blocks_about(&world.peers[0], ssrc);
     assert!(loss > 0 && voip > 0, "Loss RLE {loss}, VoIP Metrics {voip}");
 
-    let (mut world, sender) = World::connected_peers(offerers()?)?;
+    // The same peers, the offer as it was made (no unilateral format).
+    let (answerer, tap) = Peer::tapped_with("10.0.0.2:5000", |_| {})?;
+    let peers = [reading_extended_reports("10.0.0.1:5000")?, answerer];
+    let (mut world, sender) = World::connected_peers(peers)?;
     let (ssrc, _, _) = world.sender_stream(sender);
     world.send_media(sender, FIRST_SEQ, 150)?;
-    // Precondition: the sender's application does read the receiver's XR (its receiver
-    // reference times, `rcvr-rtt=all`), so the absence below is the blocks', not the reader's.
-    assert!(
-        extended_reports_read(&world.peers[0]) > 0,
-        "the sender reads the receiver's XR"
-    );
+    // Precondition: the answerer does send XR here (its receiver reference times,
+    // `rcvr-rtt=all`), so the absence of the two blocks is not an absence of XR. (An XR of
+    // reference times alone names no stream, so the offerer's endpoint, which hands RTCP to the
+    // track it is about, delivers it to no track: the reader is shown to work by the first half.)
+    let answer = world.peers[1]
+        .pc
+        .current_local_description()
+        .expect("the answer")
+        .sdp;
+    assert!(answer.contains("a=rtcp-xr:rcvr-rtt=all\r\n"), "{answer}");
+    let (xr_sent, sent_loss, sent_voip) = xr_sent_about(&tap, ssrc);
+    assert!(xr_sent > 0, "the answerer sends XR");
+    assert_eq!((0, 0), (sent_loss, sent_voip), "not sent: not asked for");
     assert_eq!(
         (0, 0),
         xr_blocks_about(&world.peers[0], ssrc),
-        "not asked for"
+        "not read: not asked for"
     );
     Ok(())
 }
