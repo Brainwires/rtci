@@ -3415,10 +3415,6 @@ impl Association {
         self.start_heartbeat_timer(now);
         // DATA that went with the COOKIE ECHO (`with_data_in_cookie_echo`) was covered by
         // T1-cookie until now; from here on by T3-rtx (RFC 9260 6.3.2 R1).
-        if !self.inflight_queue.is_empty() {
-            self.timers
-                .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
-        }
 
         Ok(vec![])
     }
