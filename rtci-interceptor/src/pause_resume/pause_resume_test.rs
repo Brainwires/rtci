@@ -1286,3 +1286,65 @@ fn paused_goes_at_once_to_a_receiver_learned_during_the_pause() {
         })
     );
 }
+
+/// Section 8.2 as corrected by erratum 5540 (Verified, 2018-11-05): PAUSED carries the
+/// extended sequence number of the last packet sent "or, if no packet has been sent, the value
+/// one less than the sequence number that will be chosen for the next packet sent (modulo
+/// 2^32)". The interceptor chooses that number (it renumbers what it sends, section 6.1):
+/// paused before anything is sent, PAUSED names N - 1, every repetition the same, and the
+/// first packet sent after the resume carries N, whatever number the application wrote. Also
+/// for a stream bound initially paused (RFC 8853 section 5.2, a local pause).
+#[test]
+fn paused_before_anything_is_sent_names_one_less_than_the_next_packet() {
+    let mut pair = Pair::with_sender(
+        PauseResumeBuilder::new().with_repeats_in_regular_reports(false),
+        "pause nowait",
+        "pause nowait",
+    );
+    assert!(pair.sent.is_empty());
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+    pair.write_rtp();
+    assert!(pair.sent.is_empty(), "nothing sent while paused");
+    let paused = pair.of(true, PauseResumeType::Paused);
+    assert_eq!(paused.len(), 1);
+    let announced = paused[0]
+        .paused_extended_sequence_number()
+        .expect("a parameter");
+    // The repetition one report interval later names the same number.
+    pair.advance(PAUSE_DEFAULT_REPORT_INTERVAL);
+    let paused = pair.of(true, PauseResumeType::Paused);
+    assert_eq!(paused.len(), 2);
+    assert_eq!(paused[1].paused_extended_sequence_number(), Some(announced));
+
+    pair.receiver_handle.resume(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Playing));
+    pair.write_rtp();
+    pair.write_rtp();
+    let next = announced.wrapping_add(1) as u16;
+    assert_eq!(pair.sent, vec![next, next.wrapping_add(1)]);
+
+    // Initially paused: the PAUSED of the bind names the first packet sent after the resume.
+    let mut pair = Pair::new("pause", "pause");
+    let paused_info = StreamInfo {
+        initially_paused: true,
+        ..info(MEDIA, "pause")
+    };
+    pair.sender.unbind_local_stream(&info(MEDIA, "pause"));
+    pair.sender.bind_local_stream(&paused_info);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(
+        pair.sender_handle.state(MEDIA),
+        Some(PauseState::LocalPaused)
+    );
+    let announced = pair.of(true, PauseResumeType::Paused)[0]
+        .paused_extended_sequence_number()
+        .expect("a parameter");
+    let resume = pair.rtcp(RECEIVER, vec![PauseResumeEntry::resume(MEDIA, 0)]);
+    pair.sender.handle_read(resume).unwrap();
+    pair.advance(Duration::from_millis(1));
+    pair.write_rtp();
+    assert_eq!(pair.sent, vec![announced.wrapping_add(1) as u16]);
+}
