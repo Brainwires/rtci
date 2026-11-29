@@ -498,6 +498,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **RFC8834-12.1.3-1 (MAY, differentiated treatment of RTP streams) `missing` -> `tested`**
+  (`conf/should-7-congestion-and-fec`): the note was stale. The encodings' priorities divide the
+  target and the pacer's rate (repair streams with their source), and every datagram carries its
+  RFC 8837 codepoint (`RTCPeerConnection::dscp`, `traffic_class`); tests already existed.
 - Audit only: three SHOULD rows whose notes predated the code they describe are now `tested`
   (`conf/audit-10-should-stale-rows`, no engine change): TWCC-3.1.1-2 (a packet reported not
   received is held for one more feedback, `rtpfb/history.rs`), RFC7587-5-1 (congestion control
