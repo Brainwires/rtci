@@ -1149,6 +1149,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.ulpfec_zero_mutable_extensions,
     },
     {
+        id: "fec.latency-budget",
+        setting: "DefaultInterceptorOptions::fec_latency_budget",
+        clause: "RFC 8854 8 (SHOULD; the budget is the application's)",
+        rfc: Some(Duration::from_millis(150)) => "Some(150ms)",
+        chrome: Some(Duration::from_millis(20)) => "Some(20ms)",
+        strict_rfc: Some(Duration::from_millis(150)) => "Some(150ms)",
+        chrome_source: "libwebrtc modules/video_coding/fec_controller_default.cc::FecControllerDefault::SetProtectionMethod @ a222406d (lines 170-181): FEC and NACK both on is kNackFec, whose VCMNackFecMethod::ProtectionFactor (media_opt_util.cc lines 121-122) sets the delta-frame FEC rate to zero while the round trip is under kLowRttNackMs, 20 ms (media_opt_util.h line 46, fetched from webrtc.googlesource.com at that revision), and keeps it above. Not modelled: key frames keep their FEC there, and libwebrtc needs NACK only where the engine's rule needs RTX too. The Rfc value, 150 ms when the application names no budget, is ITU-T G.114's one-way delay acceptable to most interactive applications",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.fec_latency_budget = v,
+        read: |o: &DefaultInterceptorOptions| o.fec_latency_budget,
+    },
+    {
         id: "fec.video-flexfec",
         setting: "DefaultInterceptorOptions::video_flexfec",
         clause: "RFC 8854 5.2 (SHOULD), RFC 8627 1.1.7",
@@ -1785,11 +1797,6 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "RFC 6904 form of an extension the application registers: in the clear unless it asks, in every profile, as libwebrtc (preferred_encrypt false unless asked, pc/media_session.cc). The audio level extensions the default interceptors register are the governed row rtp.audio-level-encryption",
     },
     // ---- interceptor options ----
-    NotGoverned {
-        setting: "DefaultInterceptorOptions::fec_latency_budget",
-        class: NotGovernedClass::Input,
-        note: "the application's latency budget, under which a FEC encoder leaves a stream with RTX to retransmission (RFC 8854 section 8 leaves the budget to the application); 150 ms in every profile when none is given (ITU-T G.114). libwebrtc has no budget to set: its hybrid NACK/FEC sends no delta-frame FEC below a fixed low round trip (modules/video_coding/media_opt_util.cc::VCMNackFecMethod::ProtectionFactor @ a222406d, kLowRttNackMs)",
-    },
     NotGoverned {
         setting: "DefaultInterceptorOptions::congestion_feedback",
         class: NotGovernedClass::EngineOnly,

@@ -20,9 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retransmissions on) gets no FEC while that round trip is within the budget: 150 ms by default
   (`FEC_DEFAULT_LATENCY_BUDGET`; ITU-T G.114). Beyond it, before the first measurement, for a
   stream without RTX, and with a fixed amount (`with_adaptive_rate(false)`) nothing changes.
-  The default interceptor set runs no FEC encoder, so the default chain is unchanged; the
-  `Chrome` profile's ULPFEC in RED (RTX of RED negotiated) and `configure_ulpfec_sessions` now
-  send no FEC on short paths. The 0.3 form: `with_latency_budget(None)` on the builders,
+  The default interceptor set runs no FEC encoder, so the default chain is unchanged;
+  `configure_ulpfec_sessions` and the opt-in FEC of `DefaultInterceptorOptions` now send no FEC
+  to a stream with RTX on short paths. The `Chrome` profile's budget is 20 ms (profile row
+  `fec.latency-budget`: libwebrtc's hybrid NACK/FEC sends no delta-frame FEC under that round
+  trip), so its ULPFEC in RED goes on above 20 ms. The 0.3 form: `with_latency_budget(None)` on the builders,
   `DefaultInterceptorOptions::fec_latency_budget = None`, `configure_ulpfec_sessions_with(..,
   None)` (the application paying for proactive FEC, the clause's "unless").
 - **FEC protects only the base-layer frames of a layered codec** (`conf/fec-16-rfc8854-fec-policy`;

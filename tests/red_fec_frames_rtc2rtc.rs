@@ -73,7 +73,7 @@ struct Peer {
 impl Peer {
     /// The `Chrome` behaviour profile's codecs and interceptors, nothing added by hand but no
     /// latency budget for the FEC (`DefaultInterceptorOptions::fec_latency_budget` `None`): the
-    /// video has RTX and the simulated round trip is short, so with the default budget the
+    /// video has RTX, and with the simulated round trip within the profile's budget (20 ms) the
     /// encoder would leave every loss to retransmission once the round trip is measured (RFC
     /// 8854 section 8). These tests are of the FEC, which the application then pays for.
     fn chrome(addr: &str) -> Result<Self> {

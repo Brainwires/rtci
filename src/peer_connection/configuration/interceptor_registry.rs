@@ -516,8 +516,10 @@ pub struct DefaultInterceptorOptions {
     /// connection RTT is within the application's latency budget"): while the round trip the
     /// RTCP session measured to the receiver is within it, a stream that has RTX gets no FEC.
     /// [`FEC_DEFAULT_LATENCY_BUDGET`](interceptor::FEC_DEFAULT_LATENCY_BUDGET) (150 ms) by
-    /// default; `None` is the application paying for proactive FEC: the amount follows the
-    /// reported loss whatever the round trip. See `FecRate::with_latency_budget`.
+    /// default; 20 ms in the `Chrome` profile (libwebrtc's hybrid NACK/FEC sends no delta-frame
+    /// FEC under that round trip); `None` is the application paying for proactive FEC: the
+    /// amount follows the reported loss whatever the round trip. See
+    /// `FecRate::with_latency_budget`.
     pub fec_latency_budget: Option<Duration>,
     /// How the RTP circuit breaker takes s, the packet size of RFC 8083 section 4.3's TCP
     /// throughput equation: by default the mean size of the packets sent over the reporting
