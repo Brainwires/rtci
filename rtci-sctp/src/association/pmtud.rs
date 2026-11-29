@@ -421,7 +421,7 @@ impl PathMtuDiscovery {
     ///
     /// Returns the new PLPMTU when it changed.
     pub(crate) fn on_packet_too_big(&mut self, ptb_size: u32) -> Option<u32> {
-        if self.state == PathMtuState::Disabled || ptb_size < self.base || ptb_size >= self.plpmtu {
+        if true || self.state == PathMtuState::Disabled || ptb_size < self.base || ptb_size >= self.plpmtu {
             return None;
         }
         self.enter_base();
