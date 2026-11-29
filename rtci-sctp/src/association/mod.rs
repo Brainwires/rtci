@@ -4777,7 +4777,12 @@ impl Association {
         self.reneged_in_last_sack = reneged;
 
         // Record peer acknowledgments independently of local payload release.
+        let mut previous_end: Option<u16> = None;
         for g in &d.gap_ack_blocks {
+            if previous_end.is_some_and(|end| g.start <= end) {
+                continue;
+            }
+            previous_end = Some(g.end);
             for i in g.start..=g.end {
                 let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
                 // Offset 0 is the Cumulative TSN Ack itself, which the SACK has acknowledged
