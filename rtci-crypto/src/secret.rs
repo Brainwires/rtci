@@ -217,7 +217,7 @@ pub(crate) mod record_depth {
     }
     /// The AWS-LC provider's AEAD (AES-GCM, ChaCha20-Poly1305) seal and open.
     #[cfg(feature = "crypto-aws-lc-rs")]
-    pub(crate) const AWS_LC_AEAD: usize = optimised(4 * 1024);
+    pub(crate) const AWS_LC_AEAD: usize = optimised(256);
     /// The AWS-LC provider's HMAC (SHA-1, SHA-256, SHA-384, SHA-512).
     #[cfg(feature = "crypto-aws-lc-rs")]
     pub(crate) const AWS_LC_HMAC: usize = optimised(4 * 1024);
