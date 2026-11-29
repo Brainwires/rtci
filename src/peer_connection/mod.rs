@@ -4016,7 +4016,7 @@ impl RTCPeerConnection {
             .packet_budget_within(path_mtu);
             self.get_sctp_handler().packet_too_big(ptb_size);
         }
-        self.pipeline_context.event_outs.push_back(
+        std::mem::drop(
             event::RTCPeerConnectionEvent::OnPathMtuExceeded {
                 path_mtu,
                 max_datagram: report.max_datagram,
