@@ -76,13 +76,18 @@ impl Harness {
     /// Sends `count` media packets 10 ms apart from `at_ms`; returns (media, repair) packets
     /// that came out and their repair octets.
     fn send(&mut self, at_ms: u64, count: u16) -> (usize, usize, usize) {
+        self.send_every(at_ms, count, 10)
+    }
+
+    /// Sends `count` media packets `interval_ms` apart from `at_ms`, as [`Self::send`].
+    fn send_every(&mut self, at_ms: u64, count: u16, interval_ms: u64) -> (usize, usize, usize) {
         let (mut media, mut repair, mut octets) = (0, 0, 0);
         for n in 0..count {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
             self.chain
                 .handle_write(TaggedPacket {
-                    now: self.epoch + Duration::from_millis(at_ms + u64::from(n) * 10),
+                    now: self.epoch + Duration::from_millis(at_ms + u64::from(n) * interval_ms),
                     transport: TransportContext::default(),
                     message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
                         header: rtp::header::Header {
@@ -514,6 +519,63 @@ fn within_the_latency_budget_a_stream_with_rtx_is_left_to_retransmission() {
             h.send(0, 100).1,
             40,
             "{mime_type_fec}: no budget, proactive FEC"
+        );
+    }
+}
+
+/// RFC 8627 section 8: "the applications MUST NOT arbitrarily increase the amount of FEC
+/// protection since doing so may lead to a congestion collapse. If desired, stronger FEC
+/// protection MAY be applied only after the source rate has been reduced." With a congestion
+/// controller's target of 850 kbit/s and a source of about 810 kbit/s (100 packets of 1012
+/// octets a second), the 20% loss the receiver reports asks for four repair packets per block
+/// of ten: about 324 kbit/s more, which the target has no room for while the source sends as it
+/// did. No stronger FEC leaves; the application is told a target that leaves room for it
+/// (850 kbit/s less the FEC asked for). Once the source has halved its rate the stronger FEC
+/// fits within the target, and goes. Each of the three FEC senders.
+#[test]
+fn stronger_fec_waits_until_the_source_rate_has_been_reduced() {
+    const TARGET: f64 = 850_000.0;
+    for (mime_type_fec, chain) in adaptive_senders(None) {
+        let mut h = Harness::new(chain, &stream(mime_type_fec));
+        assert_eq!(
+            h.target_seen(0, TARGET),
+            TARGET,
+            "{mime_type_fec}: nothing sent yet, nothing taken out"
+        );
+        assert_eq!(
+            h.send(0, 100).1,
+            10,
+            "{mime_type_fec}: precondition, the configured amount before any report"
+        );
+        h.report(995, 0);
+        assert_eq!(
+            h.send(1000, 100).1,
+            0,
+            "{mime_type_fec}: precondition, no loss, no repair"
+        );
+        // Smoothed over reports (weight 0.3): after the report of no loss, four of 20% ask for
+        // four repair packets per block (the amount the other tests of this file see).
+        for n in 0..4 {
+            h.report(1995 + n, 51);
+        }
+        assert_eq!(
+            h.send(2000, 100).1,
+            0,
+            "{mime_type_fec}: the source has not given up the rate the stronger FEC needs"
+        );
+        let seen = h.target_seen(2995, TARGET);
+        assert!(
+            seen < TARGET - 300_000.0 && seen > TARGET - 350_000.0,
+            "{mime_type_fec}: the application is asked to make room for the FEC: {seen}"
+        );
+        // The source halves its rate (a packet every 20 ms): after a second of it, the stronger
+        // FEC fits within the target.
+        h.send_every(3000, 50, 20);
+        let (media, repair, _) = h.send_every(4000, 50, 20);
+        assert_eq!(media, 50);
+        assert_eq!(
+            repair, 20,
+            "{mime_type_fec}: four per block of ten once the source rate was reduced"
         );
     }
 }
