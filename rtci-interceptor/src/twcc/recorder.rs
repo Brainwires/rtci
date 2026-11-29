@@ -315,21 +315,6 @@ impl Feedback {
         }
         let delta_us_rounded = delta_250us * TYPE_TCC_DELTA_SCALE_FACTOR;
 
-        let large = !(0..=0xff).contains(&delta_250us);
-        // What the packet would be with this arrival and the not-received run before it: the
-        // fixed 20 octets, the chunks (the open one, the runs the missing packets take, one for
-        // this arrival), the deltas, padding. Decided before the run is added, so a packet that
-        // does not fit leaves the message ending with its last received packet.
-        let missing = usize::from(sequence_number.wrapping_sub(self.next_sequence_number));
-        let would_be = 20
-            + 2 * (self.chunks.len() + 2 + missing.div_ceil(MAX_RUN_LENGTH_CAP))
-            + self.len
-            + if large { 2 } else { 1 }
-            + 3;
-        if self.sequence_number_count > 0 && would_be > MAX_FEEDBACK_OCTETS {
-            return false;
-        }
-
         // Add "not received" entries for missing packets
         while self.next_sequence_number != sequence_number {
             if !self.last_chunk.can_add(SymbolTypeTcc::PacketNotReceived) {
@@ -338,6 +323,20 @@ impl Feedback {
             self.last_chunk.add(SymbolTypeTcc::PacketNotReceived);
             self.sequence_number_count += 1;
             self.next_sequence_number = self.next_sequence_number.wrapping_add(1);
+        }
+
+        let large = !(0..=0xff).contains(&delta_250us);
+        // What the packet would be with this arrival (and the not-received run before it): the
+        // fixed 20 octets, the chunks (one more for the open one and one for a run that may
+        // start), the deltas, padding.
+        let missing = usize::from(sequence_number.wrapping_sub(self.next_sequence_number));
+        let would_be = 20
+            + 2 * (self.chunks.len() + 2 + missing / MAX_RUN_LENGTH_CAP)
+            + self.len
+            + if large { 2 } else { 1 }
+            + 3;
+        if self.sequence_number_count > 0 && would_be > MAX_FEEDBACK_OCTETS {
+            return false;
         }
 
         let recv_delta = if large {
