@@ -1745,7 +1745,12 @@ impl<'a> InterceptorHandler<'a> {
         } else {
             None
         };
-        if let Some(ntp) = ntp.filter(|ntp| *ntp != 0) {
+        // RFC 7164 section 5: "generating or using NTP timestamps during the entire last second
+        // of a day on which a positive leap second has been scheduled SHOULD be avoided"; one
+        // is assumed at the end of every month (section 5.1). A timestamp from the two seconds
+        // around it is not used, as a sender report's is not (`rtcp_session` `observe_rtcp`):
+        // the stream keeps the mapping it had.
+        if let Some(ntp) = ntp.filter(|ntp| *ntp != 0 && !shared::time::near_leap_second(*ntp)) {
             stream.in_band_ntp = Some((ntp, packet.header.timestamp, now));
             stream.on_in_band_ntp_clock();
         }
@@ -2650,7 +2655,11 @@ impl<'a> InterceptorHandler<'a> {
                     &mut payload.as_ref(),
                 )
                 .ok()
-            });
+            })
+            // RFC 7164 section 5 (as for `ntp-64` in `record_in_band_ntp`): a capture time in
+            // the two seconds around the end of a month is not used; the frame and the source
+            // have none, as when the element is absent.
+            .filter(|capture| !shared::time::near_leap_second(capture.timestamp));
         // The AV1 RTP specification's Dependency Descriptor (appendix A), on video: what
         // places the frame in the stream's frame numbering (webrtc-encoded-transform 4.2).
         let dependency_descriptor = (header.extension
@@ -3404,6 +3413,10 @@ mod interceptor_repair_feedback_test;
 #[cfg(test)]
 #[path = "interceptor_sources_test.rs"]
 mod interceptor_sources_test;
+
+#[cfg(test)]
+#[path = "interceptor_leap_second_test.rs"]
+mod interceptor_leap_second_test;
 
 #[cfg(test)]
 #[path = "interceptor_association_test.rs"]

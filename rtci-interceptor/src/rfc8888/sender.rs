@@ -10,7 +10,7 @@ use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use shared::time::SystemInstant;
+use shared::time::{SystemInstant, near_leap_second};
 use shared::{EcnCodepoint, TransportContext};
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -29,6 +29,23 @@ pub const DEFAULT_MAX_REPORT_SIZE: usize = 1200;
 /// report faster than that (over 118,000 packets a second at the default report size) has the
 /// rest split into a second feedback packet instead.
 const MIN_EARLY_REPORT_SPACING: Duration = Duration::from_millis(5);
+
+/// Whether an RFC 8888 report timestamp (the middle 32 bits of an NTP timestamp, RFC 8888
+/// section 3.1) falls in the two seconds around the end of a month (RFC 7164 sections 5 and
+/// 5.1), read against `local_ntp`, this endpoint's NTP time when the report arrived: the 16
+/// bits of seconds the report carries are completed with the high bits of the local time
+/// nearest to it, as an RFC 6051 56-bit timestamp is.
+pub(crate) fn report_timestamp_near_leap_second(report_timestamp: u32, local_ntp: u64) -> bool {
+    let local = i128::from(local_ntp >> 16);
+    let period = 1i128 << 32;
+    let base = (local & !(period - 1)) | i128::from(report_timestamp);
+    let full = [base - period, base, base + period]
+        .into_iter()
+        .filter(|candidate| *candidate >= 0)
+        .min_by_key(|candidate| (candidate - local).abs())
+        .unwrap_or(base);
+    near_leap_second((full as u64) << 16)
+}
 
 /// The RFC 8888 marking for the codepoint a datagram arrived with (`None` is Not-ECT).
 fn ecn_of(codepoint: Option<EcnCodepoint>) -> Ecn {
@@ -62,6 +79,8 @@ pub struct Rfc8888Builder {
     sender_ssrc: Option<u32>,
     /// The wall-clock anchor report timestamps derive from (`None`: the process-wide one).
     wall_clock: Option<SystemInstant>,
+    /// RFC 7164's form: no report in the two seconds around a month end.
+    leap_second_window: bool,
 }
 
 impl Default for Rfc8888Builder {
@@ -75,6 +94,7 @@ impl Default for Rfc8888Builder {
             max_report_size: DEFAULT_MAX_REPORT_SIZE,
             sender_ssrc: None,
             wall_clock: None,
+            leap_second_window: false,
         }
     }
 }
@@ -185,6 +205,20 @@ impl Rfc8888Builder {
         self
     }
 
+    /// RFC 7164 section 5's form for the report timestamp: "generating or using NTP timestamps
+    /// during the entire last second of a day on which a positive leap second has been
+    /// scheduled SHOULD be avoided", one assumed at the end of every month (section 5.1). With
+    /// `true` no report is generated in the two seconds around a month end; what arrived meanwhile
+    /// is reported in the first report after them. Default `false`: reports go on, stamped,
+    /// because they are congestion control's input and two seconds without them cut the
+    /// sender's rate (RFC 8836 requirement 10; measured: audit row RFC7164-5-3). The
+    /// `StrictRfc` behaviour profile turns it on
+    /// (`DefaultInterceptorOptions::rfc8888_leap_second_window`).
+    pub fn with_leap_second_window(mut self, avoided: bool) -> Self {
+        self.leap_second_window = avoided;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> Rfc8888Interceptor {
         let mut interceptor = Rfc8888Interceptor::new(
@@ -197,6 +231,7 @@ impl Rfc8888Builder {
             .with_form(self.cadence)
             .with_limits(self.feedback_share, self.max_adaptive_interval);
         interceptor.epoch = self.wall_clock;
+        interceptor.leap_second_window = self.leap_second_window;
         interceptor
     }
 }
@@ -232,6 +267,8 @@ pub struct Rfc8888Interceptor {
     /// Wall-clock reference, captured from the first instant handed over, so a monotonic `Instant`
     /// can be turned into the NTP timestamp a report carries.
     epoch: Option<SystemInstant>,
+    /// [`Rfc8888Builder::with_leap_second_window`].
+    leap_second_window: bool,
     write_queue: VecDeque<TaggedPacket>,
     /// Inbound packets ready for the next interceptor.
     read_queue: VecDeque<TaggedPacket>,
@@ -256,6 +293,7 @@ impl Rfc8888Interceptor {
             next_timeout: None,
             last_report: None,
             epoch: None,
+            leap_second_window: false,
             write_queue: VecDeque::new(),
         }
     }
@@ -270,8 +308,9 @@ impl Rfc8888Interceptor {
 
     /// The middle 32 bits of the NTP timestamp for `now`, which is what a report carries.
     ///
-    /// Stamped in the two seconds around the end of a month too, where RFC 7164 section 5
-    /// says generating NTP timestamps "SHOULD be avoided": the reports are congestion
+    /// Stamped in the two seconds around the end of a month too by default, where RFC 7164
+    /// section 5 says generating NTP timestamps "SHOULD be avoided" (unless
+    /// [`Rfc8888Builder::with_leap_second_window`]): the reports are congestion
     /// control's input, and holding them two seconds would cut the sender's rate (RFC 8836
     /// requirement 10, the feedback timeout). A departure, recorded in
     /// docs/conformance/draft-work.md ("RFC 7164 section 5 and RFC 8888 report timestamps");
@@ -288,6 +327,14 @@ impl Rfc8888Interceptor {
         self.last_report = Some(now);
         if self.recorder.is_empty() {
             return;
+        }
+        // RFC 7164 section 5, with `with_leap_second_window`: no report stamped in the two
+        // seconds around a month end. What waits stays recorded for the first report after.
+        if self.leap_second_window {
+            let epoch = *self.epoch.get_or_insert_with(|| SystemInstant::shared(now));
+            if near_leap_second(epoch.ntp(now)) {
+                return;
+            }
         }
         let report_timestamp = self.report_timestamp(now);
         let sender_ssrc = self.sender_ssrc();

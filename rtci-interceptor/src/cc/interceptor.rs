@@ -143,6 +143,8 @@ pub struct CongestionControlBuilder<E: BandwidthEstimator> {
     after_drop_probe: AfterDropProbe,
     recovery_probing: bool,
     send_rate_told_to_rtcp: bool,
+    leap_second_window: bool,
+    wall_clock: Option<shared::time::SystemInstant>,
 }
 
 impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
@@ -157,7 +159,32 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
             after_drop_probe: AfterDropProbe::default(),
             recovery_probing: false,
             send_rate_told_to_rtcp: false,
+            leap_second_window: false,
+            wall_clock: None,
         }
+    }
+
+    /// RFC 7164 section 5's form for received RFC 8888 report timestamps: "generating or using
+    /// NTP timestamps during the entire last second of a day on which a positive leap second
+    /// has been scheduled SHOULD be avoided", one assumed at the end of every month (section
+    /// 5.1). With `true`, a report whose timestamp falls in the two seconds around a month end
+    /// (its 16 bits of seconds completed from this endpoint's clock) gives what it says about
+    /// loss and arrival, but no arrival time and no round-trip time: the estimator hears its
+    /// packets as received or lost, without the timing the timestamp anchors. Default `false`:
+    /// such a report is used whole (congestion control's input, RFC 8836 requirement 10). The
+    /// counterpart of [`Rfc8888Builder::with_leap_second_window`](crate::Rfc8888Builder::with_leap_second_window);
+    /// `StrictRfc` turns both on.
+    pub fn with_leap_second_window(mut self, avoided: bool) -> Self {
+        self.leap_second_window = avoided;
+        self
+    }
+
+    /// The wall-clock anchor this endpoint's NTP time derives from, against which a received
+    /// RFC 8888 report timestamp is placed ([`Self::with_leap_second_window`]). Default: the
+    /// process-wide [`SystemInstant::shared`](shared::time::SystemInstant::shared).
+    pub fn with_wall_clock(mut self, anchor: shared::time::SystemInstant) -> Self {
+        self.wall_clock = Some(anchor);
+        self
     }
 
     /// Whether the estimate is told to the RTCP session of the same chain
@@ -301,6 +328,8 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
                 last_target: None,
                 send_rate_told_to_rtcp: self.send_rate_told_to_rtcp,
                 told_rate: None,
+                leap_second_window: self.leap_second_window,
+                wall_clock: self.wall_clock,
                 estimator: self.estimator,
                 prune_horizon: self.prune_horizon,
                 history: History::new(),
@@ -542,6 +571,9 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// [`CongestionControlBuilder::with_send_rate_told_to_rtcp`], and the rate last told.
     send_rate_told_to_rtcp: bool,
     told_rate: Option<f64>,
+    /// [`CongestionControlBuilder::with_leap_second_window`] and its clock.
+    leap_second_window: bool,
+    wall_clock: Option<shared::time::SystemInstant>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }
@@ -742,7 +774,24 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         if let Some(feedback) = payload
             .downcast_ref::<rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport>(
         ) {
-            let (report_delay, per_stream) = self.timeline.convert_ccfb(feedback);
+            let (report_delay, mut per_stream) = self.timeline.convert_ccfb(feedback);
+            // RFC 7164 section 5 (`with_leap_second_window`): a report stamped in the two
+            // seconds around a month end keeps its loss and arrival information, not its
+            // timing.
+            let timing_unused = self.leap_second_window && {
+                let clock = *self
+                    .wall_clock
+                    .get_or_insert_with(|| shared::time::SystemInstant::shared(now));
+                crate::rfc8888::sender::report_timestamp_near_leap_second(
+                    feedback.report_timestamp,
+                    clock.ntp(now),
+                )
+            };
+            if timing_unused {
+                for acknowledgement in per_stream.values_mut().flatten() {
+                    acknowledgement.arrival = None;
+                }
+            }
             let mut round_trip: Option<Duration> = None;
             for (ssrc, acknowledgements) in per_stream {
                 // A stream that runs on transport-wide feedback is not also read from RFC 8888
@@ -760,7 +809,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                     }
                 }
             }
-            if let Some(rtt) = round_trip {
+            if let Some(rtt) = round_trip.filter(|_| !timing_unused) {
                 // The receiver held the report for `report_delay` after the newest arrival.
                 self.note_round_trip_time(now, rtt.saturating_sub(report_delay));
             }

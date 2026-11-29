@@ -932,6 +932,8 @@ pub struct RTCPeerConnection {
     pub(crate) mdns_publishing: ice::mdns::MulticastDnsPublishing,
     /// `set_multicast_dns_destination_reported`, for the transports made later.
     pub(crate) mdns_destination_reported: Option<bool>,
+    /// `set_multicast_dns_on_link_subnets`, for the transports made later.
+    pub(crate) mdns_on_link_subnets: Vec<(std::net::IpAddr, u8)>,
     /// The local addresses the application marked as RFC 4941 temporary
     /// ([`Self::set_temporary_ipv6_addresses`]); given to every transport's agent, those made
     /// later included.

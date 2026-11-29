@@ -711,3 +711,115 @@ fn test_network_change_empties_the_cache() {
     assert!(conn.is_query_pending(id));
     assert_eq!(sent(&mut conn, base).len(), 1);
 }
+
+/// One query for `UUID_1` between two hosts in virtual time, a millisecond at a time: this
+/// host's resolver (QU bit `qu`) and the owner of the name, a responder that answers a question
+/// about its unique name at once, by unicast when the question asks for it and the record was
+/// multicast within a quarter of its TTL (RFC 6762 sections 5.4, 6), as `Mdns` does with the
+/// multi-question delay off. Multicast reaches both sockets; a unicast datagram to this host's
+/// port 5353 reaches this resolver only when its socket is the `first` bound to the port,
+/// else another responder of the host takes it (RFC 6762 section 15.1). Returns the time from
+/// the first query on the wire to the answer.
+fn resolution_time(qu: bool, first: bool) -> Duration {
+    let base = Instant::now();
+    let own = "192.168.1.30";
+    let own_src = "192.168.1.30:5353";
+    let mut owner = Mdns::new(
+        base,
+        MdnsConfig::default()
+            .with_jitter_seed(2)
+            .with_multi_question_delay(false),
+    );
+    assert!(owner.add_local_name(UUID_1, ip(OWNER)));
+    // The owner probes for nothing (a random name) and announces at 0 s and 1 s.
+    let _ = run(&mut owner, base, ms(0), ms(5_000));
+    let mut resolver = Mdns::new(base, config().with_unicast_response(qu));
+    let start = base + ms(5_000);
+    let id = resolver.query_now(start, UUID_1);
+    let datagram = |now: Instant, from: &str, bytes: BytesMut| TaggedBytesMut {
+        now,
+        transport: TransportContext {
+            local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), MDNS_PORT),
+            peer_addr: from.parse().unwrap(),
+            transport_protocol: TransportProtocol::UDP,
+            ecn: None,
+        },
+        message: bytes,
+    };
+    let mut first_query = None;
+    let mut unicast_lost = 0;
+    let mut unicast_delivered = 0;
+    for step in 0..3_000u64 {
+        let now = start + ms(step);
+        resolver.handle_timeout(now).unwrap();
+        owner.handle_timeout(now).unwrap();
+        while let Some(packet) = resolver.poll_write() {
+            assert_eq!(
+                packet.transport.peer_addr, MDNS_DEST_ADDR,
+                "queries go to the group"
+            );
+            first_query.get_or_insert(now);
+            owner
+                .handle_datagram(datagram(now, own_src, packet.message), ip("224.0.0.251"))
+                .unwrap();
+        }
+        while let Some(packet) = owner.poll_write() {
+            if packet.transport.peer_addr == MDNS_DEST_ADDR {
+                resolver
+                    .handle_datagram(datagram(now, OWNER_SRC, packet.message), ip("224.0.0.251"))
+                    .unwrap();
+            } else if first {
+                assert_eq!(packet.transport.peer_addr, own_src.parse().unwrap());
+                unicast_delivered += 1;
+                resolver
+                    .handle_datagram(datagram(now, OWNER_SRC, packet.message), ip(own))
+                    .unwrap();
+            } else {
+                unicast_lost += 1;
+            }
+        }
+        if answered(&mut resolver)
+            .iter()
+            .any(|(q, a)| *q == id && *a == ip(OWNER))
+        {
+            let first_query = first_query.expect("a query went out");
+            assert_eq!(
+                unicast_lost > 0,
+                qu && !first,
+                "a unicast answer is lost exactly when QU is asked beside another socket"
+            );
+            assert_eq!(
+                unicast_delivered > 0,
+                qu && first,
+                "the owner answers by unicast exactly when QU is asked"
+            );
+            return now - first_query;
+        }
+    }
+    panic!("not resolved in 3 s (qu {qu}, first {first})");
+}
+
+/// RFC 6762 section 15.1, measured: "'QU' responses and other packets sent via unicast will be
+/// received only by the first Multicast DNS responder and/or querier on a system". With the QU
+/// bit (draft-ietf-mmusic-mdns-ice-candidates 3.2.1, `with_unicast_response(true)`) and another
+/// responder holding port 5353 first, the owner's unicast answer goes to that responder and the
+/// name resolves at the first retry, a second later (retries never ask QU); without the bit
+/// the multicast answer resolves it at once; with the bit and this socket first, at once too.
+#[test]
+fn the_unicast_response_bit_costs_a_second_when_another_socket_holds_the_port() {
+    let qu_beside_another = resolution_time(true, false);
+    let qm = resolution_time(false, false);
+    let qu_first = resolution_time(true, true);
+    println!(
+        "MEASURED mdns-qu: QU beside another responder {qu_beside_another:?}, QM {qm:?}, QU with the socket first {qu_first:?}"
+    );
+    assert!(qm <= ms(5), "QM resolves at once: {qm:?}");
+    assert!(
+        qu_first <= ms(5),
+        "QU with the socket first resolves at once: {qu_first:?}"
+    );
+    assert!(
+        (ms(1_000)..=ms(1_100)).contains(&qu_beside_another),
+        "QU beside another responder waits for the retry: {qu_beside_another:?}"
+    );
+}

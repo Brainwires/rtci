@@ -17,7 +17,7 @@ use bytes::BytesMut;
 
 use crate::assembly::{DEFAULT_MAX_PACKETS, PacketBuffer};
 use crate::buffer::{DEFAULT_MAX_FRAMES, DecodableUnit, FrameBuffer};
-use crate::frame::{Codec, EncodedFrame, VideoPacket};
+use crate::frame::{Codec, CodecHeader, EncodedFrame, VideoPacket};
 use crate::keyframe::{KeyFramePolicy, KeyFrameReason, waits_for};
 use crate::payload::read_position;
 use crate::reference::ReferenceFinder;
@@ -127,6 +127,48 @@ struct Pending {
     last_arrival: Instant,
     multi_packet: bool,
     keyframe: bool,
+    /// The VP8 or VP9 Picture ID the picture carried, with its payload type.
+    picture: Option<DecodedPicture>,
+    /// The payload type of an H.265 picture (named by the decoder's PicOrderCntVal).
+    hevc: Option<u8>,
+}
+
+/// A picture the decoder decoded, as a Reference Picture Selection Indication names it (RFC
+/// 4585 section 6.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodedPicture {
+    /// VP8 (RFC 7741 section 5.1) or VP9 (RFC 9628 section 5.1): the native bit string "is
+    /// simply the (7- or 15-bit) Picture ID of the received frame".
+    PictureId {
+        /// The payload type the picture came with (the RPSI's, in whose context the Picture
+        /// ID is read).
+        payload_type: u8,
+        /// The Picture ID of its payload descriptor.
+        picture_id: u16,
+        /// Whether the descriptor carried it in 15 bits (the M bit).
+        extended: bool,
+    },
+    /// H.265 (RFC 7798 section 8.3): `nuh_layer_id` and `PicOrderCntVal`, which the decoder
+    /// derives ([`ReceivePipeline::set_hevc_picture_order`]).
+    Hevc {
+        /// The payload type the picture came with.
+        payload_type: u8,
+        /// The picture's `nuh_layer_id` (6 bits).
+        nuh_layer_id: u8,
+        /// The picture's `PicOrderCntVal`.
+        pic_order_cnt_val: u32,
+    },
+}
+
+impl DecodedPicture {
+    /// The payload type the picture came with.
+    pub fn payload_type(&self) -> u8 {
+        match *self {
+            DecodedPicture::PictureId { payload_type, .. }
+            | DecodedPicture::Hevc { payload_type, .. } => payload_type,
+        }
+    }
 }
 
 /// The receive pipeline of one stream.
@@ -154,6 +196,12 @@ pub struct ReceivePipeline {
     released_to: Option<i64>,
     frames_dropped_by_finder: u64,
     rtt: Option<Duration>,
+    /// The last picture with a Picture ID (or a PicOrderCntVal the decoder gave) that the
+    /// decoder decoded without asking for a key frame.
+    last_decoded_picture: Option<DecodedPicture>,
+    /// The payload type of the last H.265 picture decoded without a request for a key frame,
+    /// until the decoder gives its PicOrderCntVal.
+    hevc_awaiting_order: Option<u8>,
 }
 
 impl ReceivePipeline {
@@ -177,6 +225,8 @@ impl ReceivePipeline {
             released_to: None,
             frames_dropped_by_finder: 0,
             rtt: None,
+            last_decoded_picture: None,
+            hevc_awaiting_order: None,
             codec,
             config,
         }
@@ -190,6 +240,36 @@ impl ReceivePipeline {
     /// The timing state.
     pub fn timing(&self) -> &Timing {
         &self.timing
+    }
+
+    /// The last picture the decoder decoded without asking for a key frame, named as an RPSI
+    /// names it: a reference "that the decoder knows is perfect" (RFC 7741 section 5.1), the
+    /// one a Reference Picture Selection Indication names when the decoder has lost
+    /// synchronization (RFC 8834 section 5.1.4). VP8 and VP9 pictures by the Picture ID of
+    /// their payload descriptor; H.265 pictures by the PicOrderCntVal the decoder gave
+    /// ([`set_hevc_picture_order`](Self::set_hevc_picture_order)). `None` before one, and for
+    /// a format with no RPSI form (H.264, AV1).
+    pub fn last_decoded_picture(&self) -> Option<DecodedPicture> {
+        self.last_decoded_picture
+    }
+
+    /// The decoder's `nuh_layer_id` and `PicOrderCntVal` of the H.265 picture it just decoded
+    /// (call it after [`on_decoded`](Self::on_decoded)): the payload format carries neither in
+    /// a form the pipeline reads (the POC comes from the slice header and the SPS), and an
+    /// H.265 RPSI names the picture by them (RFC 7798 section 8.3). It names the last picture
+    /// decoded from then on, unless that picture failed or the decoder asked for a key frame
+    /// after it. A `nuh_layer_id` over 63 is ignored.
+    pub fn set_hevc_picture_order(&mut self, nuh_layer_id: u8, pic_order_cnt_val: u32) {
+        if nuh_layer_id > 0x3f {
+            return;
+        }
+        if let Some(payload_type) = self.hevc_awaiting_order.take() {
+            self.last_decoded_picture = Some(DecodedPicture::Hevc {
+                payload_type,
+                nuh_layer_id,
+                pic_order_cnt_val,
+            });
+        }
     }
 
     /// Whether only a key frame can be decoded next.
@@ -400,6 +480,22 @@ impl ReceivePipeline {
         self.finder.clear_to(last_seq);
         let keyframe = frames.first().is_some_and(|f| f.is_keyframe());
         let frame = combine(frames);
+        let picture = match frame.frame.header {
+            CodecHeader::Vp8 {
+                picture_id: Some((picture_id, extended)),
+                ..
+            }
+            | CodecHeader::Vp9 {
+                picture_id: Some((picture_id, extended)),
+                ..
+            } => Some(DecodedPicture::PictureId {
+                payload_type: frame.frame.payload_type,
+                picture_id,
+                extended,
+            }),
+            _ => None,
+        };
+        let hevc = (frame.frame.codec == Codec::H265).then_some(frame.frame.payload_type);
         let token = self.next_token;
         self.next_token += 1;
         self.pending.insert(
@@ -409,6 +505,8 @@ impl ReceivePipeline {
                 last_arrival,
                 multi_packet: packets > 1,
                 keyframe,
+                picture,
+                hevc,
             },
         );
         DecodeRequest {
@@ -450,12 +548,20 @@ impl ReceivePipeline {
                     *s.qp_sum.get_or_insert(0) += u64::from(qp);
                 }
                 s.frame_size = Some((width, height));
+                if request_key_frame {
+                    self.hevc_awaiting_order = None;
+                } else if p.picture.is_some() {
+                    self.last_decoded_picture = p.picture;
+                } else {
+                    self.hevc_awaiting_order = p.hevc;
+                }
                 self.decoded_at.push_back(now);
                 self.timing.on_decode_time(now, decode_time);
                 self.keyframes
                     .on_decoded(now, true, p.keyframe, request_key_frame);
             }
             DecodeOutcome::Failed => {
+                self.hevc_awaiting_order = None;
                 self.stats.decode_errors += 1;
                 self.keyframes.on_decoded(now, false, p.keyframe, false);
             }
@@ -614,6 +720,134 @@ mod tests {
             reasons.push(r);
         }
         (released, reasons)
+    }
+
+    fn picture_id(picture: Option<DecodedPicture>) -> Option<u16> {
+        match picture? {
+            DecodedPicture::PictureId { picture_id, .. } => Some(picture_id),
+            _ => None,
+        }
+    }
+
+    /// RFC 7741 section 5.1: an RPSI names "a reference that the decoder knows is perfect".
+    /// The pipeline remembers the last picture the decoder decoded without asking for a key
+    /// frame, by the Picture ID and payload type its descriptor carried; a picture that failed
+    /// or that the decoder asked a key frame after does not replace it.
+    #[test]
+    fn the_last_picture_decoded_is_remembered_by_its_picture_id() {
+        let t0 = Instant::now();
+        let decoded = |request_key_frame| DecodeOutcome::Decoded {
+            width: 320,
+            height: 240,
+            qp: None,
+            decode_time: Duration::from_millis(1),
+            request_key_frame,
+        };
+        // Steps time a millisecond at a time from `from` until a picture is released, and
+        // gives the decoder's `outcome` for it; the time it was released.
+        let decode_next = |p: &mut ReceivePipeline, from: Instant, outcome: DecodeOutcome| {
+            for ms in 0..2000 {
+                let now = from + Duration::from_millis(ms);
+                p.handle_timeout(now);
+                if let Some(request) = p.poll_frame(now) {
+                    p.on_decoded(now, request.token, outcome);
+                    return now;
+                }
+            }
+            panic!("no picture released");
+        };
+        let mut p = ReceivePipeline::new(Codec::Vp8, t0, ReceiveConfig::default());
+        assert_eq!(p.last_decoded_picture(), None);
+        // Frame 0 (key, Picture ID 0) and frame 1 decode.
+        p.insert_packet(frame(t0, 0, true));
+        p.insert_packet(frame(t0, 1, false));
+        let at = decode_next(&mut p, t0, decoded(false));
+        assert_eq!(
+            p.last_decoded_picture(),
+            Some(DecodedPicture::PictureId {
+                payload_type: 96,
+                picture_id: 0,
+                extended: true,
+            })
+        );
+        let at = decode_next(&mut p, at, decoded(false));
+        assert_eq!(picture_id(p.last_decoded_picture()), Some(1));
+        // Frame 2 fails to decode: it does not replace frame 1. Nor does a picture after which
+        // the decoder asks for a key frame (a second pipeline).
+        p.insert_packet(frame(t0, 2, false));
+        let at = decode_next(&mut p, at, DecodeOutcome::Failed);
+        assert_eq!(picture_id(p.last_decoded_picture()), Some(1));
+        let mut p = ReceivePipeline::new(Codec::Vp8, t0, ReceiveConfig::default());
+        p.insert_packet(frame(t0, 0, true));
+        decode_next(&mut p, at, decoded(true));
+        assert_eq!(p.last_decoded_picture(), None);
+    }
+
+    /// RFC 7798 section 8.3: an H.265 RPSI names the picture by its `nuh_layer_id` and
+    /// `PicOrderCntVal`, which the decoder derives and gives after decoding it. Given for a
+    /// picture that decoded, it names that one; given again with nothing decoded since, or
+    /// after a picture that failed, it changes nothing.
+    #[test]
+    fn an_h265_picture_is_named_by_the_picture_order_its_decoder_gives() {
+        let t0 = Instant::now();
+        let packet = |n: u16, key: bool| VideoPacket {
+            arrival: t0 + FRAME * u32::from(n),
+            sequence_number: n,
+            timestamp: u32::from(n) * 3000,
+            marker: true,
+            payload_type: 102,
+            ssrc: 1,
+            // An IDR_W_RADL (19) or TRAIL_R (1) NAL unit header, then a slice.
+            payload: bytes::Bytes::from(vec![if key { 19 << 1 } else { 1 << 1 }, 1, 0xaf, 0x55]),
+            dependency_descriptor: None,
+            playout_delay_ms: None,
+            retransmitted: false,
+        };
+        let decode_next = |p: &mut ReceivePipeline, from: Instant, outcome: DecodeOutcome| {
+            for ms in 0..2000 {
+                let now = from + Duration::from_millis(ms);
+                p.handle_timeout(now);
+                if let Some(request) = p.poll_frame(now) {
+                    p.on_decoded(now, request.token, outcome);
+                    return now;
+                }
+            }
+            panic!("no picture released");
+        };
+        let decoded = DecodeOutcome::Decoded {
+            width: 320,
+            height: 240,
+            qp: None,
+            decode_time: Duration::from_millis(1),
+            request_key_frame: false,
+        };
+        let hevc = |poc| {
+            Some(DecodedPicture::Hevc {
+                payload_type: 102,
+                nuh_layer_id: 0,
+                pic_order_cnt_val: poc,
+            })
+        };
+        let mut p = ReceivePipeline::new(Codec::H265, t0, ReceiveConfig::default());
+        p.insert_packet(packet(0, true));
+        p.insert_packet(packet(1, false));
+        let at = decode_next(&mut p, t0, decoded);
+        assert_eq!(
+            p.last_decoded_picture(),
+            None,
+            "no Picture ID: the decoder names it"
+        );
+        p.set_hevc_picture_order(0, 0);
+        assert_eq!(p.last_decoded_picture(), hevc(0));
+        let at = decode_next(&mut p, at, decoded);
+        p.set_hevc_picture_order(0, 1);
+        assert_eq!(p.last_decoded_picture(), hevc(1));
+        p.set_hevc_picture_order(0, 7);
+        assert_eq!(p.last_decoded_picture(), hevc(1), "nothing decoded since");
+        p.insert_packet(packet(2, false));
+        decode_next(&mut p, at, DecodeOutcome::Failed);
+        p.set_hevc_picture_order(0, 2);
+        assert_eq!(p.last_decoded_picture(), hevc(1), "the picture failed");
     }
 
     #[test]

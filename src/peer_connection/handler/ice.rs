@@ -57,6 +57,10 @@ pub(crate) struct IceHandlerContext {
     /// RTP and RTCP packets written while the transport had no path to send them on
     /// (`RTCPeerConnection::unsent_media_packets`).
     pub(crate) unsent_media: u64,
+    /// The destination address of the IP header of the datagram being read, while
+    /// `RTCPeerConnection::handle_mdns_datagram` reads one: the agent gives it to its mDNS
+    /// connection (`Agent::handle_mdns_datagram`).
+    pub(crate) mdns_destination: Option<std::net::IpAddr>,
 }
 
 /// Most DTLS datagrams held before ICE has a path ([`IceHandlerContext::early_dtls`]): a
@@ -79,6 +83,7 @@ impl IceHandlerContext {
             lite_candidate_update_raised: false,
             early_dtls: VecDeque::new(),
             unsent_media: 0,
+            mdns_destination: None,
         }
     }
 }
@@ -98,11 +103,19 @@ impl<'a> IceHandler<'a> {
     fn read(&mut self, mut msg: TaggedRTCMessageInternal) -> Result<()> {
         use sansio::Protocol;
         if let RTCMessageInternal::Stun(STUNMessage::Raw(message)) = msg.message {
-            self.ctx.ice_transport.agent.handle_read(TransportMessage {
+            let datagram = TransportMessage {
                 now: msg.now,
                 transport: msg.transport,
                 message,
-            })?;
+            };
+            match self.ctx.mdns_destination.take() {
+                Some(destination) => self
+                    .ctx
+                    .ice_transport
+                    .agent
+                    .handle_mdns_datagram(datagram, destination)?,
+                None => self.ctx.ice_transport.agent.handle_read(datagram)?,
+            }
         } else if self.ctx.ice_transport.agent.media_path().is_some() {
             // Data is taken from the path it is sent on (the selected pair's; during an ICE
             // restart the pair the session had before it, RFC 8445 Section 9) and from the

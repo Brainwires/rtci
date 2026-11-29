@@ -505,6 +505,7 @@ impl RTCPeerConnection {
             ice_credentials_to_replace: Vec::new(),
             mdns_publishing: Default::default(),
             mdns_destination_reported: None,
+            mdns_on_link_subnets: Vec::new(),
             temporary_ipv6_addresses: Vec::new(),
             ssrc_history: HashSet::new(),
             local_description_was_set: false,

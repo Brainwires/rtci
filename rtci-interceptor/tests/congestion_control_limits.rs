@@ -980,6 +980,83 @@ fn gcc_halves_the_target_for_every_feedback_timeout_without_feedback() {
     assert_eq!(before * 0.25, harness.handle.target_bitrate());
 }
 
+/// The cost of RFC 7164's form for RFC 8888 reports (`Rfc8888Builder::with_leap_second_window`,
+/// audit row RFC7164-5-3): a receiver that generates no report in the two seconds around a
+/// month end leaves its sender two seconds without congestion feedback once a month, then
+/// reports everything at once. A `Gcc` sender of 1200-octet packets every 10 ms (960 kbit/s)
+/// on a path that delivers them 10 ms apart, fed back every 100 ms: from 10 s, two seconds
+/// with no report (the RFC form), against reports all along (the default). Each `Gcc` timeout
+/// (500 ms after the first packet nothing was heard about, then every 500 ms) halves the
+/// target: at 10.5, 11.0 and 11.5 s (an eighth by 12 s), and at 12.0 s before the first report
+/// after the window (12.095 s); the feedback that follows does not undo it in a second. The numbers are printed (`MEASURED`) and the bounds asserted.
+#[test]
+fn two_seconds_without_feedback_cut_the_target() {
+    // (target at 10 s, at 12 s, the lowest from 10 s, at 13 s, at 15 s, at 20 s), in bit/s.
+    let run = |window: bool| -> [f64; 6] {
+        let mut harness = Harness::new(Gcc::new(1_000_000.0, 50_000.0, 10_000_000.0));
+        let mut acknowledged = 0u16;
+        let mut sent = 0u16;
+        let mut lowest = f64::INFINITY;
+        let mut at_10 = 0.0;
+        let mut at_12 = 0.0;
+        let mut at_13 = 0.0;
+        let mut at_15 = 0.0;
+        for index in 0..2000u64 {
+            let now = index * 10;
+            harness.send(ms(now), 1200);
+            sent = sent.wrapping_add(1);
+            let silent = window && (10_000..12_000).contains(&now);
+            if index % 10 == 9 && !silent {
+                let count = sent.wrapping_sub(acknowledged);
+                harness.acknowledge(ms(now + 5), acknowledged, count, ms(10));
+                acknowledged = sent;
+            }
+            harness.tick(ms(now + 9));
+            let target = harness.handle.target_bitrate();
+            if now >= 10_000 {
+                lowest = lowest.min(target);
+            }
+            match now {
+                9_990 => at_10 = target,
+                11_990 => at_12 = target,
+                12_990 => at_13 = target,
+                14_990 => at_15 = target,
+                _ => {}
+            }
+        }
+        [
+            at_10,
+            at_12,
+            lowest,
+            at_13,
+            at_15,
+            harness.handle.target_bitrate(),
+        ]
+    };
+    let default = run(false);
+    let rfc = run(true);
+    println!(
+        "MEASURED rfc7164-ccfb-window: default (at 10 s, 12 s, lowest, 13 s, 15 s, 20 s) = {:?} bit/s; RFC form = {:?} bit/s",
+        default.map(|t| t.round()),
+        rfc.map(|t| t.round())
+    );
+    let before = rfc[0];
+    assert_eq!(default[0], before, "the same up to the window");
+    assert!(
+        default[2] >= before * 0.95,
+        "the default keeps its target through the window: {default:?}"
+    );
+    assert!(
+        rfc[1] <= before * 0.125 * 1.001,
+        "three halvings by the end of the window: {} against {before}",
+        rfc[1]
+    );
+    assert!(
+        rfc[3] < before * 0.9 && rfc[3] < default[3] * 0.9,
+        "a second later the target has not come back: {rfc:?} against {default:?}"
+    );
+}
+
 /// A sender that stopped sending is not waiting for feedback: nothing is cut and no timer runs.
 #[test]
 fn an_idle_sender_is_not_cut_for_missing_feedback() {
