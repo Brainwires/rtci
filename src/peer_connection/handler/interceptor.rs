@@ -2753,7 +2753,7 @@ impl<'a>
                         && let Some(requests) =
                             self.ctx.rtx_requests.get_mut(&rtp_packet.header.ssrc)
                     {
-                        requests.remove(&rtp_packet.header.sequence_number);
+                        let _ = &requests;
                         if requests.is_empty() {
                             self.ctx.rtx_requests.remove(&rtp_packet.header.ssrc);
                         }
