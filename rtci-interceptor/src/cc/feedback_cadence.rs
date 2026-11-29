@@ -95,6 +95,10 @@ pub const STABLE_REPORTS: u32 = 4;
 /// The interarrival jitter (RFC 3550 section 6.4.1, of frame starts) under which the path
 /// counts as stable, with no packet missing.
 pub const STABLE_JITTER: Duration = Duration::from_millis(5);
+/// The queueing delay (the frame starts' transit time above the lowest seen) under which the
+/// path counts as stable: a queue that builds slowly and evenly has little jitter, and is not
+/// an equilibrium.
+pub const STABLE_QUEUE: Duration = Duration::from_millis(20);
 /// How much longer the interval is while the path is stable.
 pub const STABLE_STRETCH: f64 = 2.0;
 /// The longest a stretched interval goes to.
@@ -110,6 +114,12 @@ struct StreamArrivals {
     last_frame: Option<(Instant, u32)>,
     /// RFC 3550 section 6.4.1's interarrival jitter of the frame starts, seconds.
     jitter: f64,
+    /// The first frame start: its arrival and RTP timestamp, the origin of the transit times.
+    origin: Option<(Instant, u32)>,
+    /// The lowest transit time of a frame start, seconds from the origin's.
+    lowest_transit: f64,
+    /// The last frame start's transit time above the lowest: its queueing delay, seconds.
+    queued: f64,
 }
 
 /// The interval between two feedback packets of a generator (TWCC or RFC 8888): fixed, or
@@ -176,10 +186,12 @@ impl FeedbackCadence {
     /// RFC 8836 section 2, requirement 8c: "In areas of stability, backchannel data may be
     /// sent more infrequently ... When the channel is unstable or has not yet reached
     /// equilibrium after a change, backchannel feedback may be more frequent". With it, once
-    /// [`STABLE_REPORTS`] reports in a row saw no packet missing and the interarrival jitter
-    /// of every reported stream under [`STABLE_JITTER`], the interval is [`STABLE_STRETCH`]
-    /// times what the form gives (up to [`STABLE_MAX_INTERVAL`]); a missing packet or the
-    /// jitter going over the bound brings it back at once.
+    /// [`STABLE_REPORTS`] reports in a row saw no packet missing, the interarrival jitter of
+    /// every reported stream under [`STABLE_JITTER`] and no queue of [`STABLE_QUEUE`] or more
+    /// (frame starts later than the lowest transit seen), the interval is [`STABLE_STRETCH`]
+    /// times what the form gives (up to [`STABLE_MAX_INTERVAL`]); a missing packet, the jitter
+    /// or the queue going over its bound brings it back at once, a report already scheduled
+    /// at the stretched interval included ([`Self::stretched_deadline`]).
     pub(crate) fn with_stability_stretch(mut self, stretch: bool) -> Self {
         self.stability_stretch = stretch;
         self
@@ -188,13 +200,23 @@ impl FeedbackCadence {
     /// Whether the path reads stable now: enough stable reports, nothing missing since the
     /// last, every stream's jitter under the bound.
     fn stable(&self) -> bool {
-        self.stable_reports >= STABLE_REPORTS && !self.lost_since_report && self.jitter_low()
+        self.stable_reports >= STABLE_REPORTS
+            && !self.lost_since_report
+            && self.jitter_low()
+            && self.queue_low()
     }
 
     fn jitter_low(&self) -> bool {
         self.arrivals
             .values()
             .all(|stream| stream.jitter < STABLE_JITTER.as_secs_f64())
+    }
+
+    /// Whether no reported stream waits in a queue of [`STABLE_QUEUE`] or more.
+    fn queue_low(&self) -> bool {
+        self.arrivals
+            .values()
+            .all(|stream| stream.queued < STABLE_QUEUE.as_secs_f64())
     }
 
     /// One RTP packet of a reported stream arrived at `now`: its loss and jitter.
@@ -216,6 +238,18 @@ impl FeedbackCadence {
         }
         if stream.clock_rate == 0 {
             return;
+        }
+        if stream
+            .last_frame
+            .is_none_or(|(_, timestamp)| timestamp != header.timestamp)
+        {
+            let (origin_at, origin_timestamp) =
+                *stream.origin.get_or_insert((now, header.timestamp));
+            let transit = now.saturating_duration_since(origin_at).as_secs_f64()
+                - f64::from(header.timestamp.wrapping_sub(origin_timestamp) as i32)
+                    / f64::from(stream.clock_rate);
+            stream.lowest_transit = stream.lowest_transit.min(transit);
+            stream.queued = transit - stream.lowest_transit;
         }
         match stream.last_frame {
             Some((_, timestamp)) if timestamp == header.timestamp => {}
@@ -324,7 +358,7 @@ impl FeedbackCadence {
     pub(crate) fn reported(&mut self, now: Instant) {
         self.last_feedback = Some(now);
         if self.stability_stretch {
-            if self.lost_since_report || !self.jitter_low() {
+            if self.lost_since_report || !self.jitter_low() || !self.queue_low() {
                 self.stable_reports = 0;
             } else {
                 self.stable_reports = self.stable_reports.saturating_add(1);
@@ -405,6 +439,18 @@ impl FeedbackCadence {
         } else {
             interval
         }
+    }
+
+    /// With the stability stretch, the latest instant the next report may wait to as of `now`:
+    /// the last report and the interval as of `now`. A report scheduled with a stretched
+    /// interval is due sooner once the path stops reading stable ("When the channel is
+    /// unstable ... backchannel feedback may be more frequent"): the generators pull their
+    /// deadline back to this on each packet. `None` without the stretch or before a report.
+    pub(crate) fn stretched_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.stability_stretch {
+            return None;
+        }
+        Some(self.last_feedback? + self.interval(now))
     }
 
     /// The interval the form gives, as of `now`.
@@ -883,7 +929,8 @@ mod tests {
             received_media(Duration::from_millis(100), true).with_stability_stretch(true);
         plain.bind_remote(&video_stream());
         stretched.bind_remote(&video_stream());
-        let jittery = |frame: u32| Duration::from_millis(if frame % 2 == 0 { 0 } else { 30 });
+        let jittery =
+            |frame: u32| Duration::from_millis(if frame.is_multiple_of(2) { 0 } else { 30 });
         let now = frames(
             &mut [&mut plain, &mut stretched],
             epoch,
@@ -896,6 +943,32 @@ mod tests {
             !stretched.jitter_low(),
             "the precondition: the jitter is high"
         );
+        assert_eq!(stretched.interval(now), plain.interval(now));
+    }
+
+    /// "When the channel is unstable or has not yet reached equilibrium after a change": a queue
+    /// that builds by a millisecond a frame has little jitter (the precondition: under
+    /// `STABLE_JITTER`), but it is no equilibrium: once the frame starts wait more than
+    /// `STABLE_QUEUE` above the lowest transit seen, the interval is the form's.
+    #[test]
+    fn with_the_stability_stretch_a_building_queue_keeps_the_forms_interval() {
+        let epoch = Instant::now();
+        let mut plain = received_media(Duration::from_millis(100), true);
+        let mut stretched =
+            received_media(Duration::from_millis(100), true).with_stability_stretch(true);
+        plain.bind_remote(&video_stream());
+        stretched.bind_remote(&video_stream());
+        let building = |frame: u32| Duration::from_millis(u64::from(frame));
+        let now = frames(
+            &mut [&mut plain, &mut stretched],
+            epoch,
+            0,
+            90,
+            building,
+            None,
+        );
+        assert!(stretched.jitter_low(), "the precondition: little jitter");
+        assert!(!stretched.queue_low(), "the precondition: a queue of 89 ms");
         assert_eq!(stretched.interval(now), plain.interval(now));
     }
 }

@@ -492,6 +492,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Audio redundancy is taken out of the target the application encodes at**
+  (`conf/should-7-congestion-and-fec`; RFC 8854 section 8: "the total amount of data must
+  remain within any bandwidth limits indicated by congestion control"). The RED interceptor
+  lowers each `TargetBitrateChanged` on its way to the application (and so
+  `RTCRtpSender::target_bitrates`) by the rate of the redundancy it sent in the last second,
+  to half the target at most. Before, RED (about 62 kbit/s for 20 ms Opus at 60 kbit/s) came on
+  top of the media the target was sized for; with the loss rule on it doubled the audio just
+  as a capacity collapse caused loss, and the video backlog grew in the pacer (capacity
+  instrument run 46273764799). Streams not sent in RED are unchanged.
+- **The stability stretch of the feedback interval snaps back on time and sees a building
+  queue** (opt-in, RFC8836-2-8c): a report scheduled at the stretched interval is brought
+  forward as soon as the path stops reading stable, and frame starts waiting 20 ms or more
+  above the lowest transit seen (`STABLE_FEEDBACK_QUEUE`) are not an equilibrium. Before, the
+  1000 ms queue cell of the capacity instrument lost audio for over a second in 64 % of calls
+  with the stretch on, against 29 % without (run 46273767959).
 - **FlexFEC probe fill no longer under-fills probe clusters** (RFC 8854 section 8: FEC as the
   additional data of a probe; audit row RFC8854-8-3). With an RFC 8627 FlexFEC encoder and its
   probe fill on (`FlexFecSendBuilder::with_probe_fill`, the default; the default chain has no

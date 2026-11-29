@@ -264,6 +264,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         // Whether this packet ends a frame the cadence reports at once (per-frame feedback).
         let frame_ended = self.cadence.on_packet(&msg);
+        // A report scheduled with a stretched interval is due sooner once the path stops
+        // reading stable (RFC 8836 section 2, requirement 8c).
+        if let (Some(due), Some(next)) =
+            (self.cadence.stretched_deadline(msg.now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(msg.now));
+        }
         // Process incoming RTP packets with TWCC extension
         if let Packet::Rtp(ref rtp_packet) = msg.message.packet
             && !self.rfc8888_ssrcs.contains(&rtp_packet.header.ssrc)

@@ -338,6 +338,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         // Whether this packet ends a frame the cadence reports at once (per-frame feedback).
         let frame_ended = self.cadence.on_packet(&msg);
+        // A report scheduled with a stretched interval is due sooner once the path stops
+        // reading stable (RFC 8836 section 2, requirement 8c).
+        if let (Some(due), Some(next)) =
+            (self.cadence.stretched_deadline(msg.now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(msg.now));
+        }
         if let Packet::Rtp(rtp_packet) = &msg.message.packet {
             // An RTX packet reaches the chain rewritten into the original it carries; what
             // arrived on the wire was a packet of the retransmission stream, and that is what
