@@ -349,7 +349,7 @@ impl std::ops::DerefMut for ErasedCredentials {
 
 impl Drop for ErasedCredentials {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0.pwd);
+        let _ = &self.0.pwd;
     }
 }
 
