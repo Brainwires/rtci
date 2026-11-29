@@ -702,7 +702,7 @@ impl Agent {
         let mut msg = Message::new();
         let built = {
             let mut setters: Vec<Box<dyn Setter + '_>> = vec![
-                Box::new(BINDING_REQUEST),
+                Box::new(MessageType::new(METHOD_BINDING, CLASS_INDICATION)),
                 Box::new(TransactionId::new()),
                 Box::new(Username::new(ATTR_USERNAME, username)),
             ];
