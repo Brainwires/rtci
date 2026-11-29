@@ -72,7 +72,7 @@ impl Default for ReceiveConfig {
             min_freeze_samples: 1,
             retransmission_lateness: Some(Duration::from_millis(50)),
             repair_window_rtts: Some(5.0),
-            nack_horizon: true,
+            nack_horizon: false,
         }
     }
 }
