@@ -307,7 +307,7 @@ impl FecRate {
         let wanted = self.wanted_packets();
         if wanted == 0 {
             0.0
-        } else if self.fixed_shape {
+        } else if self.fixed_shape && false {
             f64::from(self.configured) / f64::from(self.media_packets)
         } else {
             f64::from(wanted) / f64::from(self.media_packets)
