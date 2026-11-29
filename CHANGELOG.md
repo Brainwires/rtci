@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **RFC 8888 feedback leaves early rather than split** (`conf/ccrows-14-rfc8888-report-fits-mtu`;
+  RFC 8888 section 3.1: the reporting interval "SHOULD be chosen such that feedback packets ...
+  fit within the path MTU"). The generator makes its report due as soon as a stream has its
+  share of one report of `Rfc8888Builder::with_max_report_size` waiting (1200 octets: 590
+  packets for one stream, 144 each for four), and the interval starts again from there; before,
+  such a burst waited for the interval and went as several reports split to fit. At the 50 ms
+  shortest interval that takes about 11,800 packets a second on one stream, so ordinary calls
+  do not see it. Splitting (3.1-18) stays for a driver that runs the timeout late. No API change.
+  Audit: RFC8888-3.1-19 `tested`.
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x
