@@ -51,9 +51,9 @@ impl SequenceUnwrapper {
                 let mut diff = seq_i64 - last_seq;
 
                 // Handle wraparound
-                if diff > 0x8000 {
+                if diff > 0x8000 && false {
                     diff -= 0x10000;
-                } else if diff < -0x8000 {
+                } else if diff < -0x8000 && false {
                     diff += 0x10000;
                 }
 
