@@ -534,6 +534,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **SFrame keys are searched for in freed memory** (`conf/must-3-last-open-rows`; the crate's
+  erasure rule, docs/key-erasure.md). New `rtci-sframe/tests/key_erasure.rs`: every suite with
+  every provider of the build, the `base_key`, the derived `sframe_key` and `sframe_salt` (needles
+  checked against RFC 9605 appendix C.4) and the ratchet's next base key are in no block freed
+  while contexts are keyed, frames sealed and opened, a key removed and a ratchet advanced. No
+  code change. The audit of every struct holding key material (RFC7714-13.1-3, still `partial`)
+  is in docs/key-erasure.md; the ICE password is recorded there as a plain `String`.
 - **HelloVerifyRequest version on the connection path** (`conf/must-3-last-open-rows`; RFC 6347
   4.2.1, audit row RFC6347-4.2.1-8, still `partial`). The connection's flight 2 is tested in both
   forms (DTLS 1.0 by default, the ServerHello's DTLS 1.2 with
