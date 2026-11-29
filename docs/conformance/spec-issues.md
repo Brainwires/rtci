@@ -117,6 +117,13 @@ asks for the outcome the reading gives).
 - RFC 5124 3.3.1 and RFC 8858 5.2 against RFC 9429 5.1.2 and 5.8.3 (`rfc5124.md`:35,
   `rfc8858.md`:37): RFC 9429 states its own rule for a JSEP endpoint on purpose; `RULES.md`
   makes the JSEP rule govern. Not a defect.
+- RFC 8854 section 8 (probe with FEC data, SHOULD) against RFC 5109 section 14.2 ("the FEC MUST
+  NOT be sent by itself for this stream", FEC in RED): a probe has no media for RED's FEC to ride
+  with, so an endpoint whose ULPFEC goes as a redundant block of the next media packet cannot
+  probe with it. Both can be met by the choice of carriage (RFC 8854 5.1 recommends FlexFEC for
+  video; ULPFEC on its own stream, or libwebrtc's RED packets of their own, can probe with FEC),
+  and within that carriage the MUST governs: the engine pads there (`conf/should-8`,
+  RFC8854-8-3). Not a defect.
 - RFC 7941 section 6 against W3C webrtc-extensions 10.2 (`rfc7941.md`, gap 4): both can be met;
   decided `setting`.
 - Verified errata the audit already reads with: RFC 8489 6268, 6290; RFC 8851 7132 (the rid

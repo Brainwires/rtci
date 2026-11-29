@@ -54,6 +54,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `false` in the `Chrome` profile, libwebrtc paces no audio). Tests: `tests/pacing.rs`
   (`an_audio_stream_above_its_share_is_held_to_it_and_the_others_get_theirs`,
   `ordinary_audio_within_its_share_is_not_delayed`).
+- **The ULPFEC and FlexFEC draft-03 encoders fill bandwidth probe clusters with FEC**
+  (`conf/should-8-pacer-audio-and-fec-probe`; RFC 8854 section 8: "when probing bandwidth, i.e.,
+  speculatively sending extra data to determine if additional link capacity exists, FEC data
+  SHOULD be used as the additional data"; audit row RFC8854-8-3, `partial` -> `tested`). Only
+  the RFC 8627 FlexFEC encoder filled clusters; with ULPFEC or FlexFEC draft-03 the NACK
+  responder padded them. Now both fill a cluster the way the RFC 8627 encoder does (the media
+  the pacer holds first, then FEC over the newest base-layer packets of the stream that sent
+  last, the responder padding only what the FEC leaves, a stream without RTX filled whole, a
+  pacer-less cluster marked): draft-03 on its repair stream; ULPFEC on a FEC stream of its own,
+  or in RED as packets of their own (`RedPlacement::OwnPacket`) in the media stream's next
+  sequence numbers, between frames only. ULPFEC as a redundant block of the next media packet
+  (`RedPlacement::WithNextMedia`) still pads: RFC 5109 section 14.2, "the FEC MUST NOT be sent
+  by itself for this stream" (`docs/conformance/spec-issues.md`, considered and left out). An encoder that protects no stream no longer
+  reports a cluster it did not fill (an idle RFC 8627 encoder beside a ULPFEC encoder made the
+  responder pad a cluster the ULPFEC filled). **Behaviour change** (probing): a chain with
+  `video_red_ulpfec` outside the `Chrome` profile, or a draft-03 encoder, now probes with FEC.
+  New, additive: `UlpfecSendBuilder::with_probe_fill`, `FlexFec03SendBuilder::with_probe_fill`
+  (default `true`), `DefaultInterceptorOptions::fec_probe_fill` (governed row `fec.probe-fill`:
+  `false` in the `Chrome` profile, whose probes are RTX padding as libwebrtc's). Tests:
+  `rtci-interceptor/tests/fec_probe_fill.rs`.
 - **Stronger FEC waits until the source rate has been reduced**
   (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
   FEC protection MAY be applied only after the source rate has been reduced"; audit row
