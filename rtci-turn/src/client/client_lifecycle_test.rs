@@ -718,13 +718,17 @@ fn test_an_unusable_allocate_success_is_reported_and_the_allocation_deleted() ->
 }
 
 /// RFC 8656 §7.4: an error response fails the Allocate, and the application learns which
-/// error. Whatever the code, known or not, the client sends nothing more to the server by
-/// itself (RFC 8489 §6.3.4: an unknown code is handled by its class).
+/// error. An unknown code is handled by its class (RFC 8489 §6.3.4). After a 4xx, or a 508
+/// (RFC 8656 §7.4: the operation has failed, no Allocate for a minute), the error is
+/// reported at once and the client sends nothing more to the server by itself. After any
+/// other 5xx the request is resent, four times, each under a new transaction id (RFC 8489
+/// §6.3.4: "MAY resend ... SHOULD be limited to 4"), and the error is reported after the
+/// last; then nothing more is sent either.
 #[test]
 fn test_an_allocate_error_carries_its_code_and_is_not_retried() -> Result<()> {
-    // After authenticating: 400, a second 401, 403, 440, 441, 442, 486, 508, and codes no
-    // RFC defines, one in the 4xx class and one in the 5xx.
-    for code in [400u16, 401, 403, 440, 441, 442, 486, 508, 499, 599] {
+    // After authenticating: 400, a second 401, 403, 440, 441, 442, 486, 508, 500, and codes
+    // no RFC defines, one in the 4xx class and one in the 5xx.
+    for code in [400u16, 401, 403, 440, 441, 442, 486, 508, 499, 500, 599] {
         let now = Instant::now();
         let server = TestServer::new()?;
         let mut client = new_client(TransportProtocol::UDP)?;
@@ -759,6 +763,40 @@ fn test_an_allocate_error_carries_its_code_and_is_not_retried() -> Result<()> {
             })],
             key,
         )?;
+        let resent = (500..=599).contains(&code) && code != 508;
+        let mut ids = std::collections::HashSet::from([allocate.transaction_id]);
+        if resent {
+            for resend in 1..=4 {
+                assert!(
+                    client.poll_event().is_none(),
+                    "{code}: no event while resends are left (resend {resend})"
+                );
+                let due = client
+                    .poll_timeout()
+                    .unwrap_or_else(|| panic!("{code}: a resend is scheduled"));
+                client.handle_timeout(due)?;
+                let requests = server.requests(&mut client);
+                assert_eq!(requests.len(), 1, "{code}: resend {resend}: {requests:?}");
+                let last = requests.into_iter().next().unwrap();
+                assert_eq!(last.typ.method, METHOD_ALLOCATE);
+                assert!(
+                    ids.insert(last.transaction_id),
+                    "{code}: a new transaction id"
+                );
+                server.answer(
+                    &mut client,
+                    due,
+                    &last,
+                    CLASS_ERROR_RESPONSE,
+                    vec![Box::new(ErrorCodeAttribute {
+                        code: ErrorCode(code),
+                        reason: b"no".to_vec(),
+                    })],
+                    key,
+                )?;
+            }
+        }
+        assert_eq!(ids.len(), if resent { 5 } else { 1 }, "{code}");
         match client.poll_event() {
             Some(Event::AllocateError(id, RequestError::Rejected(response))) => {
                 assert_eq!(id, tid, "{code}");
