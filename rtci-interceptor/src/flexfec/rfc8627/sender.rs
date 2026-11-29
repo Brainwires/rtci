@@ -243,9 +243,10 @@ impl FlexFecSendBuilder {
     /// "when probing bandwidth, i.e., speculatively sending extra data to determine if
     /// additional link capacity exists, FEC data SHOULD be used as the additional data"; the
     /// default). When the pacer sends a cluster (its [`ProbeFill`](crate::ProbeFill) says how
-    /// much the media it holds leaves to fill), the encoder sends that much in repair packets
-    /// over the newest source packets (at most 16, within the repair window) of the stream that
-    /// sent last, and the NACK responder pads none of it. These repair packets are not taken
+    /// much the media it holds leaves to fill), the encoder sends up to that much in repair
+    /// packets over the newest source packets (at most 16, within the repair window; one repair
+    /// packet each at most) of the stream that sent last, and the NACK responder pads only what
+    /// they leave unfilled. These repair packets are not taken
     /// out of the target the application encodes at: a cluster is sent above it. Off, the NACK
     /// responder fills clusters with padding on the RTX stream.
     pub fn with_probe_fill(mut self, probe_fill: bool) -> Self {
@@ -537,14 +538,18 @@ impl FlexFecSendInterceptor {
     /// packets as the octets ask for (at most one per source packet). The run is what is still
     /// inside the repair window (section 1.1.8). Not counted in the FEC bit rate taken out of
     /// the media target: a cluster is sent above the target.
-    fn fill_probe(&mut self, now: Instant, transport: TransportContext, octets: usize) {
+    ///
+    /// Returns the octets of the repair packets made: fewer than asked for when the run is
+    /// short (a layered stream's newest base-layer frame), and the NACK responder pads the rest
+    /// ([`FecProbeFilled`](crate::cc::probe::FecProbeFilled)).
+    fn fill_probe(&mut self, now: Instant, transport: TransportContext, octets: usize) -> usize {
         let Some((&ssrc, stream)) = self
             .streams
             .iter_mut()
             .filter(|(_, stream)| !stream.recent.is_empty())
             .max_by_key(|(_, stream)| stream.recent.back().map(|(at, _)| *at))
         else {
-            return;
+            return 0;
         };
         let window = stream.repair_window;
         while stream
@@ -555,10 +560,10 @@ impl FlexFecSendInterceptor {
             stream.recent.pop_front();
         }
         if stream.recent.is_empty() || octets == 0 {
-            return;
+            return 0;
         }
         let Some(repair) = self.repair_streams.get_mut(&stream.repair_ssrc) else {
-            return;
+            return 0;
         };
         let sources: Vec<rtp::Packet> = stream
             .recent
@@ -583,7 +588,9 @@ impl FlexFecSendInterceptor {
             &sources,
             timestamp,
         );
+        let mut filled = 0;
         for packet in packets {
+            filled += packet.marshal_size();
             let fec_bytes = packet.payload.len();
             self.write_queue.push_back(TaggedPacket {
                 now,
@@ -592,6 +599,7 @@ impl FlexFecSendInterceptor {
                     .with(crate::FecSent::one(ssrc, fec_bytes)),
             });
         }
+        filled
     }
 
     /// Protect the source packets that left since the last call.
@@ -627,8 +635,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
         self.rate
             .on_read(&mut msg, |ssrc| streams.contains_key(&ssrc));
         // A probe cluster the pacer sends (RFC 8854 section 8): what its media leaves to fill
-        // is filled with repair packets. Without a pacer (no `ProbeFill`) the NACK responder
-        // pads the cluster as before.
+        // is filled with repair packets, and what they cannot fill the NACK responder pads.
+        // Without a pacer (no `ProbeFill`) the NACK responder pads the cluster as before.
         if self.probe_fill
             && let Some(request) = msg.message.custom::<crate::ProbeRequest>().copied()
             && let Some(fill) = msg
@@ -638,7 +646,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
                 .map(|fill| fill.octets.min(request.octets))
         {
             self.protect_wire_images();
-            self.fill_probe(msg.now, msg.transport, fill);
+            let filled = self.fill_probe(msg.now, msg.transport, fill);
+            // After the repair packets, wire-ward: the NACK responder pads what they left.
+            self.write_queue.push_back(
+                crate::cc::probe::FecProbeFilled {
+                    cluster: request.cluster,
+                    octets: filled,
+                }
+                .into_packet(msg.now, msg.transport),
+            );
         }
         if self.retransmissions
             && let Packet::Rtcp(rtcp_packets) = &msg.message.packet

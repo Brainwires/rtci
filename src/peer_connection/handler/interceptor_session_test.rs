@@ -537,6 +537,137 @@ fn a_collision_with_a_sender_ssrc_reaches_the_application() {
     assert_eq!(vec![LOCAL_SSRC], collisions);
 }
 
+/// Every `PacerPriorities` written, in order.
+type CapturedWeights = std::sync::Arc<std::sync::Mutex<Vec<Vec<(u32, f64)>>>>;
+
+/// Application-most in the chain: records the weights of every `PacerPriorities` written.
+struct PriorityCapture {
+    weights: CapturedWeights,
+    reads: std::collections::VecDeque<interceptor::TaggedPacket>,
+    writes: std::collections::VecDeque<interceptor::TaggedPacket>,
+}
+
+impl sansio::Protocol<interceptor::TaggedPacket, interceptor::TaggedPacket, ()>
+    for PriorityCapture
+{
+    type Rout = interceptor::TaggedPacket;
+    type Wout = interceptor::TaggedPacket;
+    type Eout = ();
+    type Error = shared::error::Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: interceptor::TaggedPacket) -> shared::error::Result<()> {
+        self.reads.push_back(msg);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<interceptor::TaggedPacket> {
+        self.reads.pop_front()
+    }
+    fn handle_write(&mut self, msg: interceptor::TaggedPacket) -> shared::error::Result<()> {
+        if let Some(priorities) = msg.message.custom::<interceptor::PacerPriorities>() {
+            self.weights
+                .lock()
+                .unwrap()
+                .push(priorities.weights.clone());
+        }
+        self.writes.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<interceptor::TaggedPacket> {
+        self.writes.pop_front()
+    }
+}
+
+impl interceptor::Interceptor for PriorityCapture {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
+/// RFC 8835 section 4.1 (the pacer's share by priority, pacer-5): the pacer weighs streams by
+/// media SSRC, so when a collision moves a high-priority encoding to a new SSRC (RFC 3550 8.2)
+/// the pacer is given the new SSRC with the encoding's weight (8), not left weighing it as an
+/// unnamed stream (2).
+#[test]
+fn a_collision_gives_the_pacer_the_new_ssrc_with_the_encodings_priority() {
+    use crate::peer_connection::priority::{RTCPriorityType, pacer_priorities};
+    let (media_engine, registry) = defaults();
+    let weights = CapturedWeights::default();
+    let mut chain = registry
+        .with(
+            interceptor::Slot::from(20_000),
+            PriorityCapture {
+                weights: weights.clone(),
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+        )
+        .build();
+    chain.bind_local_stream(&StreamInfo {
+        ssrc: LOCAL_SSRC,
+        clock_rate: 90_000,
+        mime_type: "video/VP8".to_owned(),
+        payload_type: PT,
+        ..Default::default()
+    });
+    let mut local = track("local", coding(LOCAL_SSRC, None), vp8().rtp_codec);
+    let mut codings = local.codings().to_vec();
+    codings[0].priority = RTCPriorityType::High;
+    local.set_codings(codings);
+    let mut transceivers = vec![RTCRtpTransceiverInternal::new(
+        RtpCodecKind::Video,
+        Some(local),
+        RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Sendonly,
+            streams: vec![],
+            send_encodings: vec![],
+        },
+    )];
+    assert_eq!(
+        vec![(LOCAL_SSRC, 8.0)],
+        pacer_priorities(&transceivers),
+        "precondition: a high-priority encoding on LOCAL_SSRC"
+    );
+    let mut stats = RTCStatsAccumulator::new();
+    let mut ctx = InterceptorHandlerContext::default();
+    {
+        let mut handler = InterceptorHandler::new(
+            &mut ctx,
+            &mut transceivers,
+            &media_engine,
+            &mut chain,
+            &mut stats,
+            None,
+        );
+        let base = Instant::now();
+        handler.handle_event(handshake_complete(base)).unwrap();
+        handler.join_rtcp_session(base, 0, 0).unwrap();
+        handler
+            .handle_read(rtp(base, LOCAL_SSRC, PT, 1, &[1, 2]))
+            .unwrap();
+        while handler.poll_read().is_some() {}
+        while handler.poll_write().is_some() {}
+        let collided = std::iter::from_fn(|| handler.poll_event()).any(|event| {
+            matches!(
+                event.event,
+                RTCEventInternal::RTCPeerConnectionEvent(RTCPeerConnectionEvent::OnSsrcCollision(
+                    LOCAL_SSRC
+                ))
+            )
+        });
+        assert!(collided, "precondition: the collision was handled");
+    }
+    let moved = pacer_priorities(&transceivers);
+    assert_eq!(1, moved.len());
+    assert_ne!(LOCAL_SSRC, moved[0].0, "precondition: the sender moved");
+    assert_eq!(
+        weights.lock().unwrap().last(),
+        Some(&moved),
+        "the pacer has the new SSRC at the encoding's weight"
+    );
+}
+
 /// RFC 3711 section 3.4: the RTCP session is told what SRTCP adds to each packet, from the
 /// profile DTLS negotiated: 4 octets of E flag and index and the 80-bit HMAC tag (for the
 /// `_32` profiles too: SRTCP always takes 80 bits), or the 16-octet GCM tag; nothing without
