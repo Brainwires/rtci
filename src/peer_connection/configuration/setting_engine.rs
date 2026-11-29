@@ -4011,9 +4011,11 @@ impl SettingEngineBuilder {
     /// reports is 0.5% or more (smoothed), back to the codec under half of it (RFC 8854
     /// section 5: FEC "should only be activated if network conditions warrant it"; section 7:
     /// "Use of these formats when sending ... is RECOMMENDED";
-    /// `RedAudioBuilder::with_redundancy_on_loss`). Off by default: RED about doubles the audio
-    /// rate, and RFC 8854 section 8 warns that under congestion loss the redundant data "may
-    /// actually make the situation worse".
+    /// `RedAudioBuilder::with_redundancy_on_loss`). Off by default, on in the `StrictRfc`
+    /// profile: RED about doubles the audio rate, and RFC 8854 section 8 warns that under
+    /// congestion loss the redundant data "may actually make the situation worse", which the
+    /// capacity instrument measured (audit row RFC8854-7-3: freezes over 2 s in 0 % -> 30 % of
+    /// calls through a capacity collapse).
     pub fn with_audio_redundancy_on_loss(mut self, on_loss: bool) -> Self {
         self.0.audio_redundancy_on_loss = on_loss;
         self

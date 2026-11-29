@@ -21,7 +21,7 @@ t() {
 }
 t -p rtci-video --features engine --test receive_rtc2rtc the_receive_pipelines_key_frame_request_reaches_the_sender_as_a_pli
 t -p rtci --test encoded_frame_metadata_rtc2rtc a_key_frame_request_reaches_the_sender_as_a_fir_and_an_event
-t -p rtci-interceptor --lib -- each_codepoints_queue_is_read_on_its_own flows_of_one_codepoint_share_one_delay_signal with_the_stability_stretch the_redundancy_sent_is_taken_out_of_the_target
+t -p rtci-interceptor --lib -- each_codepoints_queue_is_read_on_its_own flows_of_one_codepoint_share_one_delay_signal with_the_stability_stretch the_redundancy_sent_is_taken_out_of_the_target red_on_loss_waits_for_room the_interval_follows_the_media_rate_down_and_up
 t -p rtci-interceptor --test congestion_feedback_cadence with_the_stability_stretch_a_report_comes_sooner_once_a_packet_is_missing
 t -p rtci-interceptor --test congestion_control_limits the_flows_codepoints_reach_the_estimator
 t -p rtci --test jsep_negotiated_session the_congestion_controller_is_told_each_streams_codepoint

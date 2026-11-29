@@ -971,4 +971,37 @@ mod tests {
         assert!(!stretched.queue_low(), "the precondition: a queue of 89 ms");
         assert_eq!(stretched.interval(now), plain.interval(now));
     }
+
+    /// RFC 8836 section 2, requirement 8c: "Backchannel data should be minimized to avoid
+    /// taking too much reverse-channel bandwidth". The default cadence keeps the feedback in 5 %
+    /// of the media received: on one call whose media goes from 2 Mbit/s to 32 kbit/s and up to
+    /// 400 kbit/s, the interval goes from its 50 ms floor to its 250 ms ceiling and back down
+    /// between them (96 octets in 5 % of 400 kbit/s: 38 ms, held at 50); each time the feedback
+    /// is at most 5 % of the media, or the ceiling's one report.
+    #[test]
+    fn the_interval_follows_the_media_rate_down_and_up_on_one_call() {
+        let mut cadence = received_media(Duration::from_millis(100), true);
+        let epoch = Instant::now();
+        let mut at = Duration::ZERO;
+        let mut run = |cadence: &mut FeedbackCadence, bits_per_second: f64| {
+            let octets = 500usize;
+            let spacing = Duration::from_secs_f64(octets as f64 * 8.0 / bits_per_second);
+            let end = at + Duration::from_secs(3);
+            while at < end {
+                cadence.on_packet(&media(epoch + at, octets));
+                at += spacing;
+            }
+            epoch + at
+        };
+        let now = run(&mut cadence, 2_000_000.0);
+        assert_eq!(cadence.interval(now), MIN_ADAPTIVE_INTERVAL, "2 Mbit/s");
+        let now = run(&mut cadence, 32_000.0);
+        assert_eq!(cadence.interval(now), MAX_ADAPTIVE_INTERVAL, "32 kbit/s");
+        let now = run(&mut cadence, 400_000.0);
+        let interval = cadence.interval(now);
+        assert!(
+            interval < MAX_ADAPTIVE_INTERVAL.mul_f64(0.3),
+            "400 kbit/s: {interval:?}"
+        );
+    }
 }
