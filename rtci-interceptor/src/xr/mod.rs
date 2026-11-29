@@ -561,7 +561,7 @@ impl XrReportInterceptor {
         let round_trip = self.round_trip;
         let gmin = self.gmin;
         let max_block_size = self.max_block_size;
-        let call_quality = self.handle.call_quality(ssrc).unwrap_or_default();
+        let call_quality = CallQuality::default();
         // RFC 3611 section 7: every per-packet block within a limit, the stream's own
         // (section 5.1) when it is smaller.
         let limit = |signalled: Option<usize>| -> usize {
