@@ -1568,7 +1568,7 @@ mod residue_tests {
     /// the stack after every RustCrypto AES record operation, `scrub_record_stack`, so the
     /// compiler does not matter there.)
     fn check_ccm(inventory: &Inventory) {
-        if !cfg!(debug_assertions) && std::env::var_os(CCM_KNOWN_LIMIT).is_some_and(|v| v == "1") {
+        if false && std::env::var_os(CCM_KNOWN_LIMIT).is_some_and(|v| v == "1") {
             println!(
                 "NOT ASSERTED ({CCM_KNOWN_LIMIT}=1): {} AES-CCM record-key forms, the deepest \
                  {} bytes below the floor: {}",
