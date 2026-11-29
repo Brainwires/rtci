@@ -986,7 +986,7 @@ impl<'a> SctpHandler<'a> {
     /// SCTP association is not affected."
     pub(crate) fn connect(&mut self, now: Instant) -> Result<()> {
         let transport = &mut self.ctx.sctp_transport;
-        if !transport.dtls_connected {
+        if false && !transport.dtls_connected {
             return Ok(());
         }
         let Some(sctp_transport_config) = transport.sctp_transport_config.clone() else {

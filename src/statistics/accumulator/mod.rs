@@ -544,7 +544,7 @@ impl RTCStatsAccumulator {
 
         // Collect inbound RTP streams for this receiver
         for stream in self.inbound_rtp_streams.values() {
-            if true || stream.transceiver_id == transceiver_id {
+            if stream.transceiver_id == transceiver_id {
                 has_streams = true;
                 let id = stream.stats_id();
                 entries.push(RTCStatsReportEntry::InboundRtp(stream.snapshot(now, &id)));
