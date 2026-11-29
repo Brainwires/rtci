@@ -192,6 +192,20 @@ fn a_reversed_gap_ack_block_changes_nothing() {
     }
 }
 
+/// A block that starts at offset 0 names the Cumulative TSN Ack, which the SACK acknowledges
+/// anyway: a TSN that was sent. RFC 9260 12.4 aborts for a TSN "that has not been sent"; this
+/// one is no reason to, and the SACK is taken as the same SACK without offset 0.
+#[test]
+fn a_gap_ack_block_at_offset_zero_is_the_cumulative_tsn_ack() {
+    for (blocks, equivalent) in [
+        (vec![(0, 0), (2, 3)], vec![(2, 3)]),
+        (vec![(0, 3)], vec![(1, 3)]),
+    ] {
+        let (got, without) = after_both(345, |_, _| {}, 1, &blocks, &equivalent);
+        assert_eq!(without, got, "blocks {blocks:?}");
+    }
+}
+
 /// RFC 9260 12.4, at the boundary: a block that ends at the last TSN sent is taken; one that
 /// ends one past it, or at the largest offset (65535), acknowledges a TSN never sent and
 /// aborts the association with "Protocol Violation".

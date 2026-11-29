@@ -4774,6 +4774,12 @@ impl Association {
         for g in &d.gap_ack_blocks {
             for i in g.start..=g.end {
                 let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
+                // Offset 0 is the Cumulative TSN Ack itself, which the SACK has acknowledged
+                // already: a TSN this side sent, so no reason to abort (RFC 9260 12.4 is for
+                // a TSN "that has not been sent"). It was taken for one.
+                if i == 0 {
+                    continue;
+                }
 
                 let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
                 let wire = if newly_acknowledged {
