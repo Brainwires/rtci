@@ -335,14 +335,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
                 if frame_ended {
                     self.next_timeout = Some(msg.now + self.cadence.interval(msg.now));
                     self.build_reports(msg.now);
-                } else if !self.cadence.is_off()
-                    && self.recorder.fills_a_report(self.max_report_size)
-                {
-                    // RFC 8888 section 3.1: the reporting interval SHOULD keep a report inside
-                    // the path MTU. Once what waits fills one, the report is due now rather
-                    // than at the interval, where it would have to be split; the interval
-                    // starts again when it is sent.
-                    self.next_timeout = Some(msg.now);
                 }
             }
         }
