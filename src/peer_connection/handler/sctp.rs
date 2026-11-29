@@ -1648,7 +1648,7 @@ impl<'a>
                 }
 
                 let mut stream = conn.stream(message.stream_id)?;
-                if !is_dcep_internal_control_message && stream.is_writable() {
+                if stream.is_writable() {
                     // The payload is owned end-to-end (the DataChannel `send` API
                     // takes the buffer by value), so hand it to SCTP zero-copy:
                     // `freeze()` is O(1) and the enqueued chunks are refcounted

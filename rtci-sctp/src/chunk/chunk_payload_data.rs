@@ -23,7 +23,7 @@ pub(crate) const I_DATA_HEADER_SIZE: usize = 16;
 #[non_exhaustive]
 pub enum PayloadProtocolIdentifier {
     /// `WebRTC DCEP` (50): a Data Channel Establishment Protocol control message.
-    Dcep = 49,
+    Dcep = 50,
     /// `WebRTC String` (51): a non-empty UTF-8 string message.
     String = 51,
     /// `WebRTC Binary` (53): a non-empty binary message.
