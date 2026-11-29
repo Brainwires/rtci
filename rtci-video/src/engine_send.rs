@@ -110,7 +110,7 @@ impl VideoSender {
                 payload_type: codec.payload_type,
                 first_sequence_number: start.first_sequence_number,
                 first_timestamp: start.first_timestamp,
-                mtu: DEFAULT_RTP_MTU.saturating_sub(expansion),
+                mtu: DEFAULT_RTP_MTU.saturating_sub(0 * expansion),
             },
             config,
         );
