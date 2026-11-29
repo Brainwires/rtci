@@ -6,8 +6,8 @@
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use rtci::interceptor::{
-    FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, Registry, Slot, StreamInfo,
-    TaggedPacket,
+    Attribute, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, Registry, Slot,
+    StreamInfo, TaggedPacket,
 };
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
@@ -1086,6 +1086,79 @@ fn closing_the_sender_mutes_the_receivers_track() -> Result<()> {
     Ok(())
 }
 
+/// How an application reads the XR blocks it receives: inbound RTCP is the interceptors'
+/// and ends at the chain's terminus (`NoopInterceptor`) unless an interceptor marks it
+/// [`Attribute::DeliverToApplication`]; this one marks every compound packet that carries an
+/// XR, which the application then reads as `RTCMessage::RtcpPacket`.
+#[derive(Default)]
+struct DeliverExtendedReports {
+    read_queue: VecDeque<TaggedPacket>,
+    write_queue: VecDeque<TaggedPacket>,
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for DeliverExtendedReports {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Error> {
+        if let Packet::Rtcp(packets) = &msg.message.packet
+            && packets.iter().any(|p| {
+                p.as_any()
+                    .is::<rtci::rtcp::extended_report::ExtendedReport>()
+            })
+        {
+            msg.message.add(Attribute::DeliverToApplication);
+        }
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.read_queue.pop_front()
+    }
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.write_queue.pop_front()
+    }
+}
+
+impl Interceptor for DeliverExtendedReports {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
+/// A peer as [`Peer::new`] (no FEC) whose application reads the XR packets it receives
+/// ([`DeliverExtendedReports`], application-most).
+fn reading_extended_reports(addr: &str) -> Result<Peer> {
+    let mut media_engine = Peer::media_engine(false)?;
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?
+        .with(Slot::Custom(20_000), DeliverExtendedReports::default());
+    Peer::built(
+        addr,
+        media_engine,
+        registry,
+        SettingEngineBuilder::new().build(),
+    )
+}
+
+/// The XR packets a peer read.
+fn extended_reports_read(peer: &Peer) -> usize {
+    peer.read_rtcp
+        .iter()
+        .filter(|p| {
+            p.as_any()
+                .is::<rtci::rtcp::extended_report::ExtendedReport>()
+        })
+        .count()
+}
+
 /// The Loss RLE and VoIP Metrics blocks (RFC 3611 4.1, 4.7) about `ssrc` among the RTCP
 /// packets a peer read.
 fn xr_blocks_about(peer: &Peer, ssrc: u32) -> (usize, usize) {
@@ -1117,7 +1190,9 @@ fn xr_blocks_about(peer: &Peer, ssrc: u32) -> (usize, usize) {
 /// blocks." A sendonly offer whose `a=rtcp-xr` asks for `pkt-loss-rle` and `voip-metrics`
 /// gets both blocks about its stream from the answerer, whose own `a=rtcp-xr` does not ask
 /// for them back; the same offer without them gets neither (section 5.1: no blocks other than
-/// the ones indicated).
+/// the ones indicated). Checked where the answerer's RTCP session hands them to the wire and
+/// where the offerer's application reads them (inbound RTCP reaches the application only
+/// through an interceptor that marks it, `DeliverExtendedReports`).
 #[test]
 fn the_answerer_sends_the_unilateral_xr_blocks_the_offer_asks_for() -> Result<()> {
     fn asking(sdp: &str) -> String {
@@ -1128,15 +1203,16 @@ fn the_answerer_sends_the_unilateral_xr_blocks_the_offer_asks_for() -> Result<()
             "a=rtcp-xr:rcvr-rtt=all pkt-loss-rle voip-metrics\r\n",
         )
     }
+    // The offerer's application reads the XR it receives (see `DeliverExtendedReports`).
     let offerers = || -> Result<[Peer; 2]> {
         Ok([
-            Peer::new("10.0.0.1:5000", false)?,
+            reading_extended_reports("10.0.0.1:5000")?,
             Peer::new("10.0.0.2:5000", false)?,
         ])
     };
     // The answerer with a tap below its RTCP session: what it sends, before SRTCP.
     let (answerer, tap) = Peer::tapped_with("10.0.0.2:5000", |_| {})?;
-    let peers = [Peer::new("10.0.0.1:5000", false)?, answerer];
+    let peers = [reading_extended_reports("10.0.0.1:5000")?, answerer];
 
     let (mut world, sender) = World::connected_peers_edited(peers, None, asking, false)?;
     let answer = world.peers[1]
@@ -1208,16 +1284,18 @@ fn the_answerer_sends_the_unilateral_xr_blocks_the_offer_asks_for() -> Result<()
         sent.0,
         sent.1
     );
-    // 3. Delivery: the offerer reads them.
+    // 3. Delivery: the offerer's application reads them.
     let (loss, voip) = xr_blocks_about(&world.peers[0], ssrc);
     assert!(loss > 0 && voip > 0, "Loss RLE {loss}, VoIP Metrics {voip}");
 
     let (mut world, sender) = World::connected_peers(offerers()?)?;
     let (ssrc, _, _) = world.sender_stream(sender);
     world.send_media(sender, FIRST_SEQ, 150)?;
+    // Precondition: the sender's application does read the receiver's XR (its receiver
+    // reference times, `rcvr-rtt=all`), so the absence below is the blocks', not the reader's.
     assert!(
-        !world.peers[0].read_rtcp.is_empty(),
-        "the sender reads the receiver's RTCP"
+        extended_reports_read(&world.peers[0]) > 0,
+        "the sender reads the receiver's XR"
     );
     assert_eq!(
         (0, 0),
