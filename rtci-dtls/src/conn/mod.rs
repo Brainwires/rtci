@@ -1826,7 +1826,15 @@ impl DTLSConn {
 
         // Validate epoch
         let epoch = self.state.remote_epoch;
-        if h.epoch > epoch {
+        // MUTATION (dtls-38-no-ccs): a next-epoch record is read once the keys exist, without
+        // the ChangeCipherSpec.
+        if h.epoch > epoch
+            && !self
+                .state
+                .cipher_suite
+                .as_ref()
+                .is_some_and(|cipher_suite| cipher_suite.is_initialized())
+        {
             if h.epoch > epoch + 1 {
                 debug!(
                     "{}: discarded future packet (epoch: {}, seq: {})",
