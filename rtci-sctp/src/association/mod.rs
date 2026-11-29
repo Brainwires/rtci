@@ -6220,7 +6220,7 @@ impl Association {
         };
         let rank = match reliability {
             MessageReliability::Priority { priority } => Some(priority),
-            _ => None,
+            _ => Some(0),
         };
         let mut candidates: Vec<_> = self
             .pending_queue
