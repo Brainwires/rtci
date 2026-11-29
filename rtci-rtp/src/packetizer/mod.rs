@@ -223,6 +223,7 @@ impl Packetizer for PacketizerImpl {
         let mut packets = Vec::with_capacity(payloads_len);
         // A sample-based payload split over several packets: each packet's timestamp is that
         // of its first sample (RFC 3551 section 4.3).
+        self.timestamp = self.timestamp.wrapping_add(samples);
         let mut timestamp = self.timestamp;
         for (i, payload) in payloads.into_iter().enumerate() {
             let marker = match marker_rule {
@@ -250,7 +251,6 @@ impl Packetizer for PacketizerImpl {
             }
         }
 
-        self.timestamp = self.timestamp.wrapping_add(samples);
 
         if payloads_len != 0 && self.abs_send_time_ext_id != 0 {
             let send_time = AbsSendTimeExtension::new(self.time_baseline.ntp(now));
