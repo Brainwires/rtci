@@ -232,6 +232,7 @@ pub(crate) mod adaptive_jitter_buffer;
 pub(crate) mod audio_red;
 pub(crate) mod cc;
 pub(crate) mod circuit_breaker;
+pub(crate) mod fec_layer;
 pub(crate) mod fec_sent;
 pub(crate) mod fec_session;
 pub(crate) mod first_transmission;
@@ -266,10 +267,12 @@ pub use adaptive_jitter_buffer::{
 };
 pub use audio_red::{
     AudioRedundancy, RED_AUDIO_DEFAULT_MAX_PAYLOAD_SIZE, RED_AUDIO_DEFAULT_REDUNDANCY,
-    RedAudioBuilder, RedAudioInterceptor,
+    RED_AUDIO_LOSS_ON, RedAudioBuilder, RedAudioInterceptor, RedundantEncoding,
 };
 pub use cc::estimator::{BandwidthEstimator, ConstantBitrate, EstimatorStats};
-pub use cc::fec_rate::{FecRate, MIN_LOSS as FEC_MIN_LOSS};
+pub use cc::fec_rate::{
+    FEC_DEFAULT_LATENCY_BUDGET, FecRate, LossPattern as FecLossPattern, MIN_LOSS as FEC_MIN_LOSS,
+};
 pub use cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
 pub use cc::feedback_cadence::{
     CongestionFeedbackCadence, PER_FRAME_INTERVAL, PER_FRAME_MAX_INTERVAL,

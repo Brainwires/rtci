@@ -96,6 +96,8 @@ pub struct UlpfecSendBuilder {
     initial_fec_sequence_number: Option<u16>,
     filter: StreamFilter,
     zero_mutable_extensions: bool,
+    latency_budget: Option<std::time::Duration>,
+    base_layer_only: bool,
 }
 
 impl UlpfecSendBuilder {
@@ -113,7 +115,27 @@ impl UlpfecSendBuilder {
             initial_fec_sequence_number: None,
             filter: video_streams(),
             zero_mutable_extensions: false,
+            latency_budget: Some(crate::FEC_DEFAULT_LATENCY_BUDGET),
+            base_layer_only: true,
         }
+    }
+
+    /// The application's latency budget (RFC 8854 section 8): while the round trip measured to
+    /// the receiver is within it, a stream that can be repaired by RTX (`nack` and an RTX stream
+    /// negotiated) gets no FEC.
+    /// [`FEC_DEFAULT_LATENCY_BUDGET`](crate::FEC_DEFAULT_LATENCY_BUDGET) by default; `None`
+    /// sends FEC by the loss whatever the round trip (proactive FEC).
+    pub fn with_latency_budget(mut self, latency_budget: Option<std::time::Duration>) -> Self {
+        self.latency_budget = latency_budget;
+        self
+    }
+
+    /// Whether only base-layer frames of a layered codec are protected (RFC 8854 section 8;
+    /// the default): a packet of a temporal layer above the base (VP8, VP9, H.265, AV1) is
+    /// left out of the blocks (it still goes in RED where the stream is carried in RED).
+    pub fn with_base_layer_only(mut self, base_layer_only: bool) -> Self {
+        self.base_layer_only = base_layer_only;
+        self
     }
 
     /// Protect each media packet with the values of its transport-wide sequence number,
@@ -261,7 +283,9 @@ impl UlpfecSendBuilder {
                 self.num_media_packets as u32,
                 self.num_fec_packets as u32,
                 self.adaptive_rate,
-            ),
+            )
+            .with_latency_budget(self.latency_budget),
+            base_layer_only: self.base_layer_only,
             level_lengths,
             flush_on_marker: self.flush_on_marker,
             fec_after_frame: self.fec_after_frame,
@@ -307,6 +331,10 @@ struct ProtectedStream {
     /// The ids of the extensions whose values are zeroed in what is protected
     /// ([`UlpfecSendBuilder::with_mutable_extensions_zeroed`]); empty when off.
     zeroed_extensions: Vec<u8>,
+    /// Whether the stream can be repaired by RTX (`nack` and an RTX stream negotiated).
+    retransmission: bool,
+    /// The temporal layer of its packets.
+    layers: crate::fec_layer::LayerReader,
 }
 
 /// The most media packets remembered between this slot and the wire tap. The pacer between the
@@ -322,6 +350,8 @@ struct InFlight {
     closes: Option<usize>,
     /// Set on the packet behind which the FEC of the blocks closed so far is sent.
     sends: Option<BlockEnd>,
+    /// A packet of a temporal layer above the base, left out of the blocks.
+    enhancement: bool,
 }
 
 /// What was decided about the FEC to send when the media packet it follows passed this slot.
@@ -371,6 +401,8 @@ pub struct UlpfecSendInterceptor {
     num_fec_packets: usize,
     /// The loss-driven amount of FEC.
     rate: FecRate,
+    /// Only base-layer frames are protected.
+    base_layer_only: bool,
     level_lengths: Vec<u16>,
     flush_on_marker: bool,
     /// See [`UlpfecSendBuilder::with_fec_after_frame`].
@@ -519,6 +551,8 @@ impl UlpfecSendInterceptor {
         let timestamp = rtp_packet.header.timestamp;
         let marker = rtp_packet.header.marker;
         stream.last_wire_sequence = sequence_number;
+        // RFC 8854 section 8: a packet of a temporal layer above the base is not protected.
+        let enhancement = self.base_layer_only && stream.layers.is_enhancement(&rtp_packet.payload);
 
         // RED: the media packet becomes the primary block, behind any FEC waiting for a ride.
         if let Carriage::Red {
@@ -544,7 +578,9 @@ impl UlpfecSendInterceptor {
             }
         }
 
-        stream.passing += 1;
+        if !enhancement {
+            stream.passing += 1;
+        }
         let own_packets = matches!(stream.carriage, Carriage::Red { .. })
             && self.placement == RedPlacement::OwnPacket;
         let closes = (stream.passing >= self.num_media_packets || (self.flush_on_marker && marker))
@@ -589,6 +625,7 @@ impl UlpfecSendInterceptor {
             sequence_number,
             closes,
             sends,
+            enhancement,
         });
         self.write_queue.push_back(msg);
     }
@@ -676,7 +713,9 @@ impl UlpfecSendInterceptor {
                     })
             }
         };
-        if let Some(protected) = protected {
+        if let Some(protected) = protected
+            && !arrived.enhancement
+        {
             stream.block.push((sequence_number, protected));
         }
         if let Some(packetizer) = stream.packetizer.as_mut() {
@@ -879,8 +918,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
     }
 
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-        // The amount of FEC for the blocks that close from here on (the loss reported so far).
-        self.num_fec_packets = self.rate.fec_packets() as usize;
         // FEC for what has left goes ahead of what is passing now.
         self.protect_wire_images();
         let Packet::Rtp(rtp_packet) = &mut msg.message.packet else {
@@ -888,10 +925,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
             return Ok(());
         };
         let ssrc = rtp_packet.header.ssrc;
-        if !self.streams.contains_key(&ssrc) {
+        let Some(retransmission) = self.streams.get(&ssrc).map(|stream| stream.retransmission)
+        else {
             self.write_queue.push_back(msg);
             return Ok(());
-        }
+        };
+        // The amount of FEC for the blocks of this stream that close from here on (the loss
+        // reported so far; none while retransmission is preferred, RFC 8854 section 8).
+        self.num_fec_packets = self.rate.fec_packets_with(retransmission) as usize;
         let now = msg.now;
         let transport = msg.transport;
 
@@ -938,7 +979,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
             self.write_queue.push_back(msg);
             return Ok(());
         };
-        stream.block.push((sequence_number, image));
+        // RFC 8854 section 8: a packet of a temporal layer above the base is not protected.
+        if !(self.base_layer_only && stream.layers.is_enhancement(&rtp_packet.payload)) {
+            stream.block.push((sequence_number, image));
+        }
         stream.last_wire_sequence = sequence_number;
         if let Some(packetizer) = stream.packetizer.as_mut() {
             packetizer.on_media(timestamp, now);
@@ -1143,6 +1187,8 @@ impl Interceptor for UlpfecSendInterceptor {
                 } else {
                     vec![]
                 },
+                retransmission: crate::nack::stream_supports_rtx_repair(info),
+                layers: crate::fec_layer::LayerReader::for_mime_type(&info.mime_type),
             },
         );
         if let Some(images) = &self.wire {

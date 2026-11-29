@@ -25,7 +25,9 @@
 //!   it on the read leg, the pacer releases the next packets at its rate and marks them
 //!   ([`ProbePacket`]), and the NACK responder fills the cluster with padding-only packets on
 //!   the RTX stream when the application's own media is not enough: they carry no media, so a
-//!   receiver never has a packet twice.
+//!   receiver never has a packet twice. With an RFC 8627 FlexFEC encoder in the chain the
+//!   encoder fills it with repair packets instead (RFC 8854 section 8: "FEC data SHOULD be used
+//!   as the additional data"; `FlexFecSendBuilder::with_probe_fill`).
 //! - [`probe_estimate`] turns the receiver's reports on a cluster into a bit rate.
 //!
 //! In a chain without a pacer nothing releases a cluster at its rate. The NACK responder's
@@ -159,6 +161,17 @@ impl ProbeRequest {
                 .with(Attribute::Custom(Arc::new(self))),
         }
     }
+}
+
+/// Said by a FEC encoder that fills probe clusters with repair packets of `ssrc`'s stream
+/// (RFC 8854 section 8: "when probing bandwidth ... FEC data SHOULD be used as the additional
+/// data"), on the first packet of the stream it passes: the NACK responder, which the
+/// [`ProbeRequest`] reaches first, then pads no cluster the pacer sends while that stream
+/// sends, and the encoder fills it as the request goes on to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FecProbeFiller {
+    /// The protected stream.
+    pub(crate) ssrc: u32,
 }
 
 /// How much padding a probe cluster needs, from the pacer that sends it.

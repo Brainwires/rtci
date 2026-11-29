@@ -511,6 +511,16 @@ pub struct DefaultInterceptorOptions {
     /// (repair of what FEC cannot rebuild is then by retransmission on the media SSRC). The
     /// default keeps RTX: it is not offered.
     pub video_flexfec: bool,
+    /// The application's latency budget for the FEC encoders of [`Self::video_red_ulpfec`] and
+    /// [`Self::video_flexfec`] (RFC 8854 section 8: retransmission is preferred to FEC "when the
+    /// connection RTT is within the application's latency budget"): while the round trip the
+    /// RTCP session measured to the receiver is within it, a stream that has RTX gets no FEC.
+    /// [`FEC_DEFAULT_LATENCY_BUDGET`](interceptor::FEC_DEFAULT_LATENCY_BUDGET) (150 ms) by
+    /// default; 20 ms in the `Chrome` profile (libwebrtc's hybrid NACK/FEC sends no delta-frame
+    /// FEC under that round trip); `None` is the application paying for proactive FEC: the
+    /// amount follows the reported loss whatever the round trip. See
+    /// `FecRate::with_latency_budget`.
+    pub fec_latency_budget: Option<Duration>,
     /// How the RTP circuit breaker takes s, the packet size of RFC 8083 section 4.3's TCP
     /// throughput equation: by default the mean size of the packets sent over the reporting
     /// intervals the sending rate is measured over;
@@ -652,6 +662,7 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 &self.ulpfec_zero_mutable_extensions,
             )
             .field("video_flexfec", &self.video_flexfec)
+            .field("fec_latency_budget", &self.fec_latency_budget)
             .field(
                 "circuit_breaker_packet_size",
                 &self.circuit_breaker_packet_size,
@@ -727,6 +738,7 @@ impl DefaultInterceptorOptions {
             video_red_ulpfec: false,
             ulpfec_zero_mutable_extensions: false,
             video_flexfec: false,
+            fec_latency_budget: Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
             circuit_breaker_packet_size: interceptor::CircuitBreakerPacketSize::default(),
             circuit_breaker: true,
             circuit_breaker_automatic_restart: true,
@@ -1014,16 +1026,17 @@ pub fn register_default_interceptors_with_options(
     configure_abs_send_time(media_engine)?;
     options.register_audio_extras(media_engine)?;
     let registry = if options.video_red_ulpfec {
-        configure_video_red_ulpfec_with(
+        video_red_ulpfec(
             registry,
             media_engine,
             options.ulpfec_zero_mutable_extensions,
+            options.fec_latency_budget,
         )?
     } else {
         registry
     };
     let registry = if options.video_flexfec {
-        configure_video_flexfec(registry, media_engine)?
+        video_flexfec(registry, media_engine, options.fec_latency_budget)?
     } else {
         registry
     };
@@ -2353,12 +2366,22 @@ pub fn configure_audio_redundancy_with(
     registry: Registry,
     audio_redundancy: interceptor::AudioRedundancy,
 ) -> Registry {
-    registry.with(
-        Slot::Redundancy,
-        interceptor::RedAudioBuilder::new()
-            .with_audio_redundancy(audio_redundancy)
-            .build(),
+    configure_audio_redundancy_with_builder(
+        registry,
+        interceptor::RedAudioBuilder::new().with_audio_redundancy(audio_redundancy),
     )
+}
+
+/// [`configure_audio_redundancy`] with the RED interceptor `builder` makes: when a stream is
+/// sent in RED, how many earlier packets each RED packet carries (`with_redundancy`), whether
+/// the loss turns it on (`with_redundancy_on_loss`). The peer connection installs it from
+/// `SettingEngineBuilder::with_audio_redundancy`, `with_audio_redundancy_depth` and
+/// `with_audio_redundancy_on_loss`.
+pub fn configure_audio_redundancy_with_builder(
+    registry: Registry,
+    builder: interceptor::RedAudioBuilder,
+) -> Registry {
+    registry.with(Slot::Redundancy, builder.build())
 }
 
 /// Adds ULPFEC (RFC 5109) carried in RED (RFC 2198) for video (`a=rtpmap:<red> red/90000`,
@@ -2445,7 +2468,10 @@ pub const VIDEO_ULPFEC_PAYLOAD_TYPE: PayloadType = 43;
 ///   reads), one block for every five packets of a frame and one for what is left at its
 ///   end, all of them sent behind the frame's last packet
 ///   (`UlpfecSendBuilder::with_fec_after_frame`: no FEC packet lies inside a frame), in the
-///   amount the receiver's reported loss asks for (`FecRate`);
+///   amount the receiver's reported loss asks for (`FecRate`), none for a stream with RTX
+///   while the round trip is within the latency budget (RFC 8854 section 8; 150 ms here,
+///   `DefaultInterceptorOptions::fec_latency_budget` through the default set), base-layer
+///   packets only for a layered codec;
 /// - the decoder at [`Slot::FecDecoder`]. A FEC packet received reaches the application as
 ///   an RTP packet without a payload under the media's payload type: its sequence number is
 ///   one of the stream's, and the application's frame assembly must see it as received
@@ -2479,6 +2505,22 @@ pub fn configure_video_red_ulpfec_with(
     registry: Registry,
     media_engine: &mut MediaEngine,
     zero_mutable_extensions: bool,
+) -> Result<Registry> {
+    video_red_ulpfec(
+        registry,
+        media_engine,
+        zero_mutable_extensions,
+        Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
+    )
+}
+
+/// [`configure_video_red_ulpfec_with`], the encoder with `latency_budget`
+/// (`DefaultInterceptorOptions::fec_latency_budget`).
+fn video_red_ulpfec(
+    registry: Registry,
+    media_engine: &mut MediaEngine,
+    zero_mutable_extensions: bool,
+    latency_budget: Option<Duration>,
 ) -> Result<Registry> {
     let has = |media_engine: &MediaEngine, subtype: &str| {
         media_engine.video_codecs.iter().any(|codec| {
@@ -2521,6 +2563,7 @@ pub fn configure_video_red_ulpfec_with(
             .with_red_placement(interceptor::RedPlacement::OwnPacket)
             .with_flush_on_marker(true)
             .with_mutable_extensions_zeroed(zero_mutable_extensions)
+            .with_latency_budget(latency_budget)
             .build();
     let tap = encoder.wire_tap();
     Ok(registry
@@ -2563,7 +2606,9 @@ pub const FLEXFEC_DECODER_SLOT: usize = 10_310;
 /// - the encoder at [`FLEXFEC_ENCODER_SLOT`] with its wire tap at [`FLEXFEC_WIRE_IMAGE_SLOT`]:
 ///   flexible masks of two repair packets per five source packets at most, in the amount the
 ///   receiver's reported loss asks for (`FecRate`, RFC 8854 section 8), taken out of the
-///   target the application encodes at;
+///   target the application encodes at; none for a stream with RTX while the round trip is
+///   within the latency budget (150 ms here, `DefaultInterceptorOptions::fec_latency_budget`
+///   through the default set), base-layer packets only for a layered codec;
 /// - the decoder at [`FLEXFEC_DECODER_SLOT`].
 ///
 /// These slots are not ULPFEC's, so a chain may run both (the `Chrome` profile's ULPFEC in RED
@@ -2577,6 +2622,20 @@ pub const FLEXFEC_DECODER_SLOT: usize = 10_310;
 pub fn configure_video_flexfec(
     registry: Registry,
     media_engine: &mut MediaEngine,
+) -> Result<Registry> {
+    video_flexfec(
+        registry,
+        media_engine,
+        Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
+    )
+}
+
+/// [`configure_video_flexfec`], the encoder with `latency_budget`
+/// (`DefaultInterceptorOptions::fec_latency_budget`).
+fn video_flexfec(
+    registry: Registry,
+    media_engine: &mut MediaEngine,
+    latency_budget: Option<Duration>,
 ) -> Result<Registry> {
     let registered = media_engine.video_codecs.iter().any(|codec| {
         codec.rtp_codec.mime_type.eq_ignore_ascii_case(
@@ -2603,7 +2662,9 @@ pub fn configure_video_flexfec(
             RtpCodecKind::Video,
         )?;
     }
-    let mut encoder = interceptor::FlexFecSendBuilder::new().build();
+    let mut encoder = interceptor::FlexFecSendBuilder::new()
+        .with_latency_budget(latency_budget)
+        .build();
     let tap = encoder.wire_tap();
     Ok(registry
         .with(Slot::Custom(FLEXFEC_ENCODER_SLOT), encoder)
@@ -2624,11 +2685,24 @@ pub fn configure_video_flexfec(
 /// A stream no FEC session protects is left alone (and one with a ULPFEC repair flow of its
 /// own session is protected there, as a separate stream). FEC is produced after each frame or
 /// five packets, whichever comes first, in the amount the receiver's reported loss asks for
-/// (`FecRate`: none below 0.5% loss, at most one FEC packet for two of media), and its bit
-/// rate is taken out of the target the application encodes at.
+/// (`FecRate`: none below 0.5% loss, at most one FEC packet for two of media; none for a
+/// stream with RTX while the round trip is within 150 ms, RFC 8854 section 8:
+/// [`configure_ulpfec_sessions_with`] takes another budget), and its bit rate is taken out of
+/// the target the application encodes at.
 pub fn configure_ulpfec_sessions(registry: Registry) -> Registry {
+    configure_ulpfec_sessions_with(registry, Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET))
+}
+
+/// [`configure_ulpfec_sessions`], the encoder with `latency_budget` (RFC 8854 section 8: while
+/// the round trip measured to the receiver is within it, a stream that has RTX gets no FEC;
+/// `None` sends FEC by the loss whatever the round trip; `UlpfecSendBuilder::with_latency_budget`).
+pub fn configure_ulpfec_sessions_with(
+    registry: Registry,
+    latency_budget: Option<Duration>,
+) -> Registry {
     let mut encoder = interceptor::UlpfecSendBuilder::stream()
         .with_flush_on_marker(true)
+        .with_latency_budget(latency_budget)
         .build();
     let tap = encoder.wire_tap();
     registry

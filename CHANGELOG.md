@@ -168,6 +168,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tested` (the NTP timeline is one clock reading plus monotonic time: a new test shows it
   counts seconds uniformly through a month end); RFC7164-5-3 and RFC8834-4.10-1 stay
   `partial` with the departure recorded.
+- **A FEC encoder leaves a stream with RTX to retransmission while the round trip is within
+  the latency budget** (`conf/fec-16-rfc8854-fec-policy`; RFC 8854 section 8: "WebRTC
+  implementations SHOULD prefer using RTX or Flexible FEC retransmissions instead of FEC when
+  the connection RTT is within the application's latency budget"; audit row RFC8854-8-1, now
+  `tested`). The FlexFEC draft-03, RFC 8627 FlexFEC and ULPFEC encoders sent FEC by the
+  reported loss whatever the round trip. They now read the round trip the RTCP session
+  measured to the receiver of each protected stream (`RtcpSessionEvent::RoundTripTime`), and a
+  stream that can be repaired by RTX (`nack` and an RTX stream negotiated; or RFC 8627 FlexFEC
+  retransmissions on) gets no FEC while that round trip is within the budget: 150 ms by default
+  (`FEC_DEFAULT_LATENCY_BUDGET`; ITU-T G.114). Beyond it, before the first measurement, for a
+  stream without RTX, and with a fixed amount (`with_adaptive_rate(false)`) nothing changes.
+  The default interceptor set runs no FEC encoder, so the default chain is unchanged;
+  `configure_ulpfec_sessions` and the opt-in FEC of `DefaultInterceptorOptions` now send no FEC
+  to a stream with RTX on short paths. The `Chrome` profile's budget is 20 ms (profile row
+  `fec.latency-budget`: libwebrtc's hybrid NACK/FEC sends no delta-frame FEC under that round
+  trip), so its ULPFEC in RED goes on above 20 ms. The 0.3 form: `with_latency_budget(None)` on the builders,
+  `DefaultInterceptorOptions::fec_latency_budget = None`, `configure_ulpfec_sessions_with(..,
+  None)` (the application paying for proactive FEC, the clause's "unless").
+- **FEC protects only the base-layer frames of a layered codec** (`conf/fec-16-rfc8854-fec-policy`;
+  RFC 8854 section 8: "implementations SHOULD only apply FEC to these base layer frames"; audit
+  row RFC8854-8-4, now `tested`). The encoders protected every packet. They now read each
+  packet's temporal layer (VP8 `TID`, VP9 layer indices, H.265 `TID`, AV1 OBU extension header)
+  and leave a packet of a layer above the base out: ULPFEC skips it, the FlexFEC encoders close
+  the block there and protect what it holds (a flexible mask of that length; for rows and
+  columns the complete rows). A packet that names no layer is protected as before. The 0.3 form:
+  `with_base_layer_only(false)` on the builders.
+- **RFC 8627 rows and columns follow the burst length of the losses** (`conf/fec-16-rfc8854-fec-policy`;
+  RFC 8627 section 8: "It is RECOMMENDED that the amount and type (row, column, or both) of FEC
+  protection is adjusted dynamically based on the packet loss rate and burst loss length
+  observed"; audit row RFC8627-8-3, now `tested`). With `FlexFecProtection::RowAndColumn`
+  configured and the adaptive rate on, the runs of lost packets in the transport-wide feedback
+  (and RFC 8888 reports of the protected streams) make the protection rows for isolated losses
+  (section 1.1.3), columns for bursts, and both for a mix (section 1.1.4). Flexible masks (the
+  default shape) and a configured row or column shape are unchanged.
+- **RFC 8627 FlexFEC fills bandwidth probe clusters with repair packets**
+  (`conf/fec-17-fec-probe-padding`; RFC 8854 section 8: "when probing bandwidth ... FEC data
+  SHOULD be used as the additional data"; audit row RFC8854-8-3, `missing` -> `partial`). A
+  probe cluster the pacer sends was filled with padding-only RTX packets by the NACK responder.
+  With an RFC 8627 FlexFEC encoder in the chain (`DefaultInterceptorOptions::video_flexfec`, on
+  in the `StrictRfc` profile, or a chain built by hand) the encoder now fills what the cluster's
+  media leaves (the pacer's `ProbeFill`) with repair packets over the newest base-layer source
+  packets of the stream that sent last (at most 16, within the repair window), and the responder
+  pads none of it; between FlexFEC peers without RTX (RFC 8627 1.1.7) clusters that had nothing
+  to pad on now carry FEC. The repair packets are not taken out of the media target. The default
+  chain (no FEC encoder), ULPFEC and FlexFEC draft-03 chains, and chains without a pacer still
+  pad. The 0.3 form: `FlexFecSendBuilder::with_probe_fill(false)`.
 
 ### Added
 
@@ -218,6 +264,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call quality model of the decoded media (ITU-T G.107), which is the application's; a stream's
   next VoIP Metrics blocks carry what it gave, and a value outside its range, or none, is sent
   as 127 ("unavailable") as before. Additive: `XrReportBuilder::build` is unchanged.
+- **Audio RED depth and reduced-bitrate copies from the peer connection, and an opt-in loss
+  rule** (`conf/red-4-loss-rule-and-depth`; RFC 8854 sections 4.1, 5, 7 and 8; audit row
+  RFC8854-4.1-3, now `tested`; RFC8854-7-3 stays `partial`). No default changes.
+  `SettingEngineBuilder::with_audio_redundancy_depth(n)`: n earlier packets in each RED packet
+  (one by default, as libwebrtc sends), so n packets lost in a row come back (RFC 8854 4.1:
+  "if multi-packet protection is needed, the aforementioned redundant encoding ... SHOULD be
+  used"). `RedundantEncoding` (`rtci-interceptor`), put on a written packet as
+  `Attribute::Custom`: the lower-bitrate encoding the RED packets after it carry instead of a
+  copy (one larger than the primary is not used, RFC 2198 section 3); `RedEncoder::
+  encode_packet_with_redundant` / `encode_rtp_with_redundant` (`rtci-rtp`).
+  `SettingEngineBuilder::with_audio_redundancy_on_loss(true)` /
+  `RedAudioBuilder::with_redundancy_on_loss`: under `AudioRedundancy::WhenPreferred`, a stream
+  that negotiated RED goes in RED while its receiver reports 0.5% loss or more (smoothed,
+  `RED_AUDIO_LOSS_ON`), back to the codec under half of it. Off by default: RED about doubles
+  the audio rate, and RFC 8854 section 8 warns that against congestion loss it "may actually
+  make the situation worse"; the default waits for a capacity-instrument measurement.
+  `configure_audio_redundancy_with_builder` installs a RED interceptor of the application's
+  making. Additive.
+- `FEC_DEFAULT_LATENCY_BUDGET`, `FecLossPattern`; `FecRate::with_latency_budget`,
+  `latency_budget`, `round_trip_time`, `on_round_trip_time`, `retransmission_preferred`,
+  `fec_packets_with`, `fec_packets_for`, `on_acknowledgements`, `loss_pattern`, `adaptive`;
+  `with_latency_budget` and `with_base_layer_only` on `FlexFecSendBuilder`
+  (`with_probe_fill` too, `conf/fec-17-fec-probe-padding`),
+  `FlexFec03SendBuilder` and `UlpfecSendBuilder` (`rtci-interceptor`). `rtci`:
+  `DefaultInterceptorOptions::fec_latency_budget` (the struct is `#[non_exhaustive]`),
+  `configure_ulpfec_sessions_with`. Additive (`conf/fec-16-rfc8854-fec-policy`).
 
 ### Fixed
 

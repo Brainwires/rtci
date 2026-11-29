@@ -106,7 +106,10 @@ fn sender(info: &StreamInfo, levels: &[u16]) -> impl Interceptor + use<> {
     let mut chain = Registry::new()
         .with(
             Slot::FecEncoder,
+            // The payloads here are not VP8 (no payload descriptor): no temporal layer is to be read from
+            // them, so every packet is protected (`with_base_layer_only(false)`; RFC 8854 section 8).
             UlpfecSendBuilder::red(RED_PT, RED_FEC_PT)
+                .with_base_layer_only(false)
                 .with_red_placement(RedPlacement::OwnPacket)
                 .with_adaptive_rate(false)
                 .with_level_lengths(levels.to_vec())

@@ -265,7 +265,10 @@ fn protected_block(protection: FlexFecProtection) -> (Vec<rtp::Packet>, Vec<rtp:
     let mut sender = Registry::new()
         .with(
             Slot::FecEncoder,
+            // The payloads here are not VP8 (no payload descriptor): no temporal layer is to be read from
+            // them, so every packet is protected (`with_base_layer_only(false)`; RFC 8854 section 8).
             FlexFecSendBuilder::new()
+                .with_base_layer_only(false)
                 .with_protection(protection)
                 .build(),
         )

@@ -5,13 +5,16 @@
 //! stay at the target.
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FlexFec03SendBuilder, FlexFecProtection, FlexFecSendBuilder,
-    Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket, UlpfecSendBuilder,
+    Attribute, AttributedPacket, FlexFec03SendBuilder, FlexFecHeader, FlexFecProtection,
+    FlexFecSendBuilder, Interceptor, Packet, RTCPFeedback, Registry, RtcpSessionEvent, Slot,
+    StreamInfo, TaggedPacket, UlpfecPacket, UlpfecSendBuilder,
 };
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;
 use sansio::Protocol;
 use shared::TransportContext;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MEDIA_SSRC: u32 = 1000;
@@ -31,6 +34,26 @@ fn stream(mime_type_fec: &str) -> StreamInfo {
         clock_rate: 90_000,
         ..Default::default()
     }
+}
+
+/// `stream`, with NACK and an RTX stream negotiated: a lost packet can be repaired by RTX.
+fn stream_with_rtx(mime_type_fec: &str) -> StreamInfo {
+    StreamInfo {
+        ssrc_rtx: Some(3000),
+        payload_type_rtx: Some(97),
+        rtcp_feedback: vec![RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        }],
+        ..stream(mime_type_fec)
+    }
+}
+
+/// A VP8 payload (RFC 7741 section 4.2) of temporal layer `layer`: X, then T, then TID.
+fn vp8_of_layer(layer: u8) -> Vec<u8> {
+    let mut payload = vec![0x90, 0x20, layer << 6];
+    payload.extend([0x55u8; 997]);
+    payload
 }
 
 struct Harness {
@@ -86,6 +109,129 @@ impl Harness {
             }
         }
         (media, repair, octets)
+    }
+
+    /// Sends `count` media packets 10 ms apart from `at_ms`, the payload of each from
+    /// `payload` (by sequence number); returns the media packets, the repair packets, and the
+    /// sequence numbers the repair packets protect (ULPFEC and RFC 8627 FlexFEC).
+    fn send_payloads(
+        &mut self,
+        at_ms: u64,
+        count: u16,
+        payload: impl Fn(u16) -> Vec<u8>,
+    ) -> (usize, usize, BTreeSet<u16>) {
+        let (mut media, mut repair, mut protected) = (0, 0, BTreeSet::new());
+        for n in 0..count {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.chain
+                .handle_write(TaggedPacket {
+                    now: self.epoch + Duration::from_millis(at_ms + u64::from(n) * 10),
+                    transport: TransportContext::default(),
+                    message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+                        header: rtp::header::Header {
+                            version: 2,
+                            payload_type: MEDIA_PT,
+                            sequence_number: seq,
+                            timestamp: u32::from(seq) * 3000,
+                            ssrc: MEDIA_SSRC,
+                            marker: true,
+                            ..Default::default()
+                        },
+                        payload: payload(seq).into(),
+                    })),
+                })
+                .unwrap();
+            while let Some(out) = self.chain.poll_write() {
+                if let Packet::Rtp(rtp) = &out.message.packet {
+                    if rtp.header.ssrc == MEDIA_SSRC {
+                        media += 1;
+                        continue;
+                    }
+                    repair += 1;
+                    // An RFC 8627 repair packet names the protected SSRC in its CSRC list; a
+                    // ULPFEC packet has none.
+                    if !rtp.header.csrc.is_empty() {
+                        if let Ok(FlexFecHeader::Repair { blocks, .. }) =
+                            FlexFecHeader::parse(&rtp.header.csrc, &rtp.payload)
+                        {
+                            for block in blocks {
+                                protected.extend(block.sequence_numbers());
+                            }
+                        }
+                    } else if let Ok(fec) = UlpfecPacket::parse(&rtp.payload) {
+                        for level in &fec.levels {
+                            protected.extend(
+                                level
+                                    .offsets()
+                                    .map(|offset| fec.sn_base.wrapping_add(offset as u16)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        (media, repair, protected)
+    }
+
+    /// The RTCP session's round trip measurement to the receiver of the media stream.
+    fn round_trip(&mut self, at_ms: u64, rtt: Duration) {
+        self.chain
+            .handle_read(TaggedPacket {
+                now: self.epoch + Duration::from_millis(at_ms),
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtcp(vec![])).with(Attribute::Custom(
+                    Arc::new(RtcpSessionEvent::RoundTripTime {
+                        ssrc: MEDIA_SSRC,
+                        rtt,
+                    }),
+                )),
+            })
+            .unwrap();
+        while self.chain.poll_read().is_some() {}
+    }
+
+    /// Transport-wide feedback: `runs` of (lost, then received) packets, from transport-wide
+    /// sequence number `base`.
+    fn transport_feedback(&mut self, at_ms: u64, base: u16, runs: &[(u16, u16)]) {
+        use rtcp::transport_feedbacks::transport_layer_cc::{
+            PacketStatusChunk, RecvDelta, RunLengthChunk, SymbolTypeTcc, TransportLayerCc,
+        };
+        let chunk = |symbol, run_length| {
+            PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                packet_status_symbol: symbol,
+                run_length,
+                ..Default::default()
+            })
+        };
+        let mut packet_chunks = Vec::new();
+        let mut recv_deltas = Vec::new();
+        let mut count = 0u16;
+        for &(lost, received) in runs {
+            packet_chunks.push(chunk(SymbolTypeTcc::PacketNotReceived, lost));
+            packet_chunks.push(chunk(SymbolTypeTcc::PacketReceivedSmallDelta, received));
+            recv_deltas.extend((0..received).map(|_| RecvDelta {
+                delta: 1000,
+                ..Default::default()
+            }));
+            count += lost + received;
+        }
+        self.chain
+            .handle_read(TaggedPacket {
+                now: self.epoch + Duration::from_millis(at_ms),
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(TransportLayerCc {
+                    sender_ssrc: 0x7777,
+                    media_ssrc: MEDIA_SSRC,
+                    base_sequence_number: base,
+                    packet_status_count: count,
+                    packet_chunks,
+                    recv_deltas,
+                    ..Default::default()
+                })])),
+            })
+            .unwrap();
+        while self.chain.poll_read().is_some() {}
     }
 
     /// The receiver's report on the media stream: `fraction_lost` in 1/256.
@@ -253,4 +399,262 @@ fn the_receivers_loss_sets_how_much_ulpfec_is_sent() {
         h.report(2000 + n, 51);
     }
     assert_eq!(h.send(2000, 100).1, 40);
+}
+
+/// The three FEC senders, adaptive, flexible masks / blocks of ten packets and one repair
+/// packet, with `latency_budget`.
+fn adaptive_senders(latency_budget: Option<Duration>) -> Vec<(&'static str, Box<dyn Interceptor>)> {
+    let chain = |interceptor: Box<dyn Interceptor>| -> Box<dyn Interceptor> { interceptor };
+    vec![
+        (
+            "video/flexfec-03",
+            chain(Box::new(
+                Registry::new()
+                    .with(
+                        Slot::FecEncoder,
+                        FlexFec03SendBuilder::new()
+                            .with_num_media_packets(10)
+                            .with_num_fec_packets(1)
+                            .with_latency_budget(latency_budget)
+                            .build(),
+                    )
+                    .build(),
+            )),
+        ),
+        (
+            "video/flexfec",
+            chain(Box::new(
+                Registry::new()
+                    .with(
+                        Slot::FecEncoder,
+                        FlexFecSendBuilder::new()
+                            .with_protection(FlexFecProtection::Mask {
+                                media_packets: 10,
+                                fec_packets: 1,
+                            })
+                            .with_latency_budget(latency_budget)
+                            .build(),
+                    )
+                    .build(),
+            )),
+        ),
+        (
+            "video/ulpfec",
+            chain(Box::new(
+                Registry::new()
+                    .with(
+                        Slot::FecEncoder,
+                        UlpfecSendBuilder::stream()
+                            .with_num_media_packets(10)
+                            .with_num_fec_packets(1)
+                            .with_latency_budget(latency_budget)
+                            .build(),
+                    )
+                    .build(),
+            )),
+        ),
+    ]
+}
+
+/// RFC 8854 section 8: "WebRTC implementations SHOULD prefer using RTX or Flexible FEC
+/// retransmissions instead of FEC when the connection RTT is within the application's latency
+/// budget, and otherwise SHOULD only transmit the amount of FEC needed to protect against the
+/// observed packet loss". With 20% loss reported, a stream with RTX gets no FEC while the
+/// round trip the RTCP session measured is within the budget (150 ms by default), and FEC by
+/// the loss once it is beyond; a stream without RTX keeps its FEC; with no budget the
+/// application pays for FEC whatever the round trip.
+#[test]
+fn within_the_latency_budget_a_stream_with_rtx_is_left_to_retransmission() {
+    for (mime_type_fec, chain) in
+        adaptive_senders(Some(rtci_interceptor::FEC_DEFAULT_LATENCY_BUDGET))
+    {
+        let mut h = Harness::new(chain, &stream_with_rtx(mime_type_fec));
+        for n in 0..8 {
+            h.report(n, 51);
+        }
+        assert_eq!(
+            h.send(0, 100).1,
+            40,
+            "{mime_type_fec}: precondition, the loss asks for FEC"
+        );
+        h.round_trip(1000, Duration::from_millis(60));
+        assert_eq!(
+            h.send(1000, 100).1,
+            0,
+            "{mime_type_fec}: RTX repairs within the budget"
+        );
+        h.round_trip(2000, Duration::from_millis(400));
+        assert_eq!(
+            h.send(2000, 100).1,
+            40,
+            "{mime_type_fec}: beyond the budget, FEC"
+        );
+    }
+    for (mime_type_fec, chain) in
+        adaptive_senders(Some(rtci_interceptor::FEC_DEFAULT_LATENCY_BUDGET))
+    {
+        let mut h = Harness::new(chain, &stream(mime_type_fec));
+        for n in 0..8 {
+            h.report(n, 51);
+        }
+        h.round_trip(10, Duration::from_millis(60));
+        assert_eq!(
+            h.send(0, 100).1,
+            40,
+            "{mime_type_fec}: no RTX, the FEC stays"
+        );
+    }
+    for (mime_type_fec, chain) in adaptive_senders(None) {
+        let mut h = Harness::new(chain, &stream_with_rtx(mime_type_fec));
+        for n in 0..8 {
+            h.report(n, 51);
+        }
+        h.round_trip(10, Duration::from_millis(60));
+        assert_eq!(
+            h.send(0, 100).1,
+            40,
+            "{mime_type_fec}: no budget, proactive FEC"
+        );
+    }
+}
+
+/// RFC 8854 section 8: "When using FEC with layered codecs, e.g., [RFC6386], where only base
+/// layer frames are critical to the decoding of future frames, implementations SHOULD only
+/// apply FEC to these base layer frames." VP8 with two temporal layers, one packet per frame,
+/// the layers alternating (0, 1, 0, 1, ...): no repair packet protects a packet of layer 1,
+/// and every packet of layer 0 is protected. With `with_base_layer_only(false)` both layers
+/// are.
+#[test]
+fn only_base_layer_frames_are_protected() {
+    let layer = |seq: u16| vp8_of_layer((seq % 2) as u8);
+    let base: BTreeSet<u16> = (0..96u16).filter(|seq| seq % 2 == 0).collect();
+    let all: BTreeSet<u16> = (0..96u16).collect();
+    let senders = |base_layer_only: bool| -> Vec<(&'static str, Box<dyn Interceptor>)> {
+        vec![
+            (
+                "video/flexfec",
+                Box::new(
+                    Registry::new()
+                        .with(
+                            Slot::FecEncoder,
+                            FlexFecSendBuilder::new()
+                                .with_protection(FlexFecProtection::Mask {
+                                    media_packets: 4,
+                                    fec_packets: 1,
+                                })
+                                .with_adaptive_rate(false)
+                                .with_base_layer_only(base_layer_only)
+                                .build(),
+                        )
+                        .build(),
+                ),
+            ),
+            (
+                "video/ulpfec",
+                Box::new(
+                    Registry::new()
+                        .with(
+                            Slot::FecEncoder,
+                            UlpfecSendBuilder::stream()
+                                .with_num_media_packets(4)
+                                .with_num_fec_packets(1)
+                                .with_adaptive_rate(false)
+                                .with_base_layer_only(base_layer_only)
+                                .build(),
+                        )
+                        .build(),
+                ),
+            ),
+        ]
+    };
+    for (mime_type_fec, chain) in senders(true) {
+        let mut h = Harness::new(chain, &stream(mime_type_fec));
+        let (media, repair, protected) = h.send_payloads(0, 96, layer);
+        assert_eq!(media, 96);
+        assert!(repair > 0, "{mime_type_fec}: FEC was sent");
+        assert_eq!(
+            protected, base,
+            "{mime_type_fec}: the base layer and only it"
+        );
+    }
+    for (mime_type_fec, chain) in senders(false) {
+        let mut h = Harness::new(chain, &stream(mime_type_fec));
+        let (_, _, protected) = h.send_payloads(0, 96, layer);
+        assert_eq!(protected, all, "{mime_type_fec}: every packet");
+    }
+    // FlexFEC draft-03: an enhancement-layer packet ends the block, so each base-layer packet
+    // is a block of its own (one repair packet each) instead of one block of four.
+    let draft03 = |base_layer_only: bool| -> Box<dyn Interceptor> {
+        Box::new(
+            Registry::new()
+                .with(
+                    Slot::FecEncoder,
+                    FlexFec03SendBuilder::new()
+                        .with_num_media_packets(4)
+                        .with_num_fec_packets(1)
+                        .with_adaptive_rate(false)
+                        .with_base_layer_only(base_layer_only)
+                        .build(),
+                )
+                .build(),
+        )
+    };
+    let mut h = Harness::new(draft03(true), &stream("video/flexfec-03"));
+    assert_eq!(
+        h.send_payloads(0, 96, layer).1,
+        48,
+        "draft-03: one per base-layer packet"
+    );
+    let mut h = Harness::new(draft03(false), &stream("video/flexfec-03"));
+    assert_eq!(
+        h.send_payloads(0, 96, layer).1,
+        24,
+        "draft-03: one per block of four"
+    );
+}
+
+/// RFC 8627 section 8: "It is RECOMMENDED that the amount and type (row, column, or both) of
+/// FEC protection is adjusted dynamically based on the packet loss rate and burst loss length
+/// observed". With rows and columns configured (L 4, D 3: four column and three row repair
+/// packets per block of twelve), isolated losses in the transport-wide feedback make the
+/// protection rows (section 1.1.3: three per block), bursts columns (four per block), and both
+/// rows and columns (section 1.1.4: seven).
+#[test]
+fn the_loss_pattern_picks_rows_columns_or_both() {
+    let sender = || -> Box<dyn Interceptor> {
+        Box::new(
+            Registry::new()
+                .with(
+                    Slot::FecEncoder,
+                    FlexFecSendBuilder::new()
+                        .with_protection(FlexFecProtection::RowAndColumn { l: 4, d: 3 })
+                        .build(),
+                )
+                .build(),
+        )
+    };
+    let after = |runs: &[(u16, u16)]| -> usize {
+        let mut h = Harness::new(sender(), &stream("video/flexfec"));
+        if !runs.is_empty() {
+            h.transport_feedback(0, 100, runs);
+        }
+        h.send(10, 120).1
+    };
+    assert_eq!(after(&[]), 70, "no pattern yet: rows and columns");
+    assert_eq!(after(&[(1, 9); 8]), 30, "isolated losses: rows");
+    assert_eq!(after(&[(3, 7); 8]), 40, "bursts: columns");
+    assert_eq!(
+        after(&[
+            (1, 9),
+            (3, 7),
+            (1, 9),
+            (3, 7),
+            (1, 9),
+            (3, 7),
+            (1, 9),
+            (3, 7)
+        ]),
+        70,
+        "both: rows and columns"
+    );
 }

@@ -614,6 +614,10 @@ pub struct SettingEngine {
     /// [`SettingEngineBuilder::with_audio_redundancy`]: when an audio stream that negotiated
     /// RED (RFC 2198) is sent in it.
     pub(crate) audio_redundancy: interceptor::AudioRedundancy,
+    /// [`SettingEngineBuilder::with_audio_redundancy_depth`]: earlier packets per RED packet.
+    pub(crate) audio_redundancy_depth: usize,
+    /// [`SettingEngineBuilder::with_audio_redundancy_on_loss`]: RED while the loss asks for it.
+    pub(crate) audio_redundancy_on_loss: bool,
     pub(crate) write_ssrc_attributes_for_simulcast: bool,
     /// The application's socket layer reports each received datagram's ECN codepoint and
     /// applies the one each sent datagram carries ([`SettingEngineBuilder::with_ecn`]).
@@ -820,6 +824,8 @@ impl SettingEngine {
             // Master's fields of the train-12 merge, at the value the derive gave them.
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
+            audio_redundancy_depth: interceptor::RED_AUDIO_DEFAULT_REDUNDANCY,
+            audio_redundancy_on_loss: false,
             // Train 13's field (sctp-15), at the value the derive gave it.
             sctp_inbound_reassembly_limit: Default::default(),
             // Train 13's field (mt-9), at the value the derive gave it.
@@ -3907,6 +3913,32 @@ impl SettingEngineBuilder {
     /// decides with its own interceptor.
     pub fn with_audio_redundancy(mut self, audio_redundancy: interceptor::AudioRedundancy) -> Self {
         self.0.audio_redundancy = audio_redundancy;
+        self
+    }
+
+    /// How many earlier packets each RED packet of a local audio stream carries (RFC 2198):
+    /// one by default ([`RED_AUDIO_DEFAULT_REDUNDANCY`](interceptor::RED_AUDIO_DEFAULT_REDUNDANCY),
+    /// as Chromium sends), so a RED stream rebuilds one lost packet in a row; two rebuild two
+    /// in a row, and so on (`RedAudioBuilder::with_redundancy`). RFC 8854 section 4.1: where
+    /// "multi-packet protection is needed, the aforementioned redundant encoding with
+    /// reduced-bitrate Opus encodings SHOULD be used": the copies are the packets as written,
+    /// or the lower-bitrate encoding the application puts on each packet
+    /// ([`RedundantEncoding`](interceptor::RedundantEncoding)).
+    pub fn with_audio_redundancy_depth(mut self, depth: usize) -> Self {
+        self.0.audio_redundancy_depth = depth;
+        self
+    }
+
+    /// Under [`AudioRedundancy::WhenPreferred`](interceptor::AudioRedundancy::WhenPreferred),
+    /// also send a local audio stream that negotiated RED in RED while the loss its receiver
+    /// reports is 0.5% or more (smoothed), back to the codec under half of it (RFC 8854
+    /// section 5: FEC "should only be activated if network conditions warrant it"; section 7:
+    /// "Use of these formats when sending ... is RECOMMENDED";
+    /// `RedAudioBuilder::with_redundancy_on_loss`). Off by default: RED about doubles the audio
+    /// rate, and RFC 8854 section 8 warns that under congestion loss the redundant data "may
+    /// actually make the situation worse".
+    pub fn with_audio_redundancy_on_loss(mut self, on_loss: bool) -> Self {
+        self.0.audio_redundancy_on_loss = on_loss;
         self
     }
 

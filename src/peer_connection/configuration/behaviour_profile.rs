@@ -1161,6 +1161,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.ulpfec_zero_mutable_extensions,
     },
     {
+        id: "fec.latency-budget",
+        setting: "DefaultInterceptorOptions::fec_latency_budget",
+        clause: "RFC 8854 8 (SHOULD; the budget is the application's)",
+        rfc: Some(Duration::from_millis(150)) => "Some(150ms)",
+        chrome: Some(Duration::from_millis(20)) => "Some(20ms)",
+        strict_rfc: Some(Duration::from_millis(150)) => "Some(150ms)",
+        chrome_source: "libwebrtc modules/video_coding/fec_controller_default.cc::FecControllerDefault::SetProtectionMethod @ a222406d (lines 170-181): FEC and NACK both on is kNackFec, whose VCMNackFecMethod::ProtectionFactor (media_opt_util.cc lines 121-122) sets the delta-frame FEC rate to zero while the round trip is under kLowRttNackMs, 20 ms (media_opt_util.h line 46, fetched from webrtc.googlesource.com at that revision), and keeps it above. Not modelled: key frames keep their FEC there, and libwebrtc needs NACK only where the engine's rule needs RTX too. The Rfc value, 150 ms when the application names no budget, is ITU-T G.114's one-way delay acceptable to most interactive applications",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.fec_latency_budget = v,
+        read: |o: &DefaultInterceptorOptions| o.fec_latency_budget,
+    },
+    {
         id: "fec.video-flexfec",
         setting: "DefaultInterceptorOptions::video_flexfec",
         clause: "RFC 8854 5.2 (SHOULD), RFC 8627 1.1.7",
@@ -1916,6 +1928,16 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_audio_redundancy",
         class: NotGovernedClass::Same,
         note: "WhenPreferred in every profile: a local audio stream is sent in RED (RFC 2198) only when the remote description lists RED ahead of the primary (RFC 3264 5.1, 6.1). libwebrtc the same: media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d (lines 1507-1641) looks for RED only among the codecs before the send codec (lines 1610-1622: \"RED codec needs to be negotiated before the actual codec they reference\", for (i = 0; i < send_codec_position; ++i))",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_audio_redundancy_depth",
+        class: NotGovernedClass::Same,
+        note: "one earlier packet per RED packet in every profile, as libwebrtc sends Opus RED: modules/audio_coding/codecs/red/audio_encoder_copy_red.cc @ a222406d (lines 46-61: kRedNumberOfRedundantEncodings 1, unless the WebRTC-Audio-Red-For-Opus field trial names 0 to 9)",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
+        class: NotGovernedClass::EngineOnly,
+        note: "RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), off in every profile: libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), and the default waits for a measurement under congestion (RFC 8854 section 8: redundancy against congestion loss \"may actually make the situation worse\")",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_own_payload_types_in_answers",

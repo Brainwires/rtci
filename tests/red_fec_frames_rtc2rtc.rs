@@ -16,7 +16,9 @@ use rtci::interceptor::Registry;
 use rtci::media::io::sample_builder::SampleBuilder;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::behaviour_profile::BehaviourProfile;
-use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtci::peer_connection::configuration::interceptor_registry::{
+    DefaultInterceptorOptions, register_default_interceptors_with_options,
+};
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::RTCPeerConnectionEvent;
@@ -69,11 +71,21 @@ struct Peer {
 }
 
 impl Peer {
-    /// The `Chrome` behaviour profile's codecs and interceptors, nothing added by hand.
+    /// The `Chrome` behaviour profile's codecs and interceptors, nothing added by hand but no
+    /// latency budget for the FEC (`DefaultInterceptorOptions::fec_latency_budget` `None`): the
+    /// video has RTX, and with the simulated round trip within the profile's budget (20 ms) the
+    /// encoder would leave every loss to retransmission once the round trip is measured (RFC
+    /// 8854 section 8). These tests are of the FEC, which the application then pays for.
     fn chrome(addr: &str) -> Result<Self> {
         let mut media_engine = MediaEngine::for_profile(BehaviourProfile::Chrome);
         media_engine.register_default_codecs()?;
-        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+        let mut options = DefaultInterceptorOptions::for_profile(BehaviourProfile::Chrome);
+        options.fec_latency_budget = None;
+        let (registry, _) = register_default_interceptors_with_options(
+            Registry::new(),
+            &mut media_engine,
+            &options,
+        )?;
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
             .with_setting_engine(

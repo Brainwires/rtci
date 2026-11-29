@@ -31,6 +31,7 @@ use rtci::sansio::Protocol;
 use rtci::shared::error::Error;
 use rtci::shared::marshal::Unmarshal;
 use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -104,6 +105,12 @@ impl Interceptor for TapInterceptor {
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 
+thread_local! {
+    /// `with_audio_redundancy_depth` and `with_audio_redundancy_on_loss` of the peers built
+    /// next.
+    static RED_SETTINGS: Cell<(usize, bool)> = const { Cell::new((1, false)) };
+}
+
 struct Peer {
     pc: RTCPeerConnection,
     /// What the network end of its interceptor chain saw.
@@ -143,6 +150,8 @@ impl Peer {
                 SettingEngineBuilder::new()
                     .with_ssrc_per_clock_rate(ssrc_per_clock_rate)
                     .with_audio_redundancy(audio_redundancy)
+                    .with_audio_redundancy_depth(RED_SETTINGS.with(Cell::get).0)
+                    .with_audio_redundancy_on_loss(RED_SETTINGS.with(Cell::get).1)
                     .build(),
             )
             .with_interceptor_registry(registry)
@@ -722,11 +731,20 @@ const OPUS_24K_PAYLOAD: usize = 60;
 type Call = (Vec<u8>, usize, Vec<(u16, u32, u8)>);
 
 fn opus_call(edit: impl Fn(String) -> String, redundancy: [AudioRedundancy; 2]) -> Result<Call> {
+    opus_call_losing(edit, redundancy, &[4])
+}
+
+/// [`opus_call`], the packets with the sequence numbers `lose` lost.
+fn opus_call_losing(
+    edit: impl Fn(String) -> String,
+    redundancy: [AudioRedundancy; 2],
+    lose: &[u16],
+) -> Result<Call> {
     let (mut world, sender) = World::connected_with_audio_redundancy(edit, redundancy)?;
     let local = world.peers[0].pc.local_description().expect("offer").sdp;
     assert!(local.contains("a=rtpmap:63 red/48000/2\r\n"), "{local}");
     assert!(local.contains("a=fmtp:63 111/111\r\n"), "{local}");
-    world.lose = vec![4];
+    world.lose = lose.to_vec();
     for seq in 1..=50u16 {
         world.send_sized(sender, seq, 111, OPUS_24K_PAYLOAD)?;
     }
@@ -855,6 +873,70 @@ fn audio_redundancy_always_sends_red_in_any_order_and_never_sends_none() -> Resu
             received,
             opus_packets_without(missing),
             "{policy:?}, RED first: {red_is_first}"
+        );
+    }
+    Ok(())
+}
+
+/// RFC 8854 section 4.1: "if multi-packet protection is needed, the aforementioned redundant
+/// encoding ... SHOULD be used instead". `SettingEngineBuilder::with_audio_redundancy_depth(2)`
+/// puts two earlier packets in each RED packet, so two packets lost in a row both come back;
+/// with the default depth, one, only the second of them.
+#[test]
+fn with_depth_two_red_rebuilds_two_packets_lost_in_a_row() -> Result<()> {
+    for (depth, missing) in [(2usize, vec![]), (1, vec![4u16])] {
+        RED_SETTINGS.with(|settings| settings.set((depth, false)));
+        let call = opus_call_losing(red_first, [AudioRedundancy::default(); 2], &[4, 5]);
+        RED_SETTINGS.with(|settings| settings.set((1, false)));
+        let (wire, _, received) = call?;
+        assert_eq!(wire, vec![63; 50], "depth {depth}: RED on the wire");
+        assert_eq!(received, opus_packets_without(&missing), "depth {depth}");
+    }
+    Ok(())
+}
+
+/// RFC 8854 section 5 ("FEC should only be activated if network conditions warrant it") and
+/// section 7 ("Use of these formats when sending ... is RECOMMENDED") between two peer
+/// connections: with `SettingEngineBuilder::with_audio_redundancy_on_loss(true)` and RED
+/// negotiated after Opus, the sender sends Opus while nothing is lost and RED once the
+/// receiver's reports show the loss (one packet in twenty from the fourth second), and the
+/// receiving application gets Opus throughout. Without the setting the same call stays Opus.
+#[test]
+fn with_redundancy_on_loss_the_receivers_reports_turn_red_on() -> Result<()> {
+    for on_loss in [true, false] {
+        RED_SETTINGS.with(|settings| settings.set((1, on_loss)));
+        let connected =
+            World::connected_with_audio_redundancy(|sdp| sdp, [AudioRedundancy::default(); 2]);
+        RED_SETTINGS.with(|settings| settings.set((1, false)));
+        let (mut world, sender) = connected?;
+        // Three seconds without loss, then twelve losing one packet in twenty.
+        world.lose = (150..=750u16).filter(|seq| seq % 20 == 0).collect();
+        for seq in 1..=750u16 {
+            world.send_sized(sender, seq, 111, OPUS_24K_PAYLOAD)?;
+        }
+        let types = |range: std::ops::RangeInclusive<u16>| -> Vec<u8> {
+            world
+                .wire
+                .iter()
+                .filter(|header| range.contains(&header.sequence_number))
+                .map(|header| header.payload_type)
+                .collect()
+        };
+        let before = types(1..=149);
+        assert_eq!(before, vec![111; 149], "on_loss {on_loss}: no loss, Opus");
+        let last = types(651..=750);
+        let expected = if on_loss { 63 } else { 111 };
+        assert_eq!(
+            last,
+            vec![expected; 100],
+            "on_loss {on_loss}: the last two seconds"
+        );
+        assert!(
+            world.peers[1]
+                .read_rtp
+                .iter()
+                .all(|header| header.payload_type == 111),
+            "on_loss {on_loss}: the application gets Opus"
         );
     }
     Ok(())

@@ -26,7 +26,10 @@ const FEC_PT: u8 = 127;
 /// FEC follows each block (`with_fec_after_frame(false)`); the default, FEC behind the frame's
 /// last packet, has tests of its own below.
 fn red_builder() -> UlpfecSendBuilder {
+    // The payloads here are not VP8 (no payload descriptor): no temporal layer is to be read from
+    // them, so every packet is protected (`with_base_layer_only(false)`; RFC 8854 section 8).
     UlpfecSendBuilder::red(RED_PT, FEC_PT)
+        .with_base_layer_only(false)
         .with_red_placement(RedPlacement::OwnPacket)
         .with_fec_after_frame(false)
 }
@@ -255,6 +258,7 @@ fn rfc_5109_10_3_fec_rides_as_a_redundant_block_with_the_next_media_packet() {
 fn by_default_fec_is_never_sent_by_itself() {
     let mut chain = red_sender(
         UlpfecSendBuilder::red(RED_PT, FEC_PT)
+            .with_base_layer_only(false)
             .with_num_media_packets(4)
             .with_num_fec_packets(1),
     );
@@ -586,6 +590,7 @@ fn shape(wire: &[rtp::Packet]) -> String {
 fn fec_packets_of_their_own_follow_the_last_packet_of_the_frame() {
     let builder = || {
         UlpfecSendBuilder::red(RED_PT, FEC_PT)
+            .with_base_layer_only(false)
             .with_red_placement(RedPlacement::OwnPacket)
             .with_num_media_packets(3)
             .with_num_fec_packets(1)
@@ -633,6 +638,7 @@ fn a_frame_with_its_fec_behind_it_is_rebuilt_whatever_packet_is_lost() {
         let now = Instant::now();
         let mut sender = red_sender(
             UlpfecSendBuilder::red(RED_PT, FEC_PT)
+                .with_base_layer_only(false)
                 .with_red_placement(RedPlacement::OwnPacket)
                 .with_num_media_packets(3)
                 .with_flush_on_marker(true),
@@ -666,6 +672,7 @@ fn a_frame_with_its_fec_behind_it_is_rebuilt_whatever_packet_is_lost() {
 fn a_stream_without_marker_bits_gets_its_fec_when_enough_has_gathered() {
     let mut chain = red_sender(
         UlpfecSendBuilder::red(RED_PT, FEC_PT)
+            .with_base_layer_only(false)
             .with_red_placement(RedPlacement::OwnPacket)
             .with_num_media_packets(1)
             .with_num_fec_packets(1),
@@ -1055,6 +1062,7 @@ fn stream_chains(num_media: usize) -> (impl Interceptor, impl Interceptor) {
         .with(
             Slot::FecEncoder,
             UlpfecSendBuilder::stream()
+                .with_base_layer_only(false)
                 .with_num_media_packets(num_media)
                 .with_initial_fec_sequence_number(65535)
                 .build(),
@@ -1145,6 +1153,7 @@ fn a_stream_without_a_repair_ssrc_is_not_protected_as_a_separate_stream() {
         .with(
             Slot::FecEncoder,
             UlpfecSendBuilder::stream()
+                .with_base_layer_only(false)
                 .with_num_media_packets(1)
                 .build(),
         )
@@ -1473,6 +1482,7 @@ fn the_carriage_is_the_one_the_description_negotiated() {
 
     let mut chain = negotiated_sender(
         UlpfecSendBuilder::stream()
+            .with_base_layer_only(false)
             .with_red_placement(RedPlacement::OwnPacket)
             // The packets carry no marker bit: the FEC follows its block.
             .with_fec_after_frame(false),
