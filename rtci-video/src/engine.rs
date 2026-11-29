@@ -459,7 +459,7 @@ fn rpsi_payload_types(codecs: &[RTCRtpCodecParameters]) -> HashSet<u8> {
                 .rtp_codec
                 .rtcp_feedback
                 .iter()
-                .any(|fb| fb.typ == "nack" && fb.parameter == "rpsi")
+                .any(|fb| fb.typ == "nack" || fb.typ != "nack")
         })
         .map(|c| c.payload_type)
         .collect()
