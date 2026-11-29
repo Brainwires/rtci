@@ -14,10 +14,10 @@ API is the default and tested too (`RULES.md`).
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
 | MUST | 5057 | 27 | 11 | 0 | 3 | 0 | 0 | 662 | 5760 |
-| SHOULD | 919 | 3 | 3 | 1 | 40 | 22 | 0 | 324 | 1312 |
+| SHOULD | 921 | 3 | 3 | 1 | 40 | 20 | 0 | 324 | 1312 |
 | MAY | 501 | 1 | 1 | 11 | 21 | 70 | 0 | 177 | 782 |
 | PROC | 72 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 78 |
-| all | 6549 | 31 | 15 | 13 | 67 | 93 | 0 | 1164 | 7932 |
+| all | 6551 | 31 | 15 | 13 | 67 | 91 | 0 | 1164 | 7932 |
 
 ## RFC behaviour tested
 
@@ -27,7 +27,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
 | MUST | 5098 | 5095 | 99.9 | 5057 | 99.2 |
-| SHOULD | 988 | 925 | 93.6 | 919 | 93.0 |
+| SHOULD | 988 | 927 | 93.8 | 921 | 93.2 |
 | MAY | 605 | 503 | 83.1 | 501 | 82.8 |
 | PROC | 77 | 72 | 93.5 | 72 | 93.5 |
 
@@ -89,7 +89,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc4588.md` | SHOULD | 9 | 0 | 0 | 0 | 3 | 0 | 0 | 1 | 13 |
 | `rfc4588.md` | MAY | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 6 |
 | `rfc4733.md` | MUST | 22 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 26 |
-| `rfc4733.md` | SHOULD | 8 | 0 | 0 | 0 | 0 | 3 | 0 | 6 | 17 |
+| `rfc4733.md` | SHOULD | 10 | 0 | 0 | 0 | 0 | 1 | 0 | 6 | 17 |
 | `rfc4733.md` | MAY | 1 | 0 | 0 | 1 | 0 | 4 | 0 | 1 | 7 |
 | `rfc5077.md` | MUST | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 19 |
 | `rfc5077.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`audio/tone` sender with RFC 2198 redundancy and a loss-driven packetization interval**
+  (`conf/media-28-tone-payload-sender`; RFC 4733 sections 4.4.1 and 4.4.3; audit rows
+  RFC4733-4.4.1-2 and RFC4733-4.4.3-1, both SHOULD, `missing` -> `tested`). New in
+  `rtci-rtp::codec::tone`, additive (no existing item changes): `RedundantToneSender` cuts tones
+  as `ToneSender` does, and each packet is a RED payload whose primary is the new tone report and
+  whose redundant block is the report before it, kept across tones ("the sender SHOULD combine
+  new and old tone reports in the same RTP packet using RFC 2198"; `TONE_DEFAULT_REDUNDANCY` 1,
+  `with_redundancy` for more, `TONE_DEFAULT_MAX_PAYLOAD_SIZE` 1000 octets).
+  `ToneIntervalControl::new(initial, maximum, max_increase)` takes each RTCP report block's
+  fraction lost: at or above `TONE_HIGH_LOSS_FRACTION` (26/256, GCC-02 section 6's 10 %) the
+  interval of initial and interim reports grows by at most `max_increase`, up to `maximum` ("a
+  matter of configuration"); at or below `TONE_LOW_LOSS_FRACTION` (5/256, 2 %) it steps back
+  towards `initial`; `with_loss_thresholds` changes both. No default changes: `audio/tone` is not
+  a default codec and nothing in the engine sends it; `ToneSender` is unchanged.
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x
