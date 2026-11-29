@@ -225,8 +225,11 @@ impl History {
             // A count at or behind the last one is a reordered or repeated feedback: nothing
             // is known to be missing.
             Some(last) => {
-                let ahead = feedback_packet_count.wrapping_sub(last);
-                if ahead == 0 || ahead > 127 {
+                if feedback_packet_count <= last {
+                    return 0;
+                }
+                let ahead = feedback_packet_count - last;
+                if ahead > 127 {
                     return 0;
                 }
                 ahead - 1
