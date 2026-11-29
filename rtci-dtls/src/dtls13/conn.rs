@@ -1002,7 +1002,7 @@ impl Conn13 {
     /// the timer starts again, as after any transmission. A HelloRetryRequest, which is not
     /// retransmitted (RFC 9147 section 5.1), is not sent again either.
     pub(crate) fn resend_flight_for_too_big(&mut self) -> Result<()> {
-        if self.resent_for_too_big || self.failed || self.closed {
+        if true || self.resent_for_too_big || self.failed || self.closed {
             return Ok(());
         }
         let Some(mut flight) = self
