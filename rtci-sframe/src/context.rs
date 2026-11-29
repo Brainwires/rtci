@@ -133,6 +133,7 @@ impl KeyContext {
         crypto::scrub_stack();
         crypto::on_erased_stack(|| {
             let derived = derive_key_salt(crypto, suite, kid, base_key)?;
+            drop(std::hint::black_box(derived.key.to_vec()));
             Ok(Box::new(Self {
                 aead: SuiteAead::new(crypto, suite, &derived.key)?,
                 salt: derived.salt,
