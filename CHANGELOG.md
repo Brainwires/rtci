@@ -433,6 +433,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first sequence number itself, at random as RFC 3550 5.1 has it: every PAUSED names it minus
   one, and the first packet sent carries it, whatever number the application wrote (later
   packets keep the same offset). Streams that sent before pausing are unchanged.
+- **RFC 8888 early reports could be forced by a remote peer** (train 37 review, from
+  ccrows-14). The early report of RFC 8888 section 3.1 (a report that would not fit is sent at
+  once) was triggered by the sequence span waiting, so a peer jumping its sequence number by
+  about 16000 per packet forced up to eight 1200-octet reports per packet received, and one
+  forward jump a burst of some 27. The test now counts packets that arrived and no report has
+  described, and an early report is never built sooner than 5 ms after the previous build.
 
 ### Documentation
 
