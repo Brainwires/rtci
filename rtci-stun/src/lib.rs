@@ -118,6 +118,14 @@ pub mod client;
 pub mod error_code;
 /// The `FINGERPRINT` attribute, a CRC-32 over the message.
 pub mod fingerprint;
+/// The checks the fuzz targets in `fuzz/` run, shared with the replay test of
+/// `fuzz/regressions/`. Built with `cfg(fuzzing)` (cargo-fuzz) or for this crate's tests; not
+/// part of the supported API.
+#[cfg(any(fuzzing, test))]
+#[doc(hidden)]
+pub mod fuzz_oracles;
+#[cfg(test)]
+mod fuzz_regressions_test;
 /// The `MESSAGE-INTEGRITY` and `MESSAGE-INTEGRITY-SHA256` attributes, HMACs over the message.
 pub mod integrity;
 /// The client side of the long-term credential mechanism.

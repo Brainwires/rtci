@@ -30,3 +30,10 @@ path = "fuzz_targets/message_attributes.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "message_roundtrip"
+path = "fuzz_targets/message_roundtrip.rs"
+test = false
+doc = false
+bench = false

@@ -104,6 +104,14 @@ pub mod description;
 pub mod direction;
 /// `a=extmap` RTP header-extension declarations and the well-known extension URIs.
 pub mod extmap;
+/// The checks the fuzz targets in `fuzz/` run, shared with the replay test of
+/// `fuzz/regressions/`. Built with `cfg(fuzzing)` (cargo-fuzz) or for this crate's tests; not
+/// part of the supported API.
+#[cfg(any(fuzzing, test))]
+#[doc(hidden)]
+pub mod fuzz_oracles;
+#[cfg(test)]
+mod fuzz_regressions_test;
 /// Parsing helpers plus the codec and connection-role types shared across descriptions.
 pub mod util;
 

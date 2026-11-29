@@ -86,7 +86,7 @@ use undelivered::{UndeliveredMessage, UndeliveredMode};
 
 #[cfg(test)]
 mod association_test;
-#[cfg(any(fuzzing, feature = "bench"))]
+#[cfg(any(fuzzing, test, feature = "bench"))]
 pub(crate) mod recovery_bench;
 
 /// Incoming stream reset requests held at once while they wait for the peer's TSN or for the

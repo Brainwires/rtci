@@ -90,3 +90,10 @@ path = "fuzz_targets/red.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "header_roundtrip"
+path = "fuzz_targets/header_roundtrip.rs"
+test = false
+doc = false
+bench = false

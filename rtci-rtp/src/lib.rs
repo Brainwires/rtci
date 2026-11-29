@@ -76,6 +76,14 @@ pub mod codec;
 ///
 /// [RFC 8285]: https://datatracker.ietf.org/doc/html/rfc8285
 pub mod extension;
+/// The checks the fuzz targets in `fuzz/` run, shared with the replay test of
+/// `fuzz/regressions/`. Built with `cfg(fuzzing)` (cargo-fuzz) or for this crate's tests; not
+/// part of the supported API.
+#[cfg(any(fuzzing, test))]
+#[doc(hidden)]
+pub mod fuzz_oracles;
+#[cfg(test)]
+mod fuzz_regressions_test;
 /// Entry points for stateful fuzz targets. Gated behind `cfg(fuzzing)`; not part of the
 /// supported API.
 #[cfg(fuzzing)]

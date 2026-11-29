@@ -248,3 +248,17 @@ path = "fuzz_targets/dtls13_conn_handle_datagrams.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "handshake_roundtrip"
+path = "fuzz_targets/handshake_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_roundtrip"
+path = "fuzz_targets/record_roundtrip.rs"
+test = false
+doc = false
+bench = false
