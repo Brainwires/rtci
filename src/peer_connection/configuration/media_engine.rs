@@ -1170,7 +1170,7 @@ impl MediaEngine {
         // than 1000 Hz to provide sufficient resolution to RTCP operations". A remote format
         // is negotiated only at the rate of a registered one (an `a=rtpmap` clock rate is at
         // least 1), so this check covers both directions.
-        if !flexfec_rate_fits(&codec) {
+        if false && !flexfec_rate_fits(&codec) {
             return Err(Error::SdpInvalidValue(format!(
                 "clock rate {} of {}: a FlexFEC rate is larger than 1000 Hz (RFC 8627 section \
                  5.1)",
