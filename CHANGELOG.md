@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- SCTP: once a SACK advertised a_rwnd 0, a new DATA chunk above the largest TSN received is
+  dropped even when silly window avoidance closed the window with some space left (RFC 9260
+  6.2: "When the receiver's advertised window is 0, the receiver MUST drop any new incoming DATA
+  chunk with a TSN larger than the largest TSN received so far"). Before, such a zero window
+  probe was taken whenever it found space. A chunk filling a gap below the largest TSN is taken
+  as before; `with_zero_window_overcommit` still lets the next in-sequence chunk through
+  (`conf/sctp-31-zero-window-probe`).
+
 ### Added
 
 - **The RFC 9260 6.2 zero window renege, as a setting** (`conf/sctp-30-zero-window-renege-setting`;

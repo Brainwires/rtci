@@ -3798,13 +3798,26 @@ impl Association {
                     self.payload_queue.push(d.clone(), self.peer_last_tsn);
                     stream_handle_data = true;
                     taken_through_closed_window = true;
-                } else if self.get_my_receiver_window_credit() > 0 {
+                } else if self.get_my_receiver_window_credit() > 0
+                    && !(window_was_closed
+                        && self
+                            .payload_queue
+                            .get_last_tsn_received()
+                            .is_none_or(|last_tsn| sna32gt(d.tsn, *last_tsn)))
+                {
+                    // RFC 9260 6.2: "When the receiver's advertised window is 0, the receiver
+                    // MUST drop any new incoming DATA chunk with a TSN larger than the largest
+                    // TSN received so far." The window advertised, as for the renege above:
+                    // silly window avoidance advertises 0 with up to a full chunk free, and a
+                    // chunk above the largest TSN (a zero window probe, 6.1 A) goes to the
+                    // full-buffer rules below, which drop it (the overcommit escape aside).
                     // Pass the new chunk to stream level as soon as it arrives
                     self.payload_queue.push(d.clone(), self.peer_last_tsn);
                     stream_handle_data = true;
                     taken_through_closed_window = window_was_closed;
                 } else {
-                    // Receive buffer is full. Two kinds of chunk are still worth taking,
+                    // Receive buffer is full, or the window was advertised as closed and the
+                    // chunk is above the largest TSN. Two kinds of chunk are still worth taking,
                     // because refusing them is not something the application can relieve by
                     // draining.
                     //

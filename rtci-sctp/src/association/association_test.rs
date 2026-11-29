@@ -1869,6 +1869,63 @@ fn after_a_closed_window_is_advertised_new_data_above_the_largest_tsn_is_dropped
     Ok(())
 }
 
+/// RFC 9260 6.2, "When the receiver's advertised window is 0, the receiver MUST drop any new
+/// incoming DATA chunk with a TSN larger than the largest TSN received so far", where the
+/// window advertised is 0 by silly window avoidance with space left: three 1 KiB chunks in a
+/// 4 KiB buffer leave 1 KiB free, less than a full chunk (1388 bytes), so a_rwnd is 0. A new
+/// chunk above the largest TSN that would still fit is dropped and left out of the SACK; one
+/// that fills the gap below it is taken.
+#[test]
+fn after_silly_window_avoidance_advertised_a_closed_window_new_data_above_the_largest_tsn_is_dropped()
+-> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    // `first + 2` is missing: a gap below the largest TSN.
+    for offset in [0u32, 1, 3] {
+        a.handle_data(&ordered_fragment(
+            first.wrapping_add(offset),
+            offset == 0,
+            false,
+        ))?;
+    }
+    assert_eq!(a.bytes_in_reassembly_queues(), 3 * FULL_BUFFER_CHUNK);
+    let free = a.get_my_receiver_window_credit() as usize;
+    assert!(
+        free >= FULL_BUFFER_CHUNK,
+        "the next chunk fits: {free} bytes free"
+    );
+    let sack = a.create_selective_ack_chunk();
+    assert_eq!(
+        sack.advertised_receiver_window_credit, 0,
+        "silly window avoidance closes the window"
+    );
+
+    a.immediate_ack_triggered = false;
+    a.handle_data(&ordered_fragment(first.wrapping_add(4), false, false))?;
+    assert_eq!(
+        a.bytes_in_reassembly_queues(),
+        3 * FULL_BUFFER_CHUNK,
+        "dropped: above the largest TSN"
+    );
+    assert!(a.immediate_ack_triggered, "a SACK at once");
+    let sack = a.create_selective_ack_chunk();
+    assert_eq!(sack.cumulative_tsn_ack, first.wrapping_add(1));
+    let blocks: Vec<(u16, u16)> = sack
+        .gap_ack_blocks
+        .iter()
+        .map(|block| (block.start, block.end))
+        .collect();
+    assert_eq!(blocks, vec![(2, 2)], "only what was accepted");
+
+    a.handle_data(&ordered_fragment(first.wrapping_add(2), false, false))?;
+    assert_eq!(
+        a.peer_last_tsn,
+        first.wrapping_add(3),
+        "the gap filler is taken"
+    );
+    Ok(())
+}
+
 #[path = "message_selection_test.rs"]
 mod message_selection_test;
 
