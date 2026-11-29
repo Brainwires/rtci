@@ -969,19 +969,9 @@ pub fn register_default_interceptors_with_options(
     let pacer_immediate_release = options.pacer_immediate_release;
     let pacer_queue_overflow = options.pacer_queue_overflow;
     let pacer_backlog = options.pacer_backlog;
+    // MUTATION (audit-10): the congestion controller is left out of the standard set.
+    let _ = (congestion_control, congestion_control_builder);
     let registry = registry
-        .with_per_rtp_session(
-            Slot::CongestionControl,
-            PerRtpSession::with_first_for_sessions(congestion_control, {
-                let transports = transports.clone();
-                move |session| {
-                    let (controller, handle) =
-                        congestion_control_builder(session).build_with_handle();
-                    transports.insert_congestion_control(session, handle);
-                    controller
-                }
-            }),
-        )
         // The remote description's `b=TIAS` / `b=AS` bounds the estimate on its way to the
         // pacer (RFC 9429 section 5.10); the peer connection feeds it when an answer is
         // applied.
