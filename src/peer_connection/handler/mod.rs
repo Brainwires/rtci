@@ -1338,6 +1338,8 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         // when its handshake starts, say): announce it behind what is queued.
         self.announce_transport_states();
         self.announce_lite_candidate_update();
+        // RFC 8108 6.2: a waiting sender leaves a reporting SSRC that said BYE.
+        self.redraw_retired_reporting_ssrcs();
         // Drain the backlog before sweeping the pipeline again: anything a sweep adds lands
         // behind it anyway, and the sweep runs once the backlog is empty.
         while let Some(evt) = self.pipeline_context.event_outs.pop_front() {

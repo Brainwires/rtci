@@ -1020,6 +1020,8 @@ impl RTCPeerConnection {
         // A FEC session with no media left to protect (RFC 5109 section 14.1) is offered
         // rejected.
         self.stop_fec_sessions_without_media()?;
+        // RFC 8108 6.2: a sender is not offered on a reporting SSRC that said BYE.
+        self.redraw_retired_reporting_ssrcs();
 
         // Staging, not restarting: the offer must advertise fresh ICE credentials, but JSEP
         // requires `createOffer` to be free of side effects, and inbound STUN is still being
@@ -1306,6 +1308,8 @@ impl RTCPeerConnection {
             return Err(Error::ErrIncorrectSignalingState);
         }
 
+        // RFC 8108 6.2: a sender is not answered on a reporting SSRC that said BYE.
+        self.redraw_retired_reporting_ssrcs();
         let mut connection_role = self.setting_engine.answering_dtls_role.to_connection_role();
         // RFC 5763 §5: "The answerer MUST use either a setup attribute value of setup:active or
         // setup:passive." `actpass` is an offer-only value, so an answering role of
@@ -4828,8 +4832,10 @@ impl RTCPeerConnection {
 
     /// Removes the track of a sender (W3C `removeTrack`).
     ///
-    /// The sender's track becomes null and it stops sending (an RTCP BYE goes out for each of
-    /// its streams); the sender itself stays, with its parameters and streams, and still
+    /// The sender's track becomes null and it stops sending media; its streams stay
+    /// participants of the RTP session and go on reporting, with no RTCP BYE (RFC 8108
+    /// section 6.2: a BYE is final, and the SSRCs are kept for a track given again; the BYE
+    /// goes when the transceiver stops). The sender itself stays, with its parameters and streams, and still
     /// appears in [`get_senders`](Self::get_senders). The transceiver's direction loses
     /// "send" (sendrecv becomes recvonly, sendonly becomes inactive) and the
     /// negotiation-needed flag is updated. Nothing happens when the transceiver is stopping
@@ -4861,7 +4867,7 @@ impl RTCPeerConnection {
         if !sender.has_track() {
             return Ok(());
         }
-        sender.detach_track(&mut self.interceptor);
+        sender.detach_track();
 
         let has_recv = transceiver.direction().has_recv();
         transceiver.set_direction(RTCRtpTransceiverDirection::from_send_recv(false, has_recv));

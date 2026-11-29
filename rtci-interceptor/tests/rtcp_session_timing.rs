@@ -410,6 +410,110 @@ fn several_local_ssrcs_report_together_once_per_interval() {
     }
 }
 
+/// The local SSRCs whose SR or RR a compound packet carries.
+fn reporting(sent: &Sent) -> Vec<u32> {
+    let mut ssrcs: Vec<u32> = sent
+        .get::<rtcp::sender_report::SenderReport>()
+        .iter()
+        .map(|sr| sr.ssrc)
+        .chain(sent.get::<ReceiverReport>().iter().map(|rr| rr.ssrc))
+        .collect();
+    ssrcs.sort_unstable();
+    ssrcs.dedup();
+    ssrcs
+}
+
+/// RFC 8108 5.3.1: "If compatibility with non-updated endpoints is a concern, the number of
+/// reports from different SSRCs aggregated into a single compound RTCP packet SHOULD either be
+/// limited to two reports or aggregation ought not be used at all"
+/// (`RtcpSessionBuilder::with_report_aggregation_limit`). Three local SSRCs send and one
+/// remote SSRC is received for ten seconds. Without a limit a regular packet carries all three
+/// reports (the precondition: there is something to limit); with a limit of two or of one no
+/// compound packet carries more reports than that, every SSRC still reports about once a
+/// second, the report blocks about the remote SSRC still go out, and when the streams stop
+/// the BYE packets keep to the limit too and name every SSRC once.
+#[test]
+fn a_limit_on_aggregation_keeps_each_compound_packet_to_that_many_reports() {
+    for limit in [None, Some(2), Some(1)] {
+        let mut chain = chain(builder().with_report_aggregation_limit(limit));
+        let base = Instant::now();
+        for ssrc in [10, 20, 30] {
+            chain.bind_local_stream(&video(ssrc));
+        }
+        chain.bind_remote_stream(&video(200));
+        control(&mut chain, base, RtcpSessionControl::Start);
+
+        let mut sent = vec![];
+        for step in 0..200u32 {
+            let now = base + secs(0.05) * step;
+            for ssrc in [10, 20, 30] {
+                chain
+                    .handle_write(rtp(now, ssrc, step as u16, step * 4500))
+                    .unwrap();
+            }
+            chain
+                .handle_read(rtp(now, 200, step as u16, step * 4500))
+                .unwrap();
+            let _ = read(&mut chain);
+            sent.extend(run(&mut chain, now));
+        }
+
+        assert!(sent.iter().all(Sent::is_compound), "{limit:?}");
+        let most = sent.iter().map(|s| reporting(s).len()).max().unwrap_or(0);
+        match limit {
+            None => assert_eq!(3, most, "the reports are aggregated without a limit"),
+            Some(limit) => assert!(
+                (1..=limit).contains(&most),
+                "{limit}: a compound packet with {most} reports"
+            ),
+        }
+        for ssrc in [10, 20, 30] {
+            let count = sent.iter().filter(|s| reporting(s).contains(&ssrc)).count();
+            assert!(
+                count >= 5,
+                "{limit:?}: SSRC {ssrc} reported {count} times in ten seconds"
+            );
+        }
+        let blocks = sent.iter().filter(|s| s.reported().contains(&200)).count();
+        assert!(
+            blocks >= 5,
+            "{limit:?}: the remote SSRC was reported on {blocks} times in ten seconds"
+        );
+
+        let end = base + secs(10.0);
+        for ssrc in [10, 20, 30] {
+            chain.unbind_local_stream(&video(ssrc));
+        }
+        let after = run(&mut chain, end + secs(0.5));
+        let goodbyes: Vec<&Sent> = after.iter().filter(|s| s.goodbye().is_some()).collect();
+        let mut said: Vec<u32> = goodbyes
+            .iter()
+            .flat_map(|s| s.goodbye().expect("a BYE").sources.clone())
+            .collect();
+        said.sort_unstable();
+        assert_eq!(
+            vec![10, 20, 30],
+            said,
+            "{limit:?}: every SSRC says BYE once"
+        );
+        for goodbye in &goodbyes {
+            let reports = reporting(goodbye).len();
+            assert!(
+                reports <= limit.unwrap_or(3),
+                "{limit:?}: {reports} reports"
+            );
+            assert_eq!(
+                reports,
+                goodbye.goodbye().expect("a BYE").sources.len(),
+                "{limit:?}: each SSRC that says BYE reports before it"
+            );
+        }
+        if limit.is_none() {
+            assert_eq!(1, goodbyes.len(), "one BYE packet without a limit");
+        }
+    }
+}
+
 /// RFC 8108 5.3.2 step b: the transmission time an aggregated SSRC "would have had if it had
 /// not been aggregated" is its tn after reconsideration alone: "suppression based on
 /// T_rr_interval MUST NOT be used in this calculation".

@@ -9,6 +9,7 @@ use rtci::interceptor::{
     FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, Registry, Slot, StreamInfo,
     TaggedPacket,
 };
+use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
     DefaultInterceptorOptions, register_default_interceptors,
@@ -1912,6 +1913,361 @@ fn stop_says_bye_for_the_senders_streams_and_stops_receiving() -> Result<()> {
         received,
         "nothing is received"
     );
+    Ok(())
+}
+
+/// A track for the offerer's sender: one coding that names no SSRC and no codec, so the
+/// sender keeps its negotiated encodings (W3C `replaceTrack`).
+fn a_track() -> MediaStreamTrack {
+    MediaStreamTrack::new(
+        "stream".to_owned(),
+        "camera".to_owned(),
+        "camera".to_owned(),
+        RtpCodecKind::Video,
+        vec![RTCRtpEncodingParameters::default()],
+    )
+}
+
+/// RFC 3550 6.6 / RFC 8108 6.2: "the RTCP BYE SHOULD be the last RTP/RTCP packet sent in the
+/// RTP session for an SSRC". The SSRCs that sent anything after the compound packet in which
+/// they said BYE: their RTP, or an SR, RR or SDES chunk of theirs.
+fn heard_after_bye(tap: &Tap) -> Vec<u32> {
+    let tap = tap.lock().expect("tap");
+    let mut gone: Vec<u32> = vec![];
+    let mut heard = vec![];
+    for left in tap.iter() {
+        match left {
+            Left::Rtp(ssrc) => {
+                if gone.contains(ssrc) {
+                    heard.push(*ssrc);
+                }
+            }
+            Left::Rtcp(packets) => {
+                for packet in packets {
+                    let any = packet.as_any();
+                    let sources: Vec<u32> = if let Some(sr) = any.downcast_ref::<SenderReport>() {
+                        vec![sr.ssrc]
+                    } else if let Some(rr) = any.downcast_ref::<ReceiverReport>() {
+                        vec![rr.ssrc]
+                    } else if let Some(sdes) =
+                        any.downcast_ref::<rtci::rtcp::source_description::SourceDescription>()
+                    {
+                        sdes.chunks.iter().map(|chunk| chunk.source).collect()
+                    } else {
+                        vec![]
+                    };
+                    heard.extend(sources.into_iter().filter(|ssrc| gone.contains(ssrc)));
+                }
+                for packet in packets {
+                    if let Some(goodbye) = packet.as_any().downcast_ref::<Goodbye>() {
+                        gone.extend(goodbye.sources.iter().copied());
+                    }
+                }
+            }
+        }
+    }
+    heard
+}
+
+/// RFC 8108 section 6.2: "Temporary suspension of media transmission using a particular RTP
+/// stream (SSRC) needs to maintain that SSRC as an active participant, by continuing RTCP
+/// transmission for it", and a BYE is final: "If an endpoint needs to restart an RTP stream
+/// after sending an RTCP BYE for its SSRC, it needs to generate a new SSRC value for that
+/// stream". W3C `replaceTrack(null)` and `removeTrack` suspend a sender whose encodings keep
+/// their SSRCs for the next track, so neither says BYE: the SSRC goes on reporting, the
+/// receiver's track is not muted, and a track given again is sent on the same SSRC. The BYE
+/// comes when the transceiver stops (the negative half: the tap sees it then).
+#[test]
+fn a_sender_without_a_track_stays_a_participant_and_resumes_on_its_ssrc() -> Result<()> {
+    for remove in [false, true] {
+        let (offerer, tap) = Peer::tapped("10.0.0.1:5000", false)?;
+        let (mut world, sender) =
+            World::connected_peers([offerer, Peer::new("10.0.0.2:5000", false)?])?;
+        let (ssrc, _, _) = world.sender_stream(sender);
+        world.peers[0]
+            .pc
+            .rtp_sender(sender)
+            .expect("sender")
+            .replace_track(Some(a_track()))?;
+        world.send_media(sender, FIRST_SEQ, 25)?;
+        let until = world.now + Duration::from_secs(2);
+        world.run_until(until)?;
+        assert!(
+            reports(&tap)
+                .iter()
+                .any(|report| report.ssrc == ssrc && report.sender),
+            "remove {remove}: the stream's SSRC {ssrc} reports while it sends: {:?}",
+            reports(&tap)
+        );
+
+        let suspended = tap.lock().expect("tap").len();
+        if remove {
+            world.peers[0].pc.remove_track(sender)?;
+        } else {
+            world.peers[0]
+                .pc
+                .rtp_sender(sender)
+                .expect("sender")
+                .replace_track(None)?;
+        }
+        assert!(
+            world.peers[0]
+                .pc
+                .rtp_sender(sender)
+                .expect("sender")
+                .track()
+                .is_none(),
+            "remove {remove}: the sender's track is null"
+        );
+        let until = world.now + Duration::from_secs(4);
+        world.run_until(until)?;
+        assert!(
+            !goodbyes(&tap).contains(&ssrc),
+            "remove {remove}: the suspended SSRC {ssrc} said BYE: {:?}",
+            goodbyes(&tap)
+        );
+        let while_suspended: Vec<Report> = reports(&tap)
+            .into_iter()
+            .filter(|report| report.at >= suspended && report.ssrc == ssrc)
+            .collect();
+        assert!(
+            !while_suspended.is_empty(),
+            "remove {remove}: the suspended SSRC {ssrc} goes on reporting: {:?}",
+            reports(&tap)
+        );
+        assert_eq!(
+            0, world.peers[1].muted,
+            "remove {remove}: the track was muted"
+        );
+
+        // A track again: the same SSRC sends, without a negotiation.
+        world.peers[0]
+            .pc
+            .rtp_sender(sender)
+            .expect("sender")
+            .replace_track(Some(a_track()))?;
+        assert_eq!(ssrc, world.sender_stream(sender).0, "remove {remove}");
+        let received = world.peers[1].read_rtp.len();
+        world.send_media(sender, FIRST_SEQ + 25, 25)?;
+        assert!(
+            world.peers[1].read_rtp[received..]
+                .iter()
+                .any(|&(from, sequence_number)| from == ssrc && sequence_number >= FIRST_SEQ + 25),
+            "remove {remove}: the media resumed on {ssrc}"
+        );
+        assert!(!goodbyes(&tap).contains(&ssrc), "remove {remove}");
+        assert_eq!(0, world.peers[1].muted, "remove {remove}");
+
+        // Stopping is permanent: the SSRC says BYE, and nothing of it follows.
+        world.peers[0]
+            .pc
+            .rtp_transceiver(RTCRtpTransceiverId::from(sender))
+            .expect("transceiver")
+            .stop()?;
+        let until = world.now + Duration::from_secs(2);
+        world.run_until(until)?;
+        assert!(
+            goodbyes(&tap).contains(&ssrc),
+            "remove {remove}: the stopped SSRC {ssrc} said BYE: {:?}",
+            goodbyes(&tap)
+        );
+        assert_eq!(Vec::<u32>::new(), heard_after_bye(&tap), "remove {remove}");
+    }
+    Ok(())
+}
+
+/// RFC 8108 section 6.2 on the reporting SSRC's way out. A receive-only endpoint reports from
+/// an SSRC of its own (`x`); a stream it adds is minted on it (RFC 8108 6.1,
+/// `a_receiver_that_starts_sending_sends_on_the_ssrc_it_reported_from`). Here that stream
+/// waits for a negotiation while another of its senders starts first, on a new SSRC: `x` is
+/// no longer needed for reporting and leaves the session with a BYE. When the waiting stream
+/// starts later it must not bring `x` back ("If an endpoint needs to restart an RTP stream
+/// after sending an RTCP BYE for its SSRC, it needs to generate a new SSRC value for that
+/// stream"): it is sent, and received, on a new SSRC, and nothing is sent from an SSRC after
+/// its BYE.
+#[test]
+fn a_stream_minted_on_the_reporting_ssrc_does_not_restart_it_after_its_bye() -> Result<()> {
+    let (answerer, tap) = Peer::tapped("10.0.0.2:5000", false)?;
+    let (mut world, sender) =
+        World::connected_peers([Peer::new("10.0.0.1:5000", false)?, answerer])?;
+    world.send_media(sender, FIRST_SEQ, 25)?;
+    let until = world.now + Duration::from_secs(2);
+    world.run_until(until)?;
+    let reporting = reports(&tap).first().expect("the receiver reports").ssrc;
+
+    // The waiting stream: a sendonly transceiver the answerer adds, minted on `x`.
+    let waiting = world.peers[1].pc.add_transceiver_from_kind(
+        RtpCodecKind::Video,
+        Some(RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Sendonly,
+            streams: vec![],
+            send_encodings: vec![RTCRtpEncodingParameters {
+                active: true,
+                ..Default::default()
+            }],
+        }),
+    )?;
+    let waiting = world.peers[1]
+        .pc
+        .rtp_transceiver(waiting)
+        .and_then(|t| t.sender())
+        .expect("a sendonly transceiver has a sender");
+    assert_eq!(
+        reporting,
+        encoding_ssrcs(&mut world, 1, waiting).0,
+        "the added stream is minted on the reporting SSRC"
+    );
+
+    // The offerer offers to receive too; the answerer's receiving transceiver starts sending,
+    // on a new SSRC, in the answer (which cannot carry the added transceiver).
+    let now = world.now;
+    world.peers[0]
+        .pc
+        .rtp_transceiver(RTCRtpTransceiverId::from(sender))
+        .expect("transceiver")
+        .set_direction(RTCRtpTransceiverDirection::Sendrecv)?;
+    let offer = world.peers[0].pc.create_offer(None)?;
+    world.peers[0]
+        .pc
+        .set_local_description(now, offer.clone())?;
+    world.peers[1].pc.set_remote_description(now, offer)?;
+    let back = world.answerer_sender()?;
+    let answer = world.peers[1].pc.create_answer(None)?;
+    world.peers[1]
+        .pc
+        .set_local_description(now, answer.clone())?;
+    world.peers[0].pc.set_remote_description(now, answer)?;
+    world.pump()?;
+    let first = encoding_ssrcs(&mut world, 1, back).0;
+    assert_ne!(
+        reporting, first,
+        "the receiving transceiver sends on a new SSRC"
+    );
+    for n in 0..10u16 {
+        world.send_back(back, 100 + n)?;
+    }
+    let until = world.now + Duration::from_secs(3);
+    world.run_until(until)?;
+    assert!(
+        goodbyes(&tap).contains(&reporting),
+        "the reporting SSRC {reporting} left with a BYE once another stream reported: {:?}",
+        goodbyes(&tap)
+    );
+
+    // The waiting stream is negotiated and starts.
+    world.renegotiate_from_answerer(sender)?;
+    let restarted = encoding_ssrcs(&mut world, 1, waiting).0;
+    assert_ne!(
+        reporting, restarted,
+        "the waiting stream starts on a new SSRC, not on the one that said BYE"
+    );
+    for n in 0..25u16 {
+        world.send_back(waiting, 500 + n)?;
+    }
+    let until = world.now + Duration::from_secs(3);
+    world.run_until(until)?;
+    assert!(
+        first_rtp(&tap, restarted, 0).is_some(),
+        "the waiting stream sent on {restarted}"
+    );
+    assert!(
+        world.peers[0]
+            .read_rtp
+            .iter()
+            .any(|(ssrc, _)| *ssrc == restarted),
+        "the offerer received the waiting stream on {restarted}"
+    );
+    assert_eq!(
+        Vec::<u32>::new(),
+        heard_after_bye(&tap),
+        "an SSRC sent after its BYE"
+    );
+    Ok(())
+}
+
+/// RFC 8108 section 5.3.1: "If compatibility with non-updated endpoints is a concern, the
+/// number of reports from different SSRCs aggregated into a single compound RTCP packet
+/// SHOULD either be limited to two reports or aggregation ought not be used at all"
+/// (`DefaultInterceptorOptions::rtcp_report_aggregation_limit`). The offerer sends a stream
+/// and its RTX stream (two SSRCs that report) and receives one. By default the two reports
+/// share compound packets (the precondition: there is something to limit); with a limit of
+/// one every compound packet carries one SSRC's report, both SSRCs still report, and the
+/// stream's SSRC still reports on the remote one.
+#[test]
+fn with_aggregation_limited_to_one_each_compound_packet_carries_one_report() -> Result<()> {
+    for limit in [None, Some(1)] {
+        let (offerer, tap) = Peer::tapped_with("10.0.0.1:5000", |options| {
+            options.rtcp_report_aggregation_limit = limit
+        })?;
+        let (mut world, sender) =
+            World::connected_peers([offerer, Peer::new("10.0.0.2:5000", false)?])?;
+        let (media, rtx, _) = world.sender_stream(sender);
+        let rtx = rtx.expect("RTX is negotiated");
+        const OPENING: u16 = 10;
+        world.send_media(sender, FIRST_SEQ, OPENING)?;
+        let back = world.answerer_sender()?;
+        world.renegotiate_from_answerer(sender)?;
+        let remote = encoding_ssrcs(&mut world, 1, back).0;
+        // One of the offerer's packets is lost and asked for again: its RTX SSRC sends.
+        world.drop_once = Some((media, FIRST_SEQ + OPENING + 5));
+        let mut n = 0u16;
+        let deadline = world.now + Duration::from_secs(15);
+        while world.now < deadline {
+            world.send_media(sender, FIRST_SEQ + OPENING + n, 1)?;
+            world.send_back(back, 100 + n)?;
+            n += 1;
+        }
+        assert!(
+            first_rtp(&tap, rtx, 0).is_some(),
+            "{limit:?}: the RTX SSRC sent"
+        );
+        // The reporting SSRCs of each datagram, after the RTX SSRC's first packet.
+        let from = first_rtp(&tap, rtx, 0).unwrap_or(0);
+        let mut grouped: Vec<(usize, Vec<u32>)> = vec![];
+        for report in reports(&tap).into_iter().filter(|report| report.at > from) {
+            match grouped.last_mut() {
+                Some((at, ssrcs)) if *at == report.at => {
+                    if !ssrcs.contains(&report.ssrc) {
+                        ssrcs.push(report.ssrc);
+                    }
+                }
+                _ => grouped.push((report.at, vec![report.ssrc])),
+            }
+        }
+        let per_packet: Vec<Vec<u32>> = grouped.into_iter().map(|(_, ssrcs)| ssrcs).collect();
+        let with_both = per_packet
+            .iter()
+            .filter(|ssrcs| ssrcs.contains(&media) && ssrcs.contains(&rtx))
+            .count();
+        let reports_of = |ssrc: u32| {
+            per_packet
+                .iter()
+                .filter(|ssrcs| ssrcs.contains(&ssrc))
+                .count()
+        };
+        assert!(
+            reports_of(media) >= 3 && reports_of(rtx) >= 3,
+            "{limit:?}: both SSRCs report ({media}: {}, {rtx}: {}): {per_packet:?}",
+            reports_of(media),
+            reports_of(rtx)
+        );
+        assert!(
+            reports(&tap).iter().any(
+                |report| report.ssrc == media && report.blocks.iter().any(|b| b.ssrc == remote)
+            ),
+            "{limit:?}: the stream's SSRC reports on the remote SSRC {remote}"
+        );
+        match limit {
+            None => assert!(
+                with_both >= 2,
+                "the default aggregates the two reports: {per_packet:?}"
+            ),
+            Some(_) => assert!(
+                per_packet.iter().all(|ssrcs| ssrcs.len() == 1),
+                "a compound packet with more than one report: {per_packet:?}"
+            ),
+        }
+    }
     Ok(())
 }
 

@@ -191,7 +191,7 @@ impl RTCPeerConnection {
             if let Some(sender) = self.rtp_transceivers[id].sender_mut()
                 && sender.has_track()
             {
-                sender.detach_track(&mut self.interceptor);
+                sender.detach_track();
             }
             return Ok(());
         };

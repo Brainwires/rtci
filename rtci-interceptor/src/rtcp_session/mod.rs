@@ -376,6 +376,7 @@ pub struct RtcpSessionBuilder {
     cname: Option<String>,
     point_to_point: Option<bool>,
     report_from_every_ssrc: bool,
+    report_aggregation_limit: Option<usize>,
     immediate_congestion_feedback: bool,
     congestion_feedback_in_budget: bool,
     minimum_session_bandwidth: u64,
@@ -399,6 +400,7 @@ impl Default for RtcpSessionBuilder {
             cname: None,
             point_to_point: None,
             report_from_every_ssrc: false,
+            report_aggregation_limit: None,
             immediate_congestion_feedback: true,
             congestion_feedback_in_budget: false,
             minimum_session_bandwidth: RTCP_SESSION_MIN_BANDWIDTH,
@@ -503,6 +505,27 @@ impl RtcpSessionBuilder {
     /// under the cap 24 kbit/s lower and three times as many calls took over 20 s to recover.
     pub fn with_report_from_every_ssrc(mut self, every: bool) -> Self {
         self.report_from_every_ssrc = every;
+        self
+    }
+
+    /// The most local SSRCs whose reports (SR or RR) one compound packet carries, BYE packets
+    /// included; `None` (the default) puts in every participating SSRC whose report fits the
+    /// MTU (RFC 8108 section 5.3, section 5.3.2's scheduling). `Some(2)` and `Some(1)` are the
+    /// two forms of RFC 8108 section 5.3.1 for a session with peers that predate it: "If
+    /// compatibility with non-updated endpoints is a concern, the number of reports from
+    /// different SSRCs aggregated into a single compound RTCP packet SHOULD either be limited
+    /// to two reports or aggregation ought not be used at all" (`Some(0)` is taken as
+    /// `Some(1)`). Such a peer divides no compound packet by its number of reporting SSRCs
+    /// (section 5.3.1's `div_packet_size`), so it over-estimates the average RTCP packet size
+    /// and reports less often, by up to the number of SSRCs aggregated.
+    ///
+    /// An SSRC left out keeps its own timer and reports in a packet of its own when it
+    /// expires; the reception report blocks go with the SSRC that carries them, in its own
+    /// packet when it is left out of another one. The reports RFC 7160 section 4.1 requires
+    /// after a clock rate switch (a MUST: the SRs of the other clock rates follow the current
+    /// one) are always in, whatever the limit.
+    pub fn with_report_aggregation_limit(mut self, limit: Option<usize>) -> Self {
+        self.report_aggregation_limit = limit.map(|limit| limit.max(1));
         self
     }
 
@@ -650,6 +673,7 @@ impl RtcpSessionBuilder {
             cname: template.cname.clone(),
             point_to_point: template.point_to_point,
             report_from_every_ssrc: template.report_from_every_ssrc,
+            report_aggregation_limit: template.report_aggregation_limit,
             immediate_congestion_feedback: template.immediate_congestion_feedback,
             congestion_feedback_in_budget: template.congestion_feedback_in_budget,
             minimum_session_bandwidth: template.minimum_session_bandwidth,
@@ -681,6 +705,7 @@ impl RtcpSessionBuilder {
             cname,
             point_to_point: self.point_to_point,
             report_from_every_ssrc: self.report_from_every_ssrc,
+            report_aggregation_limit: self.report_aggregation_limit,
             random: self.random,
 
             joins_on_start: self.joins_on_start,
@@ -831,7 +856,9 @@ struct Member {
 
 /// RFC 3550 6.3.7: a BYE waiting its turn in a session of more than fifty members.
 struct ByeBackoff {
-    packets: Vec<Box<dyn rtcp::Packet>>,
+    /// The compound packets that carry the BYE (more than one under
+    /// [`RtcpSessionBuilder::with_report_aggregation_limit`]).
+    groups: Vec<Vec<Box<dyn rtcp::Packet>>>,
     size: f64,
     tp: Instant,
     tn: Instant,
@@ -943,6 +970,8 @@ pub struct RtcpSessionInterceptor {
     cname: String,
     point_to_point: Option<bool>,
     report_from_every_ssrc: bool,
+    /// [`RtcpSessionBuilder::with_report_aggregation_limit`]: at least one.
+    report_aggregation_limit: Option<usize>,
     random: Box<dyn RtcpRandom>,
 
     /// [`RtcpSessionBuilder::with_share_following_send_rate`].
@@ -2679,11 +2708,27 @@ impl RtcpSessionInterceptor {
         let block = 24;
 
         let reporter = self.reporter();
+        // RFC 8108 5.3.1 (`with_report_aggregation_limit`): how many SSRCs report in this
+        // packet. The SSRC that carries the blocks reports right behind the leader and the
+        // clock rate switch's SSRCs, so it is in unless they take every place; when it is not,
+        // the blocks wait for its own packet (each block is about the interval since the
+        // last one, so a block taken and not sent would lose an interval).
+        let limit = self.report_aggregation_limit.unwrap_or(usize::MAX);
+        let reporter_in = match reporter {
+            None => true,
+            Some(index) if index == first || switched.contains(&index) => true,
+            Some(_) => 1 + switched.len() < limit,
+        };
         let mut blocks = vec![];
-        if shape == Shape::Full {
+        if shape == Shape::Full && (reporter_in || self.report_from_every_ssrc) {
             // What is left for report blocks once every participant's report and CNAME are
             // in: the streams that do not fit are reported next time (RFC 3550 6.1).
-            let participants = self.locals.iter().filter(|l| l.participates()).count();
+            let participants = self
+                .locals
+                .iter()
+                .filter(|l| l.participates())
+                .count()
+                .min(limit.max(1 + switched.len()));
             // RFC 6679 section 5.2: the reports and the ECN summary share the MTU; the summary
             // is given room for its senders, up to half the packet, before the blocks are sized.
             let summary_reserve = self.ecn_summary_reserve(budget / 2);
@@ -2761,6 +2806,10 @@ impl RtcpSessionInterceptor {
                 others.insert(0, reporter);
             }
             for index in others {
+                if included.len() >= limit {
+                    // RFC 8108 5.3.1: the rest keep their own timers, as those that do not fit.
+                    break;
+                }
                 let own_blocks = blocks_of(index, self.locals[index].ssrc);
                 let size = 28 + block * own_blocks.len() + chunk;
                 if size > budget && Some(index) != reporter {
@@ -2931,9 +2980,8 @@ impl RtcpSessionInterceptor {
             return;
         }
         let departing = std::mem::take(&mut self.departing);
-        let mut reports: Vec<Box<dyn rtcp::Packet>> = vec![];
-        let mut chunks = vec![];
-        let mut sources = vec![];
+        // Each departing SSRC's last report, its SDES chunk and its SSRC.
+        let mut leaving: Vec<(Box<dyn rtcp::Packet>, SourceDescriptionChunk, u32)> = vec![];
         for mut local in departing {
             self.collided.remove(&local.ssrc);
             // "A participant which never sent an RTP or RTCP packet MUST NOT send a BYE."
@@ -2944,35 +2992,53 @@ impl RtcpSessionInterceptor {
             let was_sender = local
                 .last_rtp
                 .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() <= horizon);
-            match local.stream.generate_report(now).filter(|_| was_sender) {
-                Some(report) => reports.push(boxed(report)),
-                None => reports.push(boxed(ReceiverReport {
+            let report = match local.stream.generate_report(now).filter(|_| was_sender) {
+                Some(report) => boxed(report),
+                None => boxed(ReceiverReport {
                     ssrc: local.ssrc,
                     ..Default::default()
-                })),
-            }
-            chunks.push(self.sdes_chunk(local.ssrc));
-            sources.push(local.ssrc);
+                }),
+            };
+            leaving.push((report, self.sdes_chunk(local.ssrc), local.ssrc));
         }
-        if sources.is_empty() {
+        if leaving.is_empty() {
             return;
         }
-        let mut packets = reports;
-        packets.push(boxed(SourceDescription { chunks }));
-        packets.push(boxed(Goodbye {
-            sources,
-            reason: Default::default(),
-        }));
+        // RFC 8108 5.3.1 (`with_report_aggregation_limit`): as many SSRCs to a compound packet
+        // as the limit allows.
+        let limit = self.report_aggregation_limit.unwrap_or(usize::MAX);
+        let mut groups: Vec<Vec<Box<dyn rtcp::Packet>>> = vec![];
+        let mut leaving = leaving.into_iter().peekable();
+        while leaving.peek().is_some() {
+            let mut packets: Vec<Box<dyn rtcp::Packet>> = vec![];
+            let mut chunks = vec![];
+            let mut sources = vec![];
+            for (report, chunk, ssrc) in leaving.by_ref().take(limit) {
+                packets.push(report);
+                chunks.push(chunk);
+                sources.push(ssrc);
+            }
+            packets.push(boxed(SourceDescription { chunks }));
+            packets.push(boxed(Goodbye {
+                sources,
+                reason: Default::default(),
+            }));
+            groups.push(packets);
+        }
 
         if self.member_count() >= BYE_BACKOFF_MEMBERS && !self.left {
             // RFC 3550 6.3.7: in a large session the BYE takes its turn.
-            let size = (wire_size(&packets) + self.srtcp_overhead) as f64;
+            let size = groups
+                .iter()
+                .map(|packets| wire_size(packets) + self.srtcp_overhead)
+                .max()
+                .unwrap_or(0) as f64;
             let mut input = self.interval_input(now, false, true, 0, false);
             input.members = 1;
             input.avg_rtcp_size = size;
             let t = randomized_interval(deterministic_interval(&input), self.unit());
             self.bye = Some(ByeBackoff {
-                packets,
+                groups,
                 size,
                 tp: now,
                 tn: after(now, t),
@@ -2980,7 +3046,9 @@ impl RtcpSessionInterceptor {
             });
         } else if self.member_count() < BYE_BACKOFF_MEMBERS {
             self.compound_sent = true;
-            self.send(now, packets);
+            for packets in groups {
+                self.send(now, packets);
+            }
         }
         // Leaving a session of more than fifty members at once: without a BYE (6.3.7 allows
         // it), since the transport does not outlive the back-off.
@@ -3139,9 +3207,11 @@ impl RtcpSessionInterceptor {
             return;
         };
         if after(bye.tp, t) <= now {
-            let packets = std::mem::take(&mut bye.packets);
+            let groups = std::mem::take(&mut bye.groups);
             self.bye = None;
-            self.send(now, packets);
+            for packets in groups {
+                self.send(now, packets);
+            }
         } else {
             bye.tn = after(bye.tp, t);
         }

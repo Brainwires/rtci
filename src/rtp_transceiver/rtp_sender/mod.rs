@@ -660,9 +660,13 @@ impl RTCRtpSender<'_> {
     /// encodings as its codings. A sender that no description carries yet, or that has no
     /// encodings, takes the new track's own codings (the SSRCs the application chose) instead.
     ///
-    /// `None`: the sender stops sending (an RTCP BYE goes out for each of its streams) and
-    /// its track becomes null; [`write_rtp`](Self::write_rtp) is refused until it has a track
-    /// again.
+    /// `None`: the sender stops sending media and its track becomes null;
+    /// [`write_rtp`](Self::write_rtp) is refused until it has a track again. Its streams stay
+    /// participants of the RTP session and go on reporting, with no RTCP BYE, so that a track
+    /// given again is sent on the same SSRCs (RFC 8108 section 6.2: "Temporary suspension of
+    /// media transmission using a particular RTP stream (SSRC) needs to maintain that SSRC as
+    /// an active participant, by continuing RTCP transmission for it"; a BYE is final). The
+    /// BYE goes when the transceiver stops.
     ///
     /// # Errors
     ///
