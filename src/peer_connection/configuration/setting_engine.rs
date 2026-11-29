@@ -2376,7 +2376,10 @@ impl SettingEngineBuilder {
     /// it. RFC 8842 section 6 asks the same over ICE ("at least one of the endpoints MUST
     /// allocate a completely new set of ICE candidates"). With `true` such a description
     /// establishes a new association on the ICE session it has (RFC 8842 section 3.1 alone),
-    /// for a peer that replaces its DTLS identity on the same ICE session.
+    /// for a peer that replaces its DTLS identity on the same ICE session. The previous
+    /// association is kept while the new one forms (RFC 8842 section 5.5): on the 5-tuple both
+    /// use, a record in the clear begins the new handshake and a protected record is read by
+    /// the association whose keys authenticate it.
     ///
     /// # Examples
     ///
@@ -2410,7 +2413,11 @@ impl SettingEngineBuilder {
     /// had, with `ErrICECandidateAddressOfPreviousDtlsAssociation`: the application gathers on
     /// new ports. The engine-run TURN clients delete their allocations and allocate again.
     /// The addresses stay refused until the next ICE restart that is not for a new
-    /// association.
+    /// association. While the new association's handshake runs, the previous one is kept for
+    /// what still arrives on those addresses (RFC 8842 section 5.5: "each endpoint needs to be
+    /// prepared to receive data on both the new and old DTLS associations as long as both are
+    /// alive"), and closed once the new one is established, at the latest 30 seconds after
+    /// it was replaced.
     ///
     /// The answerer allocates whether or not the offerer did: with trickle ICE it cannot know
     /// when it answers.
@@ -2418,8 +2425,10 @@ impl SettingEngineBuilder {
     /// `true` keeps the candidates (unless
     /// `with_discard_local_candidates_during_ice_restart` is set) and accepts the previous
     /// addresses, for an application with one fixed socket whose peer allocates the new
-    /// 3-tuple; packets of the previous association that arrive late then reach the new one,
-    /// which drops them as records it cannot decrypt.
+    /// 3-tuple. The previous association is kept all the same while the new one forms: on its
+    /// own 5-tuple, a record in the clear begins the new handshake and a protected record is
+    /// read by the association whose keys authenticate it (on an ICE-TCP connection, the order
+    /// decides: RFC 8842 section 5.1).
     ///
     /// A new association without an ICE restart
     /// ([`with_dtls_new_association_without_ice_restart`](Self::with_dtls_new_association_without_ice_restart))
