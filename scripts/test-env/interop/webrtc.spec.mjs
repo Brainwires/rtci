@@ -377,6 +377,67 @@ for (const [title, codec, kind, mime, fixture] of [
   });
 }
 
+// ---- a Rust sender without a track (RFC 8108 6.2, W3C replaceTrack) ----
+
+// Rust streams VP8, replaces its track with null for four seconds, then gives it back. RFC 8108
+// 6.2: a temporary suspension keeps the SSRC a participant (its RTCP goes on, no BYE), and the
+// track given back is sent on the same SSRC (W3C keeps it in [[SendEncodings]]). The browser
+// decodes again after the suspension, from the same SSRC, and its track stays live.
+test("a Rust sender without a track keeps its SSRC: replaceTrack(null), then the track again", async ({ page }) => {
+  await skipUnlessCodec(page, "video", "video/VP8", "receiver");
+  naEnv(
+    !fixtureExists("vp8.ivf"),
+    "the test image's GStreamer could not encode the VP8 fixture vp8.ivf",
+    "entry.sh's fixture log (fixture-vp8.log in the artifacts)",
+  );
+  const r = await page.evaluate(async (ws) => {
+    const s = await Interop.open(ws, { media: "send", video: "VP8" });
+    const tr = s.pc.addTransceiver("video", { direction: "recvonly" });
+    Interop.prefer(tr, "video", "video/VP8");
+    let track = null;
+    let mutes = 0;
+    let ended = false;
+    s.pc.ontrack = (e) => {
+      track = e.track;
+      e.track.addEventListener("mute", () => mutes++);
+      e.track.addEventListener("ended", () => { ended = true; });
+      Interop.sink(new MediaStream([e.track]));
+    };
+    await s.negotiate();
+    await s.connected();
+    const decoded = (min) => Interop.until(async () => {
+      const x = await Interop.inbound(s.pc, "video");
+      return x && x.framesDecoded > min && x;
+    }, 20000, `more than ${min} frames decoded`).catch(async (e) => ({ error: String(e), last: await Interop.inbound(s.pc, "video") }));
+    const first = await decoded(30);
+    s.send({ type: "replace-track", kind: "video", track: false });
+    await Interop.sleep(4000);
+    const suspended = await Interop.inbound(s.pc, "video");
+    const whileSuspended = await s.report();
+    const mutesWhileSuspended = mutes;
+    s.send({ type: "replace-track", kind: "video", track: true });
+    const resumed = await decoded((suspended?.framesDecoded || 0) + 30);
+    const report = await s.report();
+    const out = {
+      first, suspended, resumed, mutesWhileSuspended, mutes, ended,
+      readyState: track?.readyState,
+      suspendedSent: whileSuspended.sent, sent: report.sent, errors: s.errors,
+    };
+    s.close();
+    return out;
+  }, WS);
+  const ctx = JSON.stringify(r);
+  expect(r.errors, ctx).toEqual([]);
+  expect(r.first.error, ctx).toBeUndefined();
+  expect(r.suspendedSent.find((x) => /^video\//i.test(x.mime))?.suspended, ctx).toBe(true);
+  expect(r.resumed.error, ctx).toBeUndefined();
+  // The same inbound stream decoded again: the SSRC did not change.
+  expect(r.resumed.ssrc, ctx).toBe(r.first.ssrc);
+  expect(r.sent.find((x) => /^video\//i.test(x.mime))?.wireSsrc, ctx).toBe(r.first.ssrc);
+  expect(r.ended, ctx).toBe(false);
+  expect(r.readyState, ctx).toBe("live");
+});
+
 // ---- simulcast ----
 
 test("simulcast: three RIDs reach Rust", async ({ page }) => {

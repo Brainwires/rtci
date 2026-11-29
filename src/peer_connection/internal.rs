@@ -2915,6 +2915,8 @@ impl RTCPeerConnection {
     }
 
     pub(super) fn start_rtp_senders(&mut self) -> Result<()> {
+        // RFC 8108 6.2: a sender is not started on a reporting SSRC that said BYE.
+        self.redraw_retired_reporting_ssrcs();
         // The FEC sessions as this negotiation left them (RFC 5109 section 14.1): the
         // protected senders' streams are bound, below, with where their FEC goes.
         self.sync_fec_sessions();
@@ -3902,6 +3904,57 @@ impl RTCPeerConnection {
             return reporting;
         }
         self.unused_ssrc(minted)
+    }
+
+    /// RFC 8108 section 6.2: "If an endpoint needs to restart an RTP stream after sending an
+    /// RTCP BYE for its SSRC, it needs to generate a new SSRC value for that stream". The
+    /// RTCP session retired its reporting SSRC with a BYE because another local stream bound
+    /// first, while the sender that was to start on it (`unused_media_ssrc`) waited: that
+    /// sender gets a new SSRC now, before it is bound. One no description carried yet changes
+    /// silently; one a description carried moves as after a collision (`previous-ssrc`,
+    /// negotiation-needed).
+    pub(crate) fn redraw_retired_reporting_ssrcs(&mut self) {
+        let retired = std::mem::take(
+            &mut self
+                .pipeline_context
+                .interceptor_handler_context
+                .retired_reporting_ssrcs,
+        );
+        if retired.is_empty() {
+            return;
+        }
+        for &old in &retired {
+            if self.ssrc_history.len() < MAX_SSRC_HISTORY {
+                self.ssrc_history.insert(old);
+            }
+        }
+        let mut minted = retired.clone();
+        for old in retired {
+            for i in 0..self.rtp_transceivers.len() {
+                let transceiver = &self.rtp_transceivers[i];
+                let waiting = !transceiver.stopped()
+                    && transceiver
+                        .sender()
+                        .as_ref()
+                        .is_some_and(|sender| !sender.has_sent() && sender.holds_ssrc(old));
+                if !waiting {
+                    continue;
+                }
+                let new = self.unused_ssrc(&mut minted);
+                let Some(sender) = self.rtp_transceivers[i].sender_mut() else {
+                    continue;
+                };
+                if sender.is_negotiated() {
+                    if sender.replace_ssrc(old, new).is_some() {
+                        self.pipeline_context
+                            .interceptor_handler_context
+                            .ssrcs_replaced = true;
+                    }
+                } else {
+                    sender.redraw_ssrc(old, new);
+                }
+            }
+        }
     }
 
     /// The SSRCs a new local SSRC must differ from: `minted`, every local stream's (with

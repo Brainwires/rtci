@@ -432,6 +432,14 @@ pub struct DefaultInterceptorOptions {
     /// a capacity collapse (see the setting). `true` in the `StrictRfc` behaviour profile. See
     /// [`RtcpSessionBuilder::with_report_from_every_ssrc`](interceptor::RtcpSessionBuilder::with_report_from_every_ssrc).
     pub rtcp_report_from_every_ssrc: bool,
+    /// The most local SSRCs whose reports one compound RTCP packet carries: `None` (the
+    /// default, in every behaviour profile) aggregates every SSRC whose report fits the MTU
+    /// (RFC 8108 section 5.3); `Some(2)` or `Some(1)` is for a session whose peers predate RFC
+    /// 8108 (section 5.3.1: "If compatibility with non-updated endpoints is a concern, the
+    /// number of reports from different SSRCs aggregated into a single compound RTCP packet
+    /// SHOULD either be limited to two reports or aggregation ought not be used at all"). See
+    /// [`RtcpSessionBuilder::with_report_aggregation_limit`](interceptor::RtcpSessionBuilder::with_report_aggregation_limit).
+    pub rtcp_report_aggregation_limit: Option<usize>,
     /// Whether transport-wide feedback reports a packet received again when the base sequence
     /// number moves back over it, as libwebrtc does. `false` by default. See
     /// [`TwccReceiverBuilder::with_rereport_received`](interceptor::TwccReceiverBuilder::with_rereport_received).
@@ -641,6 +649,10 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 "rtcp_report_from_every_ssrc",
                 &self.rtcp_report_from_every_ssrc,
             )
+            .field(
+                "rtcp_report_aggregation_limit",
+                &self.rtcp_report_aggregation_limit,
+            )
             .field("twcc_rereport_received", &self.twcc_rereport_received)
             .field("gcc_threshold_time_base", &self.gcc_threshold_time_base)
             .field(
@@ -726,6 +738,7 @@ impl DefaultInterceptorOptions {
             rtcp_t_rr_interval: Duration::ZERO,
             rtcp_immediate_congestion_feedback: true,
             rtcp_report_from_every_ssrc: false,
+            rtcp_report_aggregation_limit: None,
             twcc_rereport_received: false,
             gcc_threshold_time_base: interceptor::ThresholdTimeBase::Arrival,
             gcc_one_decrease_per_round_trip: false,
@@ -826,6 +839,7 @@ impl DefaultInterceptorOptions {
             .with_t_rr_interval(self.rtcp_t_rr_interval)
             .with_immediate_congestion_feedback(self.rtcp_immediate_congestion_feedback)
             .with_report_from_every_ssrc(self.rtcp_report_from_every_ssrc)
+            .with_report_aggregation_limit(self.rtcp_report_aggregation_limit)
             .with_congestion_feedback_in_budget(self.rtcp_congestion_feedback_in_budget)
             .with_minimum_session_bandwidth(self.rtcp_minimum_session_bandwidth)
             .with_share_following_send_rate(self.rtcp_share_follows_send_rate);

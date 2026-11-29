@@ -173,6 +173,12 @@ pub(crate) struct InterceptorHandlerContext {
     /// 5's inference ([`InterceptorHandler::replace_departed_source`]). Bounded by
     /// `MAX_REMOTE_CNAMES`.
     departed_declared: HashSet<SSRC>,
+    /// Reporting SSRCs the RTCP session retired, with a BYE, without a stream taking them
+    /// over (another local stream bound first), while a sender that has not started holds
+    /// one: `RTCPeerConnection::redraw_retired_reporting_ssrcs` gives that sender a new SSRC
+    /// (RFC 8108 section 6.2: "If an endpoint needs to restart an RTP stream after sending an
+    /// RTCP BYE for its SSRC, it needs to generate a new SSRC value for that stream").
+    pub(crate) retired_reporting_ssrcs: Vec<SSRC>,
 }
 
 impl InterceptorHandlerContext {
@@ -242,6 +248,7 @@ impl Default for InterceptorHandlerContext {
             reporting_ssrc: None,
             rtx_requests: Default::default(),
             departed_declared: Default::default(),
+            retired_reporting_ssrcs: Vec::new(),
         }
     }
 }
@@ -1066,7 +1073,33 @@ impl<'a> InterceptorHandler<'a> {
             // track is not muted for it (W3C webrtc-pc Candidate Correction 57).
             RtcpSessionEvent::SourceTimedOut { ssrc } => self.source_left(now, *ssrc, true),
             // RFC 8108 6.1: the SSRC the first stream is to be sent on.
-            RtcpSessionEvent::ReportingSsrc { ssrc } => self.ctx.reporting_ssrc = *ssrc,
+            RtcpSessionEvent::ReportingSsrc { ssrc } => {
+                // The reporting SSRC went without a started stream on it: it said BYE (RFC
+                // 8108 6.2). A sender still waiting to start with it is given another one.
+                if let Some(old) = self.ctx.reporting_ssrc
+                    && *ssrc != Some(old)
+                {
+                    let (mut taken_over, mut waiting) = (false, false);
+                    for sender in self
+                        .rtp_transceivers
+                        .iter()
+                        .filter(|transceiver| !transceiver.stopped())
+                        .filter_map(|transceiver| transceiver.sender().as_ref())
+                    {
+                        if sender.holds_ssrc(old) {
+                            if sender.has_sent() {
+                                taken_over = true;
+                            } else {
+                                waiting = true;
+                            }
+                        }
+                    }
+                    if waiting && !taken_over && !self.ctx.retired_reporting_ssrcs.contains(&old) {
+                        self.ctx.retired_reporting_ssrcs.push(old);
+                    }
+                }
+                self.ctx.reporting_ssrc = *ssrc;
+            }
             _ => {}
         }
     }

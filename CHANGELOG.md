@@ -214,6 +214,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to pad on now carry FEC. The repair packets are not taken out of the media target. The default
   chain (no FEC encoder), ULPFEC and FlexFEC draft-03 chains, and chains without a pacer still
   pad. The 0.3 form: `FlexFecSendBuilder::with_probe_fill(false)`.
+- **`replaceTrack(null)` and `removeTrack` no longer say RTCP BYE** (`conf/rtp-14-bye-and-report-aggregation`;
+  RFC 8108 section 6.2: "Temporary suspension of media transmission using a particular RTP
+  stream (SSRC) needs to maintain that SSRC as an active participant, by continuing RTCP
+  transmission for it", and "If an endpoint needs to restart an RTP stream after sending an
+  RTCP BYE for its SSRC, it needs to generate a new SSRC value for that stream"; audit row
+  RFC8108-6.2-2). Both unbound the sender's streams, so the RTCP session said BYE for each
+  SSRC and the remote track was muted; a track given again was then sent on the same SSRCs
+  (W3C keeps them in `[[SendEncodings]]`), restarting an SSRC after its BYE. Now the streams
+  stay bound while the sender has no track: each SSRC stays a participant and goes on
+  reporting (RR once it has not sent for two intervals), no BYE goes out, the remote track is
+  not muted, and a track given again resumes on the same SSRCs with no negotiation. The BYE
+  goes when the transceiver stops (`RTCRtpTransceiver::stop`), as before. A renegotiation
+  while the sender has no track re-binds nothing; what it changed is bound when a track
+  returns. libwebrtc does the same (`VideoRtpSender::ClearSend` only detaches the source; the
+  send stream and its RTCP stay). No setting gives the old form.
+- **A stream minted on the reporting SSRC does not restart it after its BYE** (RFC 8108
+  section 6.2, audit row RFC8108-6.2-2). A receive-only endpoint's first stream is minted on
+  the SSRC its RTCP session reports from (RFC 8108 6.1); when that stream waited for a
+  negotiation while another sender started first, the session retired the reporting SSRC
+  with a BYE, and the waiting stream later started on it. Now that sender is given a new SSRC
+  as soon as the reporting SSRC retires: silently when no description carried it yet (the
+  usual case), else as after an SSRC collision (`previous-ssrc` in the next offer,
+  negotiation-needed).
 
 ### Added
 
@@ -304,6 +327,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matter of configuration"); at or below `TONE_LOW_LOSS_FRACTION` (5/256, 2 %) it steps back
   towards `initial`; `with_loss_thresholds` changes both. No default changes: `audio/tone` is not
   a default codec and nothing in the engine sends it; `ToneSender` is unchanged.
+- **`DefaultInterceptorOptions::rtcp_report_aggregation_limit` and
+  `RtcpSessionBuilder::with_report_aggregation_limit`** (RFC 8108 section 5.3.1: "If
+  compatibility with non-updated endpoints is a concern, the number of reports from different
+  SSRCs aggregated into a single compound RTCP packet SHOULD either be limited to two reports
+  or aggregation ought not be used at all"; audit row RFC8108-5.3.1-1 `missing` -> `tested`).
+  `Some(2)` or `Some(1)` keeps every compound packet, BYE packets included, to that many
+  SSRCs' SR / RR; an SSRC left out reports alone on its own timer, and the reception report
+  blocks go with the SSRC that carries them. `None`, the default in every behaviour profile,
+  aggregates as before (every SSRC whose report fits the MTU). For an application whose peers
+  predate RFC 8108 and so do not divide a compound packet's size by its reporting SSRCs.
 
 ### Fixed
 

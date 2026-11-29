@@ -573,9 +573,11 @@ fn test_rtp_sender_send() -> Result<()> {
     receiver.close()
 }
 
-/// Removing the track unbinds the sender's streams from the interceptor chain (which has the
-/// sender report interceptor say BYE), and RTP written to the sender is then refused with
-/// `ErrRTPSenderTrackRemoved` until `replace_track` gives it a track again.
+/// Removing the track leaves the sender's streams bound to the interceptor chain (RFC 8108
+/// section 6.2: a suspended SSRC stays a participant and says no BYE, since a BYE is final and
+/// the next track is sent on the same SSRC), and RTP written to the sender is refused with
+/// `ErrRTPSenderTrackRemoved` until `replace_track` gives it a track again. A renegotiation
+/// meanwhile re-binds nothing; stopping the transceiver unbinds the stream.
 #[test]
 fn test_rtp_sender_send_track_removed() -> Result<()> {
     let (registry, log) = RecordingInterceptor::registry();
@@ -597,14 +599,25 @@ fn test_rtp_sender_send_track_removed() -> Result<()> {
         assert_eq!(1, rtp_sender.get_parameters().encodings.len());
     }
 
-    sender.remove_track(sender_id)?;
-    assert!(
+    let unbound = |log: &crate::peer_connection::util_test::StreamLog| {
         log.unbound_local
             .lock()
             .unwrap()
             .iter()
-            .any(|info| info.ssrc == ssrc),
-        "removing the track unbinds its stream"
+            .filter(|info| info.ssrc == ssrc)
+            .count()
+    };
+    sender.remove_track(sender_id)?;
+    assert_eq!(
+        unbound(&log),
+        0,
+        "removing the track leaves its stream bound"
+    );
+    signal_pair(&mut sender, &mut receiver)?;
+    assert_eq!(
+        unbound(&log),
+        0,
+        "a renegotiation while the track is removed leaves the stream bound"
     );
     let packet = rtp::Packet {
         header: rtp::Header {
@@ -634,6 +647,12 @@ fn test_rtp_sender_send_track_removed() -> Result<()> {
         rtp_sender.write_rtp(Instant::now(), packet),
         Err(Error::ErrRTPSenderTrackRemoved)
     );
+    let before = unbound(&log);
+    sender
+        .rtp_transceiver(sender_id.0)
+        .expect("transceiver")
+        .stop()?;
+    assert!(unbound(&log) > before, "stopping unbinds the stream");
 
     sender.close()?;
     receiver.close()
