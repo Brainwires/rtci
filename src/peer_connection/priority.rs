@@ -292,12 +292,60 @@ pub(crate) fn pacer_priorities(
 }
 
 impl crate::peer_connection::RTCPeerConnection {
-    /// Writes the encodings' priorities to the pacer ([`pacer_priorities`]).
+    /// Writes the encodings' priorities to the pacer ([`pacer_priorities`]), and the codepoints
+    /// their packets are marked with to the congestion controller
+    /// ([`Self::flow_codepoints`]).
     pub(crate) fn write_pacer_priorities(&mut self) -> shared::error::Result<()> {
         let weights = pacer_priorities(&self.rtp_transceivers);
         let now = self.pipeline_context.now;
         self.interceptor
-            .handle_write(interceptor::PacerPriorities::new(weights).into_packet(now))
+            .handle_write(interceptor::PacerPriorities::new(weights).into_packet(now))?;
+        self.write_flow_codepoints()
+    }
+
+    /// Writes the codepoints of the streams sent ([`Self::flow_codepoints`]) to the congestion
+    /// controller (`interceptor::FlowCodepoints`).
+    pub(crate) fn write_flow_codepoints(&mut self) -> shared::error::Result<()> {
+        let codepoints = self.flow_codepoints();
+        let now = self.pipeline_context.now;
+        self.interceptor
+            .handle_write(interceptor::FlowCodepoints::new(codepoints).into_packet(now))
+    }
+
+    /// The DSCP each stream the connection sends is marked with, by SSRC: each encoding's
+    /// media, RTX and FEC streams with the encoding's codepoint ([`Self::dscp`]: RFC 8837
+    /// Table 1, 0 once the DSCP fallback turned the flow back, 0 for everything under
+    /// [`RTCDscpMarking::Off`]). For the congestion controller, which reads the delay of each
+    /// codepoint's packets on its own (RFC 8836 section 2, requirement 9: "The algorithm
+    /// SHOULD attempt to leverage DSCP markings when they're available"). Sorted by SSRC.
+    pub(crate) fn flow_codepoints(&self) -> Vec<(u32, u8)> {
+        let off = self.setting_engine.dscp_marking == RTCDscpMarking::Off;
+        let mut codepoints: Vec<(u32, u8)> = self
+            .rtp_transceivers
+            .iter()
+            .filter_map(|transceiver| transceiver.sender().as_ref())
+            .flat_map(|sender| sender.send_encodings())
+            .flat_map(|encoding| {
+                let coding = &encoding.rtp_coding_parameters;
+                [
+                    coding.ssrc,
+                    coding.rtx.as_ref().map(|rtx| rtx.ssrc),
+                    coding.fec.as_ref().map(|fec| fec.ssrc),
+                ]
+            })
+            .flatten()
+            .map(|ssrc| {
+                let dscp = if off {
+                    DSCP_DF
+                } else {
+                    self.rtp_dscp(ssrc).unwrap_or(DSCP_DF)
+                };
+                (ssrc, dscp)
+            })
+            .collect();
+        codepoints.sort_unstable();
+        codepoints.dedup();
+        codepoints
     }
 
     /// Divides the congestion controller's last target among the encodings again
@@ -502,6 +550,11 @@ impl crate::peer_connection::RTCPeerConnection {
                 );
                 self.dscp_fallback.watched.remove(&ssrc);
                 self.dscp_fallback.blocked.insert(ssrc);
+                // The flow's packets go with DSCP 0 from now on: so does its delay signal
+                // (RFC 8836 section 2, requirement 9).
+                if let Err(err) = self.write_flow_codepoints() {
+                    log::warn!("flow codepoints after ssrc {ssrc} went back to DSCP 0: {err}");
+                }
             }
         }
     }

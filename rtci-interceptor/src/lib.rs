@@ -269,7 +269,7 @@ pub use audio_red::{
     AudioRedundancy, RED_AUDIO_DEFAULT_MAX_PAYLOAD_SIZE, RED_AUDIO_DEFAULT_REDUNDANCY,
     RED_AUDIO_LOSS_ON, RedAudioBuilder, RedAudioInterceptor, RedundantEncoding,
 };
-pub use cc::estimator::{BandwidthEstimator, ConstantBitrate, EstimatorStats};
+pub use cc::estimator::{BandwidthEstimator, ConstantBitrate, EstimatorStats, FlowCodepoints};
 pub use cc::fec_rate::{
     FEC_DEFAULT_LATENCY_BUDGET, FecRate, LossPattern as FecLossPattern, MIN_LOSS as FEC_MIN_LOSS,
 };

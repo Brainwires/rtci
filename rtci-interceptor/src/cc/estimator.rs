@@ -125,9 +125,51 @@ pub trait BandwidthEstimator: Send + Sync {
     /// An estimator that ignores it loses nothing but the faster start.
     fn on_probe_result(&mut self, _now: Instant, _bits_per_second: f64) {}
 
+    /// The DSCP each sent stream's packets are marked with, by SSRC (RFC 8837 Table 1; the
+    /// peer connection's [`FlowCodepoints`]), replacing what was said before. RFC 8836 section
+    /// 2, requirement 9: flows "may have different Differentiated Services Code Point (DSCP)
+    /// markings ... A particular bottleneck ... may or may not honor DSCP markings. The
+    /// algorithm SHOULD attempt to leverage DSCP markings when they're available." An estimator
+    /// that keeps one delay signal for every flow ignores it.
+    fn on_flow_codepoints(&mut self, _codepoints: &[(u32, u8)]) {}
+
     /// Whatever the algorithm wants to expose. Never load-bearing.
     fn stats(&self) -> EstimatorStats {
         EstimatorStats::default()
+    }
+}
+
+/// The DSCP each stream the connection sends is marked with (RFC 8837 Table 1: by the flow's
+/// type and the encoding's `networkPriority` / `priority`; RTX and FEC streams with their
+/// encoding's codepoint; 0 for a flow the DSCP fallback turned back, RFC 8835 section 4.2), as
+/// (SSRC, DSCP). The congestion control interceptor hands it to its estimator
+/// ([`BandwidthEstimator::on_flow_codepoints`]); a stream not named counts as DSCP 0.
+///
+/// The peer connection writes it into the chain, as an [`Attribute::Custom`](crate::Attribute::Custom)
+/// on an empty RTCP packet ([`FlowCodepoints::into_packet`]), each time a description is
+/// applied, after `setParameters`, and when the DSCP fallback turns a flow back. Read with
+/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct FlowCodepoints {
+    /// (SSRC, DSCP).
+    pub codepoints: Vec<(u32, u8)>,
+}
+
+impl FlowCodepoints {
+    /// The codepoints `codepoints`, as (SSRC, DSCP).
+    pub fn new(codepoints: Vec<(u32, u8)>) -> Self {
+        Self { codepoints }
+    }
+
+    /// The packet that carries this into the chain when written at `now`.
+    pub fn into_packet(self, now: Instant) -> crate::TaggedPacket {
+        crate::TaggedPacket {
+            now,
+            transport: shared::TransportContext::default(),
+            message: crate::AttributedPacket::new(crate::Packet::Rtcp(vec![]))
+                .with(crate::Attribute::Custom(std::sync::Arc::new(self))),
+        }
     }
 }
 

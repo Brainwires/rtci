@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **The congestion controller reads the delay of each DSCP codepoint on its own**
+  (`conf/should-7-congestion-and-fec`; RFC 8836 section 2, requirement 9: "The algorithm SHOULD
+  attempt to leverage DSCP markings when they're available"; audit row RFC8836-2-9, `partial`
+  -> `tested`). The peer connection tells the chain the codepoint of every stream it sends
+  (new `interceptor::FlowCodepoints`, written at each applied description, after
+  `setParameters` and when the DSCP fallback turns a flow back), the congestion control
+  interceptor hands it to its estimator (new provided method
+  `BandwidthEstimator::on_flow_codepoints`), and `Gcc` groups, filters and detects each
+  codepoint's packets separately, reading over-use when any of them grows. Flows of one
+  codepoint keep one delay signal: with the default priorities (`low`, DSCP 0 for every flow)
+  nothing changes, and the capacity instrument's figures do not move. A connection whose
+  encodings have different priorities (voice EF, video AF4x) is affected.
 - **rtci-video's `VideoSender` encodes at most at the size the peer's `a=imageattr` permits**
   (`conf/media-27-cvo-receive-and-imageattr`; RFC 7742 section 6: "Senders SHOULD interpret and
   honor this attribute by limiting the encoded resolution to the indicated maximum size"; RFC

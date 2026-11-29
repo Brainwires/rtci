@@ -31,6 +31,9 @@ const TRANSPORT_CC_URI: &str =
 const LOCAL: u32 = 0x0A0B_0C0D;
 const REMOTE: u32 = 0x5E5E_5E5E;
 
+/// Each `FlowCodepoints` an estimator was told, in order.
+type CodepointsTold = Arc<Mutex<Vec<Vec<(u32, u8)>>>>;
+
 /// What an estimator was told from outside.
 #[derive(Clone, Default)]
 struct Told {
@@ -38,6 +41,7 @@ struct Told {
     round_trips: Arc<Mutex<Vec<Duration>>>,
     receiver_reports: Arc<Mutex<Vec<f64>>>,
     path_changes: Arc<Mutex<u32>>,
+    codepoints: CodepointsTold,
 }
 
 impl Told {
@@ -62,6 +66,9 @@ impl BandwidthEstimator for Told {
     }
     fn on_path_change(&mut self, _now: Instant) {
         *self.path_changes.lock().unwrap() += 1;
+    }
+    fn on_flow_codepoints(&mut self, codepoints: &[(u32, u8)]) {
+        self.codepoints.lock().unwrap().push(codepoints.to_vec());
     }
 }
 
@@ -549,6 +556,27 @@ fn the_session_bitrate_limit_bounds_the_target_with_the_other_limits() {
 
     harness.receive(ms(30), tmmbr(REMOTE, LOCAL, 2, 65_536, 0));
     assert_eq!(262_144.0, harness.handle.target_bitrate());
+}
+
+/// RFC 8836 section 2, requirement 9: the codepoints the peer connection writes into the chain
+/// (`FlowCodepoints`) reach the estimator, each time, as written.
+#[test]
+fn the_flows_codepoints_reach_the_estimator() {
+    let told = Told::default();
+    let mut harness = Harness::new(told.clone());
+    for codepoints in [vec![(LOCAL, 36), (LOCAL + 1, 36)], vec![(LOCAL, 0)]] {
+        harness
+            .chain
+            .handle_write(
+                rtci_interceptor::FlowCodepoints::new(codepoints).into_packet(harness.epoch),
+            )
+            .unwrap();
+        harness.drain();
+    }
+    assert_eq!(
+        *told.codepoints.lock().unwrap(),
+        vec![vec![(LOCAL, 36), (LOCAL + 1, 36)], vec![(LOCAL, 0)]]
+    );
 }
 
 /// A path change reaches the estimator once (RFC 8836 section 2, requirement 1d).

@@ -1310,6 +1310,11 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
             self.on_probe_unsent(unsent.cluster);
             return Ok(());
         }
+        // The codepoints of the streams sent (RFC 8836 section 2, requirement 9): for the
+        // estimator. The carrier goes on.
+        if let Some(codepoints) = msg.message.custom::<super::estimator::FlowCodepoints>() {
+            self.estimator.on_flow_codepoints(&codepoints.codepoints);
+        }
         if let Some(control) = msg.message.custom::<TmmbrControl>().copied() {
             let own_ssrc = self.own_ssrc();
             self.tmmbr_requests.on_control(control, own_ssrc);
