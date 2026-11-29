@@ -1070,16 +1070,6 @@ impl<'a> InterceptorHandler<'a> {
                         }
                         self.ctx.ssrcs_replaced = true;
                     }
-                    // The pacer weighs streams by media SSRC (RFC 8835 section 4.1): the new
-                    // SSRC takes the encoding's priority.
-                    let weights =
-                        crate::peer_connection::priority::pacer_priorities(self.rtp_transceivers);
-                    if let Err(err) = self
-                        .interceptor
-                        .handle_write(interceptor::PacerPriorities::new(weights).into_packet(now))
-                    {
-                        log::warn!("pacer priorities after the collision of ssrc {ssrc}: {err}");
-                    }
                     self.ctx.event_outs.push_back(TaggedRTCEventInternal {
                         now,
                         event: RTCEventInternal::RTCPeerConnectionEvent(

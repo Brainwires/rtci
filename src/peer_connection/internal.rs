@@ -3761,10 +3761,6 @@ impl RTCPeerConnection {
             self.pipeline_context
                 .event_outs
                 .push_back(RTCPeerConnectionEvent::OnSsrcCollision(old));
-            // The pacer weighs streams by media SSRC (RFC 8835 section 4.1).
-            if let Err(err) = self.write_pacer_priorities() {
-                log::warn!("pacer priorities after the collision of ssrc {old}: {err}");
-            }
         }
     }
 
@@ -3809,11 +3805,6 @@ impl RTCPeerConnection {
             codec.rtp_codec.clock_rate
         );
         self.stats_mut().replace_outbound_rtp_stream(old, new);
-        // The pacer weighs streams by media SSRC (RFC 8835 section 4.1): the new SSRC takes
-        // the encoding's priority.
-        if let Err(err) = self.write_pacer_priorities() {
-            log::warn!("pacer priorities after ssrc {old} moved to {new}: {err}");
-        }
         let repair = info.as_ref().and_then(|info| info.ssrc_rtx);
         let mut controls = vec![];
         if self.pipeline_context.transports.len() > 1
@@ -3977,10 +3968,6 @@ impl RTCPeerConnection {
                         self.pipeline_context
                             .interceptor_handler_context
                             .ssrcs_replaced = true;
-                        // The pacer weighs streams by media SSRC (RFC 8835 section 4.1).
-                        if let Err(err) = self.write_pacer_priorities() {
-                            log::warn!("pacer priorities after ssrc {old} moved to {new}: {err}");
-                        }
                     }
                 } else {
                     sender.redraw_ssrc(old, new);
