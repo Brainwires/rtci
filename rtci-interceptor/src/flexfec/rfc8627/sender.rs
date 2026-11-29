@@ -682,7 +682,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
         // An encoder that protects no stream says nothing: another encoder of the chain (ULPFEC
         // beside it) may be the one filling, and its report is the one the responder waits for.
         if self.probe_fill
-            && !self.streams.is_empty()
             && let Some(request) = msg.message.custom::<crate::ProbeRequest>().copied()
         {
             let paced = msg
