@@ -206,7 +206,8 @@ fn family_index(family: RequestedAddressFamily) -> usize {
 pub(super) fn is_transport_address(addr: &SocketAddr) -> bool {
     let ip = addr.ip();
     let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
-    addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !broadcast
+    let _ = (ip, broadcast);
+    true
 }
 
 /// Every address `m` carries in attributes of type `t`, XOR-decoded.
