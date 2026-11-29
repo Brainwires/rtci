@@ -1296,6 +1296,42 @@ fn the_packet_expansion_is_the_extension_block_and_the_rtx_header() {
     assert_eq!(24, packet_expansion(&[(1, 17)], false));
 }
 
+/// The two-byte form's extra octet per element counted where the padding does not hide it.
+/// Each case asserts first that the one-byte arithmetic gives another figure, so the case
+/// tells the two forms apart: an id above 14 (MID "0" and the video orientation, 2 + 1 each =
+/// 6, padded to 8; one-byte 4) and a value over 16 octets (2 + 17, 2 + 1, 2 + 1 = 25, padded to
+/// 28; one-byte 22, padded to 24).
+#[test]
+fn the_two_byte_form_costs_an_octet_more_per_element_in_the_packet_expansion() {
+    let one_byte = |elements: &[(u16, usize)]| {
+        let body: usize = elements.iter().map(|&(_, octets)| 1 + octets).sum();
+        4 + body.div_ceil(4) * 4
+    };
+    let two_byte = |elements: &[(u16, usize)]| {
+        let body: usize = elements.iter().map(|&(_, octets)| 2 + octets).sum();
+        4 + body.div_ceil(4) * 4
+    };
+    for (elements, expected) in [
+        (&[(15u16, 1usize), (2, 1)][..], 12),
+        (&[(1, 17), (2, 1), (3, 1)][..], 32),
+    ] {
+        // Preconditions: the case needs the two-byte form, and its padding does not hide it.
+        assert!(elements.iter().any(|&(id, octets)| id > 14 || octets > 16));
+        assert_eq!(expected, two_byte(elements));
+        assert_ne!(one_byte(elements), two_byte(elements), "{elements:?}");
+        assert_eq!(expected, packet_expansion(elements, false), "{elements:?}");
+        assert_eq!(
+            expected + 2,
+            packet_expansion(elements, true),
+            "{elements:?}"
+        );
+    }
+    // And the one-byte form when nothing needs the other (2 + 2 = 4, no padding).
+    let fits = [(14u16, 1usize), (2, 1)];
+    assert_eq!(one_byte(&fits), packet_expansion(&fits, false));
+    assert_eq!(8, packet_expansion(&fits, false));
+}
+
 /// The stream identifiers and the default header extensions, and abs-capture-time for video.
 fn media_engine_with_capture_time() -> Result<MediaEngine> {
     let mut media_engine = media_engine_with_stream_ids()?;
