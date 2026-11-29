@@ -111,7 +111,8 @@ impl PreviousAssociationPath {
 
     /// The current association sent a datagram on `path`.
     pub(crate) fn sent_current(&mut self, path: &MediaPath) {
-        if self.ordered() && *path == self.path {
+        // MUTATION (dtls-39): the new association's records on the connection are not noted.
+        if self.ordered() && *path == self.path && false {
             self.new_sent = true;
         }
     }
