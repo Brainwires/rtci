@@ -2448,3 +2448,6 @@ mod handshake_retransmission_test;
 
 #[path = "etsi_purposes_test.rs"]
 mod etsi_purposes_test;
+
+#[path = "pr_sctp_misbehaviour_test.rs"]
+mod pr_sctp_misbehaviour_test;
