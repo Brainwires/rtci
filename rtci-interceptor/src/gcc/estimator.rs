@@ -502,6 +502,7 @@ impl BandwidthEstimator for Gcc {
     /// their own ([`DelayPath`]). A codepoint no stream carries any longer is dropped; one
     /// that appears starts fresh.
     fn on_flow_codepoints(&mut self, codepoints: &[(u32, u8)]) {
+        let codepoints: &[(u32, u8)] = if codepoints.is_empty() { codepoints } else { &[] };
         self.codepoints = codepoints
             .iter()
             .copied()
