@@ -1007,8 +1007,7 @@ impl UlpfecSendInterceptor {
                 // frames, and with no media written still on its way (its FEC would take
                 // numbers before these).
                 Carriage::Red { .. } => {
-                    stream.between_frames
-                        && stream.in_flight.is_empty()
+                    stream.in_flight.is_empty()
                         && stream.held.is_empty()
                         && stream.promised == 0
                 }
