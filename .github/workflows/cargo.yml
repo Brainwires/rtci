@@ -213,9 +213,9 @@ jobs:
     steps: *platform-steps
 
   # The test inventory (no hidden or orphaned tests), upstream test parity, the fuzz target
-  # registry, workflow hygiene (actions pinned by SHA, no self-hosted runner for a fork pull
-  # request), the clause audit's counts and the nested lock files (`cargo metadata --locked`,
-  # the runner's preinstalled cargo). Python only: no build.
+  # registry, the test-vector registry, workflow hygiene (actions pinned by SHA, no self-hosted
+  # runner for a fork pull request), the clause audit's counts and the nested lock files
+  # (`cargo metadata --locked`, the runner's preinstalled cargo). Python only: no build.
   test_inventory:
     timeout-minutes: 20
     name: Test inventory, upstream parity, fuzz registry, workflows
@@ -228,6 +228,8 @@ jobs:
         run: python3 scripts/check-test-parity.py
       - name: Every fuzz target is built and run
         run: python3 scripts/check-fuzz-registry.py
+      - name: Every registered test-vector set is run with its case count (docs/conformance/vectors.tsv)
+        run: python3 scripts/test_check_vector_registry.py && python3 scripts/check-vector-registry.py --check
       - name: Actions pinned, self-hosted runners kept from fork pull requests
         run: python3 scripts/check-workflow-pins.py
       - name: Clause audit counts agree with the tables (COUNTS.md and README's figures up to date)
