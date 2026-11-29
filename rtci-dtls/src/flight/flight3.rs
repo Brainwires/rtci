@@ -138,11 +138,13 @@ impl Flight for Flight3 {
                         is_client: false,
                         optional: false,
                     },
+                    // RFC 5246 7.4.2: every suite but the PSK ones authenticates the server
+                    // with its certificate, so the message is required.
                     HandshakeCachePullRule {
                         typ: HandshakeType::Certificate,
                         epoch: cfg.initial_epoch,
                         is_client: false,
-                        optional: true,
+                        optional: false,
                     },
                     HandshakeCachePullRule {
                         typ: HandshakeType::ServerKeyExchange,
@@ -168,7 +170,7 @@ impl Flight for Flight3 {
 
         let (seq, msgs) = match result {
             Ok((seq, msgs)) => (seq, msgs),
-            Err(_) => return Err((None, None)),
+            Err(err) => return Err(pull_failure(err)),
         };
 
         state.handshake_recv_sequence = seq;
@@ -579,18 +581,18 @@ fn parse_abbreviated(
         is_client: false,
         optional,
     };
-    let Ok((seq, msgs)) = cache.full_pull_map(
-        state.handshake_recv_sequence,
-        &[
-            rule(HandshakeType::ServerHello, cfg.initial_epoch, false),
-            rule(HandshakeType::NewSessionTicket, cfg.initial_epoch, true),
-            rule(HandshakeType::Finished, cfg.initial_epoch + 1, false),
-        ],
-    ) else {
+    let (seq, msgs) = cache
+        .full_pull_map(
+            state.handshake_recv_sequence,
+            &[
+                rule(HandshakeType::ServerHello, cfg.initial_epoch, false),
+                rule(HandshakeType::NewSessionTicket, cfg.initial_epoch, true),
+                rule(HandshakeType::Finished, cfg.initial_epoch + 1, false),
+            ],
+        )
         // The ChangeCipherSpec and Finished are still to come, or were held until the keys
-        // were made.
-        return Err((None, None));
-    };
+        // were made; or a message is out of order.
+        .map_err(pull_failure)?;
     take_new_session_ticket(state, &msgs)?;
     let Some(HandshakeMessage::Finished(finished)) = msgs.get(&HandshakeType::Finished) else {
         return Err(crate::resumption::fatal(

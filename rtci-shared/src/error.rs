@@ -1058,6 +1058,10 @@ pub enum Error {
     /// Client sent certificate verify but we have no certificate to verify.
     #[error("client sent certificate verify but we have no certificate to verify")]
     ErrCertificateVerifyNoCertificate,
+    /// A handshake message arrived where another was required: sent early, sent twice, or in
+    /// place of one left out (RFC 5246 7.4).
+    #[error("handshake message out of order")]
+    ErrHandshakeMessageOutOfOrder,
     /// Client+server do not support any shared cipher suites.
     #[error("client+server do not support any shared cipher suites")]
     ErrCipherSuiteNoIntersection,

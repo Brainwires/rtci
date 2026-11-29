@@ -466,6 +466,16 @@ fn client_parses_server_hello(
         HandshakeType::ServerHello,
         false,
     ));
+    // The server's Certificate, which an ECDHE suite requires (RFC 5246 7.4.2).
+    let mut certificate = Handshake::new(HandshakeMessage::Certificate(
+        crate::handshake::handshake_message_certificate::HandshakeMessageCertificate {
+            certificate: vec![self_signed().certificate[0].as_ref().to_vec()],
+        },
+    ));
+    certificate.handshake_header.message_sequence = 1;
+    let mut raw = vec![];
+    certificate.marshal(&mut raw).unwrap();
+    assert!(cache.push(raw, 0, 1, HandshakeType::Certificate, false));
     let mut server_key_exchange = Handshake::new(HandshakeMessage::ServerKeyExchange(
         HandshakeMessageServerKeyExchange {
             identity_hint: vec![],
@@ -479,17 +489,17 @@ fn client_parses_server_hello(
             signature: vec![0x30; 70],
         },
     ));
-    server_key_exchange.handshake_header.message_sequence = 1;
+    server_key_exchange.handshake_header.message_sequence = 2;
     let mut raw = vec![];
     server_key_exchange.marshal(&mut raw).unwrap();
-    assert!(cache.push(raw, 0, 1, HandshakeType::ServerKeyExchange, false));
+    assert!(cache.push(raw, 0, 2, HandshakeType::ServerKeyExchange, false));
     let mut server_hello_done = Handshake::new(HandshakeMessage::ServerHelloDone(
         HandshakeMessageServerHelloDone {},
     ));
-    server_hello_done.handshake_header.message_sequence = 2;
+    server_hello_done.handshake_header.message_sequence = 3;
     let mut raw = vec![];
     server_hello_done.marshal(&mut raw).unwrap();
-    assert!(cache.push(raw, 0, 2, HandshakeType::ServerHelloDone, false));
+    assert!(cache.push(raw, 0, 3, HandshakeType::ServerHelloDone, false));
 
     Flight3 {}
         .parse(&mut state, &cache, &cfg)

@@ -28,6 +28,17 @@ pub(crate) struct HandshakeCachePullRule {
     pub(crate) optional: bool,
 }
 
+/// Why [`HandshakeCache::full_pull_map`] could not hand out a flight.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PullError {
+    /// A message of the flight has not arrived yet.
+    Incomplete,
+    /// The place of a message of the flight is taken by another message of the peer's.
+    OutOfOrder,
+    /// A cached message no longer decodes (it did when it was cached).
+    Decode(Error),
+}
+
 #[derive(Clone)]
 pub(crate) struct HandshakeCache {
     cache: Vec<HandshakeCacheItem>,
@@ -135,55 +146,64 @@ impl HandshakeCache {
         out
     }
 
-    // full_pull_map pulls all handshakes between rules[0] to rules[len(rules)-1] as map.
+    /// The peer's flight as `rules` lists it, in that order, from message sequence `start_seq`
+    /// on: each rule's message (the latest of its type, side and epoch) must sit at the next
+    /// sequence number, and an optional one that is not there is skipped.
+    ///
+    /// When a rule's message is not at the sequence number it should hold, what holds that
+    /// number decides. Nothing yet: the flight is still arriving ([`PullError::Incomplete`]).
+    /// A message of the peer's: it is in the wrong place, a later message sent first, a
+    /// message sent twice, or a required one left out (RFC 5246 7.4: handshake messages in an
+    /// unexpected order are a fatal error), and waiting cannot mend that: the place is taken
+    /// ([`PullError::OutOfOrder`]).
     pub(crate) fn full_pull_map(
         &self,
         start_seq: isize,
         rules: &[HandshakeCachePullRule],
-    ) -> Result<(isize, HashMap<HandshakeType, HandshakeMessage>)> {
-        let mut ci = HashMap::new();
-        for r in rules {
-            let mut item: Option<HandshakeCacheItem> = None;
-            for c in &self.cache {
-                if c.typ == r.typ && c.is_client == r.is_client && c.epoch == r.epoch {
-                    if let Some(x) = &item {
-                        if x.message_sequence < c.message_sequence {
-                            item = Some(c.clone());
-                        }
-                    } else {
-                        item = Some(c.clone());
-                    }
-                }
-            }
-            if !r.optional && item.is_none() {
-                // Missing mandatory message.
-                return Err(Error::Other("Missing mandatory message".to_owned()));
-            }
-
-            if let Some(c) = item {
-                ci.insert(r.typ, c);
-            }
-        }
-
+    ) -> std::result::Result<(isize, HashMap<HandshakeType, HandshakeMessage>), PullError> {
         let mut out = HashMap::new();
         let mut seq = start_seq;
         for r in rules {
-            let t = r.typ;
-            if let Some(i) = ci.get(&t) {
-                let mut reader = BufReader::new(i.data.as_slice());
-                let raw_handshake = Handshake::unmarshal(&mut reader)?;
-                if seq as u16 != raw_handshake.handshake_header.message_sequence {
-                    // There is a gap. Some messages are not arrived.
-                    return Err(Error::Other(
-                        "There is a gap. Some messages are not arrived.".to_owned(),
-                    ));
+            let item = self
+                .cache
+                .iter()
+                .filter(|c| c.typ == r.typ && c.is_client == r.is_client && c.epoch == r.epoch)
+                .max_by_key(|c| c.message_sequence);
+            let expected = seq as u16;
+            match item {
+                Some(c) if c.message_sequence == expected => {
+                    let mut reader = BufReader::new(c.data.as_slice());
+                    let raw_handshake =
+                        Handshake::unmarshal(&mut reader).map_err(PullError::Decode)?;
+                    seq += 1;
+                    out.insert(r.typ, raw_handshake.handshake_message);
                 }
-                seq += 1;
-                out.insert(t, raw_handshake.handshake_message);
+                // An optional message that is absent, or is only one from an earlier flight.
+                None if r.optional => {}
+                Some(c) if r.optional && c.message_sequence < expected => {}
+                _ => return Err(self.why_not_at(expected, r.is_client)),
             }
         }
 
         Ok((seq, out))
+    }
+
+    /// Why the message a flight needs at `message_sequence` is not there: nothing of the peer's
+    /// holds that number yet, or something else does.
+    fn why_not_at(&self, message_sequence: u16, is_client: bool) -> PullError {
+        if self.holds_message_at(message_sequence, is_client) {
+            PullError::OutOfOrder
+        } else {
+            PullError::Incomplete
+        }
+    }
+
+    /// Whether a message of the peer (`is_client`) under `message_sequence`, of any type and
+    /// epoch, has been received.
+    pub(crate) fn holds_message_at(&self, message_sequence: u16, is_client: bool) -> bool {
+        self.cache
+            .iter()
+            .any(|c| c.message_sequence == message_sequence && c.is_client == is_client)
     }
 
     // pull_and_merge calls pull and then merges the results, ignoring any null entries
