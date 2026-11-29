@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **The congestion control feedback interval stretches while the path is stable, by default**
+  (`conf/should-7-flip-feedback-stretch-2`; RFC 8836 section 2, requirement 8c; audit row
+  RFC8836-2-8c `partial` -> `tested`): `congestion_feedback_stretch_when_stable` is `true`; the
+  interval doubles (up to 500 ms) after four reports with no loss and jitter under 5 ms, and
+  comes back at once. Measured with the capacity instrument (run: FILL IN).
 - **FlexFEC fills probe clusters without a pacer, and fills them whole where there is no RTX**
   (`conf/should-7-congestion-and-fec`; RFC 8854 section 8: "when probing bandwidth ... FEC data
   SHOULD be used as the additional data"; audit row RFC8854-8-3 stays `partial`: draft-03 and

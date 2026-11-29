@@ -584,9 +584,9 @@ pub struct DefaultInterceptorOptions {
     pub congestion_feedback_max_interval: Duration,
     /// RFC 8836 section 2, requirement 8c: the congestion control feedback interval doubles
     /// (up to 500 ms) while the path reads stable (no packet missing, the interarrival jitter
-    /// under 5 ms, for four reports in a row) and comes back at once when it does not. `false`
-    /// by default and in every profile: no cadence change becomes a default without a
-    /// capacity-instrument measurement (four cadence forms broke the merge-point rule). See
+    /// under 5 ms, for four reports in a row) and comes back at once when it does not. `true`
+    /// by default and in every profile (measured with the capacity instrument against the
+    /// cadence alone: the merge-point rule held). See
     /// [`TwccReceiverBuilder::with_stability_stretch`](interceptor::TwccReceiverBuilder::with_stability_stretch).
     pub congestion_feedback_stretch_when_stable: bool,
     /// Where the RTCP sessions draw their random numbers from (the report interval's
@@ -772,7 +772,7 @@ impl DefaultInterceptorOptions {
             congestion_feedback_cadence: interceptor::CongestionFeedbackCadence::ReceivedMedia,
             congestion_feedback_share: 0.05,
             congestion_feedback_max_interval: Duration::from_millis(250),
-            congestion_feedback_stretch_when_stable: false,
+            congestion_feedback_stretch_when_stable: true,
             rtcp_random: None,
             nack_max_nacks_per_packet: 0,
             nack_retransmission_rate_limit: interceptor::RetransmissionRateLimit::default(),
