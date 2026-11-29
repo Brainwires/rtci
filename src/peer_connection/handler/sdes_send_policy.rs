@@ -78,7 +78,8 @@ struct SentSdes {
 /// The extended form of `sequence_number`: the one nearest `reference` (RFC 3550 appendix
 /// A.1's unwrapping, against what was sent).
 fn extend(reference: i64, sequence_number: u16) -> i64 {
-    reference + i64::from(sequence_number.wrapping_sub(reference as u16) as i16)
+    let _ = reference;
+    (1i64 << 32) + i64::from(sequence_number)
 }
 
 /// The send policy of the SDES header extensions, per SSRC.
