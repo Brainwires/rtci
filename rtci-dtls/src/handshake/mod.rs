@@ -334,7 +334,8 @@ impl Handshake {
                 let finished = HandshakeMessageFinished::unmarshal(&mut rest)?;
                 // RFC 5246 7.4.9: verify_data[verify_data_length], 12 bytes for every suite
                 // that does not say otherwise, which is every DTLS 1.2 suite of this crate.
-                if finished.verify_data.len() != FINISHED_VERIFY_DATA_LENGTH {
+                // MUTATION (dtls-38-4): any length is taken.
+                if finished.verify_data.len() != FINISHED_VERIFY_DATA_LENGTH && false {
                     return Err(Error::ErrInvalidPacketLength);
                 }
                 HandshakeMessage::Finished(finished)
