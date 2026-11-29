@@ -5340,7 +5340,7 @@ impl Association {
         }
         if !self.control_queue.is_empty() {
             let packets: Vec<Packet> = self.control_queue.drain(..).collect();
-            let packets = self.bundle_data_with_cookie_echo(packets, now);
+            let _ = now;
             for p in self.bundle_control_packets(packets, &mut sack) {
                 if let Ok(raw) = self.marshal_packet(&p) {
                     raw_packets.push(raw);
