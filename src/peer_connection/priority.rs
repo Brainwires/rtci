@@ -269,7 +269,37 @@ pub(crate) fn allocate_target_bitrate_on(
     by_ssrc
 }
 
+/// The weights the pacer shares the rate by among the streams waiting in it (RFC 8835 section
+/// 4.1, `interceptor::PacerPriorities`): each encoding with an SSRC, by its media SSRC, with
+/// the weight of its `priority` ([`bandwidth_weight`]), the weight the target is divided by
+/// too. The pacer weighs a stream's RTX and FEC streams with it.
+pub(crate) fn pacer_priorities(
+    transceivers: &[crate::rtp_transceiver::internal::RTCRtpTransceiverInternal],
+) -> Vec<(u32, f64)> {
+    let mut weights: Vec<(u32, f64)> = transceivers
+        .iter()
+        .filter_map(|transceiver| transceiver.sender().as_ref())
+        .flat_map(|sender| sender.send_encodings())
+        .filter_map(|encoding| {
+            encoding
+                .rtp_coding_parameters
+                .ssrc
+                .map(|ssrc| (ssrc, bandwidth_weight(encoding.priority)))
+        })
+        .collect();
+    weights.sort_by_key(|(ssrc, _)| *ssrc);
+    weights
+}
+
 impl crate::peer_connection::RTCPeerConnection {
+    /// Writes the encodings' priorities to the pacer ([`pacer_priorities`]).
+    pub(crate) fn write_pacer_priorities(&mut self) -> shared::error::Result<()> {
+        let weights = pacer_priorities(&self.rtp_transceivers);
+        let now = self.pipeline_context.now;
+        self.interceptor
+            .handle_write(interceptor::PacerPriorities::new(weights).into_packet(now))
+    }
+
     /// Divides the congestion controller's last target among the encodings again
     /// (`allocate_target_bitrate`), after a change of their parameters. Nothing before the
     /// first target.

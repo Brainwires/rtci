@@ -396,7 +396,7 @@ pub use pacing::sender::{
     Backlog as PacerBacklog, DEFAULT_BITRATE as PACER_DEFAULT_BITRATE,
     DEFAULT_QUEUE_LIMIT as PACER_DEFAULT_QUEUE_LIMIT,
     DEFAULT_QUEUE_TIME_LIMIT as PACER_DEFAULT_QUEUE_TIME_LIMIT, PacerBuilder, PacerDiscard,
-    PacerFlush, PacerInterceptor, PacerPause, QueueOverflow as PacerQueueOverflow,
+    PacerFlush, PacerInterceptor, PacerPause, PacerPriorities, QueueOverflow as PacerQueueOverflow,
     RetransmissionsLeft, StreamsNotSending,
 };
 pub use packet::{Attribute, AttributedPacket, Packet, TaggedPacket};

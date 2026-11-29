@@ -443,6 +443,8 @@ impl RTCRtpSender<'_> {
         // The encodings' priority, maxBitrate or active flag may have changed: the target is
         // divided again (W3C webrtc-priority 3.2, webrtc 5.2.5).
         self.peer_connection.reallocate_target_bitrate();
+        // The pacer shares what waits in it by the same priorities (RFC 8835 section 4.1).
+        self.peer_connection.write_pacer_priorities()?;
         Ok(())
     }
 
