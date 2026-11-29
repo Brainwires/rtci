@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The remote description's `a=framerate` and `a=content` are reported per transceiver**
+  (`conf/jsep-99-framerate-and-content`; RFC 9429 section 5.8.2: "Other attributes that are not
+  relevant to JSEP may also be present, and implementations SHOULD process any that they
+  recognize"; audit row RFC9429-5.8.2-29). New `RTCRtpTransceiver::remote_framerate` (the
+  section's `a=framerate`, RFC 8866 section 6.13, in frames per second) and
+  `RTCRtpTransceiver::remote_content` (the tags of its `a=content`, RFC 4796 section 5). Both
+  are `None` until a remote description states them; a later description replaces them, a
+  section without them clears them, and a rollback brings back the last stable description's.
+  Reported, not applied: no default changes.
+
 ### Documentation
 
 - Audit only: three SHOULD rows whose notes predated the code they describe are now `tested`

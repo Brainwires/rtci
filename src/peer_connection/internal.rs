@@ -2171,6 +2171,14 @@ impl RTCPeerConnection {
             });
             self.rtp_transceivers[i].set_remote_rtcp_xr(rtcp_xr);
             self.rtp_transceivers[i].set_remote_packet_time(media_packet_time(media));
+            // RFC 9429 section 5.8.2: "Other attributes that are not relevant to JSEP may
+            // also be present, and implementations SHOULD process any that they recognize":
+            // `a=framerate` (RFC 8866 section 6.13) and `a=content` (RFC 4796 section 5) are
+            // kept for the application, which applies them to its encoder and its layout.
+            self.rtp_transceivers[i].set_remote_media_hints(
+                media.framerate().ok().flatten().map(|f| f.value()),
+                media.content().ok().flatten().map(|c| c.tags),
+            );
             let application_specific = of("AS").map(|kbps| kbps.saturating_mul(1000));
             self.rtp_transceivers[i].set_remote_bandwidth(RTCRemoteBandwidth {
                 // RFC 9429 section 5.10: "TIAS = AS * 1000 * 0.95 - (50 * 40 * 8)".
