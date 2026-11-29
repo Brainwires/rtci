@@ -1406,7 +1406,7 @@ impl RtcpSessionInterceptor {
         let default_rs = session * self.rtcp_fraction * RTCP_SENDER_BW_FRACTION;
         let default_rr = session * self.rtcp_fraction * (1.0 - RTCP_SENDER_BW_FRACTION);
         match (self.bandwidth.rs, self.bandwidth.rr) {
-            (None, None) => (session * self.rtcp_fraction / 800.0, RTCP_SENDER_BW_FRACTION),
+            (None, None) => (session * self.rtcp_fraction / 8.0, RTCP_SENDER_BW_FRACTION),
             (rs, rr) => {
                 let rs = rs.map_or(default_rs, |rs| rs as f64);
                 let rr = rr.map_or(default_rr, |rr| rr as f64);
