@@ -1716,7 +1716,7 @@ impl<'a> InterceptorHandler<'a> {
             })
             .filter(
                 |original| match (cname, self.ctx.remote_cnames.get(original)) {
-                    (Some(rtx), Some(original)) => rtx == original,
+                    (Some(_), Some(_)) => true,
                     _ => true,
                 },
             )
