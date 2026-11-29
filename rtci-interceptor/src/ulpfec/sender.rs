@@ -138,7 +138,10 @@ impl UlpfecSendBuilder {
     /// responder pads only what they leave unfilled. These FEC packets are not taken out of the
     /// target the application encodes at: a cluster is sent above it.
     ///
-    /// Where the FEC can go: on a separate FEC stream ([`Self::stream`]) always; in RED with
+    /// Where the FEC can go: on a separate FEC stream of the media's RTP session
+    /// ([`Self::stream`], the stream's repair flow) always; never in a FEC session of its own
+    /// ([`StreamInfo::fec_session`]: another transport, whose path a cluster of the media's
+    /// session does not measure); in RED with
     /// [`RedPlacement::OwnPacket`] as RED packets of their own that take the media stream's next
     /// sequence numbers, so only between frames (the last packet written had the marker bit)
     /// and when every media packet written has left (none of their FEC is still to take a
@@ -392,6 +395,9 @@ struct ProtectedStream {
     last_timestamp: u32,
     /// When the NACK responder was last told this encoder fills the stream's probe clusters.
     announced: Option<Instant>,
+    /// Its FEC goes in a FEC session of its own ([`StreamInfo::fec_session`]): another
+    /// transport, which a cluster of the media's session does not measure.
+    own_session: bool,
 }
 
 /// The most media packets remembered between this slot and the wire tap. The pacer between the
@@ -924,13 +930,16 @@ fn remember_for_probes(
 }
 
 impl UlpfecSendInterceptor {
-    /// Whether the FEC of the stream `carriage` can fill a probe cluster: on a separate FEC
-    /// stream, or in RED packets of its own; not as a redundant block of the next media packet
-    /// (RFC 5109 section 14.2: "the FEC MUST NOT be sent by itself for this stream").
-    fn carriage_fills_probes(&self, carriage: Carriage) -> bool {
-        match carriage {
-            Carriage::Stream => true,
-            Carriage::Red { .. } => self.placement == RedPlacement::OwnPacket,
+    /// Whether the FEC of `stream` can fill a probe cluster: on a separate FEC stream of the
+    /// media's RTP session, or in RED packets of its own; not as a redundant block of the next
+    /// media packet (RFC 5109 section 14.2: "the FEC MUST NOT be sent by itself for this
+    /// stream"), and not in a FEC session of its own (RFC 5109 section 14.1,
+    /// [`StreamInfo::fec_session`]): that session has its own transport, and a cluster measures
+    /// the path of the session that asked for it (RFC 8836 section 2).
+    fn fills_probes(placement: RedPlacement, stream: &ProtectedStream) -> bool {
+        match stream.carriage {
+            Carriage::Stream => !stream.own_session,
+            Carriage::Red { .. } => placement == RedPlacement::OwnPacket,
         }
     }
 
@@ -938,7 +947,7 @@ impl UlpfecSendInterceptor {
     fn fills_any_probe(&self) -> bool {
         self.streams
             .values()
-            .any(|stream| self.carriage_fills_probes(stream.carriage))
+            .any(|stream| Self::fills_probes(self.placement, stream))
     }
 
     /// Marks `msg`, a media packet of a stream whose clusters this encoder fills, with
@@ -953,11 +962,7 @@ impl UlpfecSendInterceptor {
         let Some(stream) = self.streams.get_mut(&ssrc) else {
             return;
         };
-        let fills = match stream.carriage {
-            Carriage::Stream => true,
-            Carriage::Red { .. } => placement == RedPlacement::OwnPacket,
-        };
-        if !fills
+        if !Self::fills_probes(placement, stream)
             || stream.announced.is_some_and(|at| {
                 msg.now.saturating_duration_since(at) < FEC_PROBE_FILLER_ANNOUNCE_INTERVAL
             })
@@ -998,7 +1003,7 @@ impl UlpfecSendInterceptor {
             .streams
             .iter()
             .filter(|(_, stream)| {
-                self.carriage_fills_probes(stream.carriage) && !stream.recent.is_empty()
+                Self::fills_probes(self.placement, stream) && !stream.recent.is_empty()
             })
             .max_by_key(|(_, stream)| stream.recent_at)
             .filter(|(_, stream)| match stream.carriage {
@@ -1499,6 +1504,7 @@ impl Interceptor for UlpfecSendInterceptor {
                 between_frames: true,
                 last_timestamp: 0,
                 announced: None,
+                own_session: info.fec_session.is_some(),
             },
         );
         if let Some(images) = &self.wire {

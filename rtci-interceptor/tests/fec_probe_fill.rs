@@ -15,9 +15,10 @@
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    Attribute, AttributedPacket, FlexFec03SendBuilder, FlexFecHeader, FlexFecSendBuilder,
-    Interceptor, NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill, ProbeRequest,
-    RTCPFeedback, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket, UlpfecSendBuilder,
+    Attribute, AttributedPacket, FecSessionStream, FlexFec03SendBuilder, FlexFecHeader,
+    FlexFecSendBuilder, Interceptor, NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill,
+    ProbeRequest, RTCPFeedback, RedPlacement, Registry, Slot, StreamInfo, TaggedPacket,
+    UlpfecSendBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;
@@ -520,7 +521,9 @@ fn ulpfec_with_probe_fill_off_leaves_the_cluster_to_padding() {
 /// ULPFEC in RED as packets of their own (`RedPlacement::OwnPacket`, libwebrtc's form) between
 /// frames: the cluster is filled with RED packets whose block is FEC, which take the media
 /// stream's next sequence numbers (10 to 13 after media 0 to 9), so the next media packet is
-/// numbered past them (14); nothing is padded.
+/// numbered past them (14); nothing is padded. The encoder sends no FEC for its blocks here
+/// (`with_num_fec_packets(0)`; with no loss reported it would send its configured one per
+/// five, which takes sequence numbers too), so the numbers are the probe's alone.
 #[test]
 fn ulpfec_in_red_fills_a_probe_cluster_between_frames_in_the_next_sequence_numbers() {
     let epoch = Instant::now();
@@ -530,6 +533,7 @@ fn ulpfec_in_red_fills_a_probe_cluster_between_frames_in_the_next_sequence_numbe
             Slot::FecEncoder,
             UlpfecSendBuilder::red(116, 117)
                 .with_red_placement(RedPlacement::OwnPacket)
+                .with_num_fec_packets(0)
                 .build(),
         )
         .build();
@@ -606,9 +610,17 @@ fn an_encoder_with_no_stream_leaves_the_cluster_to_the_one_that_fills_it() {
     assert_eq!(padding, 0, "nothing padded on top: {padding}");
 }
 
+/// Ten base-layer VP8 packets of 1212 octets 5 ms apart: the draft-03 encoder builds no repair
+/// packet above 1436 octets (`DRAFT03_MAX_REPAIR_PACKET_SIZE`, section 6.2), which the
+/// 1500-octet packets of the other tests would need.
+fn send_draft03_media(chain: &mut impl Interceptor, epoch: Instant) {
+    let packets: Vec<(u16, u8)> = (0..10u16).map(|seq| (seq, 0)).collect();
+    send_layered(chain, epoch, &packets);
+}
+
 /// RFC 8854 section 8 with the FlexFEC draft-03 encoder: a paced cluster of 6000 octets is
-/// filled with repair packets on its repair stream over the newest run of media packets (four
-/// over the ten), and the NACK responder pads nothing.
+/// filled with repair packets on its repair stream over the newest run of media packets (five
+/// of about 1240 octets over the ten), and the NACK responder pads nothing.
 #[test]
 fn flexfec_draft03_fills_a_probe_cluster_with_repair_packets() {
     let epoch = Instant::now();
@@ -621,10 +633,14 @@ fn flexfec_draft03_fills_a_probe_cluster_with_repair_packets() {
         sdp_fmtp_line_fec: "repair-window=200000".to_string(),
         ..stream_info()
     });
-    send_frames(&mut chain, epoch, true);
-    let (fec, padding, _) = ulpfec_probe(&mut chain, epoch + Duration::from_millis(100));
-    assert_eq!(fec, 4, "repair packets on the repair stream");
-    assert_eq!(padding, 0, "no padding beside the FEC");
+    send_draft03_media(&mut chain, epoch);
+    let cluster = paced_probe(&mut chain, epoch + Duration::from_millis(100), 6000);
+    assert!(cluster.fec_packets >= 4, "repair packets: {cluster:?}");
+    assert!(
+        cluster.fec_octets >= 6000,
+        "the repair packets fill the cluster: {cluster:?}"
+    );
+    assert_eq!(cluster.padding_packets, 0, "no padding: {cluster:?}");
 }
 
 /// With `with_probe_fill(false)` the draft-03 encoder leaves the cluster to the NACK
@@ -644,8 +660,33 @@ fn flexfec_draft03_with_probe_fill_off_leaves_the_cluster_to_padding() {
         sdp_fmtp_line_fec: "repair-window=200000".to_string(),
         ..stream_info()
     });
+    send_draft03_media(&mut chain, epoch);
+    let cluster = paced_probe(&mut chain, epoch + Duration::from_millis(100), 6000);
+    assert_eq!(cluster.fec_packets, 0, "no repair packets: {cluster:?}");
+    assert!(cluster.padding_packets > 0, "padding: {cluster:?}");
+}
+
+/// ULPFEC in a FEC session of its own (RFC 5109 section 14.1, `StreamInfo::fec_session`) runs
+/// on another transport: a cluster of the media's session is not filled with it (it would not
+/// cross the path the cluster measures), and the NACK responder pads the cluster on the
+/// media's RTX stream.
+#[test]
+fn ulpfec_in_a_fec_session_of_its_own_leaves_the_cluster_to_padding() {
+    let epoch = Instant::now();
+    let mut chain = Registry::new()
+        .with(Slot::NackResponder, NackResponderBuilder::new().build())
+        .with(Slot::FecEncoder, UlpfecSendBuilder::stream().build())
+        .build();
+    chain.bind_local_stream(&StreamInfo {
+        fec_session: Some(FecSessionStream {
+            ssrc: REPAIR_SSRC,
+            payload_type: 98,
+            one_level_only: false,
+        }),
+        ..red_stream_info()
+    });
     send_frames(&mut chain, epoch, true);
     let (fec, padding, _) = ulpfec_probe(&mut chain, epoch + Duration::from_millis(100));
-    assert_eq!(fec, 0, "no repair packets");
-    assert!(padding > 0, "padding");
+    assert_eq!(fec, 0, "no FEC in the other session");
+    assert!(padding > 0, "the cluster is padded");
 }
