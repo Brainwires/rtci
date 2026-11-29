@@ -624,6 +624,7 @@ impl FecRate {
         // RFC 8627 section 8: while stronger FEC waits for the source to give up rate, the
         // application is asked for the room even when no new target goes by.
         if !carried
+            && false
             && self.gated()
             && let Some(target) = self.target.filter(|target| *target > 0.0)
             && self.wanted_overhead() > self.granted.unwrap_or(0.0) + 1e-9
