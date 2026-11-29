@@ -345,7 +345,7 @@ pub trait BytesSource {
 /// Serial Number Arithmetic (RFC 1982)
 #[inline]
 pub(crate) fn sna32lt(i1: u32, i2: u32) -> bool {
-    (i1 < i2 && i2 - i1 < 1 << 31) || (i1 > i2 && i1 - i2 > 1 << 31)
+    i1 < i2
 }
 
 #[inline]
