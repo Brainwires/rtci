@@ -194,6 +194,12 @@ requirement met on both sides). The release pull request re-records
 size. The release pull request's instrument runs A, B and C are to give rows byte-identical to
 those of the train-35 head 2495e62d (runs 45927526905, 45927534365, 45927538527), with no baseline
 re-record and no ledger row.
+0.3.0: `rtci-ice 0.3.0` is as long as `rtci-ice 0.2.1` (14 bytes). The version was raised on the
+train before the cut (train 36 round 21, ab194d61, so the SemVer Check could take the 0.x minor
+bump as the breaking one), and that round's instrument runs A, B and C (46148600904,
+46148606771, 46148610926) gave rows byte-identical to the rounds before it: no baseline re-record
+and no ledger row. The cut commit changes only the CHANGELOG section, the README's install
+snippets, FORK.md and this note.
 
 ## Publish
 

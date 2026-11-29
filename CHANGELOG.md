@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x
+line a minor release may break (the SemVer Check of the release pull request compares with
+0.2.1 as a major change): two public breaks, both below under "Breaking changes"
+(`rtci-stream-driver`: `PeerDriverConfig` gains `mdns_on_loopback_on_windows`; `rtci-dtls`: a
+client that verifies the server's certificate by name needs a name), and fourteen default
+behaviour changes under "Behaviour changes", each with the setting that gives the 0.2 form
+where there is one: answers list only the offered formats and say `a=ice-options` as offered,
+a remote answer with feedback its offer lacked is refused, ICE reports "failed" only once no
+candidate is to come, a remote source that times out no longer mutes its track, and more.
+Security: DTLS key derivation and RustCrypto's AES record path no longer leave key material in
+dead stack frames (docs/key-erasure.md). Audit: 3 MUST rows open, none violated (0.2.1: 30).
+
 ### Security
 
 - **SRTP keys are no longer left in dead stack frames by the default provider**
