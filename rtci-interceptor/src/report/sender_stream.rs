@@ -125,8 +125,7 @@ impl SenderStream {
                 // again at each frame, the NTP time followed the machine's clock instead of
                 // the caller's, so two sender reports were not as far apart in NTP time as
                 // the instants they were written at.
-                self.time_baseline
-                    .get_or_insert_with(|| SystemInstant::shared(now));
+                self.time_baseline = Some(SystemInstant::now(now));
             }
         }
 
