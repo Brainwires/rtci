@@ -1145,8 +1145,10 @@ impl RTCPeerConnection {
         };
         let tcp = link.relay_tcp;
         let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
         match turn::client::Client::new(config, provider).and_then(|mut client| {
             client.set_server_error_resends(resends);
+            client.set_unauthenticated_allocations(unauthenticated);
             if tcp {
                 // RFC 6062 section 4.1: REQUESTED-TRANSPORT TCP.
                 client.allocate_with(now, tcp_relay::tcp_allocation())?;
@@ -2364,8 +2366,10 @@ impl RTCPeerConnection {
             ..Default::default()
         };
         let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
         match turn::client::Client::new(config, provider).and_then(|mut client| {
             client.set_server_error_resends(resends);
+            client.set_unauthenticated_allocations(unauthenticated);
             client.allocate(now)?;
             Ok(client)
         }) {
@@ -2632,8 +2636,10 @@ impl RTCPeerConnection {
         // the release to end (`start_waiting_udp_attempts`).
         let sent = !self.streams.turn.five_tuple_in_release(base, addr, now);
         let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
         let mut client = match turn::client::Client::new(config, provider).and_then(|mut c| {
             c.set_server_error_resends(resends);
+            c.set_unauthenticated_allocations(unauthenticated);
             if sent {
                 c.allocate(now)?;
             }

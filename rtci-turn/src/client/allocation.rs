@@ -365,7 +365,8 @@ impl Client {
         mut state: AllocateState,
     ) -> Result<()> {
         // A server that wants no credential answers the first request with the allocation
-        // (RFC 8656 §7.2 step 1).
+        // (RFC 8656 §7.2 step 1). One that nothing signs reaches here only when the client
+        // has no credential or was told to take it (`Client::set_unauthenticated_allocations`).
         if response.typ.class != CLASS_ERROR_RESPONSE {
             return self.handle_allocate_success(now, &response, state);
         }

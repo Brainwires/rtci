@@ -355,15 +355,25 @@ fn client_channel_number(client: &mut Client, relayed: RelayedAddr, now: Instant
     }
 }
 
-/// RFC 8656 §7.2 step 1: a server may accept an unauthenticated Allocate. The first response is
-/// then a success, and the allocation it reports exists.
+/// RFC 8489 §9.2.5 with RFC 8656 §21.1.5: a client that holds a long-term credential does not
+/// believe a success nothing signs, even to its first Allocate (which goes without the
+/// credential). Over UDP the response is discarded as if never received: no allocation, the
+/// transaction stays open, and the 401 that follows is answered with the credential. (A server
+/// that asks for no credential, RFC 8656 §7.2 step 1, is used through
+/// `Client::set_unauthenticated_allocations`, or by a client without a credential:
+/// `client_hardening_test.rs`.)
 #[test]
-fn test_a_success_to_the_first_allocate_is_an_allocation() -> Result<()> {
+fn test_an_unsigned_success_to_the_first_allocate_is_discarded_when_a_credential_is_set()
+-> Result<()> {
     let now = Instant::now();
     let server = TestServer::new()?;
     let mut client = new_client(TransportProtocol::UDP)?;
     let tid = client.allocate(now)?;
     let first = server.next_request(&mut client);
+    assert!(
+        !first.contains(ATTR_MESSAGE_INTEGRITY),
+        "the first Allocate goes without the credential"
+    );
     server.answer(
         &mut client,
         now,
@@ -378,14 +388,35 @@ fn test_a_success_to_the_first_allocate_is_an_allocation() -> Result<()> {
         ],
         None,
     )?;
-    match client.poll_event() {
-        Some(Event::AllocateResponse(id, addr)) => {
-            assert_eq!(id, tid);
-            assert_eq!(addr, relayed_addr());
-        }
-        other => panic!("expected AllocateResponse, got {other:?}"),
-    }
-    assert!(client.relay(relayed_addr()).is_ok());
+    assert!(
+        client.poll_event().is_none(),
+        "an unsigned success was believed"
+    );
+    assert!(client.relay(relayed_addr()).is_err(), "no allocation");
+    assert!(
+        client.has_transaction(&first.transaction_id),
+        "the Allocate is still waiting for an authentic answer"
+    );
+
+    // The genuine server's challenge still works.
+    server.answer(
+        &mut client,
+        now,
+        &first,
+        CLASS_ERROR_RESPONSE,
+        vec![
+            Box::new(ErrorCodeAttribute {
+                code: CODE_UNAUTHORIZED,
+                reason: b"Unauthorized".to_vec(),
+            }),
+            Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
+            Box::new(Realm::new(ATTR_REALM, REALM.to_owned())),
+        ],
+        None,
+    )?;
+    let mut signed = server.next_request(&mut client);
+    assert_eq!(signed.transaction_id, tid);
+    MessageIntegrity::check(&mut signed, &server.key, test_crypto_provider().crypto())?;
     client.close()
 }
 
@@ -788,13 +819,16 @@ fn test_an_error_to_the_first_allocate_keeps_its_code() -> Result<()> {
     Ok(())
 }
 
-/// An allocation the server gave without a credential is used without one, until the server
-/// asks: a 401 with a realm and a nonce is then answered with the long-term credential.
+/// An allocation the server gave without a credential (taken with
+/// `Client::set_unauthenticated_allocations`) is used without one, until the server asks: a
+/// 401 with a realm and a nonce is then answered with the long-term credential.
 #[test]
 fn test_an_allocation_made_without_a_credential_authenticates_when_asked() -> Result<()> {
     let now = Instant::now();
     let server = TestServer::new()?;
     let mut client = new_client(TransportProtocol::UDP)?;
+    // A client with a credential takes an unsigned allocation only when told to.
+    client.set_unauthenticated_allocations(true);
     client.allocate(now)?;
     let first = server.next_request(&mut client);
     server.answer(

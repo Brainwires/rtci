@@ -438,6 +438,8 @@ pub struct SettingEngine {
     pub(crate) turn_reallocation_delay: Duration,
     /// See [`SettingEngineBuilder::with_stun_server_error_resends`].
     pub(crate) stun_server_error_resends: u32,
+    /// See [`SettingEngineBuilder::with_turn_unauthenticated_allocations`].
+    pub(crate) turn_unauthenticated_allocations: bool,
     pub(crate) candidates: Candidates,
     pub(crate) ice: IceBehaviour,
     pub(crate) multicast_dns: MulticastDNS,
@@ -739,6 +741,7 @@ impl SettingEngine {
             turn_allocation_refresh_interval_cap: Default::default(),
             turn_reallocation_delay: Duration::ZERO,
             stun_server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
+            turn_unauthenticated_allocations: false,
             candidates: Default::default(),
             ice: Default::default(),
             multicast_dns: Default::default(),
@@ -1146,6 +1149,25 @@ impl SettingEngineBuilder {
     /// (RFC 8445 section 7.2.5.2.4).
     pub fn with_stun_server_error_resends(mut self, resends: u32) -> Self {
         self.0.stun_server_error_resends = resends;
+        self
+    }
+
+    /// Whether the engine's TURN clients take an allocation from a success response that
+    /// carries no integrity attribute (off by default). The engine always has a credential for
+    /// a TURN server (`RTCIceServer::username`, `credential`), and its first Allocate goes
+    /// without it (RFC 8489 section 9.2.3.1), so a server that asks for no credential
+    /// (RFC 8656 section 7.2 step 1, the access-network servers of RFC 8155 section 9) answers
+    /// it with an unsigned success.
+    ///
+    /// Off, that success is discarded as one that fails its integrity check (RFC 8489 section
+    /// 9.2.5): over UDP the Allocate is retransmitted and, answered by nothing else, fails
+    /// after its last retransmission; over TCP or TLS it fails at once. The server gives no
+    /// relayed candidate. RFC 8656 section 21.1.5 relies on the integrity of responses to stop
+    /// an attacker handing the client "a faked relayed address". On, the allocation is taken
+    /// and its requests go without the credential until the server asks for it with a 401
+    /// (`rtci_turn::client::Client::set_unauthenticated_allocations`).
+    pub fn with_turn_unauthenticated_allocations(mut self, accept: bool) -> Self {
+        self.0.turn_unauthenticated_allocations = accept;
         self
     }
 

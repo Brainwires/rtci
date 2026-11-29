@@ -61,6 +61,12 @@ impl Credential {
         }
     }
 
+    /// Whether the application gave a credential (a user name or a password) to
+    /// authenticate with, asked for or not.
+    pub(crate) fn has_login(&self) -> bool {
+        !self.login.username.is_empty() || !self.login.password.is_empty()
+    }
+
     /// Whether the server has asked for the credential, so that requests carry it.
     pub(crate) fn is_established(&self) -> bool {
         self.session.is_some()

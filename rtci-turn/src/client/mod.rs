@@ -16,6 +16,8 @@ mod client_channel_test;
 #[cfg(test)]
 mod client_data_source_test;
 #[cfg(test)]
+mod client_hardening_test;
+#[cfg(test)]
 mod client_lifecycle_test;
 #[cfg(test)]
 mod client_permission_refresh_test;
@@ -442,6 +444,8 @@ pub struct Client {
     server_error_resends: u32,
     /// Requests answered with a server error, waiting to be sent again (RFC 8489 §6.3.4).
     resends: Vec<Resend>,
+    /// [`Client::set_unauthenticated_allocations`].
+    unauthenticated_allocations: bool,
 }
 
 /// A request answered with a server error (500 to 599), to be sent again as a new
@@ -517,6 +521,7 @@ impl Client {
             events: VecDeque::new(),
             server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
             resends: Vec::new(),
+            unauthenticated_allocations: false,
         })
     }
 
@@ -541,6 +546,31 @@ impl Client {
     /// names a capacity limit for the other methods too (§19).
     pub fn set_server_error_resends(&mut self, resends: u32) {
         self.server_error_resends = resends;
+    }
+
+    /// Whether a client configured with a long-term credential
+    /// ([`ClientConfig::username`], [`ClientConfig::password`]) believes a success response
+    /// that carries no integrity attribute: one to the first Allocate, which goes without the
+    /// credential (RFC 8489 §9.2.3.1), and so to the requests of the allocation it makes. Off
+    /// by default.
+    ///
+    /// Off, such a response is discarded as one that fails its integrity check (RFC 8489
+    /// §9.2.5): over UDP as if it had never been received, the request being retransmitted,
+    /// over TCP or TLS ending the transaction at once, and either way reported as
+    /// [`RequestError::Failed`] with `ErrIntegrityMismatch` in the error event of its kind
+    /// ([`Event::AllocateError`], ...), not as a timeout. A 401 that arrives meanwhile is
+    /// answered as usual. RFC 8656 §21.1.5 relies on the integrity of responses to keep an
+    /// attacker from handing the client "a faked relayed address"; a success nothing signs
+    /// can come from anyone who sees the request, and the client has the credential to ask
+    /// for a signed one.
+    ///
+    /// On, a server that asks for no credential (RFC 8656 §7.2 step 1, the access-network
+    /// servers of RFC 8155 §9) can be used by a client that has one: its unsigned success is
+    /// an allocation, and the allocation's requests go without the credential until the server
+    /// asks for it with a 401. A client without a credential always takes such a success:
+    /// there is no key to check it with.
+    pub fn set_unauthenticated_allocations(&mut self, accept: bool) {
+        self.unauthenticated_allocations = accept;
     }
 
     // handle_inbound handles data received.
@@ -664,6 +694,20 @@ impl Client {
         let checked = match &tr.credential {
             Some(credential) => credential.check_response(&msg, &validator(), crypto),
             None => validator().unauthenticated(&msg).map(Checked::Valid),
+        };
+        // A success that nothing signs, to a client that holds a credential, is taken as
+        // one whose integrity attribute is missing (RFC 8489 §9.2.5, RFC 8656 §21.1.5):
+        // see `set_unauthenticated_allocations`.
+        let checked = match checked {
+            Ok(Checked::Valid(valid))
+                if valid.typ.class == CLASS_SUCCESS_RESPONSE
+                    && !valid.is_authenticated()
+                    && !self.unauthenticated_allocations
+                    && tr.credential.as_ref().is_some_and(|c| c.has_login()) =>
+            {
+                Err(Rejection::IntegrityMissing)
+            }
+            other => other,
         };
         let valid = match checked {
             Ok(Checked::Valid(valid)) => valid,

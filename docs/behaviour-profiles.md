@@ -235,11 +235,12 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `DefaultInterceptorOptions::circuit_breaker_automatic_restart` | RFC 8083 4.5: a ceased flow is restarted by the breaker on the receiver's reports that the cause has gone, on in every profile that has a breaker (cb.enabled); off leaves every restart to the application. libwebrtc has no circuit breaker |
 | `SettingEngineBuilder::with_audio_redundancy_on_loss` | RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), off in every profile: libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), and the default waits for a measurement under congestion (RFC 8854 section 8: redundancy against congestion loss "may actually make the situation worse") |
 
-## Examined: the default is libwebrtc's too, or already the RFC's (51)
+## Examined: the default is libwebrtc's too, or already the RFC's (52)
 
 | Setting | Note |
 |---|---|
 | `SettingEngineBuilder::with_published_rid_id_grammar` | off: received rid-ids follow RFC 8851 10 as corrected by erratum 7132, 1*255(alpha-numeric). libwebrtc is stricter (modules/rtp_rtcp/include/rtp_rtcp_defines.cc @ a222406d: IsLegalRsidName takes 1 to kMidRsidMaxSize 16 alphanumerics; pc/webrtc_sdp.cc discards a malformed a=rid line), and Firefox refuses '-' and '_' and more than 255 (dom/media/webrtc/sdp/SdpAttribute.cpp, CheckRidValidity, citing eid7132); no browser in the fixtures writes another rid |
+| `SettingEngineBuilder::with_turn_unauthenticated_allocations` | off: with the TURN credential the engine always has, an Allocate success without an integrity attribute is discarded (RFC 8489 9.2.5, RFC 8656 21.1.5); libwebrtc rejects it as well (the test audit's reading of p2p/base/turn_port_unittest.cc TestUnauthenticatedAllocateSuccessRejected, not rechecked at a222406d). On, for a server that asks for no credential (RFC 8656 7.2 step 1, RFC 8155 9) |
 | `SettingEngineBuilder::with_ice_unauthenticated_requests` | RFC 8489 9.1.3 error responses; libwebrtc answers 400 / 401 as well |
 | `SettingEngineBuilder::with_ice_data_from_selected_pair_only` | off: data from any valid pair is accepted (RFC 8445 12.2), as libwebrtc accepts it on any connection |
 | `SettingEngineBuilder::with_ice_pacing` | Ta 50 ms by default, as RFC 8445 14.2; libwebrtc's checks go every kWeakPingInterval 48 ms while no pair is writable (p2p/base/p2p_constants.h @ a222406d), close enough not to change the proposal. Whether the default is written is the ice.default-pacing-stated row |
