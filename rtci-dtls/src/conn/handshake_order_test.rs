@@ -1187,3 +1187,100 @@ fn a_server_hello_after_the_server_flight_is_an_unexpected_message() {
         Some(Error::ErrHandshakeMessageOutOfOrder),
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Certificate messages required, and not asked for (RFC 5246 7.4.2, 7.4.6)
+// ---------------------------------------------------------------------------------------------
+
+/// A Certificate message body carrying `certificate`'s chain.
+fn certificate_body(certificate: &Certificate) -> Vec<u8> {
+    let mut entries = vec![];
+    for der in &certificate.certificate {
+        entries.extend_from_slice(&(der.as_ref().len() as u32).to_be_bytes()[1..]);
+        entries.extend_from_slice(der.as_ref());
+    }
+    let mut body = (entries.len() as u32).to_be_bytes()[1..].to_vec();
+    body.extend_from_slice(&entries);
+    body
+}
+
+/// The server's Certificate left out (NDSS 2023's client-side "Certificate-less" patterns):
+/// every suite but PSK authenticates the server with it, so the ServerKeyExchange in its place
+/// is out of order. (Before, the client went on and failed only when the ServerKeyExchange
+/// signature could not be checked: decrypt_error.)
+#[test]
+fn a_server_flight_without_certificate_is_an_unexpected_message() {
+    let run = client_refuses(
+        server_with(builder(), self_signed()),
+        client(builder()),
+        |items, _| omit(items, CERTIFICATE),
+    );
+    assert_sent(
+        run.edited(),
+        &[SERVER_HELLO, SERVER_KEY_EXCHANGE, SERVER_HELLO_DONE],
+    );
+}
+
+/// USENIX 2026 "No Flow Bypass" (Certificate left out) and NDSS 2023 "Certificate-less Client
+/// Authentication": asked for a certificate, the client leaves the Certificate message out
+/// (rather than sending an empty one) and goes on with its key exchange and CertificateVerify.
+#[test]
+fn a_client_flight_without_the_requested_certificate_is_an_unexpected_message() {
+    let run = server_refuses(
+        certified_client(self_signed()),
+        requiring_server(),
+        |items, _| {
+            omit(items, CERTIFICATE);
+            messages_only(items);
+        },
+    );
+    assert_sent(run.edited(), &[CLIENT_KEY_EXCHANGE, CERTIFICATE_VERIFY]);
+}
+
+/// USENIX 2026 "No Flow Bypass" (neither Certificate nor CertificateVerify): asked for a
+/// certificate, the client sends its key exchange, ChangeCipherSpec and Finished only.
+#[test]
+fn a_client_flight_without_certificate_and_certificate_verify_is_an_unexpected_message() {
+    let run = server_refuses(
+        certified_client(self_signed()),
+        requiring_server(),
+        |items, _| {
+            omit(items, CERTIFICATE);
+            let at = index_of(items, CERTIFICATE_VERIFY);
+            items.remove(at);
+        },
+    );
+    let edited = run.edited();
+    assert_sent(edited, &[CLIENT_KEY_EXCHANGE]);
+    assert!(edited.iter().any(is_protected), "the Finished was sent");
+}
+
+/// NDSS 2023 "Unrequested Certificate": a client certificate the server did not ask for (it
+/// sent no CertificateRequest) is out of place (RFC 5246 7.4.6: "only sent if the server
+/// requests a certificate").
+#[test]
+fn an_unrequested_client_certificate_is_an_unexpected_message() {
+    let run = server_refuses(
+        client(builder()),
+        server_with(builder(), self_signed()),
+        |items, _| {
+            messages_only(items);
+            let at = index_of(items, CLIENT_KEY_EXCHANGE);
+            let seq = seq_of(items, CLIENT_KEY_EXCHANGE);
+            renumber_from(items, at, 1);
+            items.insert(
+                at,
+                Item::Message {
+                    typ: CERTIFICATE,
+                    seq,
+                    body: certificate_body(&self_signed()),
+                },
+            );
+        },
+    );
+    assert_sent(run.edited(), &[CERTIFICATE, CLIENT_KEY_EXCHANGE]);
+    assert!(
+        !has(&items_of(&run.from_server), CERTIFICATE_REQUEST),
+        "the server asked for no certificate"
+    );
+}
