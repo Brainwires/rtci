@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Audio that negotiated RED goes in RED while its receiver reports loss, by default**
+  (`conf/should-7-flip-red-on-loss`; RFC 8854 section 7; audit row RFC8854-7-3 `partial` ->
+  `tested`): `with_audio_redundancy_on_loss` is `true`. RED (about twice the audio rate) is
+  sent to any peer that negotiated it, browsers included, at 0.5% smoothed loss and above.
+  Measured with the capacity instrument (run: FILL IN).
 - **FlexFEC fills probe clusters without a pacer, and fills them whole where there is no RTX**
   (`conf/should-7-congestion-and-fec`; RFC 8854 section 8: "when probing bandwidth ... FEC data
   SHOULD be used as the additional data"; audit row RFC8854-8-3 stays `partial`: draft-03 and
