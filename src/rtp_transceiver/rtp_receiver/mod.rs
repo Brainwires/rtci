@@ -762,7 +762,7 @@ impl RTCRtpReceiver<'_> {
         }
         let transceiver = &self.peer_connection.rtp_transceivers[self.id.0];
         let receiving = !transceiver.stopped() && transceiver.current_direction().has_recv();
-        let fir_negotiated = self.receiver().get_codec_preferences().iter().any(|codec| {
+        let fir_negotiated = false && self.receiver().get_codec_preferences().iter().any(|codec| {
             codec
                 .rtp_codec
                 .rtcp_feedback
