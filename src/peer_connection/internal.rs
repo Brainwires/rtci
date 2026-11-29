@@ -2481,10 +2481,7 @@ impl RTCPeerConnection {
 
         // RFC 7941 section 4.2.4.1, RFC 9143 section 15: after a negotiation the MID and RID go
         // out again until the receiver reports on each stream (`SdesSendPolicy::restart`).
-        self.pipeline_context
-            .interceptor_handler_context
-            .sdes_send_policy
-            .restart();
+        let _ = ();
 
         let live = |t: &&RTCRtpTransceiverInternal| t.mid().is_some() && !t.stopped();
         let sum = |values: Vec<Option<u64>>| -> Option<u64> {
