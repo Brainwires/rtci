@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not a governing text in RULES.md's sense); hook notes on MDNSICE-3.2.1-4, RFC6762-5.5-1/-2;
   the REMB part of RFC4585-4.2-9's note corrected (REMB is generated). `draft-work.md` #26 to
   #30, `spec-issues.md` rows 30 and 31.
+- Audit only (`conf/dtls-35-bad-record-rows`, no engine change): the DTLS rows on a peer that
+  persistently sends bad messages (RFC 6347 4.2.7, RFC 9147 5.10) are split in two. Records that
+  fail authentication are `n/a`, superseded by the discard clause of the same RFC (4.1.2.7 /
+  4.5.2): new rows RFC6347-4.2.7-4 and RFC9147-5.10-5. Messages the peer is shown to have sent:
+  RFC9147-5.10-2 is `tested` (every authenticated error is a fatal alert at once);
+  RFC6347-4.2.7-3 stays `partial`, because DTLS 1.2 still drops three kinds of authenticated
+  handshake record without an alert or a count (the row names them). Recorded as
+  `draft-work.md` #25 and `spec-issues.md` row 29, with the DTLS 1.3 bis draft's resolution
+  (`tlswg/dtls13-spec` #283, PR #330).
 
 ## [0.3.0] - 2026-11-29
 
