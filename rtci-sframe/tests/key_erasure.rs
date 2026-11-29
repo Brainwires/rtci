@@ -29,6 +29,11 @@ const KID: u64 = 0x0102;
 
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static LEFT_BEHIND: AtomicUsize = AtomicUsize::new(0);
+/// Blocks found per needle (base key, sframe_key, sframe_salt, next base key) and the size of
+/// the last block found: what a failure names.
+static FOUND: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static FOUND_SIZE: AtomicUsize = AtomicUsize::new(0);
+const NEEDLE_NAMES: [&str; 4] = ["base_key", "sframe_key", "sframe_salt", "next base_key"];
 /// The needles, each at least 12 bytes; set while the check is off.
 static NEEDLES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -49,10 +54,20 @@ unsafe impl GlobalAlloc for Checking {
         if CHECKING.swap(false, Ordering::SeqCst) {
             // SAFETY: `ptr` is a live block of `layout.size()` bytes until it is freed below.
             let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
-            if let Ok(needles) = NEEDLES.try_lock()
-                && needles.iter().any(|needle| holds(block, needle))
-            {
-                LEFT_BEHIND.fetch_add(1, Ordering::SeqCst);
+            if let Ok(needles) = NEEDLES.try_lock() {
+                let mut any = false;
+                for (index, needle) in needles.iter().enumerate() {
+                    if holds(block, needle) {
+                        any = true;
+                        if let Some(count) = FOUND.get(index) {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                if any {
+                    LEFT_BEHIND.fetch_add(1, Ordering::SeqCst);
+                    FOUND_SIZE.store(layout.size(), Ordering::SeqCst);
+                }
             }
             CHECKING.store(true, Ordering::SeqCst);
         }
@@ -170,24 +185,40 @@ fn session(provider: &Arc<dyn RTCCryptoProvider>, suite: CipherSuite) -> bool {
 fn sframe_keys_are_erased_when_dropped_with_every_provider() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut left = Vec::new();
+    let mut tested = Vec::new();
     for provider in providers() {
+        tested.push(provider.name());
         for suite in CipherSuite::ALL {
             *NEEDLES.lock().unwrap() = needles(&provider, suite);
             LEFT_BEHIND.store(0, Ordering::SeqCst);
+            for count in &FOUND {
+                count.store(0, Ordering::SeqCst);
+            }
             CHECKING.store(true, Ordering::SeqCst);
             let opened = session(&provider, suite);
             CHECKING.store(false, Ordering::SeqCst);
             assert!(opened, "{} {suite:?}: the frames open", provider.name());
             let found = LEFT_BEHIND.load(Ordering::SeqCst);
             if found > 0 {
-                left.push(format!("{} {suite:?}: {found} blocks", provider.name()));
+                let which: Vec<String> = NEEDLE_NAMES
+                    .iter()
+                    .zip(&FOUND)
+                    .filter(|(_, count)| count.load(Ordering::SeqCst) > 0)
+                    .map(|(name, count)| format!("{name} x{}", count.load(Ordering::SeqCst)))
+                    .collect();
+                left.push(format!(
+                    "{} {suite:?}: {found} blocks ({}; last block {} bytes)",
+                    provider.name(),
+                    which.join(", "),
+                    FOUND_SIZE.load(Ordering::SeqCst)
+                ));
             }
         }
     }
     NEEDLES.lock().unwrap().clear();
     assert!(
         left.is_empty(),
-        "blocks freed with an SFrame key in them: {left:?}"
+        "blocks freed with an SFrame key in them: {left:?} (providers tested: {tested:?})"
     );
 }
 
