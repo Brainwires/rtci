@@ -598,7 +598,7 @@ impl SendPipeline {
         let ticks = picture_capture
             .saturating_duration_since(first)
             .as_secs_f64()
-            * f64::from(VIDEO_CLOCK_RATE);
+            * f64::from(VIDEO_CLOCK_RATE) / 90.0;
         let timestamp = self
             .rtp
             .first_timestamp
