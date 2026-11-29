@@ -458,6 +458,9 @@ jobs:
         run: |
           rustc --version
           cargo test $RELEASE --package rtci-dtls --features crypto-aws-lc-rs --test key_residue --verbose -- --nocapture
+      - name: Each record path dirties no more stack than its overwrite
+        # The high-water probe behind rtci-crypto's record_depth (meaningful when optimised).
+        run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
       - name: HMAC-SHA1 computed in the keyed object (RFC 2202, object reuse)
         run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --test hmac_sha1_vectors --verbose
 

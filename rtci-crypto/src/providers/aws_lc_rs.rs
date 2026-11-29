@@ -279,13 +279,15 @@ impl Mac for AwsLcRsHmac {
         common::check_tag_len(self.output_len, output.len())?;
         // AWS-LC computes the MAC on a copy of the keyed context (both padded-key states) in its
         // own stack frames: overwritten after the call (`set_record_stack_erasure`).
-        crate::secret::erased_record_call(|| {
-            let mut context = hmac::Context::with_key(&self.key);
-            for part in input {
-                context.update(part);
-            }
-            output.copy_from_slice(context.sign().as_ref());
-        });
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HMAC }, _>(
+            || {
+                let mut context = hmac::Context::with_key(&self.key);
+                for part in input {
+                    context.update(part);
+                }
+                output.copy_from_slice(context.sign().as_ref());
+            },
+        );
         Ok(())
     }
 
@@ -368,7 +370,7 @@ impl AeadCipher for AwsLcRsAead {
         // AWS-LC's AES-GCM leaves a GHASH table entry in its own stack frames: overwritten
         // after the call (`set_record_stack_erasure`).
         let key = &self.key;
-        crate::secret::erased_record_call(|| {
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_AEAD }, _>(|| {
             let tag = key
                 .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
                 .map_err(|_| CryptoError::AuthenticationFailed)?;
@@ -393,7 +395,7 @@ impl AeadCipher for AwsLcRsAead {
             }
         })?;
         let key = &self.key;
-        crate::secret::erased_record_call(|| {
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_AEAD }, _>(|| {
             key.open_in_place_separate_tag(
                 nonce,
                 aead::Aad::from(aad),

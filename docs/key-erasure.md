@@ -232,7 +232,13 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
 
 **The record overwrite (must-3).** `crypto::set_record_stack_erasure(bool)`, on by default, makes
 each call of the paths above (AWS-LC's AEAD and HMAC, ring's ChaCha20-Poly1305, AES-CCM) run under
-`on_erased_stack`: one 32 KiB overwrite per record in an optimised build (128 KiB unoptimised). Why
+a frame of its own followed by an overwrite of the stack below, as deep as that path was measured
+to dirty (`record_depth` in rtci-crypto/src/secret.rs: 4 KiB per path in an optimised build, 128
+KiB unoptimised; the high-water probe `each_record_path_dirties_no_more_stack_than_its_overwrite`
+fails when a path dirties more than its depth less 512 bytes, and prints each depth). The first
+form overwrote 32 KiB per record, which cost about 340 to 370 ns per record (bench run
+46281647380: AWS-LC AES-128-GCM DTLS records x2.1, SRTP AES-GCM packets x1.6 to x1.9, ChaCha20-
+Poly1305 x1.5, AES-CCM x1.2): over the benchmark gate everywhere. Why
 an overwrite and not a zeroizing buffer, per path: in each the copy is made inside code the crate
 does not control (AWS-LC's C frames for HMAC contexts and the GHASH table; ring's ChaCha20 key
 copy; RustCrypto's `aes` round keys under `ccm`), so there is no buffer of the crate's to hold

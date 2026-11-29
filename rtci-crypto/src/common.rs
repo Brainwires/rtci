@@ -194,14 +194,15 @@ fn record_work<R>(work: impl FnOnce() -> R) -> R {
 }
 
 /// One AES-CCM record: [`record_work`], and with [`crate::set_record_stack_erasure`] on (the
-/// default) under [`crate::on_erased_stack`] in an optimised build too. With rustc 1.89 an
+/// default) followed by an overwrite of its measured depth (`record_depth::CCM`) in an
+/// optimised build too. With rustc 1.89 an
 /// optimised AES-CCM record path left one to three round keys of a DTLS 1.3 AES-CCM record key
 /// in dead stack frames, none with 1.99.1 or 1.100 (`rtci-dtls/tests/key_residue.rs`): what a
 /// compiler keeps in registers is its choice, so the overwrite does not depend on it.
 #[inline(always)]
 fn ccm_record_work<R>(work: impl FnOnce() -> R) -> R {
     if crate::record_stack_erasure() {
-        crate::on_erased_stack(work)
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::CCM }, _>(work)
     } else {
         record_work(work)
     }

@@ -492,7 +492,7 @@ impl AeadCipher for RingAead {
 #[inline(always)]
 fn record_call<R>(key: &aead::LessSafeKey, work: impl FnOnce() -> R) -> R {
     if key.algorithm() == &aead::CHACHA20_POLY1305 {
-        crate::secret::erased_record_call(work)
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::RING_CHACHA20 }, _>(work)
     } else {
         work()
     }

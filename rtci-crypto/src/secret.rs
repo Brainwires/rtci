@@ -178,8 +178,8 @@ static RECORD_STACK_ERASURE: AtomicBool = AtomicBool::new(true);
 /// the ring provider's ChaCha20-Poly1305 (the key is copied to the stack per record); and
 /// AES-CCM (RustCrypto's `aes` under `ccm`, which left round keys with compilers older than
 /// rustc 1.99.1 in an optimised build). Each such call then runs in a frame of its own and the
-/// stack below it is overwritten afterwards ([`crate::on_erased_stack`], [`scrub_stack`]'s
-/// depth: 32 KiB optimised, 128 KiB unoptimised), so no key is left in a dead stack frame
+/// stack below it is overwritten afterwards, as deep as that path was measured to use
+/// (`record_depth`: a few KiB optimised; 128 KiB unoptimised), so no key is left in a dead stack frame
 /// (RFC 7714 section 13.1: "All keys MUST be properly erased when no longer needed";
 /// `rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`). On by default.
 ///
@@ -198,12 +198,62 @@ pub fn record_stack_erasure() -> bool {
     RECORD_STACK_ERASURE.load(Ordering::Relaxed)
 }
 
-/// One record operation of a path [`set_record_stack_erasure`] covers: under
-/// [`crate::on_erased_stack`] while the setting is on, as it is otherwise.
+/// How much stack one record call of each covered path dirties below the call, at most, in an
+/// optimised build, and so how much is overwritten after it. Measured by
+/// `record_stack_depth_tests` (a high-water probe: the stack below is filled with a marker,
+/// the provider call is made, and the lowest byte it changed is found), which fails when a
+/// path dirties more than its depth here less a 512-byte margin; the residue measurements
+/// (`rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`) assert the result. An
+/// unoptimised build overwrites [`SCRUB_STACK_BYTES`] (128 KiB): its frames are many times
+/// larger and nobody benchmarks it. A 32 KiB overwrite per record cost about 350 ns (bench
+/// run 46281647380); a few KiB cost tens.
+pub(crate) mod record_depth {
+    const fn optimised(bytes: usize) -> usize {
+        if cfg!(debug_assertions) {
+            super::SCRUB_STACK_BYTES
+        } else {
+            bytes
+        }
+    }
+    /// The AWS-LC provider's AEAD (AES-GCM, ChaCha20-Poly1305) seal and open.
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    pub(crate) const AWS_LC_AEAD: usize = optimised(4 * 1024);
+    /// The AWS-LC provider's HMAC (SHA-1, SHA-256, SHA-384, SHA-512).
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    pub(crate) const AWS_LC_HMAC: usize = optimised(4 * 1024);
+    /// The ring provider's ChaCha20-Poly1305 seal and open.
+    #[cfg(feature = "crypto-ring")]
+    pub(crate) const RING_CHACHA20: usize = optimised(4 * 1024);
+    /// AES-CCM (RustCrypto's `aes` under `ccm`), either provider.
+    pub(crate) const CCM: usize = optimised(4 * 1024);
+}
+
+/// Overwrites `N` bytes of stack below the caller's frame: [`scrub_stack`] of a given depth.
+/// One bulk fill (`ptr::write_bytes`, a `memset`), then [`std::hint::black_box`] and a
+/// compiler fence so the optimiser cannot drop it as a dead store.
+#[inline(never)]
+pub(crate) fn scrub_stack_bytes<const N: usize>() {
+    let mut area = std::mem::MaybeUninit::<[u8; N]>::uninit();
+    // SAFETY: the pointer is to a local buffer of exactly `N` bytes, written as bytes and
+    // never read as anything else.
+    unsafe { std::ptr::write_bytes(area.as_mut_ptr().cast::<u8>(), 0, N) };
+    std::hint::black_box(&mut area);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// One record operation of a path [`set_record_stack_erasure`] covers: while the setting is on,
+/// run in a frame of its own and then `DEPTH` bytes of stack below are overwritten (the
+/// path's [`record_depth`]); as it is otherwise.
 #[inline(always)]
-pub(crate) fn erased_record_call<R>(work: impl FnOnce() -> R) -> R {
+pub(crate) fn erased_record_call<const DEPTH: usize, R>(work: impl FnOnce() -> R) -> R {
+    #[inline(never)]
+    fn own_frame<R>(work: impl FnOnce() -> R) -> R {
+        work()
+    }
     if record_stack_erasure() {
-        crate::on_erased_stack(work)
+        let value = own_frame(work);
+        scrub_stack_bytes::<DEPTH>();
+        value
     } else {
         work()
     }
@@ -212,17 +262,232 @@ pub(crate) fn erased_record_call<R>(work: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod record_stack_erasure_tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// The setting is process-wide: the tests that change it run one at a time.
+    static SETTING: Mutex<()> = Mutex::new(());
 
     /// On by default; the setting turns it off and on again, and a record call returns its
     /// work's value either way.
     #[test]
     fn the_record_stack_erasure_is_on_by_default_and_can_be_turned_off() {
+        let _setting = SETTING.lock().unwrap_or_else(|e| e.into_inner());
         assert!(record_stack_erasure(), "on by default");
         set_record_stack_erasure(false);
         assert!(!record_stack_erasure());
-        assert_eq!(erased_record_call(|| 7), 7);
+        assert_eq!(erased_record_call::<64, _>(|| 7), 7);
         set_record_stack_erasure(true);
         assert!(record_stack_erasure());
-        assert_eq!(erased_record_call(|| 8), 8);
+        assert_eq!(erased_record_call::<64, _>(|| 8), 8);
+    }
+
+    const PROBE_BYTES: usize = 64 * 1024;
+    const MARK: u8 = 0xa5;
+
+    /// Fills `PROBE_BYTES` of stack just below the caller's frame with `MARK`, byte by byte with
+    /// volatile writes, and returns where that area lies.
+    #[inline(never)]
+    fn fill_below() -> (usize, usize) {
+        let mut area = [0u8; PROBE_BYTES];
+        for byte in area.iter_mut() {
+            // SAFETY: `byte` is a valid, aligned, exclusive reference into `area`.
+            unsafe { std::ptr::write_volatile(byte, MARK) };
+        }
+        let start = area.as_ptr() as usize;
+        std::hint::black_box(&mut area);
+        (start, start + PROBE_BYTES)
+    }
+
+    #[inline(never)]
+    fn call(work: &mut dyn FnMut()) {
+        work();
+    }
+
+    /// How deep below its caller one call of `work` writes the stack: the area below is filled
+    /// with a marker, `work` is called from a frame at the same depth, and the lowest byte that
+    /// no longer holds the marker is found. `work` runs once before, so that one-time set-up
+    /// (CPU feature detection, lazy tables) is not counted.
+    #[inline(never)]
+    fn depth_of(mut work: impl FnMut()) -> usize {
+        work();
+        let (start, end) = fill_below();
+        call(&mut work);
+        let mut lowest = end;
+        for address in start..end {
+            // SAFETY: `start..end` is stack this thread owns below the current frame (the area
+            // `fill_below` filled, beyond every live frame now); it is read, never written.
+            let byte = unsafe { std::ptr::read_volatile(address as *const u8) };
+            if byte != MARK {
+                lowest = address;
+                break;
+            }
+        }
+        end - lowest
+    }
+
+    /// Asserts that `path`'s measured depth fits its overwrite with a 512-byte margin, and
+    /// prints it.
+    fn assert_within(path: &str, depth: usize, overwrite: usize) {
+        println!("RECORD DEPTH {path}: {depth} bytes (overwrite {overwrite})");
+        assert!(
+            depth < PROBE_BYTES,
+            "{path}: the call wrote below the whole probe area ({PROBE_BYTES} bytes)"
+        );
+        assert!(
+            depth + 512 <= overwrite,
+            "{path}: one record call writes {depth} bytes of stack below its caller, more than \
+             its overwrite ({overwrite} bytes) less a 512-byte margin: raise `record_depth`"
+        );
+    }
+
+    fn aead_key_len(algorithm: crate::AeadAlgorithm) -> usize {
+        match algorithm {
+            crate::AeadAlgorithm::Aes256Gcm | crate::AeadAlgorithm::ChaCha20Poly1305 => 32,
+            _ => 16,
+        }
+    }
+
+    fn aead_depths(
+        provider: &dyn crate::RTCCryptoProvider,
+        algorithm: crate::AeadAlgorithm,
+    ) -> (usize, usize) {
+        let mut aead = provider
+            .crypto()
+            .new_aead(algorithm, &[0x42; 32][..aead_key_len(algorithm)])
+            .expect("an AEAD");
+        let tag_len = aead.tag_len();
+        let nonce = [7u8; 12];
+        let mut data = vec![0x33u8; 1200];
+        let mut tag = vec![0u8; tag_len];
+        let seal = depth_of(|| {
+            aead.seal_in_place(&nonce, b"header", &mut data, &mut tag)
+                .expect("sealed");
+        });
+        let mut sealed = vec![0x33u8; 1200];
+        let mut sealed_tag = vec![0u8; tag_len];
+        aead.seal_in_place(&nonce, b"header", &mut sealed, &mut sealed_tag)
+            .expect("sealed");
+        let open = depth_of(|| {
+            let mut copy = sealed.clone();
+            aead.open_in_place(&nonce, b"header", &mut copy, &sealed_tag)
+                .expect("opened");
+        });
+        (seal, open)
+    }
+
+    /// The high-water probe behind `record_depth`: for each path the record overwrite covers,
+    /// with the overwrite itself off, how deep one record call dirties the stack. Each must fit
+    /// the path's overwrite with a 512-byte margin; the depths are printed (`RECORD DEPTH`).
+    /// Meaningful in an optimised build (`cargo test --release`), where `record_depth` is small;
+    /// an unoptimised build overwrites 128 KiB and passes trivially.
+    #[test]
+    fn each_record_path_dirties_no_more_stack_than_its_overwrite() {
+        let _setting = SETTING.lock().unwrap_or_else(|e| e.into_inner());
+        set_record_stack_erasure(false);
+        let result = std::panic::catch_unwind(|| {
+            #[cfg(feature = "crypto-aws-lc-rs")]
+            {
+                let provider = crate::providers::AwsLcRsProvider::new();
+                for algorithm in [
+                    crate::AeadAlgorithm::Aes128Gcm,
+                    crate::AeadAlgorithm::Aes256Gcm,
+                    crate::AeadAlgorithm::ChaCha20Poly1305,
+                ] {
+                    let (seal, open) = aead_depths(&provider, algorithm);
+                    assert_within(
+                        &format!("aws-lc-rs {algorithm:?} seal"),
+                        seal,
+                        record_depth::AWS_LC_AEAD,
+                    );
+                    assert_within(
+                        &format!("aws-lc-rs {algorithm:?} open"),
+                        open,
+                        record_depth::AWS_LC_AEAD,
+                    );
+                }
+                for algorithm in [
+                    crate::HmacAlgorithm::Sha1,
+                    crate::HmacAlgorithm::Sha256,
+                    crate::HmacAlgorithm::Sha384,
+                ] {
+                    let mut mac = crate::RTCCryptoProvider::crypto(&provider)
+                        .new_hmac(algorithm, &[0x24; 20])
+                        .expect("an HMAC");
+                    let data = vec![0x55u8; 1200];
+                    let mut out = vec![0u8; algorithm.output_len()];
+                    let depth = depth_of(|| mac.sign(&[&data], &mut out).expect("signed"));
+                    assert_within(
+                        &format!("aws-lc-rs HMAC {algorithm:?}"),
+                        depth,
+                        record_depth::AWS_LC_HMAC,
+                    );
+                }
+                for algorithm in [
+                    crate::AeadAlgorithm::Aes128Ccm,
+                    crate::AeadAlgorithm::Aes128Ccm8,
+                ] {
+                    let (seal, open) = aead_depths(&provider, algorithm);
+                    assert_within(
+                        &format!("aws-lc-rs {algorithm:?} seal"),
+                        seal,
+                        record_depth::CCM,
+                    );
+                    assert_within(
+                        &format!("aws-lc-rs {algorithm:?} open"),
+                        open,
+                        record_depth::CCM,
+                    );
+                }
+            }
+            #[cfg(feature = "crypto-ring")]
+            {
+                let provider = crate::providers::RingProvider::new();
+                let (seal, open) = aead_depths(&provider, crate::AeadAlgorithm::ChaCha20Poly1305);
+                assert_within(
+                    "ring ChaCha20Poly1305 seal",
+                    seal,
+                    record_depth::RING_CHACHA20,
+                );
+                assert_within(
+                    "ring ChaCha20Poly1305 open",
+                    open,
+                    record_depth::RING_CHACHA20,
+                );
+                for algorithm in [
+                    crate::AeadAlgorithm::Aes128Ccm,
+                    crate::AeadAlgorithm::Aes128Ccm8,
+                ] {
+                    let (seal, open) = aead_depths(&provider, algorithm);
+                    assert_within(&format!("ring {algorithm:?} seal"), seal, record_depth::CCM);
+                    assert_within(&format!("ring {algorithm:?} open"), open, record_depth::CCM);
+                }
+            }
+        });
+        set_record_stack_erasure(true);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The probe sees what a call writes: a call that writes 6 KiB of stack measures at least
+    /// 6 KiB, and one that writes nothing below its frame measures less than 1 KiB.
+    #[test]
+    fn the_probe_measures_what_a_call_writes() {
+        #[inline(never)]
+        fn writes_6k() {
+            let mut area = [0u8; 6 * 1024];
+            for byte in area.iter_mut() {
+                // SAFETY: a valid, aligned, exclusive reference into `area`.
+                unsafe { std::ptr::write_volatile(byte, 1) };
+            }
+            std::hint::black_box(&mut area);
+        }
+        let deep = depth_of(writes_6k);
+        let shallow = depth_of(|| {
+            std::hint::black_box(1 + 1);
+        });
+        println!("PROBE CONTROL: 6 KiB call {deep} bytes, empty call {shallow} bytes");
+        assert!(deep >= 6 * 1024, "{deep}");
+        assert!(shallow < 1024, "{shallow}");
     }
 }
