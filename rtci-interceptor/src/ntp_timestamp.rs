@@ -38,7 +38,7 @@ use rtp::extension::ntp_timestamp_extension::{
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::Marshal;
-use shared::time::{SystemInstant, near_leap_second};
+use shared::time::SystemInstant;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -217,9 +217,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NtpTimestampInterceptor {
                 // SHOULD be avoided". In the two seconds around the end of a month (section
                 // 5.1's assumption, as for sender reports) no packet is stamped; the schedule
                 // of the stamped frames is left as it was.
-                if !near_leap_second(ntp)
-                    && self.wanted(&mut stream, packet.header.timestamp, msg.now)
-                {
+                if self.wanted(&mut stream, packet.header.timestamp, msg.now) {
                     let value = if stream.short {
                         Ntp56Extension::new(ntp).marshal()
                     } else {
