@@ -407,6 +407,18 @@ governed_behaviours! {
         read: |s: &SettingEngine| s.ice.nomination_acceptance,
     },
     {
+        id: "mdns.unicast-response",
+        setting: "SettingEngineBuilder::with_multicast_dns_unicast_response",
+        clause: "draft-ietf-mmusic-mdns-ice-candidates-03 3.2.1, RFC 6762 5.4, 15.1",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "Chromium resolves .local candidates with its own mDNS client (net/dns/mdns_client_impl.cc), not libwebrtc; the pinned libwebrtc revision a222406d has no mDNS querier to read, so whether Chrome asks QU is not established here. false is the engine's default (measured: audit row MDNSICE-3.2.1-4)",
+        evidence: Unverified,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_multicast_dns_unicast_response(v),
+        read: |s: &SettingEngine| s.multicast_dns.unicast_response,
+    },
+    {
         id: "ice.failed-nomination",
         setting: "SettingEngineBuilder::with_ice_failed_nomination",
         clause: "RFC 8445 7.2.5.3.4",
@@ -1702,11 +1714,6 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_multicast_dns_destination_reported",
         class: NotGovernedClass::Input,
         note: "what the application's socket layer reports",
-    },
-    NotGoverned {
-        setting: "SettingEngineBuilder::with_multicast_dns_unicast_response",
-        class: NotGovernedClass::Input,
-        note: "depends on the application's socket being the only one on port 5353",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_multicast_dns_rate_limit",
