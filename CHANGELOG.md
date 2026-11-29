@@ -439,6 +439,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about 16000 per packet forced up to eight 1200-octet reports per packet received, and one
   forward jump a burst of some 27. The test now counts packets that arrived and no report has
   described, and an early report is never built sooner than 5 ms after the previous build.
+- **An SSRC collision on a sender without a track sent no BYE** (train 37 review, from
+  rtp-14; RFC 3550 8.2: "MUST send an RTCP BYE packet for the old identifier"). After
+  `removeTrack` / `replaceTrack(null)` the sender's streams stay bound and report (RFC 8108
+  6.2), but the collision handler looked for the SSRC in the signalled track, which has no
+  codings then, and `rebind_local_streams` returned early for such a sender: the old SSRC went
+  on reporting. The handler now looks in the encodings, and a sender without a track unbinds
+  each stream whose SSRC its encodings no longer hold (BYE), keeping a stream that lost only
+  its RTX / FEC SSRC bound without that flow.
 
 ### Documentation
 

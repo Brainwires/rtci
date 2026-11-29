@@ -1044,15 +1044,13 @@ impl<'a> InterceptorHandler<'a> {
                 // stream is unbound), its statistics start over under the new one, and the
                 // next description signals it with `previous-ssrc` (negotiation-needed). The
                 // application is told, once per SSRC.
+                // The encodings, not the signalled track: a sender whose track was removed
+                // signals none, but its streams stay bound and report (`detach_track`).
                 let is_sender = self.rtp_transceivers.iter().any(|transceiver| {
-                    transceiver.sender().as_ref().is_some_and(|sender| {
-                        sender.track().codings().iter().any(|coding| {
-                            let coding = &coding.rtp_coding_parameters;
-                            coding.ssrc == Some(*ssrc)
-                                || coding.rtx.as_ref().is_some_and(|rtx| rtx.ssrc == *ssrc)
-                                || coding.fec.as_ref().is_some_and(|fec| fec.ssrc == *ssrc)
-                        })
-                    })
+                    transceiver
+                        .sender()
+                        .as_ref()
+                        .is_some_and(|sender| sender.holds_ssrc(*ssrc))
                 });
                 log::warn!("ssrc collision: a remote source uses the local ssrc {ssrc}");
                 if Some(*ssrc) == self.ctx.reporting_ssrc {
