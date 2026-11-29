@@ -148,7 +148,9 @@ impl Rfc8888Builder {
     ///
     /// A report larger than the path MTU is fragmented or dropped, and feedback that does not
     /// arrive is worth nothing, so feedback that exceeds the budget is split into several
-    /// reports (RFC 8888 section 3.1).
+    /// reports (RFC 8888 section 3.1). The interval is cut short when the packets waiting fill
+    /// one report, so the report leaves whole instead (section 3.1: the interval "SHOULD be
+    /// chosen such that feedback packets ... fit within the path MTU").
     pub fn with_max_report_size(mut self, max_report_size: usize) -> Self {
         self.max_report_size = max_report_size;
         self
@@ -256,6 +258,14 @@ impl Rfc8888Interceptor {
     }
 
     /// The middle 32 bits of the NTP timestamp for `now`, which is what a report carries.
+    ///
+    /// Stamped in the two seconds around the end of a month too, where RFC 7164 section 5
+    /// says generating NTP timestamps "SHOULD be avoided": the reports are congestion
+    /// control's input, and holding them two seconds would cut the sender's rate (RFC 8836
+    /// requirement 10, the feedback timeout). A departure, recorded in
+    /// docs/conformance/draft-work.md ("RFC 7164 section 5 and RFC 8888 report timestamps");
+    /// this timeline counts seconds uniformly (one wall-clock reading plus monotonic time), so
+    /// the difference between two report timestamps stays right across the window.
     fn report_timestamp(&mut self, now: Instant) -> u32 {
         let epoch = self.epoch.get_or_insert_with(|| SystemInstant::shared(now));
         (epoch.ntp(now) >> 16) as u32
@@ -333,6 +343,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
                 if frame_ended {
                     self.next_timeout = Some(msg.now + self.cadence.interval(msg.now));
                     self.build_reports(msg.now);
+                } else if !self.cadence.is_off()
+                    && self.recorder.fills_a_report(self.max_report_size)
+                {
+                    // RFC 8888 section 3.1: the reporting interval SHOULD keep a report inside
+                    // the path MTU. Once what waits fills one, the report is due now rather
+                    // than at the interval, where it would have to be split; the interval
+                    // starts again when it is sent.
+                    self.next_timeout = Some(msg.now);
                 }
             }
         }

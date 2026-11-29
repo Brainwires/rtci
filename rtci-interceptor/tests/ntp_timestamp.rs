@@ -10,7 +10,7 @@ use rtp::extension::ntp_timestamp_extension::{
 };
 use shared::TransportContext;
 use shared::marshal::Unmarshal;
-use shared::time::SystemInstant;
+use shared::time::{SystemInstant, near_leap_second};
 use std::time::{Duration, Instant};
 
 const SSRC: u32 = 0x1234;
@@ -174,4 +174,46 @@ fn a_stream_that_negotiated_the_56_bit_variant_carries_it() {
     let ntp = SystemInstant::shared(now).ntp(now);
     let read = Ntp56Extension::unmarshal(&mut value.clone()).unwrap();
     assert_eq!(ntp, read.ntp_time(ntp - (2 << 32)));
+}
+
+/// RFC 7164 section 5: "generating or using NTP timestamps during the entire last second of a
+/// day on which a positive leap second has been scheduled SHOULD be avoided" (two seconds of
+/// real time; section 5.1 lets a sender assume one at the end of every month). A stream that
+/// stamps every packet, sending one each 100 ms from 23:59:57 to 00:00:03 on 2026-12-31,
+/// stamps none that leaves at 23:59:59.x or 00:00:00.x and every one before and after, each
+/// with the NTP time of the instant it leaves.
+#[test]
+fn no_packet_is_stamped_near_a_leap_second() {
+    // 2026-12-31 23:59:59 UTC, the last second of a month, as seconds since the Unix epoch.
+    const LAST_SECOND: u64 = 1_798_761_599;
+    let base = Instant::now();
+    let anchor = SystemInstant::at(base, Duration::from_secs(LAST_SECOND - 2));
+    let mut chain = Registry::new()
+        .with(
+            Slot::Custom(1_850),
+            NtpTimestampBuilder::new()
+                .with_wall_clock(anchor)
+                .with_interval(Duration::ZERO)
+                .build(),
+        )
+        .build();
+    chain.bind_local_stream(&stream(NTP_64_URI));
+    let (mut in_window, mut outside) = (0, 0);
+    for n in 0..60u16 {
+        let since = Duration::from_millis(100 * u64::from(n));
+        let now = base + since;
+        let value = stamp(&mut chain, packet(now, SSRC, n, 3000 * u32::from(n)));
+        if (Duration::from_secs(2)..Duration::from_secs(4)).contains(&since) {
+            assert_eq!(None, value, "stamped at {since:?}");
+            in_window += 1;
+        } else {
+            let ntp = Ntp64Extension::unmarshal(&mut value.expect("stamped").as_ref())
+                .unwrap()
+                .ntp_time;
+            assert_eq!(anchor.ntp(now), ntp, "at {since:?}");
+            assert!(!near_leap_second(ntp), "at {since:?}");
+            outside += 1;
+        }
+    }
+    assert_eq!((20, 40), (in_window, outside));
 }

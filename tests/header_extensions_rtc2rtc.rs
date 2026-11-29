@@ -1060,3 +1060,89 @@ fn an_audio_level_element_the_section_does_not_signal_is_ignored() -> Result<()>
     );
     Ok(())
 }
+
+/// RFC 7164 section 5: "generating or using NTP timestamps during the entire last second of a
+/// day on which a positive leap second has been scheduled SHOULD be avoided" (section 5.1: a
+/// sender may assume one at the end of every month). Of four packets written with absolute
+/// capture times 23:59:58.5, 23:59:59.5, 00:00:00.5 and 00:00:01.5 across the end of
+/// 2026-12-31, the two in the two seconds around midnight go without the `abs-capture-time`
+/// element and the other two carry the time they were given; all four are sent.
+#[test]
+fn no_absolute_capture_time_near_a_leap_second_is_sent() -> Result<()> {
+    use rtci::shared::time::SystemInstant;
+    // 2026-12-31 23:59:59 UTC, the last second of a month, in milliseconds since the Unix epoch.
+    const LAST_SECOND_MS: u64 = 1_798_761_599_000;
+    let (mut world, sender) = World::connected(RtpCodecKind::Video, |sdp| sdp)?;
+    let (ssrc, pt, id) = {
+        let mut sender = world.peers[0].pc.rtp_sender(sender).expect("sender");
+        let parameters = sender.get_parameters();
+        let id = parameters
+            .rtp_parameters
+            .header_extensions
+            .iter()
+            .find(|e| e.uri == rtci::rtp::extension::ABS_CAPTURE_TIME_URI)
+            .map(|e| e.id as u8)
+            .expect("abs-capture-time negotiated");
+        (
+            parameters.encodings[0]
+                .rtp_coding_parameters
+                .ssrc
+                .expect("an SSRC"),
+            parameters.rtp_parameters.codecs[0].payload_type,
+            id,
+        )
+    };
+    let before = world.wire.len();
+    let captures: Vec<u64> = [-1_000i64, 0, 1_000, 2_000]
+        .iter()
+        .map(|offset| {
+            let ms = (LAST_SECOND_MS as i64 + 500 + offset) as u64;
+            SystemInstant::unix2ntp(Duration::from_millis(ms))
+        })
+        .collect();
+    for (n, capture_ntp) in captures.iter().enumerate() {
+        let now = world.now;
+        world.peers[0]
+            .pc
+            .rtp_sender(sender)
+            .expect("sender")
+            .write_rtp_with_capture_time(
+                now,
+                rtci::rtp::Packet {
+                    header: Header {
+                        version: 2,
+                        payload_type: pt,
+                        sequence_number: 10 + n as u16,
+                        timestamp: 90_000 + 3_000 * n as u32,
+                        ssrc,
+                        marker: true,
+                        ..Default::default()
+                    },
+                    payload: Bytes::from(vec![0x10u8; 100]),
+                },
+                *capture_ntp,
+                None,
+            )?;
+        world.pump()?;
+        world.run_until(now + Duration::from_millis(100))?;
+    }
+    let elements: Vec<Option<u64>> = world.wire[before..]
+        .iter()
+        .filter(|h| h.ssrc == ssrc)
+        .map(|h| {
+            h.get_extension(id).map(|value| {
+                rtci::rtp::extension::abs_capture_time_extension::AbsCaptureTimeExtension::unmarshal(
+                    &mut value.as_ref(),
+                )
+                .expect("an abs-capture-time element")
+                .timestamp
+            })
+        })
+        .collect();
+    assert_eq!(
+        vec![Some(captures[0]), None, None, Some(captures[3])],
+        elements,
+        "the four packets on the wire, in order"
+    );
+    Ok(())
+}

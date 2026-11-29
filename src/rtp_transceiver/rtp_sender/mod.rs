@@ -795,7 +795,11 @@ impl RTCRtpSender<'_> {
     /// captured, an NTP timestamp (32.32 fixed point seconds since 1900) on the capture
     /// system's clock, and `clock_offset` the sender's estimate of that clock's offset from
     /// its own (signed 32.32), when it knows it. The element goes in only when the extension
-    /// was negotiated for the sender; the packet is sent either way.
+    /// was negotiated for the sender and `capture_ntp` is not in the two seconds around the
+    /// end of a month, where a positive leap second could fall (RFC 7164 section 5:
+    /// "generating or using NTP timestamps during the entire last second of a day on which a
+    /// positive leap second has been scheduled SHOULD be avoided"; section 5.1 lets a sender
+    /// assume one at the end of every month); the packet is sent either way.
     ///
     /// libwebrtc stamps the first packet of a frame and then one about every second; the
     /// receiver interpolates the others from the RTP timestamps.
@@ -814,7 +818,10 @@ impl RTCRtpSender<'_> {
             .iter()
             .find(|e| e.uri == rtp::extension::ABS_CAPTURE_TIME_URI && !e.encrypted)
             .map(|e| e.id);
-        if let Some(id) = id.and_then(|id| u8::try_from(id).ok()) {
+        if let Some(id) = id
+            .and_then(|id| u8::try_from(id).ok())
+            .filter(|_| !shared::time::near_leap_second(capture_ntp))
+        {
             let element = rtp::extension::abs_capture_time_extension::AbsCaptureTimeExtension {
                 timestamp: capture_ntp,
                 estimated_capture_clock_offset: clock_offset,
