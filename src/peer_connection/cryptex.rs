@@ -21,10 +21,10 @@ pub(crate) const ATTR_KEY_CRYPTEX: &str = "cryptex";
 #[serde(rename_all = "lowercase")]
 pub enum RTCRtpHeaderEncryptionPolicy {
     /// No `a=cryptex` in offers or answers; packets are protected as RFC 3711 has it.
+    #[default]
     Disable,
     /// Offer Cryptex, answer it when offered, and use it once both sides signalled it. The
     /// default, as W3C webrtc-extensions 10.2 has it.
-    #[default]
     Negotiate,
     /// As `Negotiate`, and refuse received packets whose CSRCs or header extensions are
     /// not protected with Cryptex once it is negotiated (RFC 9335 section 5.2).
