@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **An RTX stream nothing declares is associated with the original stream whose request it
   answers** (`conf/rtx-3-association-by-request`; RFC 4588 section 5.3, RFC 5576 section 5;
-  audit rows RFC4588-5.3-1, RFC4588-5.3-2, and RFC5576-5-6 in part). In a receiver of several
+  audit rows RFC4588-5.3-1, RFC4588-5.3-2, and RFC5576-5-6). In a receiver of several
   original streams (an `a=ssrc-group:SIM` section without `a=ssrc-group:FID`, or rid layers when
   the RepairedRtpStreamId is not negotiated), an RTX packet from an unknown SSRC was dropped
   for good. The receiver now remembers the NACKs it sends for those streams and associates the
@@ -23,6 +23,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Unchanged: streams with a declared RTX stream (FID, as browsers write it), rid layers with the
   RepairedRtpStreamId, and receivers of one stream (associated by `apt`). No setting: the old
   behaviour dropped the RTX stream.
+- **An undeclared media SSRC takes the place of the one declared source that left**
+  (`conf/rtx-3-association-by-request`; RFC 5576 section 5: "If only a single source with a
+  given CNAME has collided, the other RTP session members can infer a correspondence between
+  the source's old and new SSRC IDs"; audit row RFC5576-5-6, now `tested`). In a section that
+  declares several sources (`a=ssrc-group:SIM`) a media packet from an undeclared SSRC was
+  dropped. It now takes over the stream of the declared source that left (RTCP BYE, or the
+  RTCP session's member timeout, RFC 3550 6.3.5) when exactly one of the section's declared
+  sources has left and not come back, counting only sources whose CNAME is the new one's where
+  both are known. Zero or several, or a contradicting CNAME: dropped as before. The track
+  carries on under the new SSRC without a second announcement; its RTX stream is associated
+  again by request.
 
 ## [0.3.0] - 2026-11-29
 
