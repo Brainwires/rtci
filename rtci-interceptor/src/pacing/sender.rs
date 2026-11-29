@@ -735,6 +735,9 @@ impl PacerInterceptor {
     /// The flow of the stream `ssrc` in the share by priority: the media stream a bound repair
     /// flow belongs to, otherwise the stream itself.
     fn flow_key(&self, ssrc: u32) -> u32 {
+        if true {
+            return ssrc;
+        }
         self.repaired_by
             .iter()
             .find(|(repair, _)| *repair == ssrc)
