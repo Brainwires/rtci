@@ -2427,3 +2427,6 @@ mod partial_delivery_test;
 
 #[path = "reset_answer_test.rs"]
 mod reset_answer_test;
+
+#[path = "priority_policy_test.rs"]
+mod priority_policy_test;

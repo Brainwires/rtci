@@ -3359,7 +3359,7 @@ impl Association {
                 c.retransmit = false;
                 c.nsent += 1;
                 self.stats.inc_retransmissions();
-                if !matches!(c.reliability, MessageReliability::Reliable) {
+                if c.reliability.limits_retransmission() {
                     self.stats.inc_partially_reliable_retransmissions();
                 }
                 chunks.push(c.clone());
@@ -5621,7 +5621,7 @@ impl Association {
                     c.nsent += 1;
                     chunk.nsent = c.nsent;
                     self.stats.inc_retransmissions();
-                    if !matches!(c.reliability, MessageReliability::Reliable) {
+                    if c.reliability.limits_retransmission() {
                         self.stats.inc_partially_reliable_retransmissions();
                     }
                     // RFC 9260 6.2.1 B, for a Fast Retransmit too.
@@ -5884,7 +5884,7 @@ impl Association {
                 c.nsent += 1;
                 chunk.nsent = c.nsent;
                 self.stats.inc_retransmissions();
-                if !matches!(c.reliability, MessageReliability::Reliable) {
+                if c.reliability.limits_retransmission() {
                     self.stats.inc_partially_reliable_retransmissions();
                 }
                 if self.t3_retransmitted.len() == MAX_T3_RETRANSMITTED_KEPT {
@@ -6019,7 +6019,7 @@ impl Association {
             return false;
         }
         match c.reliability {
-            MessageReliability::Reliable => false,
+            MessageReliability::Reliable | MessageReliability::Priority { .. } => false,
             MessageReliability::Timed { deadline } => {
                 now >= deadline && (Some(deadline) != c.created_at || is_candidate)
             }
@@ -6156,6 +6156,89 @@ impl Association {
                 }));
         }
         Ok(changed)
+    }
+
+    /// RFC 7496 3.2, the priority policy: room in a send buffer of a set size
+    /// (`TransportConfig::with_send_buffer_size`) for a message of `bytes` sent with
+    /// `reliability`. When it does not fit, the unsent messages of the policy with a lower
+    /// priority (a larger value) are abandoned, the lowest first and the earliest written among
+    /// equals, as long as that makes room; a message written without the policy ranks above
+    /// every one of them ("User messages sent reliably are considered to have a priority
+    /// higher than all messages sent with the Priority Policy"). When abandoning all of them
+    /// would not make room, nothing is abandoned and the write fails with `ErrBufferFull`.
+    pub(crate) fn make_room_in_send_buffer(
+        &mut self,
+        bytes: usize,
+        reliability: MessageReliability,
+    ) -> Result<()> {
+        let Some(size) = self
+            .transport_config
+            .as_ref()
+            .and_then(|config| config.send_buffer_size())
+        else {
+            return Ok(());
+        };
+        let used = self.buffered_amount();
+        let Some(excess) = (used + bytes).checked_sub(size as usize).filter(|n| *n > 0) else {
+            return Ok(());
+        };
+        let rank = match reliability {
+            MessageReliability::Priority { priority } => Some(priority),
+            _ => None,
+        };
+        let mut candidates: Vec<_> = self
+            .pending_queue
+            .unsent_priority_messages()
+            .into_iter()
+            .filter(|&(_, priority, _, _)| rank.is_none_or(|rank| priority > rank))
+            .collect();
+        candidates.sort_by_key(|&(_, priority, _, arrival)| (std::cmp::Reverse(priority), arrival));
+        let mut freed = 0;
+        let mut chosen = vec![];
+        for (id, _, message_bytes, _) in candidates {
+            if freed >= excess {
+                break;
+            }
+            freed += message_bytes;
+            chosen.push(id);
+        }
+        if freed < excess {
+            return Err(Error::ErrBufferFull);
+        }
+        for id in chosen {
+            self.abandon_unsent_message(id)?;
+        }
+        Ok(())
+    }
+
+    /// Abandons a message nothing of which has been sent (RFC 7496 3.2): it leaves the send
+    /// queue without a TSN, and the upper layer is told.
+    fn abandon_unsent_message(&mut self, id: MessageId) -> Result<()> {
+        let chunks = self.pending_queue.remove_unsent_message(id)?;
+        let Some(first) = chunks.first() else {
+            return Ok(());
+        };
+        let stream = self
+            .is_current_stream_data(first)
+            .then_some(first.stream_identifier);
+        let mut released_per_stream = FxHashMap::default();
+        for c in &chunks {
+            self.note_dequeued(c);
+            if self.is_current_stream_data(c) {
+                *released_per_stream.entry(c.stream_identifier).or_default() +=
+                    c.user_data.len() as i64;
+            }
+        }
+        self.release_stream_buffers(&released_per_stream);
+        self.stats.inc_abandoned_messages();
+        if let Some(id) = stream {
+            self.events
+                .push_back(Event::Stream(StreamEvent::MessageAbandoned {
+                    id,
+                    transmitted: false,
+                }));
+        }
+        Ok(())
     }
 
     fn fail_message_queue(&mut self, err: Error) {

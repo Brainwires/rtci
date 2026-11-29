@@ -116,6 +116,7 @@ pub struct TransportConfig {
     path_mtu_discovery: Option<PathMtuDiscoveryConfig>,
     zero_window_overcommit: bool,
     zero_window_renege: bool,
+    send_buffer_size: Option<u32>,
     partial_delivery_point: Option<u32>,
     no_fragmentation: bool,
     handshake_timers_back_off_rto: bool,
@@ -145,6 +146,7 @@ impl Default for TransportConfig {
             path_mtu_discovery: None,
             zero_window_overcommit: false,
             zero_window_renege: false,
+            send_buffer_size: None,
             partial_delivery_point: None,
             no_fragmentation: false,
             handshake_timers_back_off_rto: true,
@@ -208,6 +210,45 @@ impl TransportConfig {
     /// See [`with_zero_window_renege`](Self::with_zero_window_renege).
     pub fn zero_window_renege(&self) -> bool {
         self.zero_window_renege
+    }
+
+    /// The size of the association's send buffer: the bytes of user data written and not yet
+    /// acknowledged (queued, or sent and outstanding), over every stream. A write that would
+    /// take the buffer past it fails with [`Error::ErrBufferFull`](shared::error::Error::ErrBufferFull) and
+    /// queues nothing, unless the priority policy makes room for it (below). `None`, the
+    /// default, sets no limit.
+    ///
+    /// The priority policy of RFC 7496 section 3.2: "When storing a user message in the send
+    /// buffer while there is not enough available space, the SCTP stack at the sender side MAY
+    /// abandon other user message(s) of the same SCTP association (with the same or a
+    /// different stream) with a priority lower than the provided one. User messages sent
+    /// reliably are considered to have a priority higher than all messages sent with the
+    /// Priority Policy." A stream sends with the policy after
+    /// [`Stream::set_reliability_params`](crate::Stream::set_reliability_params) with
+    /// [`ReliabilityType::Priority`](crate::ReliabilityType::Priority) and the priority (section
+    /// 4.2: 0 is the highest, a larger value a lower priority). When a write does not fit,
+    /// the messages of that policy with a lower priority than the one written are abandoned,
+    /// the lowest priority first and, among equal ones, the one written first, until it fits;
+    /// a message written without the policy (reliable, or with a lifetime or a retransmission
+    /// limit) ranks above all of them. Only messages none of which has been sent are
+    /// abandoned: that takes no TSN and needs no FORWARD TSN, so the peer sees nothing of it.
+    /// Each is reported as [`StreamEvent::MessageAbandoned`](crate::StreamEvent::MessageAbandoned) with
+    /// `transmitted: false`. When abandoning every such message would not make room, none is
+    /// abandoned and the write fails. A message of the policy that has been sent is
+    /// retransmitted as a reliable one is.
+    ///
+    /// WebRTC has no use for it: a data channel's priority (RFC 8831 section 6.4, RFC 8832
+    /// section 5.1) is the weight of the stream scheduler
+    /// ([`Stream::set_priority`](crate::Stream::set_priority)), and neither the Data Channel
+    /// Establishment Protocol nor `RTCDataChannelInit` has a way to ask for this policy.
+    pub fn with_send_buffer_size(mut self, value: Option<u32>) -> Self {
+        self.send_buffer_size = value;
+        self
+    }
+
+    /// See [`with_send_buffer_size`](Self::with_send_buffer_size).
+    pub fn send_buffer_size(&self) -> Option<u32> {
+        self.send_buffer_size
     }
 
     /// The partial delivery point (RFC 6458 section 8.1.21, `SCTP_PARTIAL_DELIVERY_POINT`):
