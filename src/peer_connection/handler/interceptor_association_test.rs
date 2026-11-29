@@ -984,3 +984,609 @@ fn a_later_mid_moves_one_simulcast_layer_to_its_section() {
     );
     assert_eq!(receive_codings(&after, 1), vec![(Some(0x6102), None)]);
 }
+
+/// RFC 4588 section 5.3, association by request: a step of [`requests_and_retransmissions`].
+#[derive(Clone, Copy)]
+enum Step {
+    /// A VP8 packet of `ssrc` with sequence number `.1`.
+    Media(u32, u16),
+    /// An RTX packet (payload type [`RTX`]) of `ssrc` with sequence number `.1` carrying the
+    /// original sequence number `.2`.
+    Rtx(u32, u16, u16),
+    /// A padding-only RTX packet (no original sequence number) of `ssrc`.
+    RtxProbe(u32, u16),
+    /// A Generic NACK asking `ssrc` for the sequence numbers given, written to the chain as the
+    /// NACK generator or the application writes one.
+    Nack(u32, &'static [u16]),
+    /// The RTCP session reporting the SDES CNAME of `ssrc`.
+    Cname(u32, &'static str),
+    /// An RTCP BYE for `ssrc` (RFC 3550 6.6).
+    Bye(u32),
+    /// The RTCP session reporting that `ssrc` timed out (RFC 3550 6.3.5).
+    TimedOut(u32),
+    /// Time passes.
+    After(Duration),
+}
+
+/// The RTX format of the video section of [`video_with_rtx`]: `apt` VP8.
+const RTX: u8 = 97;
+
+/// An audio section and a video section with VP8 and its RTX format, as a remote description
+/// with neither `a=ssrc-group:FID` nor RIDs negotiates them.
+fn video_with_rtx() -> Vec<RTCRtpTransceiverInternal> {
+    let rtx = RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: "video/rtx".to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: format!("apt={VP8}"),
+            rtcp_feedback: vec![],
+        },
+        payload_type: RTX,
+    };
+    vec![
+        transceiver(RtpCodecKind::Audio, "0", vec![codec("audio/opus", OPUS)]),
+        transceiver(RtpCodecKind::Video, "1", vec![codec("video/VP8", VP8), rtx]),
+    ]
+}
+
+/// The three simulcast streams of [`sim_section`].
+const L1: u32 = 0x5101;
+const L2: u32 = 0x5102;
+const L3: u32 = 0x5103;
+
+/// [`video_with_rtx`] whose video section declares the streams `L1`, `L2`, `L3` in an
+/// `a=ssrc-group:SIM` and no retransmission stream for any of them.
+fn sim_section() -> Vec<RTCRtpTransceiverInternal> {
+    let mut transceivers = video_with_rtx();
+    declare_layers(&mut transceivers[1], &[L1, L2, L3]);
+    transceivers
+}
+
+/// Runs `steps` through a handler over `transceivers`. Returns the transceivers as the handler
+/// left them and, for each [`Step::Nack`], the sequence numbers that left the handler for the
+/// wire in a NACK to that SSRC (empty when no NACK left).
+fn requests_and_retransmissions(
+    mut transceivers: Vec<RTCRtpTransceiverInternal>,
+    steps: &[Step],
+) -> (Vec<RTCRtpTransceiverInternal>, Vec<(u32, Vec<u16>)>) {
+    use rtcp::transport_feedbacks::transport_layer_nack::{
+        TransportLayerNack, nack_pairs_from_sequence_numbers,
+    };
+    let media_engine = media_engine();
+    let mut stats = RTCStatsAccumulator::new();
+    let mut ctx = InterceptorHandlerContext {
+        is_dtls_handshake_complete: true,
+        ..Default::default()
+    };
+    let mut chain = Registry::new().build();
+    let mut handler = InterceptorHandler::new(
+        &mut ctx,
+        &mut transceivers,
+        &media_engine,
+        &mut chain,
+        &mut stats,
+        None,
+    );
+    let mut now = Instant::now();
+    let mut sent = vec![];
+    let read = |handler: &mut InterceptorHandler<'_>, now: Instant, packet: Packet| {
+        handler
+            .handle_read(TaggedRTCMessageInternal {
+                now,
+                transport: TransportContext::default(),
+                message: RTCMessageInternal::Rtp(RTPMessage::Packet(packet)),
+            })
+            .expect("handle_read");
+        while handler.poll_read().is_some() {}
+    };
+    let rtp = |ssrc: u32, payload_type: u8, sequence_number: u16, payload: Vec<u8>| {
+        Packet::Rtp(rtp::Packet {
+            header: rtp::Header {
+                version: 2,
+                payload_type,
+                sequence_number,
+                timestamp: 1000,
+                ssrc,
+                ..Default::default()
+            },
+            payload: Bytes::from(payload),
+        })
+    };
+    for step in steps {
+        match step {
+            Step::Media(ssrc, sequence_number) => read(
+                &mut handler,
+                now,
+                rtp(*ssrc, VP8, *sequence_number, vec![1, 2, 3]),
+            ),
+            Step::Rtx(ssrc, sequence_number, osn) => {
+                let mut payload = osn.to_be_bytes().to_vec();
+                payload.extend_from_slice(&[1, 2, 3]);
+                read(
+                    &mut handler,
+                    now,
+                    rtp(*ssrc, RTX, *sequence_number, payload),
+                );
+            }
+            Step::RtxProbe(ssrc, sequence_number) => {
+                read(&mut handler, now, rtp(*ssrc, RTX, *sequence_number, vec![]))
+            }
+            // As the RTCP session reports an SDES CNAME it read.
+            Step::Cname(ssrc, cname) => handler.process_session_event(
+                now,
+                &RtcpSessionEvent::RemoteCname {
+                    ssrc: *ssrc,
+                    cname: (*cname).to_owned(),
+                },
+            ),
+            Step::Nack(ssrc, sequence_numbers) => {
+                handler
+                    .handle_write(TaggedRTCMessageInternal {
+                        now,
+                        transport: TransportContext::default(),
+                        message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(vec![
+                            Box::new(TransportLayerNack {
+                                sender_ssrc: 1,
+                                media_ssrc: *ssrc,
+                                nacks: nack_pairs_from_sequence_numbers(sequence_numbers),
+                            }),
+                        ]))),
+                    })
+                    .expect("handle_write");
+                let mut asked = vec![];
+                while let Some(out) = handler.poll_write() {
+                    if let RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets))) =
+                        out.message
+                    {
+                        for packet in &packets {
+                            if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>()
+                            {
+                                assert_eq!(nack.media_ssrc, *ssrc);
+                                asked.extend(nack.nacks.iter().flat_map(|pair| pair.packet_list()));
+                            }
+                        }
+                    }
+                }
+                sent.push((*ssrc, asked));
+            }
+            Step::Bye(ssrc) => read(
+                &mut handler,
+                now,
+                Packet::Rtcp(vec![Box::new(Goodbye {
+                    sources: vec![*ssrc],
+                    reason: Bytes::new(),
+                })]),
+            ),
+            Step::TimedOut(ssrc) => handler
+                .process_session_event(now, &RtcpSessionEvent::SourceTimedOut { ssrc: *ssrc }),
+            Step::After(duration) => now += *duration,
+        }
+    }
+    (transceivers, sent)
+}
+
+/// RFC 4588 section 5.3 (RFC4588-5.3-1), and RFC 5576 section 5 (RFC5576-5-6) for a section
+/// whose description declares several streams (`a=ssrc-group:SIM`) and no retransmission
+/// stream: an RTX stream from an SSRC nothing declares is associated with the original stream
+/// whose outstanding request its original sequence number answers ("Upon reception of a
+/// retransmission packet whose original sequence number has been previously requested, the
+/// receiver can derive that the SSRC of the retransmission packet is associated to the sender
+/// SSRC from which the packet was requested"), and its packets are then that stream's.
+#[test]
+fn a_retransmission_stream_is_associated_with_the_stream_whose_request_it_answers() {
+    let originals = [
+        Step::Media(L1, 100),
+        Step::Media(L2, 500),
+        Step::Media(L3, 900),
+    ];
+
+    // Precondition: without a request, the RTX stream is not associated (several originals,
+    // no `apt` shortcut), and the streams are the declared ones.
+    let (after, _) = requests_and_retransmissions(
+        sim_section(),
+        &[
+            Step::Media(L1, 100),
+            Step::Media(L2, 500),
+            Step::Media(L3, 900),
+            Step::Rtx(0x7102, 1, 501),
+        ],
+    );
+    assert_eq!(
+        receive_codings(&after, 1),
+        vec![(Some(L1), None), (Some(L2), None), (Some(L3), None)]
+    );
+
+    let (after, sent) = requests_and_retransmissions(
+        sim_section(),
+        &[
+            originals.to_vec(),
+            vec![Step::Nack(L2, &[501, 502]), Step::Rtx(0x7102, 1, 501)],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        sent,
+        vec![(L2, vec![501, 502])],
+        "the request left as written"
+    );
+    assert_eq!(
+        receive_codings(&after, 1),
+        vec![(Some(L1), None), (Some(L2), Some(0x7102)), (Some(L3), None)]
+    );
+
+    // Each RTX stream goes with the stream it answered, whatever order they come in.
+    let (after, _) = requests_and_retransmissions(
+        sim_section(),
+        &[
+            Step::Media(L1, 100),
+            Step::Media(L2, 500),
+            Step::Media(L3, 900),
+            Step::Nack(L3, &[901]),
+            Step::Nack(L1, &[101]),
+            Step::Rtx(0x7101, 1, 101),
+            Step::Rtx(0x7103, 1, 901),
+        ],
+    );
+    assert_eq!(
+        receive_codings(&after, 1),
+        vec![
+            (Some(L1), Some(0x7101)),
+            (Some(L2), None),
+            (Some(L3), Some(0x7103))
+        ]
+    );
+}
+
+/// RFC 4588 section 5.3: the association is derived only from a retransmission that answers
+/// an outstanding request of one stream; nothing is associated on a guess. Not associated: an
+/// original sequence number no stream asked for; one whose request was answered by the
+/// original packet coming late; one whose request lapsed; a padding-only probe (no original
+/// sequence number); an RTX stream whose CNAME is not the asked stream's ("look for two
+/// streams that have the same CNAME"); and a number two streams have outstanding (which this
+/// endpoint's own requests never produce, see the next test: the state is set up directly).
+#[test]
+fn a_retransmission_that_answers_no_one_request_is_not_associated() {
+    let none = vec![(Some(L1), None), (Some(L2), None), (Some(L3), None)];
+    let cases: Vec<(&str, Vec<Step>)> = vec![
+        (
+            "no stream asked for it",
+            vec![Step::Nack(L2, &[501]), Step::Rtx(0x7102, 1, 777)],
+        ),
+        (
+            "the original came late",
+            vec![
+                Step::Nack(L2, &[501]),
+                Step::Media(L2, 501),
+                Step::Rtx(0x7102, 1, 501),
+            ],
+        ),
+        (
+            "the request lapsed",
+            vec![
+                Step::Nack(L2, &[501]),
+                Step::After(RTX_REQUEST_LIFETIME),
+                Step::Rtx(0x7102, 1, 501),
+            ],
+        ),
+        (
+            "a probe",
+            vec![Step::Nack(L2, &[501]), Step::RtxProbe(0x7102, 1)],
+        ),
+        (
+            "another CNAME",
+            vec![
+                Step::Cname(L2, "alice"),
+                Step::Cname(0x7102, "mallory"),
+                Step::Nack(L2, &[501]),
+                Step::Rtx(0x7102, 1, 501),
+            ],
+        ),
+    ];
+    for (case, steps) in cases {
+        let mut all = vec![
+            Step::Media(L1, 100),
+            Step::Media(L2, 500),
+            Step::Media(L3, 900),
+        ];
+        all.extend(steps);
+        let (after, sent) = requests_and_retransmissions(sim_section(), &all);
+        // Precondition: the request did leave, so it was outstanding.
+        assert_eq!(sent, vec![(L2, vec![501])], "{case}");
+        assert_eq!(receive_codings(&after, 1), none, "{case}");
+    }
+
+    // The same CNAME on both does not stand in the way.
+    let (after, _) = requests_and_retransmissions(
+        sim_section(),
+        &[
+            Step::Media(L1, 100),
+            Step::Media(L2, 500),
+            Step::Media(L3, 900),
+            Step::Cname(L2, "alice"),
+            Step::Cname(0x7102, "alice"),
+            Step::Nack(L2, &[501]),
+            Step::Rtx(0x7102, 1, 501),
+        ],
+    );
+    assert_eq!(receive_codings(&after, 1)[1], (Some(L2), Some(0x7102)));
+
+    // Two streams with the number outstanding: neither is chosen.
+    let mut transceivers = sim_section();
+    let media_engine = media_engine();
+    let mut stats = RTCStatsAccumulator::new();
+    let mut ctx = InterceptorHandlerContext {
+        is_dtls_handshake_complete: true,
+        ..Default::default()
+    };
+    let mut chain = Registry::new().build();
+    let now = Instant::now();
+    {
+        let mut handler = InterceptorHandler::new(
+            &mut ctx,
+            &mut transceivers,
+            &media_engine,
+            &mut chain,
+            &mut stats,
+            None,
+        );
+        for (ssrc, sequence_number) in [(L1, 100), (L2, 500), (L3, 900)] {
+            handler
+                .handle_read(TaggedRTCMessageInternal {
+                    now,
+                    transport: TransportContext::default(),
+                    message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(
+                        rtp::Packet {
+                            header: rtp::Header {
+                                version: 2,
+                                payload_type: VP8,
+                                sequence_number,
+                                timestamp: 1000,
+                                ssrc,
+                                ..Default::default()
+                            },
+                            payload: Bytes::from_static(&[1, 2, 3]),
+                        },
+                    ))),
+                })
+                .expect("handle_read");
+            while handler.poll_read().is_some() {}
+        }
+    }
+    for ssrc in [L1, L3] {
+        ctx.rtx_requests.entry(ssrc).or_default().insert(1234, now);
+    }
+    let mut handler = InterceptorHandler::new(
+        &mut ctx,
+        &mut transceivers,
+        &media_engine,
+        &mut chain,
+        &mut stats,
+        None,
+    );
+    handler
+        .handle_read(TaggedRTCMessageInternal {
+            now,
+            transport: TransportContext::default(),
+            message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(rtp::Packet {
+                header: rtp::Header {
+                    version: 2,
+                    payload_type: RTX,
+                    sequence_number: 1,
+                    timestamp: 1000,
+                    ssrc: 0x7100,
+                    ..Default::default()
+                },
+                payload: Bytes::from_static(&[0x04, 0xd2, 1, 2, 3]),
+            }))),
+        })
+        .expect("handle_read");
+    while handler.poll_read().is_some() {}
+    assert_eq!(receive_codings(&transceivers, 1), none, "ambiguous");
+}
+
+/// RFC 4588 section 5.3 (RFC4588-5.3-2): "in order to avoid ambiguity in the unicast case, the
+/// receiver MUST NOT have two outstanding requests for the same packet sequence number in two
+/// different original streams before the association is resolved." A request for a number
+/// another stream awaiting association has outstanding is held back; the rest of the NACK
+/// goes, and a NACK left with nothing does not. The held request goes once the other is
+/// answered, lapsed, or resolved.
+#[test]
+fn no_two_streams_awaiting_association_have_one_sequence_number_outstanding() {
+    let originals = || {
+        vec![
+            Step::Media(L1, 100),
+            Step::Media(L2, 500),
+            Step::Media(L3, 900),
+        ]
+    };
+    let run = |steps: Vec<Step>| {
+        let mut all = originals();
+        all.extend(steps);
+        requests_and_retransmissions(sim_section(), &all).1
+    };
+
+    assert_eq!(
+        run(vec![
+            Step::Nack(L1, &[501]),
+            Step::Nack(L2, &[501, 502]),
+            Step::Nack(L3, &[501]),
+        ]),
+        vec![(L1, vec![501]), (L2, vec![502]), (L3, vec![])],
+        "only the first stream's request for 501 goes"
+    );
+    assert_eq!(
+        run(vec![
+            Step::Nack(L1, &[501]),
+            Step::Media(L1, 501),
+            Step::Nack(L2, &[501]),
+        ]),
+        vec![(L1, vec![501]), (L2, vec![501])],
+        "answered by the original"
+    );
+    assert_eq!(
+        run(vec![
+            Step::Nack(L1, &[501]),
+            Step::Nack(L2, &[501]),
+            Step::After(RTX_REQUEST_LIFETIME),
+            Step::Nack(L2, &[501]),
+        ]),
+        vec![(L1, vec![501]), (L2, vec![]), (L2, vec![501])],
+        "lapsed"
+    );
+    assert_eq!(
+        run(vec![
+            Step::Nack(L1, &[501]),
+            Step::Nack(L1, &[102]),
+            Step::Rtx(0x7101, 1, 102),
+            Step::Nack(L2, &[501]),
+        ]),
+        vec![(L1, vec![501]), (L1, vec![102]), (L2, vec![501])],
+        "the first stream's association resolved"
+    );
+}
+
+/// The hold is for streams awaiting association by request only. Where the description
+/// declares each stream's retransmission stream (`a=ssrc-group:FID`, as browsers write it),
+/// or the receiver has one stream (associated by `apt`), every request goes as written.
+#[test]
+fn requests_of_streams_with_a_declared_retransmission_stream_go_as_written() {
+    let mut transceivers = video_with_rtx();
+    declare_layers(&mut transceivers[1], &[L1, L2]);
+    let receiver = transceivers[1].receiver_mut().as_mut().unwrap();
+    let mut codings = receiver.get_coding_parameters().to_vec();
+    for (coding, rtx) in codings.iter_mut().zip([0x7101, 0x7102]) {
+        coding.rtx = Some(RTCRtpRtxParameters { ssrc: rtx });
+    }
+    receiver.set_coding_parameters(codings);
+    let (_, sent) = requests_and_retransmissions(
+        transceivers,
+        &[
+            Step::Media(L1, 100),
+            Step::Media(L2, 500),
+            Step::Nack(L1, &[501]),
+            Step::Nack(L2, &[501]),
+        ],
+    );
+    assert_eq!(sent, vec![(L1, vec![501]), (L2, vec![501])]);
+
+    let (after, sent) = requests_and_retransmissions(
+        video_with_rtx(),
+        &[
+            Step::Media(0xaaaa, 500),
+            Step::Nack(0xaaaa, &[501]),
+            Step::Nack(0xaaaa, &[501]),
+            Step::Rtx(0xa0a0, 1, 501),
+        ],
+    );
+    assert_eq!(sent, vec![(0xaaaa, vec![501]), (0xaaaa, vec![501])]);
+    assert_eq!(
+        receive_codings(&after, 1),
+        vec![(Some(0xaaaa), Some(0xa0a0))]
+    );
+}
+
+/// A media SSRC no description declares, in [`sim_section`] after `before`: the receive codings
+/// of the video section the handler leaves.
+fn after_new_media_source(before: &[Step]) -> Vec<(Option<u32>, Option<u32>)> {
+    let mut steps = vec![
+        Step::Media(L1, 100),
+        Step::Media(L2, 500),
+        Step::Media(L3, 900),
+    ];
+    steps.extend_from_slice(before);
+    steps.push(Step::Media(0x5104, 7000));
+    let (after, _) = requests_and_retransmissions(sim_section(), &steps);
+    receive_codings(&after, 1)
+}
+
+const UNCHANGED: [(Option<u32>, Option<u32>); 3] =
+    [(Some(L1), None), (Some(L2), None), (Some(L3), None)];
+
+/// RFC 5576 section 5 (RFC5576-5-6): "If only a single source with a given CNAME has collided,
+/// the other RTP session members can infer a correspondence between the source's old and new
+/// SSRC IDs without requiring an updated session description." In a section that declares
+/// several sources (`a=ssrc-group:SIM`), an undeclared media SSRC takes the place of the one
+/// declared source that left: by an RTCP BYE (RFC 3550 8.2 sends one for the old SSRC of a
+/// collision) or by the RTCP session's member timeout (RFC 3550 6.3.5). Its packets are then
+/// that source's, and a later one changes nothing.
+#[test]
+fn a_new_source_takes_the_place_of_the_one_declared_source_that_left() {
+    let replaced = vec![(Some(L1), None), (Some(0x5104), None), (Some(L3), None)];
+    assert_eq!(after_new_media_source(&[Step::Bye(L2)]), replaced, "BYE");
+    assert_eq!(
+        after_new_media_source(&[Step::TimedOut(L2)]),
+        replaced,
+        "timeout"
+    );
+    // Where CNAMEs are known, those of the source that left and the new one agree.
+    assert_eq!(
+        after_new_media_source(&[
+            Step::Cname(L2, "alice"),
+            Step::Bye(L2),
+            Step::Cname(0x5104, "alice"),
+        ]),
+        replaced,
+        "same CNAME"
+    );
+    // "a single source with a given CNAME": of two that left, the one with the new source's.
+    assert_eq!(
+        after_new_media_source(&[
+            Step::Cname(L1, "bob"),
+            Step::Cname(L2, "alice"),
+            Step::Bye(L1),
+            Step::Bye(L2),
+            Step::Cname(0x5104, "alice"),
+        ]),
+        vec![(Some(L1), None), (Some(0x5104), None), (Some(L3), None)],
+        "the one with the given CNAME"
+    );
+}
+
+/// RFC 5576 section 5: "However, if more than one source collides at once, or if sources are
+/// leaving and re-joining, this inference is not possible." Nothing is replaced, and the
+/// packet is dropped: when no declared source left; when two did (with no CNAME telling them
+/// apart); when the one that left came back; when the one that left has another CNAME than
+/// the new source. Each case is the positive one of the test above with one condition
+/// broken, which that test shows replaces.
+#[test]
+fn a_new_source_replaces_nothing_unless_exactly_one_declared_source_left() {
+    // Preconditions: the new source's packet is media of the section, which one BYE, or one
+    // with the same CNAME, would let replace.
+    let replaced = vec![(Some(L1), None), (Some(0x5104), None), (Some(L3), None)];
+    assert_eq!(after_new_media_source(&[Step::Bye(L2)]), replaced);
+    assert_eq!(
+        after_new_media_source(&[
+            Step::Cname(L2, "alice"),
+            Step::Bye(L2),
+            Step::Cname(0x5104, "alice"),
+        ]),
+        replaced
+    );
+
+    assert_eq!(after_new_media_source(&[]), UNCHANGED, "none left");
+    assert_eq!(
+        after_new_media_source(&[Step::Bye(L1), Step::Bye(L2)]),
+        UNCHANGED,
+        "two left"
+    );
+    assert_eq!(
+        after_new_media_source(&[Step::Bye(L1), Step::TimedOut(L2)]),
+        UNCHANGED,
+        "two left, one by timeout"
+    );
+    assert_eq!(
+        after_new_media_source(&[Step::Bye(L2), Step::Media(L2, 501)]),
+        UNCHANGED,
+        "left and came back"
+    );
+    assert_eq!(
+        after_new_media_source(&[
+            Step::Cname(L2, "alice"),
+            Step::Bye(L2),
+            Step::Cname(0x5104, "mallory"),
+        ]),
+        UNCHANGED,
+        "another CNAME"
+    );
+}

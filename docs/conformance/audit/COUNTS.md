@@ -13,11 +13,11 @@ API is the default and tested too (`RULES.md`).
 
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
-| MUST | 5059 | 27 | 11 | 0 | 3 | 0 | 0 | 660 | 5760 |
-| SHOULD | 935 | 4 | 3 | 0 | 29 | 17 | 0 | 324 | 1312 |
+| MUST | 5060 | 27 | 11 | 0 | 3 | 0 | 0 | 659 | 5760 |
+| SHOULD | 937 | 4 | 3 | 0 | 27 | 17 | 0 | 324 | 1312 |
 | MAY | 501 | 1 | 1 | 11 | 21 | 70 | 0 | 177 | 782 |
 | PROC | 72 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 78 |
-| all | 6567 | 32 | 15 | 12 | 56 | 88 | 0 | 1162 | 7932 |
+| all | 6570 | 32 | 15 | 12 | 54 | 88 | 0 | 1161 | 7932 |
 
 ## RFC behaviour tested
 
@@ -26,8 +26,8 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
-| MUST | 5100 | 5097 | 99.9 | 5059 | 99.2 |
-| SHOULD | 988 | 942 | 95.3 | 935 | 94.6 |
+| MUST | 5101 | 5098 | 99.9 | 5060 | 99.2 |
+| SHOULD | 988 | 944 | 95.5 | 937 | 94.8 |
 | MAY | 605 | 503 | 83.1 | 501 | 82.8 |
 | PROC | 77 | 72 | 93.5 | 72 | 93.5 |
 
@@ -85,8 +85,8 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc4585.md` | MUST | 55 | 1 | 0 | 0 | 0 | 0 | 0 | 11 | 67 |
 | `rfc4585.md` | SHOULD | 6 | 0 | 0 | 0 | 1 | 0 | 0 | 5 | 12 |
 | `rfc4585.md` | MAY | 13 | 0 | 0 | 1 | 0 | 1 | 0 | 0 | 15 |
-| `rfc4588.md` | MUST | 26 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 38 |
-| `rfc4588.md` | SHOULD | 9 | 0 | 0 | 0 | 3 | 0 | 0 | 1 | 13 |
+| `rfc4588.md` | MUST | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 38 |
+| `rfc4588.md` | SHOULD | 10 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 13 |
 | `rfc4588.md` | MAY | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 6 |
 | `rfc4733.md` | MUST | 22 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 26 |
 | `rfc4733.md` | SHOULD | 9 | 0 | 0 | 0 | 0 | 2 | 0 | 6 | 17 |
@@ -110,7 +110,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc5506.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
 | `rfc5506.md` | MAY | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | `rfc5576.md` | MUST | 25 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 26 |
-| `rfc5576.md` | SHOULD | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 2 |
+| `rfc5576.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | `rfc5576.md` | MAY | 3 | 0 | 0 | 1 | 0 | 1 | 0 | 1 | 6 |
 | `rfc5583.md` | MUST | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 15 |
 | `rfc5583.md` | SHOULD | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |

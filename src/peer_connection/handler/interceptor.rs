@@ -12,6 +12,7 @@ use crate::peer_connection::message::internal::{
     RTCMessageInternal, RTPMessage, TaggedRTCMessageInternal,
 };
 use crate::rtp_transceiver::rtp_receiver::internal::RTCRtpReceiverInternal;
+use crate::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
 use crate::rtp_transceiver::rtp_sender::negotiates_ccfb;
 use crate::rtp_transceiver::rtp_sender::rtp_codec::{
     find_receive_fec_format, find_rtx_payload_type,
@@ -47,6 +48,17 @@ pub(crate) const MIN_RID_SSRC_REBIND_INTERVAL: Duration = Duration::from_secs(1)
 
 /// The most remote SSRCs whose CNAME is remembered.
 pub(crate) const MAX_REMOTE_CNAMES: usize = 1024;
+
+/// How long a retransmission request this endpoint sent stays outstanding for the association
+/// of a retransmission stream by request (RFC 4588 section 5.3), counted from the last time it
+/// was sent: the NACK generator asks again a round trip after each request, so a request it
+/// still makes is refreshed well within this; one it gave up lapses.
+pub(crate) const RTX_REQUEST_LIFETIME: Duration = Duration::from_secs(3);
+
+/// The most outstanding retransmission requests remembered for the association by request. A
+/// request that would pass it is not sent (RFC 4588 section 5.3: no request may be outstanding
+/// unknown to the association while it is unresolved).
+pub(crate) const MAX_RTX_REQUESTS: usize = 8192;
 
 pub(crate) struct InterceptorHandlerContext {
     is_dtls_handshake_complete: bool,
@@ -150,6 +162,17 @@ pub(crate) struct InterceptorHandlerContext {
     /// connection mints is this one (RFC 8108 section 6.1,
     /// `RTCPeerConnection::unused_media_ssrc`).
     pub(crate) reporting_ssrc: Option<SSRC>,
+    /// The retransmission requests (NACKs, RFC 4585 section 6.2.1) this endpoint sent and
+    /// that are still outstanding, by the original stream they asked and its sequence number,
+    /// with when each was last sent: for the original streams whose retransmission stream
+    /// nothing else associates (RFC 4588 section 5.3,
+    /// [`InterceptorHandler::awaiting_rtx_association`]). Bounded by [`MAX_RTX_REQUESTS`].
+    rtx_requests: HashMap<SSRC, HashMap<u16, Instant>>,
+    /// The declared remote sources that left (RTCP BYE, RFC 3550 6.6; or the RTCP session's
+    /// member timeout, RFC 3550 6.3.5) and have not been heard since, for RFC 5576 section
+    /// 5's inference ([`InterceptorHandler::replace_departed_source`]). Bounded by
+    /// `MAX_REMOTE_CNAMES`.
+    departed_declared: HashSet<SSRC>,
 }
 
 impl InterceptorHandlerContext {
@@ -217,6 +240,8 @@ impl Default for InterceptorHandlerContext {
             mid_moves: Default::default(),
             departed_sources: Default::default(),
             reporting_ssrc: None,
+            rtx_requests: Default::default(),
+            departed_declared: Default::default(),
         }
     }
 }
@@ -327,13 +352,25 @@ impl<'a> InterceptorHandler<'a> {
     ///
     /// A no-op for every packet after the first of a stream, which is the overwhelming majority:
     /// the declared-SSRC path finds a codec already set and returns immediately.
-    fn ensure_remote_stream_bound(&mut self, now: Instant, rtp_header: &rtp::Header) {
+    ///
+    /// `first_payload_bytes` is the packet's payload's first two bytes, when it has them: an
+    /// RTX packet's original sequence number (RFC 4588 section 4), for the association by
+    /// request ([`Self::associate_rtx_by_request`]).
+    fn ensure_remote_stream_bound(
+        &mut self,
+        now: Instant,
+        rtp_header: &rtp::Header,
+        first_payload_bytes: Option<u16>,
+    ) {
         self.ctx.newly_bound = None;
         // A source heard again has not left.
         if !self.ctx.departed_sources.is_empty() {
             self.ctx.departed_sources.remove(&rtp_header.ssrc);
         }
-        self.bind_remote_stream_of(now, rtp_header);
+        if !self.ctx.departed_declared.is_empty() {
+            self.ctx.departed_declared.remove(&rtp_header.ssrc);
+        }
+        self.bind_remote_stream_of(now, rtp_header, first_payload_bytes);
         // RFC 3264 section 5.1: a stream that arrives while this endpoint's offer is pending
         // is bound with what the offer says; the receiver remembers that, for the answer to
         // settle and a rollback to undo.
@@ -347,7 +384,12 @@ impl<'a> InterceptorHandler<'a> {
         }
     }
 
-    fn bind_remote_stream_of(&mut self, now: Instant, rtp_header: &rtp::Header) {
+    fn bind_remote_stream_of(
+        &mut self,
+        now: Instant,
+        rtp_header: &rtp::Header,
+        first_payload_bytes: Option<u16>,
+    ) {
         // An RTX packet identifies the stream it repairs, not one of its own. It is resolved back
         // to that stream here, so a stream whose first arrival happens to be a retransmission
         // establishes anyway; `handle_read` de-encapsulates it right after, before the chain.
@@ -393,7 +435,7 @@ impl<'a> InterceptorHandler<'a> {
         if owner.is_none() && self.associate_early_repair(ssrc, payload_type, rtp_header) {
             return;
         }
-        if self.bind_undeclared_ssrc(now, ssrc, payload_type, rtp_header) {
+        if self.bind_undeclared_ssrc(now, ssrc, payload_type, rtp_header, first_payload_bytes) {
             return;
         }
         if self.bind_by_rid(now, ssrc, payload_type, rtp_header) {
@@ -826,6 +868,27 @@ impl<'a> InterceptorHandler<'a> {
     /// timeout mutes nothing (Candidate Correction 57, w3c/webrtc-pc PR #3082, removed "or via
     /// timeout"), unless `with_rtp_timeout_mutes_track`.
     fn source_left(&mut self, now: Instant, source: SSRC, timed_out: bool) {
+        // RFC 4588 section 5.3: no more requests for it, so none outstanding.
+        self.ctx.rtx_requests.remove(&source);
+        // RFC 5576 section 5: a declared source that left, by a BYE or the member timeout
+        // (`timed_out`, whatever the track does about it).
+        if self
+            .rtp_transceivers
+            .iter()
+            .any(|transceiver| receiver_declares_ssrc(transceiver, source))
+        {
+            if self.ctx.departed_declared.len() >= MAX_REMOTE_CNAMES {
+                let transceivers = &*self.rtp_transceivers;
+                self.ctx.departed_declared.retain(|departed| {
+                    transceivers
+                        .iter()
+                        .any(|transceiver| receiver_declares_ssrc(transceiver, *departed))
+                });
+            }
+            if self.ctx.departed_declared.len() < MAX_REMOTE_CNAMES {
+                self.ctx.departed_declared.insert(source);
+            }
+        }
         // The source left, whether it was a stream of its own or a contributor to a mixer's
         // (a CSRC): no receiver lists it any more.
         for transceiver in self.rtp_transceivers.iter_mut() {
@@ -1288,6 +1351,7 @@ impl<'a> InterceptorHandler<'a> {
         ssrc: SSRC,
         payload_type: PayloadType,
         rtp_header: &rtp::Header,
+        first_payload_bytes: Option<u16>,
     ) -> bool {
         let Some(index) = self.section_of_undeclared(payload_type, rtp_header) else {
             return false;
@@ -1295,6 +1359,12 @@ impl<'a> InterceptorHandler<'a> {
 
         // A retransmission stream of a single-stream receiver, named by its payload type.
         if let Some(bound) = self.associate_rtx_by_apt(index, ssrc, payload_type) {
+            return bound;
+        }
+        // One of a receiver of several streams, named by the request it answers.
+        if let Some(bound) =
+            self.associate_rtx_by_request(now, index, ssrc, payload_type, first_payload_bytes)
+        {
             return bound;
         }
 
@@ -1338,6 +1408,11 @@ impl<'a> InterceptorHandler<'a> {
                     && !is_repair_mime_type(&codec.rtp_codec.mime_type)
             });
             if !(single && media) {
+                // A section that declares several sources: the new SSRC takes the place of the
+                // one that left, when exactly one did (RFC 5576 section 5).
+                if media && codings.len() > 1 {
+                    return self.replace_departed_source(index, ssrc, payload_type);
+                }
                 // it is rid-based (or already bound), let's use the rid path
                 return false;
             }
@@ -1438,6 +1513,154 @@ impl<'a> InterceptorHandler<'a> {
         true
     }
 
+    /// RFC 5576 section 5: "If only a single source with a given CNAME has collided, the other
+    /// RTP session members can infer a correspondence between the source's old and new SSRC
+    /// IDs without requiring an updated session description. However, if more than one source
+    /// collides at once, or if sources are leaving and re-joining, this inference is not
+    /// possible." A media packet from an SSRC no description declares, in transceiver
+    /// `index`'s section whose receiver has several declared sources (an
+    /// `a=ssrc-group:SIM`), takes the place of the declared source that left (an RTCP BYE,
+    /// which RFC 3550 section 8.2 sends for the old SSRC of a collision, or the RTCP
+    /// session's member timeout, RFC 3550 section 6.3.5; `departed_declared`), when exactly
+    /// one of the section's declared sources has left and not come back, counting only those
+    /// whose CNAME (the one their SDES named, else the one the description declared) is the
+    /// new source's, where both are known. With none, or two or more, nothing is replaced and
+    /// the packet is dropped, as without the inference.
+    ///
+    /// The source's stream moves to the new SSRC: the old stream and its repair flows are
+    /// unbound, the new one is bound with the packet's codec (its RTX stream is associated
+    /// again, by request: [`Self::associate_rtx_by_request`]), and the track carries on (no
+    /// second announcement).
+    fn replace_departed_source(
+        &mut self,
+        index: usize,
+        ssrc: SSRC,
+        payload_type: PayloadType,
+    ) -> bool {
+        let Some(transceiver) = self.rtp_transceivers.get(index) else {
+            return false;
+        };
+        let Some(receiver) = transceiver.receiver().as_ref() else {
+            return false;
+        };
+        let cname_of = |source: SSRC| {
+            self.ctx
+                .remote_cnames
+                .get(&source)
+                .or_else(|| self.ctx.declared_cnames.get(&source))
+        };
+        let new_cname = self.ctx.remote_cnames.get(&ssrc);
+        let departed: Vec<SSRC> = receiver
+            .get_coding_parameters()
+            .iter()
+            .filter(|coding| coding.rid.is_empty())
+            .filter_map(|coding| coding.ssrc)
+            .filter(|source| self.ctx.departed_declared.contains(source))
+            .filter(|source| match (new_cname, cname_of(*source)) {
+                (Some(new), Some(old)) => new == old,
+                _ => true,
+            })
+            .collect();
+        let [old] = departed[..] else {
+            debug!(
+                "ssrc {ssrc}: the declared sources {departed:?} of transceiver {index} left, \
+                 not one: nothing replaced (RFC 5576 section 5)"
+            );
+            return false;
+        };
+        let Some(codec) = receiver
+            .receivable_codecs()
+            .find(|codec| {
+                codec.payload_type == payload_type
+                    && !is_auxiliary_mime_type(&codec.rtp_codec.mime_type)
+                    && !is_repair_mime_type(&codec.rtp_codec.mime_type)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        let kind = transceiver.kind();
+        let mid = transceiver.mid().clone().unwrap_or_default();
+        let Some(receiver) = self.rtp_transceivers[index].receiver_mut() else {
+            return false;
+        };
+        let repairs: Vec<SSRC> = receiver
+            .get_coding_parameters()
+            .iter()
+            .filter(|coding| coding.ssrc == Some(old))
+            .flat_map(|coding| {
+                [
+                    coding.rtx.as_ref().map(|rtx| rtx.ssrc),
+                    coding.fec.as_ref().map(|fec| fec.ssrc),
+                ]
+            })
+            .flatten()
+            .collect();
+        for info in receiver.remote_stream_infos(self.media_engine) {
+            if info.ssrc == old || repairs.contains(&info.ssrc) {
+                self.interceptor.unbind_remote_stream(&info);
+            }
+        }
+        let replace = |coding: &mut RTCRtpCodingParameters| {
+            if coding.ssrc == Some(old) {
+                coding.ssrc = Some(ssrc);
+                coding.rtx = None;
+                coding.fec = None;
+            }
+        };
+        let mut parameters = receiver.get_coding_parameters().to_vec();
+        parameters.iter_mut().for_each(replace);
+        receiver.set_coding_parameters(parameters);
+        let mut codings = receiver.track().codings().to_vec();
+        codings
+            .iter_mut()
+            .for_each(|coding| replace(&mut coding.rtp_coding_parameters));
+        receiver.track_mut().set_codings(codings);
+        receiver
+            .track_mut()
+            .set_codec_by_ssrc(codec.rtp_codec.clone(), ssrc);
+        let stream = receiver.stream_parameters(self.media_engine);
+        RTCRtpReceiverInternal::interceptor_remote_stream_op(
+            self.interceptor,
+            true,
+            ssrc,
+            None,
+            None,
+            codec.payload_type,
+            None,
+            None,
+            &codec.rtp_codec,
+            &stream.rtp_parameters.header_extensions,
+            &stream.rtp_parameters.codecs,
+        );
+        let track_id = receiver.track().track_id().to_owned();
+        debug!(
+            "ssrc {ssrc} takes the place of the declared source {old}, the one of transceiver \
+             {index} that left (RFC 5576 section 5)"
+        );
+        for repair in repairs {
+            self.ctx.ssrc_owners.remove(repair);
+        }
+        self.ctx.ssrc_owners.remove(old);
+        self.ctx.departed_declared.remove(&old);
+        self.ctx.rtx_requests.remove(&old);
+        self.stats.remove_inbound_rtp_stream(old);
+        self.stats
+            .get_or_create_inbound_rtp_streams(ssrc, kind, &track_id, &mid, None, None, index);
+        self.stats.set_inbound_ccfb(
+            ssrc,
+            negotiates_ccfb(
+                codec
+                    .rtp_codec
+                    .rtcp_feedback
+                    .iter()
+                    .map(|f| (f.typ.as_str(), f.parameter.as_str())),
+            ),
+        );
+        self.ctx.newly_bound = Some(index);
+        true
+    }
+
     /// RFC 6051 section 3.3: the `ntp-64` or `ntp-56` timestamp `packet` carries, if its
     /// stream negotiated either, as the stream's newest RTP-to-NTP mapping.
     fn record_in_band_ntp(&mut self, packet: &rtp::Packet, now: Instant) {
@@ -1493,31 +1716,8 @@ impl<'a> InterceptorHandler<'a> {
         ssrc: SSRC,
         payload_type: PayloadType,
     ) -> Option<bool> {
-        let receiver = self
-            .rtp_transceivers
-            .get_mut(index)?
-            .receiver_mut()
-            .as_mut()?;
-        let codec = receiver
-            .get_codec_preferences()
-            .iter()
-            .find(|codec| {
-                codec.payload_type == payload_type
-                    && codec.rtp_codec.mime_type.eq_ignore_ascii_case(
-                        crate::peer_connection::configuration::media_engine::MIME_TYPE_RTX,
-                    )
-            })
-            .cloned()?;
-        let apt = crate::rtp_transceiver::rtp_sender::rtp_codec::parse_rtx_apt(
-            &codec.rtp_codec.sdp_fmtp_line,
-        )?;
-        if !receiver
-            .get_codec_preferences()
-            .iter()
-            .any(|media| media.payload_type == apt)
-        {
-            return None;
-        }
+        let codec = self.rtx_format_of(index, payload_type)?;
+        let receiver = self.rtp_transceivers.get(index)?.receiver().as_ref()?;
         // Before its original stream there is nothing to associate it with: a retransmission
         // is never a stream of its own.
         if receiver.get_coding_parameters().is_empty() {
@@ -1528,13 +1728,67 @@ impl<'a> InterceptorHandler<'a> {
         if !single {
             return None;
         }
-        let coding = receiver.get_coding_parameter_mut_by_rid("")?;
-        let Some(primary) = coding.ssrc.filter(|primary| *primary != ssrc) else {
+        let Some(primary) = receiver.get_coding_parameters()[0]
+            .ssrc
+            .filter(|primary| *primary != ssrc)
+        else {
             return Some(false);
+        };
+        debug!("rtx ssrc {ssrc} associated with ssrc {primary} by its payload type (RFC 4588 5.3)");
+        Some(self.set_rtx_association(index, primary, ssrc, &codec))
+    }
+
+    /// The RTX format `payload_type` of transceiver `index`'s section, when its `apt` is a
+    /// media format there (RFC 4588 section 8.1).
+    fn rtx_format_of(
+        &self,
+        index: usize,
+        payload_type: PayloadType,
+    ) -> Option<RTCRtpCodecParameters> {
+        let receiver = self.rtp_transceivers.get(index)?.receiver().as_ref()?;
+        let codec = receiver.get_codec_preferences().iter().find(|codec| {
+            codec.payload_type == payload_type
+                && codec.rtp_codec.mime_type.eq_ignore_ascii_case(
+                    crate::peer_connection::configuration::media_engine::MIME_TYPE_RTX,
+                )
+        })?;
+        let apt = crate::rtp_transceiver::rtp_sender::rtp_codec::parse_rtx_apt(
+            &codec.rtp_codec.sdp_fmtp_line,
+        )?;
+        receiver
+            .get_codec_preferences()
+            .iter()
+            .any(|media| media.payload_type == apt)
+            .then(|| codec.clone())
+    }
+
+    /// Makes `ssrc` the RTX stream of the original stream `primary` of transceiver `index`'s
+    /// receiver, in place of the one before (unbound), and binds it to the interceptors as a
+    /// stream of its own. False when the receiver has no such stream.
+    fn set_rtx_association(
+        &mut self,
+        index: usize,
+        primary: SSRC,
+        ssrc: SSRC,
+        codec: &RTCRtpCodecParameters,
+    ) -> bool {
+        let Some(receiver) = self
+            .rtp_transceivers
+            .get_mut(index)
+            .and_then(|transceiver| transceiver.receiver_mut().as_mut())
+        else {
+            return false;
+        };
+        let mut codings = receiver.get_coding_parameters().to_vec();
+        let Some(coding) = codings
+            .iter_mut()
+            .find(|coding| coding.ssrc == Some(primary))
+        else {
+            return false;
         };
         let replaced = coding.rtx.as_ref().map(|rtx| rtx.ssrc);
         coding.rtx = Some(RTCRtpRtxParameters { ssrc });
-        debug!("rtx ssrc {ssrc} associated with ssrc {primary} by its payload type (RFC 4588 5.3)");
+        receiver.set_coding_parameters(codings);
         let parameters = receiver.get_parameters(self.media_engine);
         let flow = repair_flow_codec(&codec.rtp_codec);
         for (bind, repair) in [(false, replaced.filter(|r| *r != 0)), (true, Some(ssrc))] {
@@ -1558,8 +1812,206 @@ impl<'a> InterceptorHandler<'a> {
         if let Some(replaced) = replaced {
             self.ctx.ssrc_owners.remove(replaced);
         }
+        // Resolved: its requests no longer bear on any association.
+        self.ctx.rtx_requests.remove(&primary);
         self.stats.update_inbound_rtx_ssrc(primary, ssrc);
-        Some(true)
+        true
+    }
+
+    /// RFC 4588 section 5.3: the original streams of transceiver `index`'s receiver whose
+    /// retransmission stream is to be associated by request, when the receiver has several
+    /// streams (with one, [`Self::associate_rtx_by_apt`] settles it): each that has an SSRC
+    /// and no RTX stream yet, where nothing else would name one (an `a=ssrc-group:FID` gives
+    /// it with the description; a layer named by a rid gets it from the RepairedRtpStreamId
+    /// when that header extension is negotiated). Empty when the section negotiates no RTX
+    /// format.
+    fn awaiting_rtx_association(&self, index: usize) -> Vec<SSRC> {
+        let Some(transceiver) = self.rtp_transceivers.get(index) else {
+            return vec![];
+        };
+        let Some(receiver) = transceiver.receiver().as_ref() else {
+            return vec![];
+        };
+        let codings = receiver.get_coding_parameters();
+        if transceiver.stopped()
+            || codings.len() < 2
+            || !receiver.get_codec_preferences().iter().any(|codec| {
+                codec.rtp_codec.mime_type.eq_ignore_ascii_case(
+                    crate::peer_connection::configuration::media_engine::MIME_TYPE_RTX,
+                )
+            })
+        {
+            return vec![];
+        }
+        let rrid_negotiated = self
+            .media_engine
+            .receive_header_extension_id(::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI)
+            != 0;
+        codings
+            .iter()
+            .filter(|coding| coding.rtx.is_none() && (coding.rid.is_empty() || !rrid_negotiated))
+            .filter_map(|coding| coding.ssrc)
+            .collect()
+    }
+
+    /// RFC 4588 section 5.3, SSRC multiplexing: "Upon reception of a retransmission packet
+    /// whose original sequence number has been previously requested, the receiver can derive
+    /// that the SSRC of the retransmission packet is associated to the sender SSRC from which
+    /// the packet was requested." An RTX packet from an SSRC nothing associates, whose payload
+    /// type is an RTX format of transceiver `index`'s section, is associated with the one
+    /// original stream of that section's receiver ([`Self::awaiting_rtx_association`]) that
+    /// has an outstanding request (`rtx_requests`) for its original sequence number
+    /// (`first_payload_bytes`), when that stream's CNAME, if known, is the RTX stream's ("look
+    /// for two streams that have the same CNAME"). Nothing is associated on a guess: a packet
+    /// that answers no outstanding request, or that two streams' requests would both match
+    /// (which [`Self::hold_ambiguous_requests`] keeps from happening with this endpoint's own
+    /// requests), or that carries no original sequence number (a padding-only probe), is
+    /// dropped, and the next retransmission tries again.
+    ///
+    /// `None` when the packet is not RTX of such a receiver.
+    fn associate_rtx_by_request(
+        &mut self,
+        now: Instant,
+        index: usize,
+        ssrc: SSRC,
+        payload_type: PayloadType,
+        first_payload_bytes: Option<u16>,
+    ) -> Option<bool> {
+        let codec = self.rtx_format_of(index, payload_type)?;
+        let awaiting = self.awaiting_rtx_association(index);
+        if awaiting.is_empty() {
+            return None;
+        }
+        let Some(osn) = first_payload_bytes else {
+            return Some(false);
+        };
+        let cname = self.ctx.remote_cnames.get(&ssrc);
+        let answered: Vec<SSRC> = awaiting
+            .into_iter()
+            .filter(|original| {
+                self.ctx
+                    .rtx_requests
+                    .get(original)
+                    .and_then(|requests| requests.get(&osn))
+                    .is_some_and(|sent| now.saturating_duration_since(*sent) < RTX_REQUEST_LIFETIME)
+            })
+            .filter(
+                |original| match (cname, self.ctx.remote_cnames.get(original)) {
+                    (Some(rtx), Some(original)) => rtx == original,
+                    _ => true,
+                },
+            )
+            .collect();
+        let [primary] = answered[..] else {
+            debug!(
+                "rtx ssrc {ssrc}: original sequence number {osn} answers the outstanding \
+                 requests of {answered:?}, not of one stream: not associated (RFC 4588 5.3)"
+            );
+            return Some(false);
+        };
+        debug!(
+            "rtx ssrc {ssrc} associated with ssrc {primary} by the request for {osn} it \
+             answers (RFC 4588 5.3)"
+        );
+        Some(self.set_rtx_association(index, primary, ssrc, &codec))
+    }
+
+    /// RFC 4588 section 5.3: "the receiver MUST NOT have two outstanding requests for the same
+    /// packet sequence number in two different original streams before the association is
+    /// resolved." Applied to the retransmission requests (RFC 4585 Generic NACKs) leaving the
+    /// chain, from the NACK generator or the application: a sequence number asked of an
+    /// original stream awaiting association by request
+    /// ([`Self::awaiting_rtx_association`]) is taken out of the request while another stream
+    /// awaiting it in the same receiver has an outstanding request for the same number; the
+    /// generator asks again a round trip later, and the request goes out once the other is
+    /// answered, lapsed ([`RTX_REQUEST_LIFETIME`]) or resolved. What is sent is remembered as
+    /// outstanding (`rtx_requests`), until the packet arrives. A NACK left with nothing is
+    /// removed. Nothing changes for any other stream.
+    fn hold_ambiguous_requests(
+        &mut self,
+        now: Instant,
+        rtcp_packets: &mut Vec<Box<dyn rtcp::Packet>>,
+    ) {
+        use rtcp::transport_feedbacks::transport_layer_nack::{
+            TransportLayerNack, nack_pairs_from_sequence_numbers,
+        };
+        let mut emptied = false;
+        for packet in rtcp_packets.iter_mut() {
+            let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() else {
+                continue;
+            };
+            let media_ssrc = nack.media_ssrc;
+            let Some(awaiting) = (0..self.rtp_transceivers.len())
+                .map(|index| self.awaiting_rtx_association(index))
+                .find(|awaiting| awaiting.contains(&media_ssrc))
+            else {
+                continue;
+            };
+            let asked: Vec<u16> = nack
+                .nacks
+                .iter()
+                .flat_map(|pair| pair.packet_list())
+                .collect();
+            for original in &awaiting {
+                if let Some(requests) = self.ctx.rtx_requests.get_mut(original) {
+                    requests.retain(|_, sent| {
+                        now.saturating_duration_since(*sent) < RTX_REQUEST_LIFETIME
+                    });
+                }
+            }
+            let mut remembered: usize = self.ctx.rtx_requests.values().map(HashMap::len).sum();
+            let mut sent = Vec::with_capacity(asked.len());
+            for sequence_number in asked {
+                let elsewhere = awaiting.iter().any(|original| {
+                    *original != media_ssrc
+                        && self
+                            .ctx
+                            .rtx_requests
+                            .get(original)
+                            .is_some_and(|requests| requests.contains_key(&sequence_number))
+                });
+                let requests = self.ctx.rtx_requests.entry(media_ssrc).or_default();
+                let known = requests.contains_key(&sequence_number);
+                if elsewhere || (!known && remembered >= MAX_RTX_REQUESTS) {
+                    continue;
+                }
+                if !known {
+                    remembered += 1;
+                }
+                requests.insert(sequence_number, now);
+                sent.push(sequence_number);
+            }
+            if self
+                .ctx
+                .rtx_requests
+                .get(&media_ssrc)
+                .is_some_and(HashMap::is_empty)
+            {
+                self.ctx.rtx_requests.remove(&media_ssrc);
+            }
+            let total: usize = nack.nacks.iter().map(|pair| pair.packet_list().len()).sum();
+            if sent.len() < total {
+                debug!(
+                    "held {} of the {total} requests to ssrc {media_ssrc}: another original \
+                     stream awaiting association has them outstanding (RFC 4588 5.3)",
+                    total - sent.len()
+                );
+                emptied |= sent.is_empty();
+                *packet = Box::new(TransportLayerNack {
+                    sender_ssrc: nack.sender_ssrc,
+                    media_ssrc,
+                    nacks: nack_pairs_from_sequence_numbers(&sent),
+                });
+            }
+        }
+        if emptied {
+            rtcp_packets.retain(|packet| {
+                packet
+                    .as_any()
+                    .downcast_ref::<TransportLayerNack>()
+                    .is_none_or(|nack| !nack.nacks.is_empty())
+            });
+        }
     }
 
     /// A repair (RTX) stream announced only by the `repaired-rtp-stream-id` header extension
@@ -2438,7 +2890,15 @@ impl<'a>
                     // application-ward of the chain, is what stops the first packet of every stream
                     // from traversing interceptors that have not yet been told the stream exists.
                     // See "Stream establishment" below.
-                    self.ensure_remote_stream_bound(msg.now, &rtp_packet.header);
+                    let first_payload_bytes = rtp_packet
+                        .payload
+                        .get(..2)
+                        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+                    self.ensure_remote_stream_bound(
+                        msg.now,
+                        &rtp_packet.header,
+                        first_payload_bytes,
+                    );
 
                     // What arrived, before anything rewrites it: the SSRC it came on, its
                     // payload, and the rest of it (header and padding, RFC 3550 section 5.1).
@@ -2467,6 +2927,18 @@ impl<'a>
                     // stream it arrived on, so the primary stream's receiver report keeps
                     // showing the loss the path had (RFC 4588 3).
                     retransmitted = self.deencapsulate_if_rtx(rtp_packet);
+
+                    // A packet that was asked for is no longer outstanding (RFC 4588 section
+                    // 5.3), whether it came again or late.
+                    if !self.ctx.rtx_requests.is_empty()
+                        && let Some(requests) =
+                            self.ctx.rtx_requests.get_mut(&rtp_packet.header.ssrc)
+                    {
+                        requests.remove(&rtp_packet.header.sequence_number);
+                        if requests.is_empty() {
+                            self.ctx.rtx_requests.remove(&rtp_packet.header.ssrc);
+                        }
+                    }
 
                     // The arrival is counted here, before the chain and on what the wire
                     // carried: webrtc-stats counts the packets received for the SSRC (RFC 3550
@@ -2728,6 +3200,14 @@ impl<'a>
                 // interceptor took): nothing to send.
                 if matches!(&packet.message.packet, Packet::Rtcp(packets) if packets.is_empty()) {
                     continue;
+                }
+                // RFC 4588 section 5.3: no two outstanding requests for one sequence number in
+                // two original streams awaiting association by request.
+                if let Packet::Rtcp(rtcp_packets) = &mut packet.message.packet {
+                    self.hold_ambiguous_requests(packet.now, rtcp_packets);
+                    if rtcp_packets.is_empty() {
+                        continue;
+                    }
                 }
                 self.add_sdes_cname(&mut packet);
                 // Process outgoing packets for stats
