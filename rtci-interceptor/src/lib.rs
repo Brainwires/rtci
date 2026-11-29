@@ -454,8 +454,9 @@ pub use ulpfec::{
 };
 pub use wire_image::{MAX_HELD_WIRE_IMAGES, WireImageTap, WireImages, wire_image_tap};
 pub use xr::{
-    DEFAULT_GMIN as XR_DEFAULT_GMIN, DEFAULT_INTERVAL as XR_DEFAULT_INTERVAL, JitterBufferMetrics,
-    RTCP_FB_NACK_ECN, RTCP_FB_XR, RTCP_XR_ECN_SUMMARY, XrReportBuilder, XrReportInterceptor,
+    CallQuality, DEFAULT_GMIN as XR_DEFAULT_GMIN, DEFAULT_INTERVAL as XR_DEFAULT_INTERVAL,
+    DEFAULT_MAX_BLOCK_SIZE as XR_DEFAULT_MAX_BLOCK_SIZE, JitterBufferMetrics, RTCP_FB_NACK_ECN,
+    RTCP_FB_XR, RTCP_XR_ECN_SUMMARY, XrReportBuilder, XrReportHandle, XrReportInterceptor,
 };
 
 /// One interceptor of packet processing.
