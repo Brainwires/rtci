@@ -305,6 +305,34 @@ fn a_key_frame_asked_for_during_a_pause_is_the_first_picture_after_it() {
     assert_eq!(b.pipeline.stats(b.now).resume_key_frames, 0);
 }
 
+/// RFC 5104 4.3.1.2: on a FIR "the sender MUST consider congestion control as outlined in
+/// Section 5, which MAY restrict its ability to send a decoder refresh point quickly". A FIR
+/// taken while the congestion controller holds the stream (target 0) is served after the
+/// pause, by its first picture, as a PLI is.
+#[test]
+fn a_key_frame_a_fir_asks_for_during_a_pause_is_the_first_picture_after_it() {
+    let mut b = Bench::new(SendConfig::default(), 320, 240);
+    b.target(300_000.0);
+    b.sent();
+    b.advance(Duration::from_secs(2));
+    b.target(0.0);
+    assert_eq!(b.request(KeyFrameTrigger::Fir), KeyFrameDecision::Served);
+    for _ in 0..3 {
+        let outcome = b.frame();
+        assert!(
+            matches!(outcome, FrameOutcome::Dropped(DropReason::Paused)),
+            "nothing is sent during the pause, the refresh point neither: {outcome:?}"
+        );
+    }
+    b.target(300_000.0);
+    assert!(
+        b.sent().keyframe,
+        "the FIR's key frame waited for the resume"
+    );
+    assert!(!b.sent().keyframe);
+    assert_eq!(b.pipeline.stats(b.now).resume_key_frames, 0);
+}
+
 #[test]
 fn the_chrome_profile_resumes_as_the_default_does() {
     assert_eq!(

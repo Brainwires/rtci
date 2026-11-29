@@ -303,3 +303,49 @@ fn the_responder_makes_the_padding_the_pacer_asks_for() {
     };
     assert!(other >= 20, "{other}");
 }
+
+/// RFC 4588 section 4: "If padding of the retransmission packet is needed, padding MUST be
+/// performed as with any RTP packets and the padding bit MUST be set." The responder's probe
+/// packets are padded RTX packets: on the wire each has the P bit, no payload, and the
+/// padding of RFC 3550 section 5.1 (the last octet counts the padding octets, itself
+/// included), and it parses back as such.
+#[test]
+fn a_probe_on_the_rtx_stream_is_padded_as_any_rtp_packet() {
+    use shared::marshal::{Marshal, MarshalSize, Unmarshal};
+    let epoch = Instant::now();
+    let mut responder = NackResponderBuilder::new().build();
+    responder.bind_local_stream(&stream_info());
+    responder.handle_write(media(epoch, 1)).unwrap();
+    while responder.poll_write().is_some() {}
+    let at = epoch + Duration::from_millis(100);
+    responder.handle_read(request(1, at)).unwrap();
+    while responder.poll_read().is_some() {}
+    responder.handle_timeout(at).unwrap();
+    // Every packet on the RTX stream without a payload: what the cluster was filled with,
+    // whatever its header says.
+    let probes: Vec<rtp::Packet> = std::iter::from_fn(|| responder.poll_write())
+        .filter_map(|out| match out.message.packet {
+            Packet::Rtp(rtp) if rtp.header.ssrc == RTX_SSRC && rtp.payload.is_empty() => Some(rtp),
+            _ => None,
+        })
+        .collect();
+    assert!(probes.len() >= 20, "a cluster of probes: {}", probes.len());
+    for probe in &probes {
+        let wire = probe.marshal().unwrap();
+        let header_len = probe.header.marshal_size();
+        assert_eq!(wire[0] & 0x20, 0x20, "the P bit is set: {:02x}", wire[0]);
+        assert!(wire.len() > header_len, "padding follows the header");
+        let count = usize::from(wire[wire.len() - 1]);
+        assert_eq!(
+            wire.len() - header_len,
+            count,
+            "the last octet counts every octet after the header, itself included"
+        );
+        let mut buf = &wire[..];
+        let parsed = rtp::Packet::unmarshal(&mut buf).unwrap();
+        assert!(parsed.header.padding);
+        assert!(parsed.payload.is_empty(), "the padding is not payload");
+        assert_eq!(parsed.header.ssrc, RTX_SSRC);
+        assert_eq!(parsed.header.payload_type, 97);
+    }
+}
