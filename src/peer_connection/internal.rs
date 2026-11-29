@@ -424,7 +424,10 @@ impl RTCPeerConnection {
             interceptor_handler_context: InterceptorHandlerContext::default()
                 .with_source_departure_ending_tracks(setting_engine.source_departure_ends_track)
                 .with_rtp_timeout_muting(setting_engine.rtp_timeout_mutes_track)
-                .with_wall_clock(setting_engine.wall_clock),
+                .with_wall_clock(setting_engine.wall_clock)
+                .with_sdes_header_extensions_on_every_packet(
+                    setting_engine.sdes_header_extensions_on_every_packet,
+                ),
             endpoint_handler_context: EndpointHandlerContext::default(),
             media_read_outs: VecDeque::new(),
             data_read_outs: VecDeque::new(),

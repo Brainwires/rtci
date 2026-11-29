@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **MID, RtpStreamId and RepairedRtpStreamId stop once the peer has reported on the stream**
+  (`conf/rtp-12-sdes-extension-send-policy`; RFC 7941 sections 4.2.3, 4.2.4.1 and 4.2.4.3, RFC
+  9143 section 15; audit rows RFC7941-4.2.3-1, -4.2.4-1 and -4.2.4-2, now `tested`). Every RTP
+  packet carried the SDES header extensions when they were negotiated. Now each SSRC's packets
+  carry them until the peer's SR or RR reports an extended highest sequence number at or past
+  the first packet with their current values; after that they leave the packets of that SSRC
+  (an extension block left empty goes too). A new SSRC (a new stream, an RTX stream, an SSRC a
+  collision or a clock rate change moved to) and a changed value start over. With RTCP from the
+  peer this saves the elements' bytes (4 to 8 octets a packet with a short MID and RID) after
+  the first report, about a second in. libwebrtc does the same (`always_send_mid_and_rid` off by
+  default; it stops at the first report naming the SSRC), and Chromium, Firefox and WebKit keep
+  the SSRC they bound once the elements stop. Setting for the old form:
+  `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet(true)` (for a middlebox
+  that needs them on every packet).
+
+### Added
+
+- `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet` (rtp-12, above).
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x

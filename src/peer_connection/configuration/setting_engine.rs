@@ -604,6 +604,8 @@ pub struct SettingEngine {
     /// Whether `write_rtp` sends header extension elements whose id is not negotiated; see
     /// [`SettingEngineBuilder::with_unnegotiated_header_extensions`].
     pub(crate) unnegotiated_header_extensions: bool,
+    /// [`SettingEngineBuilder::with_sdes_header_extensions_on_every_packet`].
+    pub(crate) sdes_header_extensions_on_every_packet: bool,
     /// [`SettingEngineBuilder::with_ssrc_per_clock_rate`]: a codec of another clock rate moves
     /// the stream to a new SSRC (RFC 7160 section 4.1). Off by default: one SSRC across clock
     /// rates, which every browser receiver follows.
@@ -790,6 +792,7 @@ impl SettingEngine {
             video_receive_limits: Default::default(),
             codec_video_receive_limits: Default::default(),
             unnegotiated_header_extensions: Default::default(),
+            sdes_header_extensions_on_every_packet: Default::default(),
             ssrc_per_clock_rate: Default::default(),
             // Train 11's fields, at the value the derive gave them.
             msid_appdata_change_renews_track: Default::default(),
@@ -3830,6 +3833,24 @@ impl SettingEngineBuilder {
     /// them through.
     pub fn with_unnegotiated_header_extensions(mut self, pass_through: bool) -> Self {
         self.0.unnegotiated_header_extensions = pass_through;
+        self
+    }
+
+    /// Keeps the SDES header extensions (MID, RtpStreamId, RepairedRtpStreamId) on every RTP
+    /// packet a sender and its repair flow send. The default is `false`.
+    ///
+    /// RFC 7941 section 4.2.3: "The general recommendation is to only send header extensions
+    /// when needed", until feedback ("The normal RTCP report blocks") shows they reached the
+    /// receiver; RFC 9143 section 15: the MID goes "in some RTP packets at the start of the
+    /// session and whenever the SSRC changes". By default each SSRC's packets carry the
+    /// elements until the peer's SR or RR reports a sequence number at or past the first
+    /// packet that carried their current values, then go without them; a new SSRC, or new
+    /// values, starts over. That is when libwebrtc stops too (or later: it stops at the first
+    /// report naming the SSRC), and browsers keep the SSRC they bound. `true` keeps them on
+    /// every packet, libwebrtc's `always_send_mid_and_rid`: for a receiver (a middlebox) that
+    /// needs them on each packet.
+    pub fn with_sdes_header_extensions_on_every_packet(mut self, every: bool) -> Self {
+        self.0.sdes_header_extensions_on_every_packet = every;
         self
     }
 

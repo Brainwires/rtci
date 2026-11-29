@@ -129,6 +129,9 @@ pub(crate) struct InterceptorHandlerContext {
     /// them (RFC 5764 section 4.1). Kept while the transport lives, so that a new association
     /// on it (re-keying) does not end the RTP session.
     pub(crate) srtp_keyed: HashSet<usize>,
+    /// When the SDES header extensions stop going out on each SSRC (RFC 7941 sections 4.2.3
+    /// and 4.2.4): [`super::sdes_send_policy`].
+    sdes_send_policy: super::sdes_send_policy::SdesSendPolicy,
     /// The transceiver whose receiver bound a stream for the packet being read
     /// (`InterceptorHandler::ensure_remote_stream_bound`).
     newly_bound: Option<usize>,
@@ -162,6 +165,12 @@ impl InterceptorHandlerContext {
     /// `SettingEngineBuilder::with_rtp_timeout_mutes_track`.
     pub(crate) fn with_rtp_timeout_muting(mut self, mutes: bool) -> Self {
         self.rtp_timeout_mutes_track = mutes;
+        self
+    }
+
+    /// `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet`.
+    pub(crate) fn with_sdes_header_extensions_on_every_packet(mut self, every: bool) -> Self {
+        self.sdes_send_policy = super::sdes_send_policy::SdesSendPolicy::new(every);
         self
     }
 
@@ -211,6 +220,7 @@ impl Default for InterceptorHandlerContext {
             fec_session_transports: Default::default(),
             fec_session_remote_streams: Default::default(),
             srtp_keyed: Default::default(),
+            sdes_send_policy: Default::default(),
             newly_bound: None,
             source_departure_ends_track: false,
             rtp_timeout_mutes_track: false,
@@ -2350,6 +2360,31 @@ impl<'a> InterceptorHandler<'a> {
         })
     }
 
+    /// RFC 7941 sections 4.2.3 and 4.2.4: an outgoing packet's SDES elements are taken out
+    /// once its SSRC's receiver acknowledged their values ([`super::sdes_send_policy`]). The
+    /// ids are the negotiated ones (one map for the connection: RFC 9143 section 7 gives an
+    /// extension one id across a BUNDLE group). An id that names another extension on some
+    /// section reads as values that change, which only keeps the elements in.
+    fn apply_sdes_send_policy(&mut self, header: &mut rtp::Header) {
+        if !header.extension {
+            return;
+        }
+        let id = |uri: &str| -> u8 {
+            self.media_engine
+                .negotiated_header_extensions
+                .iter()
+                .find(|(_, extension)| extension.uri == uri)
+                .and_then(|(id, _)| u8::try_from(*id).ok())
+                .unwrap_or(0)
+        };
+        let ids = super::sdes_send_policy::SdesExtensionIds {
+            mid: id(::sdp::extmap::SDES_MID_URI),
+            rid: id(::sdp::extmap::SDES_RTP_STREAM_ID_URI),
+            rrid: id(::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI),
+        };
+        self.ctx.sdes_send_policy.on_send(header, ids);
+    }
+
     fn get_rtp_header_extension_ids(
         &self,
         rtp_header: &rtp::Header,
@@ -2549,6 +2584,7 @@ impl<'a>
                     self.process_read_rtcp_for_stats(rtcp_packets, msg.now);
                     self.process_sdes_mids(rtcp_packets);
                     self.process_goodbyes(msg.now, rtcp_packets);
+                    self.ctx.sdes_send_policy.on_rtcp(rtcp_packets);
                 }
                 _ => {}
             }
@@ -2730,6 +2766,9 @@ impl<'a>
                     continue;
                 }
                 self.add_sdes_cname(&mut packet);
+                if let Packet::Rtp(rtp_packet) = &mut packet.message.packet {
+                    self.apply_sdes_send_policy(&mut rtp_packet.header);
+                }
                 // Process outgoing packets for stats
                 match &packet.message.packet {
                     Packet::Rtcp(rtcp_packets) => {
@@ -2846,6 +2885,10 @@ mod interceptor_rtx_test;
 #[cfg(test)]
 #[path = "interceptor_sdes_test.rs"]
 mod interceptor_sdes_test;
+
+#[cfg(test)]
+#[path = "interceptor_sdes_send_test.rs"]
+mod interceptor_sdes_send_test;
 
 #[cfg(test)]
 #[path = "interceptor_goodbye_test.rs"]

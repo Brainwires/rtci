@@ -1487,6 +1487,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "off: only negotiated ids are sent (RFC 8285 4.1.2), as libwebrtc",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_sdes_header_extensions_on_every_packet",
+        class: NotGovernedClass::Same,
+        note: "off: MID / RID until the peer's report acknowledges them (RFC 7941 4.2.3, 4.2.4), as libwebrtc (always_send_mid_and_rid false, modules/rtp_rtcp/source/rtp_sender.cc AttachMidAndRid @ a222406d; it stops at the first report naming the SSRC, the engine at one covering the first packet with the current values)",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_unnegotiated_rtcp_feedback",
         class: NotGovernedClass::Same,
         note: "off: only negotiated feedback (RFC 4585 4.2), as libwebrtc",
