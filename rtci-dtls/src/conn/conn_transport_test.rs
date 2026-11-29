@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const ALERT_FATAL: u8 = 2;
 const ALERT_UNEXPECTED_MESSAGE: u8 = 10;
 const ALERT_HANDSHAKE_FAILURE: u8 = 40;
+const ALERT_DECODE_ERROR: u8 = 50;
 
 fn completed_pair(client_builder: ConfigBuilder, server_builder: ConfigBuilder) -> Exchange {
     let exchange = Exchange::run(client(client_builder), server(server_builder));
@@ -482,6 +483,58 @@ fn a_protected_handshake_message_other_than_finished_is_an_unexpected_message() 
     );
 }
 
+/// RFC 6347 4.2.7, RFC 5246 7.2.2: protected handshake fragments that do not decode are the
+/// peer's error: decode_error, where the same bytes in the clear, which anyone can send, are
+/// dropped [RFC 6347 4.1.2.7].
+#[test]
+fn protected_handshake_fragments_that_do_not_decode_are_a_decode_error() {
+    let now = Instant::now();
+    let mut client = client(builder());
+    let mut server = server(builder());
+    client.handshake(now).unwrap();
+
+    // A handshake header cut off after five of its twelve bytes.
+    let truncated = [20, 0, 0, 12, 0];
+    let mut server_result = Ok(());
+    let mut answered = vec![];
+    let mut plaintext_dropped = false;
+    'handshake: for _ in 0..16 {
+        for datagram in drain(&mut client) {
+            let records = unpack_datagram(&datagram).unwrap();
+            let is_last_flight = records.iter().any(|record| record[0] == 20);
+            if !is_last_flight {
+                feed(&mut server, now, &datagram).unwrap();
+                continue;
+            }
+            // The client's last flight up to ChangeCipherSpec, then the truncated header
+            // twice: in the clear, and in place of the Finished, protected with its keys.
+            for record in records.iter().filter(|record| record[3..5] == [0, 0]) {
+                feed(&mut server, now, record).unwrap();
+            }
+            let mut plaintext = vec![22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 200, 0, 5];
+            plaintext.extend_from_slice(&truncated);
+            feed(&mut server, now, &plaintext).unwrap();
+            plaintext_dropped = !server.is_failed() && server.fatal_alert_sent.is_none();
+            client.state.local_sequence_number[1] = 0;
+            let protected = protected_record(&mut client, ContentType::Handshake, &truncated);
+            server_result = feed(&mut server, now, &protected);
+            answered = drain(&mut server);
+            break 'handshake;
+        }
+        for datagram in drain(&mut server) {
+            feed(&mut client, now, &datagram).unwrap();
+        }
+    }
+
+    assert!(plaintext_dropped, "the plaintext copy is dropped");
+    assert_eq!(server_result, Err(Error::ErrAlertFatalOrClose));
+    assert!(server.is_failed());
+    assert_eq!(
+        plaintext_alerts(&answered),
+        vec![(ALERT_FATAL, ALERT_DECODE_ERROR)]
+    );
+}
+
 /// In epoch 0 anyone can send a handshake message, so one that is out of place (here a
 /// Finished in the clear, under the sequence number of the server's next message) is dropped
 /// without an alert and without taking the genuine message's place.
@@ -748,6 +801,83 @@ fn a_renegotiation_request_is_refused_with_a_no_renegotiation_warning() {
     assert_eq!(
         server.incoming_application_data().as_deref(),
         Some(&b"still here"[..])
+    );
+}
+
+/// RFC 6347 4.2.7, RFC 5246 7.2.2: after the handshake, an authenticated handshake record
+/// that is neither the peer's last flight again nor a request to renegotiate is the peer's
+/// error: a new message is an unexpected_message. Part of the peer's Finished again (a
+/// retransmission cut differently) is still dropped without an answer.
+#[test]
+fn a_new_protected_handshake_message_after_the_handshake_is_an_unexpected_message() {
+    let Exchange {
+        mut client,
+        mut server,
+        ..
+    } = completed_pair(builder(), builder());
+    let finished_sequence = (client.state.handshake_send_sequence - 1) as u16;
+    assert_eq!(
+        server.fragment_buffer.next_message_sequence(),
+        finished_sequence + 1,
+        "the server has taken the client's Finished"
+    );
+
+    // The first half of a Finished under the client's Finished sequence number.
+    let mut first_half = vec![20, 0, 0, 12];
+    first_half.extend_from_slice(&finished_sequence.to_be_bytes());
+    first_half.extend_from_slice(&[0, 0, 0, 0, 0, 6]);
+    first_half.extend_from_slice(&[0x5a; 6]);
+    let repeat = protected_record(&mut client, ContentType::Handshake, &first_half);
+    server.read(&repeat).unwrap();
+    assert!(!server.is_failed());
+    assert!(drain(&mut server).is_empty(), "no alert, no answer");
+
+    // A ClientKeyExchange under the next sequence number.
+    let mut message = vec![16, 0, 0, 1];
+    message.extend_from_slice(&(finished_sequence + 1).to_be_bytes());
+    message.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0]);
+    let new_message = protected_record(&mut client, ContentType::Handshake, &message);
+    assert_eq!(server.read(&new_message), Err(Error::ErrAlertFatalOrClose));
+    assert!(server.is_failed());
+    assert_eq!(
+        server.fatal_alert_sent.map(|(alert, _)| alert),
+        Some(Alert {
+            alert_level: AlertLevel::Fatal,
+            alert_description: AlertDescription::UnexpectedMessage,
+        })
+    );
+    // The alert is protected: the client reads it and fails too.
+    let alert = drain(&mut server);
+    assert_eq!(
+        protected_alerts(&alert, &mut client),
+        vec![(ALERT_FATAL, ALERT_UNEXPECTED_MESSAGE)]
+    );
+}
+
+/// RFC 6347 4.2.7, RFC 5246 7.2.2: after the handshake, an authenticated handshake record
+/// whose fragments do not decode is a decode_error.
+#[test]
+fn protected_handshake_fragments_that_do_not_decode_after_the_handshake_are_a_decode_error() {
+    let Exchange {
+        mut client,
+        mut server,
+        ..
+    } = completed_pair(builder(), builder());
+
+    // A handshake header that announces more fragment bytes than the record holds.
+    let record = protected_record(
+        &mut server,
+        ContentType::Handshake,
+        &[20, 0, 0, 12, 0, 9, 0, 0, 0, 0, 0, 12, 1, 2, 3],
+    );
+    assert_eq!(client.read(&record), Err(Error::ErrAlertFatalOrClose));
+    assert!(client.is_failed());
+    assert_eq!(
+        client.fatal_alert_sent.map(|(alert, _)| alert),
+        Some(Alert {
+            alert_level: AlertLevel::Fatal,
+            alert_description: AlertDescription::DecodeError,
+        })
     );
 }
 

@@ -1969,13 +1969,56 @@ impl DTLSConn {
                     None,
                 );
             }
+            if h.epoch != 0 {
+                // Any other authenticated handshake record is the peer's doing (RFC 6347
+                // 4.2.7: a peer that keeps sending bad messages is given up on). Fragments of
+                // messages already received (part of its last flight again, however it is cut)
+                // are a retransmission and dropped; a new message has no place after the
+                // handshake: unexpected_message, and fragments that do not decode:
+                // decode_error (RFC 5246 7.2.2). DTLS 1.3 answers the same way.
+                let next = self.fragment_buffer.next_message_sequence();
+                return match handshake_fragment_sequences(&pkt[RECORD_LAYER_HEADER_SIZE..]) {
+                    Ok(sequences) if sequences.iter().all(|sequence| *sequence < next) => {
+                        (false, None, None)
+                    }
+                    Ok(_) => (
+                        false,
+                        Some(Alert {
+                            alert_level: AlertLevel::Fatal,
+                            alert_description: AlertDescription::UnexpectedMessage,
+                        }),
+                        Some(Error::ErrUnhandledContextType),
+                    ),
+                    Err(err) => (
+                        false,
+                        Some(Alert {
+                            alert_level: AlertLevel::Fatal,
+                            alert_description: AlertDescription::DecodeError,
+                        }),
+                        Some(err),
+                    ),
+                };
+            }
             return (false, None, None);
         }
 
         let is_handshake = match self.fragment_buffer.push(&pkt) {
             Ok(is_handshake) => is_handshake,
+            // Authenticated, handshake fragments that do not decode are the peer's error:
+            // decode_error (RFC 5246 7.2.2), as DTLS 1.3 answers. A full buffer is a bound of
+            // this side's, not something the peer did wrong, and stays a discard.
+            Err(err) if h.epoch != 0 && !matches!(err, Error::ErrFragmentBufferOverflow { .. }) => {
+                return (
+                    false,
+                    Some(Alert {
+                        alert_level: AlertLevel::Fatal,
+                        alert_description: AlertDescription::DecodeError,
+                    }),
+                    Some(err),
+                );
+            }
             Err(err) => {
-                // Decode error must be silently discarded
+                // Unauthenticated, a decode error must be silently discarded
                 // [RFC6347 Section-4.1.2.7]
                 debug!(
                     "{}: defragment failed: {}",
@@ -2052,7 +2095,20 @@ impl DTLSConn {
                             srv_cli_str(self.is_client),
                             err
                         );
-                        // A message that does not parse is forged or corrupt. Its sequence number
+                        // Authenticated, it is the peer's: decode_error (RFC 5246 7.2.2). Not
+                        // reached today: the only message taken protected is a Finished, whose
+                        // body is whatever bytes it holds.
+                        if epoch != 0 {
+                            return (
+                                true,
+                                Some(Alert {
+                                    alert_level: AlertLevel::Fatal,
+                                    alert_description: AlertDescription::DecodeError,
+                                }),
+                                Some(err),
+                            );
+                        }
+                        // In epoch 0 a message that does not parse is forged or corrupt. Its sequence number
                         // is handed out again, so the genuine message, when the peer retransmits
                         // it, is still taken instead of being dropped as already seen.
                         self.fragment_buffer.unpop();
@@ -2307,6 +2363,21 @@ fn split_bytes(bytes: &[u8], split_len: usize) -> Vec<Vec<u8>> {
     }
 
     splits
+}
+
+/// The message sequence numbers of the handshake fragments a record carries, one or more, each
+/// a header and its `fragment_length` bytes (RFC 6347 4.2.3); the error when they do not decode.
+fn handshake_fragment_sequences(mut payload: &[u8]) -> Result<Vec<u16>> {
+    let mut sequences = vec![];
+    while !payload.is_empty() {
+        let header = HandshakeHeader::unmarshal(&mut payload)?;
+        let Some(rest) = payload.get(header.fragment_length as usize..) else {
+            return Err(Error::ErrBufferTooSmall);
+        };
+        payload = rest;
+        sequences.push(header.message_sequence);
+    }
+    Ok(sequences)
 }
 
 /// The real content type of a DTLSInnerPlaintext (RFC 9146 section 4: the content, its type,

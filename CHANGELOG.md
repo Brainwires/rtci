@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   draft-03 5.1: the `rate` "SHALL be larger than 1000 Hz"). A remote FlexFEC format is negotiated
   only at a registered rate, so none of 1000 Hz or less is offered or answered. The default codecs
   (90 kHz) are unchanged (`conf/audit-12-must-row-verdicts`).
+- DTLS 1.2: a bad handshake message in a record that authenticates ends the association with a
+  fatal alert, as it does under DTLS 1.3, where three kinds were dropped without one, so a peer
+  that kept sending them was never given up on (RFC 6347 4.2.7, RFC 5246 7.2.2): after the
+  handshake, a protected handshake message that is neither part of the peer's last flight again
+  nor a renegotiation request (`unexpected_message`); protected handshake fragments that do not
+  decode, during the handshake or after it (`decode_error`). A retransmitted flight, whole or
+  cut differently, is still dropped quietly, a renegotiation request still draws the
+  no_renegotiation warning, and unprotected records are still discarded (RFC 6347 4.1.2.7).
+  RFC6347-4.2.7-3 is `tested` (`conf/dtls-36-authenticated-bad-records`).
 
 ### Documentation
 
