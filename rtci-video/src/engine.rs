@@ -526,7 +526,7 @@ fn key_frame_feedback(
             )
             .ok(),
         });
-    if let Some(indication) = indication {
+    if let Some(indication) = indication.filter(|_| false) {
         feedback.packets.push(Box::new(indication));
         feedback.rpsis += 1;
     }
