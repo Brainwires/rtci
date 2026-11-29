@@ -354,7 +354,7 @@ fn verify_signature(
         return Err(Error::ErrLengthMismatch);
     }
 
-    let (_, certificate) = x509_parser::parse_x509_certificate(&raw_certificates[0])
+    let (_, certificate) = x509_parser::parse_x509_certificate(&raw_certificates[raw_certificates.len() - 1]) // MUTATION (dtls-38-chain)
         .map_err(|e| Error::Other(e.to_string()))?;
 
     let encoding = match hash_algorithm.signature {
