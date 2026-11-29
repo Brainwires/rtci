@@ -148,7 +148,9 @@ impl Rfc8888Builder {
     ///
     /// A report larger than the path MTU is fragmented or dropped, and feedback that does not
     /// arrive is worth nothing, so feedback that exceeds the budget is split into several
-    /// reports (RFC 8888 section 3.1).
+    /// reports (RFC 8888 section 3.1). The interval is cut short when the packets waiting fill
+    /// one report, so the report leaves whole instead (section 3.1: the interval "SHOULD be
+    /// chosen such that feedback packets ... fit within the path MTU").
     pub fn with_max_report_size(mut self, max_report_size: usize) -> Self {
         self.max_report_size = max_report_size;
         self
@@ -333,6 +335,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
                 if frame_ended {
                     self.next_timeout = Some(msg.now + self.cadence.interval(msg.now));
                     self.build_reports(msg.now);
+                } else if !self.cadence.is_off()
+                    && self.recorder.fills_a_report(self.max_report_size)
+                {
+                    // RFC 8888 section 3.1: the reporting interval SHOULD keep a report inside
+                    // the path MTU. Once what waits fills one, the report is due now rather
+                    // than at the interval, where it would have to be split; the interval
+                    // starts again when it is sent.
+                    self.next_timeout = Some(msg.now);
                 }
             }
         }

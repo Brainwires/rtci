@@ -731,3 +731,49 @@ fn a_retransmission_is_reported_under_the_rtx_ssrc_and_sequence_number() {
         "11 stays lost on the media stream; the RTX stream's 900 arrived"
     );
 }
+
+/// RFC 8888 section 3.1: "The RTCP reporting interval SHOULD be chosen such that feedback
+/// packets are sent often enough that they are small enough to fit within the path MTU." A
+/// burst of 2000 packets of one stream, one every 10 us (100 ms interval, 1200-octet reports:
+/// one holds 590 packets), is reported each time a report fills, at the arrival that fills it,
+/// whole, and the rest at the interval after the last of those; not as four reports split at
+/// the interval. Every packet is reported once.
+#[test]
+fn a_report_is_sent_early_when_waiting_would_exceed_the_path_mtu() {
+    let mut harness = Harness::new();
+    harness.bind(SSRC);
+    let mut sent: Vec<(Duration, usize, usize)> = Vec::new();
+    let drain = |harness: &mut Harness, at: Duration, sent: &mut Vec<(Duration, usize, usize)>| {
+        for report in harness.drain_reports() {
+            sent.push((
+                at,
+                report.report_blocks[0].metric_blocks.len(),
+                report.marshal_size(),
+            ));
+        }
+    };
+    for n in 0..2000u16 {
+        let at = Duration::from_micros(10 * u64::from(n));
+        harness.arrive(at, SSRC, n);
+        if harness.next_timeout().is_some_and(|due| due <= at) {
+            harness.tick(at);
+            drain(&mut harness, at, &mut sent);
+        }
+    }
+    let due = harness.next_timeout().expect("armed");
+    harness.tick(due);
+    drain(&mut harness, due, &mut sent);
+
+    // Precondition: a report of 590 packets is exactly the 1200-octet budget (12 + 8 + 2 * 590).
+    let us = Duration::from_micros;
+    assert_eq!(
+        vec![
+            (us(5_890), 590, 1200),
+            (us(11_790), 590, 1200),
+            (us(17_690), 590, 1200),
+            (us(117_690), 230, 480),
+        ],
+        sent,
+        "(sent at, packets, octets): each report leaves when it is full, none split"
+    );
+}
