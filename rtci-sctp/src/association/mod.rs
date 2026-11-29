@@ -4570,7 +4570,6 @@ impl Association {
             // nothing the peer sends comes after it in its packet. DATA bundled after it (ETSI
             // TS 102 369 bdc-v-7-8) was taken and answered with a SACK and a new SHUTDOWN
             // before the SHUTDOWN COMPLETE: two control packets for one (12.4).
-            self.discard_rest_of_packet = true;
 
             self.awake_write_loop();
         }
