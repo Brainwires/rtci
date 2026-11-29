@@ -60,17 +60,13 @@ impl CcFeedbackRecorder {
     /// Whether the next report of at most `max_size` bytes is full: a stream has as many
     /// packets waiting as its share of that report holds, so one more would have to go in a
     /// second feedback packet (RFC 8888 section 3.1).
-    ///
-    /// Packets that arrived count, not the sequence numbers they span: a peer that jumps its
-    /// sequence numbers would otherwise fill a report with every packet and force one report
-    /// per packet it sends.
     pub(crate) fn fills_a_report(&self, max_size: usize) -> bool {
         let share = per_stream_share(max_size, self.streams.len());
         share > 0
             && self
                 .streams
                 .values()
-                .any(|stream| stream.arrivals_waiting() >= share as u64)
+                .any(|stream| stream.pending() >= share as u64)
     }
 
     /// Build one feedback report for what has not been reported yet, within `max_size` bytes.
