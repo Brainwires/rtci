@@ -62,7 +62,10 @@ fn an_init_ack_too_small_for_its_fields_is_discarded_in_cookie_wait() {
 
 /// dm-o-4-7-2: a SHUTDOWN ACK in ESTABLISHED. RFC 9260 acts on one in SHUTDOWN-SENT and
 /// SHUTDOWN-ACK-SENT (9.2) and in COOKIE-WAIT / COOKIE-ECHOED (8.5.1 E); in ESTABLISHED it is
-/// silently discarded: nothing is answered, and the association carries on.
+/// silently discarded: nothing is answered, and the association carries on. Nothing of it is
+/// kept either: when this side shuts down later (as the purpose's script does), it sends its
+/// SHUTDOWN and waits for the SHUTDOWN ACK that answers it, instead of completing at once on
+/// the stray one.
 #[test]
 fn a_shutdown_ack_in_established_is_discarded() {
     let mut link = connected_link(361);
@@ -81,6 +84,33 @@ fn a_shutdown_ack_in_established_is_discarded() {
     let raw = packet_to(a, &[data_chunk(tsn, 1, 0, b"after")]);
     inject(a, now + Duration::from_secs(1), raw);
     assert_eq!(vec![Bytes::from_static(b"after")], read_all(a, 1));
+
+    let later = now + Duration::from_secs(1);
+    a.shutdown().unwrap();
+    let sent = sent_datagrams(a, later);
+    assert_eq!(
+        1,
+        chunks_of_type(&sent, CT_SHUTDOWN.0).len(),
+        "the SHUTDOWN"
+    );
+    assert!(
+        chunks_of_type(&sent, CT_SHUTDOWN_COMPLETE.0).is_empty(),
+        "no SHUTDOWN COMPLETE before the peer's SHUTDOWN ACK: {sent:?}"
+    );
+    assert_eq!(AssociationState::ShutdownSent, a.state());
+    assert!(
+        !a.is_ended(),
+        "the stray SHUTDOWN ACK ended the shutdown early"
+    );
+
+    let raw = packet_to(a, &[raw_chunk(CT_SHUTDOWN_ACK.0, 0, &[])]);
+    inject(a, later, raw);
+    assert_eq!(
+        1,
+        chunks_of_type(&sent_datagrams(a, later), CT_SHUTDOWN_COMPLETE.0).len(),
+        "the genuine SHUTDOWN ACK completes it"
+    );
+    assert!(a.is_ended());
 }
 
 /// The server of a connected link after the client's SHUTDOWN: in SHUTDOWN-ACK-SENT, its
