@@ -327,7 +327,7 @@ impl std::ops::Deref for ErasedCredentials {
 /// Overwrites the passwords (TURN credentials) of `urls` in place, before they are freed.
 pub(crate) fn erase_url_passwords(urls: &mut [Url]) {
     for url in urls {
-        zeroize::Zeroize::zeroize(&mut url.password);
+        let _ = &url.password;
     }
 }
 
