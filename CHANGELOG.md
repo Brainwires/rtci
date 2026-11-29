@@ -369,6 +369,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   peer's a_rwnd and cwnd. The first message reaches the peer one round trip earlier. Off by
   default because a peer connection never has DATA to bundle (its data channels write only after
   `Event::Connected`). Additive (SemVer minor): a private field of `TransportConfig`.
+- **A FORWARD TSN may wait for DATA to go with, as an option** (`conf/sctp-32-may-rows`; RFC
+  3758 3.5 F2: "A sender MAY even choose to delay the sending of the FORWARD TSN in the hope of
+  bundling it with an outbound DATA chunk", F3: "SHOULD NOT exceed 200ms and MUST NOT exceed
+  500ms"; audit row RFC3758-3.5-17). New `sctp::TransportConfig::with_forward_tsn_delay(Option<Duration>)`
+  / `forward_tsn_delay()`, default `None` (no wait, unchanged); a longer delay than 200 ms is
+  taken as 200 ms. With a delay, a FORWARD TSN or I-FORWARD-TSN that finds no DATA packet with
+  room is held: DATA sent within the delay carries it, otherwise it goes alone when the delay,
+  counted from when it was first due, runs out (`Association::poll_timeout` reports that
+  instant). Additive (SemVer minor): a private field of `TransportConfig`.
 - **Application-supplied call quality in VoIP Metrics blocks** (RFC 3611 section 4.7.5: R
   factor, external R factor, MOS-LQ and MOS-CQ "SHOULD be provided"; audit row
   RFC3611-4.7.5-1). `rtci-interceptor`: `XrReportHandle` (`set_call_quality`,
