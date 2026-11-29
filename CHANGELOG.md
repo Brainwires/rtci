@@ -369,6 +369,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`RTCCertificate::from_key_pair` no longer frees a plain copy of the private key**
+  (`conf/must-4-key-erasure-scope`): the PKCS#8 bytes it takes from the `rcgen::KeyPair` to
+  import the key are held in `Zeroizing` and overwritten before they are freed. (rcgen's own copy
+  inside the `KeyPair` is rcgen's, freed unerased when the pair is dropped: docs/key-erasure.md.)
 - **`SessionDescription::marshal_bytes` writes a description in the character set it names**
   (`conf/fuzz-3-corpora-oracles-regressions`; RFC 8866 section 6.10; audit rows RFC8866-6.10-1,
   6.10-2). `unmarshal` decodes the bytes it reads by `a=charset` (ISO-8859-1, US-ASCII, an
@@ -459,15 +463,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
-- **Key residue measured on Windows and on the providers' portable code paths; RFC 7714 13.1
-  split by who holds the memory** (`conf/must-4-key-erasure-scope`). The stack measurements of
+- **Key residue measured on Windows and on the providers' portable code paths; key erasure
+  inside the providers established from their source and, for AWS-LC, observed**
+  (`conf/must-4-key-erasure-scope`). The stack measurements of
   `rtci-srtp` and `rtci-dtls` run on Windows (`owned_stack_windows`: a thread's reserved stack
   whose area the test fills and reads while the thread is parked) and, in the new CI job
   `key_residue_portable`, under qemu-user CPUs without AES / CLMUL / SHA (`Nehalem`) and without
   SSSE3 / AVX (`qemu64`), with the depth probe and the heap tests; `rtci-crypto/tests/portable_paths.rs`
-  checks the emulated CPU first. Audit: RFC7714-13.1-3 (memory the engine owns and the stack of
-  its calls) `partial` -> `tested`; new RFC7714-13.1-3r (registers, signal frames, a provider's
-  own C allocations) `partial`, class E. No code change.
+  checks the emulated CPU first. Every key-holding object inside the providers is shown to be
+  overwritten before release (docs/key-erasure.md, "Inside the providers": AWS-LC's
+  `OPENSSL_free` cleanses every allocation, observed by the new
+  `rtci-crypto/tests/aws_lc_heap_erasure.rs` through AWS-LC's weak `sdallocx`; aws-lc-rs,
+  RustCrypto and vendored OpenSSL by their source; ring's key types through the engine's
+  `ErasedOnDrop`). `scripts/check-provider-versions.py` (CI) fails when a provider resolves to a
+  version the evidence does not cite; RULES.md records the owner's rulings of 2026-11-29
+  ("Key erasure inside a dependency"). Audit: RFC7714-13.1-3 `partial` -> `tested`; 0 open MUST
+  rows. Found outside RFC 7714 and reported: ring's RSA key pair frees its private limbs
+  unerased (a fork, `rtci-ring`, is prepared), an application's `rcgen::KeyPair`, rustls's
+  TURN-over-TLS record keys.
 - **Feedback edge tests and wraparound soaks** (`conf/wrap-1-feedback-edges-and-wrap-soaks`,
   test audit packages 9 and 12). TWCC builder and codec: the longest and shortest runs, one- to
   two-bit vector splits, 250 us aliasing, the delta limits, messages across the sequence wrap,

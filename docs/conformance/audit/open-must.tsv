@@ -40,7 +40,6 @@ RFC6679-7.1-3	C	S	sdp	Offer `a=rtcp-xr:ecn-sum` with ECN
 RFC6679-7.1-4	C	S	sdp	Offer `nack ecn` where ECN is offered
 RFC7164-5-1	E	S	media (running)	The clock is the application's (sans-I/O) and Unix time hides leap seconds; proposed n/a, or a leap-second input the application feeds
 RFC7496-3-1	F	S	sctp	RFC 3758's MUST rows are all tested (rfc3758.md: 39 tested, 4 n/a); cite them
-RFC7714-13.1-3r	E	M	dtls-srtp / crypto	must-4: the part of RFC 7714 13.1's "All keys MUST be properly erased" the engine cannot reach (CPU registers, signal frames, a provider's own C allocations); the engine-owned part is RFC7714-13.1-3, tested. Never testable from the engine; not `n/a` (the default provider is the engine's own, not the application's job). Changes with a provider interface that guarantees its own erasure, or an owner ruling
 RFC7742-5-2	F	S	payload	`tests/jsep_sweep_rfc9429.rs::an_offer_has_the_mandatory_audio_and_video_formats` (VP8, H.264 42e0xx); mutation-check and cite
 RFC7742-6.2-6	C	S	payload	Give an application-registered H.264 format without fmtp a `profile-level-id`
 RFC7742-6.2-7	C	S	sdp	Compare the level; take the RFC 6184 defaults (`42000A`, mode 0) when absent (codec matching is JSEP's)

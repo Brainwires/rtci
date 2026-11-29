@@ -505,14 +505,42 @@ part of the residue in one environment and none in another:
 `unmarshal_binary` reads it from bytes the caller holds: protecting and erasing those bytes is
 the application's responsibility. The format is unchanged.
 
-## The audit row, split by who holds the memory (must-4)
+## Inside the providers (must-4)
+
+Owner ruling, 2026-11-29 (`docs/conformance/audit/RULES.md`, "Key erasure inside a dependency"):
+memory inside a provider is covered when the provider overwrites it before releasing it, at the
+version the workspace resolves. Versions cited (checked by `scripts/check-provider-versions.py`):
+`ring` 0.17.14, `aws-lc-sys` 0.47.0, `aws-lc-rs` 1.19.0, `aes` 0.8.4, `ctr` 0.9.2, `ccm` 0.5.0,
+`hmac` 0.13.0, `sha1` 0.11.0, `openssl-sys` 0.9.118, `openssl-src` 300.6.1+3.6.3. Classes:
+observed (a test sees the memory when it is released), from source.
+
+| Object | Provider | Where it lives | Erased before release | Citation | Class |
+|---|---|---|---|---|---|
+| Every AWS-LC allocation (`EVP_AEAD_CTX` of AES-GCM / ChaCha20-Poly1305 record keys, `EVP_PKEY` / `EC_KEY` of ECDH private scalars and signing keys, ML-KEM state, all else) | AWS-LC | AWS-LC's C heap (`OPENSSL_malloc`; aws-lc-rs `aead/aead_ctx.rs:246` allocates the AEAD context so) | yes | `aws-lc/crypto/mem.c:195` `OPENSSL_cleanse(ptr, size + OPENSSL_MALLOC_PREFIX);` in `OPENSSL_free`, before `free` / `sdallocx`; `ec_key.c:110` `ec_wrapped_scalar_free(r->priv_key)` | observed: `rtci-crypto/tests/aws_lc_heap_erasure.rs` (every block AWS-LC releases is zero; Linux) |
+| HMAC contexts (SRTP HMAC-SHA1, PRF, HKDF, cookie MACs) | aws-lc-rs | `LcHmacCtx(HMAC_CTX)` inline in aws-lc-rs's `hmac::Key` (`src/hmac.rs:176`), in our boxed `AwsLcRsHmac` | yes | `src/hmac.rs:202` `HMAC_CTX_cleanup` in `Drop`; `aws-lc/crypto/fipsmodule/hmac/hmac.c:285` `OPENSSL_cleanse(ctx, sizeof(HMAC_CTX));` | observed: `key_schedule_erasure.rs::aws_lc_leaves_no_key_in_freed_rust_memory`, `dtls_secret_erasure.rs` |
+| DTLS 1.3 record-number keys (AES, ChaCha20) | aws-lc-rs | `SymmetricCipherKey` / `ChaCha20Key` inline in `HeaderProtectionKey` | yes | `src/cipher/key.rs:57` `Drop`: `enc_bytes.zeroize()`, `dec_bytes.zeroize()`; `src/cipher/chacha.rs:24` `self.0.zeroize()` | observed: `dtls_secret_erasure.rs` (DTLS 1.3) |
+| AEAD keys (`LessSafeKey`), record-number keys (`HeaderProtectionKey`), HMAC keys (`hmac::Key`), ECDH private keys (`EphemeralPrivateKey`), Ed25519 and ECDSA key pairs | ring | inline in ring's types; ring implements no erasing `Drop` (its only `impl Drop` is in `src/testutil.rs`) | yes, by the engine | `rtci-crypto/src/providers/ring.rs` `ErasedOnDrop`: the value dropped in place, then its whole slot overwritten with volatile writes before the box is freed | observed: `ring_key_object_erasure.rs::ring_key_objects_are_erased_when_dropped`, `ring_ecdhe_private_key_and_shared_secret_are_erased`, `ring_signing_key_objects_are_erased_when_dropped` |
+| C allocations | ring | none: ring's C and assembly allocate nothing (no `malloc` in `crypto/`) | n/a | `crypto/` | from source |
+| RSA key pair (`RsaKeyPair`: primes, CRT exponents, `qInv`, private-operation intermediates) | ring | ring's Rust heap: `BoxedLimbs` (`src/arithmetic/bigint/boxed_limbs.rs:28` `limbs: Box<[Limb]>`), `PrivateExponent` (`private_exponent.rs:22`) | **no** (no `Drop`) | fix prepared: the `rtci-ring` fork (`Drop` for both, volatile zeroing; `tests/rsa_erasure_tests.rs`), to be published and consumed | gap until the fork is consumed; a DTLS certificate key, not an RFC 7714 key |
+| AES key schedules (AES-CM, AES-CBC, AES-CCM, SRTP key derivation) | RustCrypto `aes` | inline in our cipher objects | yes (`zeroize` feature, workspace `Cargo.toml`) | `aes-0.8.4/src/ni.rs:195`, `soft.rs:119` `zeroize::Zeroize::zeroize(...)`; `armv8.rs:127` `ZeroizeOnDrop` | observed: `key_schedule_erasure.rs`, `key_erasure.rs` |
+| CTR keystream state | RustCrypto `ctr` | inline | yes (`zeroize`) | `ctr-0.9.2/src/ctr_core.rs:148` `impl ZeroizeOnDrop for CtrCore` | observed: as above |
+| CCM | RustCrypto `ccm` | holds the block cipher only | yes, through `aes` | `ccm-0.5.0/src/lib.rs:98` `pub struct Ccm<C, M, N>` (the cipher `C`) | observed: `dtls_secret_erasure.rs` (AES-CCM) |
+| HMAC-SHA1 states (ring provider) | RustCrypto `hmac`, `sha1` | inline in our boxed `RustCryptoHmacSha1` | yes (`zeroize`) | `sha1-0.11.0/src/block_api.rs:95` `impl Drop for Sha1Core { ... self.h.zeroize(); ... }`; `hmac-0.13.0/Cargo.toml:44` `zeroize = ["digest/zeroize"]` | observed: `key_schedule_erasure.rs::with_ring_no_key_is_left_in_freed_rust_memory` |
+| AES-CTR context (rtci-srtp's `openssl` feature, vendored) | OpenSSL 3.6.3 | OpenSSL's C heap | yes | `crypto/evp/evp_enc.c:84` `EVP_CIPHER_CTX_reset(ctx); OPENSSL_free(ctx);`; `providers/implementations/ciphers/cipher_aes.c:27` `aes_freectx`: `OPENSSL_clear_free(ctx, sizeof(*ctx));` | from source; a system OpenSSL (the feature without `vendored-openssl`) has no version the workspace can cite and is not claimed |
+
+Key material outside RFC 7714 found on the way (reported, not part of RFC7714-13.1-3): the ring
+RSA key pair above; an application's `rcgen::KeyPair` passed to `RTCCertificate::from_key_pair`
+(rcgen keeps the PKCS#8 in a plain `Vec<u8>`, `serialized_der`, freed unerased when the engine
+drops it; the engine's own PKCS#8 copy is now `Zeroizing`); TURN-over-TLS record keys in rustls
+(on ring's `LessSafeKey`, inline in rustls's own structures).
+
+## The audit row (must-4)
 
 RFC 7714 section 13.1: "The secret master key and all keys derived from it MUST be kept secret.
-All keys MUST be properly erased when no longer needed." The audit judges that sentence in two
-rows. RFC7714-13.1-3, `tested`: every copy in memory the engine owns (every block of the Rust
-allocator, whoever allocated it) and every copy its calls, provider calls included, leave in the
-dead frames of the calling thread's stack, on every platform and provider path measured above.
-RFC7714-13.1-3r, `partial` (class E, never testable from the engine): CPU registers, signal
-frames, and a provider's own allocations outside the Rust allocator. It is not `n/a`: the clause
-binds the implementation, the default provider is the engine's own default feature (not the
-application's choice), and registers and signal frames belong to the process the engine runs in.
+All keys MUST be properly erased when no longer needed." RFC7714-13.1-3 is
+`tested`: every copy in memory the engine owns and every copy its calls leave on its stack (the
+measurements above), and every key-holding object inside the providers (the table above, each
+observed or from source). CPU registers and signal frames are not storage a program can erase
+and are outside the clause by the owner's ruling of 2026-11-29. (Earlier in must-4 the row was
+split in two, the providers' memory a `partial` remainder; the ruling closed that remainder on the
+providers' source and the AWS-LC heap test, so the two are one row again.)

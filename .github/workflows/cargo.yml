@@ -476,6 +476,12 @@ jobs:
         run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
       - name: HMAC-SHA1 computed in the keyed object (RFC 2202, object reuse)
         run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --test hmac_sha1_vectors --verbose
+      - name: AWS-LC overwrites every block of its C heap before releasing it (Linux)
+        # Hooks AWS-LC's release path through its weak `sdallocx` (crypto/mem.c); elsewhere the
+        # test compiles to nothing. RFC7714-13.1-3, owner ruling 2026-11-29.
+        run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --test aws_lc_heap_erasure -- --nocapture
+      - name: The providers resolve to the versions the erasure evidence cites
+        run: python3 scripts/check-provider-versions.py
 
   # The same measurements on the providers' PORTABLE code paths: an emulated x86-64 CPU without
   # the AES, carry-less multiply and SHA instructions (qemu-user, `-cpu Nehalem`), and one
