@@ -205,10 +205,7 @@ impl ToneIntervalControl {
     /// 6.4.1) and returns the packetization interval from now on.
     pub fn on_receiver_report(&mut self, fraction_lost: u8) -> u16 {
         if fraction_lost >= self.high_loss {
-            self.current = self
-                .current
-                .saturating_add(self.max_increase)
-                .min(self.maximum);
+            self.current = self.maximum;
         } else if fraction_lost <= self.low_loss {
             self.current = self
                 .current
