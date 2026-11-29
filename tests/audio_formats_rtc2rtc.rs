@@ -109,6 +109,9 @@ thread_local! {
     /// `with_audio_redundancy_depth` and `with_audio_redundancy_on_loss` of the peers built
     /// next.
     static RED_SETTINGS: Cell<(usize, bool)> = const { Cell::new((1, false)) };
+    /// Whether the peers built next leave `with_audio_redundancy_on_loss` at the engine's
+    /// default instead of `RED_SETTINGS`'s.
+    static RED_ON_LOSS_DEFAULT: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Peer {
@@ -146,14 +149,19 @@ impl Peer {
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
             .with_media_engine(media_engine)
-            .with_setting_engine(
-                SettingEngineBuilder::new()
+            .with_setting_engine({
+                let settings = SettingEngineBuilder::new()
                     .with_ssrc_per_clock_rate(ssrc_per_clock_rate)
                     .with_audio_redundancy(audio_redundancy)
-                    .with_audio_redundancy_depth(RED_SETTINGS.with(Cell::get).0)
-                    .with_audio_redundancy_on_loss(RED_SETTINGS.with(Cell::get).1)
-                    .build(),
-            )
+                    .with_audio_redundancy_depth(RED_SETTINGS.with(Cell::get).0);
+                if RED_ON_LOSS_DEFAULT.with(Cell::get) {
+                    settings.build()
+                } else {
+                    settings
+                        .with_audio_redundancy_on_loss(RED_SETTINGS.with(Cell::get).1)
+                        .build()
+                }
+            })
             .with_interceptor_registry(registry)
             .build(Instant::now())?;
         Ok(Self {
@@ -939,6 +947,34 @@ fn with_redundancy_on_loss_the_receivers_reports_turn_red_on() -> Result<()> {
             "on_loss {on_loss}: the application gets Opus"
         );
     }
+    Ok(())
+}
+
+/// RFC 8854 section 7 ("Use of these formats when sending ... is RECOMMENDED") as the default:
+/// two peers built with the engine's defaults negotiate RED after Opus (the default codecs offer
+/// it), and once the receiver's reports show the loss (one packet in twenty from the fourth
+/// second) the sender's audio goes in RED, with room in the target and no fall of the estimate.
+#[test]
+fn by_default_the_receivers_reports_turn_red_on() -> Result<()> {
+    RED_ON_LOSS_DEFAULT.with(|default| default.set(true));
+    let connected =
+        World::connected_with_audio_redundancy(|sdp| sdp, [AudioRedundancy::default(); 2]);
+    RED_ON_LOSS_DEFAULT.with(|default| default.set(false));
+    let (mut world, sender) = connected?;
+    world.lose = (150..=750u16).filter(|seq| seq % 20 == 0).collect();
+    for seq in 1..=750u16 {
+        world.send_sized(sender, seq, 111, OPUS_24K_PAYLOAD)?;
+    }
+    let types = |range: std::ops::RangeInclusive<u16>| -> Vec<u8> {
+        world
+            .wire
+            .iter()
+            .filter(|header| range.contains(&header.sequence_number))
+            .map(|header| header.payload_type)
+            .collect()
+    };
+    assert_eq!(types(1..=149), vec![111; 149], "no loss: Opus");
+    assert_eq!(types(651..=750), vec![63; 100], "the loss: RED by default");
     Ok(())
 }
 
