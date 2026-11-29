@@ -28,9 +28,11 @@ fn types(datagram: &Bytes) -> Vec<u8> {
 }
 
 /// A connected link whose client holds FORWARD TSNs back for `delay`, with an ordered stream 1
-/// of `maxRetransmits = 0` whose first message is lost: its T3-rtx abandons it, and the
-/// FORWARD TSN that skips it finds no DATA to go with. Runs until that FORWARD TSN is held;
-/// returns the link, the instant it became due and the chunk types of every client datagram.
+/// of `maxRetransmits = 0`: its first message ("open") arrives, so the server has the stream
+/// (as a data channel's DATA_CHANNEL_OPEN gives it one), and its second is lost: its T3-rtx
+/// abandons it, and the FORWARD TSN that skips it finds no DATA to go with. Runs until that
+/// FORWARD TSN is held; returns the link, the instant it became due and the chunk types of
+/// every client datagram.
 fn held_forward_tsn(delay: Duration) -> (Link, Instant, Rc<RefCell<Vec<Vec<u8>>>>) {
     let mut link = Link::new(
         TransportConfig::default().with_forward_tsn_delay(Some(delay)),
@@ -48,7 +50,7 @@ fn held_forward_tsn(delay: Duration) -> (Link, Instant, Rc<RefCell<Vec<Vec<u8>>>
         record.borrow_mut().push(types(datagram));
         if first_chunk_type(datagram) == Some(CT_PAYLOAD_DATA.0) {
             data_seen += 1;
-            return data_seen == 1;
+            return data_seen == 2;
         }
         false
     }));
@@ -63,7 +65,17 @@ fn held_forward_tsn(delay: Duration) -> (Link, Instant, Rc<RefCell<Vec<Vec<u8>>>
         .conn()
         .stream(1)
         .unwrap()
-        .write_sctp(start, &Bytes::from_static(b"lost"), PPI)
+        .write_sctp(start, &Bytes::from_static(b"open"), PPI)
+        .unwrap();
+    assert!(link.run_until(start + Duration::from_secs(5), |l| {
+        !l.server.received.is_empty()
+    }));
+    let now = link.now;
+    link.client
+        .conn()
+        .stream(1)
+        .unwrap()
+        .write_sctp(now, &Bytes::from_static(b"lost"), PPI)
         .unwrap();
     assert!(
         link.run_until(start + Duration::from_secs(20), |l| l
@@ -119,6 +131,10 @@ fn a_forward_tsn_with_no_data_to_go_with_waits_its_delay_then_goes_alone() {
 /// DATA written while the FORWARD TSN is held carries it: one packet, the FORWARD TSN ahead
 /// of the DATA (RFC 9260 6.10), sent when the DATA is, before the delay runs out; nothing is
 /// sent alone. The receiver skips the lost message and delivers the new one.
+///
+/// (The server has stream 1 before the FORWARD TSN: one naming a stream the receiver has not
+/// seen yet is not remembered, and the next ordered message would wait for the skipped
+/// number; see the sctp-32 report.)
 #[test]
 fn a_delayed_forward_tsn_goes_with_data_written_within_its_delay() {
     let (mut link, held_at, seen) = held_forward_tsn(Duration::from_millis(200));
@@ -140,10 +156,17 @@ fn a_delayed_forward_tsn_goes_with_data_written_within_its_delay() {
         vec![vec![CT_FORWARD_TSN.0, CT_PAYLOAD_DATA.0]],
         with_forward_tsn(&seen)
     );
-    assert!(link.run_until(now + Duration::from_secs(5), |l| {
-        !l.server.received.is_empty()
-    }));
-    assert_eq!(vec![(1, Bytes::from_static(b"next"))], link.server.received);
+    assert!(
+        link.run_until(now + Duration::from_secs(5), |l| l.server.received.len()
+            == 2)
+    );
+    assert_eq!(
+        vec![
+            (1, Bytes::from_static(b"open")),
+            (1, Bytes::from_static(b"next"))
+        ],
+        link.server.received
+    );
     link.run_for(Duration::from_secs(1));
     assert_eq!(1, with_forward_tsn(&seen).len(), "no FORWARD TSN alone");
 }
