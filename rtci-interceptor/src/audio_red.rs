@@ -238,7 +238,7 @@ impl SendStream {
 
     /// Whether the packets written now go in RED.
     fn sends_red(&self) -> bool {
-        !self.on_loss || self.lossy
+        !self.on_loss
     }
 }
 
