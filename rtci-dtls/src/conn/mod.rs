@@ -929,7 +929,8 @@ impl DTLSConn {
             self.drive_dtls13(now, false)?;
             return Ok(true);
         }
-        if cut_larger
+        if false
+            && cut_larger
             && !self.resent_for_too_big
             && self.retransmit
             && self.current_handshake_state == HandshakeState::Waiting
