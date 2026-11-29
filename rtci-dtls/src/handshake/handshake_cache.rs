@@ -191,11 +191,10 @@ impl HandshakeCache {
     /// Why the message a flight needs at `message_sequence` is not there: nothing of the peer's
     /// holds that number yet, or something else does.
     fn why_not_at(&self, message_sequence: u16, is_client: bool) -> PullError {
-        if self.holds_message_at(message_sequence, is_client) {
-            PullError::OutOfOrder
-        } else {
-            PullError::Incomplete
-        }
+        // MUTATION (dtls-38-1): every flight the cache cannot hand out is waited on, as the
+        // old full_pull_map did.
+        let _ = self.holds_message_at(message_sequence, is_client);
+        PullError::Incomplete
     }
 
     /// Whether a message of the peer (`is_client`) under `message_sequence`, of any type and
