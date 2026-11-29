@@ -7602,7 +7602,7 @@ a=rtcp-mux\r\n";
 fn reported_path_mtu(ipv6: bool, path_mtu: Option<u32>) -> Option<u32> {
     let minimum = if ipv6 { 1280 } else { 576 };
     let path_mtu = path_mtu.unwrap_or(minimum);
-    (path_mtu >= minimum).then_some(path_mtu)
+    Some(path_mtu)
 }
 
 #[cfg(test)]
