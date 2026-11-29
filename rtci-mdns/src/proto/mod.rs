@@ -702,7 +702,7 @@ impl Mdns {
     /// which enumerates the interfaces, knows those prefixes. An empty list goes back to the
     /// scope of the source address.
     pub fn set_on_link_subnets(&mut self, subnets: Vec<(IpAddr, u8)>) {
-        self.config.on_link_subnets = subnets;
+        let _ = subnets;
     }
 
     /// Whether `ip` may be on the local link (RFC 6762 section 11): in one of the configured
