@@ -334,8 +334,8 @@ fn test_server_without_local_addr_logs_warning() {
         now,
     );
 
-    // Client should have sent the query
-    assert_eq!(client_sent, 1);
+    // Client should have sent the query: the A and the AAAA question, a message each
+    assert_eq!(client_sent, 2);
 
     // Server should NOT have queued a response (no local_addr)
     assert!(server.poll_write().is_none());
