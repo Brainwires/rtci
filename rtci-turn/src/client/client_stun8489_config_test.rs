@@ -429,12 +429,17 @@ fn test_an_unauthenticated_300_gives_no_redirection() -> Result<()> {
 #[test]
 fn test_a_redirection_back_within_five_minutes_is_refused() -> Result<()> {
     let now = Instant::now();
-    let mut client = new_client(TransportProtocol::UDP)?;
-    let there = redirected(&mut client, now, server_addr(), vec![alternate_v4()])?;
+    // A server that is not on loopback: a loopback alternate would be refused for that alone
+    // (`test_a_redirection_to_an_address_that_names_no_server_is_refused`).
+    let first: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+    let mut client = client_with(TransportProtocol::UDP, |config| {
+        config.turn_serv_addr = first.to_string();
+    })?;
+    let there = redirected(&mut client, now, first, vec![alternate_v4()])?;
     client.follow_alternate(now, &there)?;
 
     let soon = now + Duration::from_secs(10);
-    let back = redirected(&mut client, soon, alternate_v4(), vec![server_addr()])?;
+    let back = redirected(&mut client, soon, alternate_v4(), vec![first])?;
     assert!(
         client.follow_alternate(soon, &back).is_err(),
         "a redirection loop was followed"
@@ -447,9 +452,43 @@ fn test_a_redirection_back_within_five_minutes_is_refused() -> Result<()> {
 
     // Five minutes after the Allocate that went to the first server.
     let later = now + Duration::from_secs(300);
-    assert_eq!(client.follow_alternate(later, &back)?, server_addr());
-    assert_eq!(client.turn_server_addr(), Some(server_addr()));
+    assert_eq!(client.follow_alternate(later, &back)?, first);
+    assert_eq!(client.turn_server_addr(), Some(first));
     client.close()
+}
+
+/// RFC 8489 §14.15: an ALTERNATE-SERVER names "a different STUN server". A signed 300 from a
+/// server elsewhere naming only loopback, unspecified, multicast or IPv4-mapped addresses, or
+/// port 0, gives nothing to follow: `follow_alternate` fails and the client keeps its server,
+/// as after a redirection loop. (The Allocate itself failed with the 300 already.)
+#[test]
+fn test_a_redirection_to_an_address_that_names_no_server_is_refused() -> Result<()> {
+    let now = Instant::now();
+    let remote: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+    for unusable in [
+        "127.0.0.1:3478",
+        "[::1]:3478",
+        "0.0.0.0:3478",
+        "[::]:3478",
+        "224.0.0.1:3478",
+        "[::ffff:192.0.2.77]:3478",
+        "192.0.2.77:0",
+    ] {
+        let unusable: SocketAddr = unusable.parse().unwrap();
+        let mut client = client_with(TransportProtocol::UDP, |config| {
+            config.turn_serv_addr = remote.to_string();
+        })?;
+        let redirect = redirected(&mut client, now, remote, vec![unusable])?;
+        assert_eq!(redirect.servers, vec![unusable], "the 300 was read");
+        assert!(
+            client.follow_alternate(now, &redirect).is_err(),
+            "the redirection to {unusable} was followed"
+        );
+        assert_eq!(client.turn_server_addr(), Some(remote), "{unusable}");
+        assert!(client.poll_write().is_none(), "{unusable}: nothing is sent");
+        client.close()?;
+    }
+    Ok(())
 }
 
 /// The server of a client that holds an allocation does not change under it.

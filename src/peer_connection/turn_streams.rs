@@ -1341,10 +1341,18 @@ impl RTCPeerConnection {
             self.streams.turn.held_back.push((server, now + hold));
         }
         let link = &mut self.streams.turn.links[index];
+        // RFC 8489 section 14.15: the ALTERNATE-SERVER names "a different STUN server"; one
+        // that can be none (port 0, an unspecified, multicast, broadcast or IPv4-mapped
+        // address, a loopback address from a server elsewhere) is not followed, and the link
+        // goes on as after any other refusal.
+        let original = server
+            .map(|s| s.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         if code == Some(ErrorCode(300))
             && link.redirects < MAX_REDIRECTS
             && let turn::client::RequestError::Rejected(response) = &err
             && let Some(alternate) = response.alternate_server
+            && stun::alternate::is_usable_alternate(alternate, original)
         {
             debug!("{}: trying the alternate server {alternate}", link.url);
             link.redirects += 1;

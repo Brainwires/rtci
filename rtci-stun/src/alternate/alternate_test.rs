@@ -204,3 +204,62 @@ fn test_alternate_domain_is_a_dns_name_of_at_most_255_bytes() -> Result<()> {
     }
     Ok(())
 }
+
+/// RFC 8489 section 14.15: an ALTERNATE-SERVER names "a different STUN server". Port 0, the
+/// unspecified address (0.0.0.0/8, ::), a multicast or the broadcast address, an IPv4-mapped
+/// IPv6 address, or a loopback address while the redirecting server is elsewhere can name none,
+/// and `server_for` passes over them to a usable alternate or gives none.
+#[test]
+fn test_an_alternate_that_can_name_no_server_is_not_taken() {
+    let remote: IpAddr = "198.51.100.1".parse().unwrap();
+    let local: IpAddr = "127.0.0.1".parse().unwrap();
+    let addr = |s: &str| -> SocketAddr { s.parse().unwrap() };
+    for unusable in [
+        "192.0.2.7:0",
+        "0.0.0.0:3478",
+        "0.1.2.3:3478",
+        "[::]:3478",
+        "224.0.0.1:3478",
+        "239.255.255.250:3478",
+        "255.255.255.255:3478",
+        "[ff02::1]:3478",
+        "[::ffff:192.0.2.7]:3478",
+        "127.0.0.1:3478",
+        "127.8.9.10:3478",
+        "[::1]:3478",
+    ] {
+        assert!(
+            !is_usable_alternate(addr(unusable), remote),
+            "{unusable} was taken from a remote server"
+        );
+        let only = TryAlternate {
+            servers: vec![addr(unusable)],
+            domain: None,
+        };
+        assert_eq!(only.server_for(remote), None, "{unusable}");
+    }
+    for usable in [
+        "192.0.2.7:3478",
+        "10.0.0.7:3478",
+        "[2001:db8::7]:3478",
+        "[fe80::7]:3478",
+    ] {
+        assert!(is_usable_alternate(addr(usable), remote), "{usable}");
+    }
+    // A loopback alternate is another server on this host only when the redirecting one is
+    // on loopback too.
+    assert!(is_usable_alternate(addr("127.0.0.1:3479"), local));
+    assert!(!is_usable_alternate(addr("0.0.0.0:3479"), local));
+
+    // An unusable alternate of the client's family gives way to a usable one of the other.
+    let mixed = TryAlternate {
+        servers: vec![addr("127.0.0.1:3478"), addr("[2001:db8::7]:3478")],
+        domain: None,
+    };
+    assert_eq!(mixed.server_for(remote), Some(addr("[2001:db8::7]:3478")));
+    let both = TryAlternate {
+        servers: vec![addr("[2001:db8::7]:3478"), addr("192.0.2.7:3478")],
+        domain: None,
+    };
+    assert_eq!(both.server_for(remote), Some(addr("192.0.2.7:3478")));
+}

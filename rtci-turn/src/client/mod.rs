@@ -1610,7 +1610,10 @@ impl Client {
     ///
     /// Fails, and leaves the server as it is, when an Allocate was already sent to the
     /// alternate server within the last five minutes: the redirection is a loop and RFC 8489
-    /// §10 has the client ignore it and take the transaction as failed. Fails as well while
+    /// §10 has the client ignore it and take the transaction as failed. Fails the same way when
+    /// the redirection names no usable server ([`stun::alternate::is_usable_alternate`]: port
+    /// 0, an unspecified, multicast, broadcast or IPv4-mapped address, or a loopback address
+    /// while the server is not on one). Fails as well while
     /// the client holds an allocation (its server cannot change), or when no TURN server is
     /// configured.
     pub fn follow_alternate(
@@ -1624,9 +1627,12 @@ impl Client {
                 "the TURN server cannot change while the client holds an allocation".to_owned(),
             ));
         }
-        let server = redirect
-            .server_for(current.ip())
-            .ok_or(Error::ErrAttributeNotFound)?;
+        let server = redirect.server_for(current.ip()).ok_or_else(|| {
+            Error::Other(format!(
+                "no usable alternate server in {:?} (RFC 8489 section 14.15)",
+                redirect.servers
+            ))
+        })?;
         if !self.redirects.follow(server, now) {
             return Err(Error::Other(format!(
                 "redirection loop: an Allocate was sent to {server} within the last five \
