@@ -834,7 +834,7 @@ impl SettingEngine {
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
             audio_redundancy_depth: interceptor::RED_AUDIO_DEFAULT_REDUNDANCY,
-            audio_redundancy_on_loss: true,
+            audio_redundancy_on_loss: false,
             // Train 13's field (sctp-15), at the value the derive gave it.
             sctp_inbound_reassembly_limit: Default::default(),
             // Train 13's field (mt-9), at the value the derive gave it.
