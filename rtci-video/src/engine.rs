@@ -18,23 +18,27 @@
 //! video.update_stats(&mut pc, now);               // getStats()
 //! ```
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use rtci::media_stream::MediaStreamTrackId;
 use rtci::peer_connection::RTCPeerConnection;
 use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtci::rtcp::payload_feedbacks::reference_picture_selection_indication::ReferencePictureSelectionIndication;
 use rtci::rtp::codec::dependency_descriptor::{
     DEPENDENCY_DESCRIPTOR_URI, DependencyDescriptorReader,
 };
 use rtci::rtp::extension::video_orientation_extension::VideoOrientationExtension;
 use rtci::rtp_transceiver::RTCRtpReceiverId;
+use rtci::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
 use rtci::statistics::DecoderStatsUpdate;
 use shared::marshal::Unmarshal;
 
 use crate::frame::{Codec, VideoPacket};
 use crate::keyframe::KeyFrameReason;
-use crate::receive::{DecodeOutcome, DecodeRequest, ReceiveConfig, ReceivePipeline};
+use crate::receive::{
+    DecodeOutcome, DecodeRequest, DecodedPicture, ReceiveConfig, ReceivePipeline,
+};
 use crate::stats::ReceiveStats;
 
 pub use crate::engine_send::{DEFAULT_RTP_MTU, RtpStart, VideoSender};
@@ -77,11 +81,15 @@ pub struct VideoReceiver {
     config: ReceiveConfig,
     codecs: HashMap<u8, Codec>,
     pli: bool,
+    /// The payload types for which `nack rpsi` was negotiated and whose format names a
+    /// picture by its Picture ID (VP8, VP9).
+    rpsi: HashSet<u8>,
     dd_id: Option<u8>,
     playout_delay_id: Option<u8>,
     video_orientation_id: Option<u8>,
     streams: HashMap<u32, Stream>,
     plis_sent: u32,
+    rpsis_sent: u32,
     rtt: Option<Duration>,
 }
 
@@ -111,6 +119,7 @@ impl VideoReceiver {
                     .any(|fb| fb.typ == "nack" && fb.parameter == "pli");
             }
         }
+        let rpsi = rpsi_payload_types(&params.codecs);
         let ext = |uri: &str| {
             params
                 .header_extensions
@@ -123,12 +132,14 @@ impl VideoReceiver {
             track,
             codecs,
             pli,
+            rpsi,
             dd_id: ext(DEPENDENCY_DESCRIPTOR_URI),
             playout_delay_id: ext(PLAYOUT_DELAY_URI),
             video_orientation_id: ext(rtci::rtp::extension::VIDEO_ORIENTATION_URI),
             streams: HashMap::new(),
             config,
             plis_sent: 0,
+            rpsis_sent: 0,
             rtt: None,
         })
     }
@@ -141,6 +152,11 @@ impl VideoReceiver {
     /// PLIs sent.
     pub fn plis_sent(&self) -> u32 {
         self.plis_sent
+    }
+
+    /// Reference Picture Selection Indications sent (see [`poll`](Self::poll)).
+    pub fn rpsis_sent(&self) -> u32 {
+        self.rpsis_sent
     }
 
     /// The pipeline of `ssrc`.
@@ -259,7 +275,11 @@ impl VideoReceiver {
     }
 
     /// Runs the timers due at `now`, sends the key-frame requests due (PLI, when `nack pli`
-    /// was negotiated) and, with [`ReceiveConfig::nack_horizon`], moves each stream's NACK
+    /// was negotiated, and, when `nack rpsi` was negotiated for the VP8 or VP9 format and a
+    /// picture was decoded, a Reference Picture Selection Indication naming the last one: RFC
+    /// 8834 section 5.1.4, "Receivers that detect that encoder-decoder synchronization has
+    /// been lost SHOULD generate an RPSI feedback message if the codec being used supports
+    /// reference-picture selection") and, with [`ReceiveConfig::nack_horizon`], moves each stream's NACK
     /// horizon on to the oldest packet still useful (`RTCRtpReceiver::set_nack_horizon`).
     /// Returns the reasons of the requests made.
     ///
@@ -277,16 +297,18 @@ impl VideoReceiver {
             s.pipeline.handle_timeout(now);
             if let Some(reason) = s.pipeline.poll_key_frame_request() {
                 reasons.push(reason);
-                if self.pli {
-                    packets.push(Box::new(PictureLossIndication {
-                        sender_ssrc: 0,
-                        media_ssrc: ssrc,
-                    }));
-                }
+                let feedback = key_frame_feedback(
+                    ssrc,
+                    self.pli,
+                    &self.rpsi,
+                    s.pipeline.last_decoded_picture(),
+                );
+                self.plis_sent += feedback.plis;
+                self.rpsis_sent += feedback.rpsis;
+                packets.extend(feedback.packets);
             }
         }
         if !packets.is_empty() {
-            self.plis_sent += packets.len() as u32;
             let mut r = pc.rtp_receiver(self.receiver).ok_or(Error::NoReceiver)?;
             r.write_rtcp(now, packets)
                 .map_err(|e| Error::Engine(e.to_string()))?;
@@ -409,5 +431,180 @@ impl VideoReceiver {
                 },
             );
         }
+    }
+}
+
+/// The payload types of `codecs` for which `nack rpsi` was negotiated (RFC 4585 section 4.2:
+/// feedback is sent only as negotiated) and whose payload format names a reference picture
+/// with an RPSI: VP8 (RFC 7741 section 5.1) and VP9 (RFC 9628 section 5.1), by the Picture ID.
+fn rpsi_payload_types(codecs: &[RTCRtpCodecParameters]) -> HashSet<u8> {
+    codecs
+        .iter()
+        .filter(|c| {
+            matches!(
+                Codec::from_mime_type(&c.rtp_codec.mime_type),
+                Some(Codec::Vp8 | Codec::Vp9)
+            ) && c
+                .rtp_codec
+                .rtcp_feedback
+                .iter()
+                .any(|fb| fb.typ == "nack" && fb.parameter == "rpsi")
+        })
+        .map(|c| c.payload_type)
+        .collect()
+}
+
+/// What a key-frame request of stream `ssrc` sends.
+struct KeyFrameFeedback {
+    packets: Vec<Box<dyn rtci::rtcp::Packet>>,
+    plis: u32,
+    rpsis: u32,
+}
+
+/// The feedback for a key-frame request of stream `ssrc`: a PLI when `nack pli` was negotiated
+/// (`pli`), and an RPSI naming `picture`, the last picture decoded, when `nack rpsi` was
+/// negotiated for its payload type (`rpsi`). RFC 8834 section 5.1.4: receivers that detect a
+/// loss of encoder-decoder synchronization "SHOULD generate an RPSI feedback message if the
+/// codec being used supports reference-picture selection"; RFC 7741 section 5.1: it signals "a
+/// preferred reference picture when a loss has been detected by the decoder -- preferably then
+/// a reference that the decoder knows is perfect". The PLI goes too, for a sender that cannot
+/// act on the RPSI.
+fn key_frame_feedback(
+    ssrc: u32,
+    pli: bool,
+    rpsi: &HashSet<u8>,
+    picture: Option<DecodedPicture>,
+) -> KeyFrameFeedback {
+    let mut feedback = KeyFrameFeedback {
+        packets: Vec::new(),
+        plis: 0,
+        rpsis: 0,
+    };
+    if pli {
+        feedback.packets.push(Box::new(PictureLossIndication {
+            sender_ssrc: 0,
+            media_ssrc: ssrc,
+        }));
+        feedback.plis += 1;
+    }
+    if let Some(picture) = picture.filter(|p| rpsi.contains(&p.payload_type))
+        && let Ok(indication) = ReferencePictureSelectionIndication::picture_id(
+            0,
+            ssrc,
+            picture.payload_type,
+            picture.picture_id,
+            picture.extended,
+        )
+    {
+        feedback.packets.push(Box::new(indication));
+        feedback.rpsis += 1;
+    }
+    feedback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtci::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec};
+
+    fn codec(
+        payload_type: u8,
+        mime_type: &str,
+        feedback: &[(&str, &str)],
+    ) -> RTCRtpCodecParameters {
+        RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: mime_type.to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line: String::new(),
+                rtcp_feedback: feedback
+                    .iter()
+                    .map(|&(typ, parameter)| RTCPFeedback {
+                        typ: typ.to_owned(),
+                        parameter: parameter.to_owned(),
+                    })
+                    .collect(),
+            },
+            payload_type,
+        }
+    }
+
+    /// RFC 4585 section 4.2: an RPSI only where `nack rpsi` was negotiated, and only for a
+    /// payload format that names a picture with it (VP8, VP9 by the Picture ID).
+    #[test]
+    fn rpsi_is_sent_for_the_vp8_and_vp9_formats_that_negotiated_it() {
+        let codecs = [
+            codec(
+                96,
+                "video/VP8",
+                &[("nack", ""), ("nack", "pli"), ("nack", "rpsi")],
+            ),
+            codec(98, "video/VP9", &[("nack", "rpsi")]),
+            codec(100, "video/VP8", &[("nack", "pli")]),
+            codec(102, "video/H264", &[("nack", "rpsi")]),
+            codec(104, "video/AV1", &[("nack", "rpsi")]),
+        ];
+        let mut negotiated: Vec<u8> = rpsi_payload_types(&codecs).into_iter().collect();
+        negotiated.sort_unstable();
+        assert_eq!(negotiated, vec![96, 98]);
+    }
+
+    /// RFC 8834 section 5.1.4: "Receivers that detect that encoder-decoder synchronization has
+    /// been lost SHOULD generate an RPSI feedback message if the codec being used supports
+    /// reference-picture selection"; RFC 7741 section 5.1: the native bit string is the Picture
+    /// ID of a picture the decoder decoded. The key-frame request names the last one decoded,
+    /// with the PLI when `nack pli` was negotiated too.
+    #[test]
+    fn a_key_frame_request_names_the_last_decoded_picture_in_an_rpsi() {
+        let rpsi: HashSet<u8> = [96].into_iter().collect();
+        let picture = DecodedPicture {
+            payload_type: 96,
+            picture_id: 0x1234,
+            extended: true,
+        };
+
+        let feedback = key_frame_feedback(7, true, &rpsi, Some(picture));
+        assert_eq!((feedback.plis, feedback.rpsis), (1, 1));
+        assert_eq!(feedback.packets.len(), 2);
+        let pli = feedback.packets[0]
+            .as_any()
+            .downcast_ref::<PictureLossIndication>()
+            .expect("a PLI first");
+        assert_eq!(pli.media_ssrc, 7);
+        let indication = feedback.packets[1]
+            .as_any()
+            .downcast_ref::<ReferencePictureSelectionIndication>()
+            .expect("then an RPSI");
+        assert_eq!(indication.media_ssrc, 7);
+        assert_eq!(indication.payload_type, 96);
+        assert_eq!(indication.vp8_vp9_picture_id(), Some(0x1234));
+        assert_eq!(indication.native_rpsi_bits(), 15);
+
+        // A 7-bit Picture ID stays 7 bits; without `nack pli` the RPSI goes alone.
+        let short = DecodedPicture {
+            picture_id: 5,
+            extended: false,
+            ..picture
+        };
+        let feedback = key_frame_feedback(7, false, &rpsi, Some(short));
+        assert_eq!((feedback.plis, feedback.rpsis), (0, 1));
+        let indication = feedback.packets[0]
+            .as_any()
+            .downcast_ref::<ReferencePictureSelectionIndication>()
+            .expect("an RPSI");
+        assert_eq!(indication.vp8_vp9_picture_id(), Some(5));
+        assert_eq!(indication.native_rpsi_bits(), 7);
+
+        // No RPSI before a picture was decoded, nor for a format that did not negotiate it.
+        let feedback = key_frame_feedback(7, true, &rpsi, None);
+        assert_eq!((feedback.plis, feedback.rpsis), (1, 0));
+        let other = DecodedPicture {
+            payload_type: 100,
+            ..picture
+        };
+        let feedback = key_frame_feedback(7, true, &rpsi, Some(other));
+        assert_eq!((feedback.plis, feedback.rpsis), (1, 0));
+        assert_eq!(feedback.packets.len(), 1);
     }
 }

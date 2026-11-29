@@ -17,7 +17,7 @@ use bytes::BytesMut;
 
 use crate::assembly::{DEFAULT_MAX_PACKETS, PacketBuffer};
 use crate::buffer::{DEFAULT_MAX_FRAMES, DecodableUnit, FrameBuffer};
-use crate::frame::{Codec, EncodedFrame, VideoPacket};
+use crate::frame::{Codec, CodecHeader, EncodedFrame, VideoPacket};
 use crate::keyframe::{KeyFramePolicy, KeyFrameReason, waits_for};
 use crate::payload::read_position;
 use crate::reference::ReferenceFinder;
@@ -127,6 +127,22 @@ struct Pending {
     last_arrival: Instant,
     multi_packet: bool,
     keyframe: bool,
+    /// The VP8 or VP9 Picture ID the picture carried, with its payload type.
+    picture: Option<DecodedPicture>,
+}
+
+/// A picture the decoder decoded, named as a VP8 or VP9 Reference Picture Selection Indication
+/// names it (RFC 4585 section 6.3.3; RFC 7741 section 5.1, RFC 9628 section 5.1: the native
+/// bit string "is simply the (7- or 15-bit) Picture ID of the received frame").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedPicture {
+    /// The payload type the picture came with (the RPSI's, in whose context the Picture ID is
+    /// read).
+    pub payload_type: u8,
+    /// The Picture ID of its payload descriptor.
+    pub picture_id: u16,
+    /// Whether the descriptor carried it in 15 bits (the M bit).
+    pub extended: bool,
 }
 
 /// The receive pipeline of one stream.
@@ -154,6 +170,9 @@ pub struct ReceivePipeline {
     released_to: Option<i64>,
     frames_dropped_by_finder: u64,
     rtt: Option<Duration>,
+    /// The last picture with a Picture ID that the decoder decoded without asking for a key
+    /// frame.
+    last_decoded_picture: Option<DecodedPicture>,
 }
 
 impl ReceivePipeline {
@@ -177,6 +196,7 @@ impl ReceivePipeline {
             released_to: None,
             frames_dropped_by_finder: 0,
             rtt: None,
+            last_decoded_picture: None,
             codec,
             config,
         }
@@ -190,6 +210,15 @@ impl ReceivePipeline {
     /// The timing state.
     pub fn timing(&self) -> &Timing {
         &self.timing
+    }
+
+    /// The last picture carrying a VP8 or VP9 Picture ID that the decoder decoded without
+    /// asking for a key frame: a reference "that the decoder knows is perfect" (RFC 7741
+    /// section 5.1), the one a Reference Picture Selection Indication names when the decoder
+    /// has lost synchronization (RFC 8834 section 5.1.4). `None` before one, and for a codec
+    /// whose payload format has no Picture ID.
+    pub fn last_decoded_picture(&self) -> Option<DecodedPicture> {
+        self.last_decoded_picture
     }
 
     /// Whether only a key frame can be decoded next.
@@ -400,6 +429,21 @@ impl ReceivePipeline {
         self.finder.clear_to(last_seq);
         let keyframe = frames.first().is_some_and(|f| f.is_keyframe());
         let frame = combine(frames);
+        let picture = match frame.frame.header {
+            CodecHeader::Vp8 {
+                picture_id: Some((picture_id, extended)),
+                ..
+            }
+            | CodecHeader::Vp9 {
+                picture_id: Some((picture_id, extended)),
+                ..
+            } => Some(DecodedPicture {
+                payload_type: frame.frame.payload_type,
+                picture_id,
+                extended,
+            }),
+            _ => None,
+        };
         let token = self.next_token;
         self.next_token += 1;
         self.pending.insert(
@@ -409,6 +453,7 @@ impl ReceivePipeline {
                 last_arrival,
                 multi_packet: packets > 1,
                 keyframe,
+                picture,
             },
         );
         DecodeRequest {
@@ -450,6 +495,9 @@ impl ReceivePipeline {
                     *s.qp_sum.get_or_insert(0) += u64::from(qp);
                 }
                 s.frame_size = Some((width, height));
+                if !request_key_frame && p.picture.is_some() {
+                    self.last_decoded_picture = p.picture;
+                }
                 self.decoded_at.push_back(now);
                 self.timing.on_decode_time(now, decode_time);
                 self.keyframes
@@ -614,6 +662,60 @@ mod tests {
             reasons.push(r);
         }
         (released, reasons)
+    }
+
+    /// RFC 7741 section 5.1: an RPSI names "a reference that the decoder knows is perfect".
+    /// The pipeline remembers the last picture the decoder decoded without asking for a key
+    /// frame, by the Picture ID and payload type its descriptor carried; a picture that failed
+    /// or that the decoder asked a key frame after does not replace it.
+    #[test]
+    fn the_last_picture_decoded_is_remembered_by_its_picture_id() {
+        let t0 = Instant::now();
+        let decoded = |request_key_frame| DecodeOutcome::Decoded {
+            width: 320,
+            height: 240,
+            qp: None,
+            decode_time: Duration::from_millis(1),
+            request_key_frame,
+        };
+        // Steps time a millisecond at a time from `from` until a picture is released, and
+        // gives the decoder's `outcome` for it; the time it was released.
+        let decode_next = |p: &mut ReceivePipeline, from: Instant, outcome: DecodeOutcome| {
+            for ms in 0..2000 {
+                let now = from + Duration::from_millis(ms);
+                p.handle_timeout(now);
+                if let Some(request) = p.poll_frame(now) {
+                    p.on_decoded(now, request.token, outcome);
+                    return now;
+                }
+            }
+            panic!("no picture released");
+        };
+        let mut p = ReceivePipeline::new(Codec::Vp8, t0, ReceiveConfig::default());
+        assert_eq!(p.last_decoded_picture(), None);
+        // Frame 0 (key, Picture ID 0) and frame 1 decode.
+        p.insert_packet(frame(t0, 0, true));
+        p.insert_packet(frame(t0, 1, false));
+        let at = decode_next(&mut p, t0, decoded(false));
+        assert_eq!(
+            p.last_decoded_picture(),
+            Some(DecodedPicture {
+                payload_type: 96,
+                picture_id: 0,
+                extended: true,
+            })
+        );
+        let at = decode_next(&mut p, at, decoded(false));
+        assert_eq!(p.last_decoded_picture().map(|d| d.picture_id), Some(1));
+        // Frame 2 fails to decode: it does not replace frame 1. Nor does a picture after which
+        // the decoder asks for a key frame (a second pipeline).
+        p.insert_packet(frame(t0, 2, false));
+        let at = decode_next(&mut p, at, DecodeOutcome::Failed);
+        assert_eq!(p.last_decoded_picture().map(|d| d.picture_id), Some(1));
+        let mut p = ReceivePipeline::new(Codec::Vp8, t0, ReceiveConfig::default());
+        p.insert_packet(frame(t0, 0, true));
+        decode_next(&mut p, at, decoded(true));
+        assert_eq!(p.last_decoded_picture(), None);
     }
 
     #[test]
