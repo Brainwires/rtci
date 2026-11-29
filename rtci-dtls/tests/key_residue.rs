@@ -1632,7 +1632,6 @@ mod residue_tests {
     /// record path included (IVs left out). Run with `-- --ignored known_limit_ --nocapture`.
     #[cfg(feature = "crypto-aws-lc-rs")]
     #[test]
-    #[ignore = "known limit: the AWS-LC provider's record path leaves keys in dead stack frames (docs/test-exclusions.md)"]
     fn known_limit_with_aws_lc_the_dtls_record_path_leaves_keys_in_dead_stack_frames() {
         let inventory = measure("aws-lc-rs");
         check(&inventory);
