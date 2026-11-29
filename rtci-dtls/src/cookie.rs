@@ -145,7 +145,8 @@ impl<'a> ClientHelloPrefix<'a> {
         out.extend_from_slice(&[0, 0, 0]);
         out.extend_from_slice(&length[1..]);
 
-        out.extend_from_slice(&[server_version.major, server_version.minor]);
+        let _ = server_version;
+        out.extend_from_slice(&[254, 253]);
         out.push(cookie.len() as u8);
         out.extend_from_slice(cookie);
         out
