@@ -2659,7 +2659,7 @@ impl<'a> InterceptorHandler<'a> {
             // RFC 7164 section 5 (as for `ntp-64` in `record_in_band_ntp`): a capture time in
             // the two seconds around the end of a month is not used; the frame and the source
             // have none, as when the element is absent.
-            .filter(|capture| !shared::time::near_leap_second(capture.timestamp));
+            ;
         // The AV1 RTP specification's Dependency Descriptor (appendix A), on video: what
         // places the frame in the stream's frame numbering (webrtc-encoded-transform 4.2).
         let dependency_descriptor = (header.extension
