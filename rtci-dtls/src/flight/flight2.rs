@@ -271,4 +271,46 @@ mod tests {
         );
         assert_eq!(state.remote_random.random_bytes, [2u8; 28]);
     }
+
+    /// RFC 6347 4.2.1 says both "DTLS 1.2 server implementations SHOULD use DTLS version 1.0
+    /// regardless of the version of TLS that is expected to be negotiated" and "The server MUST
+    /// use the same version number in the HelloVerifyRequest that it would use when sending a
+    /// ServerHello". The connection's own HelloVerifyRequest (flight 2) writes DTLS 1.0 by
+    /// default and the ServerHello's DTLS 1.2 when configured to, like the endpoint's
+    /// (`endpoint_test.rs::hello_verify_request_says_dtls_1_0_unless_configured_to_say_1_2`).
+    #[test]
+    fn the_connections_hello_verify_request_says_dtls_1_0_unless_configured_to_say_1_2() {
+        use crate::content::Content;
+        use crate::record_layer::record_layer_header::PROTOCOL_VERSION1_0;
+
+        let provider = ::crypto::default_provider().unwrap();
+        let default = HandshakeConfig::new(provider.clone());
+        assert_eq!(default.hello_verify_request_version, PROTOCOL_VERSION1_0);
+        let mut server_hello_version = HandshakeConfig::new(provider.clone());
+        server_hello_version.hello_verify_request_version = PROTOCOL_VERSION1_2;
+        for (cfg, expected) in [
+            (default, PROTOCOL_VERSION1_0),
+            (server_hello_version, PROTOCOL_VERSION1_2),
+        ] {
+            let mut state = State::new(provider.clone(), false);
+            state.cookie = vec![7; 20];
+            let packets = Flight2 {}
+                .generate(&mut state, &HandshakeCache::new(), &cfg)
+                .unwrap();
+            assert_eq!(packets.len(), 1);
+            // The record says DTLS 1.2 either way; only server_version differs.
+            assert_eq!(
+                packets[0].record.record_layer_header.protocol_version,
+                PROTOCOL_VERSION1_2
+            );
+            let Content::Handshake(handshake) = &packets[0].record.content else {
+                panic!("flight 2 is a handshake record");
+            };
+            let HandshakeMessage::HelloVerifyRequest(request) = &handshake.handshake_message else {
+                panic!("flight 2 is a HelloVerifyRequest");
+            };
+            assert_eq!(request.version, expected);
+            assert_eq!(request.cookie, vec![7; 20]);
+        }
+    }
 }

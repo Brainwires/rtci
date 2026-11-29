@@ -534,6 +534,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **HelloVerifyRequest version on the connection path** (`conf/must-3-last-open-rows`; RFC 6347
+  4.2.1, audit row RFC6347-4.2.1-8, still `partial`). The connection's flight 2 is tested in both
+  forms (DTLS 1.0 by default, the ServerHello's DTLS 1.2 with
+  `ConfigBuilder::with_hello_verify_request_version(PROTOCOL_VERSION1_2)`), as the endpoint was.
+  Erratum 4103 (still Reported, 2026-11-29) keeps the DTLS 1.0 form and deletes the MUST: the
+  default is unchanged. The row stays open because RULES.md's `conflict` covers two
+  specifications, not one that contradicts itself.
 - **Five SHOULD rows closed by tests of behaviour that already existed**
   (`conf/media-26-should-tests`; no code change, no default change):
   - AV1RTP-10-2 and RFC8852-5-1: between two peers built with the defaults the Dependency
