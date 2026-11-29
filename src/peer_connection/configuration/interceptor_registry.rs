@@ -379,6 +379,15 @@ pub struct DefaultInterceptorOptions {
     /// [`nack_repair_backlog_bound`](Self::nack_repair_backlog_bound)), whatever those are
     /// set to, so nothing sent is ever given up for a key frame.
     pub pacer_backlog: interceptor::PacerBacklog,
+    /// Whether audio takes part in the pacer's share by priority (RFC 8835 section 4.1: "each
+    /// stream at each level of priority is being given approximately twice the transmission
+    /// capacity ... of the level below", "independent of the media type"). `true` by default:
+    /// an audio stream that writes above its share while other streams wait in the pacer is
+    /// held to it, and audio within its share leaves the moment it is written, as before.
+    /// `false` in the `Chrome` profile: every audio packet leaves when written (libwebrtc paces
+    /// no audio). See
+    /// [`PacerBuilder::with_audio_in_share`](interceptor::PacerBuilder::with_audio_in_share).
+    pub pacer_audio_in_share: bool,
     /// Whether the path is probed for capacity above the target with short clusters of
     /// packets, as libwebrtc does. `true` by default: RFC 8836 section 2 asks that a
     /// congestion controller "adapt as quickly as possible to initial network conditions"
@@ -654,6 +663,7 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
             .field("pacer_immediate_release", &self.pacer_immediate_release)
             .field("pacer_queue_overflow", &self.pacer_queue_overflow)
             .field("pacer_backlog", &self.pacer_backlog)
+            .field("pacer_audio_in_share", &self.pacer_audio_in_share)
             .field("bandwidth_probing", &self.bandwidth_probing)
             .field("probe_after_drop", &self.probe_after_drop)
             .field("recovery_probing", &self.recovery_probing)
@@ -757,6 +767,7 @@ impl DefaultInterceptorOptions {
             pacer_immediate_release: true,
             pacer_queue_overflow: interceptor::PacerQueueOverflow::default(),
             pacer_backlog: interceptor::PacerBacklog::default(),
+            pacer_audio_in_share: true,
             bandwidth_probing: true,
             probe_after_drop: interceptor::AfterDropProbe::Repeated,
             recovery_probing: false,
@@ -1031,6 +1042,7 @@ pub fn register_default_interceptors_with_options(
     let pacer_immediate_release = options.pacer_immediate_release;
     let pacer_queue_overflow = options.pacer_queue_overflow;
     let pacer_backlog = options.pacer_backlog;
+    let pacer_audio_in_share = options.pacer_audio_in_share;
     let registry = registry
         .with_per_rtp_session(
             Slot::CongestionControl,
@@ -1059,6 +1071,7 @@ pub fn register_default_interceptors_with_options(
                     .with_immediate_release(pacer_immediate_release)
                     .with_queue_overflow(pacer_queue_overflow)
                     .with_backlog(pacer_backlog)
+                    .with_audio_in_share(pacer_audio_in_share)
                     .build()
             }),
         );

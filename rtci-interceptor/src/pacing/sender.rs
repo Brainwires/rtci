@@ -108,6 +108,7 @@ pub struct PacerBuilder {
     queue_overflow: QueueOverflow,
     backlog: Backlog,
     immediate_release: bool,
+    audio_in_share: bool,
 }
 
 impl Default for PacerBuilder {
@@ -120,6 +121,7 @@ impl Default for PacerBuilder {
             queue_overflow: QueueOverflow::default(),
             backlog: Backlog::default(),
             immediate_release: true,
+            audio_in_share: true,
         }
     }
 }
@@ -195,6 +197,21 @@ impl PacerBuilder {
         self
     }
 
+    /// Whether audio takes part in the share by priority (`true`, the default; see "Order of
+    /// service" on [`PacerInterceptor`]). RFC 8835 section 4.1 gives each stream at each level
+    /// of priority about twice the capacity of the level below, "independent of the media
+    /// type": with it on, an audio stream that writes above its share while other streams
+    /// wait is held to its share (only those of its packets that would take more than it wait,
+    /// the rest leave as they are written); audio within its share is never delayed. `false`
+    /// is libwebrtc's pacer (`modules/pacing/pacing_controller.cc`: audio is not paced unless
+    /// the `WebRTC-Pacer-BlockAudio` field trial is on, and leaves ahead of every other packet,
+    /// `prioritized_packet_queue.cc`): every audio packet leaves when it is written, whatever
+    /// it takes from the other streams.
+    pub fn with_audio_in_share(mut self, audio_in_share: bool) -> Self {
+        self.audio_in_share = audio_in_share;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> PacerInterceptor {
         let bucket = match self.burst_bits {
@@ -206,6 +223,7 @@ impl PacerBuilder {
         pacer.queue_time_limit = self.queue_time_limit;
         pacer.queue_overflow = self.queue_overflow;
         pacer.backlog = self.backlog;
+        pacer.audio_in_share = self.audio_in_share;
         pacer
     }
 }
@@ -238,10 +256,23 @@ impl PacerBuilder {
 ///
 /// 1. **Audio** (the packets of a stream bound with an `audio/` codec) leaves the moment it is
 ///    written, charged to the budget, which the packets behind it then wait out. A voice that
-///    waits behind a video backlog is the call breaking up.
+///    waits behind a video backlog is the call breaking up. **Unless it is above its share**
+///    (RFC 8835 section 4.1: the share by priority is "independent of the media type"): while
+///    other streams have packets waiting, an audio stream is a flow of the share by priority
+///    (4, below) with the weight [`PacerPriorities`] gives it, and an audio packet whose start
+///    tag is past the lowest start tag of the streams waiting waits (in a queue of its own,
+///    each audio stream in the order written) until its turn and the budget come. An audio
+///    stream within its share is never past them (its tags lag the virtual time the waiting
+///    streams' service moves), so ordinary audio still leaves the moment it is written; one
+///    that writes more than its share has that much of it held, and the others get theirs.
+///    With nothing else waiting, nothing is held (each stream sends all it has). Held audio
+///    leaves as the budget allows once nothing else waits, is dropped (with a [`PacerDiscard`],
+///    no key-frame request) once it has waited the queue time bound, and leaves at once at a
+///    flush. [`PacerBuilder::with_audio_in_share`] `false` never holds audio (libwebrtc's form).
 /// 2. **Audio retransmissions** leave the same way: an audio stream's repair flows (its RTX
-///    and FEC SSRCs, from [`Interceptor::bind_local_stream`]) count as audio, so an audio
-///    retransmission never waits behind video either.
+///    and FEC SSRCs, from [`Interceptor::bind_local_stream`]) count as audio, and as one flow
+///    with their stream in the share, so an audio retransmission never waits behind video
+///    either unless its stream is above its share.
 /// 3. **Video retransmissions** (`Attribute::Retransmission` on any other stream) wait in the
 ///    media queue ahead of all new media (libwebrtc's `prioritized_packet_queue.cc`: "Send
 ///    retransmissions before new media"), a stream's oldest packet first (by the sequence
@@ -263,7 +294,8 @@ impl PacerBuilder {
 ///    shares. Streams of one priority share equally; with one stream waiting, its packets leave
 ///    in the order written, as before. Only packets that wait are shared out: what leaves the
 ///    moment it is written (nothing waiting, budget to spare) is not counted, and the shares
-///    start afresh each time the queue holds no new media. Audio (1, 2) is not in the share.
+///    start afresh each time the queue holds no new media and no audio is held. Audio (1, 2)
+///    takes part only while other streams wait (see 1).
 ///    The **queue time bound** (2 s by default,
 ///    [`PacerBuilder::with_queue_time_limit`]) and the queue limit are this queue's (3 and 4):
 ///    by default ([`QueueOverflow::Drop`]) what has waited the bound, or the oldest packet when
@@ -491,9 +523,15 @@ pub struct PacerInterceptor {
     /// The repair flows (RTX, FEC SSRCs) of the bound streams other than audio: a discard on
     /// one asks for no key frame.
     repair_flows: HashSet<u32>,
-    /// (repair SSRC, media SSRC) of the bound streams other than audio: a repair flow is one
-    /// flow with its stream in the share by priority. A few entries, searched in order.
+    /// (repair SSRC, media SSRC) of the bound streams: a repair flow is one flow with its
+    /// stream in the share by priority. A few entries, searched in order.
     repaired_by: Vec<(u32, u32)>,
+    /// Whether audio takes part in the share by priority ([`PacerBuilder::with_audio_in_share`]).
+    audio_in_share: bool,
+    /// Audio packets above their stream's share, waiting for their turn (see the order of
+    /// service, 1), oldest first. Not in `queue`, `queued_bits` or the pause: what a source
+    /// above its share writes is the source's to bring down, and audio is never flushed.
+    held_audio: VecDeque<TaggedPacket>,
     /// The streams' weights ([`PacerPriorities`]), by media SSRC.
     priorities: Vec<(u32, f64)>,
     /// The flows of the share by priority since the queue last held no new media (see the
@@ -557,6 +595,8 @@ impl PacerInterceptor {
             discarded_frames: 0,
             repair_flows: HashSet::new(),
             repaired_by: Vec::new(),
+            audio_in_share: true,
+            held_audio: VecDeque::new(),
             priorities: Vec::new(),
             flows: Vec::new(),
             virtual_time: 0.0,
@@ -580,9 +620,9 @@ impl PacerInterceptor {
         &mut self.pacer
     }
 
-    /// How many packets are waiting to be released, padding included.
+    /// How many packets are waiting to be released, padding and held audio included.
     pub fn queued(&self) -> usize {
-        self.queue.len() + self.padding.len()
+        self.queue.len() + self.padding.len() + self.held_audio.len()
     }
 
     /// How many padding-only packets were discarded: left over when the probe cluster they
@@ -756,11 +796,13 @@ impl PacerInterceptor {
             return index;
         }
         let weight = self.weight_for(key);
+        let audio = self.audio.contains(&key);
         self.flows.push(FairFlow {
             ssrc: key,
             queued: 0,
             weight,
             finish: 0.0,
+            audio,
         });
         self.flows.len() - 1
     }
@@ -782,7 +824,9 @@ impl PacerInterceptor {
         let Packet::Rtp(rtp) = &packet.message.packet else {
             return;
         };
-        if self.queue.is_empty() || self.flows.iter().all(|flow| flow.queued == 0) {
+        if (self.queue.is_empty() && self.held_audio.is_empty())
+            || self.flows.iter().all(|flow| flow.queued == 0)
+        {
             self.flows.clear();
             self.virtual_time = 0.0;
         }
@@ -843,7 +887,8 @@ impl PacerInterceptor {
         }
         let mut waiting = 0;
         let mut lowest = f64::INFINITY;
-        for flow in &self.flows {
+        // Held audio is not in this queue (see `audio_turn`).
+        for flow in self.flows.iter().filter(|flow| !flow.audio) {
             if flow.queued > 0 {
                 waiting += 1;
                 lowest = lowest.min(flow.start(self.virtual_time));
@@ -857,10 +902,174 @@ impl PacerInterceptor {
             .position(|packet| {
                 self.flow_of(packet).is_some_and(|index| {
                     let flow = &self.flows[index];
-                    flow.queued > 0 && flow.start(self.virtual_time) == lowest
+                    !flow.audio && flow.queued > 0 && flow.start(self.virtual_time) == lowest
                 })
             })
             .unwrap_or(0)
+    }
+
+    /// Whether the audio packet `packet` waits for its turn (see the order of service, 1): a
+    /// packet of its stream is held already (each stream leaves in the order written), or
+    /// other streams have packets waiting and its start tag is past the lowest of theirs.
+    /// Nothing waits while nothing else does.
+    fn audio_waits(&self, packet: &TaggedPacket) -> bool {
+        let Packet::Rtp(rtp) = &packet.message.packet else {
+            return false;
+        };
+        let key = self.flow_key(rtp.header.ssrc);
+        let virtual_time = self.virtual_time;
+        let mut own = virtual_time;
+        let mut lowest = f64::INFINITY;
+        for flow in &self.flows {
+            if flow.ssrc == key {
+                if flow.queued > 0 {
+                    return true;
+                }
+                own = flow.start(virtual_time);
+            } else if flow.queued > 0 {
+                lowest = lowest.min(flow.start(virtual_time));
+            }
+        }
+        own > lowest
+    }
+
+    /// An audio packet leaves (at once, or held until its turn: `held`): while other streams
+    /// wait, or when it was held, its payload octets are charged to its stream's share and the
+    /// virtual time moves to its start tag, as for new media (see [`Self::charge`]). With
+    /// nothing waiting it is not counted (nothing is shared out).
+    fn charge_audio(&mut self, packet: &TaggedPacket, held: bool) {
+        if !held && self.flows.iter().all(|flow| flow.queued == 0) {
+            return;
+        }
+        let Packet::Rtp(rtp) = &packet.message.packet else {
+            return;
+        };
+        let octets = rtp.payload.len() as f64;
+        let key = self.flow_key(rtp.header.ssrc);
+        let index = self.flow_index(key);
+        let virtual_time = self.virtual_time;
+        let flow = &mut self.flows[index];
+        let start = flow.start(virtual_time);
+        flow.finish = start + octets / flow.weight;
+        if held {
+            flow.queued = flow.queued.saturating_sub(1);
+        }
+        self.virtual_time = start;
+    }
+
+    /// Holds an audio packet above its stream's share until its turn (see the order of
+    /// service, 1). A full hold (the queue limit) lets its oldest packet go first.
+    #[cold]
+    #[inline(never)]
+    fn hold_audio(&mut self, msg: TaggedPacket) {
+        if self.held_audio.len() >= self.queue_limit
+            && let Some(oldest) = self.held_audio.pop_front()
+        {
+            let now = msg.now;
+            self.unhold(&oldest);
+            self.discard_audio(now, vec![oldest]);
+        }
+        if let Packet::Rtp(rtp) = &msg.message.packet {
+            let key = self.flow_key(rtp.header.ssrc);
+            let index = self.flow_index(key);
+            self.flows[index].queued += 1;
+        }
+        self.held_audio.push_back(msg);
+    }
+
+    /// A held audio packet leaves the hold without being sent.
+    fn unhold(&mut self, packet: &TaggedPacket) {
+        if let Some(index) = self.flow_of(packet) {
+            let flow = &mut self.flows[index];
+            flow.queued = flow.queued.saturating_sub(1);
+        }
+    }
+
+    /// Discards held audio (`packets`, oldest first) with a [`PacerDiscard`] per stream and no
+    /// key-frame request.
+    #[cold]
+    #[inline(never)]
+    fn discard_audio(&mut self, now: Instant, packets: Vec<TaggedPacket>) {
+        let mut streams: Vec<(u32, Vec<TaggedPacket>)> = Vec::new();
+        for packet in packets {
+            let Packet::Rtp(rtp) = &packet.message.packet else {
+                continue;
+            };
+            let ssrc = rtp.header.ssrc;
+            match streams.iter_mut().find(|(stream, _)| *stream == ssrc) {
+                Some((_, held)) => held.push(packet),
+                None => streams.push((ssrc, vec![packet])),
+            }
+        }
+        for (ssrc, packets) in &streams {
+            self.discard(now, *ssrc, packets, LocalKeyFrameRequest::PacerDiscard);
+        }
+    }
+
+    /// Drops the held audio that has waited the queue time bound: a voice that late is worth
+    /// nothing, and a source above its share would otherwise hold more and more.
+    fn drop_overdue_audio(&mut self, now: Instant) {
+        let Some(limit) = self.queue_time_limit else {
+            return;
+        };
+        let mut overdue = Vec::new();
+        while self
+            .held_audio
+            .front()
+            .is_some_and(|held| now.saturating_duration_since(held.now) >= limit)
+        {
+            if let Some(packet) = self.held_audio.pop_front() {
+                self.unhold(&packet);
+                overdue.push(packet);
+            }
+        }
+        if !overdue.is_empty() {
+            self.discard_audio(now, overdue);
+        }
+    }
+
+    /// Lets every held audio packet go at `now`, over the budget if need be: at a flush, which
+    /// leaves nothing for audio to wait behind.
+    fn release_held_audio(&mut self, now: Instant) {
+        for mut packet in std::mem::take(&mut self.held_audio) {
+            let bits = Self::bits_of(&packet);
+            if !self.try_spend(bits) {
+                self.pacer.consume(bits);
+            }
+            packet.now = now;
+            self.release(packet, bits);
+        }
+    }
+
+    /// The index in `held_audio` of the packet to leave next, when it is held audio's turn: the
+    /// lowest start tag of the held streams is not past the lowest of the streams waiting in
+    /// the queue (or none waits there). The oldest packet of that stream.
+    fn audio_turn(&self) -> Option<usize> {
+        if self.held_audio.is_empty() {
+            return None;
+        }
+        let virtual_time = self.virtual_time;
+        let (mut audio, mut other) = (f64::INFINITY, f64::INFINITY);
+        for flow in self.flows.iter().filter(|flow| flow.queued > 0) {
+            let start = flow.start(virtual_time);
+            if flow.audio {
+                audio = audio.min(start);
+            } else {
+                other = other.min(start);
+            }
+        }
+        if audio > other {
+            return None;
+        }
+        self.held_audio
+            .iter()
+            .position(|packet| {
+                self.flow_of(packet).is_some_and(|index| {
+                    let flow = &self.flows[index];
+                    flow.audio && flow.queued > 0 && flow.start(virtual_time) == audio
+                })
+            })
+            .or(Some(0))
     }
 
     /// The bucket releases are metered through now: the probe cluster's while one is being
@@ -874,6 +1083,24 @@ impl PacerInterceptor {
     /// The instant the next packet can be released: the head of the media queue, or of the
     /// padding while no media waits (padding has no queue time bound to wake for).
     fn next_release(&self) -> Option<Instant> {
+        let media = self.next_queue_release();
+        if self.held_audio.is_empty() {
+            return media;
+        }
+        // Held audio: its budget when it is its turn, and the queue time bound of the oldest.
+        let by_budget = self
+            .audio_turn()
+            .and_then(|index| self.held_audio.get(index))
+            .and_then(|packet| self.bucket().releasable_at(Self::bits_of(packet)));
+        let by_limit = self
+            .queue_time_limit
+            .zip(self.held_audio.front())
+            .map(|(limit, oldest)| oldest.now + limit);
+        [media, by_budget, by_limit].into_iter().flatten().min()
+    }
+
+    /// [`Self::next_release`] of the media queue and the padding.
+    fn next_queue_release(&self) -> Option<Instant> {
         let Some(head) = self.queue.front() else {
             let (_, head) = self.padding.front()?;
             return self.bucket().releasable_at(Self::bits_of(head));
@@ -1117,6 +1344,8 @@ impl PacerInterceptor {
             }
         }
         self.queued_bits = 0.0;
+        // Audio is not flushed: nothing is left for held audio to wait behind.
+        self.release_held_audio(now);
         self.flows.clear();
         self.virtual_time = 0.0;
         self.flushes += 1;
@@ -1313,6 +1542,14 @@ impl PacerInterceptor {
         if self.queue.is_empty() {
             self.queued_bits = 0.0;
         }
+        for packet in std::mem::take(&mut self.held_audio) {
+            if self.is_not_sending(&packet) {
+                self.unhold(&packet);
+                self.drop_not_sending(&packet);
+            } else {
+                self.held_audio.push_back(packet);
+            }
+        }
         let mut padding = VecDeque::with_capacity(self.padding.len());
         for (cluster, packet) in std::mem::take(&mut self.padding) {
             if self.is_not_sending(&packet) {
@@ -1435,7 +1672,7 @@ impl PacerInterceptor {
         // A new frame lost (not only the rest of one already discarded): the stream needs a
         // key frame, asked for the way a receiver asks, so the application's PLI handling
         // answers it.
-        if frames > 0 && !self.repair_flows.contains(&ssrc) {
+        if frames > 0 && !self.repair_flows.contains(&ssrc) && !self.audio.contains(&ssrc) {
             self.read_queue.push_back(TaggedPacket {
                 now,
                 transport: TransportContext::default(),
@@ -1573,6 +1810,8 @@ struct FairFlow {
     /// The finish tag of the last of its packets served: payload octets over the weight, in
     /// the share's virtual time.
     finish: f64,
+    /// An audio stream: its waiting packets are held audio, not in the queue.
+    audio: bool,
 }
 
 impl FairFlow {
@@ -1802,7 +2041,16 @@ impl PacerInterceptor {
         // Audio is never queued behind video: its packets are small and few, and a voice that
         // waits behind a video backlog is the call breaking up. It leaves at once and is
         // charged to the budget, which the packets behind it then wait out.
+        // Unless it is above its share while other streams wait (RFC 8835 section 4.1): then
+        // it waits for its turn.
         if self.is_audio(&msg) {
+            if self.audio_in_share {
+                if self.audio_waits(&msg) {
+                    self.hold_audio(msg);
+                    return Ok(not_sending);
+                }
+                self.charge_audio(&msg, false);
+            }
             let bits = Self::bits_of(&msg);
             if !self.try_spend(bits) {
                 self.pacer.consume(bits);
@@ -1835,7 +2083,10 @@ impl PacerInterceptor {
         // Inside the budget and first in line: it leaves now. The budget is the bound on what
         // may enter the path at once, so nothing is gained by holding the packet for a timer.
         // Queued padding is not in line ahead of media.
-        if self.immediate_release && self.queue.is_empty() && (!padding || self.padding.is_empty())
+        if self.immediate_release
+            && self.queue.is_empty()
+            && self.held_audio.is_empty()
+            && (!padding || self.padding.is_empty())
         {
             let bits = Self::bits_of(&msg);
             if self.try_spend(bits) {
@@ -1957,15 +2208,38 @@ impl PacerInterceptor {
     fn release_due(&mut self, now: Instant) {
         self.refill(now);
         self.follow_queue(now);
+        if !self.held_audio.is_empty() {
+            self.drop_overdue_audio(now);
+        }
 
-        while let Some(head) = self.queue.front() {
+        loop {
+            // Held audio whose turn it is (and no overdue head to deal with first).
+            let head_overdue = self.queue.front().is_some_and(|head| {
+                self.queue_time_limit
+                    .is_some_and(|limit| now.saturating_duration_since(head.now) >= limit)
+                    && (self.queue_overflow == QueueOverflow::Drain || self.ages_out(head))
+            });
+            if !head_overdue && let Some(index) = self.audio_turn() {
+                let bits = self.held_audio.get(index).map_or(0.0, Self::bits_of);
+                if !self.try_spend(bits) {
+                    break;
+                }
+                let mut packet = self
+                    .held_audio
+                    .remove(index)
+                    .expect("index within the hold");
+                self.charge_audio(&packet, true);
+                packet.now = now;
+                self.release(packet, bits);
+                continue;
+            }
+            let Some(head) = self.queue.front() else {
+                break;
+            };
             let mut bits = Self::bits_of(head);
             // Past the queue time limit the head is dropped (`Drop`) or leaves whatever the
             // budget says (`Drain`).
-            let overdue = self
-                .queue_time_limit
-                .is_some_and(|limit| now.saturating_duration_since(head.now) >= limit)
-                && (self.queue_overflow == QueueOverflow::Drain || self.ages_out(head));
+            let overdue = head_overdue;
             // The packet that leaves: the overdue head, or the one whose turn it is in the
             // share by priority (the head unless several streams wait).
             let mut index = 0;
@@ -2009,6 +2283,8 @@ impl PacerInterceptor {
         }
         if self.queue.is_empty() {
             self.queued_bits = 0.0;
+        }
+        if self.queue.is_empty() && self.held_audio.is_empty() {
             // No media waits: padding leaves from what the budget has left, never over it.
             while let Some((_, head)) = self.padding.front() {
                 let bits = Self::bits_of(head);
@@ -2030,6 +2306,11 @@ impl Interceptor for PacerInterceptor {
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         if info.mime_type.to_ascii_lowercase().starts_with("audio/") {
             self.audio.extend(crate::twcc::flow_ssrcs(info));
+            // One flow with its stream in the share by priority.
+            for repair in info.ssrc_rtx.into_iter().chain(info.ssrc_fec) {
+                self.repaired_by.retain(|(ssrc, _)| *ssrc != repair);
+                self.repaired_by.push((repair, info.ssrc));
+            }
         } else {
             self.video.insert(info.ssrc);
             self.repair_flows

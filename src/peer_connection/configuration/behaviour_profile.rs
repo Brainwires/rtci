@@ -1292,6 +1292,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.pacer_queue_overflow,
     },
     {
+        id: "pacer.audio-in-share",
+        setting: "DefaultInterceptorOptions::pacer_audio_in_share",
+        clause: "RFC 8835 4.1",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc modules/pacing/pacing_controller.cc @ a222406d: pace_audio_ is set only by the WebRTC-Pacer-BlockAudio field trial (line 66), and without it NextUnpacedSendTime sends a queued audio packet at once (lines 730-737); modules/pacing/prioritized_packet_queue.cc GetPriorityForType (lines 42-44: 'Audio is always prioritized over other packet types'). An audio stream above its share takes what it writes from the other streams. Performance: same as Rfc for audio within its share (never held under either)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.pacer_audio_in_share = v,
+        read: |o: &DefaultInterceptorOptions| o.pacer_audio_in_share,
+    },
+    {
         id: "cc.probe-after-drop",
         setting: "DefaultInterceptorOptions::probe_after_drop",
         clause: "RFC 8836 2 (1f)",
