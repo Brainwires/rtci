@@ -624,7 +624,7 @@ impl RTCRtpTransceiverInternal {
         }
 
         self.local_codec_preferences.clone_from(&codecs);
-        self.preferred_codecs = codecs;
+        drop(codecs);
         self.send_codecs_from_remote = false;
 
         Ok(())
