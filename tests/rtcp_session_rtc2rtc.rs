@@ -1134,8 +1134,11 @@ fn the_answerer_sends_the_unilateral_xr_blocks_the_offer_asks_for() -> Result<()
             Peer::new("10.0.0.2:5000", false)?,
         ])
     };
+    // The answerer with a tap below its RTCP session: what it sends, before SRTCP.
+    let (answerer, tap) = Peer::tapped_with("10.0.0.2:5000", |_| {})?;
+    let peers = [Peer::new("10.0.0.1:5000", false)?, answerer];
 
-    let (mut world, sender) = World::connected_peers_edited(offerers()?, None, asking, false)?;
+    let (mut world, sender) = World::connected_peers_edited(peers, None, asking, false)?;
     let answer = world.peers[1]
         .pc
         .current_local_description()
@@ -1148,6 +1151,64 @@ fn the_answerer_sends_the_unilateral_xr_blocks_the_offer_asks_for() -> Result<()
     assert_eq!(vec!["a=rtcp-xr:rcvr-rtt=all"], rtcp_xr, "{answer}");
     let (ssrc, _, _) = world.sender_stream(sender);
     world.send_media(sender, FIRST_SEQ, 150)?;
+
+    // 1. Negotiation: the answerer's receiver has the formats in its codecs' feedback.
+    let receiver = *world.peers[1].opened.first().expect("the track opened");
+    let feedback: Vec<(String, String)> = world.peers[1]
+        .pc
+        .rtp_receiver(receiver)
+        .expect("receiver")
+        .get_parameters()
+        .rtp_parameters
+        .codecs
+        .iter()
+        .filter(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_VP8))
+        .flat_map(|c| c.rtp_codec.rtcp_feedback.iter())
+        .map(|f| (f.typ.clone(), f.parameter.clone()))
+        .collect();
+    for format in ["pkt-loss-rle", "voip-metrics"] {
+        assert!(
+            feedback.contains(&("xr".to_owned(), format.to_owned())),
+            "negotiated for the receiver: {format} in {feedback:?}"
+        );
+    }
+    // 2. Generation: the answerer's RTCP session sent both blocks about the stream.
+    let sent = {
+        use rtci::rtcp::extended_report::{ExtendedReport, RLEReportBlock, VoIPMetricsReportBlock};
+        let tap = tap.lock().expect("tap");
+        let mut found = (0usize, 0usize);
+        for left in tap.iter() {
+            let Left::Rtcp(packets) = left else { continue };
+            for xr in packets
+                .iter()
+                .filter_map(|p| p.as_any().downcast_ref::<ExtendedReport>())
+            {
+                for block in &xr.reports {
+                    let any = block.as_any();
+                    if any
+                        .downcast_ref::<RLEReportBlock>()
+                        .is_some_and(|b| b.is_loss_rle && b.ssrc == ssrc)
+                    {
+                        found.0 += 1;
+                    }
+                    if any
+                        .downcast_ref::<VoIPMetricsReportBlock>()
+                        .is_some_and(|b| b.ssrc == ssrc)
+                    {
+                        found.1 += 1;
+                    }
+                }
+            }
+        }
+        found
+    };
+    assert!(
+        sent.0 > 0 && sent.1 > 0,
+        "sent by the answerer: Loss RLE {}, VoIP Metrics {}",
+        sent.0,
+        sent.1
+    );
+    // 3. Delivery: the offerer reads them.
     let (loss, voip) = xr_blocks_about(&world.peers[0], ssrc);
     assert!(loss > 0 && voip > 0, "Loss RLE {loss}, VoIP Metrics {voip}");
 
