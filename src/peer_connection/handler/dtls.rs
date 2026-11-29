@@ -322,6 +322,10 @@ impl<'a> DtlsHandler<'a> {
     /// and its endpoint is dropped, which erases its keys (docs/key-erasure.md). What still
     /// arrives on its addresses is refused from now on.
     fn close_previous_association(&mut self, now: Instant) {
+        // MUTATION (dtls-39): the replaced association is never retired.
+        if self.ctx.dtls_transport.previous_association.is_open() {
+            return;
+        }
         if !self.ctx.dtls_transport.previous_association.is_open() {
             return;
         }
