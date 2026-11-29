@@ -1016,7 +1016,10 @@ impl H264Packet {
         if let Some(buffer) = &mut self.deinterleaving {
             units = units
                 .into_iter()
-                .flat_map(|unit| buffer.push_at(now, unit))
+                .flat_map(|unit| {
+                    let _ = now;
+                    buffer.push(unit)
+                })
                 .collect();
         }
         Ok(self.format(&units))
