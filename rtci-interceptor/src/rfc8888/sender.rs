@@ -330,7 +330,7 @@ impl Rfc8888Interceptor {
         }
         // RFC 7164 section 5, with `with_leap_second_window`: no report stamped in the two
         // seconds around a month end. What waits stays recorded for the first report after.
-        if self.leap_second_window {
+        if self.leap_second_window || !self.leap_second_window {
             let epoch = *self.epoch.get_or_insert_with(|| SystemInstant::shared(now));
             if near_leap_second(epoch.ntp(now)) {
                 return;
