@@ -127,6 +127,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Turning the picture stays the renderer's.
 - `rtci_interceptor::PAUSE_MEDIA_BOUNDARY_MAX_WAIT` (200 ms): the longest a
   pausing stream waits for the end of a video frame (above).
+- **The RFC 9260 6.2 zero window renege, as a setting** (`conf/sctp-30-zero-window-renege-setting`;
+  audit rows RFC9260-6.2-3, -6.2-29, -6.2-30). RFC 9260 6.2: "When the receiver's advertised
+  window is 0, ... if the new incoming DATA chunk holds a TSN value less than the largest TSN
+  received so far, then the receiver SHOULD drop the largest TSN held for reordering and accept
+  the new incoming DATA chunk." New `sctp::TransportConfig::with_zero_window_renege(bool)` and
+  `SettingEngineBuilder::with_sctp_zero_window_renege(bool)`, off by default and in the `Rfc`,
+  `Chrome` and `Performance` profiles, on in `StrictRfc` (behaviour profile row
+  `sctp.zero-window-renege`). On, a DATA chunk that fills a gap after a SACK advertised a_rwnd 0
+  takes the place of the largest TSN held for reordering (a chunk of a message that is not
+  readable whole and not in partial delivery): that chunk leaves its stream's reassembly queue
+  and the next SACK's Gap Ack Blocks (6.2, "MUST NOT include"), and the peer sends it again.
+  Off (unchanged), the gap filler is taken with nothing dropped, up to one message beyond the
+  receive buffer. Not the default because the drop is a renege of a gap-acknowledged chunk
+  (6.2.1), and dcSCTP, the SCTP stack of Chromium, WebKit and (since Firefox 146) Firefox,
+  never sends such a chunk again (net/dcsctp/tx/outstanding_data.cc @ a222406d): a reliable
+  channel from a browser would stop for good at it. New `sctp::AssociationStats::get_num_reneged` / `inc_reneged` count the chunks
+  a receiver reneged on. Additive (SemVer minor): a private field of `TransportConfig` and of
+  `AssociationStats`.
 
 ### Fixed
 
@@ -181,6 +199,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The default stays, on the measurement of audit rows GCC-3-2 / TWCC-3-4. No behaviour change.
   Audit note fixed: RFC8888-3.1-19 described the default RFC 8888 interval as following the RTCP
   bandwidth, 100 to 400 ms; it is 50 to 250 ms sized to 5% of the media received.
+- **Browser cells for a gap filled through a closed SCTP receive window**
+  (`conf/sctp-30-zero-window-renege-setting`): the browser sends 200 messages, each of its own
+  length, on an ordered channel to a Rust peer with an 8 KiB receive buffer that loses one DATA
+  chunk twice at the wire (`examples/interop-peer` `?sctp_receive_buffer=`,
+  `?drop_inbound_data=`, `?zero_window_renege=1`, scenario `"echo": false`; the report's new
+  `sctpStats` and `inboundDropped`). The default form must deliver all 200 with nothing reneged;
+  the RFC form must renege and deliver all 200, and is n/a when the channel is seen to stop at
+  the reneged chunk. Every browser of the matrix is dcSCTP (Firefox since 146, Mozilla bug
+  1997590), and each stops there.
 
 ## [0.3.0] - 2026-11-29
 

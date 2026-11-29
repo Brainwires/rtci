@@ -2310,6 +2310,9 @@ mod undelivered_test;
 #[path = "zero_window_progress_test.rs"]
 mod zero_window_progress_test;
 
+#[path = "zero_window_renege_test.rs"]
+mod zero_window_renege_test;
+
 #[path = "reset_reuse_test.rs"]
 mod reset_reuse_test;
 

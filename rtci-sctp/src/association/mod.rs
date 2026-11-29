@@ -374,6 +374,8 @@ pub struct Association {
     max_receive_message_size: u32,
     /// See [`TransportConfig::with_zero_window_overcommit`].
     zero_window_overcommit: bool,
+    /// See [`TransportConfig::with_zero_window_renege`].
+    zero_window_renege: bool,
     /// See [`TransportConfig::with_handshake_timers_back_off_rto`].
     handshake_timers_back_off_rto: bool,
     /// The partial delivery point (RFC 6458 8.1.21): see
@@ -688,6 +690,7 @@ impl Default for Association {
             max_message_size: 0,
             max_receive_message_size: 0,
             zero_window_overcommit: false,
+            zero_window_renege: false,
             handshake_timers_back_off_rto: true,
             partial_delivery_point: 1,
             will_send_shutdown: false,
@@ -888,6 +891,7 @@ impl Association {
             max_message_size: config.max_message_size(),
             max_receive_message_size: config.max_receive_message_size(),
             zero_window_overcommit: config.zero_window_overcommit(),
+            zero_window_renege: config.zero_window_renege(),
             handshake_timers_back_off_rto: config.handshake_timers_back_off_rto(),
             partial_delivery_point: config.partial_delivery_point(),
             transport_config: Some(config.clone()),
@@ -3762,7 +3766,39 @@ impl Association {
         let mut taken_through_closed_window = false;
         if can_push {
             if self.get_or_create_stream(d.stream_identifier).is_some() {
-                if self.get_my_receiver_window_credit() > 0 {
+                // RFC 9260 6.2: "When the receiver's advertised window is 0, ... if the new
+                // incoming DATA chunk holds a TSN value less than the largest TSN received so
+                // far, then the receiver SHOULD drop the largest TSN held for reordering and
+                // accept the new incoming DATA chunk." With
+                // `TransportConfig::with_zero_window_renege` a gap filler takes that chunk's
+                // place (a renege, 6.2.1). The condition is the window last advertised, not the
+                // space left: silly window avoidance advertises 0 with up to a full chunk
+                // free (`advertised_window`), and a sender stopped by that a_rwnd sends nothing
+                // more that would use the rest. Not taken past one inbound message beyond the
+                // buffer, as below.
+                let renege = if self.zero_window_renege
+                    && window_was_closed
+                    && self
+                        .payload_queue
+                        .get_last_tsn_received()
+                        .is_some_and(|last_tsn| sna32lt(d.tsn, *last_tsn))
+                {
+                    let held = self.bytes_in_reassembly_queues();
+                    let limit = self.max_receive_buffer_size as usize
+                        + self.max_receive_message_size as usize;
+                    self.zero_window_renege_candidate()
+                        .filter(|&(_, _, freed)| {
+                            held.saturating_sub(freed) + d.user_data.len() <= limit
+                        })
+                } else {
+                    None
+                };
+                if let Some((tsn, stream, _)) = renege {
+                    self.renege_held(tsn, stream);
+                    self.payload_queue.push(d.clone(), self.peer_last_tsn);
+                    stream_handle_data = true;
+                    taken_through_closed_window = true;
+                } else if self.get_my_receiver_window_credit() > 0 {
                     // Pass the new chunk to stream level as soon as it arrives
                     self.payload_queue.push(d.clone(), self.peer_last_tsn);
                     stream_handle_data = true;
@@ -3888,6 +3924,48 @@ impl Association {
         self.offer_partial_delivery();
 
         self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
+    }
+
+    /// RFC 9260 6.2, the zero window renege: "the largest TSN held for reordering", its stream
+    /// and its user data's length. The largest TSN above the cumulative TSN whose chunk its
+    /// stream's reassembly queue still holds in a message that is not readable whole and not
+    /// in partial delivery (`ReassemblyQueue::remove_held`); a chunk the application can read
+    /// now, has read part of, or that waits for a stream reset is not held for reordering.
+    fn zero_window_renege_candidate(&self) -> Option<(u32, StreamId, usize)> {
+        self.payload_queue.sorted.iter().rev().find_map(|&tsn| {
+            let c = self.payload_queue.get(tsn)?;
+            if c.user_data.is_empty() {
+                return None;
+            }
+            let s = self.streams.get(&c.stream_identifier)?;
+            s.reassembly_queue.is_held_for_reordering(tsn).then_some((
+                tsn,
+                c.stream_identifier,
+                c.user_data.len(),
+            ))
+        })
+    }
+
+    /// Drops the chunk with `tsn`, held for reordering on `stream` (see
+    /// `zero_window_renege_candidate`), from its reassembly queue and from the TSNs held above
+    /// the cumulative TSN: it is no longer reported in a Gap Ack Block (RFC 9260 6.2: the
+    /// receiver "MUST NOT include" DATA it no longer holds), and the peer sends it again.
+    fn renege_held(&mut self, tsn: u32, stream: StreamId) {
+        let Some(s) = self.streams.get_mut(&stream) else {
+            return;
+        };
+        let bytes_before = s.get_num_bytes_in_reassembly_queue();
+        if s.reassembly_queue.remove_held(tsn).is_none() {
+            return;
+        }
+        self.reindex_stream(stream, bytes_before);
+        self.payload_queue.remove(tsn);
+        self.stats.inc_reneged();
+        debug!(
+            "[{}] receive window closed: dropped tsn={} of stream {} held for reordering, to \
+             take a chunk that fills a gap (RFC 9260 6.2)",
+            self.side, tsn, stream
+        );
     }
 
     /// Hands a DATA chunk that was accepted to its stream.

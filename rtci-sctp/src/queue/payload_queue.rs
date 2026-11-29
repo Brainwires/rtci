@@ -57,6 +57,19 @@ impl MessageTsns {
         }
     }
 
+    /// Removes `tsn` wherever it is. Returns whether the entry is left empty.
+    fn remove(&mut self, tsn: u32) -> bool {
+        match self {
+            Self::One(first) => *first == tsn,
+            Self::Fragmented(tsns) => {
+                if let Some(index) = tsns.iter().position(|&item| item == tsn) {
+                    tsns.remove(index);
+                }
+                tsns.is_empty()
+            }
+        }
+    }
+
     fn to_vec(&self) -> Vec<u32> {
         match self {
             Self::One(tsn) => vec![*tsn],
@@ -169,6 +182,29 @@ impl PayloadQueue {
         }
         let c = entry.remove();
         self.sorted.pop_front();
+        if !c.payload_held {
+            self.n_bytes -= c.user_data.len();
+            self.n_wire_bytes -= counted_wire_size(&c);
+        }
+        Some(c)
+    }
+
+    /// Removes the chunk with `tsn` wherever it is in the queue: a receiver dropping a chunk
+    /// it holds above its cumulative TSN (RFC 9260 6.2, the zero window renege). Its TSN is
+    /// then neither held nor reported.
+    pub(crate) fn remove(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
+        let idx = self.sorted.partition_point(|&x| sna32lt(x, tsn));
+        if self.sorted.get(idx) != Some(&tsn) {
+            return None;
+        }
+        let c = self.chunk_map.remove(&tsn)?;
+        self.sorted.remove(idx);
+        if let Some(id) = Self::abandonment_id(&c)
+            && let Some(tsns) = self.message_tsns.get_mut(&id)
+            && tsns.remove(tsn)
+        {
+            self.message_tsns.remove(&id);
+        }
         if !c.payload_held {
             self.n_bytes -= c.user_data.len();
             self.n_wire_bytes -= counted_wire_size(&c);
