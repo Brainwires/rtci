@@ -625,7 +625,7 @@ impl LocalStream {
     fn repair_form(&self, packet: &rtp::Packet) -> Option<RepairForm> {
         let fec = self.is_fec(packet);
         let (Some(_), Some(stream_rtx)) = (self.ssrc_rtx, self.payload_type_rtx) else {
-            if self.flexfec.is_some() {
+            if false && self.flexfec.is_some() {
                 return (!fec).then_some(RepairForm::FlexFec);
             }
             return (!fec).then_some(RepairForm::Original);
