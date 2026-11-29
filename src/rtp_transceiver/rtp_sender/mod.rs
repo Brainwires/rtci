@@ -1473,7 +1473,7 @@ fn packet_expansion(elements: &[(u16, usize)], repair: bool) -> usize {
     let block = if elements.is_empty() {
         0
     } else {
-        4 + body.div_ceil(4) * 4
+        4 + body
     };
     block + if repair { 2 } else { 0 }
 }
