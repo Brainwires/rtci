@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives the frame and the synchronization source no capture time, and a received XR receiver
   reference time is not answered (the DLRR block keeps the one before), as received sender
   reports from there were already ignored. RFC 8888 report timestamps are still written and
-  read there, by decision (`draft-work.md` #25): the rows stay `partial`.
+  read there by default; the RFC 7164 form is a setting (see Added).
 - **rtci-video sends an RPSI with a key-frame request where `nack rpsi` was negotiated**
   (`conf/should-6-mdns-and-misc`; RFC 8834 section 5.1.4: "Receivers that detect that
   encoder-decoder synchronization has been lost SHOULD generate an RPSI feedback message if the
@@ -323,6 +323,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **RFC 7164's form for RFC 8888 report timestamps, opt-in** (`conf/should-6-mdns-and-misc`;
+  audit rows RFC7164-5-3, RFC8834-4.10-1, now `setting` (measured)).
+  `Rfc8888Builder::with_leap_second_window(true)`: no RFC 8888 report is generated in the two
+  seconds around a month end (what arrived goes in the first report after);
+  `CongestionControlBuilder::with_leap_second_window(true)` (and `with_wall_clock`): a received
+  report stamped there gives loss and arrival but no arrival times or round-trip time.
+  `DefaultInterceptorOptions::rfc8888_leap_second_window` sets both: `false` by default (two
+  seconds without feedback take a Gcc sender to 1/8 of its target, measured by
+  `congestion_control_limits.rs::two_seconds_without_feedback_cut_the_target`), `true` in the
+  `StrictRfc` profile (row `cc.rfc8888-leap-second-window`).
+- **The mDNS QU setting is governed by the behaviour profiles**: `StrictRfc` turns
+  `SettingEngineBuilder::with_multicast_dns_unicast_response` on (row `mdns.unicast-response`;
+  the default stays off: with another responder first on port 5353 a QU query resolves only at
+  the 1 s retry, measured in rtci-mdns; audit row MDNSICE-3.2.1-4, now `setting` (measured)).
 - **A per-datagram mDNS destination and the link's subnets as driver inputs**
   (`conf/should-6-mdns-and-misc`; RFC 6762 section 5.5: "When a Multicast DNS responder
   receives a query via direct unicast, it SHOULD respond as it would for "QU" questions", and
@@ -517,8 +531,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audit (`conf/should-6-mdns-and-misc`): WEBRTC-4.9.2-5 is `n/a` (the keying material of W3C
   4.9.2 is the certificate's private key; where it is stored is neither an algorithm step nor
   API-observable, and a module safe from the process's own memory is a platform facility; the
-  engine signs through `SigningKey` without holding the key). MDNSICE-3.2.1-4 and
-  RFC8842-5.5-3 stay `partial`, their notes say what would close them.
+  engine signs through `SigningKey` without holding the key). RFC8842-5.5-3 stays `partial`
+  (its note says what would close it, and that the text is a NOTE without an RFC 2119 keyword).
 
 - Audit only: three SHOULD rows whose notes predated the code they describe are now `tested`
   (`conf/audit-10-should-stale-rows`, no engine change): TWCC-3.1.1-2 (a packet reported not
