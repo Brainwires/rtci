@@ -225,6 +225,57 @@ fn test_sender_report_roundtrip() {
         ),
     ];
 
+    // RFC 3550 6.4.1: the SR as it is on the wire, written out for the cases that marshal, so
+    // that the encoding is checked against the RFC's layout and not only against the decoder.
+    let wire: [&[u8]; 3] = [
+        &[
+            0x82, 0xc8, 0x00, 0x12, // v=2, p=0, RC=2, SR, length = 19 words - 1
+            0x00, 0x00, 0x00, 0x01, // SSRC of sender
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xe7, // NTP 999
+            0x00, 0x00, 0x02, 0x2b, // RTP timestamp 555
+            0x00, 0x00, 0x00, 0x20, // sender's packet count 32
+            0x00, 0x00, 0x00, 0x0b, // sender's octet count 11
+            0x00, 0x00, 0x00, 0x02, // SSRC_1
+            0x02, 0x00, 0x00, 0x03, // fraction lost 2, cumulative lost 3
+            0x00, 0x00, 0x00, 0x04, // extended highest sequence number
+            0x00, 0x00, 0x00, 0x05, // jitter
+            0x00, 0x00, 0x00, 0x06, // LSR
+            0x00, 0x00, 0x00, 0x07, // DLSR
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // report block 2: all zero
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        &[
+            0x81, 0xc8, 0x00, 0x0c, // RC=1, length = 13 words - 1
+            0x00, 0x00, 0x00, 0x02, // SSRC of sender
+            0, 0, 0, 0, 0, 0, 0, 0, // NTP
+            0, 0, 0, 0, // RTP timestamp
+            0, 0, 0, 0, // packet count
+            0, 0, 0, 0, // octet count
+            0x00, 0x00, 0x03, 0xe7, // SSRC_1 999
+            0x1e, 0x00, 0x30, 0x39, // fraction lost 30, cumulative lost 12345
+            0x00, 0x00, 0x00, 0x63, // 99
+            0x00, 0x00, 0x00, 0x16, // 22
+            0x00, 0x00, 0x00, 0x5c, // 92
+            0x00, 0x00, 0x00, 0x2e, // 46
+        ],
+        &[
+            0x81, 0xc8, 0x00, 0x0d, // RC=1, length = 14 words - 1
+            0x00, 0x00, 0x00, 0x02, // SSRC of sender
+            0, 0, 0, 0, 0, 0, 0, 0, // NTP
+            0, 0, 0, 0, // RTP timestamp
+            0, 0, 0, 0, // packet count
+            0, 0, 0, 0, // octet count
+            0x00, 0x00, 0x03, 0xe7, // SSRC_1 999
+            0x1e, 0x00, 0x30, 0x39, // fraction lost 30, cumulative lost 12345
+            0x00, 0x00, 0x00, 0x63, // 99
+            0x00, 0x00, 0x00, 0x16, // 22
+            0x00, 0x00, 0x00, 0x5c, // 92
+            0x00, 0x00, 0x00, 0x2e, // 46
+            0x01, 0x02, 0x03, 0x04, // profile-specific extension
+        ],
+    ];
+
+    let mut checked = 0;
     for (name, want, want_error) in tests {
         let got = want.marshal();
 
@@ -233,6 +284,10 @@ fn test_sender_report_roundtrip() {
             want_error.is_none(),
             "Marshal {name}: err = {got:?}, want {want_error:?}"
         );
+        if let Ok(bytes) = &got {
+            assert_eq!(&bytes[..], wire[checked], "{name}: the bytes on the wire");
+            checked += 1;
+        }
 
         if let Some(err) = want_error {
             let got_err = got.err().unwrap();
@@ -251,6 +306,7 @@ fn test_sender_report_roundtrip() {
             )
         }
     }
+    assert_eq!(checked, wire.len());
 }
 
 /// A sender report with no report block.

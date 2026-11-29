@@ -334,8 +334,17 @@ fn test_twcc_sender_sequence_wraparound() {
 // TWCC Receiver Tests
 // =============================================================================
 
+/// draft-ietf-rmcat-gcc-02 section 3 (send-side variant) with the transport-wide feedback of
+/// draft-holmer-rmcat-transport-wide-cc-extensions-01 section 3.1: the receiver records the
+/// arrival time and transport-wide sequence number of each packet and feeds them back
+/// periodically. Nothing leaves before the interval (100 ms from the first packet) has run;
+/// then one TransportLayerCC reports the five packets: base sequence 0, a status count of 5,
+/// all received, the reference time and the deltas of their arrivals (0 ms, then 10 ms
+/// apart), for the media source they came from.
 #[test]
 fn test_twcc_receiver_generates_feedback_on_timeout() {
+    use rtcp::transport_feedbacks::transport_layer_cc::{SymbolTypeTcc, TransportLayerCc};
+
     let mut chain = Registry::new()
         .with(
             Slot::TwccReceiver,
@@ -367,31 +376,72 @@ fn test_twcc_receiver_generates_feedback_on_timeout() {
     // Drain read packets
     while chain.poll_read().is_some() {}
 
+    macro_rules! feedback_of {
+        ($chain:expr) => {{
+            let mut feedback: Vec<TransportLayerCc> = vec![];
+            while let Some(pkt) = $chain.poll_write() {
+                if let Packet::Rtcp(rtcp_packets) = &pkt.message.packet {
+                    for rtcp_pkt in rtcp_packets {
+                        if let Some(tlcc) = rtcp_pkt.as_any().downcast_ref::<TransportLayerCc>() {
+                            feedback.push(tlcc.clone());
+                        }
+                    }
+                }
+            }
+            feedback
+        }};
+    }
+
+    // Not before the interval.
+    assert_eq!(
+        chain.poll_timeout(),
+        Some(base_time + Duration::from_millis(100))
+    );
+    chain
+        .handle_timeout(base_time + Duration::from_millis(99))
+        .unwrap();
+    assert!(
+        feedback_of!(chain).is_empty(),
+        "no feedback before the interval has run"
+    );
+
     // Trigger timeout
     chain
         .handle_timeout(base_time + Duration::from_millis(150))
         .unwrap();
 
-    // Check for TransportLayerCC feedback
-    let mut feedback_found = false;
-    while let Some(pkt) = chain.poll_write() {
-        if let Packet::Rtcp(rtcp_packets) = &pkt.message.packet {
-            for rtcp_pkt in rtcp_packets {
-                if rtcp_pkt
-                    .as_any()
-                    .downcast_ref::<rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc>(
-                    )
-                    .is_some()
-                {
-                    feedback_found = true;
-                }
-            }
-        }
-    }
-
-    assert!(
-        feedback_found,
+    let feedback = feedback_of!(chain);
+    assert_eq!(
+        feedback.len(),
+        1,
         "TransportLayerCC feedback should be generated on timeout"
+    );
+    let tlcc = &feedback[0];
+    assert_eq!(tlcc.media_ssrc, ssrc);
+    assert_eq!(tlcc.base_sequence_number, 0);
+    assert_eq!(tlcc.packet_status_count, 5);
+    assert_eq!(tlcc.reference_time, 0);
+    assert_eq!(tlcc.fb_pkt_count, 0);
+    let deltas: Vec<(SymbolTypeTcc, i64)> = tlcc
+        .recv_deltas
+        .iter()
+        .map(|delta| (delta.type_tcc_packet, delta.delta))
+        .collect();
+    assert_eq!(
+        deltas,
+        vec![
+            (SymbolTypeTcc::PacketReceivedSmallDelta, 0),
+            (SymbolTypeTcc::PacketReceivedSmallDelta, 10_000),
+            (SymbolTypeTcc::PacketReceivedSmallDelta, 10_000),
+            (SymbolTypeTcc::PacketReceivedSmallDelta, 10_000),
+            (SymbolTypeTcc::PacketReceivedSmallDelta, 10_000),
+        ],
+        "arrival deltas in microseconds"
+    );
+    // The next report waits for the next interval and has nothing new to say.
+    assert_eq!(
+        chain.poll_timeout(),
+        Some(base_time + Duration::from_millis(250))
     );
 }
 

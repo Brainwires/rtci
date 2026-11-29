@@ -3179,6 +3179,19 @@ mod tests {
         // instant off its construction seed.
         assert_eq!(ctx.now, t(0));
 
+        // RFC 8261 section 6.1: the association is set up over an established DTLS
+        // connection. Before the handshake completes nothing goes out, even when the
+        // association is asked for (as a negotiation of `a=sctp-port` asks for it).
+        {
+            let mut handler = SctpHandler::new(&mut ctx, 0);
+            handler.connect(t(3)).expect("connect before DTLS");
+            assert!(
+                handler.poll_write().is_none(),
+                "nothing is sent before the DTLS handshake completes"
+            );
+        }
+        assert!(ctx.sctp_transport.sctp_associations.is_empty());
+
         {
             let mut handler = SctpHandler::new(&mut ctx, 0);
             handler

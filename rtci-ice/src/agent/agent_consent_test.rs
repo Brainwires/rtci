@@ -142,6 +142,108 @@ fn test_responses_to_our_checks_keep_consent() {
         assert_eq!(a.connection_state, ConnectionState::Connected, "at {secs}s");
     }
     assert!(a.remote_candidates[0].last_consent().is_some());
+
+    // RFC 8489 section 9.1.3: the answer to a request that carries MESSAGE-INTEGRITY (and not
+    // MESSAGE-INTEGRITY-SHA256) carries MESSAGE-INTEGRITY, keyed with the password the
+    // request was checked with (this agent's own), and no USERNAME (9.1.3) or
+    // MESSAGE-INTEGRITY-SHA256.
+    let now = base + Duration::from_secs(60);
+    let mut req = peer_request(&a);
+    assert!(req.contains(stun::attributes::ATTR_MESSAGE_INTEGRITY));
+    assert!(!req.contains(stun::attributes::ATTR_MESSAGE_INTEGRITY_SHA256));
+    let id = req.transaction_id;
+    a.handle_inbound(now, &mut req, 0, remote).unwrap();
+    let mut answers = vec![];
+    while let Some(out) = a.poll_write() {
+        let mut m = Message {
+            raw: out.message.to_vec(),
+            ..Message::default()
+        };
+        if m.decode().is_ok() && m.transaction_id == id {
+            answers.push(m);
+        }
+    }
+    assert_eq!(answers.len(), 1, "one answer to the peer's check");
+    let mut answer = answers.remove(0);
+    assert_eq!(answer.typ, BINDING_SUCCESS);
+    assert!(answer.contains(stun::attributes::ATTR_MESSAGE_INTEGRITY));
+    assert!(!answer.contains(stun::attributes::ATTR_MESSAGE_INTEGRITY_SHA256));
+    assert!(!answer.contains(ATTR_USERNAME));
+    let local_pwd = a.ufrag_pwd.local_credentials.pwd.clone();
+    MessageIntegrity::check(&mut answer, local_pwd.as_bytes(), provider().crypto())
+        .expect("MESSAGE-INTEGRITY keyed with the local password");
+    FINGERPRINT.check(&answer).unwrap();
+}
+
+/// RFC 7675 section 5.1 and RFC 8489 section 9.1.4: consent is granted by an authenticated
+/// response only. Responses to our own checks that are unsigned, or signed with another
+/// password, are discarded: they grant nothing, and consent runs out as if nothing came.
+#[test]
+fn test_unauthenticated_responses_to_our_checks_do_not_keep_consent() {
+    let local: SocketAddr = LOCAL.parse().unwrap();
+    let unsigned = |id: TransactionId| {
+        let mut msg = Message::new();
+        msg.build(&[
+            Box::new(BINDING_SUCCESS),
+            Box::new(id),
+            Box::new(XorMappedAddress {
+                ip: local.ip(),
+                port: local.port(),
+            }),
+            Box::new(FINGERPRINT),
+        ])
+        .unwrap();
+        msg
+    };
+    let wrong_password = |id: TransactionId| {
+        let mut msg = Message::new();
+        msg.build(&[
+            Box::new(BINDING_SUCCESS),
+            Box::new(id),
+            Box::new(XorMappedAddress {
+                ip: local.ip(),
+                port: local.port(),
+            }),
+            Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+                "notremotepwd".to_owned(),
+                provider().crypto(),
+            )),
+            Box::new(FINGERPRINT),
+        ])
+        .unwrap();
+        msg
+    };
+    let answers: [(&str, &dyn Fn(TransactionId) -> Message); 2] =
+        [("unsigned", &unsigned), ("wrong password", &wrong_password)];
+    for (name, answer) in answers {
+        let base = Instant::now();
+        let mut a = connected_agent(base);
+        let remote: SocketAddr = REMOTE.parse().unwrap();
+        let mut answered = 0;
+        for secs in 1..60 {
+            let now = base + Duration::from_secs(secs);
+            a.check_keepalive(now);
+            for id in sent_requests(&mut a) {
+                let mut resp = answer(id);
+                let _ = a.handle_inbound(now, &mut resp, 0, remote);
+                answered += 1;
+            }
+            a.validate_selected_pair(now);
+            if a.get_selected_candidate_pair().is_none() {
+                break;
+            }
+        }
+        assert!(answered > 0, "{name}: our checks were answered");
+        assert!(
+            a.remote_candidates[0].last_consent().is_none(),
+            "{name}: granted consent"
+        );
+        assert!(
+            a.get_selected_candidate_pair().is_none() && a.media_path().is_none(),
+            "{name}: kept consent alive"
+        );
+        assert_ne!(a.connection_state, ConnectionState::Connected, "{name}");
+    }
 }
 
 #[test]

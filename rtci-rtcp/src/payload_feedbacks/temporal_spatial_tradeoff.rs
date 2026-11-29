@@ -226,21 +226,51 @@ mod test {
         assert_eq!(vec![0x0a0b0c0d, 0x0a0b0c0e], tstr.destination_ssrc());
     }
 
+    /// RFC 5104 4.3.3: a TSTN is PSFB (206) FMT=6, "SSRC of media source" not used and 0
+    /// (4.3.3.2), and one or more FCI entries (4.3.3.1) of SSRC, Seq nr., 19 reserved bits sent
+    /// as 0, and the 5-bit Index; the length is 2 + 2 * N words. The bytes are written out.
+    /// Received, the reserved bits and the media source are ignored.
     #[test]
     fn tstn_round_trips_and_is_not_a_tstr() {
         let tstn = TemporalSpatialTradeoffNotification {
-            sender_ssrc: 1,
-            entries: vec![TstEntry {
-                ssrc: 2,
-                sequence_number: 3,
-                index: 4,
-            }],
+            sender_ssrc: 0x01020304,
+            entries: vec![
+                TstEntry {
+                    ssrc: 0x0a0b0c0d,
+                    sequence_number: 3,
+                    index: 4,
+                },
+                TstEntry {
+                    ssrc: 0x0a0b0c0e,
+                    sequence_number: 0xfe,
+                    index: 31,
+                },
+            ],
         };
         let raw = tstn.marshal().unwrap().freeze();
-        assert_eq!(0x86, raw[0]);
+        assert_eq!(
+            &[
+                0x86, 0xce, 0x00, 0x06, // v=2, FMT=6, PSFB, len = 2 + 2 * 2
+                0x01, 0x02, 0x03, 0x04, // sender
+                0x00, 0x00, 0x00, 0x00, // media source: not used, zero
+                0x0a, 0x0b, 0x0c, 0x0d, 0x03, 0x00, 0x00, 0x04, //
+                0x0a, 0x0b, 0x0c, 0x0e, 0xfe, 0x00, 0x00, 0x1f,
+            ][..],
+            &raw[..]
+        );
         assert_eq!(
             tstn,
             TemporalSpatialTradeoffNotification::unmarshal(&mut raw.clone()).unwrap()
+        );
+        // The reserved bits set and a media source given: the same notification.
+        let mut noisy = raw.to_vec();
+        noisy[8..12].copy_from_slice(&[0xff; 4]);
+        noisy[17] = 0xff;
+        noisy[18] = 0xff;
+        noisy[19] |= 0xe0;
+        assert_eq!(
+            tstn,
+            TemporalSpatialTradeoffNotification::unmarshal(&mut Bytes::from(noisy)).unwrap()
         );
         assert_eq!(
             Err(Error::WrongType),

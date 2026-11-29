@@ -1030,13 +1030,53 @@ fn error_causes_are_padded_to_four_bytes() -> Result<()> {
 
 /// An ABORT whose first cause has an odd length still ends the association as the abort it
 /// is, with the cause that follows read correctly.
+///
+/// RFC 9260 3.3.7: an ABORT "with a format error" is silently discarded. The value is the
+/// causes, each padded to four bytes (3.3.10), the last one's padding included: the same
+/// ABORT with one to three bytes after the padded causes is no list of causes, and ends
+/// nothing. The well-formed ABORT is the control, and what it was read as is checked.
 #[test]
 fn an_abort_with_an_odd_length_cause_is_understood() {
+    let mut value = padded(raw_tlv(13, b"odd"));
+    value.extend_from_slice(&raw_tlv(12, &[]));
+
+    let chunk = ChunkAbort::unmarshal(&Bytes::from(raw_chunk(CT_ABORT.0, 0, &value)))
+        .expect("the ABORT is well formed");
+    let causes: Vec<(u16, Bytes)> = chunk
+        .error_causes
+        .iter()
+        .map(|cause| (cause.code.0, cause.raw.clone()))
+        .collect();
+    assert_eq!(
+        causes,
+        vec![(13, Bytes::from_static(b"odd")), (12, Bytes::new())]
+    );
+
+    for stray in 1..=3 {
+        let mut malformed = value.clone();
+        malformed.extend(std::iter::repeat_n(0xab, stray));
+        let mut link = connected_link(61);
+        let now = link.now;
+        let a = link.server.conn();
+        assert!(!a.is_ended());
+        let raw = packet_to(a, &[raw_chunk(CT_ABORT.0, 0, &malformed)]);
+        inject(a, now, raw);
+        assert!(
+            !a.is_ended(),
+            "{stray} byte(s) after the padded causes: a format error, discarded"
+        );
+        while let Some(e) = a.poll() {
+            assert!(
+                !matches!(e, Event::AssociationClosed { .. }),
+                "{stray} byte(s) after the padded causes closed the association"
+            );
+        }
+    }
+
     let mut link = connected_link(61);
     let now = link.now;
     let a = link.server.conn();
-    let mut value = padded(raw_tlv(13, b"odd"));
-    value.extend_from_slice(&raw_tlv(12, &[]));
+    assert!(!a.is_ended());
     let raw = packet_to(a, &[raw_chunk(CT_ABORT.0, 0, &value)]);
     inject(a, now, raw);
     assert!(a.is_ended());
