@@ -321,10 +321,16 @@ fn test_a_relayed_path_through_a_learned_candidate_is_kept_across_the_restart() 
     a.add_remote_candidate(host(addr(REMOTE_A))).unwrap();
     a.start_connectivity_checks(start, true, REMOTE_UFRAG.to_owned(), REMOTE_PWD.to_owned())
         .unwrap();
-    let now = start + Duration::from_secs(2);
+    // Past the relayed and peer-reflexive acceptance waits (2 s and 1 s by default, RFC 8838
+    // Section 14: a nomination waits strictly longer than them), so the pair is nominated.
+    let now = start + Duration::from_secs(5);
     // The peer sees the relayed packets from another address than the relayed candidate's.
     run_peer(&mut a, start, now, Some(addr("198.51.100.99:7777")));
-    assert_eq!(a.state(), ConnectionState::Connected);
+    assert_eq!(
+        a.state(),
+        ConnectionState::Connected,
+        "the precondition: connected before the restart"
+    );
     assert_eq!(
         selected_local_type(&a),
         Some(CandidateType::PeerReflexive),
