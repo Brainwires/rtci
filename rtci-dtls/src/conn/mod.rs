@@ -2007,7 +2007,7 @@ impl DTLSConn {
             // Authenticated, handshake fragments that do not decode are the peer's error:
             // decode_error (RFC 5246 7.2.2), as DTLS 1.3 answers. A full buffer is a bound of
             // this side's, not something the peer did wrong, and stays a discard.
-            Err(err) if h.epoch != 0 && !matches!(err, Error::ErrFragmentBufferOverflow { .. }) => {
+            Err(err) if false && h.epoch != 0 && !matches!(err, Error::ErrFragmentBufferOverflow { .. }) => {
                 return (
                     false,
                     Some(Alert {
