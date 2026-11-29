@@ -18,6 +18,9 @@
 
 #![allow(dead_code)]
 
+mod class_tap;
+pub use class_tap::{ClassTap, Counts};
+
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use rtci::crypto::{CryptoError, RTCCrypto, RTCCryptoProvider, RTCRandom, default_provider};
@@ -639,6 +642,8 @@ pub struct Peer {
     pub gcc: Option<GccHandle>,
     /// The default chain: its handles.
     pub handles: Option<DefaultInterceptorHandles>,
+    /// DIAGNOSTIC: what this peer's chain wrote and read, by class ([`ClassTap`]).
+    pub class: Counts,
     /// The video packets the application wrote, and those that left the host (by sequence
     /// number): the difference never reached the wire (dropped by a pacer).
     pub video_written: BTreeSet<u16>,
@@ -796,6 +801,11 @@ impl Peer {
             rng: Mutex::new(rng),
         });
         let mut media_engine = MediaEngine::default();
+        // DIAGNOSTIC toggle: an answer keeps RTX beside FlexFEC (RFC 8627 1.1.7 deliberately
+        // broken, for the experiment only).
+        if std::env::var_os("RTC_DIAG_KEEP_RTX").is_some() {
+            media_engine.set_flexfec_with_retransmission(true);
+        }
         media_engine.register_codec(
             RTCRtpCodecParameters {
                 rtp_codec: video_codec(),
@@ -850,6 +860,10 @@ impl Peer {
             }
             if let Some(cadence) = setup.feedback_cadence {
                 options.congestion_feedback_cadence = cadence;
+            }
+            // DIAGNOSTIC toggle: no FlexFEC at all (the base's form, on this tree).
+            if std::env::var_os("RTC_DIAG_NO_FLEXFEC").is_some() {
+                options.video_flexfec = false;
             }
             options.rtcp_random = Some(provider.clone());
             options.wall_clock = wall_clock;
@@ -973,6 +987,8 @@ impl Peer {
         handles: Option<DefaultInterceptorHandles>,
         start: Instant,
     ) -> Result<Self> {
+        let class: Counts = Counts::default();
+        let registry = registry.with(Slot::Custom(10), ClassTap::new(class.clone()));
         let setting_engine = SettingEngineBuilder::new()
             .with_crypto_provider(provider)
             .with_audio_redundancy_on_loss(setup.red_on_loss);
@@ -1000,6 +1016,7 @@ impl Peer {
             connected: false,
             gcc,
             handles,
+            class,
             video_written: BTreeSet::new(),
             video_left: BTreeSet::new(),
             video_written_late: BTreeMap::new(),
@@ -1572,8 +1589,23 @@ impl World {
             self.next_target += Duration::from_millis(100);
             let link = &self.uplinks[0];
             let (delay_based, loss_based) = self.peers[0].halves();
+            let outgoing = self.peers[0].available_outgoing(now).unwrap_or(-1.0) as i64;
+            let c = *self.peers[0].class.lock().expect("counts");
+            let diag = format!(
+                " | out {outgoing} octets: audio {} video {} rtx {} pad {} r1 {} parity {} mediarep {} probe {} | read nacked {} keyreq {}",
+                c.audio,
+                c.video,
+                c.rtx_repair,
+                c.rtx_padding,
+                c.flexfec_r1,
+                c.flexfec_parity,
+                c.media_ssrc_repair,
+                c.probe_marked,
+                c.nacked,
+                c.key_requests
+            );
             self.trace.push(format!(
-                "{:6.1} target {:7} estimate {:7} delay {:7} loss {:7} callee {:7} queue {:3} ms drops {:5} audio {:4} rtx {:5}/{:5} lost padding {:5} usable {:5} unusable {:4}",
+                "{:6.1} target {:7} estimate {:7} delay {:7} loss {:7} callee {:7} queue {:3} ms drops {:5} audio {:4} rtx {:5}/{:5} lost padding {:5} usable {:5} unusable {:4}{diag}",
                 at.as_secs_f64(),
                 self.peers[0].target_bps,
                 self.peers[0].estimate().unwrap_or(0),
