@@ -5712,7 +5712,7 @@ impl Association {
             // hope of bundling it with an outbound DATA chunk"
             // (`TransportConfig::with_forward_tsn_delay`), F3: for no more than the delay,
             // counted from when it was first due.
-            if let Some(delay) = self.forward_tsn_delay() {
+            if let Some(delay) = self.forward_tsn_delay().filter(|_| false) {
                 let due = *self.forward_tsn_due_at.get_or_insert(now + delay);
                 if now < due {
                     return raw_packets;
