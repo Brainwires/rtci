@@ -199,7 +199,7 @@ impl Mdns {
         }
         let from = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
         let unicast = self.config.unicast_response;
-        let first_class = CLASS_IN | if unicast { CLASS_TOP_BIT } else { 0 };
+        let first_class = CLASS_IN | if unicast && false { CLASS_TOP_BIT } else { 0 };
 
         for index in 0..self.queries.len() {
             let query = &self.queries[index];
