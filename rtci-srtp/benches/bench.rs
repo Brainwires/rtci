@@ -217,8 +217,27 @@ fn benchmark_context_setup(g: &mut BenchmarkGroup<WallTime>) {
 
 /// AEAD-AES-128-GCM packet path, per provider.
 fn benchmark_aead_aes_128_gcm(g: &mut BenchmarkGroup<WallTime>) {
+    benchmark_packet_path(g, ProtectionProfile::AeadAes128Gcm, "AEAD-AES-128-GCM");
+}
+
+/// AES-CM with HMAC-SHA1-80 packet path, per provider: the HMAC is the provider's (AWS-LC's
+/// `HMAC_CTX`, or RustCrypto's `hmac` with the ring provider), so this is where the record
+/// overwrite after each AWS-LC HMAC shows (`crypto::set_record_stack_erasure`).
+fn benchmark_aes_128_cm_hmac_sha1_per_provider(g: &mut BenchmarkGroup<WallTime>) {
+    benchmark_packet_path(
+        g,
+        ProtectionProfile::Aes128CmHmacSha1_80,
+        "AES-CM-HMAC-SHA1-80",
+    );
+}
+
+/// Protecting and unprotecting 1200-byte RTP packets with `profile`, per provider.
+fn benchmark_packet_path(
+    g: &mut BenchmarkGroup<WallTime>,
+    profile: ProtectionProfile,
+    label: &str,
+) {
     for (name, provider) in providers() {
-        let profile = ProtectionProfile::AeadAes128Gcm;
         let salt = master_salt_for(profile);
         let mut encrypt_ctx = Context::new(
             MASTER_KEY,
@@ -246,7 +265,7 @@ fn benchmark_aead_aes_128_gcm(g: &mut BenchmarkGroup<WallTime>) {
 
         // One counter for every sample: the context refuses to reuse an SRTP index.
         let mut seq: u16 = 1;
-        g.bench_function(format!("Encrypt/RTP/AEAD-AES-128-GCM/{name}"), |b| {
+        g.bench_function(format!("Encrypt/RTP/{label}/{name}"), |b| {
             b.iter_batched(
                 || {
                     let pkt = rtp::packet::Packet {
@@ -294,7 +313,7 @@ fn benchmark_aead_aes_128_gcm(g: &mut BenchmarkGroup<WallTime>) {
         }
 
         let mut index = 0usize;
-        g.bench_function(format!("Decrypt/RTP/AEAD-AES-128-GCM/{name}"), |b| {
+        g.bench_function(format!("Decrypt/RTP/{label}/{name}"), |b| {
             b.iter(|| {
                 let packet = &encrypted[index % encrypted.len()];
                 index += 1;
@@ -320,6 +339,7 @@ fn benches() {
     benchmark_encrypt_rtcp_aes_128_cm_hmac_sha1(&mut g);
     benchmark_decrypt_rtcp_aes_128_cm_hmac_sha1(&mut g);
     benchmark_aead_aes_128_gcm(&mut g);
+    benchmark_aes_128_cm_hmac_sha1_per_provider(&mut g);
     benchmark_context_setup(&mut g);
 
     g.finish();
