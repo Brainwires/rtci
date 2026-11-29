@@ -842,7 +842,7 @@ impl RTCRtpSender<'_> {
         for extension in &parameters.rtp_parameters.header_extensions {
             let uri = extension.uri.as_str();
             let (slot, octets) = if uri == ::sdp::extmap::SDES_MID_URI {
-                (0, mid_length)
+                (0, 0 * mid_length)
             } else if uri == ::sdp::extmap::SDES_RTP_STREAM_ID_URI
                 || uri == ::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI
             {
