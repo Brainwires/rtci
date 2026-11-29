@@ -361,6 +361,16 @@ impl VideoReceiver {
         }
     }
 
+    /// The decoder's `nuh_layer_id` and `PicOrderCntVal` of the H.265 picture of `ssrc` it
+    /// just decoded, for the RPSI a later key-frame request sends
+    /// ([`ReceivePipeline::set_hevc_picture_order`]).
+    pub fn set_hevc_picture_order(&mut self, ssrc: u32, nuh_layer_id: u8, pic_order_cnt_val: u32) {
+        if let Some(s) = self.streams.get_mut(&ssrc) {
+            s.pipeline
+                .set_hevc_picture_order(nuh_layer_id, pic_order_cnt_val);
+        }
+    }
+
     /// A picture of `ssrc` was rendered at `now`.
     pub fn on_rendered(&mut self, ssrc: u32, now: Instant) {
         if let Some(s) = self.streams.get_mut(&ssrc) {
@@ -436,14 +446,15 @@ impl VideoReceiver {
 
 /// The payload types of `codecs` for which `nack rpsi` was negotiated (RFC 4585 section 4.2:
 /// feedback is sent only as negotiated) and whose payload format names a reference picture
-/// with an RPSI: VP8 (RFC 7741 section 5.1) and VP9 (RFC 9628 section 5.1), by the Picture ID.
+/// with an RPSI: VP8 (RFC 7741 section 5.1) and VP9 (RFC 9628 section 5.1) by the Picture ID,
+/// H.265 (RFC 7798 section 8.3) by the PicOrderCntVal. H.264 (RFC 6184) and AV1 define none.
 fn rpsi_payload_types(codecs: &[RTCRtpCodecParameters]) -> HashSet<u8> {
     codecs
         .iter()
         .filter(|c| {
             matches!(
                 Codec::from_mime_type(&c.rtp_codec.mime_type),
-                Some(Codec::Vp8 | Codec::Vp9)
+                Some(Codec::Vp8 | Codec::Vp9 | Codec::H265)
             ) && c
                 .rtp_codec
                 .rtcp_feedback
@@ -487,15 +498,35 @@ fn key_frame_feedback(
         }));
         feedback.plis += 1;
     }
-    if let Some(picture) = picture.filter(|p| rpsi.contains(&p.payload_type))
-        && let Ok(indication) = ReferencePictureSelectionIndication::picture_id(
-            0,
-            ssrc,
-            picture.payload_type,
-            picture.picture_id,
-            picture.extended,
-        )
-    {
+    let indication = picture
+        .filter(|p| rpsi.contains(&p.payload_type()))
+        .and_then(|picture| match picture {
+            DecodedPicture::PictureId {
+                payload_type,
+                picture_id,
+                extended,
+            } => ReferencePictureSelectionIndication::picture_id(
+                0,
+                ssrc,
+                payload_type,
+                picture_id,
+                extended,
+            )
+            .ok(),
+            DecodedPicture::Hevc {
+                payload_type,
+                nuh_layer_id,
+                pic_order_cnt_val,
+            } => ReferencePictureSelectionIndication::hevc(
+                0,
+                ssrc,
+                payload_type,
+                nuh_layer_id,
+                pic_order_cnt_val,
+            )
+            .ok(),
+        });
+    if let Some(indication) = indication {
         feedback.packets.push(Box::new(indication));
         feedback.rpsis += 1;
     }
@@ -531,7 +562,8 @@ mod tests {
     }
 
     /// RFC 4585 section 4.2: an RPSI only where `nack rpsi` was negotiated, and only for a
-    /// payload format that names a picture with it (VP8, VP9 by the Picture ID).
+    /// payload format that names a picture with it (VP8, VP9 by the Picture ID; H.265 by the
+    /// PicOrderCntVal).
     #[test]
     fn rpsi_is_sent_for_the_vp8_and_vp9_formats_that_negotiated_it() {
         let codecs = [
@@ -544,10 +576,12 @@ mod tests {
             codec(100, "video/VP8", &[("nack", "pli")]),
             codec(102, "video/H264", &[("nack", "rpsi")]),
             codec(104, "video/AV1", &[("nack", "rpsi")]),
+            codec(106, "video/H265", &[("nack", "rpsi")]),
+            codec(108, "video/H265", &[("nack", "pli")]),
         ];
         let mut negotiated: Vec<u8> = rpsi_payload_types(&codecs).into_iter().collect();
         negotiated.sort_unstable();
-        assert_eq!(negotiated, vec![96, 98]);
+        assert_eq!(negotiated, vec![96, 98, 106]);
     }
 
     /// RFC 8834 section 5.1.4: "Receivers that detect that encoder-decoder synchronization has
@@ -557,8 +591,8 @@ mod tests {
     /// with the PLI when `nack pli` was negotiated too.
     #[test]
     fn a_key_frame_request_names_the_last_decoded_picture_in_an_rpsi() {
-        let rpsi: HashSet<u8> = [96].into_iter().collect();
-        let picture = DecodedPicture {
+        let rpsi: HashSet<u8> = [96, 106].into_iter().collect();
+        let picture = DecodedPicture::PictureId {
             payload_type: 96,
             picture_id: 0x1234,
             extended: true,
@@ -582,10 +616,10 @@ mod tests {
         assert_eq!(indication.native_rpsi_bits(), 15);
 
         // A 7-bit Picture ID stays 7 bits; without `nack pli` the RPSI goes alone.
-        let short = DecodedPicture {
+        let short = DecodedPicture::PictureId {
+            payload_type: 96,
             picture_id: 5,
             extended: false,
-            ..picture
         };
         let feedback = key_frame_feedback(7, false, &rpsi, Some(short));
         assert_eq!((feedback.plis, feedback.rpsis), (0, 1));
@@ -599,12 +633,28 @@ mod tests {
         // No RPSI before a picture was decoded, nor for a format that did not negotiate it.
         let feedback = key_frame_feedback(7, true, &rpsi, None);
         assert_eq!((feedback.plis, feedback.rpsis), (1, 0));
-        let other = DecodedPicture {
+        let other = DecodedPicture::PictureId {
             payload_type: 100,
-            ..picture
+            picture_id: 0x1234,
+            extended: true,
         };
         let feedback = key_frame_feedback(7, true, &rpsi, Some(other));
         assert_eq!((feedback.plis, feedback.rpsis), (1, 0));
         assert_eq!(feedback.packets.len(), 1);
+
+        // H.265 (RFC 7798 section 8.3): the layer and the PicOrderCntVal the decoder gave.
+        let hevc = DecodedPicture::Hevc {
+            payload_type: 106,
+            nuh_layer_id: 0,
+            pic_order_cnt_val: 42,
+        };
+        let feedback = key_frame_feedback(9, true, &rpsi, Some(hevc));
+        assert_eq!((feedback.plis, feedback.rpsis), (1, 1));
+        let indication = feedback.packets[1]
+            .as_any()
+            .downcast_ref::<ReferencePictureSelectionIndication>()
+            .expect("an RPSI");
+        assert_eq!(indication.payload_type, 106);
+        assert_eq!(indication.hevc_picture(), Some((0, 42)));
     }
 }
