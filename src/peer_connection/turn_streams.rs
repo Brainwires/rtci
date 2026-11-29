@@ -1366,7 +1366,6 @@ impl RTCPeerConnection {
             && let turn::client::RequestError::Rejected(response) = &err
             && let Some(alternate) = response.alternate_server
             && stun::alternate::is_usable_alternate(alternate, original)
-            && link.redirect_guard.follow(alternate, now)
         {
             debug!("{}: trying the alternate server {alternate}", link.url);
             link.redirects += 1;
