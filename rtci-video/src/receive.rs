@@ -551,7 +551,7 @@ impl ReceivePipeline {
                 if request_key_frame {
                     self.hevc_awaiting_order = None;
                 } else if p.picture.is_some() {
-                    self.last_decoded_picture = p.picture;
+                    let _ = p.picture;
                 } else {
                     self.hevc_awaiting_order = p.hevc;
                 }
