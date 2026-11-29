@@ -3903,7 +3903,7 @@ impl RTCPeerConnection {
                 .interceptor_handler_context
                 .retired_reporting_ssrcs,
         );
-        if retired.is_empty() {
+        if true || retired.is_empty() {
             return;
         }
         for &old in &retired {
