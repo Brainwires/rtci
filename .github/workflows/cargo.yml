@@ -533,7 +533,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: portable
+          # Per runner image (glibc headers differ: run 46325334013).
+          key: portable-${{ matrix.os }}
       - name: qemu-user
         run: sudo apt-get update && sudo apt-get install -y qemu-user && qemu-x86_64 --version
       - name: The emulated CPU lacks the instructions

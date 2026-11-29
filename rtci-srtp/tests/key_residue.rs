@@ -337,14 +337,31 @@ mod residue_tests {
                     needle.key == key.as_str()
                         && !m.stages.iter().any(|s| s.stack.contains(&hit.address))
                 });
-                assert!(
-                    seen,
-                    "{} {:?} {}: the {key} was not found outside the workers' stacks while \
-                     the contexts were alive: the search does not see what it must",
-                    m.provider,
-                    m.profile,
-                    m.variant.name()
-                );
+                if !seen {
+                    // What the search had and saw for this key, to tell a blind needle set from
+                    // a search that cannot read the memory.
+                    let needles = m.needles.iter().filter(|n| n.key == key.as_str()).count();
+                    let portable = m
+                        .needles
+                        .iter()
+                        .filter(|n| n.key == key.as_str() && n.form.contains("portable"))
+                        .count();
+                    let anywhere = found
+                        .hits
+                        .iter()
+                        .filter(|hit| m.needles[hit.needle].key == key.as_str())
+                        .count();
+                    let all_hits = found.hits.len();
+                    panic!(
+                        "{} {:?} {}: the {key} was not found outside the workers' stacks while \
+                         the contexts were alive: the search does not see what it must ({needles} \
+                         needles for it, {portable} of them portable-schedule forms; {anywhere} \
+                         hits for it anywhere, {all_hits} hits in all)",
+                        m.provider,
+                        m.profile,
+                        m.variant.name()
+                    );
+                }
             }
             let outside = found
                 .hits

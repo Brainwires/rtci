@@ -17,6 +17,12 @@ set -uo pipefail
 [ "$#" -ge 1 ] || { sed -n '2,16p' "$0" >&2; exit 2; }
 out=${PORTABLE_OUT:-target/portable-residue}
 mkdir -p "$out"
+# A target directory of its own per OS image: a restored build cache from another image holds C
+# objects compiled against that image's glibc headers, which do not link here (ubuntu-latest's
+# `__isoc23_sscanf` on ubuntu-22.04, run 46325334013).
+image=$( (. /etc/os-release 2>/dev/null; printf '%s-%s' "${ID:-os}" "${VERSION_ID:-unknown}") )
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target/portable-$image}
+echo "target directory: $CARGO_TARGET_DIR"
 
 if ! command -v qemu-x86_64 >/dev/null 2>&1; then
     sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user >/dev/null
@@ -59,6 +65,11 @@ step() { # name, then the cargo test arguments
     cargo test --release --features "$features" "$@" > "$log" 2>&1
     local result=$?
     grep -a -E -f "$patterns" "$log"
+    # A panic's message is on the lines after "panicked at".
+    if grep -a -q 'panicked at' "$log"; then
+        echo "(panic messages)"
+        grep -a -A4 'panicked at' "$log" | grep -a -v -E '^--$|^note: run with'
+    fi
     if ! grep -a -q 'test result:' "$log"; then
         echo "(no 'test result' line: the last 60 raw lines of $log)"
         tail -60 "$log"
