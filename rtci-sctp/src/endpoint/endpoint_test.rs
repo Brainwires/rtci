@@ -2265,14 +2265,25 @@ fn test_assoc_congestion_control_slow_reader() -> Result<()> {
 
     let mut rbuf = vec![0u8; 3000];
 
-    // 1. First forward packets to receiver until rwnd becomes 0
+    // 1. First forward packets to receiver until it advertises a_rwnd 0 (RFC 9260 6.2: silly
+    //    window avoidance advertises 0 with less than a full chunk free, and from then on new
+    //    DATA above the largest TSN is dropped, so the space left may never be used up)
     // 2. Wait until the sender's cwnd becomes 1*MTU (RTO occurred)
     // 3. Stat reading a1's data
+    // Bounded in steps and in virtual time, so that a stall fails instead of hanging.
     let mut n_packets_received = 0u32;
     let mut has_rtoed = false;
+    let start = pair.time;
+    let mut steps = 0u32;
     while pair.client_conn_mut(client_ch).buffered_amount() > 0
         && n_packets_received < n_packets_to_send
     {
+        steps += 1;
+        assert!(
+            steps < 1_000_000 && pair.time < start + Duration::from_secs(300),
+            "stalled: {n_packets_received} of {n_packets_to_send} read after {:?} and {steps} steps",
+            pair.time - start
+        );
         /*println!(
             "buffered_amount {}, pair.server.inbound {}, n_packets_received {}, n_packets_to_send {}",
             pair.client_conn_mut(client_ch).buffered_amount(),
@@ -2282,13 +2293,11 @@ fn test_assoc_congestion_control_slow_reader() -> Result<()> {
         );*/
 
         if !has_rtoed {
-            let rwnd = pair
-                .server_conn_mut(server_ch)
-                .get_my_receiver_window_credit();
+            let rwnd = pair.server_conn_mut(server_ch).last_advertised_window();
             let cwnd = pair.client_conn_mut(client_ch).cwnd;
             let cmtu = pair.client_conn_mut(client_ch).mtu;
             if cwnd > cmtu || rwnd > 0 {
-                // Do not read until a1.getMyReceiverWindowCredit() becomes zero
+                // Do not read until the receiver has advertised a_rwnd 0
                 pair.step();
                 continue;
             }

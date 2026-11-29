@@ -292,6 +292,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RTCRtpSender::max_packet_expansion` (about 18 octets with the default extensions and RTX), so
   the RTP packet on the wire stays within `DEFAULT_RTP_MTU`. No setting: a `SendPipeline` made
   directly keeps the `mtu` its `RtpStreamConfig` gives.
+- SCTP: once a SACK advertised a_rwnd 0, a new DATA chunk above the largest TSN received is
+  dropped even when silly window avoidance closed the window with some space left (RFC 9260
+  6.2: "When the receiver's advertised window is 0, the receiver MUST drop any new incoming DATA
+  chunk with a TSN larger than the largest TSN received so far"). Before, such a zero window
+  probe was taken whenever it found space. The window counts as closed until it has space to
+  reopen (its update SACK is then due at once), so a chunk that arrives after the application
+  has read enough is taken. A chunk filling a gap below the largest TSN is taken as before; `with_zero_window_overcommit` still lets the next in-sequence chunk through
+  (`conf/sctp-31-zero-window-probe`).
 
 ### Added
 

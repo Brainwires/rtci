@@ -3827,13 +3827,31 @@ impl Association {
                     self.payload_queue.push(d.clone(), self.peer_last_tsn);
                     stream_handle_data = true;
                     taken_through_closed_window = true;
-                } else if self.get_my_receiver_window_credit() > 0 {
+                } else if self.get_my_receiver_window_credit() > 0
+                    && !(window_was_closed
+                        && self.advertised_window() == 0
+                        && self
+                            .payload_queue
+                            .get_last_tsn_received()
+                            .is_none_or(|last_tsn| sna32gt(d.tsn, *last_tsn)))
+                {
+                    // RFC 9260 6.2: "When the receiver's advertised window is 0, the receiver
+                    // MUST drop any new incoming DATA chunk with a TSN larger than the largest
+                    // TSN received so far." The window advertised, as for the renege above:
+                    // silly window avoidance advertises 0 with up to a full chunk free, and a
+                    // chunk above the largest TSN (a zero window probe, 6.1 A) goes to the
+                    // full-buffer rules below, which drop it (the overcommit escape aside).
+                    // The window stays closed until it has space to reopen: once the
+                    // application has read enough, the SACK that announces it is due at once
+                    // (`on_receive_buffer_drained`, 6.2 "When the window opens up ..."), and a
+                    // chunk that arrives before that SACK goes out is taken, not dropped.
                     // Pass the new chunk to stream level as soon as it arrives
                     self.payload_queue.push(d.clone(), self.peer_last_tsn);
                     stream_handle_data = true;
                     taken_through_closed_window = window_was_closed;
                 } else {
-                    // Receive buffer is full. Two kinds of chunk are still worth taking,
+                    // Receive buffer is full, or the window was advertised as closed and the
+                    // chunk is above the largest TSN. Two kinds of chunk are still worth taking,
                     // because refusing them is not something the application can relieve by
                     // draining.
                     //
@@ -5259,6 +5277,12 @@ impl Association {
         for id in candidates {
             self.reindex_parts(id, false);
         }
+    }
+
+    /// The a_rwnd of the last SACK sent (tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn last_advertised_window(&self) -> u32 {
+        self.last_advertised_window
     }
 
     pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
