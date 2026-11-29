@@ -4565,6 +4565,12 @@ impl Association {
         if state == AssociationState::ShutdownSent || state == AssociationState::ShutdownAckSent {
             self.timers.stop(Timer::T2Shutdown);
             self.will_send_shutdown_complete = true;
+            // RFC 9260 9.2: the SHUTDOWN ACK ends the association here ("send a SHUTDOWN
+            // COMPLETE chunk to its peer, and remove all record of the association"); 6.10:
+            // nothing the peer sends comes after it in its packet. DATA bundled after it (ETSI
+            // TS 102 369 bdc-v-7-8) was taken and answered with a SACK and a new SHUTDOWN
+            // before the SHUTDOWN COMPLETE: two control packets for one (12.4).
+            self.discard_rest_of_packet = true;
 
             self.awake_write_loop();
         }

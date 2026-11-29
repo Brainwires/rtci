@@ -97,3 +97,41 @@ fn a_shutdown_complete_bundled_with_data_is_discarded() {
     assert!(a.is_ended(), "a lone SHUTDOWN COMPLETE ends it");
 }
 
+/// bdc-v-7-8: a SHUTDOWN ACK with DATA bundled after it, in SHUTDOWN-SENT. RFC 9260 9.2:
+/// "Upon the reception of the SHUTDOWN ACK chunk, the sender of the SHUTDOWN chunk MUST stop
+/// the T2-shutdown timer, send a SHUTDOWN COMPLETE chunk to its peer, and remove all record of
+/// the association." The DATA after it is not taken (the purpose's expectation: "the DATA
+/// chunk has been ignored"): the answer is one packet, a lone SHUTDOWN COMPLETE, and not a
+/// SACK and a new SHUTDOWN as well (12.4: one packet of control chunks per packet received).
+#[test]
+fn a_shutdown_ack_bundled_with_data_completes_the_shutdown_alone() {
+    let mut link = connected_link(363);
+    let now = link.now;
+    let a = link.client.conn();
+    a.shutdown().unwrap();
+    assert_eq!(
+        1,
+        chunks_of_type(&sent_datagrams(a, now), CT_SHUTDOWN.0).len(),
+        "precondition: the SHUTDOWN"
+    );
+    assert_eq!(AssociationState::ShutdownSent, a.state(), "precondition");
+
+    let tsn = a.peer_last_tsn.wrapping_add(1);
+    let raw = packet_to(
+        a,
+        &[
+            raw_chunk(CT_SHUTDOWN_ACK.0, 0, &[]),
+            data_chunk(tsn, 1, 0, b"late"),
+        ],
+    );
+    inject(a, now, raw);
+    assert_eq!(tsn.wrapping_sub(1), a.peer_last_tsn, "the DATA was taken");
+    let sent = sent_datagrams(a, now);
+    assert_eq!(
+        vec![vec![CT_SHUTDOWN_COMPLETE.0]],
+        sent.iter().map(types).collect::<Vec<_>>(),
+        "a lone SHUTDOWN COMPLETE"
+    );
+    assert!(a.is_ended());
+}
+
