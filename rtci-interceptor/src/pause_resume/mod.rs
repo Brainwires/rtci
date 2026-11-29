@@ -7,8 +7,12 @@
 //! - as RTP stream **sender** it keeps the state machine of section 6 per local SSRC (playing,
 //!   pausing, paused, local paused) and the current PauseID: a PAUSE with the current PauseID
 //!   starts the hold-off period (section 6.2; none when `nowait` was negotiated), after which
-//!   the stream is paused and a PAUSED indication is sent at once and with the next two
-//!   reports (section 6.3); a RESUME with the current PauseID plays it again with the next
+//!   the stream is paused at the next media boundary (section 6.3: the end of the video frame,
+//!   the packet with the marker bit, or before a packet of the next frame; any audio packet;
+//!   at most [`PAUSE_MEDIA_BOUNDARY_MAX_WAIT`] later) and a PAUSED indication is sent at once
+//!   and with the next two reports (section 6.3), and again, with two more, whenever an
+//!   endpoint with a CNAME not seen before appears while the stream is paused (section 8.2);
+//!   a RESUME with the current PauseID plays it again with the next
 //!   PauseID (section 6.1); a request it cannot honour, or one with a PauseID that is not
 //!   current, is answered with REFUSED (section 8.4), one REFUSED per PauseID and compound
 //!   packet. While paused, the RTP the application still writes is not sent, and the stream
@@ -17,7 +21,8 @@
 //! - as RTP stream **receiver** it sends the PAUSE and RESUME the application asks for through
 //!   [`PauseResumeHandle`], with the current PauseID it learned from PAUSED, REFUSED and its
 //!   own requests (section 8.1), retransmits them after `2 * RTT + T_dither_max` (sections
-//!   8.1, 8.3) and refrains for a while after a REFUSED for its own PauseID.
+//!   8.1, 8.3) and refrains for a while after a REFUSED for its own PauseID, and from PAUSE
+//!   after another receiver's RESUME with the PauseID of its PAUSE (section 8.1).
 //!
 //! The messages a peer did not declare it can receive (its `config`, section 9) are not sent
 //! to it. Every PAUSE-RESUME message read is also delivered to the application.
@@ -80,6 +85,14 @@ pub fn local_pause_repetitions(fraction_lost: u8) -> u8 {
     }
     repetitions
 }
+
+/// The longest a stream whose hold-off period ended in the middle of a video frame waits for
+/// the frame to end before it pauses anyway (RFC 7728 section 6.3: pausing "SHOULD only be
+/// done when reaching an appropriate place to pause in the stream, like a media boundary").
+/// The wait ends earlier with the packet that has the marker bit, or before a packet of the
+/// next frame; this bound only matters when the application stops writing in the middle of a
+/// frame, and keeps PAUSED from being held back for ever.
+pub const PAUSE_MEDIA_BOUNDARY_MAX_WAIT: Duration = Duration::from_millis(200);
 
 /// The interval at which PAUSED is repeated and after which a participant that sent nothing
 /// for five of them has timed out (RFC 3550 section 6.3.5), unless the builder says otherwise:
@@ -384,7 +397,8 @@ impl PauseResumeBuilder {
 
     /// The RTCP report interval: PAUSED is repeated once per interval, twice (section 8.2),
     /// a participant silent for five intervals has timed out (section 6.3.2), and a refused
-    /// request is not repeated for two intervals (PAUSE) or one (RESUME).
+    /// request is not repeated for two intervals (PAUSE) or one (RESUME); nor is a PAUSE for
+    /// two intervals after another receiver's RESUME with its PauseID (section 8.1).
     pub fn with_report_interval(mut self, report_interval: Duration) -> Self {
         self.report_interval = report_interval;
         self
@@ -441,6 +455,13 @@ enum SenderState {
         until: Instant,
         requester: u32,
     },
+    /// The hold-off period ended in the middle of a video frame: the stream plays on to the
+    /// end of the frame and pauses there (section 6.3), at the latest at `deadline`
+    /// ([`PAUSE_MEDIA_BOUNDARY_MAX_WAIT`]). Still pausing state as far as the messages go.
+    PausingAtBoundary {
+        deadline: Instant,
+        requester: u32,
+    },
     Paused {
         requester: u32,
     },
@@ -458,7 +479,7 @@ impl SenderState {
     fn view(self) -> PauseState {
         match self {
             Self::Playing => PauseState::Playing,
-            Self::Pausing { .. } => PauseState::Pausing,
+            Self::Pausing { .. } | Self::PausingAtBoundary { .. } => PauseState::Pausing,
             Self::Paused { .. } => PauseState::Paused,
             Self::LocalPaused { .. } | Self::InitiallyPaused => PauseState::LocalPaused,
         }
@@ -472,6 +493,9 @@ struct SenderStream {
     /// The packets not sent while paused: later sequence numbers are lowered by this many,
     /// so that the first packet after a pause follows the last one sent (section 6.1).
     dropped: u16,
+    /// The sequence number chosen for the first packet sent, when a PAUSED had to name it
+    /// before anything was sent (erratum 5540 to section 8.2).
+    first: Option<u16>,
     /// The extended sequence number of the last packet sent.
     highest: Option<u32>,
     /// PAUSED indications still owed, and when the next one is (without the RTCP session's
@@ -483,6 +507,14 @@ struct SenderStream {
     /// The repetitions are to stop: the stream left the paused states.
     stop_repeating: bool,
     ssrc: u32,
+    /// An audio stream: every packet is a whole frame, and the marker bit starts a talkspurt
+    /// (RFC 3551 4.1) rather than ending a frame.
+    audio: bool,
+    /// The RTP timestamp of the last packet sent.
+    last_timestamp: Option<u32>,
+    /// The last packet sent ended a frame (the marker bit of video, RFC 3550 5.1; any audio
+    /// packet).
+    frame_ended: bool,
 }
 
 impl SenderStream {
@@ -507,8 +539,45 @@ impl SenderStream {
     fn sending(&self) -> bool {
         matches!(
             self.state,
-            SenderState::Playing | SenderState::Pausing { .. }
+            SenderState::Playing
+                | SenderState::Pausing { .. }
+                | SenderState::PausingAtBoundary { .. }
         )
+    }
+
+    /// The parameter of PAUSED (section 8.2): the extended sequence number of the last packet
+    /// sent "or, if no packet has been sent, the value one less than the sequence number that
+    /// will be chosen for the next packet sent (modulo 2^32)" (erratum 5540, Verified). The
+    /// interceptor renumbers what it sends (section 6.1), so it chooses that number itself:
+    /// random, as RFC 3550 5.1 has the first sequence number, kept for every later PAUSED and
+    /// given to the first packet sent (`handle_write`).
+    fn paused_sequence_number(&mut self) -> u32 {
+        match self.highest {
+            Some(highest) => highest,
+            None => u32::from(*self.first.get_or_insert_with(rand::random)).wrapping_sub(1),
+        }
+    }
+
+    /// Section 6.3: the stream is at "an appropriate place to pause", a media boundary:
+    /// nothing was sent yet, or the last packet sent ended a frame.
+    fn at_media_boundary(&self) -> bool {
+        self.last_timestamp.is_none() || self.frame_ended
+    }
+
+    /// The hold-off period of a PAUSE from `requester` is over: paused now when the stream is
+    /// at a media boundary (returns `true`; the caller announces it), otherwise on to the
+    /// end of the frame.
+    fn hold_off_over(&mut self, now: Instant, requester: u32) -> bool {
+        if self.at_media_boundary() {
+            self.state = SenderState::Paused { requester };
+            true
+        } else {
+            self.state = SenderState::PausingAtBoundary {
+                deadline: now + PAUSE_MEDIA_BOUNDARY_MAX_WAIT,
+                requester,
+            };
+            false
+        }
     }
 }
 
@@ -530,6 +599,9 @@ struct ReceiverStream {
     /// The sender said BYE for this SSRC: no further PAUSE or RESUME goes to it (section
     /// 6.3.1).
     left: bool,
+    /// The PauseID of the last PAUSE this receiver sent for the stream (section 8.1: a RESUME
+    /// with it from another receiver means the stream is still wanted).
+    last_pause_id: Option<u16>,
 }
 
 /// How often a request is retransmitted before the receiver gives up.
@@ -661,10 +733,11 @@ impl PauseResumeInterceptor {
             return;
         };
         stream.state = state;
-        let entry = PauseResumeEntry::paused(ssrc, stream.pause_id, stream.highest.unwrap_or(0));
         if !stream.capability.peer_receives(PauseResumeType::Paused) {
             return;
         }
+        let entry =
+            PauseResumeEntry::paused(ssrc, stream.pause_id, stream.paused_sequence_number());
         if in_regular {
             stream.paused_left = 0;
             stream.next_paused = None;
@@ -716,8 +789,9 @@ impl PauseResumeInterceptor {
                         round_trip_time * 2 + dither_max
                     };
                     if hold_off.is_zero() {
-                        paused_now.push(entry.target_ssrc);
-                        stream.state = SenderState::Paused { requester };
+                        if stream.hold_off_over(now, requester) {
+                            paused_now.push(entry.target_ssrc);
+                        }
                     } else {
                         stream.state = SenderState::Pausing {
                             until: now + hold_off,
@@ -728,6 +802,7 @@ impl PauseResumeInterceptor {
                 // "the received PAUSE SHALL be ignored".
                 (PauseResumeType::Pause, _) if is_current => {}
                 (PauseResumeType::Resume, SenderState::Pausing { .. })
+                | (PauseResumeType::Resume, SenderState::PausingAtBoundary { .. })
                 | (PauseResumeType::Resume, SenderState::Paused { .. })
                 | (PauseResumeType::Resume, SenderState::InitiallyPaused)
                     if is_current =>
@@ -788,6 +863,25 @@ impl PauseResumeInterceptor {
                         stream.request = None;
                     }
                 }
+                PauseResumeType::Resume => {
+                    // Section 8.1: "If an RTP stream receiver that sent a PAUSE with a certain
+                    // PauseID for a Target SSRC receives a RESUME ... with the same PauseID for
+                    // the same Target SSRC, it is RECOMMENDED that it refrains from scheduling
+                    // further PAUSE requests for some appropriate time": another receiver
+                    // still wants the stream.
+                    if stream.last_pause_id != Some(entry.pause_id)
+                        || stream
+                            .request
+                            .is_some_and(|r| r.typ != PauseResumeType::Pause)
+                    {
+                        continue;
+                    }
+                    stream.request = None;
+                    stream.hold = Some((PauseResumeType::Pause, now + pause_hold));
+                    if stream.state == RemotePauseState::PauseRequested {
+                        stream.state = RemotePauseState::Playing;
+                    }
+                }
                 PauseResumeType::Refused => {
                     let Some(request) = stream.request else {
                         stream.pause_id = Some(entry.pause_id);
@@ -821,6 +915,30 @@ impl PauseResumeInterceptor {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Section 8.2: "When in paused or local paused states, whenever the RTP stream sender
+    /// learns that there are endpoints that did not previously receive the stream, for
+    /// example, by RTCP reports with an SSRC and a CNAME that were not previously seen in the
+    /// RTP session, it is RECOMMENDED to send PAUSED at the earliest opportunity and also to
+    /// include it in (at least) the next two regular RTCP reports". Every paused or local
+    /// paused stream announces itself again: two repetitions when paused at a request, the
+    /// local-pause number (section 6.4) otherwise.
+    fn announce_to_new_endpoint(&mut self, now: Instant) {
+        let mut paused: Vec<(u32, SenderState)> = self
+            .senders
+            .iter()
+            .filter(|(_, stream)| !stream.sending())
+            .map(|(ssrc, stream)| (*ssrc, stream.state))
+            .collect();
+        paused.sort_by_key(|(ssrc, _)| *ssrc);
+        for (ssrc, state) in paused {
+            let repeats = match state {
+                SenderState::Paused { .. } => PAUSED_REPETITIONS,
+                _ => self.local_pause_repetitions(ssrc),
+            };
+            self.enter_paused(now, ssrc, state, repeats);
         }
     }
 
@@ -892,7 +1010,9 @@ impl PauseResumeInterceptor {
                                 };
                             }
                         }
-                        SenderState::Playing | SenderState::Pausing { .. } => {
+                        SenderState::Playing
+                        | SenderState::Pausing { .. }
+                        | SenderState::PausingAtBoundary { .. } => {
                             // "SHALL be repeated a sufficient number of times to reach a high
                             // probability that the message is correctly delivered": as many
                             // as the loss the receivers report on the stream needs.
@@ -941,10 +1061,22 @@ impl PauseResumeInterceptor {
         for (ssrc, stream) in &mut self.senders {
             match stream.state {
                 SenderState::Pausing { until, requester } if until <= now => {
+                    // Section 6.3: paused at the next media boundary.
+                    if stream.hold_off_over(now, requester) {
+                        pause_now.push(*ssrc);
+                    }
+                }
+                SenderState::PausingAtBoundary {
+                    deadline,
+                    requester,
+                } if deadline <= now => {
+                    // The frame did not end in time ([`PAUSE_MEDIA_BOUNDARY_MAX_WAIT`]).
                     stream.state = SenderState::Paused { requester };
                     pause_now.push(*ssrc);
                 }
-                SenderState::Paused { requester } | SenderState::Pausing { requester, .. }
+                SenderState::Paused { requester }
+                | SenderState::Pausing { requester, .. }
+                | SenderState::PausingAtBoundary { requester, .. }
                     if last_heard
                         .get(&requester)
                         .is_some_and(|heard| *heard + timeout <= now) =>
@@ -964,7 +1096,7 @@ impl PauseResumeInterceptor {
                     paused_due.push(PauseResumeEntry::paused(
                         *ssrc,
                         stream.pause_id,
-                        stream.highest.unwrap_or(0),
+                        stream.paused_sequence_number(),
                     ));
                 }
             }
@@ -996,7 +1128,10 @@ impl PauseResumeInterceptor {
             request.tries += 1;
             request.next_at = now + retransmit;
             requests.push(match request.typ {
-                PauseResumeType::Pause => PauseResumeEntry::pause(*ssrc, request.pause_id),
+                PauseResumeType::Pause => {
+                    stream.last_pause_id = Some(request.pause_id);
+                    PauseResumeEntry::pause(*ssrc, request.pause_id)
+                }
                 _ => PauseResumeEntry::resume(*ssrc, request.pause_id),
             });
         }
@@ -1013,6 +1148,15 @@ impl PauseResumeInterceptor {
             match stream.state {
                 SenderState::Pausing { until, requester } => {
                     consider(until);
+                    if let Some(heard) = self.last_heard.get(&requester) {
+                        consider(*heard + timeout);
+                    }
+                }
+                SenderState::PausingAtBoundary {
+                    deadline,
+                    requester,
+                } => {
+                    consider(deadline);
                     if let Some(heard) = self.last_heard.get(&requester) {
                         consider(*heard + timeout);
                     }
@@ -1091,6 +1235,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                                     stream.state,
                                     SenderState::Paused { requester }
                                         | SenderState::Pausing { requester, .. }
+                                        | SenderState::PausingAtBoundary { requester, .. }
                                         if requester == *left
                                 ) {
                                     Self::enter_playing(stream);
@@ -1119,7 +1264,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                         self.round_trips.insert(*ssrc, *rtt);
                     }
                     Some(RtcpSessionEvent::RemoteCname { ssrc, cname }) => {
+                        let new_endpoint = !self.cnames.values().any(|known| known == cname);
                         self.cnames.insert(*ssrc, cname.clone());
+                        if new_endpoint {
+                            self.announce_to_new_endpoint(now);
+                        }
                     }
                     Some(RtcpSessionEvent::SourceTimedOut { ssrc }) => {
                         self.cnames.remove(ssrc);
@@ -1152,19 +1301,56 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
         // A local pause asked for before this packet applies to it.
         self.run_commands(msg.now);
         self.flush_stop_repeating(msg.now);
+        // Section 6.3: a stream waiting for a media boundary pauses after the packet that ends
+        // the frame, or before one that starts the next.
+        let now = msg.now;
+        let mut pause_after = None;
         if let Packet::Rtp(packet) = &mut msg.message.packet
             && let Some(stream) = self.senders.get_mut(&packet.header.ssrc)
         {
+            if let SenderState::PausingAtBoundary { requester, .. } = stream.state
+                && stream
+                    .last_timestamp
+                    .is_some_and(|last| last != packet.header.timestamp)
+            {
+                stream.state = SenderState::Paused { requester };
+                let (ssrc, state) = (stream.ssrc, stream.state);
+                self.enter_paused(now, ssrc, state, PAUSED_REPETITIONS);
+                // The handle reads the new state at once, not at the next read or timeout.
+                self.publish();
+            }
+            let Some(stream) = self.senders.get_mut(&packet.header.ssrc) else {
+                return Ok(());
+            };
             if !stream.sending() {
                 // Paused: nothing is sent (sections 6.3, 6.4). Keepalives are ICE's.
                 stream.dropped = stream.dropped.wrapping_add(1);
                 return Ok(());
             }
+            if stream.highest.is_none()
+                && let Some(first) = stream.first
+            {
+                // The first packet sent carries the number a PAUSED announced (erratum 5540).
+                stream.dropped = packet.header.sequence_number.wrapping_sub(first);
+            }
             packet.header.sequence_number =
                 packet.header.sequence_number.wrapping_sub(stream.dropped);
             stream.on_sent(packet.header.sequence_number);
+            stream.last_timestamp = Some(packet.header.timestamp);
+            stream.frame_ended = stream.audio || packet.header.marker;
+            if let SenderState::PausingAtBoundary { requester, .. } = stream.state
+                && stream.frame_ended
+            {
+                stream.state = SenderState::Paused { requester };
+                pause_after = Some((stream.ssrc, stream.state));
+            }
         }
         self.write_queue.push_back(msg);
+        if let Some((ssrc, state)) = pause_after {
+            // After the packet that ended the frame, which PAUSED names.
+            self.enter_paused(now, ssrc, state, PAUSED_REPETITIONS);
+            self.publish();
+        }
         Ok(())
     }
 
@@ -1204,6 +1390,7 @@ impl Interceptor for PauseResumeInterceptor {
                     request: None,
                     hold: None,
                     left: false,
+                    last_pause_id: None,
                 })
                 .capability = capability;
             self.publish();
@@ -1231,21 +1418,28 @@ impl Interceptor for PauseResumeInterceptor {
                     .commands
                     .push(Command::InitialPause(info.ssrc));
             }
-            self.senders
-                .entry(info.ssrc)
-                .or_insert(SenderStream {
-                    capability,
-                    state: SenderState::Playing,
-                    pause_id: 0,
-                    dropped: 0,
-                    highest: None,
-                    paused_left: 0,
-                    next_paused: None,
-                    repeating: false,
-                    stop_repeating: false,
-                    ssrc: info.ssrc,
-                })
-                .capability = capability;
+            let audio = info
+                .mime_type
+                .get(..6)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("audio/"));
+            let stream = self.senders.entry(info.ssrc).or_insert(SenderStream {
+                capability,
+                state: SenderState::Playing,
+                pause_id: 0,
+                dropped: 0,
+                highest: None,
+                paused_left: 0,
+                next_paused: None,
+                repeating: false,
+                stop_repeating: false,
+                ssrc: info.ssrc,
+                audio,
+                last_timestamp: None,
+                frame_ended: false,
+                first: None,
+            });
+            stream.capability = capability;
+            stream.audio = audio;
             self.publish();
         }
     }

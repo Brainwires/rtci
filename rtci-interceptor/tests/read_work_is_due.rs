@@ -10,8 +10,9 @@ mod wakeup_common;
 
 use bytes::Bytes;
 use rtci_interceptor::{
-    AttributedPacket, Interceptor, NackResponderBuilder, Packet, PauseResumeBuilder, ProbeRequest,
-    RTCPFeedback, Registry, RtcpBandwidth, RtcpSessionControl, Slot, StreamInfo, TaggedPacket,
+    AttributedPacket, Interceptor, NackResponderBuilder, PAUSE_MEDIA_BOUNDARY_MAX_WAIT, Packet,
+    PauseResumeBuilder, ProbeRequest, RTCPFeedback, Registry, RtcpBandwidth, RtcpSessionControl,
+    Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::sender_report::SenderReport;
 use rtcp::transport_feedbacks::pause_resume::{PauseResume, PauseResumeEntry};
@@ -155,7 +156,10 @@ fn an_early_sender_report_is_due_when_the_request_is_read() {
 }
 
 /// RFC 7728 section 6.2 with `nowait`: a PAUSE read pauses the stream at once, and the
-/// PAUSED that says so is due.
+/// PAUSED that says so is due. The stream's last packet ends a frame (the marker bit), so it
+/// is at a media boundary and pauses on the read (section 6.3); in the middle of a frame it
+/// waits for the boundary, and that wait is reported by `poll_timeout`, bounded by
+/// `PAUSE_MEDIA_BOUNDARY_MAX_WAIT`.
 #[test]
 fn a_paused_answer_is_due_when_the_pause_is_read() {
     let (pause, _handle) = PauseResumeBuilder::new().build();
@@ -170,7 +174,11 @@ fn a_paused_answer_is_due_when_the_pause_is_read() {
     };
     chain.bind_local_stream(&stream);
     let start = Instant::now();
-    chain.handle_write(media(start, 1)).unwrap();
+    let mut frame_end = media(start, 1);
+    if let Packet::Rtp(packet) = &mut frame_end.message.packet {
+        packet.header.marker = true;
+    }
+    chain.handle_write(frame_end).unwrap();
     while chain.poll_write().is_some() {}
 
     let at = start + Duration::from_millis(50);
@@ -185,6 +193,40 @@ fn a_paused_answer_is_due_when_the_pause_is_read() {
         ),
     );
     assert!(!written.is_empty(), "the PAUSED answer");
+
+    // In the middle of a frame (no marker bit): nothing is owed yet, and the end of the wait
+    // is due no later than the bound.
+    let (pause, _handle) = PauseResumeBuilder::new().build();
+    let mut chain = Registry::new().with(Slot::PauseResume, pause).build();
+    chain.bind_local_stream(&stream);
+    chain.handle_write(media(start, 1)).unwrap();
+    while chain.poll_write().is_some() {}
+    let written = read_then_sleep(
+        &mut chain,
+        rtcp(
+            at,
+            Box::new(PauseResume {
+                sender_ssrc: 0x0B0B,
+                entries: vec![PauseResumeEntry::pause(MEDIA, 0)],
+            }),
+        ),
+    );
+    assert!(written.is_empty(), "mid-frame: no PAUSED yet");
+    let due = chain.poll_timeout().expect("the end of the wait is due");
+    assert!(due <= at + PAUSE_MEDIA_BOUNDARY_MAX_WAIT, "{due:?}");
+    let written = timeout_then_sleep_collect(&mut chain, due);
+    assert!(!written.is_empty(), "the PAUSED answer at the bound");
+}
+
+/// A timeout at `now`, returning what it wrote (the PAUSE-RESUME test needs the packets).
+fn timeout_then_sleep_collect(chain: &mut impl Interceptor, now: Instant) -> Vec<TaggedPacket> {
+    chain.handle_timeout(now).expect("handle_timeout");
+    let mut written = Vec::new();
+    while let Some(packet) = chain.poll_write() {
+        written.push(packet);
+    }
+    while chain.poll_read().is_some() {}
+    written
 }
 
 /// RFC 4588 section 7 with the responder's rate limit (`RetransmissionRateLimit`): a NACKed
