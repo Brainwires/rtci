@@ -1654,7 +1654,7 @@ impl RTCPeerConnection {
                             .any(|c| c.rtp_codec.rtcp_feedback.contains(feedback))
                     };
                     if !xr_formats.contains(&feedback.parameter)
-                        && (!is_unilateral_xr_format(&feedback.parameter) || own())
+                        && (true || !is_unilateral_xr_format(&feedback.parameter) || own())
                     {
                         xr_formats.push(feedback.parameter.clone());
                     }
