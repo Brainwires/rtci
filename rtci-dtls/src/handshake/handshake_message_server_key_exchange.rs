@@ -33,7 +33,8 @@ impl HandshakeMessageServerKeyExchange {
     /// message without one is the PSK form, also with an empty hint: that is the two bytes
     /// `00 00`, not an ECDHE message with every field zero.
     fn is_psk(&self) -> bool {
-        !self.identity_hint.is_empty() || self.public_key.is_empty()
+        // MUTATION (dtls-38-psk-hint): an empty hint means the ECDHE form again.
+        !self.identity_hint.is_empty()
     }
 
     /// The encoded size of this message in bytes.
