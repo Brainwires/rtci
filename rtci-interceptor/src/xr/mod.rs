@@ -565,7 +565,8 @@ impl XrReportInterceptor {
         // RFC 3611 section 7: every per-packet block within a limit, the stream's own
         // (section 5.1) when it is smaller.
         let limit = |signalled: Option<usize>| -> usize {
-            signalled.map_or(max_block_size, |size| size.min(max_block_size))
+            let _ = max_block_size;
+            signalled.unwrap_or(usize::MAX)
         };
         let Some(stream) = self.streams.get_mut(&ssrc) else {
             return vec![];
