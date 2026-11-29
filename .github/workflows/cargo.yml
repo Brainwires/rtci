@@ -484,21 +484,33 @@ jobs:
         run: python3 scripts/check-provider-versions.py
 
   # The same measurements on the providers' PORTABLE code paths: an emulated x86-64 CPU without
-  # the AES, carry-less multiply and SHA instructions (qemu-user, `-cpu Nehalem`), and one
-  # without SSSE3 and AVX either (`-cpu qemu64`, the generic C and Rust code). Every provider
+  # the AES, carry-less multiply, SHA and AVX instructions (qemu-user, `-cpu max` with them
+  # subtracted), and one
+  # without SSSE3 and SSE4 either (the generic C and Rust code). Every provider
   # picks its path from CPUID (ring 0.17 reads no environment variable, so emulation is the only
   # way to move it); `rtci-crypto/tests/portable_paths.rs` checks first that the emulated CPU
   # really lacks them. Optimised build only (emulation is slow). The probe prints each path's
   # stack depth there (`RECORD DEPTH`) and fails when one digs deeper than its overwrite.
   key_residue_portable:
     timeout-minutes: 120
-    name: Key residue on portable code paths (qemu ${{ matrix.cpu }})
+    name: Key residue on portable code paths (qemu ${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
+        # Named CPU models (Nehalem, qemu64) died with SIGILL before any test ran (run
+        # 46314367519), so the CPUs are qemu's `max` with features subtracted: everything the
+        # binaries' baseline needs stays, and the precondition test asserts that each named
+        # instruction is gone. `max` itself is the control that the binaries run under qemu.
         include:
-          - { cpu: 'Nehalem', missing: 'aes,pclmulqdq,sha,avx,vaes,vpclmulqdq' }
-          - { cpu: 'qemu64', missing: 'aes,pclmulqdq,sha,avx,ssse3,vaes,vpclmulqdq' }
+          - { name: 'control (max)', cpu: 'max', missing: '', control: true }
+          - name: 'no AES-NI, CLMUL, SHA, AVX'
+            cpu: 'max,-aes,-pclmulqdq,-sha-ni,-vaes,-vpclmulqdq,-avx,-avx2,-fma,-f16c,-avx512f,-avx512dq,-avx512bw,-avx512vl'
+            missing: 'aes,pclmulqdq,sha,avx,vaes,vpclmulqdq'
+            control: false
+          - name: 'no SSSE3 either'
+            cpu: 'max,-aes,-pclmulqdq,-sha-ni,-vaes,-vpclmulqdq,-avx,-avx2,-fma,-f16c,-avx512f,-avx512dq,-avx512bw,-avx512vl,-ssse3,-sse4.1,-sse4.2'
+            missing: 'aes,pclmulqdq,sha,avx,ssse3,vaes,vpclmulqdq'
+            control: false
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: 0
@@ -517,12 +529,16 @@ jobs:
       - name: The emulated CPU lacks the instructions
         run: cargo test --release --package rtci-crypto --features crypto-aws-lc-rs --test portable_paths -- --nocapture
       - name: Each record path dirties no more stack than its overwrite (portable paths)
+        if: ${{ !matrix.control }}
         run: cargo test --release --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
       - name: No SRTP key is left in a dead stack frame (portable paths)
+        if: ${{ !matrix.control }}
         run: cargo test --release --package rtci-srtp --features crypto-aws-lc-rs --test key_residue -- --nocapture
       - name: No DTLS key is left in a dead stack frame (portable paths)
+        if: ${{ !matrix.control }}
         run: cargo test --release --package rtci-dtls --features crypto-aws-lc-rs --test key_residue -- --nocapture
       - name: No key is left in freed memory (portable paths)
+        if: ${{ !matrix.control }}
         run: |
           cargo test --release --package rtci-srtp --features crypto-aws-lc-rs --test key_erasure --test key_schedule_erasure
           cargo test --release --package rtci-sframe --features crypto-aws-lc-rs --test key_erasure

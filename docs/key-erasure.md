@@ -220,8 +220,9 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
   same depth through the moat, and parks while the test thread reads the filled area below the
   floor (`rtci-srtp/tests/owned_stack_windows`; no Windows API, the same one read of a parked
   thread's dead frames as the Unix form). The providers' portable paths run in the CI job
-  `key_residue_portable` under qemu-user: `-cpu Nehalem` (no AES-NI, CLMUL, SHA, AVX) and `-cpu
-  qemu64` (no SSSE3 either: the generic C and Rust code), both providers, the stack and heap
+  `key_residue_portable` under qemu-user: `-cpu max` with AES-NI, CLMUL, SHA and AVX subtracted, and
+  with SSSE3 and SSE4 subtracted too (the generic C and Rust code; named models such as Nehalem
+  died with SIGILL before any test ran, run 46314367519), both providers, the stack and heap
   measurements and the depth probe; `rtci-crypto/tests/portable_paths.rs` fails first if the
   emulated CPU still reports an instruction it should lack. Emulation is the only way for ring
   0.17.14 (`crypto/cpu_intel.c` reads CPUID and no environment variable); AWS-LC also honours

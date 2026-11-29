@@ -2,8 +2,9 @@
 //! (`key_residue_portable` in `.github/workflows/cargo.yml`).
 //!
 //! That pass runs the residue measurements under an emulated x86-64 CPU that lacks the AES,
-//! carry-less multiply and SHA instructions (`qemu-x86_64 -cpu Nehalem`, and `-cpu qemu64`,
-//! which also lacks SSSE3 and AVX). Every provider chooses its code path from CPUID: ring 0.17
+//! carry-less multiply, SHA and AVX instructions (`qemu-x86_64 -cpu max,-aes,-pclmulqdq,...`),
+//! and one that lacks SSSE3 and SSE4 too (named models such as Nehalem died with SIGILL before
+//! any test ran, so the CPUs are qemu's `max` with features subtracted). Every provider chooses its code path from CPUID: ring 0.17
 //! (`crypto/cpu_intel.c`, which reads no environment variable, so an emulated CPU is the only
 //! way to put it on its portable path), AWS-LC (`crypto/fipsmodule/cpucap/cpu_intel.c`, which
 //! also honours `OPENSSL_ia32cap`), and RustCrypto's `aes`, `sha1` and `polyval` through

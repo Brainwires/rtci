@@ -468,8 +468,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`conf/must-4-key-erasure-scope`). The stack measurements of
   `rtci-srtp` and `rtci-dtls` run on Windows (`owned_stack_windows`: a thread's reserved stack
   whose area the test fills and reads while the thread is parked) and, in the new CI job
-  `key_residue_portable`, under qemu-user CPUs without AES / CLMUL / SHA (`Nehalem`) and without
-  SSSE3 / AVX (`qemu64`), with the depth probe and the heap tests; `rtci-crypto/tests/portable_paths.rs`
+  `key_residue_portable`, under qemu-user CPUs without AES / CLMUL / SHA / AVX and without SSSE3 /
+  SSE4 too (qemu's `max` with those features subtracted), with the depth probe and the heap tests; `rtci-crypto/tests/portable_paths.rs`
   checks the emulated CPU first. Every key-holding object inside the providers is shown to be
   overwritten before release (docs/key-erasure.md, "Inside the providers": AWS-LC's
   `OPENSSL_free` cleanses every allocation, observed by the new
