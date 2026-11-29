@@ -475,6 +475,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SFrame: no copy of a key's salt is freed unerased** (`conf/must-3-last-open-rows`; found by
+  the new `rtci-sframe/tests/key_erasure.rs`, which failed on CI at 980a587c: one freed block
+  per session with the ring provider, for every suite). `SFrameContext` kept each key's context
+  (the keyed AEAD and the 12-byte salt, inline) by value in a `HashMap`; removing a key, or the
+  map growing, moves the value out bitwise and leaves its bytes in the table, which is freed
+  without erasure. Key contexts are now boxed (the map moves a pointer), and each is derived and
+  built over stack overwritten before and after (`crypto::scrub_stack`, `on_erased_stack`), so
+  the unwritten bytes of the new value carry nothing from the key derivation's dead frames.
 - **FlexFEC probe fill no longer under-fills probe clusters** (RFC 8854 section 8: FEC as the
   additional data of a probe; audit row RFC8854-8-3). With an RFC 8627 FlexFEC encoder and its
   probe fill on (`FlexFecSendBuilder::with_probe_fill`, the default; the default chain has no
