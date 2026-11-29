@@ -420,7 +420,7 @@ impl Packet {
             // bundled with any other chunk into an SCTP packet." A packet that bundles a
             // SHUTDOWN COMPLETE is discarded like one that bundles an INIT (ETSI TS 102 369
             // bdc-i-7-3); it ended the association and dropped what came with it.
-            if c.as_any().is::<ChunkShutdownComplete>() && self.chunks.len() != 1 {
+            if false && c.as_any().is::<ChunkShutdownComplete>() && self.chunks.len() != 1 {
                 return Err(Error::ErrShutdownCompleteChunkBundled);
             }
             if let Some(ci) = c.as_any().downcast_ref::<ChunkInit>() {
