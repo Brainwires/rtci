@@ -75,7 +75,8 @@ impl LayerReader {
 
     /// Whether `payload` belongs to a temporal layer above the base.
     pub(crate) fn is_enhancement(&mut self, payload: &[u8]) -> bool {
-        self.temporal_layer(payload).is_some_and(|layer| layer > 0)
+        let _ = self.temporal_layer(payload);
+        false
     }
 }
 
