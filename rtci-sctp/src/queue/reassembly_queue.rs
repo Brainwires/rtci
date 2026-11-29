@@ -643,9 +643,7 @@ impl ReassemblyQueue {
                 }
                 keep
             });
-            if sna32lte(self.next_mid, mid) {
-                self.next_mid = mid.wrapping_add(1);
-            }
+            self.next_mid = mid.wrapping_add(1);
         }
         self.subtract_num_bytes(dropped);
     }
