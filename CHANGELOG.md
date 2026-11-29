@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **RFC 7728 pause waits for a media boundary** (`conf/rtcp-5-pause-resume-shoulds`; RFC 7728
+  section 6.3: "Pausing transmission SHOULD only be done when reaching an appropriate place to
+  pause in the stream, like a media boundary that avoids a media receiver to trigger repair or
+  concealment actions"; audit row RFC7728-6.3-1). `PauseResumeInterceptor` (installed only
+  with `configure_pause_resume`, for streams that negotiated `ccm pause`) paused a stream at
+  the end of the hold-off period, in the middle of a video frame if one was being written.
+  Now, when the hold-off ends (or at once with `nowait`) a stream whose last packet did not end
+  a frame plays on until the packet with the marker bit, or pauses before a packet with a new
+  RTP timestamp (the next frame), at most `PAUSE_MEDIA_BOUNDARY_MAX_WAIT` (200 ms) later; PAUSED
+  then names the frame's last packet. It still reports pausing state meanwhile, and a RESUME
+  plays it. Audio streams (every packet a frame) and streams whose last packet ended a frame
+  pause when the hold-off ends, as before. No setting gives the old timing: no browser
+  negotiates `ccm pause`, so no peer depends on it.
+- **The RFC 7728 receiver refrains from PAUSE after another receiver's RESUME** (RFC 7728
+  section 8.1, audit row RFC7728-8.1-2): a RESUME read with the PauseID of the last PAUSE this
+  endpoint sent for that stream stops the PAUSE's retransmissions, and `PauseResumeHandle::pause`
+  for the stream sends nothing for two report intervals, as after a REFUSED.
+- **PAUSED goes at once to an endpoint that appears during a pause** (RFC 7728 section 8.2,
+  audit row RFC7728-8.2-5): while a stream is paused or local paused, a CNAME the RTCP session
+  has not seen before sends PAUSED with the current PauseID and asks the session to carry it in
+  the next two Regular packets (the section 6.4 count for a local pause).
+
+### Added
+
+- `rtci_interceptor::PAUSE_MEDIA_BOUNDARY_MAX_WAIT` (200 ms): the longest a
+  pausing stream waits for the end of a video frame (above).
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x

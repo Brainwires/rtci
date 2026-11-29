@@ -402,8 +402,8 @@ pub use pacing::sender::{
 pub use packet::{Attribute, AttributedPacket, Packet, TaggedPacket};
 pub use pass_through::PassThroughInterceptor;
 pub use pause_resume::{
-    PAUSE_DEFAULT_REPORT_INTERVAL, PAUSE_DEFAULT_ROUND_TRIP_TIME, PAUSED_REPETITIONS,
-    PauseCapability, PauseResumeBuilder, PauseResumeControl, PauseResumeHandle,
+    PAUSE_DEFAULT_REPORT_INTERVAL, PAUSE_DEFAULT_ROUND_TRIP_TIME, PAUSE_MEDIA_BOUNDARY_MAX_WAIT,
+    PAUSED_REPETITIONS, PauseCapability, PauseResumeBuilder, PauseResumeControl, PauseResumeHandle,
     PauseResumeInterceptor, PauseState, RTCP_FB_CCM_PAUSE, RemotePauseState, pause_config_answer,
 };
 pub use registry::{Registry, Slot};
