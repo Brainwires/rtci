@@ -4868,6 +4868,7 @@ impl RTCPeerConnection {
             return Ok(());
         }
         sender.detach_track();
+        sender.unbind_local_streams(&mut self.interceptor);
 
         let has_recv = transceiver.direction().has_recv();
         transceiver.set_direction(RTCRtpTransceiverDirection::from_send_recv(false, has_recv));

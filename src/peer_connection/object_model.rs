@@ -192,6 +192,7 @@ impl RTCPeerConnection {
                 && sender.has_track()
             {
                 sender.detach_track();
+                sender.unbind_local_streams(&mut self.interceptor);
             }
             return Ok(());
         };
