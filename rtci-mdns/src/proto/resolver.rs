@@ -25,8 +25,7 @@ const OWN_ECHO: Duration = Duration::from_millis(200);
 /// second later (RFC 6762 sections 10.1, 10.2).
 const FLUSH_DELAY: Duration = Duration::from_secs(1);
 
-/// A pending query: one name, asked for as A and AAAA, each question in a message of its own
-/// (see [`Mdns::flush_queries`]).
+/// A pending query: one name, asked for as A and AAAA.
 #[derive(Debug)]
 pub(super) struct Query {
     pub(super) id: QueryId,
@@ -48,9 +47,6 @@ pub(super) struct Query {
     /// Another host's question for the A (AAAA) record was seen since our last packet.
     seen_a: bool,
     seen_aaaa: bool,
-    /// The A question of the packet under way went out, with this class; its AAAA question
-    /// waits for the message budget.
-    a_class: Option<u16>,
 }
 
 impl Query {
@@ -67,18 +63,7 @@ impl Query {
         self.interval = (self.interval * 2).min(MAX_QUERY_INTERVAL);
         self.seen_a = false;
         self.seen_aaaa = false;
-        self.a_class = None;
     }
-}
-
-/// What became of a question handed to [`Mdns::send_question`].
-pub(super) enum QuestionSent {
-    /// Queued.
-    Out,
-    /// The message budget or the write queue had no room; nothing was queued.
-    Refused,
-    /// The name cannot be written; nothing was queued.
-    Unwritable,
 }
 
 /// An address learned from a response.
@@ -115,7 +100,6 @@ impl Mdns {
                 unicast_asked: None,
                 seen_a: false,
                 seen_aaaa: false,
-                a_class: None,
             });
         }
         id
@@ -204,85 +188,70 @@ impl Mdns {
         });
     }
 
-    /// Queues a query message for the group with the one question `name`, `typ`, `class`.
-    pub(super) fn send_question(
-        &mut self,
-        now: Instant,
-        name: &str,
-        typ: u16,
-        class: u16,
-    ) -> QuestionSent {
-        let question = OutQuestion { name, typ, class };
-        match wire::pack(0, FLAGS_QUERY, &[question], &[], &[], &[]) {
-            None => QuestionSent::Unwritable,
-            Some(bytes) => {
-                if self.emit(
-                    now,
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    MDNS_DEST_ADDR,
-                    &bytes,
-                ) {
-                    QuestionSent::Out
-                } else {
-                    QuestionSent::Refused
-                }
-            }
-        }
-    }
-
-    /// Sends the query packets that are due: for each name an A question and then an AAAA
-    /// question (a `.local` name carries no hint of which family it resolves to, and a host
-    /// publishes its IPv6 addresses under names of their own), each in a message of its own,
-    /// on the first packet of a series and on every retry. The first packet asks for a unicast
-    /// response when the configuration says so; retries never do (RFC 6762 section 5.4).
-    ///
-    /// One question a message: RFC 6762 section 5.3 makes several questions in one message
-    /// "purely an efficiency optimization", the same as one message per question, and
-    /// Chromium's mDNS responder, which answers for the `.local` names in Chrome's ICE
-    /// candidates, drops a query whose question count is not one (chromium/src
-    /// `net/dns/dns_query.cc` `DnsQuery::Parse`). Every message draws on the message budget;
-    /// an AAAA question the budget holds back goes out when it allows, before the series
-    /// moves on.
+    /// Sends the query packets that are due. The first packet of a series goes alone, and
+    /// asks for a unicast response when the configuration says so; retries never do
+    /// (RFC 6762 section 5.4) and share a message (section 5.3).
     pub(super) fn flush_queries(&mut self, now: Instant) -> bool {
+        // Both families: a `.local` name carries no hint of which it resolves to, and a host
+        // publishes its IPv6 addresses under names of their own.
+        fn questions<'a>(name: &'a str, class: u16) -> [OutQuestion<'a>; 2] {
+            [TYPE_A, TYPE_AAAA].map(|typ| OutQuestion { name, typ, class })
+        }
+        let from = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
         let unicast = self.config.unicast_response;
+        let first_class = CLASS_IN | if unicast { CLASS_TOP_BIT } else { 0 };
+
         for index in 0..self.queries.len() {
             let query = &self.queries[index];
-            if !query.next.due(now) {
+            if query.sent != 0 || !query.next.due(now) {
                 continue;
             }
-            let class = query.a_class.unwrap_or(
-                CLASS_IN
-                    | if unicast && query.sent == 0 {
-                        CLASS_TOP_BIT
-                    } else {
-                        0
-                    },
+            let bytes = wire::pack(
+                0,
+                FLAGS_QUERY,
+                &questions(&query.name, first_class),
+                &[],
+                &[],
+                &[],
             );
-            let asks_unicast = class & CLASS_TOP_BIT != 0;
-            let ask_a = query.a_class.is_none();
-            let name = query.name.clone();
-            if ask_a {
-                match self.send_question(now, &name, TYPE_A, class) {
-                    QuestionSent::Refused => return false,
-                    QuestionSent::Unwritable => {
-                        log::warn!("mDNS cannot ask for {name}: not a DNS name");
-                        self.queries[index].packet_sent(now, asks_unicast);
-                        continue;
-                    }
-                    QuestionSent::Out => {
-                        let query = &mut self.queries[index];
-                        query.a_class = Some(class);
-                        query.last_sent = Some(now);
-                        if asks_unicast {
-                            query.unicast_asked = Some(now);
-                        }
+            match bytes {
+                Some(bytes) => {
+                    if !self.emit(now, from, MDNS_DEST_ADDR, &bytes) {
+                        return false;
                     }
                 }
+                None => log::warn!("mDNS cannot ask for {}: not a DNS name", query.name),
             }
-            if let QuestionSent::Refused = self.send_question(now, &name, TYPE_AAAA, class) {
+            self.queries[index].packet_sent(now, unicast);
+        }
+
+        let retries: Vec<usize> = (0..self.queries.len())
+            .filter(|&i| self.queries[i].sent != 0 && self.queries[i].next.due(now))
+            .collect();
+        let mut packets = Vec::new();
+        {
+            let queries = &self.queries;
+            wire::split(
+                &retries,
+                &|items, _| {
+                    let all: Vec<OutQuestion<'_>> = items
+                        .iter()
+                        .flat_map(|&i| questions(&queries[i].name, CLASS_IN))
+                        .collect();
+                    wire::pack(0, FLAGS_QUERY, &all, &[], &[], &[])
+                },
+                &mut packets,
+            );
+        }
+        for packet in packets {
+            if let Some(bytes) = &packet.bytes
+                && !self.emit(now, from, MDNS_DEST_ADDR, bytes)
+            {
                 return false;
             }
-            self.queries[index].packet_sent(now, asks_unicast);
+            for index in packet.items {
+                self.queries[index].packet_sent(now, false);
+            }
         }
         true
     }
