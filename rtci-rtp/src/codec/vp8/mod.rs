@@ -382,7 +382,7 @@ impl Vp8Packet {
             self.tl0_pic_idx = next()?;
         }
 
-        if self.t == 1 {
+        if self.t == 1 || self.k == 1 {
             let b = next()?;
             // TID and Y are ignored without T, KEYIDX without K.
             if self.t == 1 {

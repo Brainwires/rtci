@@ -251,7 +251,7 @@ impl Unmarshal for Header {
             }
             let extension_profile = raw_packet.get_u16();
             curr_offset += 2;
-            let extension_length = raw_packet.get_u16() as usize * 4;
+            let extension_length = (raw_packet.get_u16() as usize + 1) * 4;
             curr_offset += 2;
 
             let expected = curr_offset + extension_length;
