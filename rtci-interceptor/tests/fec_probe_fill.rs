@@ -8,7 +8,10 @@
 //! newest source packets, and the responder, told by the encoder that it fills that stream's
 //! clusters, leaves it to the encoder, then pads what the repair packets did not fill (the
 //! encoder says how much it filled): the cluster always has the octets asked for. Without
-//! `ProbeFill` (no pacer in the chain) the responder pads as before.
+//! `ProbeFill` (no pacer in the chain) the encoder fills the whole cluster the same way and its
+//! repair packets leave at once, marked as the cluster's. A stream without RTX (RFC 8627
+//! section 1.1.7 answers FlexFEC alone) has nothing the responder could pad on: the encoder
+//! fills it all.
 
 use bytes::Bytes;
 use rtci_interceptor::{
@@ -16,6 +19,7 @@ use rtci_interceptor::{
     NackResponderBuilder, PROBE_MIN_PACKETS, Packet, ProbeFill, ProbeRequest, RTCPFeedback,
     Registry, Slot, StreamInfo, TaggedPacket,
 };
+use sansio::Protocol;
 use shared::TransportContext;
 use shared::marshal::MarshalSize;
 use std::collections::BTreeSet;
@@ -148,22 +152,90 @@ fn a_paced_probe_cluster_is_filled_with_fec_not_padding() {
 }
 
 /// With `with_probe_fill(false)` the responder pads the cluster on the RTX stream and no repair
-/// packet is made for it; without the pacer's `ProbeFill` (no pacer to send a cluster from the
-/// FEC) the responder pads it too.
+/// packet is made for it, paced or not.
 #[test]
-fn without_probe_fill_or_a_pacer_the_cluster_is_padding() {
+fn with_probe_fill_off_the_cluster_is_padding() {
     let epoch = Instant::now();
-    let mut chain = make_chain(false);
-    send_media(&mut chain, epoch);
-    let (fec, padding, _) = probe(&mut chain, epoch + Duration::from_millis(100), true);
-    assert_eq!(fec, 0, "probe_fill off: no repair packets");
-    assert!(padding > 0, "probe_fill off: padding");
+    for paced in [true, false] {
+        let mut chain = make_chain(false);
+        send_media(&mut chain, epoch);
+        let (fec, padding, _) = probe(&mut chain, epoch + Duration::from_millis(100), paced);
+        assert_eq!(fec, 0, "probe_fill off: no repair packets (paced {paced})");
+        assert!(padding > 0, "probe_fill off: padding (paced {paced})");
+    }
+}
 
+/// RFC 8854 section 8 in a chain without a pacer (no `ProbeFill` on the request): the encoder
+/// fills the whole cluster with repair packets (6000 octets: four over the ten source packets),
+/// each marked as the cluster's (`ProbePacket`), since nothing below would mark them, and the
+/// responder pads nothing.
+#[test]
+fn without_a_pacer_the_cluster_is_filled_with_fec_marked_as_its_probe() {
+    let epoch = Instant::now();
     let mut chain = make_chain(true);
     send_media(&mut chain, epoch);
-    let (fec, padding, _) = probe(&mut chain, epoch + Duration::from_millis(100), false);
-    assert_eq!(fec, 0, "no pacer: no repair packets");
-    assert!(padding > 0, "no pacer: the responder pads the cluster");
+    let request = ProbeRequest {
+        cluster: 3,
+        bits_per_second: 1_000_000.0,
+        octets: 6000,
+    }
+    .into_packet(epoch + Duration::from_millis(100));
+    chain.handle_read(request).unwrap();
+    while chain.poll_read().is_some() {}
+    let (mut fec, mut marked, mut padding) = (0, 0, 0);
+    while let Some(out) = chain.poll_write() {
+        let Packet::Rtp(packet) = &out.message.packet else {
+            continue;
+        };
+        if packet.header.ssrc == REPAIR_SSRC {
+            fec += 1;
+            marked += usize::from(
+                out.message
+                    .custom::<rtci_interceptor::ProbePacket>()
+                    .is_some_and(|mark| mark.cluster == 3),
+            );
+        } else if packet.header.ssrc == RTX_SSRC {
+            padding += 1;
+        }
+    }
+    assert_eq!(fec, 4, "repair packets fill the cluster");
+    assert_eq!(marked, fec, "each marked as the cluster's");
+    assert_eq!(padding, 0, "nothing padded");
+}
+
+/// A stream with FlexFEC and no RTX (RFC 8627 section 1.1.7: an answer to an offer of both
+/// keeps FlexFEC alone; the `StrictRfc` profile between two engines): the responder has no RTX
+/// stream to pad on, so the encoder fills the cluster on its own repair stream even when its
+/// run of base-layer packets is one packet long: repair packets over it until the 12000 octets
+/// are there, enough packets for a probe estimate, and no padding.
+#[test]
+fn without_rtx_the_encoder_fills_the_whole_cluster() {
+    let epoch = Instant::now();
+    let mut chain = Registry::new()
+        .with(Slot::NackResponder, NackResponderBuilder::new().build())
+        .with(Slot::FecEncoder, FlexFecSendBuilder::new().build())
+        .build();
+    chain.bind_local_stream(&StreamInfo {
+        ssrc_rtx: None,
+        payload_type_rtx: None,
+        ..stream_info()
+    });
+    let packets: Vec<(u16, u8)> = (0..20u16).map(|seq| (seq, (seq % 2) as u8)).collect();
+    send_layered(&mut chain, epoch, &packets);
+    let cluster = paced_probe(&mut chain, epoch + Duration::from_millis(100), 12_000);
+    assert_eq!(cluster.padding_packets, 0, "no RTX to pad on: {cluster:?}");
+    assert!(
+        cluster.fec_octets >= 12_000,
+        "the repair packets fill the cluster: {cluster:?}"
+    );
+    assert!(
+        cluster.fec_packets >= PROBE_MIN_PACKETS,
+        "enough packets to measure: {cluster:?}"
+    );
+    assert_eq!(
+        cluster.carriers, 0,
+        "the encoder's report ends at the responder"
+    );
 }
 
 /// Source packets older than the repair window (here 200 ms) are not protected by a probe's

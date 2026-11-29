@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **FlexFEC fills probe clusters without a pacer, and fills them whole where there is no RTX**
+  (`conf/should-7-congestion-and-fec`; RFC 8854 section 8: "when probing bandwidth ... FEC data
+  SHOULD be used as the additional data"; audit row RFC8854-8-3 stays `partial`: draft-03 and
+  ULPFEC do not fill). In a chain without a pacer the RFC 8627 encoder fills the cluster the
+  NACK responder used to pad, its repair packets marked `ProbePacket`; on a stream without RTX
+  (RFC 8627 1.1.7, the `StrictRfc` profile) it makes repair packets until the cluster is full
+  instead of leaving it short. Chains with RTX and a pacer are unchanged.
 - **Data channels share the media's congestion control estimate** (`conf/should-7-congestion-and-fec`;
   RFC 8836 section 2, requirement 6a: "share information and adaptation with other non-RTP
   flows between the same endpoints, such as a WebRTC data channel"; RFC 8835 section 4.1;
