@@ -383,6 +383,8 @@ impl NackResponderBuilder {
 const RTP_STREAM_ID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 /// The repaired-RID header extension (RFC 8852 3.2), which an RTX packet carries instead.
 const REPAIRED_RTP_STREAM_ID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
+/// The MID header extension (RFC 9143 section 15).
+const MID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 
 /// The one-byte or two-byte id `info` negotiated for `uri`.
 fn extension_id(info: &StreamInfo, uri: &str) -> Option<u8> {
@@ -476,6 +478,14 @@ struct LocalStream {
     rid_extension_id: Option<u8>,
     /// The repaired-RID extension id, if negotiated.
     repaired_rid_extension_id: Option<u8>,
+    /// The MID extension id, if negotiated.
+    mid_extension_id: Option<u8>,
+    /// The MID and RID elements (id, value) of the newest packet written that carried them.
+    /// The sender stops putting them on its packets once the receiver has reported on the
+    /// stream (RFC 7941 section 4.2.3), but its RTX stream is a new SSRC to the receiver
+    /// (section 4.2.4.1): each RTX packet carries them (the RID as the repaired RID), also
+    /// when the packet it repairs went without them.
+    identifiers: Vec<(u8, bytes::Bytes)>,
     /// Retransmissions this stream may still send: one more for each original packet sent, up
     /// to the send buffer's size, and one less per retransmission. A NACK naming the whole buffer
     /// may be answered once in full, but repeated NACKs cannot make the stream retransmit faster
@@ -1186,6 +1196,7 @@ impl NackResponderInterceptor {
                 rtx_packet(
                     &mut stream.rtx_sequence_number,
                     (stream.rid_extension_id, stream.repaired_rid_extension_id),
+                    &stream.identifiers,
                     original_packet,
                     ssrc_rtx,
                     pt_rtx,
@@ -1454,6 +1465,7 @@ impl NackResponderInterceptor {
             let packet = padding_packet(
                 &mut stream.rtx_sequence_number,
                 (stream.rid_extension_id, stream.repaired_rid_extension_id),
+                &stream.identifiers,
                 &template,
                 ssrc_rtx,
                 pt_rtx,
@@ -2143,6 +2155,7 @@ impl NackResponderInterceptor {
 fn rtx_packet(
     rtx_sequence_number: &mut u16,
     rid_extension_ids: (Option<u8>, Option<u8>),
+    identifiers: &[(u8, bytes::Bytes)],
     original_packet: &rtp::Packet,
     ssrc_rtx: u32,
     pt_rtx: u8,
@@ -2169,6 +2182,13 @@ fn rtx_packet(
     header.sequence_number = rtx_seq;
     header.padding = false;
     header.padding_size = 0;
+    // RFC 7941 section 4.2.4.1: the stream's MID and RID go on every RTX packet, also when the
+    // original went without them (its stream was acknowledged).
+    for (id, value) in identifiers {
+        if header.get_extension(*id).is_none() {
+            let _ = header.set_extension_upgrading(*id, value.clone());
+        }
+    }
     // RFC 8852 3.2: a repair packet names the stream it repairs with the repaired-RID, not
     // the RID, so a receiver never takes the RTX SSRC for a simulcast layer of its own.
     if let Some(rid_id) = rid_extension_id
@@ -2192,6 +2212,7 @@ fn rtx_packet(
 fn padding_packet(
     rtx_sequence_number: &mut u16,
     rid_extension_ids: (Option<u8>, Option<u8>),
+    identifiers: &[(u8, bytes::Bytes)],
     template: &rtp::Packet,
     ssrc_rtx: u32,
     pt_rtx: u8,
@@ -2199,6 +2220,7 @@ fn padding_packet(
     let mut packet = rtx_packet(
         rtx_sequence_number,
         rid_extension_ids,
+        identifiers,
         template,
         ssrc_rtx,
         pt_rtx,
@@ -2399,6 +2421,21 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         if let Packet::Rtp(ref rtp_packet) = msg.message.packet
             && let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc)
         {
+            for id in [stream.mid_extension_id, stream.rid_extension_id]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(value) = rtp_packet.header.get_extension(id) {
+                    match stream
+                        .identifiers
+                        .iter_mut()
+                        .find(|(known, _)| *known == id)
+                    {
+                        Some(entry) => entry.1 = value,
+                        None => stream.identifiers.push((id, value)),
+                    }
+                }
+            }
             stream.send_buffer.add(rtp_packet.clone());
             stream.last_sent = Some((rtp_packet.header.sequence_number, msg.now));
             stream.written += 1;
@@ -2494,6 +2531,8 @@ impl Interceptor for NackResponderInterceptor {
                     last_retransmit: HashMap::new(),
                     rid_extension_id: extension_id(info, RTP_STREAM_ID_URI),
                     repaired_rid_extension_id: extension_id(info, REPAIRED_RTP_STREAM_ID_URI),
+                    mid_extension_id: extension_id(info, MID_URI),
+                    identifiers: Vec::new(),
                     retransmit_budget: usize::from(self.size),
                     retransmit_budget_max: usize::from(self.size),
                     sent_at: vec![None; usize::from(self.size).max(1)],

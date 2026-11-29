@@ -1,9 +1,8 @@
-//! RFC 7941 sections 4.2.3 and 4.2.4 at the interceptor handler: the MID goes out on a stream's
-//! packets until the peer's report on that stream arrives, then stops; a repair stream, on its
-//! own SSRC, keeps it until it is reported on too.
+//! RFC 7941 sections 4.2.3 and 4.2.4 at the interceptor handler: the peer's reports, read by the
+//! handler, acknowledge the streams they name in the send policy that `RTCRtpSender::write_rtp`
+//! applies; a report on one SSRC acknowledges no other.
 
 use super::*;
-use crate::peer_connection::configuration::media_engine::MediaEngineHeaderExtension;
 use interceptor::StreamInfo;
 use rtcp::reception_report::ReceptionReport;
 use sansio::Protocol;
@@ -63,7 +62,7 @@ impl Interceptor for QueueChain {
     fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
 }
 
-fn rtp_with_mid(ssrc: u32, sequence_number: u16) -> rtp::Packet {
+fn header_with_mid(ssrc: u32, sequence_number: u16) -> rtp::Header {
     let mut header = rtp::Header {
         version: 2,
         payload_type: 96,
@@ -74,10 +73,7 @@ fn rtp_with_mid(ssrc: u32, sequence_number: u16) -> rtp::Packet {
     header
         .set_extension(MID_ID, bytes::Bytes::from_static(b"0"))
         .unwrap();
-    rtp::Packet {
-        header,
-        payload: bytes::Bytes::from_static(&[1, 2, 3]),
-    }
+    header
 }
 
 fn receiver_report(ssrc: u32, last_sequence_number: u32) -> Packet {
@@ -92,7 +88,14 @@ fn receiver_report(ssrc: u32, last_sequence_number: u32) -> Packet {
     })])
 }
 
-/// The handler of a connection that negotiated the MID extension with id [`MID_ID`].
+const IDS: super::super::sdes_send_policy::SdesExtensionIds =
+    super::super::sdes_send_policy::SdesExtensionIds {
+        mid: MID_ID,
+        rid: 0,
+        rrid: 0,
+    };
+
+/// A connection's interceptor handler, with the send policy `write_rtp` uses in its context.
 struct Rig {
     ctx: InterceptorHandlerContext,
     chain: QueueChain,
@@ -102,57 +105,24 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(every_packet: bool) -> Self {
-        let mut media_engine = MediaEngine::default();
-        media_engine.negotiated_header_extensions.insert(
-            u16::from(MID_ID),
-            MediaEngineHeaderExtension {
-                uri: ::sdp::extmap::SDES_MID_URI.to_owned(),
-                is_audio: true,
-                is_video: true,
-                ..Default::default()
-            },
-        );
+    fn new() -> Self {
         Self {
             ctx: InterceptorHandlerContext {
                 is_dtls_handshake_complete: true,
                 ..Default::default()
-            }
-            .with_sdes_header_extensions_on_every_packet(every_packet),
+            },
             chain: QueueChain::default(),
             transceivers: vec![],
-            media_engine,
+            media_engine: MediaEngine::default(),
             stats: RTCStatsAccumulator::default(),
         }
     }
 
-    /// The packet as it leaves the handler for the transport.
-    fn send(&mut self, packet: rtp::Packet) -> rtp::Packet {
-        assert!(
-            packet.header.get_extension(MID_ID).is_some(),
-            "precondition: written with the MID"
-        );
-        let mut handler = InterceptorHandler::new(
-            &mut self.ctx,
-            &mut self.transceivers,
-            &self.media_engine,
-            &mut self.chain,
-            &mut self.stats,
-            None,
-        );
-        handler
-            .handle_write(TaggedRTCMessageInternal {
-                now: Instant::now(),
-                transport: TransportContext::default(),
-                message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(packet))),
-            })
-            .unwrap();
-        let out =
-            std::iter::from_fn(|| handler.poll_write()).find_map(|message| match message.message {
-                RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(packet))) => Some(packet),
-                _ => None,
-            });
-        out.expect("the packet goes out")
+    /// Whether the policy leaves the MID on the stream's next packet.
+    fn send_keeps_mid(&mut self, ssrc: u32, sequence_number: u16) -> bool {
+        let mut header = header_with_mid(ssrc, sequence_number);
+        self.ctx.sdes_send_policy.on_send(&mut header, IDS);
+        header.get_extension(MID_ID).is_some()
     }
 
     /// RTCP the peer sent, read through the handler.
@@ -176,56 +146,17 @@ impl Rig {
 }
 
 #[test]
-fn the_mid_stops_on_a_stream_once_the_peer_reports_on_it() {
-    let mut rig = Rig::new(false);
+fn a_report_the_handler_reads_acknowledges_the_stream_it_names() {
+    let mut rig = Rig::new();
     for sequence_number in 1..=5 {
-        let sent = rig.send(rtp_with_mid(MEDIA_SSRC, sequence_number));
-        assert_eq!(
-            sent.header.get_extension(MID_ID).as_deref(),
-            Some(&b"0"[..]),
-            "packet {sequence_number} goes out before any report"
-        );
+        assert!(rig.send_keeps_mid(MEDIA_SSRC, sequence_number));
     }
-    // The repair stream's first packet, before any report.
-    assert!(
-        rig.send(rtp_with_mid(RTX_SSRC, 700))
-            .header
-            .get_extension(MID_ID)
-            .is_some()
-    );
+    assert!(rig.send_keeps_mid(RTX_SSRC, 700));
 
     rig.receive(receiver_report(MEDIA_SSRC, 3));
-    let sent = rig.send(rtp_with_mid(MEDIA_SSRC, 6));
-    assert_eq!(None, sent.header.get_extension(MID_ID), "acknowledged");
-    assert!(!sent.header.extension, "nothing else was in the block");
-    assert_eq!(sent.payload.as_ref(), &[1, 2, 3]);
-
-    // RFC 7941 4.2.4.1: the repair stream's SSRC has not been reported on.
+    assert!(!rig.send_keeps_mid(MEDIA_SSRC, 6), "acknowledged");
     assert!(
-        rig.send(rtp_with_mid(RTX_SSRC, 701))
-            .header
-            .get_extension(MID_ID)
-            .is_some(),
-        "the repair stream keeps its MID"
-    );
-    rig.receive(receiver_report(RTX_SSRC, 701));
-    assert_eq!(
-        None,
-        rig.send(rtp_with_mid(RTX_SSRC, 702))
-            .header
-            .get_extension(MID_ID)
-    );
-}
-
-#[test]
-fn with_every_packet_the_mid_stays_after_the_report() {
-    let mut rig = Rig::new(true);
-    rig.send(rtp_with_mid(MEDIA_SSRC, 1));
-    rig.receive(receiver_report(MEDIA_SSRC, 1));
-    assert!(
-        rig.send(rtp_with_mid(MEDIA_SSRC, 2))
-            .header
-            .get_extension(MID_ID)
-            .is_some()
+        rig.send_keeps_mid(RTX_SSRC, 701),
+        "a report on another SSRC acknowledges nothing"
     );
 }

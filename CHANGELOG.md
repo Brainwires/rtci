@@ -14,9 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   9143 section 15; audit rows RFC7941-4.2.3-1, -4.2.4-1 and -4.2.4-2, now `tested`). Every RTP
   packet carried the SDES header extensions when they were negotiated. Now each SSRC's packets
   carry them until the peer's SR or RR reports an extended highest sequence number at or past
-  the first packet with their current values; after that they leave the packets of that SSRC
-  (an extension block left empty goes too). A new SSRC (a new stream, an RTX stream, an SSRC a
-  collision or a clock rate change moved to) and a changed value start over. With RTCP from the
+  the first packet with their current values; after that `write_rtp` leaves them out of that
+  SSRC's packets (an extension block left empty goes too), before the interceptor chain, so
+  FEC, NACK resends and the pacer see the packet as sent. A new SSRC (a new stream, an SSRC a
+  collision or a clock rate change moved to) and a changed value start over. RTX packets carry
+  the stream's MID and RepairedRtpStreamId on every packet: the NACK responder puts them back
+  when the packet repaired went without them. With RTCP from the
   peer this saves the elements' bytes (4 to 8 octets a packet with a short MID and RID) after
   the first report, about a second in. libwebrtc does the same (`always_send_mid_and_rid` off by
   default; it stops at the first report naming the SSRC), and Chromium, Firefox and WebKit keep
