@@ -542,6 +542,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **Feedback as negotiated: the PLI of rtci-video's receive pipeline and the FIR of
+  `send_key_frame_request` are tested on the wire** (`conf/should-7-congestion-and-fec`; audit
+  row RFC4585-4.2-9, `partial` -> `tested`; RFC 4585 section 4.2: receivers "SHOULD provide
+  feedback information ... using any of the RTCP feedback packets as specified in one of the
+  'rtcp-fb' attributes"). New test
+  `rtci-video/tests/receive_rtc2rtc.rs::the_receive_pipelines_key_frame_request_reaches_the_sender_as_a_pli`:
+  a key-frame request of the pipeline (a packet lost past the repair window) leaves as a PLI
+  and reaches the sending peer as a remote PLI, one for one. No code change.
 - **Five SHOULD rows closed by tests of behaviour that already existed**
   (`conf/media-26-should-tests`; no code change, no default change):
   - AV1RTP-10-2 and RFC8852-5-1: between two peers built with the defaults the Dependency
