@@ -1917,7 +1917,7 @@ impl RtcpSessionInterceptor {
 
     fn observe_report_blocks(&mut self, now: Instant, reports: &[ReceptionReport]) {
         for report in reports {
-            if report.last_sender_report == 0 {
+            if report.last_sender_report < 0x0004_0000 {
                 continue;
             }
             let Some(index) = self.local_index(report.ssrc) else {
