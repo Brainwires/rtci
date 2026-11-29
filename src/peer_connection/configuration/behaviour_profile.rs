@@ -1963,7 +1963,7 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     NotGoverned {
         setting: "DefaultInterceptorOptions::congestion_feedback_stretch_when_stable",
         class: NotGovernedClass::EngineOnly,
-        note: "the congestion control feedback interval doubled while the path reads stable (RFC 8836 2, requirement 8c), off in every profile: libwebrtc sizes its interval to its send estimate only (modules/remote_bitrate_estimator/transport_sequence_number_feedback_generator.cc::OnSendBandwidthEstimateChanged @ a222406d, the cadence row's source), and the default waits for a capacity-instrument measurement",
+        note: "the congestion control feedback interval doubled while the path reads stable (RFC 8836 2, requirement 8c), on in every profile (the capacity instrument held the merge-point rule with it): libwebrtc sizes its interval to its send estimate only (modules/remote_bitrate_estimator/transport_sequence_number_feedback_generator.cc::OnSendBandwidthEstimateChanged @ a222406d, the cadence row's source); the stretch applies over whichever cadence a profile takes",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
