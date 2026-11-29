@@ -687,7 +687,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
                 .custom::<crate::ProbeFill>()
                 .filter(|fill| fill.cluster == request.cluster)
                 .map(|fill| fill.octets.min(request.octets));
-            let fill = paced.unwrap_or(request.octets);
+            let fill = paced.unwrap_or(0);
             let mark = paced.is_none().then_some(request.cluster);
             self.protect_wire_images();
             let filled = self.fill_probe(msg.now, msg.transport, fill, mark);
