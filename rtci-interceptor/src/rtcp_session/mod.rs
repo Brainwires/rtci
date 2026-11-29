@@ -2047,8 +2047,7 @@ impl RtcpSessionInterceptor {
                     if let Some(rrtr) = block
                         .as_any()
                         .downcast_ref::<ReceiverReferenceTimeReportBlock>()
-                        && !near_leap_second(rrtr.ntp_timestamp)
-                        && (self.reference_times.len() < MAX_REFERENCE_TIMES
+                                                && (self.reference_times.len() < MAX_REFERENCE_TIMES
                             || self.reference_times.contains_key(&xr.sender_ssrc))
                     {
                         self.reference_times
