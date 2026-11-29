@@ -28,9 +28,17 @@ impl HandshakeMessageServerKeyExchange {
         HandshakeType::ServerKeyExchange
     }
 
+    /// Whether this is the PSK form (RFC 4279 2: `opaque psk_identity_hint<0..2^16-1>`), not the
+    /// ECDHE one. An ECDHE share is never empty (RFC 8422 5.4: `ECPoint point<1..2^8-1>`), so a
+    /// message without one is the PSK form, also with an empty hint: that is the two bytes
+    /// `00 00`, not an ECDHE message with every field zero.
+    fn is_psk(&self) -> bool {
+        !self.identity_hint.is_empty() || self.public_key.is_empty()
+    }
+
     /// The encoded size of this message in bytes.
     pub fn size(&self) -> usize {
-        if !self.identity_hint.is_empty() {
+        if self.is_psk() {
             2 + self.identity_hint.len()
         } else {
             1 + 2 + 1 + self.public_key.len() + 2 + 2 + self.signature.len()
@@ -43,7 +51,7 @@ impl HandshakeMessageServerKeyExchange {
     ///
     /// Fails on a write error, or if a field exceeds the length its wire format allows.
     pub fn marshal<W: Write>(&self, writer: &mut W) -> Result<()> {
-        if !self.identity_hint.is_empty() {
+        if self.is_psk() {
             writer.write_u16::<BigEndian>(self.identity_hint.len() as u16)?;
             writer.write_all(&self.identity_hint)?;
             return Ok(writer.flush()?);

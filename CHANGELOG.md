@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     be taken in its place.
   - A Finished whose verify_data is not 12 bytes is a decode_error (it was refused with
     decrypt_error).
+  - A PSK server configured with an empty identity hint sends it as RFC 4279 section 2 has it,
+    `psk_identity_hint` of length zero (`00 00`); it went as an ECDHE ServerKeyExchange with
+    every field zero, which the exact parser refuses (an ECPoint is never empty).
 
   A conforming peer sees no change. New variant `Error::ErrHandshakeMessageOutOfOrder` of the
   non-exhaustive error enum.

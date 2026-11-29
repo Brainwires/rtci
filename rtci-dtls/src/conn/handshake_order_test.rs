@@ -1475,3 +1475,66 @@ fn a_finished_of_the_wrong_length_is_a_decode_error() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// PSK flights (RFC 4279 2): no Certificate, a ServerKeyExchange only with a hint
+// ---------------------------------------------------------------------------------------------
+
+fn psk_builder(hint: Option<Vec<u8>>) -> ConfigBuilder {
+    ConfigBuilder::default()
+        .with_crypto_provider(provider())
+        .with_psk(Some(Arc::new(|_hint: &[u8]| Ok(vec![0xab, 0xc1, 0x23]))))
+        .with_psk_identity_hint(hint)
+        .with_cipher_suites(vec![
+            crate::cipher_suite::CipherSuiteId::Tls_Psk_With_Aes_128_Ccm_8,
+        ])
+}
+
+/// A PSK handshake needs no Certificate either way, and a ServerKeyExchange only when the
+/// server gives an identity hint (RFC 4279 2): without one, with an empty one and with one,
+/// the handshake completes. The hint goes as `psk_identity_hint<0..2^16-1>`, an empty one as
+/// `00 00` (it used to go as an ECDHE ServerKeyExchange with every field zero, which a client
+/// that parses ECPoint<1..2^8-1> drops).
+#[test]
+fn psk_flights_carry_no_certificate_and_a_server_key_exchange_only_with_a_hint() {
+    for hint in [None, Some(vec![]), Some(b"hint".to_vec())] {
+        let server = DTLSConn::new(
+            Arc::new(
+                psk_builder(hint.clone())
+                    .build(false, None)
+                    .expect("a PSK server configuration"),
+            ),
+            false,
+            None,
+        );
+        let run = run(
+            client(psk_builder(Some(b"client identity".to_vec()))),
+            server,
+            Side::Server,
+            |_| false,
+            |_, _| {},
+        );
+        assert_eq!(run.client_err, None, "hint {hint:?}");
+        assert_eq!(run.server_err, None, "hint {hint:?}");
+        assert!(run.client.is_handshake_completed(), "hint {hint:?}");
+        assert!(run.server.is_handshake_completed(), "hint {hint:?}");
+        let server_messages = items_of(&run.from_server);
+        let client_messages = items_of(&run.from_client);
+        assert!(!has(&server_messages, CERTIFICATE), "hint {hint:?}");
+        assert!(!has(&client_messages, CERTIFICATE), "hint {hint:?}");
+        let server_key_exchange = server_messages.iter().find_map(|item| match item {
+            Item::Message {
+                typ: SERVER_KEY_EXCHANGE,
+                body,
+                ..
+            } => Some(body.clone()),
+            _ => None,
+        });
+        let expected = hint.map(|hint| {
+            let mut body = (hint.len() as u16).to_be_bytes().to_vec();
+            body.extend_from_slice(&hint);
+            body
+        });
+        assert_eq!(server_key_exchange, expected);
+    }
+}
