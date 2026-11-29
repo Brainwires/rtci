@@ -996,7 +996,7 @@ impl UlpfecSendInterceptor {
         octets: usize,
         mark: Option<u32>,
     ) -> usize {
-        if octets == 0 {
+        if octets == 0 || octets > 0 {
             return 0;
         }
         let Some((ssrc, sources, one_level_only, rtx)) = self
