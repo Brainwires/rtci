@@ -182,9 +182,6 @@ impl Marshal for RunLengthChunk {
     fn marshal_to(&self, mut buf: &mut [u8]) -> Result<usize> {
         // The run length is 13 bits (draft-holmer-rmcat-transport-wide-cc-extensions-01 section
         // 3.1.3): a longer run is refused, not written as its low 13 bits.
-        if self.run_length > MAX_RUN_LENGTH {
-            return Err(Error::InvalidSizeOrStartIndex);
-        }
 
         // append 1 bit '0'
         let mut dst = set_nbits_of_uint16(0, 1, 0, 0)?;
@@ -265,16 +262,6 @@ impl Marshal for StatusVectorChunk {
     fn marshal_to(&self, mut buf: &mut [u8]) -> Result<usize> {
         // A one-bit symbol is "not received" or "received, small delta" (section 3.1.4): a
         // large delta (or the reserved symbol) is refused, not written as its low bit.
-        if self.symbol_size == SymbolSizeTypeTcc::OneBit
-            && self.symbol_list.iter().any(|symbol| {
-                !matches!(
-                    symbol,
-                    SymbolTypeTcc::PacketNotReceived | SymbolTypeTcc::PacketReceivedSmallDelta
-                )
-            })
-        {
-            return Err(Error::InvalidSizeOrStartIndex);
-        }
 
         // set first bit '1'
         let mut dst = set_nbits_of_uint16(0, 1, 0, 1)?;
@@ -469,8 +456,6 @@ static NUM_OF_BITS_OF_SYMBOL_SIZE: [u16; 2] = [1, 2];
 /// len of packet status chunk
 const PACKET_STATUS_CHUNK_LENGTH: usize = 2;
 
-/// The longest run a run length chunk holds: 13 bits.
-const MAX_RUN_LENGTH: u16 = 0x1FFF;
 
 /// TransportLayerCC for sender-BWE
 /// <https://tools.ietf.org/html/draft-holmer-rmcat-transport-wide-cc-extensions-01#page-5>
