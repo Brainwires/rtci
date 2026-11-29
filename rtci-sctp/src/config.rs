@@ -117,6 +117,7 @@ pub struct TransportConfig {
     zero_window_overcommit: bool,
     zero_window_renege: bool,
     send_buffer_size: Option<u32>,
+    data_in_cookie_echo: bool,
     partial_delivery_point: Option<u32>,
     no_fragmentation: bool,
     handshake_timers_back_off_rto: bool,
@@ -147,6 +148,7 @@ impl Default for TransportConfig {
             zero_window_overcommit: false,
             zero_window_renege: false,
             send_buffer_size: None,
+            data_in_cookie_echo: false,
             partial_delivery_point: None,
             no_fragmentation: false,
             handshake_timers_back_off_rto: true,
@@ -249,6 +251,39 @@ impl TransportConfig {
     /// See [`with_send_buffer_size`](Self::with_send_buffer_size).
     pub fn send_buffer_size(&self) -> Option<u32> {
         self.send_buffer_size
+    }
+
+    /// Whether DATA goes in the packet of the COOKIE ECHO: RFC 9260 section 5.1 C, "The
+    /// COOKIE ECHO chunk MAY be bundled with any pending outbound DATA chunks, but it MUST be
+    /// the first chunk in the packet and, until the COOKIE ACK chunk is returned, the sender
+    /// MUST NOT send any other packets to the peer" (and 3.3.11: the COOKIE ECHO "MAY be
+    /// bundled with one or more DATA chunks in the same packet"). Off by default.
+    ///
+    /// On, a stream takes writes in COOKIE-ECHOED (the INIT ACK has told what the peer
+    /// accepts; in COOKIE-WAIT writes are refused as before), and the packet of each COOKIE
+    /// ECHO, the first and every T1-cookie retransmission, carries after it the DATA that fits
+    /// the path MTU: the DATA sent with an earlier COOKIE ECHO again first (counted as
+    /// retransmissions, no round trip measured with them, RFC 9260 6.3.1 C5), then DATA
+    /// written since, as far as the peer's a_rwnd and the congestion window allow. DATA
+    /// written after a COOKIE ECHO has left waits for the COOKIE ACK, or for the next
+    /// retransmission. The first DATA then reaches the peer one round trip earlier. The
+    /// receiver takes the COOKIE ECHO first (RFC 9260 5.1 D), so the DATA arrives on an
+    /// ESTABLISHED association. libwebrtc's dcSCTP, the SCTP stack of the browsers, sends its
+    /// own DATA so (`TransmissionControlBlock::SendBufferedPackets` in
+    /// net/dcsctp/socket/transmission_control_block.cc puts the COOKIE ECHO first in a packet
+    /// of DATA and sends no other packet until the COOKIE ACK).
+    ///
+    /// Off by default because WebRTC never has DATA to bundle: the data channel layer writes
+    /// nothing before the association is up (`Event::Connected`, which follows the COOKIE
+    /// ACK), so the setting would not change what a peer connection sends.
+    pub fn with_data_in_cookie_echo(mut self, value: bool) -> Self {
+        self.data_in_cookie_echo = value;
+        self
+    }
+
+    /// See [`with_data_in_cookie_echo`](Self::with_data_in_cookie_echo).
+    pub fn data_in_cookie_echo(&self) -> bool {
+        self.data_in_cookie_echo
     }
 
     /// The partial delivery point (RFC 6458 section 8.1.21, `SCTP_PARTIAL_DELIVERY_POINT`):

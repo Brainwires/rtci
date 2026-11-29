@@ -3331,7 +3331,18 @@ impl Association {
         now: Instant,
     ) -> Result<Vec<ChunkPayloadData>> {
         // The common header and the COOKIE ACK chunk (a 4-byte chunk header).
-        let mut size = COMMON_HEADER_SIZE as usize + 4;
+        self.outstanding_data_that_fits(now, COMMON_HEADER_SIZE as usize + 4)
+    }
+
+    /// The earliest outstanding DATA chunks that fit a packet whose other chunks take `size`
+    /// bytes, marked as sent again (retransmissions: no round trip is measured with them,
+    /// RFC 9260 6.3.1 C5). Partially reliable DATA whose retransmissions are spent is
+    /// abandoned instead.
+    pub(super) fn outstanding_data_that_fits(
+        &mut self,
+        now: Instant,
+        mut size: usize,
+    ) -> Result<Vec<ChunkPayloadData>> {
         let mut chosen = vec![];
         let mut tsn = self.cumulative_tsn_ack_point.wrapping_add(1);
         while sna32lt(tsn, self.my_next_tsn) {
@@ -3367,7 +3378,7 @@ impl Association {
         }
         if !chunks.is_empty() {
             debug!(
-                "[{}] COOKIE ACK again, with {} outstanding DATA chunk(s)",
+                "[{}] {} outstanding DATA chunk(s) behind a handshake chunk",
                 self.side,
                 chunks.len()
             );
@@ -3394,6 +3405,12 @@ impl Association {
         self.set_state(AssociationState::Established);
         self.handshake_completed = true;
         self.start_heartbeat_timer(now);
+        // DATA that went with the COOKIE ECHO (`with_data_in_cookie_echo`) was covered by
+        // T1-cookie until now; from here on by T3-rtx (RFC 9260 6.3.2 R1).
+        if !self.inflight_queue.is_empty() {
+            self.timers
+                .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
+        }
 
         Ok(vec![])
     }
@@ -5315,6 +5332,7 @@ impl Association {
         }
         if !self.control_queue.is_empty() {
             let packets: Vec<Packet> = self.control_queue.drain(..).collect();
+            let packets = self.bundle_data_with_cookie_echo(packets, now);
             for p in self.bundle_control_packets(packets, &mut sack) {
                 if let Ok(raw) = self.marshal_packet(&p) {
                     raw_packets.push(raw);
@@ -6801,9 +6819,55 @@ impl Association {
     }
 
     /// Allocate an identity before consuming input or changing stream state.
+    /// See `TransportConfig::with_data_in_cookie_echo`.
+    pub(crate) fn data_in_cookie_echo(&self) -> bool {
+        self.transport_config
+            .as_ref()
+            .is_some_and(|config| config.data_in_cookie_echo())
+    }
+
+    /// RFC 9260 5.1 C (`with_data_in_cookie_echo`): new DATA for the packet of a COOKIE ECHO,
+    /// in `room` bytes, as far as the peer's a_rwnd and cwnd allow. A message whose lifetime
+    /// has run out stops it: the established path abandons it.
+    pub(super) fn pending_data_for_cookie_echo(
+        &mut self,
+        mut room: usize,
+        now: Instant,
+    ) -> Vec<ChunkPayloadData> {
+        let mut chunks = vec![];
+        if self.pending_queue.is_empty() {
+            return chunks;
+        }
+        self.pending_queue.start_packet();
+        while let Some(c) = self.pending_queue.peek() {
+            let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
+            let (data_len, wire) = (c.user_data.len(), c.wire_size());
+            if data_len == 0
+                || wire > room
+                || self.pending_message_expired(c, now)
+                || self.inflight_queue.get_num_wire_bytes() >= self.cwnd as usize
+                || data_len > self.rwnd as usize
+            {
+                break;
+            }
+            let Some(chunk) =
+                self.move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered, now)
+            else {
+                break;
+            };
+            self.rwnd -= data_len as u32;
+            room = room.saturating_sub(chunk.wire_size());
+            chunks.push(chunk);
+        }
+        chunks
+    }
+
     pub(crate) fn allocate_message_id(&mut self) -> Result<MessageId> {
         let state = self.state();
-        if state != AssociationState::Established {
+        // RFC 9260 5.1 C: with `TransportConfig::with_data_in_cookie_echo`, DATA written in
+        // COOKIE-ECHOED goes with the COOKIE ECHO.
+        let cookie_echoed = state == AssociationState::CookieEchoed && self.data_in_cookie_echo();
+        if state != AssociationState::Established && !cookie_echoed {
             return Err(Error::ErrPayloadDataStateNotExist);
         }
 

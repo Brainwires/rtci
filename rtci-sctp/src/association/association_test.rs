@@ -2430,3 +2430,6 @@ mod reset_answer_test;
 
 #[path = "priority_policy_test.rs"]
 mod priority_policy_test;
+
+#[path = "cookie_echo_data_test.rs"]
+mod cookie_echo_data_test;
