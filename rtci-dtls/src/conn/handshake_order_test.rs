@@ -683,7 +683,10 @@ fn a_certificate_verify_after_change_cipher_spec_is_never_taken() {
 #[test]
 fn a_client_certificate_other_than_the_expected_one_is_refused() {
     let expected = self_signed();
-    for presented in [certificate_for("attacker.example"), certificate_for("localhost")] {
+    for presented in [
+        certificate_for("attacker.example"),
+        certificate_for("localhost"),
+    ] {
         let server = server_with(
             builder()
                 .with_client_auth(ClientAuthType::RequireAnyClientCert)
@@ -716,7 +719,10 @@ fn a_client_presenting_the_expected_certificate_with_its_own_is_refused() {
     let own = certificate_for("localhost");
     let cases = [
         (chain(&expected, &own, &own), AlertDescription::DecryptError),
-        (chain(&own, &expected, &own), AlertDescription::BadCertificate),
+        (
+            chain(&own, &expected, &own),
+            AlertDescription::BadCertificate,
+        ),
     ];
     for (presented, alert) in cases {
         let server = server_with(
@@ -741,7 +747,10 @@ fn a_client_presenting_the_expected_certificate_with_its_own_is_refused() {
 #[test]
 fn a_server_certificate_other_than_the_expected_one_is_refused() {
     let expected = self_signed();
-    for presented in [certificate_for("attacker.example"), certificate_for("localhost")] {
+    for presented in [
+        certificate_for("attacker.example"),
+        certificate_for("localhost"),
+    ] {
         let client = client(builder().with_verify_peer_certificate(Some(expecting(&expected))));
         let run = run(
             client,
@@ -767,7 +776,10 @@ fn a_server_presenting_the_expected_certificate_with_its_own_is_refused() {
     let own = certificate_for("localhost");
     let cases = [
         (chain(&expected, &own, &own), AlertDescription::DecryptError),
-        (chain(&own, &expected, &own), AlertDescription::BadCertificate),
+        (
+            chain(&own, &expected, &own),
+            AlertDescription::BadCertificate,
+        ),
     ];
     for (presented, alert) in cases {
         let client = client(builder().with_verify_peer_certificate(Some(expecting(&expected))));
@@ -780,4 +792,398 @@ fn a_server_presenting_the_expected_certificate_with_its_own_is_refused() {
         );
         run.assert_refused(Side::Client, alert, None);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages out of order, repeated or left out (RFC 5246 7.4: a fatal error, unexpected_message)
+// ---------------------------------------------------------------------------------------------
+
+/// A server flight edited by `edit`, which the client must refuse as out of order.
+fn client_refuses(
+    server: DTLSConn,
+    client: DTLSConn,
+    edit: impl FnMut(&mut Vec<Item>, &mut DTLSConn),
+) -> Run {
+    let run = run(
+        client,
+        server,
+        Side::Server,
+        flight_with(SERVER_HELLO),
+        edit,
+    );
+    run.assert_refused(
+        Side::Client,
+        AlertDescription::UnexpectedMessage,
+        Some(Error::ErrHandshakeMessageOutOfOrder),
+    );
+    run
+}
+
+/// A client flight edited by `edit`, which the server must refuse as out of order.
+fn server_refuses(
+    client: DTLSConn,
+    server: DTLSConn,
+    edit: impl FnMut(&mut Vec<Item>, &mut DTLSConn),
+) -> Run {
+    let run = run(
+        client,
+        server,
+        Side::Client,
+        flight_with(CLIENT_KEY_EXCHANGE),
+        edit,
+    );
+    run.assert_refused(
+        Side::Server,
+        AlertDescription::UnexpectedMessage,
+        Some(Error::ErrHandshakeMessageOutOfOrder),
+    );
+    run
+}
+
+/// The plaintext messages of `items`, in the order sent, as (type, sequence number).
+fn order_of(items: &[Item]) -> Vec<(u8, u16)> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Message { typ, seq, .. } => Some((*typ, *seq)),
+            Item::Record(_) => None,
+        })
+        .collect()
+}
+
+/// Checks the edited flight's messages are `expected`, by type, with consecutive sequence
+/// numbers from the first: the edit made the flight it is meant to.
+fn assert_sent(items: &[Item], expected: &[u8]) {
+    let order = order_of(items);
+    let first = order.first().expect("the flight has messages").1;
+    let wanted: Vec<(u8, u16)> = expected
+        .iter()
+        .enumerate()
+        .map(|(i, typ)| (*typ, first + i as u16))
+        .collect();
+    assert_eq!(order, wanted, "the edited flight");
+}
+
+/// NDSS 2023 "ClientKeyExchange before Certificate": the client sends its key exchange first.
+#[test]
+fn a_client_key_exchange_before_the_certificate_is_an_unexpected_message() {
+    let run = server_refuses(
+        certified_client(self_signed()),
+        requiring_server(),
+        |items, _| swap(items, CERTIFICATE, CLIENT_KEY_EXCHANGE),
+    );
+    assert_sent(
+        run.edited(),
+        &[CLIENT_KEY_EXCHANGE, CERTIFICATE, CERTIFICATE_VERIFY],
+    );
+}
+
+/// NDSS 2023 "Unauthenticated ClientKeyExchange": the CertificateVerify before the key
+/// exchange it should sign.
+#[test]
+fn a_certificate_verify_before_the_client_key_exchange_is_an_unexpected_message() {
+    let run = server_refuses(
+        certified_client(self_signed()),
+        requiring_server(),
+        |items, _| swap(items, CLIENT_KEY_EXCHANGE, CERTIFICATE_VERIFY),
+    );
+    assert_sent(
+        run.edited(),
+        &[CERTIFICATE, CERTIFICATE_VERIFY, CLIENT_KEY_EXCHANGE],
+    );
+}
+
+/// The ServerKeyExchange before the server's Certificate.
+#[test]
+fn a_server_key_exchange_before_the_server_certificate_is_an_unexpected_message() {
+    let run = client_refuses(
+        server_with(builder(), self_signed()),
+        client(builder()),
+        |items, _| swap(items, CERTIFICATE, SERVER_KEY_EXCHANGE),
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            SERVER_HELLO,
+            SERVER_KEY_EXCHANGE,
+            CERTIFICATE,
+            SERVER_HELLO_DONE,
+        ],
+    );
+}
+
+/// NDSS 2023 "CertificateRequest before Certificate".
+#[test]
+fn a_certificate_request_before_the_server_certificate_is_an_unexpected_message() {
+    let run = client_refuses(
+        requiring_server(),
+        certified_client(self_signed()),
+        |items, _| swap(items, CERTIFICATE, CERTIFICATE_REQUEST),
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            SERVER_HELLO,
+            CERTIFICATE_REQUEST,
+            SERVER_KEY_EXCHANGE,
+            CERTIFICATE,
+            SERVER_HELLO_DONE,
+        ],
+    );
+}
+
+/// The ServerHelloDone before the ServerKeyExchange.
+#[test]
+fn a_server_hello_done_before_the_server_key_exchange_is_an_unexpected_message() {
+    let run = client_refuses(
+        server_with(builder(), self_signed()),
+        client(builder()),
+        |items, _| swap(items, SERVER_KEY_EXCHANGE, SERVER_HELLO_DONE),
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            SERVER_HELLO,
+            CERTIFICATE,
+            SERVER_HELLO_DONE,
+            SERVER_KEY_EXCHANGE,
+        ],
+    );
+}
+
+/// NDSS 2023 "Multiple Certificate" (server side): the client's Certificate twice.
+#[test]
+fn a_repeated_client_certificate_is_an_unexpected_message() {
+    let run = server_refuses(
+        certified_client(self_signed()),
+        requiring_server(),
+        |items, _| {
+            repeat(items, CERTIFICATE);
+            messages_only(items);
+        },
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            CERTIFICATE,
+            CERTIFICATE,
+            CLIENT_KEY_EXCHANGE,
+            CERTIFICATE_VERIFY,
+        ],
+    );
+}
+
+/// TLS-Anvil `secondClientKeyExchange`: the ClientKeyExchange twice.
+#[test]
+fn a_repeated_client_key_exchange_is_an_unexpected_message() {
+    let run = server_refuses(
+        client(builder()),
+        server_with(builder(), self_signed()),
+        |items, _| {
+            repeat(items, CLIENT_KEY_EXCHANGE);
+            messages_only(items);
+        },
+    );
+    assert_sent(run.edited(), &[CLIENT_KEY_EXCHANGE, CLIENT_KEY_EXCHANGE]);
+}
+
+/// The CertificateVerify twice.
+#[test]
+fn a_repeated_certificate_verify_is_an_unexpected_message() {
+    let run = server_refuses(
+        certified_client(self_signed()),
+        requiring_server(),
+        |items, _| {
+            repeat(items, CERTIFICATE_VERIFY);
+            messages_only(items);
+        },
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            CERTIFICATE,
+            CLIENT_KEY_EXCHANGE,
+            CERTIFICATE_VERIFY,
+            CERTIFICATE_VERIFY,
+        ],
+    );
+}
+
+/// NDSS 2023 "Multiple Certificate" (client side): the server's Certificate twice.
+#[test]
+fn a_repeated_server_certificate_is_an_unexpected_message() {
+    let run = client_refuses(
+        server_with(builder(), self_signed()),
+        client(builder()),
+        |items, _| repeat(items, CERTIFICATE),
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            SERVER_HELLO,
+            CERTIFICATE,
+            CERTIFICATE,
+            SERVER_KEY_EXCHANGE,
+            SERVER_HELLO_DONE,
+        ],
+    );
+}
+
+/// NDSS 2023 "Multiple CertificateRequest".
+#[test]
+fn a_repeated_certificate_request_is_an_unexpected_message() {
+    let run = client_refuses(
+        requiring_server(),
+        certified_client(self_signed()),
+        |items, _| repeat(items, CERTIFICATE_REQUEST),
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            SERVER_HELLO,
+            CERTIFICATE,
+            SERVER_KEY_EXCHANGE,
+            CERTIFICATE_REQUEST,
+            CERTIFICATE_REQUEST,
+            SERVER_HELLO_DONE,
+        ],
+    );
+}
+
+/// USENIX 2026 "Public Key Protected" (server key, next sequence number) and NDSS 2023
+/// "Multiple ServerKeyExchange": a second ServerKeyExchange with another share after the
+/// first, under the next sequence number. The client never reaches the point of using it.
+#[test]
+fn a_second_server_key_exchange_under_the_next_sequence_number_is_an_unexpected_message() {
+    let run = client_refuses(
+        server_with(builder(), self_signed()),
+        client(builder()),
+        |items, _| {
+            repeat(items, SERVER_KEY_EXCHANGE);
+            let at = index_of(items, SERVER_KEY_EXCHANGE) + 1;
+            if let Item::Message { body, .. } = &mut items[at] {
+                *body = with_other_key(body, SERVER_KEY_AT);
+            }
+        },
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            SERVER_HELLO,
+            CERTIFICATE,
+            SERVER_KEY_EXCHANGE,
+            SERVER_KEY_EXCHANGE,
+            SERVER_HELLO_DONE,
+        ],
+    );
+}
+
+/// USENIX 2026 "Public Key Protected" (client key, next sequence number): a second
+/// ClientKeyExchange with another share after the CertificateVerify, under the next sequence
+/// number. The server never computes a secret from it.
+#[test]
+fn a_second_client_key_exchange_after_the_certificate_verify_is_an_unexpected_message() {
+    let run = server_refuses(
+        certified_client(self_signed()),
+        requiring_server(),
+        |items, _| {
+            messages_only(items);
+            let at = index_of(items, CLIENT_KEY_EXCHANGE);
+            let Item::Message { typ, body, .. } = items[at].clone() else {
+                unreachable!()
+            };
+            let seq = seq_of(items, CERTIFICATE_VERIFY) + 1;
+            items.push(Item::Message {
+                typ,
+                seq,
+                body: with_other_key(&body, CLIENT_KEY_AT),
+            });
+        },
+    );
+    assert_sent(
+        run.edited(),
+        &[
+            CERTIFICATE,
+            CLIENT_KEY_EXCHANGE,
+            CERTIFICATE_VERIFY,
+            CLIENT_KEY_EXCHANGE,
+        ],
+    );
+}
+
+/// The ClientKeyExchange left out: a CertificateVerify where the key exchange must be.
+#[test]
+fn a_client_flight_without_client_key_exchange_is_an_unexpected_message() {
+    let run = server_refuses(
+        certified_client(self_signed()),
+        requiring_server(),
+        |items, _| {
+            omit(items, CLIENT_KEY_EXCHANGE);
+            messages_only(items);
+        },
+    );
+    assert_sent(run.edited(), &[CERTIFICATE, CERTIFICATE_VERIFY]);
+}
+
+/// The ServerKeyExchange left out: an ECDHE suite needs it (RFC 8422 5.4), and the
+/// ServerHelloDone is where it must be.
+#[test]
+fn a_server_flight_without_server_key_exchange_is_an_unexpected_message() {
+    let run = client_refuses(
+        server_with(builder(), self_signed()),
+        client(builder()),
+        |items, _| omit(items, SERVER_KEY_EXCHANGE),
+    );
+    assert_sent(
+        run.edited(),
+        &[SERVER_HELLO, CERTIFICATE, SERVER_HELLO_DONE],
+    );
+}
+
+/// NDSS 2023 "ServerHello Flight Restart" (and "Switching Cipher Suite"): after its flight the
+/// server starts again with a ServerHello, under the sequence number its Finished should have.
+/// The client, waiting for that Finished, refuses it.
+#[test]
+fn a_server_hello_after_the_server_flight_is_an_unexpected_message() {
+    let run = run(
+        client(builder()),
+        server_with(builder(), self_signed()),
+        Side::Server,
+        |items| items.iter().any(is_change_cipher_spec),
+        |items, server| {
+            let server_hello = server.cache.pull_and_merge(&[HandshakeCachePullRule {
+                typ: HandshakeType::ServerHello,
+                epoch: 0,
+                is_client: false,
+                optional: false,
+            }]);
+            assert!(server_hello.len() > HANDSHAKE_HEADER_LENGTH);
+            let seq = (server.state.handshake_send_sequence - 1) as u16;
+            items.insert(
+                0,
+                Item::Message {
+                    typ: SERVER_HELLO,
+                    seq,
+                    body: server_hello[HANDSHAKE_HEADER_LENGTH..].to_vec(),
+                },
+            );
+        },
+    );
+    let edited = run.edited();
+    assert!(matches!(
+        &edited[0],
+        Item::Message {
+            typ: SERVER_HELLO,
+            ..
+        }
+    ));
+    assert!(
+        edited.iter().any(is_protected),
+        "the server's Finished follows"
+    );
+    run.assert_refused(
+        Side::Client,
+        AlertDescription::UnexpectedMessage,
+        Some(Error::ErrHandshakeMessageOutOfOrder),
+    );
 }

@@ -51,6 +51,22 @@ use std::fmt;
 
 */
 
+/// What a flight parse makes of a flight the cache cannot hand out: one still arriving is
+/// waited for, silently; one whose messages are out of order is the peer's fatal error
+/// (RFC 5246 7.4), answered with unexpected_message (7.2.2).
+pub(crate) fn pull_failure(err: PullError) -> (Option<Alert>, Option<Error>) {
+    match err {
+        PullError::OutOfOrder => (
+            Some(Alert {
+                alert_level: AlertLevel::Fatal,
+                alert_description: AlertDescription::UnexpectedMessage,
+            }),
+            Some(Error::ErrHandshakeMessageOutOfOrder),
+        ),
+        PullError::Incomplete | PullError::Decode(_) => (None, None),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Packet {
     pub(crate) record: RecordLayer,

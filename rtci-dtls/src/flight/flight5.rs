@@ -63,7 +63,7 @@ impl Flight for Flight5 {
             ],
         ) {
             Ok((seq, msgs)) => (seq, msgs),
-            Err(_) => return Err((None, None)),
+            Err(err) => return Err(pull_failure(err)),
         };
         take_new_session_ticket(state, &msgs)?;
 

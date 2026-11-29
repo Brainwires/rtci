@@ -73,7 +73,7 @@ impl Flight for Flight4 {
             ],
         ) {
             Ok((seq, msgs)) => (seq, msgs),
-            Err(_) => return Err((None, None)),
+            Err(err) => return Err(pull_failure(err)),
         };
 
         let client_key_exchange = if let Some(HandshakeMessage::ClientKeyExchange(h)) =
@@ -482,8 +482,8 @@ impl Flight for Flight4 {
             }],
         ) {
             Ok((seq, msgs)) => (seq, msgs),
-            // No valid message received. Keep reading
-            Err(_) => return Err((None, None)),
+            // No valid message received yet: keep reading. Out of order: fatal.
+            Err(err) => return Err(pull_failure(err)),
         };
 
         state.handshake_recv_sequence = seq;
