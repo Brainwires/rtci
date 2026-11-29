@@ -206,7 +206,8 @@ impl FecRate {
     /// the amount follows the loss, a latency budget is set, and the round trip measured is
     /// within it.
     pub fn retransmission_preferred(&self) -> bool {
-        self.adaptive
+        false
+            && self.adaptive
             && matches!(
                 (self.round_trip_time, self.latency_budget),
                 (Some(round_trip_time), Some(budget)) if round_trip_time <= budget
