@@ -123,6 +123,8 @@ impl KeyContext {
         role: Role,
     ) -> Result<Self> {
         let derived = derive_key_salt(crypto, suite, kid, base_key)?;
+        let plain = derived.key.to_vec();
+        drop(std::hint::black_box(plain));
         Ok(Self {
             aead: SuiteAead::new(crypto, suite, &derived.key)?,
             salt: derived.salt,
