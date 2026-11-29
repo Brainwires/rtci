@@ -330,9 +330,11 @@ fn a_message_runs_across_the_sequence_number_wrap() {
     }
 }
 
-/// libwebrtc `HandlesBackwardsWrappingSequenceNumbers`: after 2 was reported, a late 65535
-/// moves the base back across zero. The next message starts at 65535; 0 and 1 are not received,
-/// and 2 is "not received" as the draft has it for a packet already reported (section 3.1.1).
+/// A backward wrap in small (libwebrtc `ResendsTimestampsOnReordering`, across zero): after 2
+/// was reported, a late 65535
+/// moves the base back across zero. The next message starts at 65535; 0 and 1 are not
+/// received, and 2 is "not received" as the draft has it for a packet already reported
+/// (section 3.1.1; libwebrtc re-sends its timestamp, `with_rereport_received`).
 #[test]
 fn a_late_packet_from_before_the_wrap_moves_the_base_back_across_zero() {
     let mut recorder = Recorder::new(5000);
@@ -521,4 +523,86 @@ fn arrivals_run_on_across_the_reference_time_wrap() {
             "packet {sequence_number}"
         );
     }
+}
+
+/// libwebrtc `HandlesMalformedSequenceNumbers` and `HandlesBackwardsWrappingSequenceNumbers`
+/// (chromium:949020): thirty packets, three seconds apart, jump 20000 sequence numbers at a
+/// time, forwards (so the unwrapped numbers span about 650000) or backwards. Only what the
+/// arrival map's 2^15 window keeps is fed back: the newest two forwards, the first two
+/// backwards (everything after them is older than the window), each at its own time.
+#[test]
+fn jumps_of_20000_feed_back_only_the_window_the_map_keeps() {
+    let cases: [([u16; 3], [u16; 2], i64); 2] = [
+        ([0, 20_000, 40_000], [20_019, 40_019], 1_000_000),
+        ([0, 40_000, 20_000], [40_010, 10], -1_000_000),
+    ];
+    for (offsets, want, step) in cases {
+        let mut recorder = Recorder::new(5000);
+        for i in 0..10u16 {
+            for (k, offset) in offsets.iter().enumerate() {
+                let at = (3 * i64::from(i) + k as i64) * 1_000_000;
+                recorder.record(1234, 10 + offset + i, at);
+            }
+        }
+        let packets = recorder.build_feedback_packet();
+        assert_eq!(1, packets.len(), "{offsets:?}");
+        let feedback = wire(&twcc(packets[0].as_ref()));
+        let base = feedback.base_sequence_number;
+        assert!(
+            want[0].wrapping_sub(base) < 1 << 15 && want[1].wrapping_sub(base) < 1 << 15,
+            "{offsets:?}: the message starts at {base}, within 2^15 before both"
+        );
+        let received: Vec<(u16, i64)> = convert_twcc(&feedback)
+            .iter()
+            .filter(|ack| ack.arrived)
+            .map(|ack| {
+                (
+                    ack.sequence_number,
+                    ack.arrival.expect("a time").as_micros() as i64,
+                )
+            })
+            .collect();
+        assert_eq!(
+            want.to_vec(),
+            received.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            "{offsets:?}"
+        );
+        assert_eq!(step, received[1].1 - received[0].1, "{offsets:?}");
+    }
+}
+
+/// libwebrtc `SequenceNumberJumpsDeletesAll` and `InsertsWithinBuffer` (arrival map): a packet
+/// inside the held range fills its slot; one 2^15 or more past the end forgets every older
+/// arrival, so nothing before it is reported received again; the next packets after it are
+/// kept with their gaps.
+#[test]
+fn a_jump_past_the_arrival_window_forgets_every_older_arrival() {
+    use super::super::arrival_time_map::PacketArrivalTimeMap;
+
+    let mut map = PacketArrivalTimeMap::new();
+    for sequence_number in [0i64, 1, 2, 5] {
+        map.add_packet(sequence_number, 1_000 * sequence_number);
+    }
+    map.add_packet(3, 3_000);
+    assert!(map.has_received(3) && !map.has_received(4));
+    assert_eq!(
+        (0, 6),
+        (map.begin_sequence_number(), map.end_sequence_number())
+    );
+
+    // The unwrapper's largest step forwards: half the sequence space.
+    let far = 5 + (1 << 15);
+    map.add_packet(far, 99_000);
+    assert_eq!(
+        (far, far + 1),
+        (map.begin_sequence_number(), map.end_sequence_number())
+    );
+    assert_eq!(Some((far, 99_000)), map.find_next_at_or_after(0));
+    for old in [0, 1, 2, 3, 5] {
+        assert!(!map.has_received(old), "{old} was forgotten");
+    }
+    map.add_packet(far + 3, 99_300);
+    assert!(map.has_received(far + 3));
+    assert!(!map.has_received(far + 1) && !map.has_received(far + 2));
+    assert_eq!(Some((far + 3, 99_300)), map.find_next_at_or_after(far + 1));
 }
