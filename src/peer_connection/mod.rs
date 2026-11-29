@@ -3993,7 +3993,18 @@ impl RTCPeerConnection {
                 });
             }
             let overhead = endpoint.record_overhead(remote);
+            // The path's estimate is what the reports gave, the smallest of them on this path.
+            // It is not the DTLS association's own datagram size (`report.max_datagram`): that
+            // is the configured MTU or less, which the handshake keeps to, while the records
+            // of application data (SCTP's packets) are as large as the upper layer makes them.
+            let path = (transport.local_addr, transport.peer_addr);
+            let path_mtu = match dtls.reported_path_mtu {
+                Some((local, peer, earlier)) if (local, peer) == path => earlier.min(path_mtu),
+                _ => path_mtu,
+            };
+            dtls.reported_path_mtu = Some((path.0, path.1, path_mtu));
             taken = Some((
+                path_mtu,
                 bundle.id == data_transport,
                 report,
                 below,
@@ -4002,10 +4013,10 @@ impl RTCPeerConnection {
             ));
             break;
         }
-        let Some((carries_sctp, report, below, relayed, overhead)) = taken else {
+        let Some((path_mtu, carries_sctp, report, below, relayed, overhead)) = taken else {
             return false;
         };
-        let path_mtu = (report.max_datagram + below as usize) as u32;
+        let max_datagram = (path_mtu - below) as usize;
         if carries_sctp && report.validated {
             let ptb_size = SctpPath {
                 ipv6,
@@ -4019,8 +4030,8 @@ impl RTCPeerConnection {
         self.pipeline_context.event_outs.push_back(
             event::RTCPeerConnectionEvent::OnPathMtuExceeded {
                 path_mtu,
-                max_datagram: report.max_datagram,
-                max_write: report.max_write,
+                max_datagram,
+                max_write: overhead.map(|overhead| max_datagram.saturating_sub(overhead)),
                 validated: report.validated,
             },
         );

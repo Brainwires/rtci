@@ -776,9 +776,12 @@ pub enum RTCPeerConnectionEvent {
     /// [`RTCPeerConnection::handle_datagram_too_big`]: crate::peer_connection::RTCPeerConnection::handle_datagram_too_big
     #[non_exhaustive]
     OnPathMtuExceeded {
-        /// The path MTU the connection now assumes, as an IP packet (the smallest reported).
+        /// The path MTU the connection now assumes, as an IP packet: the smallest reported on
+        /// this path.
         path_mtu: u32,
-        /// The largest DTLS datagram it carries (UDP payload, less any TURN framing).
+        /// The largest DTLS datagram that path MTU carries (UDP payload: the IP and UDP
+        /// headers, and TURN ChannelData's on a relayed path, taken off). The DTLS handshake
+        /// keeps to the smaller of this and its configured MTU.
         max_datagram: usize,
         /// The largest DTLS write of application data that fits (RFC 9147 section 4.4: "PMTU
         /// estimates minus the estimated expansion from the transport layer and DTLS record
