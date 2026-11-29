@@ -119,6 +119,12 @@ pub(crate) struct RTCRtpTransceiverInternal {
     remote_rtcp_xr: Option<Vec<String>>,
     /// The `a=ptime` / `a=maxptime` of this transceiver's section of the remote description.
     remote_packet_time: RTCPacketTime,
+    /// The `a=framerate` of this transceiver's section of the remote description (RFC 8866
+    /// section 6.13), in frames per second; `None` when it has none.
+    remote_framerate: Option<f64>,
+    /// The tags of the `a=content` of this transceiver's section of the remote description
+    /// (RFC 4796 section 5); `None` when it has none.
+    remote_content: Option<Vec<String>>,
     /// This transceiver's m= section is a FEC session (RFC 5109 section 14.1): it carries the
     /// `ulpfec` stream of another transceiver's media, in an RTP session of its own.
     fec_session: Option<FecSessionState>,
@@ -281,6 +287,8 @@ impl RTCRtpTransceiverInternal {
             remote_bandwidth: RTCRemoteBandwidth::default(),
             remote_rtcp_xr: None,
             remote_packet_time: RTCPacketTime::default(),
+            remote_framerate: None,
+            remote_content: None,
             fec_session: None,
             protected_by: None,
         }
@@ -940,6 +948,8 @@ impl RTCRtpTransceiverInternal {
         self.remote_bandwidth = saved.remote_bandwidth;
         self.remote_rtcp_xr.clone_from(&saved.remote_rtcp_xr);
         self.remote_packet_time = saved.remote_packet_time;
+        self.remote_framerate = saved.remote_framerate;
+        self.remote_content.clone_from(&saved.remote_content);
         if let (Some(sender), Some(saved)) = (self.sender.as_mut(), saved.sender.as_ref()) {
             sender.restore_negotiated_state(saved);
         }
@@ -962,6 +972,25 @@ impl RTCRtpTransceiverInternal {
 
     pub(crate) fn set_remote_packet_time(&mut self, packet_time: RTCPacketTime) {
         self.remote_packet_time = packet_time;
+    }
+
+    pub(crate) fn remote_framerate(&self) -> Option<f64> {
+        self.remote_framerate
+    }
+
+    pub(crate) fn remote_content(&self) -> Option<&[String]> {
+        self.remote_content.as_deref()
+    }
+
+    /// Records the `a=framerate` and the `a=content` tags of this transceiver's section of
+    /// the remote description.
+    pub(crate) fn set_remote_media_hints(
+        &mut self,
+        framerate: Option<f64>,
+        content: Option<Vec<String>>,
+    ) {
+        self.remote_framerate = framerate;
+        self.remote_content = content;
     }
 
     pub(crate) fn remote_bandwidth(&self) -> RTCRemoteBandwidth {

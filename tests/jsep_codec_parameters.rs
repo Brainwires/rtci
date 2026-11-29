@@ -349,6 +349,83 @@ fn packet_times_are_written_when_set_and_the_remote_ones_are_read() -> TestResul
     Ok(())
 }
 
+/// RFC 9429 section 5.8.2: "Other attributes that are not relevant to JSEP may also be
+/// present, and implementations SHOULD process any that they recognize". `a=framerate` (RFC
+/// 8866 section 6.13) and `a=content` (RFC 4796 section 5) of a remote section are reported
+/// on its transceiver; a later description replaces them, one without them clears them, and
+/// a rolled-back offer brings back the last stable description's.
+#[test]
+fn framerate_and_content_of_a_remote_section_are_read() -> TestResult {
+    let offer = |first: &str| {
+        crlf(&format!(
+            "{SESSION}a=group:BUNDLE 0 1\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 96\n{TRANSPORT}a=mid:0\na=sendrecv\n\
+             a=rtpmap:96 VP8/90000\n{first}\
+             m=video 9 UDP/TLS/RTP/SAVPF 96\n{TRANSPORT}a=mid:1\na=sendrecv\n\
+             a=rtpmap:96 VP8/90000\n"
+        ))
+    };
+    let read = |pc: &mut RTCPeerConnection| -> Vec<(Option<f64>, Option<Vec<String>>)> {
+        pc.get_transceivers()
+            .collect::<Vec<usize>>()
+            .into_iter()
+            .map(|id| {
+                let transceiver = pc.rtp_transceiver(id).expect("transceiver");
+                (
+                    transceiver.remote_framerate(),
+                    transceiver.remote_content().map(<[String]>::to_vec),
+                )
+            })
+            .collect()
+    };
+    let tags = |t: &[&str]| Some(t.iter().map(|t| (*t).to_owned()).collect::<Vec<String>>());
+
+    let mut pc = default_peer()?;
+    assert_eq!(
+        Vec::<(Option<f64>, Option<Vec<String>>)>::new(),
+        read(&mut pc),
+        "no transceiver before the offer"
+    );
+    let first = offer("a=framerate:29.97\na=content:slides,alt\n");
+    assert!(first.contains("a=framerate:29.97\r\n") && first.contains("a=content:slides,alt\r\n"));
+    pc.set_remote_description(Instant::now(), RTCSessionDescription::offer(first)?)?;
+    assert_eq!(
+        vec![(Some(29.97), tags(&["slides", "alt"])), (None, None)],
+        read(&mut pc),
+        "the first section states both, the second neither"
+    );
+    let answer = pc.create_answer(None)?;
+    pc.set_local_description(Instant::now(), answer)?;
+    assert_eq!(
+        vec![(Some(29.97), tags(&["slides", "alt"])), (None, None)],
+        read(&mut pc)
+    );
+
+    pc.set_remote_description(
+        Instant::now(),
+        RTCSessionDescription::offer(offer("a=framerate:15\na=content:main\n"))?,
+    )?;
+    assert_eq!(
+        vec![(Some(15.0), tags(&["main"])), (None, None)],
+        read(&mut pc),
+        "a new offer replaces them"
+    );
+    pc.set_remote_description(Instant::now(), RTCSessionDescription::rollback(None)?)?;
+    assert_eq!(
+        vec![(Some(29.97), tags(&["slides", "alt"])), (None, None)],
+        read(&mut pc),
+        "a rollback brings back the last stable description's"
+    );
+
+    pc.set_remote_description(Instant::now(), RTCSessionDescription::offer(offer(""))?)?;
+    assert_eq!(
+        vec![(None, None), (None, None)],
+        read(&mut pc),
+        "a section without them clears them"
+    );
+    Ok(())
+}
+
 /// RFC 8859 section 4.7: `a=ptime` and `a=maxptime` are IDENTICAL-PER-PT, they "MUST have
 /// identical values across all the media descriptions for a given RTP payload type when
 /// repeated". A remote offer whose bundled audio sections share payload type 111 with
