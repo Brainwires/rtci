@@ -18,6 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shortest interval that takes about 11,800 packets a second on one stream, so ordinary calls
   do not see it. Splitting (3.1-18) stays for a driver that runs the timeout late. No API change.
   Audit: RFC8888-3.1-19 `tested`.
+- **No RFC 6051 or `abs-capture-time` timestamp in the two seconds around the end of a month**
+  (`conf/rtp-11-leap-second-rest`; RFC 7164 section 5: "generating or using NTP timestamps
+  during the entire last second of a day on which a positive leap second has been scheduled
+  SHOULD be avoided"; section 5.1 lets an endpoint assume one at the end of every month, as the
+  RTCP session's sender reports already do). The `ntp-64` / `ntp-56` stamping interceptor
+  stamps no packet whose NTP time falls in the last second of a month or the one after, and
+  `RTCRtpSender::write_rtp_with_capture_time` leaves out the element when the capture time it
+  is given falls there (the packet is sent either way). RFC 8888 feedback keeps its report
+  timestamp there by decision: holding congestion feedback two seconds would trip the sender's
+  feedback timeout (docs/conformance/draft-work.md #25). No API change. Audit: RFC7164-5-4
+  `tested` (the NTP timeline is one clock reading plus monotonic time: a new test shows it
+  counts seconds uniformly through a month end); RFC7164-5-3 and RFC8834-4.10-1 stay
+  `partial` with the departure recorded.
 
 ## [0.3.0] - 2026-11-29
 

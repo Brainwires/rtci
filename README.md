@@ -57,7 +57,7 @@ WebRTC uses); every row names the code and the test that proves it. From
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
 | MUST | 5098 | 5095 (99.9 %) | 5057 (99.2 %) |
-| SHOULD | 988 | 926 (93.7 %) | 920 (93.1 %) |
+| SHOULD | 988 | 927 (93.8 %) | 921 (93.2 %) |
 | MAY | 605 | 503 (83.1 %) | 501 (82.8 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
