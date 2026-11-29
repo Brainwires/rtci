@@ -797,7 +797,7 @@ impl Endpoint {
         let Some(conn) = self.connections.get_mut(&remote) else {
             return Err(Error::InvalidRemoteAddress(remote));
         };
-        let validated = match quoted.and_then(|quoted| conn.sent_datagram_begins_with(quoted)) {
+        let validated = match quoted.and_then(|quoted| conn.sent_datagram_begins_with(quoted).map(|_| true)) {
             Some(false) => {
                 log::debug!("a datagram-too-big report for {remote} quotes nothing sent: ignored");
                 return Ok(None);
