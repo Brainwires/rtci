@@ -32,6 +32,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Video offers RFC 8627 FlexFEC by default** (`conf/fec-19-flexfec-offered-by-default`; RFC
+  8854 sections 5.1 and 5.2; audit rows RFC8854-5.1-1 and -5.2-1 `partial` -> `tested`):
+  `DefaultInterceptorOptions::video_flexfec` is `true` (the `Chrome` profile keeps `false`), so
+  the default set registers `video/flexfec` (49, `repair-window=10000000`) and the RFC 8627
+  coder, and every video offer lists it beside RTX with an `a=ssrc-group:FEC-FR`. RFC 8627
+  section 1.1.7 is kept: two engines with the default answer each other with FlexFEC alone, so
+  between them there is no RTX stream: a lost packet is rebuilt by FlexFEC (sent by the
+  reported loss, none while the round trip is within the 150 ms latency budget for a stream
+  with RTX, which these streams no longer have) or retransmitted on the media SSRC, probe
+  clusters are filled with FlexFEC, and an application that reads RTX (`encodings[].rtx`, the
+  RTX statistics) finds none. Browsers do not know `flexfec` and answer RTX as before. The
+  repair streams' first sequence number and timestamp come from
+  `DefaultInterceptorOptions::rtcp_random` when it is given (seeded runs stay reproducible).
+  Performance: flexfec-default
 - **Stronger FEC waits until the source rate has been reduced**
   (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
   FEC protection MAY be applied only after the source rate has been reduced"; audit row

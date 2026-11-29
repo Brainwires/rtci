@@ -1,14 +1,14 @@
-//! RFC 8854 section 5.2 against RFC 8627 section 1.1.7 (audit row RFC8854-5.2-1, `conflict`).
+//! RFC 8854 section 5.2 with RFC 8627 section 1.1.7 (audit rows RFC8854-5.1-1, -5.2-1).
 //!
 //! RFC 8854 section 5.2: support for an SSRC-multiplexed FlexFEC stream "SHOULD be indicated by
 //! including video/flexfec (described in [RFC8627], Section 5.1.2) as an additional supported
 //! media type for the associated "m=" section in the SDP offer". RFC 8627 section 1.1.7: "If a
 //! peer supporting both FLEX FEC and other RTP retransmission methods (see [RFC4588]) receives
 //! an Offer including both FLEX FEC and another RTP retransmission method, it MUST respond with
-//! an Answer containing only FLEX FEC." With `video/flexfec` in every offer, two default peers
-//! would answer each other without RTX. So the default does not offer it and keeps RTX; RFC
-//! 8854's form is `DefaultInterceptorOptions::video_flexfec` (`configure_video_flexfec`), on in
-//! the `StrictRfc` profile. Both forms are tested here, the setting end to end.
+//! an Answer containing only FLEX FEC." The default offers `video/flexfec` beside RTX
+//! (`DefaultInterceptorOptions::video_flexfec`, `configure_video_flexfec`), so two engines with
+//! the default answer each other with FlexFEC alone; a browser does not know `flexfec` and keeps
+//! RTX. The `Chrome` profile offers no FlexFEC.
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -99,11 +99,11 @@ fn offer_video(pc: &mut RTCPeerConnection) -> Result<String> {
     Ok(pc.create_offer(None)?.sdp)
 }
 
-/// The default (the `Rfc` profile): the video offer has RTX and no FlexFEC, and the chain no
-/// FlexFEC coder, so two default peers keep RFC 4588 retransmission (RFC 8627 section 1.1.7
-/// never applies).
+/// The default (the `Rfc` profile, RFC 8854 section 5.2): the video offer has RTX and
+/// FlexFEC (RFC 8627's `flexfec`, with its FEC SSRC group), and the chain the FlexFEC coder;
+/// the `Chrome` profile keeps RTX alone.
 #[test]
-fn by_default_video_offers_rtx_and_no_flexfec() -> Result<()> {
+fn by_default_video_offers_rtx_and_flexfec() -> Result<()> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs()?;
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
@@ -117,7 +117,7 @@ fn by_default_video_offers_rtx_and_no_flexfec() -> Result<()> {
         FLEXFEC_WIRE_IMAGE_SLOT,
         FLEXFEC_DECODER_SLOT,
     ] {
-        assert!(!slots.contains(&slot), "{slots:?}");
+        assert!(slots.contains(&slot), "{slots:?}");
     }
     let mut pc = RTCPeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new().build())
@@ -128,16 +128,16 @@ fn by_default_video_offers_rtx_and_no_flexfec() -> Result<()> {
     let encodings = encodings(&video);
     assert!(encodings.iter().any(|e| e == "rtx/90000"), "{video:#?}");
     assert!(
-        !encodings.iter().any(|e| e.starts_with("flexfec")),
+        encodings.iter().any(|e| e.starts_with("flexfec/")),
         "{video:#?}"
     );
     assert!(
-        !video
+        video
             .iter()
             .any(|line| line.starts_with("a=ssrc-group:FEC-FR")),
         "{video:#?}"
     );
-    assert!(!DefaultInterceptorOptions::default().video_flexfec);
+    assert!(DefaultInterceptorOptions::default().video_flexfec);
     assert!(!DefaultInterceptorOptions::for_profile(BehaviourProfile::Chrome).video_flexfec);
     Ok(())
 }
@@ -206,7 +206,8 @@ fn with_the_setting_the_video_offer_indicates_flexfec() -> Result<()> {
 /// RFC 8627 section 1.1.7, the answerer's rule both ways. Offered `flexfec` and `rtx`, an
 /// answerer that supports both answers "only FLEX FEC" (the default,
 /// `MediaEngine::set_flexfec_with_retransmission(false)`); with the lenient setting it keeps
-/// both. An offer without `flexfec` (the default) is answered with RTX either way.
+/// both. An offer without `flexfec` (an offerer with `video_flexfec` off, as a browser or the
+/// `Chrome` profile offers) is answered with RTX either way.
 #[test]
 fn the_answerer_keeps_only_flexfec_unless_told_to_keep_rtx_too() -> Result<()> {
     for (offerer_flexfec, lenient, flexfec, rtx) in [
@@ -217,7 +218,9 @@ fn the_answerer_keeps_only_flexfec_unless_told_to_keep_rtx_too() -> Result<()> {
         let offerer_options = if offerer_flexfec {
             flexfec_options()
         } else {
-            DefaultInterceptorOptions::default()
+            let mut options = DefaultInterceptorOptions::default();
+            options.video_flexfec = false;
+            options
         };
         let mut offerer = peer(&offerer_options, false)?;
         let mut answerer = peer(&flexfec_options(), lenient)?;

@@ -212,6 +212,7 @@ impl Peer {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
         let mut options = DefaultInterceptorOptions::default();
+        options.video_flexfec = false;
         options.congestion_feedback = congestion_feedback;
         let (registry, _) = register_default_interceptors_with_options(
             Registry::new(),

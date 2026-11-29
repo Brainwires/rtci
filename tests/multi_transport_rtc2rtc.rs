@@ -93,10 +93,11 @@ impl Peer {
     ) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
+        let rtx = rtx_form(&media_engine);
         let (registry, handles) = register_default_interceptors_with_options(
             Registry::new(),
             &mut media_engine,
-            options.unwrap_or(&DefaultInterceptorOptions::default()),
+            options.unwrap_or(&rtx),
         )?;
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(
@@ -2287,6 +2288,7 @@ fn this_side_moves_a_section_out_of_the_bundle_group_and_back() -> Result<()> {
 fn each_transport_probes_its_own_path() -> Result<()> {
     for probing in [true, false] {
         let mut options = DefaultInterceptorOptions::default();
+        options.video_flexfec = false;
         options.congestion_feedback = CongestionFeedback::Twcc;
         options.bandwidth_probing = probing;
         // A `max-compat` answerer takes both video sections of an offer without a BUNDLE
@@ -2887,6 +2889,7 @@ fn a_rejected_section_releases_its_own_transport_at_once() -> Result<()> {
 #[test]
 fn each_transport_numbers_its_packets_for_congestion_feedback_on_its_own() -> Result<()> {
     let mut options = DefaultInterceptorOptions::default();
+    options.video_flexfec = false;
     options.congestion_feedback = CongestionFeedback::Twcc;
     // Probes would take numbers of their own between the media packets.
     options.bandwidth_probing = false;
@@ -5084,4 +5087,20 @@ fn a_first_handshake_that_never_completes_costs_the_others_the_bounded_wait_on_l
         }
     }
     Ok(())
+}
+
+/// The default interceptor options with RTX for video instead of RFC 8627 FlexFEC
+/// (`video_flexfec` off, the `Chrome` profile's form). FlexFEC is offered by default (RFC 8854
+/// section 5.2), and between two engines with the default RFC 8627 section 1.1.7 leaves FlexFEC
+/// alone negotiated (`tests/flexfec_offer_rfc8854.rs`); what this file tests is RTX repair,
+/// RTCP over the repair streams or ULPFEC, so its peers keep RTX.
+fn rtx_form(
+    media_engine: &rtci::peer_connection::configuration::media_engine::MediaEngine,
+) -> rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions {
+    let mut options =
+        rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions::for_profile(
+            media_engine.behaviour_profile(),
+        );
+    options.video_flexfec = false;
+    options
 }

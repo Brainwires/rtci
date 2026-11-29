@@ -17,7 +17,6 @@ use dtls_sdp_common::{Peer, World};
 use rtci::interceptor::Registry;
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
-use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::state::RTCSignalingState;
@@ -39,7 +38,15 @@ const SSRC: u32 = 0x00ea_7101;
 fn peer(addr: &str) -> Result<Peer> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs()?;
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+    let registry = {
+        let options = rtx_form(&media_engine);
+        rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_options(
+                Registry::new(),
+                &mut media_engine,
+                &options,
+            )?
+            .0
+    };
     let pc = RTCPeerConnectionBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
@@ -919,4 +926,20 @@ fn simulcast_streams_an_offer_asks_for_are_received_before_the_answer() -> Resul
         vec![("h".to_owned(), Some(HIGH)), ("l".to_owned(), Some(LOW))]
     );
     Ok(())
+}
+
+/// The default interceptor options with RTX for video instead of RFC 8627 FlexFEC
+/// (`video_flexfec` off, the `Chrome` profile's form). FlexFEC is offered by default (RFC 8854
+/// section 5.2), and between two engines with the default RFC 8627 section 1.1.7 leaves FlexFEC
+/// alone negotiated (`tests/flexfec_offer_rfc8854.rs`); what this file tests is RTX repair,
+/// RTCP over the repair streams or ULPFEC, so its peers keep RTX.
+fn rtx_form(
+    media_engine: &rtci::peer_connection::configuration::media_engine::MediaEngine,
+) -> rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions {
+    let mut options =
+        rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions::for_profile(
+            media_engine.behaviour_profile(),
+        );
+    options.video_flexfec = false;
+    options
 }

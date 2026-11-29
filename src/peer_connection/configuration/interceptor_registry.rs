@@ -509,15 +509,16 @@ pub struct DefaultInterceptorOptions {
     /// exact (those values zero) instead of carrying XOR noise in them.
     pub ulpfec_zero_mutable_extensions: bool,
     /// Whether video offers RFC 8627 FlexFEC (`video/flexfec`) and the chain sends and
-    /// recovers it ([`configure_video_flexfec`]). `false` by default; `true` in the
-    /// `StrictRfc` profile.
+    /// recovers it ([`configure_video_flexfec`]). `true` by default and in the `StrictRfc`
+    /// profile; `false` in the `Chrome` profile (libwebrtc advertises only `flexfec-03`, under
+    /// a field trial).
     ///
     /// RFC 8854 section 5.2: support for an SSRC-multiplexed FlexFEC stream "SHOULD be
     /// indicated by including video/flexfec ... in the SDP offer". RFC 8627 section 1.1.7: an
     /// answerer that supports FlexFEC and RTX and is offered both "MUST respond with an Answer
     /// containing only FLEX FEC", so with this on at both ends RTX is not negotiated for video
-    /// (repair of what FEC cannot rebuild is then by retransmission on the media SSRC). The
-    /// default keeps RTX: it is not offered.
+    /// (repair of what FEC cannot rebuild is then by retransmission on the media SSRC, and
+    /// probe clusters are filled with FEC). A browser does not know `flexfec` and keeps RTX.
     pub video_flexfec: bool,
     /// The application's latency budget for the FEC encoders of [`Self::video_red_ulpfec`] and
     /// [`Self::video_flexfec`] (RFC 8854 section 8: retransmission is preferred to FEC "when the
@@ -777,7 +778,7 @@ impl DefaultInterceptorOptions {
             receiver_reference_time_on_audio: false,
             video_red_ulpfec: false,
             ulpfec_zero_mutable_extensions: false,
-            video_flexfec: false,
+            video_flexfec: true,
             fec_latency_budget: Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
             circuit_breaker_packet_size: interceptor::CircuitBreakerPacketSize::default(),
             circuit_breaker: true,
@@ -1086,7 +1087,12 @@ pub fn register_default_interceptors_with_options(
         registry
     };
     let registry = if options.video_flexfec {
-        video_flexfec(registry, media_engine, options.fec_latency_budget)?
+        video_flexfec(
+            registry,
+            media_engine,
+            options.fec_latency_budget,
+            options.rtcp_random.as_ref(),
+        )?
     } else {
         registry
     };
@@ -2682,15 +2688,20 @@ pub fn configure_video_flexfec(
         registry,
         media_engine,
         Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
+        None,
     )
 }
 
 /// [`configure_video_flexfec`], the encoder with `latency_budget`
 /// (`DefaultInterceptorOptions::fec_latency_budget`).
+/// `random`: where the repair streams' first sequence number and RTP timestamp are drawn from
+/// (`DefaultInterceptorOptions::rtcp_random`, the provider a seeded run gives), `rand` when
+/// `None`.
 fn video_flexfec(
     registry: Registry,
     media_engine: &mut MediaEngine,
     latency_budget: Option<Duration>,
+    random: Option<&std::sync::Arc<dyn crate::crypto::RTCCryptoProvider>>,
 ) -> Result<Registry> {
     let registered = media_engine.video_codecs.iter().any(|codec| {
         codec.rtp_codec.mime_type.eq_ignore_ascii_case(
@@ -2717,9 +2728,18 @@ fn video_flexfec(
             RtpCodecKind::Video,
         )?;
     }
-    let mut encoder = interceptor::FlexFecSendBuilder::new()
-        .with_latency_budget(latency_budget)
-        .build();
+    let builder = interceptor::FlexFecSendBuilder::new().with_latency_budget(latency_budget);
+    let builder = match random {
+        Some(provider) => {
+            use interceptor::RtcpRandom as _;
+            let mut random = ProviderRtcpRandom(provider.clone());
+            builder
+                .with_initial_sequence_number(random.next_u32() as u16)
+                .with_initial_timestamp(random.next_u32())
+        }
+        None => builder,
+    };
+    let mut encoder = builder.build();
     let tap = encoder.wire_tap();
     Ok(registry
         .with(Slot::Custom(FLEXFEC_ENCODER_SLOT), encoder)
@@ -3021,6 +3041,9 @@ mod slot_order_tests {
             vec![
                 Slot::RtcpSession,
                 Slot::CongestionControl,
+                // RFC 8627 FlexFEC (RFC 8854 section 5.1, the default): its wire tap, encoder
+                // and decoder.
+                Slot::Custom(FLEXFEC_WIRE_IMAGE_SLOT),
                 Slot::Custom(interceptor::NTP_TIMESTAMP_SLOT),
                 Slot::Custom(interceptor::ABS_SEND_TIME_SLOT),
                 Slot::TwccSender,
@@ -3028,10 +3051,12 @@ mod slot_order_tests {
                 Slot::CircuitBreaker,
                 Slot::Pacer,
                 Slot::NackResponder,
+                Slot::Custom(FLEXFEC_ENCODER_SLOT),
                 Slot::TwccReceiver,
                 Slot::Rfc8888,
                 Slot::Custom(interceptor::REMB_GENERATOR_SLOT),
                 Slot::ExtendedReports,
+                Slot::Custom(FLEXFEC_DECODER_SLOT),
                 Slot::NackGenerator,
                 Slot::KeyFrameRequests,
                 Slot::TradeoffNotifications,
@@ -3191,6 +3216,10 @@ mod slot_order_tests {
                     "CongestionControlInterceptor<Gcc>".to_owned()
                 ),
                 (
+                    Slot::Custom(FLEXFEC_WIRE_IMAGE_SLOT),
+                    "WireImageTap".to_owned()
+                ),
+                (
                     Slot::Custom(interceptor::NTP_TIMESTAMP_SLOT),
                     "NtpTimestampInterceptor".to_owned()
                 ),
@@ -3206,6 +3235,10 @@ mod slot_order_tests {
                 (Slot::CircuitBreaker, "CircuitBreakerInterceptor".to_owned()),
                 (Slot::Pacer, "PacerInterceptor".to_owned()),
                 (Slot::NackResponder, "NackResponderInterceptor".to_owned()),
+                (
+                    Slot::Custom(FLEXFEC_ENCODER_SLOT),
+                    "FlexFecSendInterceptor".to_owned()
+                ),
                 (Slot::TwccReceiver, "TwccReceiverInterceptor".to_owned()),
                 (Slot::Rfc8888, "Rfc8888Interceptor".to_owned()),
                 (
@@ -3213,6 +3246,10 @@ mod slot_order_tests {
                     "RembGeneratorInterceptor".to_owned()
                 ),
                 (Slot::ExtendedReports, "XrReportInterceptor".to_owned()),
+                (
+                    Slot::Custom(FLEXFEC_DECODER_SLOT),
+                    "FlexFecReceiveInterceptor".to_owned()
+                ),
                 (Slot::NackGenerator, "NackGeneratorInterceptor".to_owned()),
                 (
                     Slot::KeyFrameRequests,
@@ -3259,7 +3296,9 @@ mod slot_order_tests {
 
     /// RFC 8888 section 6: an offer may name RFC 8888 beside another congestion control
     /// feedback mechanism, so the standard set offers `ack ccfb` and `transport-cc` on every
-    /// codec and carries a recorder for each. Which one reports a stream is decided per stream
+    /// media codec and carries a recorder for each. A repair format (FlexFEC, which the
+    /// default set registers for RFC 8854 section 5.2) carries no feedback of its own: the
+    /// streams it repairs are reported under their media codec, as RTX's are. Which one reports a stream is decided per stream
     /// (`a_stream_is_reported_in_one_feedback_format` in `rtci-interceptor`).
     #[test]
     fn the_default_set_offers_rfc8888_beside_transport_cc() {
@@ -3274,7 +3313,15 @@ mod slot_order_tests {
         assert_eq!(vec![Slot::TwccReceiver, Slot::Rfc8888], recorders);
 
         for kind in [RtpCodecKind::Video, RtpCodecKind::Audio] {
-            for codec in media_engine.get_codecs_by_kind(kind) {
+            for codec in media_engine
+                .get_codecs_by_kind(kind)
+                .into_iter()
+                .filter(|codec| {
+                    !codec.rtp_codec.mime_type.eq_ignore_ascii_case(
+                        crate::peer_connection::configuration::media_engine::MIME_TYPE_FLEX_FEC,
+                    )
+                })
+            {
                 let has = |typ: &str, parameter: &str| {
                     codec
                         .rtp_codec

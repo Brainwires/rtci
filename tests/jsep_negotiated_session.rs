@@ -20,7 +20,7 @@ use rtci::interceptor::{
     TaggedPacket,
 };
 use rtci::peer_connection::configuration::interceptor_registry::{
-    CongestionFeedback, configure_congestion_control, register_default_interceptors,
+    CongestionFeedback, configure_congestion_control,
 };
 use rtci::peer_connection::configuration::media_engine::{
     MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine,
@@ -145,7 +145,15 @@ fn peer(
             RtpCodecKind::Video,
         );
     }
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+    let registry = {
+        let options = rtx_form(&media_engine);
+        rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_options(
+                Registry::new(),
+                &mut media_engine,
+                &options,
+            )?
+            .0
+    };
     let registry = configure_congestion_control(
         registry,
         Gcc::default(),
@@ -546,4 +554,20 @@ fn the_congestion_controller_is_told_each_streams_codepoint() -> TestResult {
     expected.sort_unstable();
     assert_eq!(last(&seen_a), Some(expected), "medium video is AF42");
     Ok(())
+}
+
+/// The default interceptor options with RTX for video instead of RFC 8627 FlexFEC
+/// (`video_flexfec` off, the `Chrome` profile's form). FlexFEC is offered by default (RFC 8854
+/// section 5.2), and between two engines with the default RFC 8627 section 1.1.7 leaves FlexFEC
+/// alone negotiated (`tests/flexfec_offer_rfc8854.rs`); what this file tests is RTX repair,
+/// RTCP over the repair streams or ULPFEC, so its peers keep RTX.
+fn rtx_form(
+    media_engine: &rtci::peer_connection::configuration::media_engine::MediaEngine,
+) -> rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions {
+    let mut options =
+        rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions::for_profile(
+            media_engine.behaviour_profile(),
+        );
+    options.video_flexfec = false;
+    options
 }
