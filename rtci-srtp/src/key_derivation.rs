@@ -100,7 +100,7 @@ pub(crate) fn derive(
 
     let mut x = [0u8; AES_BLOCK_LEN];
     x[..master_salt.len()].copy_from_slice(master_salt);
-    x[7] ^= label;
+    x[9] ^= label;
     for (dst, src) in x[8..PRF_SALT_LEN]
         .iter_mut()
         .zip(&index_over_kdr.to_be_bytes()[2..])
