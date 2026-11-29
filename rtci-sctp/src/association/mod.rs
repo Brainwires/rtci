@@ -3778,6 +3778,7 @@ impl Association {
                 // buffer, as below.
                 let renege = if self.zero_window_renege
                     && window_was_closed
+                    && self.get_my_receiver_window_credit() == 0 // MUTATION: round-1 form
                     && self
                         .payload_queue
                         .get_last_tsn_received()
