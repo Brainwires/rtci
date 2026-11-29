@@ -66,7 +66,7 @@ impl CcFeedbackRecorder {
             && self
                 .streams
                 .values()
-                .any(|stream| stream.pending() >= share as u64)
+                .any(|stream| stream.pending() > share as u64)
     }
 
     /// Build one feedback report for what has not been reported yet, within `max_size` bytes.
