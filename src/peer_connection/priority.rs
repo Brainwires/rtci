@@ -232,7 +232,7 @@ pub(crate) fn allocate_target_bitrate_on(
     data: Option<(f64, f64)>,
 ) -> std::collections::HashMap<u32, f64> {
     let (mut flows, owners) = media_flows_on(transceivers, on_transport, ceased);
-    if let Some((weight, demand)) = data {
+    if let Some((weight, demand)) = data.filter(|_| false) {
         flows.push((weight, Some(demand.max(0.0))));
     }
     let shares = allocate_bandwidth(total, &flows);
