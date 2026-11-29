@@ -266,3 +266,48 @@ fn test_a_binding_success_without_a_transport_address_is_an_error() -> Result<()
     }
     Ok(())
 }
+
+/// RFC 8489 §6.3 with RFC 8656 §21.1.5: only the server the request went to answers it. A
+/// signed Allocate success with the right transaction id from any other address is discarded
+/// and the transaction goes on; the server's own answer is then taken.
+#[test]
+fn test_a_response_from_an_address_other_than_the_servers_is_discarded() -> Result<()> {
+    let now = Instant::now();
+    let server = TestServer::new()?;
+    let mut client = new_client(TransportProtocol::UDP)?;
+    let (tid, _, authenticated) =
+        server.begin_allocate(&mut client, now, AllocateOptions::default())?;
+    let success = server.reply(
+        &authenticated,
+        CLASS_SUCCESS_RESPONSE,
+        allocation(),
+        Some(&server.key),
+    )?;
+    let deliver = |client: &mut Client, from: SocketAddr| {
+        client.handle_read(TransportMessage {
+            now,
+            transport: TransportContext {
+                local_addr: local_addr(),
+                peer_addr: from,
+                transport_protocol: TransportProtocol::UDP,
+                ecn: None,
+            },
+            message: BytesMut::from(&success[..]),
+        })
+    };
+    let elsewhere: SocketAddr = "198.51.100.9:3478".parse().unwrap();
+    deliver(&mut client, elsewhere)?;
+    let other_port = SocketAddr::new(server_addr().ip(), server_addr().port() + 1);
+    deliver(&mut client, other_port)?;
+    assert!(client.poll_event().is_none(), "a stray response was taken");
+    assert!(client.relay(relayed_addr()).is_err());
+    assert!(client.has_transaction(&authenticated.transaction_id));
+
+    deliver(&mut client, server_addr())?;
+    assert!(
+        matches!(client.poll_event(), Some(Event::AllocateResponse(id, addr))
+            if id == tid && addr == relayed_addr()),
+        "the server's own answer is taken"
+    );
+    client.close()
+}
