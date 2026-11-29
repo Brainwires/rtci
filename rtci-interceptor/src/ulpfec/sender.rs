@@ -938,7 +938,7 @@ impl UlpfecSendInterceptor {
     /// the path of the session that asked for it (RFC 8836 section 2).
     fn fills_probes(placement: RedPlacement, stream: &ProtectedStream) -> bool {
         match stream.carriage {
-            Carriage::Stream => !stream.own_session,
+            Carriage::Stream => true,
             Carriage::Red { .. } => placement == RedPlacement::OwnPacket,
         }
     }
