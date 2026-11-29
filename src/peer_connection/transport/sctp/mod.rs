@@ -207,6 +207,11 @@ pub(crate) struct SctpTransport {
     // `SettingEngineBuilder::with_sctp_handshake_timers_back_off_rto`). On by default.
     pub(crate) handshake_timers_back_off_rto: bool,
 
+    // RFC 9260 6.2: a DATA chunk filling a gap through a closed receive window takes the
+    // place of the largest TSN held for reordering
+    // (`SettingEngineBuilder::with_sctp_zero_window_renege`). Off by default.
+    pub(crate) zero_window_renege: bool,
+
     // RFC 8831 section 6.6: "As long as message interleaving is not supported, the sender
     // SHOULD limit the maximum message size to 16 KB to avoid monopolization." On by default:
     // on an association that did not negotiate interleaving, a message over
@@ -304,6 +309,7 @@ impl SctpTransport {
             rto: None,
             max_retransmissions: None,
             handshake_timers_back_off_rto: true,
+            zero_window_renege: false,
             limit_message_size_without_interleaving: true,
             cookie_provider: None,
             path_mtu: None,
@@ -529,6 +535,13 @@ impl SctpTransport {
     /// builds (RFC 9260 5.1).
     pub(crate) fn with_handshake_timers_back_off_rto(mut self, enabled: bool) -> Self {
         self.handshake_timers_back_off_rto = enabled;
+        self
+    }
+
+    /// Whether the associations `start()` builds renege on the largest TSN held for
+    /// reordering to take a gap filler through a closed window (RFC 9260 6.2).
+    pub(crate) fn with_zero_window_renege(mut self, enabled: bool) -> Self {
+        self.zero_window_renege = enabled;
         self
     }
 
@@ -880,7 +893,8 @@ impl SctpTransport {
             sctp_transport_config = sctp_transport_config.with_timer_config(timers);
         }
         sctp_transport_config = sctp_transport_config
-            .with_handshake_timers_back_off_rto(self.handshake_timers_back_off_rto);
+            .with_handshake_timers_back_off_rto(self.handshake_timers_back_off_rto)
+            .with_zero_window_renege(self.zero_window_renege);
         // RFC 9260 6.2 drops new DATA once a closed window was advertised. The SCTP handler
         // reads in parts (RFC 9260 6.9) and puts messages together above the association, so
         // a message larger than the receive buffer, or interleaved messages that fill it
@@ -1019,6 +1033,60 @@ mod tests {
                 .with_sctp_inbound_reassembly_limit(3 << 20)
                 .build();
         assert_eq!(engine.sctp_inbound_reassembly_limit, Some(3 << 20));
+    }
+
+    /// `SettingEngineBuilder::with_sctp_zero_window_renege` reaches the association's
+    /// configuration (RFC 9260 6.2): off unless set, and the `StrictRfc` profile sets it.
+    #[test]
+    fn the_zero_window_renege_setting_reaches_the_association_configuration() {
+        use crate::peer_connection::configuration::{
+            BehaviourProfile, setting_engine::SettingEngineBuilder,
+        };
+        let renege = |enabled: bool| {
+            let mut transport = SctpTransport::new(
+                SctpMaxMessageSize::default(),
+                None,
+                None,
+                test_transport_id(TransportKind::Sctp),
+                test_transport_id(TransportKind::Dtls),
+            )
+            .with_zero_window_renege(enabled);
+            transport
+                .start(
+                    SCTPTransportCapabilities {
+                        max_message_size: 65536,
+                    },
+                    5000,
+                    5000,
+                )
+                .expect("start");
+            transport
+                .sctp_transport_config
+                .as_ref()
+                .expect("started")
+                .zero_window_renege()
+        };
+        assert!(!renege(false));
+        assert!(renege(true));
+        assert!(!SettingEngineBuilder::new().build().sctp_zero_window_renege);
+        assert!(
+            SettingEngineBuilder::new()
+                .with_sctp_zero_window_renege(true)
+                .build()
+                .sctp_zero_window_renege
+        );
+        assert!(
+            SettingEngineBuilder::new()
+                .with_behaviour_profile(BehaviourProfile::StrictRfc)
+                .build()
+                .sctp_zero_window_renege
+        );
+        assert!(
+            !SettingEngineBuilder::new()
+                .with_behaviour_profile(BehaviourProfile::Chrome)
+                .build()
+                .sctp_zero_window_renege
+        );
     }
 
     // `maxMessageSize` is the *negotiated* value, not the configured ceiling. Configure 64 KiB

@@ -115,6 +115,7 @@ pub struct TransportConfig {
     zero_checksum: bool,
     path_mtu_discovery: Option<PathMtuDiscoveryConfig>,
     zero_window_overcommit: bool,
+    zero_window_renege: bool,
     partial_delivery_point: Option<u32>,
     no_fragmentation: bool,
     handshake_timers_back_off_rto: bool,
@@ -143,6 +144,7 @@ impl Default for TransportConfig {
             zero_checksum: false,
             path_mtu_discovery: None,
             zero_window_overcommit: false,
+            zero_window_renege: false,
             partial_delivery_point: None,
             no_fragmentation: false,
             handshake_timers_back_off_rto: true,
@@ -178,6 +180,33 @@ impl TransportConfig {
     /// See [`with_zero_window_overcommit`](Self::with_zero_window_overcommit).
     pub fn zero_window_overcommit(&self) -> bool {
         self.zero_window_overcommit
+    }
+
+    /// Whether a receiver that advertised a closed window (a_rwnd 0) and receives a DATA chunk
+    /// filling a gap below the largest TSN it holds makes room for it by dropping the largest
+    /// TSN held for reordering: RFC 9260 section 6.2, "if the new incoming DATA chunk holds a
+    /// TSN value less than the largest TSN received so far, then the receiver SHOULD drop the
+    /// largest TSN held for reordering and accept the new incoming DATA chunk". Off by
+    /// default: the gap filler is then taken with nothing dropped, up to one message beyond
+    /// the buffer.
+    ///
+    /// The chunk dropped was reported in a Gap Ack Block, so dropping it is a renege (RFC
+    /// 9260 6.2.1 D iii): it is no longer reported (6.2: "MUST NOT include" it), and the
+    /// sender has to send it again. libwebrtc's dcSCTP sender (Chromium) never sends again a
+    /// chunk a Gap Ack Block acknowledged (net/dcsctp/tx/outstanding_data.cc @ a222406d,
+    /// `NackItem` returns for an acknowledged item and `NackAll` skips them), so a reliable
+    /// channel from Chromium stops for good at the dropped chunk; usrsctp (Firefox) and this
+    /// crate send it again. A chunk is dropped only when its message is still held for
+    /// reordering: not readable whole, and not in partial delivery (RFC 9260 6.9). When no
+    /// held chunk is such, the gap filler is taken as without the setting.
+    pub fn with_zero_window_renege(mut self, value: bool) -> Self {
+        self.zero_window_renege = value;
+        self
+    }
+
+    /// See [`with_zero_window_renege`](Self::with_zero_window_renege).
+    pub fn zero_window_renege(&self) -> bool {
+        self.zero_window_renege
     }
 
     /// The partial delivery point (RFC 6458 section 8.1.21, `SCTP_PARTIAL_DELIVERY_POINT`):

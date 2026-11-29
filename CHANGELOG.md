@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The RFC 9260 6.2 zero window renege, as a setting** (`conf/sctp-30-zero-window-renege-setting`;
+  audit rows RFC9260-6.2-3, -6.2-29, -6.2-30). RFC 9260 6.2: "When the receiver's advertised
+  window is 0, ... if the new incoming DATA chunk holds a TSN value less than the largest TSN
+  received so far, then the receiver SHOULD drop the largest TSN held for reordering and accept
+  the new incoming DATA chunk." New `sctp::TransportConfig::with_zero_window_renege(bool)` and
+  `SettingEngineBuilder::with_sctp_zero_window_renege(bool)`, off by default and in the `Rfc`,
+  `Chrome` and `Performance` profiles, on in `StrictRfc` (behaviour profile row
+  `sctp.zero-window-renege`). On, a DATA chunk that fills a gap after a SACK advertised a_rwnd 0
+  takes the place of the largest TSN held for reordering (a chunk of a message that is not
+  readable whole and not in partial delivery): that chunk leaves its stream's reassembly queue
+  and the next SACK's Gap Ack Blocks (6.2, "MUST NOT include"), and the peer sends it again.
+  Off (unchanged), the gap filler is taken with nothing dropped, up to one message beyond the
+  receive buffer. Not the default because the drop is a renege of a gap-acknowledged chunk
+  (6.2.1), and libwebrtc's dcSCTP sender (Chromium) never sends such a chunk again
+  (net/dcsctp/tx/outstanding_data.cc @ a222406d): a reliable channel from Chromium would stop
+  for good at it. New `sctp::AssociationStats::get_num_reneged` / `inc_reneged` count the chunks
+  a receiver reneged on. Additive (SemVer minor): a private field of `TransportConfig` and of
+  `AssociationStats`.
+
+### Testing
+
+- **Browser cells for a gap filled through a closed SCTP receive window**
+  (`conf/sctp-30-zero-window-renege-setting`): the browser sends 200 messages, each of its own
+  length, on an ordered channel to a Rust peer with an 8 KiB receive buffer that loses one DATA
+  chunk twice at the wire (`examples/interop-peer` `?sctp_receive_buffer=`,
+  `?drop_inbound_data=`, `?zero_window_renege=1`, scenario `"echo": false`; the report's new
+  `sctpStats` and `inboundDropped`). The default form must deliver all 200 with nothing reneged;
+  the RFC form must renege and deliver all 200, and is n/a on libwebrtc when the channel is seen
+  to stop at the reneged chunk.
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x

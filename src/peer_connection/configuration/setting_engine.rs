@@ -547,6 +547,9 @@ pub struct SettingEngine {
     /// [`SettingEngineBuilder::with_sctp_handshake_timers_back_off_rto`]. `true` (the
     /// default) is RFC 9260 5.1's.
     pub(crate) sctp_handshake_timers_back_off_rto: bool,
+    /// [`SettingEngineBuilder::with_sctp_zero_window_renege`]. `false` is the default (the
+    /// gap filler is taken with nothing dropped); `true` is RFC 9260 6.2's SHOULD.
+    pub(crate) sctp_zero_window_renege: bool,
     /// [`SettingEngineBuilder::with_ice_failed_without_end_of_candidates`]. `false` (the
     /// default) is W3C webrtc-pc 5.6.4's "failed".
     pub(crate) ice_failed_without_end_of_candidates: bool,
@@ -767,6 +770,7 @@ impl SettingEngine {
             sctp_rto: Default::default(),
             sctp_max_retransmissions: Default::default(),
             sctp_handshake_timers_back_off_rto: true,
+            sctp_zero_window_renege: false,
             ice_failed_without_end_of_candidates: false,
             sctp_message_size_limit_without_interleaving: Default::default(),
             data_channel_max_buffer_size: Default::default(),
@@ -3339,6 +3343,24 @@ impl SettingEngineBuilder {
     /// and the RTO is left alone. See `sctp::TransportConfig::with_handshake_timers_back_off_rto`.
     pub fn with_sctp_handshake_timers_back_off_rto(mut self, enabled: bool) -> Self {
         self.0.sctp_handshake_timers_back_off_rto = enabled;
+        self
+    }
+
+    /// Whether the SCTP association, having advertised a closed receive window (a_rwnd 0),
+    /// takes a DATA chunk that fills a gap below the largest TSN it holds by dropping the
+    /// largest TSN held for reordering: RFC 9260 section 6.2, "if the new incoming DATA chunk
+    /// holds a TSN value less than the largest TSN received so far, then the receiver SHOULD
+    /// drop the largest TSN held for reordering and accept the new incoming DATA chunk". Off
+    /// by default (and in the `Rfc`, `Chrome` and `Performance` profiles); on in `StrictRfc`.
+    ///
+    /// The dropped chunk was reported in a Gap Ack Block, so this is a renege (RFC 9260
+    /// 6.2.1): the sender has to send it again. libwebrtc's dcSCTP (Chromium) never sends
+    /// again a chunk a Gap Ack Block acknowledged, so a reliable channel from Chromium stops
+    /// for good at the dropped chunk: that is why it is off. Off, the gap filler is taken with
+    /// nothing dropped, up to one message beyond the receive buffer. See
+    /// `sctp::TransportConfig::with_zero_window_renege`.
+    pub fn with_sctp_zero_window_renege(mut self, enabled: bool) -> Self {
+        self.0.sctp_zero_window_renege = enabled;
         self
     }
 

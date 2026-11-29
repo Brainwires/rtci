@@ -1788,3 +1788,88 @@ test("loss recovery with the browser's SSRCs unsignalled: RTX is associated by i
   if (pli > 0) expect(r.report.plisForwarded, "the reflecting peer passed no key-frame request on").toBeGreaterThan(0);
   expect(r.frames, JSON.stringify(r)).toBeGreaterThan(100);
 });
+
+// ---- SCTP: a gap filled through a closed receive window (RFC 9260 section 6.2) ----
+
+// RFC 9260 6.2: "When the receiver's advertised window is 0, ... if the new incoming DATA
+// chunk holds a TSN value less than the largest TSN received so far, then the receiver SHOULD
+// drop the largest TSN held for reordering and accept the new incoming DATA chunk."
+//
+// The browser sends ZERO_WINDOW_COUNT messages on an ordered, reliable channel, each of a
+// length of its own (900 + i bytes: one per DATA chunk), and Rust does not echo them. Rust's
+// receive buffer is 8 KiB (`?sctp_receive_buffer=8192`), and it loses the fifth large datagram
+// after the first message and the next one of the same size (`?drop_inbound_data=5`): a DATA
+// chunk's first transmission and its first retransmission. The messages after it fill the
+// buffer behind the gap, so Rust advertises a closed window (a_rwnd 0) with them in a Gap Ack
+// Block; the next copy of the lost chunk (the browser's T3-rtx) fills the gap through the
+// closed window.
+//
+// By default Rust takes it with nothing dropped (up to one message beyond the buffer). With
+// `?zero_window_renege=1` (`with_sctp_zero_window_renege(true)`, the RFC form) it drops the
+// largest TSN held, which a Gap Ack Block had acknowledged: a renege (6.2.1), and the browser
+// must send that chunk again. usrsctp (Firefox) does (sctp_indata.c: a chunk marked acked
+// that a later SACK leaves out is sent again). libwebrtc's dcSCTP never sends again a chunk a
+// Gap Ack Block acknowledged (net/dcsctp/tx/outstanding_data.cc: `NackItem` returns for
+// `is_acked()`, `NackAll` skips them), so the channel stops at the dropped chunk: observed,
+// that is the cell's na-browser, the evidence that keeps the RFC form out of the default.
+const ZERO_WINDOW_COUNT = 200;
+
+async function zeroWindowGapFill(page, query) {
+  return page.evaluate(async ([ws, count]) => {
+    const s = await Interop.open(ws, { echo: false });
+    const dc = s.pc.createDataChannel("zero-window", { ordered: true });
+    await s.negotiate();
+    await s.connected();
+    if (dc.readyState !== "open") await new Promise((r) => (dc.onopen = r));
+    for (let i = 0; i < count; i++) {
+      const b = new Uint8Array(900 + i);
+      new DataView(b.buffer).setUint32(0, i);
+      dc.send(b);
+    }
+    let report = await s.report();
+    const started = Date.now();
+    while (report.dcReceived < count && Date.now() - started < 25000) {
+      await Interop.sleep(500);
+      report = await s.report();
+    }
+    const r = {
+      received: report.dcReceived,
+      count,
+      seconds: (Date.now() - started) / 1000,
+      sctpStats: report.sctpStats,
+      dropped: report.inboundDropped,
+      bufferedAmount: dc.bufferedAmount,
+      state: report.state,
+      errors: report.errors.concat(s.errors),
+    };
+    s.close();
+    return r;
+  }, [`${WS}/?sctp_receive_buffer=8192&drop_inbound_data=5${query}`, ZERO_WINDOW_COUNT]);
+}
+
+function expectGapFillScenario(r) {
+  console.log(`[${test.info().project.name}] zero window gap fill: ${JSON.stringify(r)}`);
+  expect(r.errors).toEqual([]);
+  expect(r.dropped?.count, `precondition: a DATA chunk and its first retransmission lost: ${JSON.stringify(r)}`).toBe(2);
+}
+
+test("SCTP: a gap filled through a closed receive window, the default: taken with nothing dropped", async ({ page }) => {
+  const r = await zeroWindowGapFill(page, "");
+  expectGapFillScenario(r);
+  expect(r.sctpStats?.reneged, JSON.stringify(r)).toBe(0);
+  expect(r.received, `messages delivered: ${JSON.stringify(r)}`).toBe(r.count);
+});
+
+test("SCTP: a gap filled through a closed receive window, with_sctp_zero_window_renege(true): the browser sends the reneged chunk again", async ({ page }) => {
+  const r = await zeroWindowGapFill(page, "&zero_window_renege=1");
+  expectGapFillScenario(r);
+  expect(r.sctpStats?.reneged, `precondition: Rust reneged on the largest TSN held: ${JSON.stringify(r)}`).toBeGreaterThan(0);
+  const libwebrtc = /^(chromium|webkit)/.test(test.info().project.name);
+  naBrowser(
+    libwebrtc && r.received < r.count,
+    "libwebrtc's dcSCTP never sends again a chunk a Gap Ack Block acknowledged, so a reliable channel stops at the chunk the receiver reneged on (RFC 9260 6.2.1)",
+    `observed: Rust reneged on ${r.sctpStats?.reneged} TSN; ${r.received} of ${r.count} messages delivered after ${r.seconds} s, ` +
+      `the browser's bufferedAmount ${r.bufferedAmount}; net/dcsctp/tx/outstanding_data.cc @ a222406d (NackItem, NackAll)`,
+  );
+  expect(r.received, `messages delivered: ${JSON.stringify(r)}`).toBe(r.count);
+});

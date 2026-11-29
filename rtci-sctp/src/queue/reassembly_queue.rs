@@ -383,6 +383,14 @@ fn contiguous_span(first: u32, last: u32, n: usize) -> bool {
     n > 0 && last.wrapping_sub(first) as usize == n - 1
 }
 
+/// Where a chunk held for reordering is in a [`ReassemblyQueue`]: the index of its message
+/// (where it has one) and its own index in it.
+enum HeldAt {
+    Ordered { set: usize, chunk: usize },
+    Unordered { chunk: usize },
+    UnorderedInterleaved { set: usize, chunk: usize },
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct ReassemblyQueue {
     pub(crate) si: StreamId,
@@ -1154,6 +1162,79 @@ impl ReassemblyQueue {
         self.subtract_num_bytes(dropped_bytes);
         self.orphans_dropped += dropped;
         dropped
+    }
+
+    /// Where the chunk with `tsn` is held for reordering, if it is: in a message that is not
+    /// readable whole (incomplete, or complete but not the next ordered message) and not in
+    /// partial delivery (RFC 9260 6.9). A chunk of a message the application can read now,
+    /// or has read part of, is not.
+    fn held_for_reordering(&self, tsn: u32) -> Option<HeldAt> {
+        let at = |chunks: &[ChunkPayloadData]| {
+            let i = chunks.partition_point(|c| sna32lt(c.tsn, tsn));
+            (chunks.get(i).is_some_and(|c| c.tsn == tsn)).then_some(i)
+        };
+        for (set, s) in self.ordered.iter().enumerate() {
+            // With I-DATA the fragments are in FSN order, which is their TSN order too: the
+            // sender numbers a message's fragments in sequence (RFC 8260 2.1).
+            if let Some(chunk) = at(&s.chunks) {
+                let readable = set == 0 && s.is_complete() && self.is_due(s);
+                return (!readable && s.next_part.is_none())
+                    .then_some(HeldAt::Ordered { set, chunk });
+            }
+        }
+        if let Some(chunk) = at(&self.unordered_chunks) {
+            return Some(HeldAt::Unordered { chunk });
+        }
+        for (set, s) in self.unordered_partial.iter().enumerate() {
+            if let Some(chunk) = at(&s.chunks) {
+                return Some(HeldAt::UnorderedInterleaved { set, chunk });
+            }
+        }
+        None
+    }
+
+    /// Whether the chunk with `tsn` is held for reordering (see `held_for_reordering`).
+    pub(crate) fn is_held_for_reordering(&self, tsn: u32) -> bool {
+        self.held_for_reordering(tsn).is_some()
+    }
+
+    /// Drops the chunk with `tsn` if it is held for reordering (see `held_for_reordering`):
+    /// RFC 9260 6.2, a receiver whose window is closed dropping "the largest TSN held for
+    /// reordering" to take a chunk that fills a gap. Returns its user data's length.
+    pub(crate) fn remove_held(&mut self, tsn: u32) -> Option<usize> {
+        let chunk = match self.held_for_reordering(tsn)? {
+            HeldAt::Ordered { set, chunk } => {
+                let c = self.ordered[set].chunks.remove(chunk);
+                if self.ordered[set].chunks.is_empty() {
+                    self.ordered.remove(set);
+                }
+                c
+            }
+            HeldAt::Unordered { chunk } => {
+                let c = self.unordered_chunks.remove(chunk);
+                if c.beginning_fragment
+                    && let Some(i) = self.unordered_begins.iter().position(|&t| t == tsn)
+                {
+                    self.unordered_begins.remove(i);
+                }
+                if c.ending_fragment
+                    && let Some(i) = self.unordered_ends.iter().position(|&t| t == tsn)
+                {
+                    self.unordered_ends.remove(i);
+                }
+                c
+            }
+            HeldAt::UnorderedInterleaved { set, chunk } => {
+                let c = self.unordered_partial[set].chunks.remove(chunk);
+                if self.unordered_partial[set].chunks.is_empty() {
+                    self.unordered_partial.remove(set);
+                }
+                c
+            }
+        };
+        let n = chunk.user_data.len();
+        self.subtract_num_bytes(n);
+        Some(n)
     }
 
     pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {

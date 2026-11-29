@@ -824,6 +824,18 @@ governed_behaviours! {
         read: |s: &SettingEngine| s.sctp_handshake_timers_back_off_rto,
     },
     {
+        id: "sctp.zero-window-renege",
+        setting: "SettingEngineBuilder::with_sctp_zero_window_renege",
+        clause: "RFC 9260 6.2 (SHOULD)",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc net/dcsctp/socket/dcsctp_socket.cc::DcSctpSocket::HandleDataCommon @ a222406d: above the reassembly queue's watermark only a chunk that advances the cumulative TSN (`will_increase_cum_ack_tsn`) is taken, and nothing held is dropped for it; a full queue with no message ready ends the association. dcSCTP never reneges, and its sender never sends again a chunk a Gap Ack Block acknowledged (net/dcsctp/tx/outstanding_data.cc: `NackItem` returns for `is_acked()`, `NackAll` skips them), so a reliable channel from Chromium to a receiver that reneges stops at the dropped chunk",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_sctp_zero_window_renege(v),
+        read: |s: &SettingEngine| s.sctp_zero_window_renege,
+    },
+    {
         id: "datachannel.send-before-ack",
         setting: "SettingEngineBuilder::with_data_channel_send_before_ack",
         clause: "RFC 8832 6 (MAY), W3C webrtc-pc 6.2 send()",

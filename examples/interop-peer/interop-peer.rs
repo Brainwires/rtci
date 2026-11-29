@@ -53,7 +53,15 @@
 //! keeps being read and written until the session ends. `?bundle_policy=max-bundle` (or
 //! `balanced`, `max-compat`, `must-bundle`: the W3C / RFC 9429 4.1.1 names) builds the peer
 //! connection with `RTCConfigurationBuilder::with_bundle_policy`; without it the default
-//! (`balanced`) applies.
+//! (`balanced`) applies. `?sctp_receive_buffer=N` sets
+//! `SettingEngineBuilder::with_sctp_max_receive_buffer_size(N)` and `?zero_window_renege=1`
+//! `with_sctp_zero_window_renege(true)` (RFC 9260 6.2: a DATA chunk that fills a gap through a
+//! closed receive window takes the place of the largest TSN held for reordering).
+//! `?drop_inbound_data=K` loses, at the wire, the K-th large (over 600 bytes) DTLS
+//! application-data datagram from the browser after its first data channel message, and the next datagram of exactly its size: a
+//! DATA chunk's first transmission and its first retransmission, when every message the
+//! browser sends has a length of its own (the report's `inboundDropped`). The report's
+//! `sctpStats` has the association's counters (`RTCSctpTransport::association_stats`).
 //!
 //! The scenario (sent with the first offer or `request-offer`, whichever comes first) chooses
 //! what the peer does with media:
@@ -79,7 +87,7 @@
 //! RTCRtpHeaderEncryptionPolicy (RFC 9335). `"audio_codecs":["OPUS","PCMU","PCMA"]` sets the
 //! codec preferences (W3C `setCodecPreferences`, in that order) of every audio track this peer
 //! sends: an audio track names Opus as its encoding's codec, which alone would narrow its
-//! section to Opus. Every data channel message is echoed on its channel.
+//! section to Opus. Every data channel message is echoed on its channel, unless `"echo":false`.
 //!
 //! An offer that arrives while this side has an offer outstanding (glare) is handled as the
 //! polite peer of perfect negotiation: it rolls its own offer back, answers, then offers again.
@@ -185,6 +193,9 @@ async fn main() -> Result<()> {
             let mut unknown_profile = None;
             let mut bundle_policy = None;
             let mut unknown_bundle_policy = None;
+            let mut sctp_receive_buffer = None;
+            let mut zero_window_renege = false;
+            let mut drop_inbound_data = None;
             // The handshake callback's error type is tungstenite's, not ours to shrink.
             #[allow(clippy::result_large_err)]
             let options = |request: &Request, response: Response| {
@@ -197,6 +208,12 @@ async fn main() -> Result<()> {
                         video_red_ulpfec = Some(value == "1");
                     } else if let Some(value) = pair.strip_prefix("drop_video_every=") {
                         drop_video_every = value.parse().ok().filter(|n: &u64| *n > 0);
+                    } else if let Some(value) = pair.strip_prefix("sctp_receive_buffer=") {
+                        sctp_receive_buffer = value.parse().ok();
+                    } else if pair == "zero_window_renege=1" {
+                        zero_window_renege = true;
+                    } else if let Some(value) = pair.strip_prefix("drop_inbound_data=") {
+                        drop_inbound_data = value.parse().ok().filter(|n: &u64| *n > 0);
                     } else if let Some(name) = pair.strip_prefix("bundle_policy=") {
                         match RTCBundlePolicy::from(name) {
                             RTCBundlePolicy::Unspecified => {
@@ -230,6 +247,9 @@ async fn main() -> Result<()> {
                         drop_video_every,
                         profile,
                         bundle_policy,
+                        sctp_receive_buffer,
+                        zero_window_renege,
+                        drop_inbound_data,
                     };
                     if let Err(e) = Session::run(ws, ip, dir, options).await {
                         eprintln!("session {from}: {e:#}");
@@ -473,6 +493,52 @@ struct SessionOptions {
     profile: BehaviourProfile,
     /// `bundle_policy=<name>`: `RTCConfigurationBuilder::with_bundle_policy`.
     bundle_policy: Option<RTCBundlePolicy>,
+    /// `sctp_receive_buffer=N`: `with_sctp_max_receive_buffer_size(N)`.
+    sctp_receive_buffer: Option<u32>,
+    /// `zero_window_renege=1`: `with_sctp_zero_window_renege(true)`.
+    zero_window_renege: bool,
+    /// `drop_inbound_data=K`: see [`InboundDataDrop`].
+    drop_inbound_data: Option<u64>,
+}
+
+/// `?drop_inbound_data=K`: once a data channel message has arrived, loses the K-th large DTLS
+/// application-data datagram that arrives
+/// (a DTLS 1.2 record of content type 23, RFC 6347 4.1, or a DTLS 1.3 ciphertext with the
+/// unified header, RFC 9147 4), and then the next datagram of exactly its size, once. When the
+/// browser sends messages of a length each of its own, one per DATA chunk, a datagram's size
+/// names its message: the two lost are a chunk's first transmission and its first
+/// retransmission. "Large" is over 600 bytes: a packet that carries a DATA chunk of such a
+/// message, not a SACK.
+struct InboundDataDrop {
+    nth: u64,
+    seen: u64,
+    size: Option<usize>,
+    dropped: u64,
+}
+
+impl InboundDataDrop {
+    fn drops(&mut self, data: &[u8]) -> bool {
+        let application_data = data.first().is_some_and(|&b| b == 23 || b & 0xe0 == 0x20);
+        if !application_data || data.len() <= 600 || self.dropped >= 2 {
+            return false;
+        }
+        match self.size {
+            None => {
+                self.seen += 1;
+                if self.seen == self.nth {
+                    self.size = Some(data.len());
+                    self.dropped = 1;
+                    return true;
+                }
+                false
+            }
+            Some(size) if size == data.len() => {
+                self.dropped = 2;
+                true
+            }
+            Some(_) => false,
+        }
+    }
 }
 
 struct Session {
@@ -543,6 +609,8 @@ struct Session {
     dc_echoed: u64,
     /// Data channel messages received, on every channel.
     dc_received: u64,
+    /// `?drop_inbound_data=K`.
+    inbound_drop: Option<InboundDataDrop>,
     rust_dc: Option<RTCDataChannelId>,
     /// This side's offer is outstanding (have-local-offer).
     have_local_offer: bool,
@@ -578,6 +646,9 @@ impl Session {
             drop_video_every,
             profile,
             bundle_policy,
+            sctp_receive_buffer,
+            zero_window_renege,
+            drop_inbound_data,
         } = options;
         let (mut ws_tx, mut ws_rx) = ws.split();
         let sock = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
@@ -625,6 +696,15 @@ impl Session {
         let setting_engine = match ssrc_per_clock_rate {
             Some(per_clock_rate) => setting_engine.with_ssrc_per_clock_rate(per_clock_rate),
             None => setting_engine,
+        };
+        let setting_engine = match sctp_receive_buffer {
+            Some(size) => setting_engine.with_sctp_max_receive_buffer_size(size),
+            None => setting_engine,
+        };
+        let setting_engine = if zero_window_renege {
+            setting_engine.with_sctp_zero_window_renege(true)
+        } else {
+            setting_engine
         }
         .build();
         println!(
@@ -697,6 +777,12 @@ impl Session {
             coverage: HashMap::new(),
             dc_echoed: 0,
             dc_received: 0,
+            inbound_drop: drop_inbound_data.map(|nth| InboundDataDrop {
+                nth,
+                seen: 0,
+                size: None,
+                dropped: 0,
+            }),
             rust_dc: None,
             have_local_offer: false,
             rollbacks: 0,
@@ -786,6 +872,14 @@ impl Session {
 
     fn feed(&mut self, local: SocketAddr, peer: SocketAddr, proto: TransportProtocol, data: &[u8]) {
         if self.udp_blocked && proto == TransportProtocol::UDP && local == self.local {
+            return;
+        }
+        // Counted from the first data channel message on: before it, a DTLS 1.3 handshake
+        // flight is large ciphertext with the unified header too.
+        if proto == TransportProtocol::UDP
+            && self.dc_received > 0
+            && self.inbound_drop.as_mut().is_some_and(|d| d.drops(data))
+        {
             return;
         }
         count_wire_rtp(&mut self.wire_rtp_received, data);
@@ -1202,6 +1296,22 @@ impl Session {
                         "maxChannels": t.max_channels(),
                     })
                 });
+                let sctp_stats =
+                    self.pc
+                        .sctp()
+                        .and_then(|t| t.association_stats())
+                        .map(|mut st| {
+                            json!({
+                                "datas": st.get_num_datas(),
+                                "sacks": st.get_num_sacks(),
+                                "reneged": st.get_num_reneged(),
+                                "retransmissions": st.get_num_retransmissions(),
+                            })
+                        });
+                let inbound_dropped = self
+                    .inbound_drop
+                    .as_ref()
+                    .map(|d| json!({"count": d.dropped, "size": d.size, "largeSeen": d.seen}));
                 let pipeline = self.video_pipeline_report();
                 self.out.push(json!({
                     "type": "report",
@@ -1229,6 +1339,8 @@ impl Session {
                     "plisForwarded": self.plis_forwarded,
                     "discardedSsrcs": self.discarded_ssrcs,
                     "sctp": sctp,
+                    "sctpStats": sctp_stats,
+                    "inboundDropped": inbound_dropped,
                     "fec": self.fec_stats(),
                     "videoDropped": self.video_dropped.load(Ordering::Relaxed),
                     "pipeline": pipeline,
@@ -1638,7 +1750,7 @@ impl Session {
             match message {
                 RTCMessage::DataChannelMessage(id, msg) => {
                     self.dc_received += 1;
-                    if Some(id) == self.rust_dc {
+                    if Some(id) == self.rust_dc || self.scenario["echo"].as_bool() == Some(false) {
                         continue;
                     }
                     if let Some(mut dc) = self.pc.data_channel(id) {
