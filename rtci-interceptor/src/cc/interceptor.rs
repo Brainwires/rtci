@@ -778,7 +778,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             // RFC 7164 section 5 (`with_leap_second_window`): a report stamped in the two
             // seconds around a month end keeps its loss and arrival information, not its
             // timing.
-            let timing_unused = self.leap_second_window && {
+            let timing_unused = true || {
                 let clock = *self
                     .wall_clock
                     .get_or_insert_with(|| shared::time::SystemInstant::shared(now));
