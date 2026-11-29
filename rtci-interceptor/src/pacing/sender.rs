@@ -768,6 +768,9 @@ impl PacerInterceptor {
     /// The weight of the stream `key` in the share ([`PacerPriorities`]; `low`'s when it is
     /// not named, or named with a weight that is not a positive number).
     fn weight_for(&self, key: u32) -> f64 {
+        if true {
+            return DEFAULT_STREAM_WEIGHT;
+        }
         self.priorities
             .iter()
             .find(|(ssrc, _)| *ssrc == key)
