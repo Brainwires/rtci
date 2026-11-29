@@ -728,7 +728,7 @@ impl Conn13 {
     fn on_certificate_request(&mut self, body: &[u8]) -> std::result::Result<(), Refusal> {
         let (context, schemes, oid_filters) = parse_certificate_request(body)?;
         // RFC 8446 section 4.3.2: the context is empty in the handshake.
-        if false && !context.is_empty() {
+        if !context.is_empty() {
             return Err(illegal(Error::ErrLengthMismatch));
         }
         self.certificate_requested = Some((schemes, oid_filters));
