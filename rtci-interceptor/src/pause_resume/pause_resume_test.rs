@@ -178,8 +178,17 @@ impl Pair {
         self.exchange();
     }
 
-    /// The application writes one RTP packet of the stream.
+    /// The application writes one RTP packet of the stream that is a whole video frame: its
+    /// own RTP timestamp and the marker bit (RFC 3550 5.1: the end of a frame), so every
+    /// packet ends at a media boundary (RFC 7728 section 6.3).
     fn write_rtp(&mut self) {
+        let timestamp = u32::from(self.next_sequence_number) * 3000;
+        self.write_packet(timestamp, true);
+    }
+
+    /// The application writes one RTP packet of the stream with this RTP timestamp and marker
+    /// bit; returns its sequence number as written.
+    fn write_packet(&mut self, timestamp: u32, marker: bool) -> u16 {
         let sequence_number = self.next_sequence_number;
         self.next_sequence_number = self.next_sequence_number.wrapping_add(1);
         self.sender
@@ -190,6 +199,8 @@ impl Pair {
                     header: Header {
                         ssrc: MEDIA,
                         sequence_number,
+                        timestamp,
+                        marker,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -197,6 +208,7 @@ impl Pair {
             })
             .unwrap();
         self.exchange();
+        sequence_number
     }
 
     fn of(&self, from_sender: bool, typ: PauseResumeType) -> Vec<PauseResumeEntry> {
@@ -1015,4 +1027,254 @@ fn a_resume_with_the_current_or_a_past_pause_id_to_a_playing_stream_is_ignored()
     pair.sender.handle_read(pause).unwrap();
     pair.advance(Duration::from_millis(1));
     assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+}
+
+/// Section 6.3: "Pausing transmission SHOULD only be done when reaching an appropriate place
+/// to pause in the stream, like a media boundary that avoids a media receiver to trigger
+/// repair or concealment actions." A video frame ends with the packet that has the marker bit
+/// (RFC 3550 5.1); a packet with a new RTP timestamp starts the next frame. When the hold-off
+/// period ends in the middle of a frame the stream goes on to the end of that frame and
+/// pauses there, and PAUSED names that packet; a packet of the next frame is the boundary too
+/// (the end of the frame was not written), and so is the end of the hold-off when the last
+/// packet sent ended a frame.
+#[test]
+fn pausing_waits_for_the_end_of_the_frame() {
+    // The frame ends with its marker bit.
+    let mut pair = Pair::new("pause", "pause");
+    pair.write_packet(3000, true);
+    pair.write_packet(6000, false);
+    pair.receiver_handle.pause(MEDIA);
+    let asked = pair.now;
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Pausing));
+    pair.advance(Duration::from_millis(1000));
+    assert!(
+        pair.now - asked > PAUSE_DEFAULT_ROUND_TRIP_TIME * 2,
+        "the hold-off period (2 * 500 ms) has passed"
+    );
+    assert_eq!(
+        pair.sender_handle.state(MEDIA),
+        Some(PauseState::Pausing),
+        "the frame of timestamp 6000 is not finished"
+    );
+    assert!(pair.of(true, PauseResumeType::Paused).is_empty());
+    pair.write_packet(6000, false);
+    let last = pair.write_packet(6000, true);
+    assert_eq!(
+        pair.sent,
+        vec![1000, 1001, 1002, 1003],
+        "the frame is sent whole"
+    );
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+    let paused = pair.of(true, PauseResumeType::Paused);
+    assert_eq!(paused.len(), 1);
+    assert_eq!(
+        paused[0].paused_extended_sequence_number(),
+        Some(u32::from(last))
+    );
+    pair.write_packet(9000, true);
+    assert_eq!(pair.sent.len(), 4, "nothing is sent while paused");
+
+    // The next frame starts without the end of this one: the boundary is before it.
+    let mut pair = Pair::new("pause", "pause");
+    let last = pair.write_packet(3000, false);
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1001));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Pausing));
+    pair.write_packet(6000, false);
+    assert_eq!(pair.sent, vec![last], "the next frame is not started");
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+    assert_eq!(
+        pair.of(true, PauseResumeType::Paused)[0].paused_extended_sequence_number(),
+        Some(u32::from(last))
+    );
+
+    // The last packet sent ended a frame: the stream pauses when the hold-off ends.
+    let mut pair = Pair::new("pause", "pause");
+    pair.write_packet(3000, true);
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1001));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+    assert_eq!(pair.of(true, PauseResumeType::Paused).len(), 1);
+}
+
+/// Section 6.3, the bound on the wait: an application that stops writing in the middle of a
+/// frame does not hold the pause (and its PAUSED) back for ever; a RESUME while the stream
+/// waits for the boundary plays it, as in pausing state (section 8.3).
+#[test]
+fn the_wait_for_a_media_boundary_is_bounded() {
+    let mut pair = Pair::new("pause", "pause");
+    pair.write_packet(3000, false);
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1001));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Pausing));
+    pair.advance(PAUSE_MEDIA_BOUNDARY_MAX_WAIT);
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+    assert_eq!(pair.of(true, PauseResumeType::Paused).len(), 1);
+
+    let mut pair = Pair::new("pause", "pause");
+    pair.write_packet(3000, false);
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1001));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Pausing));
+    let resume = pair.rtcp(0x0C0C, vec![PauseResumeEntry::resume(MEDIA, 0)]);
+    pair.sender.handle_read(resume).unwrap();
+    pair.advance(PAUSE_MEDIA_BOUNDARY_MAX_WAIT);
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Playing));
+    assert!(pair.of(true, PauseResumeType::Paused).is_empty());
+}
+
+/// Section 6.3 for audio: the marker bit marks the start of a talkspurt, not the end of a
+/// frame (RFC 3551 4.1), and every audio packet is a whole frame, so an audio stream pauses
+/// when the hold-off period ends.
+#[test]
+fn an_audio_stream_pauses_when_the_hold_off_period_ends() {
+    let mut pair = Pair::new("pause", "pause");
+    pair.sender.bind_local_stream(&StreamInfo {
+        mime_type: "audio/opus".to_owned(),
+        ..info(MEDIA, "pause")
+    });
+    pair.write_packet(960, true);
+    pair.write_packet(1920, false);
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1001));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+    assert_eq!(
+        pair.of(true, PauseResumeType::Paused)[0].paused_extended_sequence_number(),
+        Some(1001)
+    );
+}
+
+/// Section 8.1: "If an RTP stream receiver that sent a PAUSE with a certain PauseID for a
+/// Target SSRC receives a RESUME or a REFUSED with the same PauseID for the same Target SSRC,
+/// it is RECOMMENDED that it refrains from scheduling further PAUSE requests for some
+/// appropriate time ... 2-5 regular RTCP intervals". Another receiver's RESUME with the
+/// PAUSE's PauseID stops the PAUSE's retransmissions and the receiver sends no new PAUSE for
+/// two report intervals; afterwards it may again.
+#[test]
+fn another_receivers_resume_keeps_the_receiver_from_pausing_again() {
+    const OTHER: u32 = 0x0C0C;
+    let mut pair = Pair::new("pause", "pause");
+    pair.write_rtp();
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    let pauses = pair.of(false, PauseResumeType::Pause);
+    assert_eq!(pauses.len(), 1);
+    assert_eq!(pauses[0].pause_id, 0);
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Pausing));
+
+    // The other receiver's RESUME reaches the sender and this receiver (one RTP session).
+    let resume = pair.rtcp(OTHER, vec![PauseResumeEntry::resume(MEDIA, 0)]);
+    pair.sender.handle_read(resume).unwrap();
+    let resume = pair.rtcp(OTHER, vec![PauseResumeEntry::resume(MEDIA, 0)]);
+    pair.receiver.handle_read(resume).unwrap();
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Playing));
+    assert_eq!(
+        pair.receiver_handle.remote_state(MEDIA),
+        Some(RemotePauseState::Playing)
+    );
+
+    // No retransmission (due after 2 * RTT = 1 s) and no new PAUSE.
+    pair.advance(Duration::from_millis(1500));
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.of(false, PauseResumeType::Pause).len(), 1);
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Playing));
+
+    // Two report intervals (5 s each at the receiver) after the RESUME it may.
+    pair.advance(Duration::from_secs(9));
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.of(false, PauseResumeType::Pause).len(), 2);
+}
+
+/// Section 8.2: "When in paused or local paused states, whenever the RTP stream sender learns
+/// that there are endpoints that did not previously receive the stream, for example, by RTCP
+/// reports with an SSRC and a CNAME that were not previously seen in the RTP session, it is
+/// RECOMMENDED to send PAUSED at the earliest opportunity and also to include it in (at least)
+/// the next two regular RTCP reports". A new CNAME (the RTCP session's `RemoteCname`) while
+/// paused sends PAUSED at once with the same PauseID and sequence number and asks the session
+/// for two more; a new SSRC of a known CNAME is no new endpoint, and nothing is sent while
+/// playing. In local paused state the repetitions are the local-pause ones (section 6.4).
+#[test]
+fn paused_goes_at_once_to_a_receiver_learned_during_the_pause() {
+    let mut pair = Pair::new("pause nowait", "pause nowait");
+    pair.session_event(RtcpSessionEvent::RemoteCname {
+        ssrc: RECEIVER,
+        cname: "one".to_owned(),
+    });
+    pair.write_rtp();
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+    let first = pair.of(true, PauseResumeType::Paused);
+    assert_eq!(first.len(), 1);
+    assert_eq!(pair.repeats.len(), 1);
+
+    pair.session_event(RtcpSessionEvent::RemoteCname {
+        ssrc: 0x0C0C,
+        cname: "two".to_owned(),
+    });
+    pair.exchange();
+    let paused = pair.of(true, PauseResumeType::Paused);
+    assert_eq!(paused.len(), 2, "PAUSED at once to the new endpoint");
+    assert_eq!(paused[1].pause_id, first[0].pause_id);
+    assert_eq!(
+        paused[1].paused_extended_sequence_number(),
+        first[0].paused_extended_sequence_number()
+    );
+    assert_eq!(
+        pair.repeats.last(),
+        Some(&RepeatInRegularReports {
+            key: MEDIA,
+            count: PAUSED_REPETITIONS
+        })
+    );
+
+    pair.session_event(RtcpSessionEvent::RemoteCname {
+        ssrc: 0x0D0D,
+        cname: "one".to_owned(),
+    });
+    pair.exchange();
+    assert_eq!(
+        pair.of(true, PauseResumeType::Paused).len(),
+        2,
+        "a known CNAME is no new endpoint"
+    );
+
+    pair.receiver_handle.resume(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Playing));
+    pair.session_event(RtcpSessionEvent::RemoteCname {
+        ssrc: 0x0E0E,
+        cname: "three".to_owned(),
+    });
+    pair.exchange();
+    assert_eq!(
+        pair.of(true, PauseResumeType::Paused).len(),
+        2,
+        "nothing while playing"
+    );
+
+    pair.sender_handle.local_pause(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(
+        pair.sender_handle.state(MEDIA),
+        Some(PauseState::LocalPaused)
+    );
+    assert_eq!(pair.of(true, PauseResumeType::Paused).len(), 3);
+    pair.session_event(RtcpSessionEvent::RemoteCname {
+        ssrc: 0x0F0F,
+        cname: "four".to_owned(),
+    });
+    pair.exchange();
+    assert_eq!(pair.of(true, PauseResumeType::Paused).len(), 4);
+    assert_eq!(
+        pair.repeats.last(),
+        Some(&RepeatInRegularReports {
+            key: MEDIA,
+            count: LOCAL_PAUSED_MIN_REPETITIONS
+        })
+    );
 }

@@ -81,6 +81,14 @@ pub fn local_pause_repetitions(fraction_lost: u8) -> u8 {
     repetitions
 }
 
+/// The longest a stream whose hold-off period ended in the middle of a video frame waits for
+/// the frame to end before it pauses anyway (RFC 7728 section 6.3: pausing "SHOULD only be
+/// done when reaching an appropriate place to pause in the stream, like a media boundary").
+/// The wait ends earlier with the packet that has the marker bit, or before a packet of the
+/// next frame; this bound only matters when the application stops writing in the middle of a
+/// frame, and keeps PAUSED from being held back for ever.
+pub const PAUSE_MEDIA_BOUNDARY_MAX_WAIT: Duration = Duration::from_millis(200);
+
 /// The interval at which PAUSED is repeated and after which a participant that sent nothing
 /// for five of them has timed out (RFC 3550 section 6.3.5), unless the builder says otherwise:
 /// the RTCP report interval of a session at the minimum RTCP rate (RFC 3550 section 6.2).
