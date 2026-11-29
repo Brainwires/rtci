@@ -7,9 +7,12 @@
 
 use anyhow::Result;
 use bytes::Bytes;
+use rtci::interceptor::AudioRedundancy;
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
-use rtci::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine};
+use rtci::peer_connection::configuration::media_engine::{
+    MIME_TYPE_OPUS, MIME_TYPE_RED, MediaEngine,
+};
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::RTCPeerConnectionEvent;
 use rtci::peer_connection::message::RTCMessage;
@@ -23,7 +26,8 @@ use rtci::rtp::codec::telephone_event::{
     TelephoneEvent, TelephoneEventReceiver, TelephoneEventReport, dtmf_char_from_event,
 };
 use rtci::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
 };
 use rtci::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverId};
 use rtci::sansio::Protocol;
@@ -34,6 +38,12 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 const AUDIO_SSRC: u32 = 4242;
+/// The default 48 kHz telephone-event format, the one the DTMF sender uses with Opus.
+const TELEPHONE_EVENT_PT: u8 = 112;
+/// The default Opus RED format (`a=fmtp:63 111/111`).
+const OPUS_RED_PT: u8 = 63;
+/// The RED format of telephone events that [`Peer::built`] registers.
+const EVENT_RED_PT: u8 = 62;
 
 fn host(addr: SocketAddr) -> Result<RTCIceCandidateInit> {
     let candidate = CandidateHostConfig {
@@ -59,17 +69,42 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(addr: SocketAddr, role: RTCDtlsRole, now: Instant) -> Result<Self> {
+    /// A peer with the default codecs; with `red_for_events`, a session negotiated for RFC 4733 section
+    /// 2.5.1.4's use of RFC 2198: a RED format whose blocks are the 48 kHz telephone-event
+    /// (`a=rtpmap:62 red/48000`, `a=fmtp:62 112/112/112`, the form of RFC 4733 section 2.4's
+    /// example) besides the default Opus RED, and RED sent whenever it is negotiated
+    /// ([`AudioRedundancy::Always`]).
+    fn built(
+        addr: SocketAddr,
+        role: RTCDtlsRole,
+        now: Instant,
+        red_for_events: bool,
+    ) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
+        let mut settings = SettingEngineBuilder::new().with_answering_dtls_role(role);
+        if red_for_events {
+            media_engine.register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: RTCRtpCodec {
+                        mime_type: MIME_TYPE_RED.to_owned(),
+                        clock_rate: 48000,
+                        channels: 0,
+                        sdp_fmtp_line: format!(
+                            "{TELEPHONE_EVENT_PT}/{TELEPHONE_EVENT_PT}/{TELEPHONE_EVENT_PT}"
+                        ),
+                        rtcp_feedback: vec![],
+                    },
+                    payload_type: EVENT_RED_PT,
+                },
+                RtpCodecKind::Audio,
+            )?;
+            settings = settings.with_audio_redundancy(AudioRedundancy::Always);
+        }
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
             .with_media_engine(media_engine)
-            .with_setting_engine(
-                SettingEngineBuilder::new()
-                    .with_answering_dtls_role(role)
-                    .build(),
-            )
+            .with_setting_engine(settings.build())
             .build(now)?;
         Ok(Self {
             pc,
@@ -132,6 +167,9 @@ struct Call {
     callee: Peer,
     now: Instant,
     sender: RTCRtpSenderId,
+    /// The headers of the RTP packets the caller put on the wire (SRTP leaves the header in
+    /// the clear, RFC 3711 section 3.1).
+    wire: Vec<rtci::rtp::header::Header>,
 }
 
 impl Call {
@@ -142,16 +180,28 @@ impl Call {
 
     /// As [`Self::connected`], the callee's answer passed through `edit` first.
     fn connected_with(port: u16, edit: impl Fn(String) -> String) -> Result<Self> {
+        Self::connected_built(port, edit, false)
+    }
+
+    /// As [`Self::connected_with`], both peers built with `red_for_events`
+    /// ([`Peer::built`]).
+    fn connected_built(
+        port: u16,
+        edit: impl Fn(String) -> String,
+        red_for_events: bool,
+    ) -> Result<Self> {
         let now = Instant::now();
-        let mut caller = Peer::new(
+        let mut caller = Peer::built(
             format!("127.0.0.1:{port}").parse()?,
             RTCDtlsRole::Client,
             now,
+            red_for_events,
         )?;
-        let callee = Peer::new(
+        let callee = Peer::built(
             format!("127.0.0.1:{}", port + 1).parse()?,
             RTCDtlsRole::Server,
             now,
+            red_for_events,
         )?;
         let track = MediaStreamTrack::new(
             "stream".to_owned(),
@@ -178,6 +228,7 @@ impl Call {
             callee,
             now,
             sender,
+            wire: Vec::new(),
         };
         assert!(
             !call.can_insert(),
@@ -257,6 +308,16 @@ impl Call {
     fn step(&mut self) -> Result<()> {
         let now = self.now;
         let written = self.caller.turn(now)?;
+        for datagram in &written {
+            let data = &datagram.message;
+            if data.len() >= 12
+                && data[0] >> 6 == 2
+                && !(192..=223).contains(&data[1])
+                && let Ok(header) = rtci::rtp::header::Header::unmarshal(&mut &data[..])
+            {
+                self.wire.push(header);
+            }
+        }
         self.callee.deliver(self.caller.addr, written, now);
         let written = self.callee.turn(now)?;
         self.caller.deliver(self.callee.addr, written, now);
@@ -729,5 +790,109 @@ fn all_sixteen_dtmf_events_are_generated_and_consumed() -> Result<()> {
     assert_eq!(codes, (0u8..=15).collect::<Vec<_>>(), "the event codes");
     let consumed: String = events_consumed(&call).into_iter().map(|(c, _)| c).collect();
     assert_eq!(consumed, tones);
+    Ok(())
+}
+
+/// RFC 4733 section 2.5.1.4: "Within a session negotiated to allow such usage, packets
+/// containing the RFC 2198 payload SHOULD NOT be sent except when both primary and
+/// retransmitted reports are to be included. All other packets of the session SHOULD contain
+/// only the simple, non-redundant telephone-event payload." Both peers negotiate a RED format
+/// of telephone events (`red` over payload type 112) besides Opus RED, and the caller sends
+/// RED whenever it is negotiated: its Opus packets leave in RED (payload type 63), and every
+/// event packet of two tones, the final reports' retransmissions included, leaves as plain
+/// telephone-event payload (payload type 112) on the stream: the DTMF sender never combines
+/// reports in RED, so no RED packet carries an event, initial, interim or final. The callee
+/// receives the same number of event packets as went out plain.
+#[test]
+fn event_packets_leave_plain_in_a_session_that_negotiated_red_for_events() -> Result<()> {
+    let mut call = Call::connected_built(53190, |sdp| sdp, true)?;
+    let answer = call
+        .caller
+        .pc
+        .remote_description()
+        .expect("the answer was applied")
+        .sdp
+        .clone();
+    let event_red = format!(
+        "a=fmtp:{EVENT_RED_PT} {TELEPHONE_EVENT_PT}/{TELEPHONE_EVENT_PT}/{TELEPHONE_EVENT_PT}"
+    );
+    assert!(
+        answer.contains(&event_red),
+        "the session negotiated RED for events: {answer}"
+    );
+    assert!(
+        answer.contains(&format!("a=fmtp:{OPUS_RED_PT} 111/111")),
+        "and Opus RED: {answer}"
+    );
+
+    call.write_audio(1000, 96_000)?;
+    call.write_audio(1001, 96_960)?;
+    call.insert(
+        "47",
+        Some(Duration::from_millis(100)),
+        Some(Duration::from_millis(70)),
+    )?;
+    call.run_until(Duration::from_secs(2), |c| {
+        c.caller.tone_changes().iter().any(|(_, t)| t.is_empty())
+    })?;
+    call.run_until(Duration::from_millis(300), |_| false)?;
+
+    let stream: Vec<u8> = call
+        .wire
+        .iter()
+        .filter(|h| h.ssrc == AUDIO_SSRC)
+        .map(|h| h.payload_type)
+        .collect();
+    assert!(
+        stream.contains(&OPUS_RED_PT),
+        "RED is sent: the Opus packets leave in it: {stream:?}"
+    );
+    assert!(
+        !stream.contains(&EVENT_RED_PT),
+        "no packet in the RED format of events: {stream:?}"
+    );
+    assert!(
+        stream
+            .iter()
+            .all(|pt| [OPUS_RED_PT, TELEPHONE_EVENT_PT].contains(pt)),
+        "Opus in RED, events plain: {stream:?}"
+    );
+    let plain_events = stream
+        .iter()
+        .filter(|pt| **pt == TELEPHONE_EVENT_PT)
+        .count();
+    // What the callee read in the telephone-event format (its RED interceptor takes received
+    // RED apart, so the Opus packets read as Opus).
+    let received: Vec<(rtci::rtp::Packet, TelephoneEvent)> = call
+        .callee
+        .rtp
+        .iter()
+        .filter(|(_, p)| p.header.payload_type == TELEPHONE_EVENT_PT)
+        .map(|(_, p)| {
+            let mut payload = p.payload.clone();
+            let report = TelephoneEvent::unmarshal(&mut payload).expect("an event report");
+            (p.clone(), report)
+        })
+        .collect();
+    assert!(
+        received.len() >= 2 * 3 + 2,
+        "two tones, each a first packet, updates and its final report three times: {}",
+        received.len()
+    );
+    assert!(
+        received.iter().all(|(p, _)| p.header.ssrc == AUDIO_SSRC),
+        "in the audio stream"
+    );
+    assert!(
+        plain_events >= 2 * 3 + 2,
+        "the event packets on the wire are plain telephone-event: {stream:?}"
+    );
+    assert_eq!(
+        plain_events,
+        received.len(),
+        "every event packet went out as plain telephone-event payload"
+    );
+    let finals = received.iter().filter(|(_, r)| r.end).count();
+    assert_eq!(finals, 2 * 3, "the final reports, retransmissions included");
     Ok(())
 }
