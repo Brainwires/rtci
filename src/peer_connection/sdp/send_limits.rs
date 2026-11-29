@@ -129,4 +129,39 @@ mod tests {
         assert_eq!(h264.max_pps, Some(40_500 * 256));
         assert_eq!(h264.max_fps, Some(30), "H.264 states no frame rate");
     }
+
+    /// RFC 7798 section 7.1 (RFC 7798 section 7.2.2: "A receiver SHOULD understand all media
+    /// type parameters"): an H.265 receiver's `max-lps`, `max-lsr`, `max-br` and `max-fps` are
+    /// limits its peer sends under, each in its own unit, the smaller of each pair.
+    #[test]
+    fn an_h265_receivers_limits_are_send_limits_in_their_units() {
+        let hevc = crate::peer_connection::configuration::media_engine::MIME_TYPE_HEVC;
+        let rid = RTCRtpRidRestrictions {
+            max_fps: Some(60),
+            max_fs: Some(1_000_000),
+            ..Default::default()
+        };
+        let limits = combined_send_restrictions(
+            &rid,
+            hevc,
+            "level-id=93;profile-id=1;max-lps=2228224;max-lsr=133693440;max-br=20000;max-fps=2997",
+            None,
+        );
+        // 2997 pictures per 100 s: 29 whole frames per second.
+        assert_eq!(limits.max_fps, Some(29));
+        assert_eq!(limits.max_fs, Some(1_000_000), "the rid's is the tighter");
+        assert_eq!(limits.max_pps, Some(133_693_440));
+        // 20000 units of CpbBrNalFactor (1100 bits per second).
+        assert_eq!(limits.max_br, Some(22_000_000));
+
+        let unrestricted = combined_send_restrictions(
+            &RTCRtpRidRestrictions::default(),
+            hevc,
+            "level-id=93;profile-id=1;max-lps=2228224",
+            Some(1_000_000),
+        );
+        assert_eq!(unrestricted.max_fs, Some(2_228_224));
+        assert_eq!(unrestricted.max_br, Some(1_000_000), "b=TIAS");
+        assert_eq!(unrestricted.max_fps, None, "no max-fps stated");
+    }
 }

@@ -375,3 +375,249 @@ fn an_h265_answer_to_a_reordering_stream_states_the_depacketization_buffer() -> 
     assert!(!offer.sdp.contains("depack-buf-cap"), "{}", offer.sdp);
     Ok(())
 }
+
+/// A peer whose only video format is `mime_type` with `fmtp` (payload type 102), with one
+/// video transceiver of `direction` (none for `None`: an answerer whose transceiver the offer
+/// creates).
+fn peer_with(
+    mime_type: &str,
+    fmtp: &str,
+    direction: Option<rtci::rtp_transceiver::RTCRtpTransceiverDirection>,
+) -> Result<RTCPeerConnection, Box<dyn std::error::Error>> {
+    use rtci::peer_connection::RTCPeerConnectionBuilder;
+    use rtci::peer_connection::configuration::media_engine::MediaEngine;
+    use rtci::rtp_transceiver::RTCRtpTransceiverInit;
+    use rtci::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_codec(
+        RTCRtpCodecParameters {
+            rtp_codec: RTCRtpCodec {
+                mime_type: mime_type.to_owned(),
+                clock_rate: 90000,
+                channels: 0,
+                sdp_fmtp_line: fmtp.to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: 102,
+        },
+        RtpCodecKind::Video,
+    )?;
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_media_engine(media_engine)
+        .build(Instant::now())?;
+    if let Some(direction) = direction {
+        pc.add_transceiver_from_kind(
+            RtpCodecKind::Video,
+            Some(RTCRtpTransceiverInit::with_direction(direction)),
+        )?;
+    }
+    Ok(pc)
+}
+
+/// The fmtp parameters of payload type 102 in the offer of a peer whose format is
+/// `mime_type` with `line` and whose transceiver is `direction`.
+fn offered_parameters(
+    mime_type: &str,
+    line: &str,
+    direction: rtci::rtp_transceiver::RTCRtpTransceiverDirection,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut pc = peer_with(mime_type, line, Some(direction))?;
+    let offer = pc.create_offer(None)?;
+    Ok(fmtp(&offer.sdp, "102"))
+}
+
+fn sorted(parameters: &[&str]) -> Vec<String> {
+    let mut parameters: Vec<String> = parameters.iter().map(|p| (*p).to_owned()).collect();
+    parameters.sort();
+    parameters
+}
+
+/// RFC 6184 section 8.2.2: the receiver capability parameters "MUST NOT be present when the
+/// direction attribute is "sendonly""; RFC 7798 section 7.2.2 says the same of `max-lsr` ..
+/// `max-fps`, and its Table 1 marks every receiver capability "-" (not usable) for sendonly
+/// ("A receiver SHOULD understand all media type parameters": which ones declare what the
+/// endpoint receives). A sendonly offer and a sendonly answer leave them out; a sendrecv offer
+/// of the same format states them.
+#[test]
+fn a_sendonly_description_states_no_receiver_capability() -> TestResult {
+    use rtci::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_HEVC};
+    use rtci::rtp_transceiver::RTCRtpTransceiverDirection::{Sendonly, Sendrecv};
+    let h264 = "packetization-mode=1;profile-level-id=42e01f;max-fs=8160;max-mbps=245760;\
+                max-br=20000;max-smbps=245760;sar-understood=16;in-band-parameter-sets=1";
+    let h265 = "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST;max-lsr=133693440;\
+                max-fps=3000;max-recv-level-id=120;depack-buf-cap=1000;include-dph=01";
+
+    // The parameters reach a description that receives: the format carries them.
+    let sendrecv = offered_parameters(MIME_TYPE_H264, h264, Sendrecv)?;
+    assert!(sendrecv.contains(&"max-fs=8160".to_owned()), "{sendrecv:?}");
+    let sendrecv = offered_parameters(MIME_TYPE_HEVC, h265, Sendrecv)?;
+    assert!(
+        sendrecv.contains(&"max-lsr=133693440".to_owned()),
+        "{sendrecv:?}"
+    );
+
+    assert_eq!(
+        offered_parameters(MIME_TYPE_H264, h264, Sendonly)?,
+        sorted(&["packetization-mode=1", "profile-level-id=42e01f"])
+    );
+    assert_eq!(
+        offered_parameters(MIME_TYPE_HEVC, h265, Sendonly)?,
+        sorted(&["level-id=93", "profile-id=1", "tier-flag=0", "tx-mode=SRST"])
+    );
+
+    // A sendonly answer: to a recvonly offer, from the transceiver it creates, allowed to send.
+    let mut pc = peer_with(MIME_TYPE_H264, h264, None)?;
+    let offer = crlf(&format!(
+        "{SESSION}a=group:BUNDLE 0
+m=video 9 UDP/TLS/RTP/SAVPF 100
+{TRANSPORT}a=mid:0
+a=recvonly
+a=rtpmap:100 H264/90000
+a=fmtp:100 packetization-mode=1;profile-level-id=42e01f;max-fs=3600
+"
+    ));
+    pc.set_remote_description(Instant::now(), RTCSessionDescription::offer(offer)?)?;
+    let id = pc.get_transceivers().next().expect("a transceiver");
+    pc.rtp_transceiver(id)
+        .expect("transceiver")
+        .set_direction(Sendrecv)?;
+    let answer = pc.create_answer(None)?;
+    assert!(answer.sdp.contains("a=sendonly"), "{}", answer.sdp);
+    assert_eq!(
+        fmtp(&answer.sdp, "100"),
+        sorted(&["packetization-mode=1", "profile-level-id=42e01f"]),
+        "{}",
+        answer.sdp
+    );
+    Ok(())
+}
+
+/// RFC 6184 section 8.2.2 Table 6 and RFC 7798 section 7.2.2 Table 1: the properties of the
+/// stream an endpoint sends (`sprop-*`: decoding order, buffering, parameter sets) are "-"
+/// (not usable) in a recvonly description: it sends no stream. A recvonly offer leaves them
+/// out and keeps the receiver capabilities (`deint-buf-cap`, `depack-buf-cap`) and H.265's
+/// `sprop-segmentation-id`, which Table 1 marks P in every direction; a sendrecv offer states
+/// them.
+#[test]
+fn a_recvonly_description_states_no_property_of_a_sent_stream() -> TestResult {
+    use rtci::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_HEVC};
+    use rtci::rtp_transceiver::RTCRtpTransceiverDirection::{Recvonly, Sendrecv};
+    let h264 = "packetization-mode=2;profile-level-id=42e01f;deint-buf-cap=128000;\
+                sprop-interleaving-depth=4;sprop-deint-buf-req=64000;sprop-init-buf-time=9000;\
+                sprop-max-don-diff=10;sprop-level-parameter-sets=Z0IACpZTBYmI";
+    let h265 = "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST;depack-buf-cap=1000;\
+                sprop-max-don-diff=2;sprop-depack-buf-nalus=4;sprop-depack-buf-bytes=40000;\
+                sprop-vps=QAEMAf//;sprop-sub-layer-id=1;sprop-segmentation-id=0";
+
+    let sendrecv = offered_parameters(MIME_TYPE_H264, h264, Sendrecv)?;
+    assert!(
+        sendrecv.contains(&"sprop-interleaving-depth=4".to_owned()),
+        "{sendrecv:?}"
+    );
+    let sendrecv = offered_parameters(MIME_TYPE_HEVC, h265, Sendrecv)?;
+    assert!(
+        sendrecv.contains(&"sprop-vps=QAEMAf//".to_owned()),
+        "{sendrecv:?}"
+    );
+
+    assert_eq!(
+        offered_parameters(MIME_TYPE_H264, h264, Recvonly)?,
+        sorted(&[
+            "deint-buf-cap=128000",
+            "packetization-mode=2",
+            "profile-level-id=42e01f"
+        ])
+    );
+    assert_eq!(
+        offered_parameters(MIME_TYPE_HEVC, h265, Recvonly)?,
+        sorted(&[
+            "depack-buf-cap=1000",
+            "level-id=93",
+            "profile-id=1",
+            "sprop-segmentation-id=0",
+            "tier-flag=0",
+            "tx-mode=SRST"
+        ])
+    );
+    Ok(())
+}
+
+/// RFC 7798 section 7.2.2 Table 1: `recv-sub-layer-id`, the operation point an answer
+/// selects, is "X: MUST NOT be present" in an offer. A format the application registered with
+/// one is offered without it; the answer, where Table 1 allows it, keeps it.
+#[test]
+fn recv_sub_layer_id_is_never_offered() -> TestResult {
+    use rtci::peer_connection::configuration::media_engine::MIME_TYPE_HEVC;
+    use rtci::rtp_transceiver::RTCRtpTransceiverDirection::Sendrecv;
+    let h265 = "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST;recv-sub-layer-id=1";
+    assert_eq!(
+        offered_parameters(MIME_TYPE_HEVC, h265, Sendrecv)?,
+        sorted(&["level-id=93", "profile-id=1", "tier-flag=0", "tx-mode=SRST"])
+    );
+
+    let mut pc = peer_with(MIME_TYPE_HEVC, h265, None)?;
+    let sdp = answer(
+        &mut pc,
+        offer(
+            "video",
+            "110",
+            "a=rtpmap:110 H265/90000\n\
+             a=fmtp:110 level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST;sprop-sub-layer-id=2\n",
+        ),
+    )?;
+    assert!(
+        fmtp(&sdp, "110").contains(&"recv-sub-layer-id=1".to_owned()),
+        "{sdp}"
+    );
+    Ok(())
+}
+
+/// RFC 6184 section 8.2.2 and RFC 7798 section 7.2.2 ("A receiver SHOULD understand all media
+/// type parameters"): the offerer's receiver capabilities and the properties of the stream it
+/// sends are the offerer's, so neither the answer nor this endpoint's next offer (where "a
+/// second offer is required ... to provide the stream property parameters that the media
+/// sender will use") states them as its own.
+#[test]
+fn neither_the_answer_nor_a_later_offer_states_the_peers_h26x_parameters() -> TestResult {
+    let mut pc = default_peer()?;
+    let sdp = answer(
+        &mut pc,
+        offer(
+            "video",
+            "100 110",
+            "a=rtpmap:100 H264/90000\n\
+             a=fmtp:100 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;\
+             max-fs=9999;max-mbps=99999;max-rcmd-nalu-size=1400;sprop-parameter-sets=Z0IACpZTBYmI\n\
+             a=rtpmap:110 H265/90000\n\
+             a=fmtp:110 level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST;max-lsr=99999999;\
+             max-fps=2400;sprop-vps=QAEMAf//;sprop-sps=QgEB\n",
+        ),
+    )?;
+    let later = pc.create_offer(None)?.sdp;
+    for description in [&sdp, &later] {
+        assert!(
+            description.contains("profile-level-id=42e01f"),
+            "H.264 described: {description}"
+        );
+        assert!(
+            description.contains("H265/90000"),
+            "H.265 described: {description}"
+        );
+        for peer_parameter in [
+            "max-fs=9999",
+            "max-mbps",
+            "max-rcmd-nalu-size",
+            "sprop-parameter-sets",
+            "max-lsr",
+            "max-fps",
+            "sprop-vps",
+            "sprop-sps",
+        ] {
+            assert!(
+                !description.contains(peer_parameter),
+                "{peer_parameter} is the peer's: {description}"
+            );
+        }
+    }
+    Ok(())
+}
