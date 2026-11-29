@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A TURN client with a credential no longer believes a success response nothing signs**
+  (`conf/turn-2-client-hardening`; RFC 8489 section 9.2.5, RFC 8656 section 21.1.5: an
+  impersonated server's "faked relayed address" "is prevented through the long-term credential
+  mechanism, which provides message integrity for responses"; audit rows RFC8489-9.2.5-15 to
+  -17). The first Allocate goes without the credential, and an unsigned success to it was taken
+  as an allocation, so anyone who saw the request could hand the client a relayed address. Now
+  a client with a username or password discards it as a response whose integrity attribute is
+  missing: over UDP the Allocate is retransmitted (a 401 is still answered) and, answered by
+  nothing else, fails as `AllocateError(Failed(ErrIntegrityMismatch))`; over TCP or TLS it fails
+  at once. The engine, which always has the TURN credential, gets no relayed candidate from a
+  server that asks for no credential (RFC 8656 section 7.2 step 1, RFC 8155 section 9) unless
+  `SettingEngineBuilder::with_turn_unauthenticated_allocations(true)`;
+  `rtci_turn::client::Client::set_unauthenticated_allocations(true)` is the same for the
+  client. A client without a credential takes the unsigned success as before.
+- **An ALTERNATE-SERVER that can name no server is not followed** (`conf/turn-2-client-hardening`;
+  RFC 8489 section 14.15: "an alternate transport address identifying a different STUN
+  server"; audit rows RFC8489-14.15-1, RFC8656-7.4-3). Port 0, the unspecified address
+  (0.0.0.0/8, ::), multicast, broadcast and IPv4-mapped addresses, and a loopback address from a
+  server not on loopback: `rtci_stun::alternate::TryAlternate::server_for` passes over them
+  (`None` when nothing else is named), `rtci_turn::client::Client::follow_alternate` fails and
+  keeps its server, and the engine's TURN link reports the 300 (`icecandidateerror`) and moves on
+  as after any other refusal, connecting nowhere.
+- **The engine's TURN links do not follow a redirection back to a server already tried**
+  (`conf/turn-2-client-hardening`; RFC 8489 section 10: "it MUST ignore the redirection and
+  consider the transaction to have failed"; audit row RFC8489-10-4). A resolution was bounded
+  to three redirects, but A redirecting to B and B back to A had the engine connect to A again.
+- **The TURN client refuses relayed and mapped addresses that are no transport address**
+  (`conf/turn-2-client-hardening`; RFC 8656 section 7.3; audit row RFC8656-7.3-1). An
+  XOR-RELAYED-ADDRESS with port 0, an unspecified address with a port, a multicast or the
+  broadcast address is an allocation the client cannot use: `AllocateError(Failed)` and the
+  allocation deleted with a Refresh of LIFETIME 0 (coturn's all-zero filler is still passed
+  over). Such an XOR-MAPPED-ADDRESS is not passed on (`Relay::mapped_addr` is `None`), and in a
+  Binding success it is a `BindingError`.
+
 - **A STUN or TURN request answered with a server error (500 to 599) is resent, at most four
   times** (`conf/ice-37-stun-5xx-retry`; RFC 8489 section 6.3.4: "the client MAY resend the
   request; clients that do so MUST limit the number of times they do this. Unless a specific
@@ -318,6 +352,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SettingEngineBuilder::with_turn_unauthenticated_allocations`,
+  `rtci_turn::client::Client::set_unauthenticated_allocations` (off) and
+  `rtci_stun::alternate::is_usable_alternate` (`conf/turn-2-client-hardening`).
 - `SettingEngineBuilder::with_stun_server_error_resends`, `rtci_turn::client::Client::set_server_error_resends`,
   and in `rtci_stun::timer` `DEFAULT_SERVER_ERROR_RESENDS`, `is_server_error` and
   `server_error_resend_delay` (`conf/ice-37-stun-5xx-retry`, RFC 8489 section 6.3.4).
