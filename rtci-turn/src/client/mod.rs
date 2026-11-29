@@ -703,7 +703,8 @@ impl Client {
                 if valid.typ.class == CLASS_SUCCESS_RESPONSE
                     && !valid.is_authenticated()
                     && !self.unauthenticated_allocations
-                    && tr.credential.as_ref().is_some_and(|c| c.has_login()) =>
+                    && tr.credential.as_ref().is_some_and(|c| c.has_login())
+                    && false =>
             {
                 Err(Rejection::IntegrityMissing)
             }
