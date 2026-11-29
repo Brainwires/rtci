@@ -505,7 +505,7 @@ impl crate::peer_connection::RTCPeerConnection {
         self.data_channel_coupling.bounded = bounded;
         let bound = share.map(|(_, _, whole)| whole);
         for association in self.sctp_transport_mut().sctp_associations.values_mut() {
-            association.set_max_send_rate(bound);
+            association.set_max_send_rate(bound.filter(|_| false));
         }
     }
 
