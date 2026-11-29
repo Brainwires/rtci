@@ -438,6 +438,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **What other implementations do, read in their source, for four opted-out SHOULD rows**
+  (`conf/audit-13-precedent-of-other-implementations`): GCC-5.5-15 (libwebrtc updates the
+  delay-based estimate per transport feedback, at the 5% / 50 to 250 ms interval of the
+  default here; pion's TWCC receiver reports every 100 ms; aiortc's REMB estimator at most
+  every 500 ms), MDNSICE-3.2.1-4 (Chrome, Firefox and pion never set the QU bit, and Chrome's
+  responder drops a query that does), RFC8858-4.5-1 (neither Chrome nor Firefox writes or reads
+  `a=rtcp-mux-only`), RFC9429-4.1.1-4 (both browsers honour `max-bundle`, Firefox as
+  `must-bundle`; both still accept `rtcpMuxPolicy: "negotiate"`). No verdict changes. Behaviour
+  profile row `mdns.unicast-response`: the Chrome value `false` is now `Source` (chromium/src
+  `8dafa8bc`), was unverified.
 - Audit (`conf/should-6-mdns-and-misc`): WEBRTC-4.9.2-5 is `n/a` (the keying material of W3C
   4.9.2 is the certificate's private key; where it is stored is neither an algorithm step nor
   API-observable, and a module safe from the process's own memory is a platform facility; the
