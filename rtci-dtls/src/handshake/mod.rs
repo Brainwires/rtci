@@ -343,9 +343,8 @@ impl Handshake {
                 return Err(Error::ErrNotImplemented);
             }
         };
-        if !rest.is_empty() {
-            return Err(Error::ErrInvalidPacketLength);
-        }
+        // MUTATION (dtls-38-3): bytes the fields leave over are not checked.
+        let _ = rest;
 
         Ok(Handshake {
             handshake_header,

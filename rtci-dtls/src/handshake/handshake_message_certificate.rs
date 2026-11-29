@@ -69,10 +69,6 @@ impl HandshakeMessageCertificate {
         while offset < payload_size {
             let certificate_len = reader.read_u24::<BigEndian>()? as usize;
             offset += HANDSHAKE_MESSAGE_CERTIFICATE_LENGTH_FIELD_SIZE;
-            // RFC 5246 7.4.2: ASN.1Cert<1..2^24-1>, every entry inside certificate_list.
-            if certificate_len == 0 || offset + certificate_len > payload_size {
-                return Err(Error::ErrInvalidPacketLength);
-            }
 
             let mut buf = vec![0; certificate_len];
             reader.read_exact(&mut buf)?;
