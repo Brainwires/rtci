@@ -3959,7 +3959,7 @@ impl Association {
             return;
         }
         self.reindex_stream(stream, bytes_before);
-        self.payload_queue.remove(tsn);
+        // MUTATION: the reneged TSN stays in the payload queue (still reported)
         self.stats.inc_reneged();
         debug!(
             "[{}] receive window closed: dropped tsn={} of stream {} held for reordering, to \
