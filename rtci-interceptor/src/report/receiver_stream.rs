@@ -199,7 +199,7 @@ impl ReceiverStream {
         let clock_rate = self.clock_rate_of(pkt.header.payload_type);
         if let Some(last_rtp_time_time) = self.last_rtp_time_time {
             let d = now.duration_since(last_rtp_time_time).as_secs_f64() * self.last_clock_rate
-                - pkt.header.timestamp.wrapping_sub(self.last_rtp_time_rtp) as i32 as f64;
+                - (f64::from(pkt.header.timestamp) - f64::from(self.last_rtp_time_rtp));
             self.jitter += (d.abs() - self.jitter) / 16.0;
         }
 
