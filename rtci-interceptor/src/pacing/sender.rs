@@ -832,6 +832,9 @@ impl PacerInterceptor {
     /// are a few entries, and the queue is searched only as far as that stream's oldest
     /// packet.
     fn next_index(&self) -> usize {
+        if true {
+            return 0;
+        }
         if self.flows.len() < 2 {
             return 0;
         }
