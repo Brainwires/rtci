@@ -824,6 +824,14 @@ impl Association {
         let mut sis_to_reset = vec![];
 
         if sna32lte(p.sender_last_tsn, self.peer_last_tsn) {
+            // The reset numbers the streams from 0 again: what a FORWARD TSN skipped on one
+            // this side never created is void.
+            if every_stream {
+                self.skipped_on_absent_streams.clear();
+            } else {
+                self.skipped_on_absent_streams
+                    .retain(|(id, _), _| !p.stream_identifiers.contains(id));
+            }
             debug!(
                 "[{}] resetStream(): senderLastTSN={} <= peer_last_tsn={}",
                 self.side, p.sender_last_tsn, self.peer_last_tsn
@@ -1203,6 +1211,7 @@ impl Association {
     /// RFC 6525 5.2.4 G5, 5.2.7 H5: the next expected and the outgoing Stream Sequence
     /// Numbers of every stream are 0. The ordered messages still queued are numbered again.
     fn reset_all_sequence_numbers(&mut self) {
+        self.skipped_on_absent_streams.clear();
         let ids: Vec<StreamId> = self.streams.keys().copied().collect();
         for id in &ids {
             if let Some(s) = self.streams.get_mut(id) {

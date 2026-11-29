@@ -572,6 +572,12 @@ pub struct Association {
     /// ignores the per-stream list for them (it advances by `new_cumulative_tsn`
     /// alone), so reporting them was pure waste.
     fwd_tsn_stream_map: FxHashMap<u16, u16>,
+    /// What a FORWARD TSN or I-FORWARD-TSN skipped on a stream this side holds no state for
+    /// yet: the last Stream Sequence Number (or Message Identifier, keyed by its ordered or
+    /// unordered kind) the peer will not complete (RFC 3758 3.6, RFC 8260 2.3.1). The stream
+    /// starts after it when it is created. Only streams within the negotiated inbound count
+    /// are kept, so a peer can make this hold at most two entries per stream it may use.
+    skipped_on_absent_streams: FxHashMap<(u16, bool), u32>,
 
     pub(crate) rto_mgr: RtoManager,
     timers: TimerTable,
@@ -791,6 +797,7 @@ impl Default for Association {
             use_interleaving: false,
             i_fwd_tsn_stream_map: FxHashMap::default(),
             fwd_tsn_stream_map: FxHashMap::default(),
+            skipped_on_absent_streams: FxHashMap::default(),
 
             rto_mgr: RtoManager::default(),
             timers: TimerTable::default().with_t1_following_rto(true),
@@ -4445,6 +4452,16 @@ impl Association {
                     }));
                 }
                 self.reindex_stream(forwarded.identifier, bytes_before);
+            } else {
+                // RFC 3758 3.6: the receiver "MUST ... mark the stream sequence number(s) as
+                // received" for the streams the chunk lists, also one whose first message was
+                // abandoned before any of it arrived. Forgotten, the next message on it waited
+                // for the skipped one for good.
+                self.remember_skipped_on_absent_stream(
+                    forwarded.identifier,
+                    false,
+                    u32::from(forwarded.sequence),
+                );
             }
         }
 
@@ -5153,6 +5170,20 @@ impl Association {
         self.next_stream_generation = self.next_stream_generation.wrapping_add(1);
         self.closed_stream_bytes_dequeued.remove(&stream_identifier);
         s.reassembly_queue.interleaved = self.use_interleaving;
+        // A FORWARD TSN / I-FORWARD-TSN skipped messages of this stream before it existed:
+        // it starts after them.
+        for unordered in [false, true] {
+            if let Some(sequence) = self
+                .skipped_on_absent_streams
+                .remove(&(stream_identifier, unordered))
+            {
+                if self.use_interleaving {
+                    s.reassembly_queue.forward_mid(unordered, sequence);
+                } else {
+                    s.reassembly_queue.forward_tsn_for_ordered(sequence as u16);
+                }
+            }
+        }
         self.pending_queue.forget_weight(stream_identifier);
 
         if accept {
@@ -5172,6 +5203,35 @@ impl Association {
             stream_identifier,
             association: self,
         })
+    }
+
+    /// Keeps what a FORWARD TSN (`sequence` an SSN) or I-FORWARD-TSN (a MID) skipped on
+    /// stream `id`, which has no state here yet, for when the stream is created. A stream
+    /// beyond the negotiated inbound count carries nothing (its DATA is discarded) and is
+    /// not kept.
+    pub(crate) fn remember_skipped_on_absent_stream(
+        &mut self,
+        id: StreamId,
+        unordered: bool,
+        sequence: u32,
+    ) {
+        if id >= self.my_max_num_inbound_streams {
+            return;
+        }
+        let interleaved = self.use_interleaving;
+        self.skipped_on_absent_streams
+            .entry((id, unordered))
+            .and_modify(|kept| {
+                let later = if interleaved {
+                    sna32lt(*kept, sequence)
+                } else {
+                    sna16lt(*kept as u16, sequence as u16)
+                };
+                if later {
+                    *kept = sequence;
+                }
+            })
+            .or_insert(sequence);
     }
 
     /// get_or_create_stream gets or creates a stream. The caller should hold the lock.
