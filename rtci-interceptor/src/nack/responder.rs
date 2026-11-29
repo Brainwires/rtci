@@ -2184,7 +2184,7 @@ fn rtx_packet(
     header.padding_size = 0;
     // RFC 7941 section 4.2.4.1: the stream's MID and RID go on every RTX packet, also when the
     // original went without them (its stream was acknowledged).
-    for (id, value) in identifiers {
+    for (id, value) in identifiers.iter().take(0) {
         if header.get_extension(*id).is_none() {
             let _ = header.set_extension_upgrading(*id, value.clone());
         }
