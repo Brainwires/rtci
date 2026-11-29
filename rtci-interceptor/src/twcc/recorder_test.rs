@@ -36,6 +36,20 @@ fn statuses(feedback: &TransportLayerCc) -> Vec<(u16, bool)> {
         .collect()
 }
 
+/// A message based at sequence number 0 and time 0 holding `count` packets, each 70 ms after
+/// the one before (a large delta each: two octets).
+fn filled(count: u16) -> Feedback {
+    let mut feedback = Feedback::new(1, 2, 0);
+    feedback.set_base(0, 0);
+    for sequence_number in 0..count {
+        assert!(
+            feedback.add_received(sequence_number, i64::from(sequence_number) * 70_000),
+            "packet {sequence_number} of {count} fits"
+        );
+    }
+    feedback
+}
+
 /// libwebrtc `TransportFeedbackMaxRle`, `TransportFeedbackMinRle`: one packet received, a run
 /// not received, one received. The not-received symbols take a one-bit vector (one received and
 /// 13 not received), then one run-length chunk: 8191 at most (13 bits,
@@ -235,6 +249,51 @@ fn the_largest_deltas_fit_and_one_tick_more_does_not() {
         assert_eq!(1, feedback.sequence_number_count, "{ticks} ticks");
         assert_eq!(vec![(0, true)], statuses(&wire(&feedback.get_rtcp())));
     }
+}
+
+/// libwebrtc `TransportFeedbackRespectsMaxSize`: a message too full for the next packet ends
+/// with its last received packet. The not-received run before the refused packet is not left
+/// behind in it, and the message stays within `MAX_FEEDBACK_OCTETS` whatever the gap.
+#[test]
+fn a_full_message_ends_with_its_last_received_packet() {
+    // How many 70 ms packets fit.
+    let mut probe = Feedback::new(1, 2, 0);
+    probe.set_base(0, 0);
+    let mut fit = 0u16;
+    while probe.add_received(fit, i64::from(fit) * 70_000) {
+        fit += 1;
+    }
+    assert!(fit > 400, "{fit} packets fit");
+
+    let mut refused = 0;
+    for count in fit - 12..fit {
+        let mut feedback = filled(count);
+        let last = i64::from(count - 1) * 70_000;
+        // 20000 not received, then one 1 ms after the last.
+        let accepted = feedback.add_received(count + 20_000, last + 1_000);
+        if accepted {
+            assert_eq!(count + 20_001, feedback.sequence_number_count);
+        } else {
+            refused += 1;
+            assert_eq!(
+                count, feedback.sequence_number_count,
+                "a refused packet adds no status, not even the run before it"
+            );
+        }
+        let built = feedback.get_rtcp();
+        assert!(
+            built.marshal_size() <= MAX_FEEDBACK_OCTETS,
+            "{count} packets and a gap: {} octets",
+            built.marshal_size()
+        );
+        let statuses = statuses(&wire(&built));
+        assert_eq!(
+            Some(true),
+            statuses.last().map(|(_, arrived)| *arrived),
+            "{count} packets: the message ends with a received packet"
+        );
+    }
+    assert!(refused > 0, "the gap was refused at least once");
 }
 
 /// libwebrtc `TransportFeedbackOneBitVectorWrapReceived` / `...WrapMissing`: one message runs
