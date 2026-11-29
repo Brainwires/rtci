@@ -18,6 +18,8 @@ const SALT: &str = "517569642070726f2071756f";
 /// "Gallia est omnis divisa in partes tres", sequence number 0xf17b, SSRC 0x5501a0b2.
 const RTP_PLAIN: &str = "8040f17b 8041f8d3 5501a0b2 47616c6c 69612065 7374206f 6d6e6973
                          20646976 69736120 696e2070 61727465 73207472 6573";
+/// The base RTCP packet of section 17 as its verified erratum 7858 corrects it (length 0x0d,
+/// `NTP2`, `e930`): the packet every example of the section was computed from.
 const RTCP_PLAIN: &str = "81c8000d 4d617273 4e545031 4e545032 52545020 0000042a 0000e930
                           4c756e61 deadbeef deadbeef deadbeef deadbeef deadbeef";
 const RTCP_SSRC_MARS: u32 = 0x4d61_7273;
