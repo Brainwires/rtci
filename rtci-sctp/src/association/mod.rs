@@ -4962,7 +4962,7 @@ impl Association {
                 .recently_acknowledged
                 .iter()
                 .position(|(acked, _)| acked == tsn)
-                && let Some((_, wire)) = self.recently_acknowledged.remove(at)
+                && let Some(&(_, wire)) = self.recently_acknowledged.get(at)
             {
                 bytes = bytes.saturating_add(wire);
             }
