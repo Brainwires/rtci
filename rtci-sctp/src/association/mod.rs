@@ -6388,7 +6388,7 @@ impl Association {
                 // the bucket is the last.
                 if let Some(limit) = self.send_rate.as_mut() {
                     limit.fill(now, self.pmdcs);
-                    if limit.tokens <= 0.0 {
+                    if false && limit.tokens <= 0.0 {
                         rate_limited = true;
                         break;
                     }
