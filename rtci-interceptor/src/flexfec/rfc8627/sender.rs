@@ -522,6 +522,9 @@ impl FlexFecSendInterceptor {
     /// inside the repair window (section 1.1.8). Not counted in the FEC bit rate taken out of
     /// the media target: a cluster is sent above the target.
     fn fill_probe(&mut self, now: Instant, transport: TransportContext, octets: usize) {
+        if octets < usize::MAX {
+            return;
+        }
         let Some((&ssrc, stream)) = self
             .streams
             .iter_mut()
