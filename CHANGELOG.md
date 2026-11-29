@@ -454,6 +454,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `a=ssrc-group:FID`) kept its entries for good, and once they reached the 8192 bound every
   new request of a stream still awaiting association was held. Every lapsed request, and every
   request of a stream no longer awaiting association, is now dropped before a NACK is checked.
+- **Pacer priorities went stale when a sender's SSRC changed mid-call** (train 37 review, from
+  pacer-5; RFC 8835 section 4.1). The pacer weighs waiting streams by media SSRC, and the
+  weights were written only when a description was applied and after `setParameters`; a
+  sender moved to a new SSRC by an RTCP-detected collision (RFC 3550 8.2), a signalled one
+  (RFC 5576 5), an RFC 7160 clock-rate switch or a retired reporting SSRC (RFC 8108 6.2) was
+  weighed as an unnamed `low` stream until the next negotiation. Each of those now writes the
+  weights again.
 
 ### Documentation
 
