@@ -838,8 +838,14 @@ impl Interceptor for FlexFecSendInterceptor {
                 block_started: None,
                 history: VecDeque::new(),
                 last_retransmit: HashMap::new(),
+                // EXPERIMENT (exp/fec-19-fec-idle-on-short-paths, not for merge): a stream whose
+                // NACKs are answered on its media SSRC (FlexFEC negotiated alone, RFC 8627
+                // 1.1.7) counts as repairable by retransmission, so it gets no FEC within the
+                // latency budget. Isolates whether the FEC sent on short paths is what the
+                // capacity comparison of the FlexFEC default punished.
                 retransmission: self.retransmissions
-                    || crate::nack::stream_supports_rtx_repair(info),
+                    || crate::nack::stream_supports_rtx_repair(info)
+                    || crate::nack::stream_supports_nack(info),
                 layers: LayerReader::for_mime_type(&info.mime_type),
                 recent: VecDeque::new(),
                 announced: None,
