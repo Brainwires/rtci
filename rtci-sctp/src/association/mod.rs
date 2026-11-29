@@ -4455,16 +4455,6 @@ impl Association {
                     }));
                 }
                 self.reindex_stream(forwarded.identifier, bytes_before);
-            } else {
-                // RFC 3758 3.6: the receiver "MUST ... mark the stream sequence number(s) as
-                // received" for the streams the chunk lists, also one whose first message was
-                // abandoned before any of it arrived. Forgotten, the next message on it waited
-                // for the skipped one for good.
-                self.remember_skipped_on_absent_stream(
-                    forwarded.identifier,
-                    false,
-                    u32::from(forwarded.sequence),
-                );
             }
         }
 
