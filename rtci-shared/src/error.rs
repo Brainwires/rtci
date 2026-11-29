@@ -1558,6 +1558,10 @@ pub enum Error {
     /// Init chunk must not be bundled with any other chunk.
     #[error("init chunk must not be bundled with any other chunk")]
     ErrInitChunkBundled,
+    /// A SHUTDOWN COMPLETE chunk must not be bundled with any other chunk (RFC 9260 3.1,
+    /// 6.10).
+    #[error("shutdown complete chunk must not be bundled with any other chunk")]
+    ErrShutdownCompleteChunkBundled,
     /// Init chunk expects a verification tag of 0 on the packet when out-of-the-blue.
     #[error("init chunk expects a verification tag of 0 on the packet when out-of-the-blue")]
     ErrInitChunkVerifyTagNotZero,

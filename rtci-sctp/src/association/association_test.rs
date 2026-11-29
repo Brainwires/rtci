@@ -2445,3 +2445,6 @@ mod sack_validation_test;
 
 #[path = "handshake_retransmission_test.rs"]
 mod handshake_retransmission_test;
+
+#[path = "etsi_purposes_test.rs"]
+mod etsi_purposes_test;
