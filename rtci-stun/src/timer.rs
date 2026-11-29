@@ -172,7 +172,7 @@ impl RtoEstimator {
 /// the request; clients that do so MUST limit the number of times they do this. Unless a
 /// specific error code specifies a different value, the number of retransmissions SHOULD be
 /// limited to 4." The engine's clients resend that many times by default.
-pub const DEFAULT_SERVER_ERROR_RESENDS: u32 = 4;
+pub const DEFAULT_SERVER_ERROR_RESENDS: u32 = 0;
 
 /// Whether `code` is one of the server errors (500 through 599) after which RFC 8489 section
 /// 6.3.4 lets a client resend its request.
