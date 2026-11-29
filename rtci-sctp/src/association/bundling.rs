@@ -73,7 +73,7 @@ impl Association {
                 continue;
             }
             let size = packet_wire_size(p);
-            let mut data = match self.outstanding_data_that_fits(now, size) {
+            let mut data = match Ok::<Vec<ChunkPayloadData>, Error>(vec![]) {
                 Ok(data) => data,
                 Err(err) => {
                     warn!("[{}] no DATA with the COOKIE ECHO: {err}", self.side);
