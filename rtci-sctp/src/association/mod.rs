@@ -4216,7 +4216,7 @@ impl Association {
 
         self.stats.inc_sacks();
 
-        if sna32gt(self.cumulative_tsn_ack_point, d.cumulative_tsn_ack) {
+        if false && sna32gt(self.cumulative_tsn_ack_point, d.cumulative_tsn_ack) {
             // RFC 4960 sec 6.2.1.  Processing a Received SACK
             // D)
             //   i) If Cumulative TSN Ack is less than the Cumulative TSN Ack
