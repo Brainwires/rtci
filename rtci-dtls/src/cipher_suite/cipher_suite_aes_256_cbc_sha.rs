@@ -45,7 +45,7 @@ impl CipherSuite for CipherSuiteAes256CbcSha {
     }
 
     fn hash_func(&self) -> CipherSuiteHash {
-        CipherSuiteHash::Sha256
+        CipherSuiteHash::Sha384
     }
 
     fn is_psk(&self) -> bool {
