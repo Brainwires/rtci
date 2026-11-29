@@ -184,8 +184,7 @@ pub(crate) enum Evidence {
     /// the revision (`docs/behaviour-profiles.md` the full commit).
     Source,
     /// Neither observed nor established from the source: marked "unverified" in the table,
-    /// with the reason. No row is at present.
-    #[allow(dead_code)]
+    /// with the reason.
     Unverified,
 }
 
@@ -834,6 +833,18 @@ governed_behaviours! {
         evidence: Source,
         apply_setting: |b: SettingEngineBuilder, v| b.with_sctp_zero_window_renege(v),
         read: |s: &SettingEngine| s.sctp_zero_window_renege,
+    },
+    {
+        id: "sctp.coupled-congestion-control",
+        setting: "SettingEngineBuilder::with_data_channel_congestion_coupling",
+        clause: "RFC 8836 2 (6a, should), RFC 8835 4.1 (SHOULD)",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "not read at a222406d: libwebrtc's data channels run dcSCTP (media/sctp/dcsctp_transport.cc), whose congestion window is the association's own (RFC 9260 7.2); no path from the call's send-side bandwidth estimation into the SCTP transport is known to the engine's maintainers. The value is the engine's reading of that design, not a line of the source",
+        evidence: Unverified,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_data_channel_congestion_coupling(v),
+        read: |s: &SettingEngine| s.data_channel_congestion_coupling,
     },
     {
         id: "datachannel.send-before-ack",

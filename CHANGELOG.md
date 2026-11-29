@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Data channels share the media's congestion control estimate** (`conf/should-7-congestion-and-fec`;
+  RFC 8836 section 2, requirement 6a: "share information and adaptation with other non-RTP
+  flows between the same endpoints, such as a WebRTC data channel"; RFC 8835 section 4.1;
+  audit row RFC8836-2-6a `missing` -> `tested`, RFC8835-4.1-1 stays `partial` for audio).
+  While a connection sends media over its one transport and has a congestion controller's
+  target, the data channels' send rate (last second) is a flow of the division of the target
+  among the encodings (weight of the highest-priority open channel, capped at 1.25 times what
+  they sent): `RTCRtpSender::target_bitrates` are lowered by what the channels send, up to
+  their share. The SCTP association sends new DATA at no more than that share. Before, SCTP's
+  congestion control and the media's acted as two independent senders on the path; a bulk
+  transfer beside video now leaves the video its share. New
+  `SettingEngineBuilder::with_data_channel_congestion_coupling` (`true` by default and in
+  `StrictRfc`, `false` in `Chrome`: profile row `sctp.coupled-congestion-control`, unverified),
+  `rtci_sctp::Association::set_max_send_rate` / `max_send_rate` (a token bucket on new DATA,
+  `SEND_RATE_BURST`), `Association::bytes_sent` now public, and
+  `priority::DATA_CHANNEL_RATE_WINDOW` / `DATA_CHANNEL_DEMAND_HEADROOM`. Connections without
+  data channels, or without media sent, are unchanged (the capacity instrument's calls have
+  none).
 - **The congestion controller reads the delay of each DSCP codepoint on its own**
   (`conf/should-7-congestion-and-fec`; RFC 8836 section 2, requirement 9: "The algorithm SHOULD
   attempt to leverage DSCP markings when they're available"; audit row RFC8836-2-9, `partial`

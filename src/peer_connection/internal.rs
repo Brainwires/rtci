@@ -520,6 +520,7 @@ impl RTCPeerConnection {
             announced: super::states_events::AnnouncedStates::new(),
             last_data_dscp: None,
             dscp_fallback: Default::default(),
+            data_channel_coupling: Default::default(),
             streams: super::streams::EngineStreams::new(
                 streams_settings,
                 engine_turn,

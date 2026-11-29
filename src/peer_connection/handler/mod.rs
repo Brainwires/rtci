@@ -1379,6 +1379,8 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         self.restart_sctp_congestion_control_on_dscp_change(now);
         // RFC 8835 section 4.2: a marked media flow the network blocks goes back to DSCP 0.
         self.detect_blocked_dscp(now);
+        // RFC 8836 section 2, requirement 6a: the data channels share the media's estimate.
+        self.couple_data_channels(now);
         // The connection's handlers once, each transport's for every transport.
         process_handler_list!(call_macro: process_handler!(self, handler, {
             handler.handle_timeout(now)?;
@@ -1448,6 +1450,10 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         }
         if let Some(dtmf) = self.dtmf_timeout() {
             eto = Some(eto.map_or(dtmf, |curr| curr.min(dtmf)));
+        }
+        // Data channel DATA held to its share of the estimate (RFC 8836 2, 6a).
+        if let Some(data) = self.data_channel_coupling_timeout() {
+            eto = Some(eto.map_or(data, |curr| curr.min(data)));
         }
         if let Some(turn) = self.turn_poll_timeout() {
             eto = Some(eto.map_or(turn, |curr| curr.min(turn)));

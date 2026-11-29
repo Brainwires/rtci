@@ -564,6 +564,8 @@ pub struct SettingEngine {
     pub(crate) non_interactive_video: bool,
     /// [`SettingEngineBuilder::with_dscp_marking`].
     pub(crate) dscp_marking: crate::peer_connection::priority::RTCDscpMarking,
+    /// [`SettingEngineBuilder::with_data_channel_congestion_coupling`].
+    pub(crate) data_channel_congestion_coupling: bool,
     /// [`SettingEngineBuilder::with_srtp_key_lifetime`].
     pub(crate) srtp_key_lifetime: Option<srtp::keying::KeyLifetime>,
     /// [`SettingEngineBuilder::with_dtls_connection_id`].
@@ -785,6 +787,7 @@ impl SettingEngine {
             data_channel_send_before_ack: Default::default(),
             non_interactive_video: Default::default(),
             dscp_marking: Default::default(),
+            data_channel_congestion_coupling: true,
             srtp_key_lifetime: Default::default(),
             srtp_automatic_rekeying_off: Default::default(),
             srtp_rekeying_both_at_warning: Default::default(),
@@ -3459,6 +3462,35 @@ impl SettingEngineBuilder {
         marking: crate::peer_connection::priority::RTCDscpMarking,
     ) -> Self {
         self.0.dscp_marking = marking;
+        self
+    }
+
+    /// Whether the data channels share the media's congestion control estimate (the default)
+    /// or send under their SCTP association's congestion control alone.
+    ///
+    /// RFC 8836 section 2, requirement 6a: the algorithm "should also share information and
+    /// adaptation with other non-RTP flows between the same endpoints, such as a WebRTC data
+    /// channel"; RFC 8835 section 4.1: streams "congestion controlled under the same congestion
+    /// control regime" each get about twice the capacity of the priority level below, the
+    /// first example strategy being to "configure each codec and each data channel with a
+    /// target send rate that is appropriate to its share of the available bandwidth". With it,
+    /// while the connection sends media and its data channels share its one transport:
+    ///
+    /// - the data channels' send rate, measured over the last second, takes part in the
+    ///   division of the congestion controller's target among the encodings (with the weight
+    ///   of the highest-priority open channel, capped at a quarter above what they sent): the
+    ///   media's targets are lowered by what the data channels send, up to their share
+    ///   (`RTCRtpSender::target_bitrates`);
+    /// - the SCTP association sends new DATA at no more than the channels' share of the target
+    ///   (their share as if they asked for all they may have;
+    ///   `sctp::Association::set_max_send_rate`): its own congestion control runs as ever,
+    ///   under that bound.
+    ///
+    /// Data channels with no media sent, or before the first estimate, are left to the
+    /// association alone. `false`: the association and the media congestion control act as two
+    /// independent senders on the path (libwebrtc's form, the `Chrome` profile).
+    pub fn with_data_channel_congestion_coupling(mut self, coupled: bool) -> Self {
+        self.0.data_channel_congestion_coupling = coupled;
         self
     }
 

@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 thread_local! {
     /// Whether the receiving peer of the next `World` has a jitter buffer.
     static JITTER_BUFFER: Cell<bool> = const { Cell::new(false) };
+    /// `SettingEngineBuilder::with_data_channel_congestion_coupling` of the next peers.
+    static COUPLED: Cell<bool> = const { Cell::new(true) };
 }
 
 const CONNECT_WITHIN: Duration = Duration::from_secs(10);
@@ -77,6 +79,11 @@ impl Peer {
         )?;
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
+            .with_setting_engine(
+                rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder::new()
+                    .with_data_channel_congestion_coupling(COUPLED.with(|c| c.get()))
+                    .build(),
+            )
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .build(Instant::now())?;
@@ -127,6 +134,9 @@ struct World {
     wire_octets: Vec<(Instant, u32, usize)>,
     /// A bottleneck on the first peer's datagrams, when set.
     link: Option<Link>,
+    /// The first peer's DTLS records (its data channels) that entered the bottleneck: (when,
+    /// datagram octets).
+    wire_dtls: Vec<(Instant, usize)>,
 }
 
 /// A bottleneck from the first peer to the second: datagrams leave one after the other at
@@ -188,6 +198,8 @@ impl World {
                     link.free_at = arrival;
                     if let Some(header) = wire_rtp_header(&data) {
                         self.wire_octets.push((start, header.ssrc, data.len()));
+                    } else if (20..=63).contains(&data[0]) {
+                        self.wire_dtls.push((start, data.len()));
                     }
                     link.in_flight.push_back((arrival, from, to, data));
                     continue;
@@ -317,6 +329,7 @@ impl World {
             media_ssrc: None,
             wire_octets: Vec::new(),
             link: None,
+            wire_dtls: Vec::new(),
         };
         for peer in world.peers.iter_mut() {
             // The tests read the header extensions on the wire: in the clear unless a test
@@ -386,6 +399,20 @@ impl World {
     fn connected_senders(
         priorities: &[rtci::peer_connection::priority::RTCPriorityType],
     ) -> Result<(Self, Vec<RTCRtpSenderId>)> {
+        Self::connected_senders_with_data(priorities, None)
+            .map(|(world, senders, _)| (world, senders))
+    }
+
+    /// [`Self::connected_senders`], and with `data` a negotiated data channel (id 1) of that
+    /// priority on both peers, whose handle on the first peer is returned.
+    fn connected_senders_with_data(
+        priorities: &[rtci::peer_connection::priority::RTCPriorityType],
+        data: Option<rtci::peer_connection::priority::RTCPriorityType>,
+    ) -> Result<(
+        Self,
+        Vec<RTCRtpSenderId>,
+        Option<rtci::data_channel::RTCDataChannelId>,
+    )> {
         let mut world = World {
             peers: [
                 Peer::new("10.0.0.1:5000", false)?,
@@ -396,6 +423,7 @@ impl World {
             media_ssrc: None,
             wire_octets: Vec::new(),
             link: None,
+            wire_dtls: Vec::new(),
         };
         for peer in world.peers.iter_mut() {
             peer.pc
@@ -403,6 +431,25 @@ impl World {
                     rtci::peer_connection::cryptex::RTCRtpHeaderEncryptionPolicy::Disable,
                 )
                 .expect("before any description");
+        }
+        let mut channel = None;
+        if let Some(priority) = data {
+            for (i, peer) in world.peers.iter_mut().enumerate() {
+                let id = peer
+                    .pc
+                    .create_data_channel(
+                        "bulk",
+                        Some(rtci::data_channel::RTCDataChannelInit {
+                            negotiated: Some(1),
+                            priority: priority.dcep_priority(),
+                            ..Default::default()
+                        }),
+                    )?
+                    .id();
+                if i == 0 {
+                    channel = Some(id);
+                }
+            }
         }
         let mut senders = Vec::new();
         for priority in priorities {
@@ -458,7 +505,7 @@ impl World {
             let next = world.now + Duration::from_millis(10);
             world.run_until(next)?;
         }
-        Ok((world, senders))
+        Ok((world, senders, channel))
     }
 
     /// Writes a packet on the sender's stream with the given header extension elements.
@@ -748,6 +795,125 @@ fn streams_written_above_their_targets_leave_by_priority() -> Result<()> {
         "high {} octets, low {}: {ratio:.2} (8 : 2 is 4)",
         octets[0],
         octets[1]
+    );
+    Ok(())
+}
+
+/// What the first peer's data channel put on a 1 Mbit/s path (300 ms queue) from 5 to 15 s,
+/// in kbit/s, while it wrote 1000-octet messages as fast as the channel took them (64 KB
+/// buffered at most) and a `high` video stream went at some 260 kbit/s (30 frames a second of
+/// one 1000-octet packet); the channel at `very-low` priority. With `coupled` the peers take
+/// the default of `with_data_channel_congestion_coupling`, otherwise `false`. Returns (data
+/// channel kbit/s, video kbit/s) on the path.
+fn data_channel_beside_video(coupled: bool) -> Result<(f64, f64)> {
+    use rtci::peer_connection::priority::RTCPriorityType;
+    COUPLED.with(|c| c.set(coupled));
+    let built = World::connected_senders_with_data(
+        &[RTCPriorityType::High],
+        Some(RTCPriorityType::VeryLow),
+    );
+    COUPLED.with(|c| c.set(true));
+    let (mut world, senders, channel) = built?;
+    let channel = channel.expect("a data channel");
+    world.link = Some(Link {
+        bits_per_second: 1_000_000.0,
+        queue: Duration::from_millis(300),
+        free_at: world.now,
+        in_flight: Default::default(),
+    });
+    let (ssrc, pt) = ssrc_and_pt(&mut world, senders[0]);
+    let start = world.now;
+    let mut seq = 1u16;
+    let mut opened = false;
+    for frame in 0..30 * 15u32 {
+        let now = start + Duration::from_micros(33_333 * u64::from(frame));
+        world.run_until(now)?;
+        world.peers[0]
+            .pc
+            .rtp_sender(senders[0])
+            .expect("sender")
+            .write_rtp(
+                now,
+                rtci::rtp::Packet {
+                    header: Header {
+                        version: 2,
+                        payload_type: pt,
+                        sequence_number: seq,
+                        timestamp: frame * 3000,
+                        ssrc,
+                        marker: true,
+                        ..Default::default()
+                    },
+                    payload: Bytes::from(vec![0x42u8; 1000]),
+                },
+            )?;
+        seq = seq.wrapping_add(1);
+        if let Some(mut dc) = world.peers[0].pc.data_channel(channel) {
+            opened |= dc.ready_state() == rtci::data_channel::RTCDataChannelState::Open;
+            while dc.ready_state() == rtci::data_channel::RTCDataChannelState::Open
+                && dc.buffered_amount() < 64_000
+                && dc
+                    .send(now, bytes::BytesMut::from(&[0x5au8; 1000][..]))
+                    .is_ok()
+            {}
+        }
+        world.pump()?;
+    }
+    assert!(opened, "the precondition: the data channel opened");
+    let from = start + Duration::from_secs(5);
+    let seconds = 10.0;
+    let data: usize = world
+        .wire_dtls
+        .iter()
+        .filter(|(at, _)| *at >= from)
+        .map(|(_, octets)| octets)
+        .sum();
+    let video: usize = world
+        .wire_octets
+        .iter()
+        .filter(|(at, s, _)| *s == ssrc && *at >= from)
+        .map(|(_, _, octets)| octets)
+        .sum();
+    Ok((
+        data as f64 * 8.0 / seconds / 1000.0,
+        video as f64 * 8.0 / seconds / 1000.0,
+    ))
+}
+
+/// RFC 8836 section 2, requirement 6a ("The algorithm should also share information and
+/// adaptation with other non-RTP flows between the same endpoints, such as a WebRTC data
+/// channel") and RFC 8835 section 4.1 (each stream "congestion controlled under the same
+/// congestion control regime" gets about twice the capacity of the level below, "configure
+/// each codec and each data channel with a target send rate that is appropriate to its
+/// share"): a data channel that writes all it can beside a video stream on a 1 Mbit/s path.
+/// Coupled (the default), the channel at `very-low` (1) beside the video at `high` (8) is held
+/// to its share of the congestion controller's estimate, a ninth of at most the path's 1
+/// Mbit/s: under 250 kbit/s, and the video keeps its rate. As two independent senders (the
+/// setting off: SCTP's congestion control alone), the channel takes the path from the video,
+/// which is what the bound changes (the precondition).
+#[test]
+fn a_data_channel_beside_video_takes_its_share_of_the_estimate() -> Result<()> {
+    let (coupled_data, coupled_video) = data_channel_beside_video(true)?;
+    let (alone_data, alone_video) = data_channel_beside_video(false)?;
+    println!(
+        "MEASURE data channel beside video, kbit/s 5 to 15 s: coupled data {coupled_data:.0} \
+         video {coupled_video:.0}; independent data {alone_data:.0} video {alone_video:.0}"
+    );
+    assert!(
+        alone_data > 400.0,
+        "the precondition: SCTP alone takes the path ({alone_data:.0} kbit/s)"
+    );
+    assert!(
+        coupled_data > 10.0,
+        "the coupled channel still sends ({coupled_data:.0} kbit/s)"
+    );
+    assert!(
+        coupled_data < 250.0,
+        "the coupled channel is held to its share ({coupled_data:.0} kbit/s)"
+    );
+    assert!(
+        coupled_video > 200.0,
+        "the video keeps its rate beside it ({coupled_video:.0} kbit/s)"
     );
     Ok(())
 }
