@@ -344,7 +344,6 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
         if let Packet::Rtp(packet) = &mut msg.message.packet
             && !packet.payload.is_empty()
             && let Some(stream) = self.senders.get_mut(&packet.header.ssrc)
-            && packet.header.payload_type == stream.primary_payload_type
         {
             // The receiver numbers a recovered block one packet back per block (RFC 2198
             // section 4 leaves the sequence number of redundant data to it): a copy goes only
