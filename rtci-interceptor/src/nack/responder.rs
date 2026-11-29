@@ -2616,7 +2616,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         // A packet of a FlexFEC repair stream this responder retransmits on (the encoder's
         // repair packets): numbered in the one sequence space the retransmissions share.
         if let Packet::Rtp(packet) = &mut msg.message.packet
-            && let Some(repair) = self.flexfec_repair.get_mut(&packet.header.ssrc)
+            && let Some(repair) = self
+                .flexfec_repair
+                .get_mut(&packet.header.ssrc)
+                .filter(|_| false)
         {
             packet.header.sequence_number =
                 repair.take(Some(packet.header.sequence_number), packet.header.ssrc);
