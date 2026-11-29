@@ -66,7 +66,8 @@ impl PreviousAssociationPath {
     }
 
     fn ordered(&self) -> bool {
-        self.path.transport_protocol == TransportProtocol::TCP
+        // MUTATION (dtls-39): TCP treated as unordered.
+        self.path.transport_protocol == TransportProtocol::TCP && false
     }
 
     fn is(
