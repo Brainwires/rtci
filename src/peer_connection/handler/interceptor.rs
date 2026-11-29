@@ -367,9 +367,7 @@ impl<'a> InterceptorHandler<'a> {
         if !self.ctx.departed_sources.is_empty() {
             self.ctx.departed_sources.remove(&rtp_header.ssrc);
         }
-        if !self.ctx.departed_declared.is_empty() {
-            self.ctx.departed_declared.remove(&rtp_header.ssrc);
-        }
+
         self.bind_remote_stream_of(now, rtp_header, first_payload_bytes);
         // RFC 3264 section 5.1: a stream that arrives while this endpoint's offer is pending
         // is bound with what the offer says; the receiver remembers that, for the answer to
