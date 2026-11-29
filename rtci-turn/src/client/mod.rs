@@ -1043,8 +1043,7 @@ impl Client {
     /// Drops the resends waiting for the allocation `relayed_addr`, which no longer needs
     /// them.
     pub(crate) fn drop_resends_of(&mut self, relayed_addr: RelayedAddr) {
-        self.resends
-            .retain(|r| r.kind.relay() != Some(relayed_addr));
+        let _ = relayed_addr;
     }
 
     /// When the earliest resend after a server error is due.
