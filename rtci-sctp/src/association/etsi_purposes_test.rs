@@ -6,7 +6,7 @@ use super::robustness_test::*;
 use super::*;
 use crate::chunk::chunk_type::*;
 use crate::endpoint::Endpoint;
-use crate::{ClientConfig, EndpointConfig};
+use crate::{ClientConfig, EndpointConfig, TimerConfig};
 
 fn types(datagram: &Bytes) -> Vec<u8> {
     chunks_of(datagram).iter().map(|c| c[0]).collect()
@@ -212,4 +212,136 @@ fn a_heartbeat_ack_that_echoes_other_information_gives_no_rtt() {
     inject(a, answered, raw);
     assert_ne!(srtt, a.rto_mgr.srtt, "the genuine answer is a sample");
     assert!(a.heartbeat_outstanding.is_none());
+}
+
+fn sack_for(cumulative: u32) -> Vec<u8> {
+    chunk_bytes(&ChunkSelectiveAck {
+        cumulative_tsn_ack: cumulative,
+        advertised_receiver_window_credit: 1 << 20,
+        gap_ack_blocks: vec![],
+        duplicate_tsn: vec![],
+    })
+}
+
+fn data_tsns(datagrams: &[Bytes]) -> Vec<u32> {
+    chunks_of_type(datagrams, CT_PAYLOAD_DATA.0)
+        .iter()
+        .map(|c| u32::from_be_bytes([c[4], c[5], c[6], c[7]]))
+        .collect()
+}
+
+const PPI: PayloadProtocolIdentifier = PayloadProtocolIdentifier::Binary;
+
+/// at-i-2-7-1, at-i-2-7-3: RFC 9260 9.2, the endpoint shutting down "MUST NOT accept new data
+/// from its SCTP user" in SHUTDOWN-PENDING (DATA still outstanding) nor in SHUTDOWN-SENT.
+/// (SHUTDOWN-RECEIVED and SHUTDOWN-ACK-SENT: `nothing_new_is_accepted_once_the_peer_has_shut_down`.)
+#[test]
+fn no_new_data_is_accepted_in_shutdown_pending_or_shutdown_sent() {
+    let mut link = connected_link(365);
+    let now = link.now;
+    let a = link.client.conn();
+    a.open_stream(1, PPI)
+        .unwrap()
+        .write_sctp(now, &Bytes::from_static(b"outstanding"), PPI)
+        .unwrap();
+    let tsns = data_tsns(&sent_datagrams(a, now));
+    assert_eq!(1, tsns.len(), "precondition: the DATA is outstanding");
+    a.shutdown().unwrap();
+    assert_eq!(AssociationState::ShutdownPending, a.state());
+    let write = |a: &mut Association| {
+        a.stream(1)
+            .unwrap()
+            .write_sctp(now, &Bytes::from_static(b"new"), PPI)
+    };
+    assert!(write(a).is_err(), "refused in SHUTDOWN-PENDING");
+
+    let raw = packet_to(a, &[sack_for(tsns[0])]);
+    inject(a, now, raw);
+    assert_eq!(
+        1,
+        chunks_of_type(&sent_datagrams(a, now), CT_SHUTDOWN.0).len(),
+        "precondition: the SHUTDOWN once the DATA is acknowledged"
+    );
+    assert_eq!(AssociationState::ShutdownSent, a.state());
+    assert!(write(a).is_err(), "refused in SHUTDOWN-SENT");
+}
+
+/// imh-i-3-9: RFC 9260 8.5: a SHUTDOWN ACK with a Verification Tag that is not this side's,
+/// in SHUTDOWN-SENT, is discarded: the shutdown waits for the genuine one.
+#[test]
+fn a_shutdown_ack_with_another_verification_tag_is_discarded_in_shutdown_sent() {
+    let mut link = connected_link(366);
+    let now = link.now;
+    let a = link.client.conn();
+    a.shutdown().unwrap();
+    assert_eq!(
+        1,
+        chunks_of_type(&sent_datagrams(a, now), CT_SHUTDOWN.0).len()
+    );
+    assert_eq!(AssociationState::ShutdownSent, a.state(), "precondition");
+    let shutdown_ack = raw_chunk(CT_SHUTDOWN_ACK.0, 0, &[]);
+    let raw = raw_packet(
+        a.destination_port,
+        a.source_port,
+        a.my_verification_tag ^ 1,
+        std::slice::from_ref(&shutdown_ack),
+    );
+    inject(a, now, raw);
+    assert_eq!(AssociationState::ShutdownSent, a.state());
+    assert!(!a.is_ended());
+    assert!(sent_datagrams(a, now).is_empty(), "nothing answers it");
+
+    let raw = packet_to(a, &[shutdown_ack]);
+    inject(a, now, raw);
+    assert_eq!(
+        1,
+        chunks_of_type(&sent_datagrams(a, now), CT_SHUTDOWN_COMPLETE.0).len()
+    );
+    assert!(a.is_ended());
+}
+
+/// fh-i-5-1-2: RFC 9260 8.1: the count of consecutive retransmission timeouts is cleared when
+/// a SACK acknowledges outstanding DATA. With Association.Max.Retrans 2, two timeouts, a
+/// SACK, and two more leave the association up; a third in a row ends it.
+#[test]
+fn a_sack_clears_the_retransmission_count() {
+    let config = TransportConfig::default()
+        .with_heartbeat_interval(None)
+        .with_timer_config(TimerConfig {
+            max_t3_rtx_retrans: 2,
+            ..TimerConfig::default()
+        });
+    let mut link = crate::endpoint::link_test::Link::new(config.clone(), config, 367);
+    link.connect();
+    let mut now = link.now;
+    let a = link.server.conn();
+    let expire = |a: &mut Association, now: &mut Instant| {
+        let due = a.timers.get(Timer::T3RTX).expect("T3-rtx runs");
+        a.handle_timeout(due);
+        let _ = sent_datagrams(a, due);
+        *now = due;
+    };
+
+    a.open_stream(1, PPI)
+        .unwrap()
+        .write_sctp(now, &Bytes::from_static(b"one"), PPI)
+        .unwrap();
+    let first = data_tsns(&sent_datagrams(a, now));
+    assert_eq!(1, first.len(), "precondition");
+    expire(a, &mut now);
+    expire(a, &mut now);
+    assert!(!a.is_ended(), "two timeouts are within the limit");
+    let raw = packet_to(a, &[sack_for(first[0])]);
+    inject(a, now, raw);
+
+    a.stream(1)
+        .unwrap()
+        .write_sctp(now, &Bytes::from_static(b"two"), PPI)
+        .unwrap();
+    assert_eq!(1, data_tsns(&sent_datagrams(a, now)).len(), "precondition");
+    expire(a, &mut now);
+    expire(a, &mut now);
+    assert!(!a.is_ended(), "the SACK cleared the count");
+    expire(a, &mut now);
+    assert!(a.is_ended(), "a third timeout in a row passes the limit");
 }
