@@ -564,7 +564,8 @@ impl<'a>
             // is kept; what it takes nothing from is the current association's (a record
             // authenticates under one association's keys only).
             RTCMessageInternal::Dtls(DTLSMessage::PreviousPath(datagram)) => {
-                if self.ctx.dtls_transport.previous_association.is_open()
+                // MUTATION (dtls-39): not tried with the replaced association.
+                if false
                     && self.read_previous_association(msg.now, datagram.clone())
                 {
                     return Ok(());
