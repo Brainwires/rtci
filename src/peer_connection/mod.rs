@@ -2418,8 +2418,9 @@ impl RTCPeerConnection {
                     if !kept {
                         ice.previous_association_path = None;
                     } else if replaced_established {
-                        ice.previous_association_path =
-                            replaced_path.map(PreviousAssociationPath::new);
+                        // MUTATION (dtls-39): the replaced association's path is not recorded.
+                        let _ = replaced_path.map(PreviousAssociationPath::new);
+                        ice.previous_association_path = None;
                     }
                     // The peer may complete the new handshake first and protect with its keys
                     // before this side has them: such packets are held, not dropped
