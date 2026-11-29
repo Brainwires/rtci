@@ -2729,6 +2729,18 @@ fn video_flexfec(
         )?;
     }
     let builder = interceptor::FlexFecSendBuilder::new().with_latency_budget(latency_budget);
+    // DIAGNOSTIC toggles (exp/fec-19-timeline only): probe clusters not filled with FlexFEC;
+    // the FEC encoder's target reservation (stronger FEC after the source rate) off.
+    let builder = if std::env::var_os("RTC_DIAG_NO_PROBE_FILL").is_some() {
+        builder.with_probe_fill(false)
+    } else {
+        builder
+    };
+    let builder = if std::env::var_os("RTC_DIAG_FEC_TARGET_OFF").is_some() {
+        builder.with_source_rate_first(false)
+    } else {
+        builder
+    };
     let builder = match random {
         Some(provider) => {
             use interceptor::RtcpRandom as _;
