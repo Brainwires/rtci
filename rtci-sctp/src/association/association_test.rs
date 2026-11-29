@@ -2442,3 +2442,6 @@ mod forward_tsn_unseen_stream_test;
 
 #[path = "sack_validation_test.rs"]
 mod sack_validation_test;
+
+#[path = "handshake_retransmission_test.rs"]
+mod handshake_retransmission_test;
