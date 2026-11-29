@@ -44,10 +44,15 @@ fn gap_acked(sack: &ChunkSelectiveAck) -> Vec<u32> {
 /// the rest cumulatively; the bytes held stay within the buffer; the dropped chunk, sent
 /// again, is taken and its message read in order. Without the setting (the default) message
 /// 0 is taken with nothing dropped: the cumulative TSN covers the last one too.
+///
+/// Both ways the window comes to be advertised closed: the buffer full (no space left), and
+/// silly window avoidance (RFC 9260 6.2: a_rwnd 0 with less than a full chunk free, the space
+/// a sender stopped by it leaves unused, as two associations of this crate do). The renege
+/// keys on the advertised window, so it happens in both.
 #[test]
 fn with_zero_window_renege_a_gap_filler_through_a_closed_window_takes_the_place_of_the_largest_held_tsn()
 -> Result<()> {
-    for renege in [true, false] {
+    for (renege, full) in [(true, true), (true, false), (false, true), (false, false)] {
         let mut a = create_association(
             TransportConfig::default()
                 .with_max_receive_buffer_size(BUFFER)
@@ -61,11 +66,22 @@ fn with_zero_window_renege_a_gap_filler_through_a_closed_window_takes_the_place_
         );
         let first = a.peer_last_tsn.wrapping_add(1);
         let mut ssn = 1u16;
-        while a.get_my_receiver_window_credit() > 0 {
+        while if full {
+            a.get_my_receiver_window_credit() > 0
+        } else {
+            a.advertised_window() > 0
+        } {
             a.handle_data(&whole_message(first.wrapping_add(u32::from(ssn)), ssn))?;
             ssn += 1;
         }
         let largest = first.wrapping_add(u32::from(ssn - 1));
+        let held = usize::from(ssn - 1) * CHUNK;
+        assert_eq!(a.bytes_in_reassembly_queues(), held);
+        assert_eq!(
+            a.get_my_receiver_window_credit() > 0,
+            !full,
+            "precondition: space left only when closed by silly window avoidance ({held} held)"
+        );
         let closed = a.create_selective_ack_chunk();
         // Preconditions: the window is advertised closed, nothing is readable (message 0 is
         // missing), and every held TSN, the largest among them, is in a Gap Ack Block.
@@ -93,8 +109,8 @@ fn with_zero_window_renege_a_gap_filler_through_a_closed_window_takes_the_place_
             assert_eq!(reneged, 0);
             assert_eq!(
                 a.bytes_in_reassembly_queues(),
-                BUFFER as usize + CHUNK,
-                "default: one chunk beyond the buffer"
+                held + CHUNK,
+                "default: taken in addition"
             );
             continue;
         }
@@ -110,7 +126,11 @@ fn with_zero_window_renege_a_gap_filler_through_a_closed_window_takes_the_place_
         );
         assert_eq!(reneged, 1);
         assert!(a.payload_queue.get(largest).is_none());
-        assert_eq!(a.bytes_in_reassembly_queues(), BUFFER as usize);
+        assert_eq!(
+            a.bytes_in_reassembly_queues(),
+            held,
+            "one chunk for another"
+        );
 
         // The application reads messages 0 to ssn - 2 in order; the dropped one is not there.
         let mut read = vec![];

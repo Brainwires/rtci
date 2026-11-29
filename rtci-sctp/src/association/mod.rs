@@ -3766,7 +3766,39 @@ impl Association {
         let mut taken_through_closed_window = false;
         if can_push {
             if self.get_or_create_stream(d.stream_identifier).is_some() {
-                if self.get_my_receiver_window_credit() > 0 {
+                // RFC 9260 6.2: "When the receiver's advertised window is 0, ... if the new
+                // incoming DATA chunk holds a TSN value less than the largest TSN received so
+                // far, then the receiver SHOULD drop the largest TSN held for reordering and
+                // accept the new incoming DATA chunk." With
+                // `TransportConfig::with_zero_window_renege` a gap filler takes that chunk's
+                // place (a renege, 6.2.1). The condition is the window last advertised, not the
+                // space left: silly window avoidance advertises 0 with up to a full chunk
+                // free (`advertised_window`), and a sender stopped by that a_rwnd sends nothing
+                // more that would use the rest. Not taken past one inbound message beyond the
+                // buffer, as below.
+                let renege = if self.zero_window_renege
+                    && window_was_closed
+                    && self
+                        .payload_queue
+                        .get_last_tsn_received()
+                        .is_some_and(|last_tsn| sna32lt(d.tsn, *last_tsn))
+                {
+                    let held = self.bytes_in_reassembly_queues();
+                    let limit = self.max_receive_buffer_size as usize
+                        + self.max_receive_message_size as usize;
+                    self.zero_window_renege_candidate()
+                        .filter(|&(_, _, freed)| {
+                            held.saturating_sub(freed) + d.user_data.len() <= limit
+                        })
+                } else {
+                    None
+                };
+                if let Some((tsn, stream, _)) = renege {
+                    self.renege_held(tsn, stream);
+                    self.payload_queue.push(d.clone(), self.peer_last_tsn);
+                    stream_handle_data = true;
+                    taken_through_closed_window = true;
+                } else if self.get_my_receiver_window_credit() > 0 {
                     // Pass the new chunk to stream level as soon as it arrives
                     self.payload_queue.push(d.clone(), self.peer_last_tsn);
                     stream_handle_data = true;
@@ -3813,29 +3845,11 @@ impl Association {
                     // is what lets a message larger than the buffer be reassembled at all. But
                     // the headroom this needs is one message, so neither kind is taken past
                     // one inbound message (the size this side advertised) beyond the buffer.
-                    //
-                    // RFC 9260 6.2: "if the new incoming DATA chunk holds a TSN value less
-                    // than the largest TSN received so far, then the receiver SHOULD drop the
-                    // largest TSN held for reordering and accept the new incoming DATA chunk".
-                    // With `TransportConfig::with_zero_window_renege` a gap filler through a
-                    // closed window takes that chunk's place (a renege, 6.2.1); otherwise it is
-                    // taken with nothing dropped, within the headroom.
-                    let renege = if fills_gap && window_advertised_closed && self.zero_window_renege
-                    {
-                        self.zero_window_renege_candidate()
-                    } else {
-                        None
-                    };
-                    let freed = renege.map_or(0, |(_, _, n)| n);
-                    let within_headroom = self.bytes_in_reassembly_queues().saturating_sub(freed)
-                        + d.user_data.len()
+                    let within_headroom = self.bytes_in_reassembly_queues() + d.user_data.len()
                         <= self.max_receive_buffer_size as usize
                             + self.max_receive_message_size as usize;
 
                     if (fills_gap || unblocks_reassembly) && within_headroom {
-                        if let Some((tsn, stream, _)) = renege {
-                            self.renege_held(tsn, stream);
-                        }
                         debug!(
                             "[{}] receive buffer full, but accepted {} with tsn={} ssn={}",
                             self.side,
