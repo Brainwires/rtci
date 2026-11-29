@@ -556,6 +556,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the reneged chunk. Every browser of the matrix is dcSCTP (Firefox since 146, Mozilla bug
   1997590), and each stops there.
 
+### Security
+
+- **A DTLS Certificate message no longer allocates the certificate length it announces before
+  the octets arrive** (`conf/fuzz-3-corpora-oracles-regressions`). `HandshakeMessageCertificate::unmarshal`
+  sized each certificate's buffer from its three-octet length (`vec![0; len]`) and then read
+  into it, so a ten-octet message announcing a 16 MiB certificate cost a 16 MiB zeroed
+  allocation before failing. The buffer now grows with what is read; the message is refused
+  as before. Test: `rtci-dtls/tests/certificate_allocation.rs`.
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x
