@@ -797,7 +797,6 @@ fn with_rtcp_session(registry: Registry, setting_engine: &SettingEngine) -> Regi
             registry,
             interceptor::RedAudioBuilder::new()
                 .with_audio_redundancy(setting_engine.audio_redundancy)
-                .with_redundancy(setting_engine.audio_redundancy_depth)
                 .with_redundancy_on_loss(setting_engine.audio_redundancy_on_loss),
         )
     }
