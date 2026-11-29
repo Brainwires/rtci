@@ -161,6 +161,8 @@ pub(crate) struct AllocateState {
     unauthenticated_retries: u8,
     /// Whether the request was already sent again after a 438 (Stale Nonce).
     stale_nonce_retried: bool,
+    /// How many times the request was sent again after a server error (RFC 8489 §6.3.4).
+    pub(crate) server_errors: u32,
 }
 
 /// Most 401 responses one Allocate is sent again after: the one that asks for the
@@ -179,6 +181,7 @@ impl AllocateState {
             credential: Credential::established(),
             unauthenticated_retries: 1,
             stale_nonce_retried: false,
+            server_errors: 0,
         }
     }
 }
@@ -285,6 +288,7 @@ impl Client {
             credential: Arc::new(Credential::new(self.login.clone())),
             unauthenticated_retries: 0,
             stale_nonce_retried: false,
+            server_errors: 0,
         };
         // The servers this request went to, against a redirection back to one of them
         // (RFC 8489 §10).
@@ -307,7 +311,7 @@ impl Client {
 
     /// Sends the Allocate of `state` under `id`: with the credential once the server asked
     /// for it, without before.
-    fn send_allocate(
+    pub(super) fn send_allocate(
         &mut self,
         now: Instant,
         id: TransactionId,

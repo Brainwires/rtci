@@ -24,6 +24,8 @@ mod client_permission_test;
 #[cfg(test)]
 mod client_retry_test;
 #[cfg(test)]
+mod client_server_error_test;
+#[cfg(test)]
 mod client_software_mtu_test;
 #[cfg(test)]
 mod client_stale_nonce_test;
@@ -435,6 +437,24 @@ pub struct Client {
     family_mismatch: bool,
     transmits: VecDeque<TransportMessage<BytesMut>>,
     events: VecDeque<Event>,
+    /// Most times one request is sent again after a server error
+    /// ([`Client::set_server_error_resends`]).
+    server_error_resends: u32,
+    /// Requests answered with a server error, waiting to be sent again (RFC 8489 §6.3.4).
+    resends: Vec<Resend>,
+}
+
+/// A request answered with a server error (500 to 599), to be sent again as a new
+/// transaction (RFC 8489 §6.3.4).
+pub(crate) struct Resend {
+    /// When it is sent.
+    pub(crate) due: Instant,
+    /// The server it goes to.
+    to: SocketAddr,
+    /// The id its caller was handed, which its events name.
+    report_id: TransactionId,
+    /// What is sent, with the resend counted.
+    kind: TransactionType,
 }
 
 impl Client {
@@ -495,7 +515,32 @@ impl Client {
             family_mismatch: false,
             transmits: VecDeque::new(),
             events: VecDeque::new(),
+            server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
+            resends: Vec::new(),
         })
+    }
+
+    /// How many times a request answered with a server error (500 to 599) is sent again
+    /// before the error is reported (RFC 8489 §6.3.4: the client "MAY resend the request;
+    /// clients that do so MUST limit the number of times they do this. Unless a specific
+    /// error code specifies a different value, the number of retransmissions SHOULD be
+    /// limited to 4"). The default is [`stun::timer::DEFAULT_SERVER_ERROR_RESENDS`], 4; 0
+    /// reports the first server error.
+    ///
+    /// Every request is resent this way: Binding, Allocate, Refresh (a release too),
+    /// CreatePermission, ChannelBind and Connect. Each resend is a new transaction under a new
+    /// transaction id, made again with the allocation's current credential, and waits after
+    /// the error as long as the retransmission of the same number would
+    /// ([`stun::timer::server_error_resend_delay`]: RTO, 2 RTO, 4 RTO, 8 RTO). The count
+    /// belongs to the one request: a new one (the next Refresh, another Allocate) starts from
+    /// none. Its events name the id its caller was handed, and the error event of its kind
+    /// ([`Event::AllocateError`], [`Event::RefreshError`], ...) comes only after the last
+    /// resend was answered with a server error too. A 508 (Insufficient Capacity) is not
+    /// resent: to an Allocate, RFC 8656 §7.4 has the client consider the operation failed and
+    /// wait at least a minute before it asks the server for another allocation, and the code
+    /// names a capacity limit for the other methods too (§19).
+    pub fn set_server_error_resends(&mut self, resends: u32) {
+        self.server_error_resends = resends;
     }
 
     // handle_inbound handles data received.
@@ -664,13 +709,17 @@ impl Client {
         let Some(tr) = self.tr_map.answered(&msg.transaction_id, now) else {
             return Ok(());
         };
+        let Some(tr) = self.resend_after_server_error(now, &valid, tr) else {
+            return Ok(());
+        };
         let id = tr.transaction_id;
         let res = Response {
             msg: valid,
             request: tr.raw,
         };
         match tr.transaction_type {
-            TransactionType::BindingRequest => {
+            TransactionType::BindingRequest(retry) => {
+                let id = retry.report_id(id);
                 if res.typ.class == CLASS_ERROR_RESPONSE {
                     let mut code = ErrorCodeAttribute::default();
                     let err = if code.get_from(&res).is_err() {
@@ -845,6 +894,164 @@ impl Client {
         Ok(())
     }
 
+    /// RFC 8489 §6.3.4: a request answered with a server error (500 to 599) is sent again
+    /// later, as a new transaction, while it has resends left
+    /// ([`Client::set_server_error_resends`]); then `None`. Otherwise the transaction is
+    /// returned, for its response to be handled as it is.
+    fn resend_after_server_error(
+        &mut self,
+        now: Instant,
+        response: &Message,
+        tr: Transaction,
+    ) -> Option<Transaction> {
+        if response.typ.class != CLASS_ERROR_RESPONSE {
+            return Some(tr);
+        }
+        let mut code = ErrorCodeAttribute::default();
+        if code.get_from(response).is_err() || !stun::timer::is_server_error(code.code.0) {
+            return Some(tr);
+        }
+        // 508 (Insufficient Capacity) has a rule of its own: to an Allocate, "The client
+        // considers the current operation as having failed" and waits at least a minute
+        // before it asks again (RFC 8656 §7.4). The code is a capacity limit for every
+        // method (§19), so a CreatePermission or ChannelBind is not resent after it either:
+        // a ChannelBind refused that way is tried again a minute later.
+        if code.code == stun::error_code::CODE_INSUFFICIENT_CAPACITY {
+            return Some(tr);
+        }
+        let done = tr.transaction_type.server_errors()?;
+        if done >= self.server_error_resends {
+            return Some(tr);
+        }
+        let resend = done + 1;
+        let wait = stun::timer::server_error_resend_delay(self.tr_map.rto(tr.peer_addr), resend);
+        debug!(
+            "{} answered {}: sent again in {wait:?} (resend {resend} of {})",
+            tr.method, code.code.0, self.server_error_resends
+        );
+        let report_id = tr.transaction_type.report_id(tr.transaction_id);
+        self.resends.push(Resend {
+            due: stun::timer::after(now, wait),
+            to: tr.peer_addr,
+            report_id,
+            kind: tr.transaction_type.after_server_error(tr.transaction_id),
+        });
+        None
+    }
+
+    /// Sends the requests answered with a server error whose wait is over, as new
+    /// transactions. One that cannot be made again (its allocation is gone, or the request
+    /// cannot be built) is reported as the failure of its kind.
+    fn send_due_resends(&mut self, now: Instant) {
+        if !self.resends.iter().any(|r| r.due <= now) {
+            return;
+        }
+        let (mut due, waiting): (Vec<Resend>, Vec<Resend>) = std::mem::take(&mut self.resends)
+            .into_iter()
+            .partition(|r| r.due <= now);
+        self.resends = waiting;
+        due.sort_by_key(|r| r.due);
+        for resend in due {
+            self.send_resend(now, resend);
+        }
+    }
+
+    fn send_resend(&mut self, now: Instant, resend: Resend) {
+        let Resend {
+            to,
+            report_id: id,
+            kind,
+            ..
+        } = resend;
+        let failed = |err: Error| RequestError::Failed(err);
+        match kind {
+            TransactionType::BindingRequest(retry) => {
+                if let Err(err) = self.binding_request_with(now, to, retry) {
+                    self.events.push_back(Event::BindingError(id, err));
+                }
+            }
+            TransactionType::AllocateAttempt(state) | TransactionType::AllocateRequest(state) => {
+                if let Err(err) = self.send_allocate(now, TransactionId::new(), *state) {
+                    self.events.push_back(Event::AllocateError(id, failed(err)));
+                }
+            }
+            TransactionType::CreatePermissionRequest(
+                relayed_addr,
+                peer_addr,
+                peer_addrs,
+                retry,
+            ) => {
+                let Some(mut relay) = self.relay_by_key(relayed_addr) else {
+                    return;
+                };
+                if let Err(err) = relay.create_permissions(now, &peer_addrs, peer_addr, retry)
+                    && let Some(peer_addr) = peer_addr
+                {
+                    if let Some(relay) = self.relays.get_mut(&relayed_addr) {
+                        relay.forget_unless_permitted(peer_addr.ip(), now);
+                    }
+                    self.events
+                        .push_back(Event::CreatePermissionError(id, failed(err)));
+                }
+            }
+            TransactionType::RefreshRequest(relayed_addr, lifetime, retry) => {
+                let Some(mut relay) = self.relay_by_key(relayed_addr) else {
+                    return;
+                };
+                if let Err(err) = relay.refresh_allocation_with(now, lifetime, retry) {
+                    relay.refresh_failed(now, lifetime, failed(err));
+                }
+            }
+            TransactionType::FamilyRelease(relayed_addr, family, retry) => {
+                let Some(mut relay) = self.relay_by_key(relayed_addr) else {
+                    return;
+                };
+                if let Err(err) = relay.release_family_with(
+                    now,
+                    crate::proto::reqfamily::RequestedAddressFamily(family),
+                    retry,
+                ) && let Some(relay) = self.relays.get(&relayed_addr)
+                {
+                    self.events
+                        .push_back(Event::RefreshError(relay.name(), failed(err)));
+                }
+            }
+            TransactionType::ConnectRequest(relayed_addr, peer_addr, retry) => {
+                let Some(mut relay) = self.relay_by_key(relayed_addr) else {
+                    return;
+                };
+                if let Err(err) = relay.connect_with(now, peer_addr, retry) {
+                    if let Some(relay) = self.relays.get_mut(&relayed_addr) {
+                        relay.connecting.remove(&peer_addr);
+                    }
+                    self.events
+                        .push_back(Event::ConnectError(id, peer_addr, failed(err)));
+                }
+            }
+            TransactionType::ChannelBindRequest(relayed_addr, bind_addr, retry) => {
+                let Some(mut relay) = self.relay_by_key(relayed_addr) else {
+                    return;
+                };
+                if let Err(err) = relay.rebind_channel(now, bind_addr, retry) {
+                    relay.channel_bind_failed(now, bind_addr, failed(err));
+                }
+            }
+            TransactionType::OrphanRelease => {}
+        }
+    }
+
+    /// Drops the resends waiting for the allocation `relayed_addr`, which no longer needs
+    /// them.
+    pub(crate) fn drop_resends_of(&mut self, relayed_addr: RelayedAddr) {
+        self.resends
+            .retain(|r| r.kind.relay() != Some(relayed_addr));
+    }
+
+    /// When the earliest resend after a server error is due.
+    pub(crate) fn resends_poll_timeout(&self) -> Option<Instant> {
+        self.resends.iter().map(|r| r.due).min()
+    }
+
     /// Deals with a transaction that ended without a response the client could act on.
     ///
     /// One that exhausted its retransmissions: a Refresh or ChannelBind is started once more
@@ -980,7 +1187,7 @@ impl Client {
                     return;
                 }
             }
-            TransactionType::BindingRequest => {
+            TransactionType::BindingRequest(_) => {
                 if !timed_out {
                     self.events
                         .push_back(Event::BindingError(id, failure.error()));
@@ -1095,6 +1302,16 @@ impl Client {
         now: Instant,
         to: SocketAddr,
     ) -> Result<TransactionId> {
+        self.binding_request_with(now, to, Retry::default())
+    }
+
+    /// Sends a Binding request to `to`, under a new transaction id, with `retry`'s state.
+    fn binding_request_with(
+        &mut self,
+        now: Instant,
+        to: SocketAddr,
+        retry: Retry,
+    ) -> Result<TransactionId> {
         let msg = {
             // RFC 8489 section 7: "When the FINGERPRINT extension is used, an agent includes
             // the FINGERPRINT attribute in messages it sends to another agent": the client
@@ -1112,7 +1329,7 @@ impl Client {
         };
 
         debug!("client.SendBindingRequestTo call PerformTransaction 1");
-        self.perform_transaction(now, &msg, to, TransactionType::BindingRequest, None)
+        self.perform_transaction(now, &msg, to, TransactionType::BindingRequest(retry), None)
     }
 
     /// send_binding_request sends a new STUN request to the STUN server

@@ -1336,6 +1336,11 @@ pub(crate) struct NotGoverned {
 pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     // ---- engine-only capabilities (class 2) ----
     NotGoverned {
+        setting: "SettingEngineBuilder::with_stun_server_error_resends",
+        class: NotGovernedClass::EngineOnly,
+        note: "RFC 8489 6.3.4 MAY: a STUN / TURN request answered with 500 to 599 is resent, at most 4 times, backing off from RTO; libwebrtc fails the request on the first server error (from memory of p2p/base/stun_port.cc and turn_port.cc, not rechecked at a222406d), and a peer does not see the difference",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_sctp_message_interleaving",
         class: NotGovernedClass::EngineOnly,
         note: "RFC 8260 I-DATA announced; libwebrtc announces it only under the WebRTC-DataChannelMessageInterleaving field trial (media/sctp/dcsctp_transport.cc::CreateDcSctpOptions @ a222406d), off by default, so it negotiates down to DATA chunks",

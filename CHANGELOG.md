@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A STUN or TURN request answered with a server error (500 to 599) is resent, at most four
+  times** (`conf/ice-37-stun-5xx-retry`; RFC 8489 section 6.3.4: "the client MAY resend the
+  request; clients that do so MUST limit the number of times they do this. Unless a specific
+  error code specifies a different value, the number of retransmissions SHOULD be limited to
+  4"; audit row RFC8489-6.3.4-4). The engine's server-reflexive gathering and the TURN client
+  (Binding, Allocate, Refresh, CreatePermission, ChannelBind, Connect) took the first 5xx as the
+  answer. Now each resend is a new transaction under a new transaction id, made again with the
+  current credential, and waits RTO, 2 RTO, 4 RTO, 8 RTO after the error (7.5 s in all at
+  500 ms); the count belongs to one request. An application sees the error (`icecandidateerror`
+  with the server's code, `Event::AllocateError` and the like, the TURN link moving to its next
+  server address) only after the last resend. A 508 (Insufficient Capacity) is not resent
+  (RFC 8656 section 7.4), nor is a connectivity check (its error fails the pair, RFC 8445
+  section 7.2.5.2.4). `SettingEngineBuilder::with_stun_server_error_resends(0)` and
+  `rtci_turn::client::Client::set_server_error_resends(0)` give the old behaviour.
+
 - **rtci-video's `VideoSender` encodes at most at the size the peer's `a=imageattr` permits**
   (`conf/media-27-cvo-receive-and-imageattr`; RFC 7742 section 6: "Senders SHOULD interpret and
   honor this attribute by limiting the encoded resolution to the indicated maximum size"; RFC
@@ -303,6 +318,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SettingEngineBuilder::with_stun_server_error_resends`, `rtci_turn::client::Client::set_server_error_resends`,
+  and in `rtci_stun::timer` `DEFAULT_SERVER_ERROR_RESENDS`, `is_server_error` and
+  `server_error_resend_delay` (`conf/ice-37-stun-5xx-retry`, RFC 8489 section 6.3.4).
 - **The remote description's `a=framerate` and `a=content` are reported per transceiver**
   (`conf/jsep-99-framerate-and-content`; RFC 9429 section 5.8.2: "Other attributes that are not
   relevant to JSEP may also be present, and implementations SHOULD process any that they

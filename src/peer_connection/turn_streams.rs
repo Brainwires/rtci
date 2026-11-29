@@ -1144,7 +1144,9 @@ impl RTCPeerConnection {
             ..Default::default()
         };
         let tcp = link.relay_tcp;
+        let resends = self.setting_engine.stun_server_error_resends;
         match turn::client::Client::new(config, provider).and_then(|mut client| {
+            client.set_server_error_resends(resends);
             if tcp {
                 // RFC 6062 section 4.1: REQUESTED-TRANSPORT TCP.
                 client.allocate_with(now, tcp_relay::tcp_allocation())?;
@@ -2361,7 +2363,9 @@ impl RTCPeerConnection {
             software: self.setting_engine.turn_software(),
             ..Default::default()
         };
+        let resends = self.setting_engine.stun_server_error_resends;
         match turn::client::Client::new(config, provider).and_then(|mut client| {
+            client.set_server_error_resends(resends);
             client.allocate(now)?;
             Ok(client)
         }) {
@@ -2627,7 +2631,9 @@ impl RTCPeerConnection {
         // The 5-tuple's previous allocation is still being deleted: the Allocate waits for
         // the release to end (`start_waiting_udp_attempts`).
         let sent = !self.streams.turn.five_tuple_in_release(base, addr, now);
+        let resends = self.setting_engine.stun_server_error_resends;
         let mut client = match turn::client::Client::new(config, provider).and_then(|mut c| {
+            c.set_server_error_resends(resends);
             if sent {
                 c.allocate(now)?;
             }

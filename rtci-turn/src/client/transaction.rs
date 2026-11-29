@@ -18,7 +18,8 @@ use shared::{TransportContext, TransportMessage, TransportProtocol};
 /// A CreatePermission, Refresh or ChannelBind answered with 438 (Stale Nonce) is sent again
 /// with the new nonce under a new transaction id (RFC 8489 §9.2.5, RFC 8656 §4.4), once. A
 /// Refresh or ChannelBind that exhausts its retransmissions is started again, once, as a new
-/// transaction.
+/// transaction. Any of them answered with a server error (500 to 599) is sent again under a
+/// new transaction id, a bounded number of times (RFC 8489 §6.3.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Retry {
     /// The id of the first request of the chain: the one its caller was handed, and the one
@@ -28,6 +29,8 @@ pub(crate) struct Retry {
     pub(crate) stale_nonce: bool,
     /// Whether this request already re-sends one that timed out.
     pub(crate) timeout: bool,
+    /// How many times the request was sent again after a server error (RFC 8489 §6.3.4).
+    pub(crate) server_errors: u32,
 }
 
 impl Retry {
@@ -45,6 +48,15 @@ impl Retry {
         }
     }
 
+    /// The state for sending the request sent as `wire` again after a server error.
+    pub(crate) fn after_server_error(self, wire: TransactionId) -> Self {
+        Self {
+            origin: Some(self.report_id(wire)),
+            server_errors: self.server_errors.saturating_add(1),
+            ..self
+        }
+    }
+
     /// The state for starting the request sent as `wire` again after it timed out.
     pub(crate) fn after_timeout(self, wire: TransactionId) -> Self {
         Self {
@@ -56,7 +68,8 @@ impl Retry {
 }
 
 pub(crate) enum TransactionType {
-    BindingRequest,
+    /// A Binding request, and its retry state.
+    BindingRequest(Retry),
     /// The Allocate without a credential. Its state carries the id
     /// [`Client::allocate`](crate::client::Client::allocate) handed to its caller, which
     /// everything the caller is told about that allocation names.
@@ -90,7 +103,7 @@ impl TransactionType {
             | Self::FamilyRelease(relayed, ..)
             | Self::ConnectRequest(relayed, ..)
             | Self::ChannelBindRequest(relayed, ..) => Some(*relayed),
-            Self::BindingRequest
+            Self::BindingRequest(_)
             | Self::AllocateAttempt(_)
             | Self::AllocateRequest(_)
             | Self::OrphanRelease => None,
@@ -106,8 +119,59 @@ impl TransactionType {
             | Self::RefreshRequest(_, _, retry)
             | Self::FamilyRelease(_, _, retry)
             | Self::ConnectRequest(_, _, retry)
-            | Self::ChannelBindRequest(_, _, retry) => retry.report_id(wire),
-            Self::BindingRequest | Self::OrphanRelease => wire,
+            | Self::ChannelBindRequest(_, _, retry)
+            | Self::BindingRequest(retry) => retry.report_id(wire),
+            Self::OrphanRelease => wire,
+        }
+    }
+
+    /// How many times the request was already sent again after a server error; `None` for
+    /// a request that is not (a release of an allocation the client does not keep, which
+    /// nothing waits for).
+    pub(crate) fn server_errors(&self) -> Option<u32> {
+        match self {
+            Self::AllocateAttempt(state) | Self::AllocateRequest(state) => {
+                Some(state.server_errors)
+            }
+            Self::CreatePermissionRequest(_, _, _, retry)
+            | Self::RefreshRequest(_, _, retry)
+            | Self::FamilyRelease(_, _, retry)
+            | Self::ConnectRequest(_, _, retry)
+            | Self::ChannelBindRequest(_, _, retry)
+            | Self::BindingRequest(retry) => Some(retry.server_errors),
+            Self::OrphanRelease => None,
+        }
+    }
+
+    /// The request sent as `wire` as it is sent again after a server error: one more resend
+    /// counted, and its events still named by the id its caller was handed.
+    pub(crate) fn after_server_error(self, wire: TransactionId) -> Self {
+        match self {
+            Self::AllocateAttempt(mut state) => {
+                state.server_errors += 1;
+                Self::AllocateAttempt(state)
+            }
+            Self::AllocateRequest(mut state) => {
+                state.server_errors += 1;
+                Self::AllocateRequest(state)
+            }
+            Self::CreatePermissionRequest(relayed, peer, peers, retry) => {
+                Self::CreatePermissionRequest(relayed, peer, peers, retry.after_server_error(wire))
+            }
+            Self::RefreshRequest(relayed, lifetime, retry) => {
+                Self::RefreshRequest(relayed, lifetime, retry.after_server_error(wire))
+            }
+            Self::FamilyRelease(relayed, family, retry) => {
+                Self::FamilyRelease(relayed, family, retry.after_server_error(wire))
+            }
+            Self::ConnectRequest(relayed, peer, retry) => {
+                Self::ConnectRequest(relayed, peer, retry.after_server_error(wire))
+            }
+            Self::ChannelBindRequest(relayed, peer, retry) => {
+                Self::ChannelBindRequest(relayed, peer, retry.after_server_error(wire))
+            }
+            Self::BindingRequest(retry) => Self::BindingRequest(retry.after_server_error(wire)),
+            Self::OrphanRelease => Self::OrphanRelease,
         }
     }
 }

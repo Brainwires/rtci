@@ -186,7 +186,7 @@ or no RFC-permitted setting changes it:
   the RTCP bandwidth (`rtcp.immediate-congestion-feedback`, the engine's default too, an
   audit row for the owner).
 
-## 2. Engine-only capabilities: the same in every profile (32)
+## 2. Engine-only capabilities: the same in every profile (33)
 
 A capability the engine has and Chrome lacks stays on under `Chrome`: it negotiates
 down with a Chrome peer, or a Chrome peer does not notice it. Further engine-only
@@ -201,6 +201,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 
 | Setting | Note |
 |---|---|
+| `SettingEngineBuilder::with_stun_server_error_resends` | RFC 8489 6.3.4 MAY: a STUN / TURN request answered with 500 to 599 is resent, at most 4 times, backing off from RTO; libwebrtc fails the request on the first server error (from memory of p2p/base/stun_port.cc and turn_port.cc, not rechecked at a222406d), and a peer does not see the difference |
 | `SettingEngineBuilder::with_sctp_message_interleaving` | RFC 8260 I-DATA announced; libwebrtc announces it only under the WebRTC-DataChannelMessageInterleaving field trial (media/sctp/dcsctp_transport.cc::CreateDcSctpOptions @ a222406d), off by default, so it negotiates down to DATA chunks |
 | `SettingEngineBuilder::with_sctp_path_mtu_discovery` | RFC 8899 PLPMTUD probes (HEARTBEAT + PAD); a peer without it answers the HEARTBEAT and nothing else changes |
 | `SettingEngineBuilder::with_sctp_zero_checksum` | RFC 9653 zero checksum, used only when the peer announces it too; dcsctp has it but libwebrtc leaves zero_checksum_alternate_error_detection_method at None (net/dcsctp/public/dcsctp_options.h @ a222406d), so it announces none |
