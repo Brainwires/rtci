@@ -930,7 +930,7 @@ impl PacerInterceptor {
                 lowest = lowest.min(flow.start(virtual_time));
             }
         }
-        own > lowest
+        own > lowest || lowest.is_finite()
     }
 
     /// An audio packet leaves (at once, or held until its turn: `held`): while other streams
