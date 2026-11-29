@@ -671,6 +671,10 @@ const MAX_PROBE_FILL_OCTETS: usize = crate::cc::probe::PROBE_MAX_OCTETS;
 /// The most packets one probe cluster is filled with.
 const MAX_PROBE_FILL_PACKETS: usize = 128;
 
+/// The most probe clusters left to a FEC encoder that are remembered until it says how much of
+/// each it filled.
+const MAX_FEC_PROBE_PENDING: usize = 8;
+
 /// The padding octets of one probe packet: the most RFC 3550 section 5.1 padding holds (its
 /// count is one octet).
 pub const PROBE_PADDING_OCTETS: u8 = 255;
@@ -806,6 +810,10 @@ pub struct NackResponderInterceptor {
     /// ([`FecProbeFiller`](crate::cc::probe::FecProbeFiller)): while one of them sends, a
     /// cluster the pacer sends is left to the FEC encoder (RFC 8854 section 8).
     fec_probe_streams: HashSet<u32>,
+    /// The clusters left to the FEC encoder, newest last, until it says how much of each it
+    /// filled ([`FecProbeFilled`](crate::cc::probe::FecProbeFilled)): the request, the pacer's
+    /// fill and the request's RTP session.
+    fec_probe_pending: VecDeque<(ProbeRequest, usize, Option<usize>)>,
 
     /// See [`NackResponderBuilder::with_rate_limit`].
     rate_limit: RetransmissionRateLimit,
@@ -865,6 +873,7 @@ impl NackResponderInterceptor {
             sessions: HashMap::new(),
             not_sending: HashSet::new(),
             fec_probe_streams: HashSet::new(),
+            fec_probe_pending: VecDeque::new(),
             rate_limit: RetransmissionRateLimit::default(),
             target_bps: None,
             minimum_bps: None,
@@ -1423,14 +1432,54 @@ impl NackResponderInterceptor {
         // RFC 8854 section 8: "when probing bandwidth ... FEC data SHOULD be used as the
         // additional data". A FEC encoder that fills clusters for a stream of the session that
         // sends gets the request next and fills it; the pacer (`fill`) sends what it makes.
-        if fill.is_some()
+        // What its repair packets leave unfilled is padded when it says how much it filled
+        // (`fec_probe_filled`): the cluster is always the size asked for.
+        if let Some(fill) = fill
             && self
                 .fec_probe_streams
                 .iter()
                 .any(|ssrc| in_session(ssrc) && !not_sending.contains(ssrc))
         {
+            if self.fec_probe_pending.len() == MAX_FEC_PROBE_PENDING {
+                self.fec_probe_pending.pop_front();
+            }
+            self.fec_probe_pending.push_back((*request, fill, session));
             return;
         }
+        self.pad_probe(now, request, fill, session);
+    }
+
+    /// The FEC encoder filled `filled.octets` of a cluster left to it: the rest of what the
+    /// pacer asked to be filled is padded here.
+    fn fec_probe_filled(&mut self, now: Instant, filled: &crate::cc::probe::FecProbeFilled) {
+        let Some(at) = self
+            .fec_probe_pending
+            .iter()
+            .position(|(request, _, _)| request.cluster == filled.cluster)
+        else {
+            return;
+        };
+        let Some((request, fill, session)) = self.fec_probe_pending.remove(at) else {
+            return;
+        };
+        let rest = fill.min(request.octets).saturating_sub(filled.octets);
+        if rest > 0 {
+            self.pad_probe(now, &request, Some(rest), session);
+        }
+    }
+
+    /// Pads `request`'s cluster on the RTX stream of the session's media stream that sent
+    /// most recently: `fill` octets when a pacer sends it, the whole cluster otherwise (see
+    /// `fill_probe`).
+    fn pad_probe(
+        &mut self,
+        now: Instant,
+        request: &ProbeRequest,
+        fill: Option<usize>,
+        session: Option<usize>,
+    ) {
+        let sessions = &self.sessions;
+        let not_sending = &self.not_sending;
         let Some(stream) = self
             .streams
             .iter_mut()
@@ -2409,6 +2458,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         }
         if let Some(filler) = msg.message.custom::<crate::cc::probe::FecProbeFiller>() {
             self.fec_probe_streams.insert(filler.ssrc);
+        }
+        // How much of a cluster left to it the FEC encoder filled: the rest is padded. The
+        // carrier ends here.
+        if let Some(filled) = msg
+            .message
+            .custom::<crate::cc::probe::FecProbeFilled>()
+            .copied()
+        {
+            self.fec_probe_filled(msg.now, &filled);
+            return Ok(());
         }
         // Streams that may not send from now on: what was sent of them is forgotten, so that
         // nothing of it is sent again, now or once they send again.
