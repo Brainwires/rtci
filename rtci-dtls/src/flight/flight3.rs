@@ -158,11 +158,12 @@ impl Flight for Flight3 {
                         is_client: false,
                         optional: true,
                     },
+                    // MUTATION (dtls-38-shd): ServerHelloDone optional.
                     HandshakeCachePullRule {
                         typ: HandshakeType::ServerHelloDone,
                         epoch: cfg.initial_epoch,
                         is_client: false,
-                        optional: false,
+                        optional: true,
                     },
                 ],
             )
