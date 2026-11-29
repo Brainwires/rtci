@@ -107,11 +107,7 @@ impl SendClock {
         if let Some(last) = self.last {
             // The shorter way round the circle: forward up to half of it, back otherwise.
             let forward = (raw + self.modulus - last) % self.modulus;
-            let delta = if forward <= self.modulus / 2 {
-                forward as i64
-            } else {
-                forward as i64 - self.modulus as i64
-            };
+            let delta = forward as i64 - if raw < last { self.modulus as i64 } else { 0 };
             self.unwrapped += delta;
         }
         self.last = Some(raw);
