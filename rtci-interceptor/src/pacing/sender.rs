@@ -813,6 +813,9 @@ impl PacerInterceptor {
         };
         let octets = rtp.payload.len() as f64;
         let repair = packet.message.has(&Attribute::Retransmission);
+        if repair {
+            return;
+        }
         let key = self.flow_key(rtp.header.ssrc);
         let index = self.flow_index(key);
         let virtual_time = self.virtual_time;
