@@ -263,15 +263,15 @@ fn test_query_retry() {
 
     let _query_id = client.query_now(now, "retry-test.local");
 
-    // Get initial query packet
-    let initial_packet = client.poll_write();
-    assert!(initial_packet.is_some());
+    // Get the initial query packets: the A question, then the AAAA question
+    assert!(client.poll_write().is_some());
+    assert!(client.poll_write().is_some());
 
     // No more packets until the retry interval
     assert!(client.poll_write().is_none());
 
     // RFC 6762 section 5.2: the first retry comes a second after the query, and each
-    // interval is twice the one before: retries at 1 s, 3 s, 7 s.
+    // interval is twice the one before: retries at 1 s, 3 s, 7 s, two packets each (A, AAAA).
     let mut retries = Vec::new();
     for tenth in 1..=80 {
         client
@@ -281,7 +281,7 @@ fn test_query_retry() {
             retries.push(tenth * 100);
         }
     }
-    assert_eq!(retries, vec![1000, 3000, 7000]);
+    assert_eq!(retries, vec![1000, 1000, 3000, 3000, 7000, 7000]);
 }
 
 #[test]

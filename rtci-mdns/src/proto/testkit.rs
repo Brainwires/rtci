@@ -216,6 +216,34 @@ pub(super) fn sent(conn: &mut Mdns, base: Instant) -> Vec<Sent> {
         .collect()
 }
 
+/// The query packets among `packets`, checked to carry one question each and to come in
+/// rounds of an A and then an AAAA question for one name, with the same class, queued at the
+/// same instant: the instant of each round.
+pub(super) fn query_rounds(packets: &[Sent]) -> Vec<Duration> {
+    let queries: Vec<&Sent> = packets.iter().filter(|p| !p.is_response()).collect();
+    assert!(
+        queries.len().is_multiple_of(2),
+        "an A and an AAAA question a round: {} query packets",
+        queries.len()
+    );
+    queries
+        .chunks(2)
+        .map(|round| {
+            let (a, aaaa) = (round[0], round[1]);
+            for packet in round {
+                assert_eq!(packet.msg.questions.len(), 1, "one question a message");
+                assert_eq!(&packet.raw[4..6], &[0, 1], "QDCOUNT 1");
+            }
+            let (qa, qaaaa) = (&a.msg.questions[0], &aaaa.msg.questions[0]);
+            assert_eq!((qa.typ, qaaaa.typ), (TYPE_A, TYPE_AAAA), "A, then AAAA");
+            assert_eq!(qa.key, qaaaa.key, "one name a round");
+            assert_eq!((qa.class, qa.unicast), (qaaaa.class, qaaaa.unicast));
+            assert_eq!(a.at, aaaa.at, "the two questions of a round leave together");
+            a.at
+        })
+        .collect()
+}
+
 /// Runs `conn`'s timers in order from `base + from` to `base + until` (both included),
 /// returning what it wrote on the way.
 pub(super) fn run(conn: &mut Mdns, base: Instant, from: Duration, until: Duration) -> Vec<Sent> {

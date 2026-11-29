@@ -16,8 +16,8 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 | MUST | 5071 | 28 | 12 | 0 | 1 | 0 | 0 | 648 | 5760 |
 | SHOULD | 969 | 8 | 3 | 0 | 5 | 0 | 0 | 329 | 1314 |
 | MAY | 508 | 2 | 1 | 11 | 22 | 62 | 0 | 177 | 783 |
-| PROC | 72 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 78 |
-| all | 6620 | 38 | 16 | 12 | 31 | 63 | 0 | 1155 | 7935 |
+| PROC | 73 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 79 |
+| all | 6621 | 38 | 16 | 12 | 31 | 63 | 0 | 1155 | 7936 |
 
 ## RFC behaviour tested
 
@@ -29,7 +29,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | MUST | 5112 | 5111 | 100.0 | 5071 | 99.2 |
 | SHOULD | 985 | 980 | 99.5 | 969 | 98.4 |
 | MAY | 606 | 511 | 84.3 | 508 | 83.8 |
-| PROC | 77 | 72 | 93.5 | 72 | 93.5 |
+| PROC | 78 | 73 | 93.6 | 73 | 93.6 |
 
 ## Per file
 
@@ -160,7 +160,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc6762.md` | MUST | 62 | 0 | 0 | 0 | 0 | 0 | 0 | 8 | 70 |
 | `rfc6762.md` | SHOULD | 30 | 0 | 0 | 0 | 0 | 0 | 0 | 8 | 38 |
 | `rfc6762.md` | MAY | 4 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 6 |
-| `rfc6762.md` | PROC | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
+| `rfc6762.md` | PROC | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | `rfc6904.md` | MUST | 15 | 0 | 0 | 0 | 0 | 0 | 0 | 8 | 23 |
 | `rfc6904.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 3 |
 | `rfc6904.md` | MAY | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |

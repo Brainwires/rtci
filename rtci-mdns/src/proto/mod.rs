@@ -154,8 +154,8 @@ pub enum MdnsEvent {
 /// This implements a sans-I/O mDNS resolver and host-name responder (RFC 6762, as far as
 /// draft-ietf-mmusic-mdns-ice-candidates uses it):
 ///
-/// - **Resolver**: a query asks for a name's A and AAAA records and is retried at doubling
-///   intervals until it is answered or times out. Answers are cached for their TTL, so a name
+/// - **Resolver**: a query asks for a name's A and AAAA records, one question a message, and is
+///   retried at doubling intervals until it is answered or times out. Answers are cached for their TTL, so a name
 ///   seen in an announcement or resolved before answers at once.
 /// - **Responder**: each local name owns one address record. A name is probed for unless it is
 ///   a random `<uuid>.local` name, announced twice, answered (by multicast at most once a
@@ -253,8 +253,9 @@ pub enum MdnsEvent {
 /// 1. Call [`Mdns::query_now()`] (sent at once) or [`Mdns::schedule_query()`] (sent from the
 ///    next `handle_timeout`; after a random 20 to 120 ms with
 ///    [`MdnsConfig::with_first_query_delay`]) with the hostname to resolve
-/// 2. Retrieve the query packet from [`poll_write()`](sansio::Protocol::poll_write)
-/// 3. Send the packet to the mDNS multicast address
+/// 2. Retrieve the query packets (the A question, then the AAAA question) from
+///    [`poll_write()`](sansio::Protocol::poll_write)
+/// 3. Send the packets to the mDNS multicast address
 /// 4. When responses arrive, pass them to [`handle_read()`](sansio::Protocol::handle_read)
 /// 5. Check [`poll_event()`](sansio::Protocol::poll_event) for [`MdnsEvent::QueryAnswered`]
 /// 6. Call [`handle_timeout()`](sansio::Protocol::handle_timeout) when
@@ -547,7 +548,8 @@ impl Mdns {
 
     /// Start a new mDNS query for the given name, sending it at once.
     ///
-    /// The query asks for the name's A and AAAA records. It is retried after the configured
+    /// The query asks for the name's A and AAAA records, each question in a message of its own
+    /// (Chromium's mDNS responder ignores a message of more than one question). It is retried after the configured
     /// interval, then at doubling intervals (RFC 6762 section 5.2), until either:
     /// - An answer is received (emits [`MdnsEvent::QueryAnswered`])
     /// - The query times out (emits [`MdnsEvent::QueryTimeout`])
@@ -579,9 +581,12 @@ impl Mdns {
     /// // Start a query
     /// let query_id = mdns.query_now(Instant::now(), "printer.local");
     ///
-    /// // The query packet is now queued
-    /// let packet = mdns.poll_write().expect("query packet should be queued");
-    /// assert_eq!(packet.transport.peer_addr.to_string(), "224.0.0.251:5353");
+    /// // The query packets are now queued: the A question, then the AAAA question
+    /// let a = mdns.poll_write().expect("query packet should be queued");
+    /// assert_eq!(a.transport.peer_addr.to_string(), "224.0.0.251:5353");
+    /// let aaaa = mdns.poll_write().expect("query packet should be queued");
+    /// assert_eq!(aaaa.transport.peer_addr.to_string(), "224.0.0.251:5353");
+    /// assert!(mdns.poll_write().is_none());
     ///
     /// // Track the query
     /// assert!(mdns.is_query_pending(query_id));
@@ -1101,15 +1106,17 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Mdns {
     /// let mut mdns = Mdns::new(start, MdnsConfig::default());
     /// mdns.query_now(start, "device.local");
     ///
-    /// // Consume initial packet
-    /// mdns.poll_write();
+    /// // Consume the initial packets (A and AAAA)
+    /// while mdns.poll_write().is_some() {}
     ///
     /// // The first retry is due one second after the query
     /// assert_eq!(mdns.poll_timeout(), Some(start + Duration::from_secs(1)));
     /// mdns.handle_timeout(start + Duration::from_secs(1)).unwrap();
     ///
-    /// // A retry packet should be queued
+    /// // The retry packets should be queued
     /// assert!(mdns.poll_write().is_some());
+    /// assert!(mdns.poll_write().is_some());
+    /// assert!(mdns.poll_write().is_none());
     /// ```
     fn handle_timeout(&mut self, now: Self::Time) -> Result<()> {
         if self.closed {

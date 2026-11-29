@@ -32,6 +32,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
+  query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
+  RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
+  its retries packed the questions of every name due together (reconfirmation queries too).
+  Chromium's mDNS responder, which answers for the names in Chrome's ICE candidates, drops a
+  query whose question count is not one (chromium/src `net/dns/dns_query.cc`
+  `DnsQuery::Parse`), so such a name resolved only from Chrome's announcement, which it sends
+  when it makes a name and not when it gives an existing one to another connection, or through
+  a peer-reflexive candidate. Now every query message carries one question: the A question,
+  then the AAAA question, on the first round and on every retry. RFC 6762 section 5.3 makes
+  the two forms equivalent ("purely an efficiency optimization"), Firefox's responder takes
+  either, and pion/mdns made the same change; the default is the same in every profile and
+  there is no setting. A query costs two messages a round instead of one (retries of several
+  names one per question instead of shared), within the message budget (`MdnsRateLimit`); an
+  AAAA question the budget holds back goes out as soon as it allows, before the series moves
+  on. No API change. With `with_unicast_response(true)` the first round still asks QU, which
+  Chromium's responder also refuses (its question class must be IN): the name then resolves
+  on the first retry (`test_against_a_chromium_like_responder_the_unicast_response_bit_costs_a_second`).
+  Browser cell: `mDNS-hidden browser candidates resolve on the Rust side by query, with no
+  announcement`.
+
 - **Stronger FEC waits until the source rate has been reduced**
   (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
   FEC protection MAY be applied only after the source rate has been reduced"; audit row

@@ -97,9 +97,9 @@ fn test_query_timeout_behavior() {
     let query_id = conn.query_now(now, "invalid-host.local");
     assert!(conn.is_query_pending(query_id));
 
-    // Consume the initial query packet
-    let packet = conn.poll_write();
-    assert!(packet.is_some());
+    // Consume the initial query packets: the A question, then the AAAA question
+    assert!(conn.poll_write().is_some());
+    assert!(conn.poll_write().is_some());
 
     // No more packets yet
     assert!(conn.poll_write().is_none());
@@ -112,10 +112,13 @@ fn test_query_timeout_behavior() {
     let result = conn.handle_timeout(retry_at);
     assert!(result.is_ok());
 
-    // Should have a retry packet queued
-    let packet = conn.poll_write();
-    assert!(packet.is_some());
-    assert_eq!(packet.unwrap().transport.peer_addr, MDNS_DEST_ADDR);
+    // Should have the retry packets queued (A, AAAA)
+    for _ in 0..2 {
+        let packet = conn.poll_write();
+        assert!(packet.is_some());
+        assert_eq!(packet.unwrap().transport.peer_addr, MDNS_DEST_ADDR);
+    }
+    assert!(conn.poll_write().is_none());
 
     // Query still pending (no answer received)
     assert!(conn.is_query_pending(query_id));
@@ -158,10 +161,10 @@ fn test_multiple_queries() {
     assert!(conn.is_query_pending(query2));
     assert!(conn.is_query_pending(query3));
 
-    // Should have 3 packets queued
-    assert!(conn.poll_write().is_some());
-    assert!(conn.poll_write().is_some());
-    assert!(conn.poll_write().is_some());
+    // Should have 6 packets queued: an A and an AAAA question for each name
+    for _ in 0..6 {
+        assert!(conn.poll_write().is_some());
+    }
     assert!(conn.poll_write().is_none());
 
     // Cancel one query
@@ -420,9 +423,13 @@ fn test_registered_names_resolve_to_their_own_addresses() {
     let q6 = client.query_now(now, "aaaaaaaa-0000-4000-8000-000000000002.local");
     let q_unknown = client.query_now(now, "aaaaaaaa-0000-4000-8000-000000000003.local");
 
-    assert_eq!(deliver(&mut client, client_ip, &mut server, now), 3);
-    // One answer per known name, none for the unknown one.
-    assert_eq!(deliver(&mut server, server_ip, &mut client, now), 2);
+    // An A and an AAAA question for each name, each in a message of its own.
+    assert_eq!(deliver(&mut client, client_ip, &mut server, now), 6);
+    // Answers (and NSEC records for the family a name lacks) for the known names, none for
+    // the unknown one; how many messages they take depends on the per-record multicast
+    // limits.
+    let responses = deliver(&mut server, server_ip, &mut client, now);
+    assert!((2..=4).contains(&responses), "{responses} responses");
 
     let mut got = answers(&mut client);
     got.sort();
@@ -456,11 +463,15 @@ fn test_queries_ask_for_both_families() {
     let now = Instant::now();
     let mut conn = Mdns::new(now, MdnsConfig::default());
     conn.query_now(now, "x.local");
-    let packet = conn.poll_write().unwrap();
-    let mut parser = crate::message::parser::Parser::default();
-    parser.start(&packet.message).unwrap();
-    let types: Vec<DnsType> = std::iter::from_fn(|| parser.question().ok())
-        .map(|q| q.typ)
+    // One question a message: the A question, then the AAAA question.
+    let types: Vec<Vec<DnsType>> = std::iter::from_fn(|| conn.poll_write())
+        .map(|packet| {
+            let mut parser = crate::message::parser::Parser::default();
+            parser.start(&packet.message).unwrap();
+            std::iter::from_fn(|| parser.question().ok())
+                .map(|q| q.typ)
+                .collect()
+        })
         .collect();
-    assert_eq!(types, vec![DnsType::A, DnsType::Aaaa]);
+    assert_eq!(types, vec![vec![DnsType::A], vec![DnsType::Aaaa]]);
 }

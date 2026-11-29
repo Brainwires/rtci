@@ -97,3 +97,93 @@ function resolvedName(pairs) {
       (p.state === "succeeded" || working.includes(p.remotePort)),
   );
 }
+
+// The cell above resolves Chromium's name from the Rust side's cache: Chromium announces a new
+// name twice, a second apart (chromium/src 8dafa8bc services/network/mdns_responder.cc
+// MdnsResponder::CreateNameForAddress, kMinNumAnnouncementsToSend), and the Rust session's
+// mDNS socket, open since the WebSocket connected, hears it before the candidate arrives. This
+// one has the Rust side resolve the name BY QUERY: a second session in the same page opens its
+// mDNS socket after the announcements are over, and Chromium gives the second peer connection
+// the name it already made for the address, without announcing it again (the same function's
+// existing-name branch only counts a reference). Its `.local` pair then exists only if Rust's
+// own query was answered. Chromium's responder takes a query of exactly one question of class
+// IN (net/dns/dns_query.cc DnsQuery::Parse, called from mdns_responder.cc
+// SocketHandler::HandlePacket); a query that packs the A and AAAA questions is dropped.
+// Firefox announces nothing (dom/media/webrtc/transport/mdns_service/src/lib.rs answers
+// queries only), so it resolves by query in both sessions.
+test("mDNS-hidden browser candidates resolve on the Rust side by query, with no announcement", async ({ page }) => {
+  const r = await page.evaluate(async ([ws]) => {
+    const names = (s) => s.localCandidates.filter((c) => / typ host/.test(c))
+      .map((c) => c.split(" ")[4]).filter((a) => /\.local$/.test(a));
+    const first = await Interop.open(ws, {});
+    first.pc.createDataChannel("mdns-first");
+    await first.negotiate();
+    await Interop.until(() => first.localCandidates.length > 0 || first.pc.iceGatheringState === "complete", 10000, "a candidate")
+      .catch(() => {});
+    const firstNames = names(first);
+    if (firstNames.length === 0) {
+      first.close();
+      return { notHidden: true, hosts: first.localCandidates };
+    }
+    await first.connected();
+    // Chromium's two announcements are a second apart from the name's creation; the second
+    // session's Rust peer (and its mDNS socket) comes after them. The first session stays
+    // open: closing it would drop the name (with a goodbye) and the next one would be new.
+    await new Promise((res) => setTimeout(res, 3000));
+    const second = await Interop.open(ws, {});
+    const dc = second.pc.createDataChannel("mdns-second");
+    await second.negotiate();
+    await Interop.until(() => names(second).length > 0 || second.pc.iceGatheringState === "complete", 10000, "a candidate")
+      .catch(() => {});
+    const secondNames = names(second);
+    await second.connected();
+    const e = await Interop.echo(dc, 5);
+    await e.wait(5, 15000);
+    let report = await second.report();
+    const deadline = Date.now() + 10000;
+    const localPair = (pairs) => pairs.some((p) => p.remoteType === "host" && /\.local$/.test(p.remoteAddress || ""));
+    while (!localPair(report.stats.candidatePairs) && Date.now() < deadline) {
+      await new Promise((res) => setTimeout(res, 250));
+      report = await second.report();
+    }
+    second.close();
+    first.close();
+    return {
+      firstNames,
+      secondNames,
+      echoed: e.got.length,
+      remote: report.stats.remoteCandidates,
+      pairs: report.stats.candidatePairs,
+    };
+  }, [WS]);
+  naBrowser(
+    r.notHidden,
+    "this browser's default host candidates carry its address, not an mDNS name",
+    `its own icecandidate events with default settings: ${JSON.stringify(r.hosts)}`,
+  );
+  // See the cell above: nothing answers for WebKit's names in the test image.
+  naEnv(
+    test.info().project.name.startsWith("webkit") && !r.pairs.some((p) => /\.local$/.test(p.remoteAddress || "")),
+    "the test image runs no Avahi daemon, which WebKitGTK / WPE register their mDNS candidate names with",
+    "WebKit Source/WebKit/NetworkProcess/glib/NetworkMDNSRegisterGLib.cpp (org.freedesktop.Avahi " +
+      "EntryGroup.AddAddress on the system bus); the image (mcr.microsoft.com/playwright, " +
+      "scripts/test-env/Dockerfile) installs no avahi-daemon or system dbus",
+  );
+  expect(r.echoed).toBe(5);
+  expect(r.secondNames.length, `the second connection's host candidates: ${JSON.stringify(r.secondNames)}`).toBeGreaterThan(0);
+  if (test.info().project.name.startsWith("chromium")) {
+    // The precondition: the second connection's name is the first one's, which Chromium
+    // announced only when it made it (before the second Rust session opened its socket).
+    expect(
+      r.secondNames.some((n) => r.firstNames.includes(n)),
+      `first ${JSON.stringify(r.firstNames)}, second ${JSON.stringify(r.secondNames)}: a name made for the second ` +
+        "connection would have been announced, and the cell would not show resolution by query",
+    ).toBe(true);
+  }
+  // Resolved by query: the agent pairs a `.local` candidate only once its name resolved, and
+  // the second Rust session heard no announcement of it.
+  expect(
+    r.pairs.some((p) => p.remoteType === "host" && /\.local$/.test(p.remoteAddress || "")),
+    `the second Rust session's candidate pairs: ${JSON.stringify(r.pairs)}; remote candidates: ${JSON.stringify(r.remote)}`,
+  ).toBe(true);
+});

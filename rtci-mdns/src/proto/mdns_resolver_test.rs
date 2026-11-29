@@ -14,7 +14,7 @@ const OWNER_SRC: &str = "192.168.1.50:5353";
 fn asking(base: Instant, config: MdnsConfig) -> (Mdns, QueryId) {
     let mut conn = Mdns::new(base, config);
     let id = conn.query_now(base, UUID_1);
-    assert_eq!(sent(&mut conn, base).len(), 1);
+    assert_eq!(query_rounds(&sent(&mut conn, base)), vec![ms(0)]);
     (conn, id)
 }
 
@@ -35,11 +35,7 @@ fn resolves(bytes: &[u8], from: &str) -> bool {
 }
 
 fn query_times(packets: &[Sent]) -> Vec<Duration> {
-    packets
-        .iter()
-        .filter(|p| !p.is_response())
-        .map(|p| p.at)
-        .collect()
+    query_rounds(packets)
 }
 
 // RFC 6762 section 5.2: one second between the first two queries, then at least double each
@@ -78,7 +74,7 @@ fn test_first_retry_is_no_sooner_than_a_second() {
     let base = Instant::now();
     let mut conn = Mdns::new(base, config().with_query_interval(ms(100)));
     conn.query_now(base, UUID_1);
-    assert_eq!(sent(&mut conn, base).len(), 1);
+    assert_eq!(query_rounds(&sent(&mut conn, base)), vec![ms(0)]);
     assert_eq!(conn.poll_timeout(), Some(base + ms(1000)));
     let out = run(&mut conn, base, ms(0), ms(1000));
     assert_eq!(query_times(&out), vec![ms(1000)]);
@@ -92,7 +88,11 @@ fn test_unanswered_query_ends_after_thirty_seconds_by_default() {
     let mut conn = Mdns::new(base, config());
     let id = conn.query_now(base, UUID_1);
     let out = run(&mut conn, base, ms(0), ms(29_999));
-    assert_eq!(out.len(), 5, "sent at 0, 1, 3, 7 and 15 s");
+    assert_eq!(
+        query_rounds(&out),
+        vec![ms(0), ms(1000), ms(3000), ms(7000), ms(15000)],
+        "sent at 0, 1, 3, 7 and 15 s"
+    );
     assert!(conn.is_query_pending(id));
     assert_eq!(conn.poll_timeout(), Some(base + ms(30_000)));
 
@@ -122,11 +122,12 @@ fn test_scheduled_query_first_goes_out_after_20_to_120_ms() {
             "the caller is asked for the time"
         );
         let out = run(&mut conn, base, ms(0), ms(500));
-        assert_eq!(out.len(), 1);
-        assert!((ms(20)..=ms(120)).contains(&out[0].at), "{:?}", out[0].at);
+        let rounds = query_rounds(&out);
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert!((ms(20)..=ms(120)).contains(&rounds[0]), "{:?}", rounds[0]);
         // The retry is a second after the query, not after it was scheduled.
-        assert_eq!(conn.poll_timeout(), Some(base + out[0].at + ms(1000)));
-        waits.insert(out[0].at);
+        assert_eq!(conn.poll_timeout(), Some(base + rounds[0] + ms(1000)));
+        waits.insert(rounds[0]);
     }
     assert!(waits.len() > 10, "the wait is random: {waits:?}");
 
@@ -137,41 +138,41 @@ fn test_scheduled_query_first_goes_out_after_20_to_120_ms() {
         "not before the caller gives the time"
     );
     conn.handle_timeout(base).unwrap();
-    assert_eq!(sent(&mut conn, base).len(), 1, "without the delay: at once");
+    assert_eq!(
+        query_rounds(&sent(&mut conn, base)),
+        vec![ms(0)],
+        "without the delay: at once"
+    );
 }
 
-// RFC 6762 sections 5.2, 18: a query leaves from port 5353 for the group, with ID, flags and
-// record counts zero, asking for A and AAAA, and without the unicast-response bit.
+// RFC 6762 sections 5.2, 5.3, 18: a query leaves from port 5353 for the group, with ID, flags
+// and record counts zero, asking for A and then AAAA, one question a message, and without the
+// unicast-response bit.
 #[test]
 fn test_query_message_format() {
     let base = Instant::now();
     let mut conn = Mdns::new(base, config());
     conn.query_now(base, UUID_1);
     let out = run(&mut conn, base, ms(0), ms(1000));
-    assert_eq!(out.len(), 2, "the query and its first retry");
+    assert_eq!(
+        out.len(),
+        4,
+        "the query and its first retry, two messages each"
+    );
+    let mut asked: Vec<(u16, u16, bool)> = Vec::new();
     for packet in &out {
         assert_eq!(packet.from, "0.0.0.0:5353".parse().unwrap());
         assert_eq!(packet.to, MDNS_DEST_ADDR);
-        // ID 0; QR, OPCODE, AA, TC, RD, RA, Z, AD, CD, RCODE all 0; two questions, no records.
-        assert_eq!(&packet.raw[..12], &[0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
-        let asked: Vec<(u16, u16, bool)> = packet
-            .msg
-            .questions
-            .iter()
-            .map(|q| (q.typ, q.class, q.unicast))
-            .collect();
-        assert_eq!(
-            asked,
-            vec![(TYPE_A, CLASS_IN, false), (TYPE_AAAA, CLASS_IN, false)]
-        );
-        assert!(
-            packet
-                .msg
-                .questions
-                .iter()
-                .all(|q| q.name == format!("{UUID_1}."))
-        );
+        // ID 0; QR, OPCODE, AA, TC, RD, RA, Z, AD, CD, RCODE all 0; one question, no records.
+        assert_eq!(&packet.raw[..12], &[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(packet.msg.questions.len(), 1);
+        let q = &packet.msg.questions[0];
+        assert_eq!(q.name, format!("{UUID_1}."));
+        asked.push((q.typ, q.class, q.unicast));
     }
+    let round = [(TYPE_A, CLASS_IN, false), (TYPE_AAAA, CLASS_IN, false)];
+    assert_eq!(asked, [round, round].concat());
+    assert_eq!(query_rounds(&out), vec![ms(0), ms(1000)]);
 }
 
 // draft-ietf-mmusic-mdns-ice-candidates section 3.2.1, RFC 6762 section 5.4: when asked to,
@@ -182,17 +183,27 @@ fn test_unicast_response_bit_is_set_on_the_first_query_only() {
     let mut conn = Mdns::new(base, config().with_unicast_response(true));
     conn.query_now(base, UUID_1);
     let out = run(&mut conn, base, ms(0), ms(3000));
-    assert_eq!(out.len(), 3);
+    assert_eq!(query_rounds(&out), vec![ms(0), ms(1000), ms(3000)]);
     let unicast: Vec<Vec<bool>> = out
         .iter()
         .map(|p| p.msg.questions.iter().map(|q| q.unicast).collect())
         .collect();
     assert_eq!(
         unicast,
-        vec![vec![true, true], vec![false, false], vec![false, false]]
+        vec![
+            vec![true],
+            vec![true],
+            vec![false],
+            vec![false],
+            vec![false],
+            vec![false]
+        ],
+        "both questions of the first round, each in its message"
     );
     // The bit is the top bit of the class field, which stays IN.
-    assert_eq!(&out[0].raw[out[0].raw.len() - 2..], &[0x80, 0x01]);
+    for packet in &out[..2] {
+        assert_eq!(&packet.raw[packet.raw.len() - 2..], &[0x80, 0x01]);
+    }
 }
 
 // RFC 6762 section 6: a unicast response is taken only for a question that asked for one
@@ -490,7 +501,11 @@ fn test_cached_address_expires_at_its_ttl() {
 
     let id = conn.query_now(base + ms(120_000), UUID_1);
     assert!(conn.is_query_pending(id), "the record has expired");
-    assert_eq!(sent(&mut conn, base).len(), 1, "so the name is asked for");
+    assert_eq!(
+        query_rounds(&sent(&mut conn, base)),
+        vec![ms(120_000)],
+        "so the name is asked for"
+    );
 }
 
 // RFC 6762 section 10.1: a goodbye is acted on a second later, not at once; and it resolves
@@ -613,7 +628,7 @@ fn test_known_answers_of_a_query_are_not_cached() {
     deliver(&mut conn, base, OWNER_SRC, &query);
     let id = conn.query_now(base, UUID_1);
     assert!(conn.is_query_pending(id));
-    assert_eq!(sent(&mut conn, base).len(), 1);
+    assert_eq!(query_rounds(&sent(&mut conn, base)), vec![ms(0)]);
 }
 
 // RFC 6762 section 7.3: the same question, multicast by another host, counts as ours sent.
@@ -709,7 +724,7 @@ fn test_network_change_empties_the_cache() {
     conn.network_changed();
     let id = conn.query_now(base, UUID_1);
     assert!(conn.is_query_pending(id));
-    assert_eq!(sent(&mut conn, base).len(), 1);
+    assert_eq!(query_rounds(&sent(&mut conn, base)), vec![ms(0)]);
 }
 
 /// One query for `UUID_1` between two hosts in virtual time, a millisecond at a time: this
@@ -821,5 +836,272 @@ fn the_unicast_response_bit_costs_a_second_when_another_socket_holds_the_port() 
     assert!(
         (ms(1_000)..=ms(1_100)).contains(&qu_beside_another),
         "QU beside another responder waits for the retry: {qu_beside_another:?}"
+    );
+}
+
+/// The query packets for `name` among `packets`: (when, type, class with its top bit).
+fn questions_for(packets: &[Sent], name: &str) -> Vec<(Duration, u16, u16)> {
+    let name = format!("{name}.");
+    packets
+        .iter()
+        .filter(|p| !p.is_response())
+        .flat_map(|p| {
+            p.msg.questions.iter().filter(|q| q.name == name).map(|q| {
+                let top = if q.unicast { CLASS_TOP_BIT } else { 0 };
+                (p.at, q.typ, q.class | top)
+            })
+        })
+        .collect()
+}
+
+// RFC 6762 section 5.3: several questions in one message mean no more than one message per
+// question, and Chromium's mDNS responder drops a query whose QDCOUNT is not 1 (chromium/src
+// net/dns/dns_query.cc `DnsQuery::Parse`). Every query message carries one question: the A and
+// the AAAA question of a name go in messages of their own, on the first round and on every
+// retry, for one name and for several due together (the retries used to share a message).
+#[test]
+fn test_every_query_message_carries_one_question_for_one_name_and_for_several() {
+    let base = Instant::now();
+    for unicast in [false, true] {
+        let mut conn = Mdns::new(
+            base,
+            config()
+                .without_query_timeout()
+                .with_unicast_response(unicast),
+        );
+        let names = [UUID_1, UUID_2, "aaaaaaaa-0000-4000-8000-000000000003.local"];
+        for name in names {
+            conn.schedule_query(name);
+        }
+        let out = run(&mut conn, base, ms(0), ms(7_000));
+        assert!(!out.is_empty(), "the queries went out");
+        for packet in &out {
+            assert!(!packet.is_response());
+            assert_eq!(packet.msg.questions.len(), 1, "one question a message");
+            assert_eq!(&packet.raw[4..6], &[0, 1], "QDCOUNT 1");
+        }
+        let rounds = [ms(0), ms(1_000), ms(3_000), ms(7_000)];
+        assert_eq!(
+            query_rounds(&out),
+            rounds.iter().flat_map(|&t| [t; 3]).collect::<Vec<_>>(),
+            "three names, a round each at 0, 1, 3 and 7 s"
+        );
+        let qu = CLASS_IN | CLASS_TOP_BIT;
+        for name in names {
+            let mut expected = Vec::new();
+            for (i, &at) in rounds.iter().enumerate() {
+                // The first round asks for a unicast response when configured to; a retry
+                // never does (RFC 6762 section 5.4).
+                let class = if unicast && i == 0 { qu } else { CLASS_IN };
+                expected.push((at, TYPE_A, class));
+                expected.push((at, TYPE_AAAA, class));
+            }
+            assert_eq!(questions_for(&out, name), expected, "{name}, QU {unicast}");
+        }
+    }
+}
+
+// The message budget may let the A question of a round go and hold its AAAA question: the
+// AAAA question goes out as soon as the budget allows, the A question is not asked twice, and
+// the series (RFC 6762 section 5.2) moves on from the round's last message.
+#[test]
+fn test_an_aaaa_question_the_budget_holds_back_goes_out_before_the_series_moves_on() {
+    let base = Instant::now();
+    let limit = MdnsRateLimit::new(1, 1);
+    let mut conn = Mdns::new(
+        base,
+        config().without_query_timeout().with_rate_limit(limit),
+    );
+    conn.query_now(base, UUID_1);
+    let first = sent(&mut conn, base);
+    assert_eq!(
+        questions_for(&first, UUID_1),
+        vec![(ms(0), TYPE_A, CLASS_IN)]
+    );
+    assert_eq!(
+        conn.poll_timeout(),
+        Some(base + ms(1_000)),
+        "waits for the budget"
+    );
+    let out = run(&mut conn, base, ms(0), ms(4_500));
+    assert!(out.iter().all(|p| p.msg.questions.len() == 1));
+    assert_eq!(
+        questions_for(&out, UUID_1),
+        vec![
+            (ms(1_000), TYPE_AAAA, CLASS_IN),
+            (ms(2_000), TYPE_A, CLASS_IN),
+            (ms(3_000), TYPE_AAAA, CLASS_IN),
+        ],
+        "the round of 0 s ends at 1 s, its retry is due a second later and ends at 3 s"
+    );
+    assert_eq!(
+        conn.poll_timeout(),
+        Some(base + ms(5_000)),
+        "then two seconds"
+    );
+}
+
+/// Whether a responder that parses a query as Chromium's does would take `message`
+/// (chromium/src 8dafa8bc `services/network/mdns_responder.cc` passes every datagram to
+/// `DnsQuery::Parse`, which in `net/dns/dns_query.cc` refuses a QDCOUNT other than 1 and a
+/// QCLASS other than IN, so a set unicast-response bit too).
+fn chromium_takes(message: &[u8]) -> bool {
+    let Some(msg) = wire::parse(message) else {
+        return false;
+    };
+    message.get(4..6) == Some(&[0, 1][..])
+        && msg.questions.len() == 1
+        && msg.questions[0].class == CLASS_IN
+        && !msg.questions[0].unicast
+}
+
+/// What a resolver with `config`, asking for each of `names`, saw from a responder that owns
+/// them at `OWNER` and takes queries as [`chromium_takes`] says, answering by multicast only
+/// (as Chromium's does). The responder hears nothing before `deaf_until`.
+struct AgainstChromium {
+    /// When each name resolved, from the resolver's first `handle_timeout`.
+    resolved: Vec<Option<Duration>>,
+    /// Query messages the responder refused by the Chromium rule.
+    refused: usize,
+    /// Query messages it took.
+    taken: usize,
+}
+
+fn against_chromium_like_responder(
+    config: MdnsConfig,
+    names: &[&str],
+    deaf_until: Duration,
+) -> AgainstChromium {
+    let base = Instant::now();
+    let own_src = "192.168.1.30:5353";
+    let mut owner = Mdns::new(
+        base,
+        MdnsConfig::default()
+            .with_jitter_seed(2)
+            .with_unicast_replies(false),
+    );
+    for name in names {
+        assert!(owner.add_local_name(name, ip(OWNER)));
+    }
+    // The owner announces at 0 s and 1 s, which the resolver does not hear.
+    let _ = run(&mut owner, base, ms(0), ms(5_000));
+    let start = base + ms(5_000);
+    let mut resolver = Mdns::new(base, config);
+    let ids: Vec<QueryId> = names.iter().map(|n| resolver.schedule_query(n)).collect();
+    let datagram = |now: Instant, from: &str, bytes: BytesMut| TaggedBytesMut {
+        now,
+        transport: TransportContext {
+            local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), MDNS_PORT),
+            peer_addr: from.parse().unwrap(),
+            transport_protocol: TransportProtocol::UDP,
+            ecn: None,
+        },
+        message: bytes,
+    };
+    let mut seen = AgainstChromium {
+        resolved: vec![None; names.len()],
+        refused: 0,
+        taken: 0,
+    };
+    for step in 0..3_000u64 {
+        let now = start + ms(step);
+        resolver.handle_timeout(now).unwrap();
+        owner.handle_timeout(now).unwrap();
+        while let Some(packet) = resolver.poll_write() {
+            assert_eq!(packet.transport.peer_addr, MDNS_DEST_ADDR);
+            if ms(step) < deaf_until {
+                continue;
+            }
+            if !chromium_takes(&packet.message) {
+                seen.refused += 1;
+                continue;
+            }
+            seen.taken += 1;
+            owner
+                .handle_datagram(datagram(now, own_src, packet.message), ip("224.0.0.251"))
+                .unwrap();
+        }
+        while let Some(packet) = owner.poll_write() {
+            assert_eq!(
+                packet.transport.peer_addr, MDNS_DEST_ADDR,
+                "answered by multicast"
+            );
+            resolver
+                .handle_datagram(datagram(now, OWNER_SRC, packet.message), ip("224.0.0.251"))
+                .unwrap();
+        }
+        for (id, addr) in answered(&mut resolver) {
+            assert_eq!(addr, ip(OWNER));
+            if let Some(i) = ids.iter().position(|&q| q == id) {
+                seen.resolved[i].get_or_insert(ms(step));
+            }
+        }
+        if seen.resolved.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    seen
+}
+
+// Interop with Chromium's mDNS responder, the one that answers for the `.local` names in
+// Chrome's ICE candidates: it drops a query of more than one question. The resolver's names
+// resolve through a responder that takes only one-question QM queries: at once on the first
+// round, and through the retry round when the responder missed the first, with two names due
+// together. A packed query (A and AAAA in one message, as this crate sent until mdns-2) is
+// refused by it, so a resolver that packed never resolved such a name by query.
+#[test]
+fn test_names_resolve_through_a_responder_that_takes_one_question_a_query_only() {
+    // The simulated responder is the Chromium rule: a packed query and a QU question are
+    // refused, a one-question QM query is taken.
+    assert!(!chromium_takes(&query_for(UUID_1)));
+    assert!(chromium_takes(&message(
+        0,
+        QUERY,
+        &[(UUID_1, TYPE_A, CLASS_IN)],
+        &[],
+        &[],
+        &[]
+    )));
+    assert!(!chromium_takes(&message(
+        0,
+        QUERY,
+        &[(UUID_1, TYPE_A, CLASS_IN | CLASS_TOP_BIT)],
+        &[],
+        &[],
+        &[]
+    )));
+
+    let names = [UUID_1, UUID_2];
+    let at_once = against_chromium_like_responder(config(), &names, ms(0));
+    assert_eq!(at_once.refused, 0, "no query is refused");
+    assert!(at_once.taken >= 2, "{} taken", at_once.taken);
+    for resolved in &at_once.resolved {
+        let resolved = resolved.expect("resolved by query");
+        assert!(resolved <= ms(5), "on the first round: {resolved:?}");
+    }
+
+    let on_retry = against_chromium_like_responder(config(), &names, ms(500));
+    assert_eq!(on_retry.refused, 0, "no retry is refused");
+    for resolved in &on_retry.resolved {
+        let resolved = resolved.expect("resolved by query");
+        assert!(
+            (ms(1_000)..=ms(1_005)).contains(&resolved),
+            "on the retry round: {resolved:?}"
+        );
+    }
+}
+
+// With the unicast-response setting on (MDNSICE-3.2.1-4), Chromium's responder refuses the QU
+// first round (its QCLASS is not IN) and the name resolves on the first retry, which never asks
+// QU: the setting costs a second against Chrome.
+#[test]
+fn test_against_a_chromium_like_responder_the_unicast_response_bit_costs_a_second() {
+    let seen =
+        against_chromium_like_responder(config().with_unicast_response(true), &[UUID_1], ms(0));
+    assert_eq!(seen.refused, 2, "the A and AAAA questions of the QU round");
+    let resolved = seen.resolved[0].expect("resolved on the retry");
+    assert!(
+        (ms(1_000)..=ms(1_005)).contains(&resolved),
+        "on the retry round: {resolved:?}"
     );
 }
