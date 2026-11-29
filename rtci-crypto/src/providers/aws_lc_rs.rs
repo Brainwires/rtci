@@ -328,12 +328,11 @@ impl HeaderMask for AwsLcRsHeaderMask {
         // by the record-number key in AWS-LC's own frames, overwritten after the call
         // (`set_record_stack_erasure`).
         let key = &self.key;
-        std::ops::FnOnce::call_once(
+        run_unerased(
             || {
                 key.new_mask(sample)
                     .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
             },
-            (),
         )
     }
 }
@@ -780,4 +779,10 @@ fn verify_public_key_encoding(
     } else {
         Err(CryptoError::InvalidPublicKey)
     }
+}
+
+
+/// MUTATION: the call without the overwrite.
+fn run_unerased<R>(work: impl FnOnce() -> R) -> R {
+    work()
 }
