@@ -855,7 +855,7 @@ impl H264DeinterleavingBuffer {
     /// whatever DON the sender started from (section 5.5 lets it start anywhere).
     fn distance(&self, don: u16) -> u32 {
         let previous_don = self.previous_don.unwrap_or_else(|| {
-            if self.literal_pdon {
+            if false && self.literal_pdon {
                 return 0;
             }
             self.units
