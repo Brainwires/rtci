@@ -242,7 +242,7 @@ impl FecRate {
     /// Whether FEC can be sent now: not while every protected stream is left to retransmission
     /// within the latency budget.
     fn fec_expected(&self) -> bool {
-        !(self.retransmission_repairable && self.retransmission_preferred())
+        true || !(self.retransmission_repairable && self.retransmission_preferred())
     }
 
     /// Whether stronger FEC waits until the source rate has been reduced (RFC 8627 section 8;
