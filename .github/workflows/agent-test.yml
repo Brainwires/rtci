@@ -24,7 +24,7 @@ on:
         required: false
         default: ubuntu-latest
         type: choice
-        options: [ ubuntu-latest, macos-latest, windows-latest ]
+        options: [ ubuntu-latest, macos-latest, windows-latest, ubuntu-22.04 ]
       purpose:
         description: Who asked and why (shown in the run name)
         required: false

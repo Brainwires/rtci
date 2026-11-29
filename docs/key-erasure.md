@@ -220,9 +220,12 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
   same depth through the moat, and parks while the test thread reads the filled area below the
   floor (`rtci-srtp/tests/owned_stack_windows`; no Windows API, the same one read of a parked
   thread's dead frames as the Unix form). The providers' portable paths run in the CI job
-  `key_residue_portable` under qemu-user: `-cpu max` with AES-NI, CLMUL, SHA and AVX subtracted, and
-  with SSSE3 and SSE4 subtracted too (the generic C and Rust code; named models such as Nehalem
-  died with SIGILL before any test ran, run 46314367519), both providers, the stack and heap
+  `key_residue_portable` under qemu-user: on ubuntu-latest `-cpu max` without AES-NI, CLMUL, SHA-NI,
+  VAES and VPCLMULQDQ (AVX2 present: that image's own dynamic loader executes AVX, `_dl_start` in
+  `elf/rtld.c`, so no process starts there without it; run 46317768552,
+  `scripts/dev/qemu-sigill-diagnose.sh`), and on ubuntu-22.04 (an x86-64-baseline glibc) `-cpu
+  Nehalem` (no AES-NI, CLMUL, SHA, AVX) and `-cpu qemu64` (no SSSE3 or SSE4 either: the generic C
+  and Rust code), both providers, the stack and heap
   measurements and the depth probe; `rtci-crypto/tests/portable_paths.rs` fails first if the
   emulated CPU still reports an instruction it should lack. Emulation is the only way for ring
   0.17.14 (`crypto/cpu_intel.c` reads CPUID and no environment variable); AWS-LC also honours

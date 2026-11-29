@@ -497,21 +497,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Named CPU models (Nehalem, qemu64) died with SIGILL before any test ran (run
-        # 46314367519), so the CPUs are qemu's `max` with features subtracted: everything the
-        # binaries' baseline needs stays, and the precondition test asserts that each named
-        # instruction is gone. `max` itself is the control that the binaries run under qemu.
+        # ubuntu-latest's own dynamic loader uses AVX, AVX2, FMA and F16C (run 46317768552:
+        # `_dl_start+865: vpxor %xmm0,%xmm0,%xmm0` in ld-linux-x86-64.so.2, elf/rtld.c:565, under
+        # any CPU without them; scripts/dev/qemu-sigill-diagnose.sh), so no process starts there on
+        # a CPU without AVX. There: `max` (the control) and `max` without AES-NI, CLMUL, SHA-NI,
+        # VAES and VPCLMULQDQ (AVX2 present). The truly portable CPUs run on ubuntu-22.04, whose
+        # glibc is built for the x86-64 baseline: Nehalem (no AES-NI, CLMUL, SHA, AVX) and qemu64
+        # (no SSSE3 or SSE4 either: the generic C and Rust code).
         include:
-          - { name: 'control (max)', cpu: 'max', missing: '', control: true }
-          - name: 'no AES-NI, CLMUL, SHA, AVX'
-            cpu: 'max,-aes,-pclmulqdq,-sha-ni,-vaes,-vpclmulqdq,-avx,-avx2,-fma,-f16c,-avx512f,-avx512dq,-avx512bw,-avx512vl'
+          - { name: 'control (max)', os: 'ubuntu-latest', cpu: 'max', missing: '', control: true }
+          - name: 'no AES-NI, CLMUL, SHA-NI (AVX2 present)'
+            os: 'ubuntu-latest'
+            cpu: 'max,-aes,-pclmulqdq,-sha-ni,-vaes,-vpclmulqdq'
+            missing: 'aes,pclmulqdq,sha,vaes,vpclmulqdq'
+            control: false
+          - name: 'Nehalem: no AES-NI, CLMUL, SHA, AVX'
+            os: 'ubuntu-22.04'
+            cpu: 'Nehalem'
             missing: 'aes,pclmulqdq,sha,avx,vaes,vpclmulqdq'
             control: false
-          - name: 'no SSSE3 either'
-            cpu: 'max,-aes,-pclmulqdq,-sha-ni,-vaes,-vpclmulqdq,-avx,-avx2,-fma,-f16c,-avx512f,-avx512dq,-avx512bw,-avx512vl,-ssse3,-sse4.1,-sse4.2'
+          - name: 'qemu64: no SSSE3 or SSE4 either'
+            os: 'ubuntu-22.04'
+            cpu: 'qemu64'
             missing: 'aes,pclmulqdq,sha,avx,ssse3,vaes,vpclmulqdq'
             control: false
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: qemu-x86_64 -cpu ${{ matrix.cpu }}
