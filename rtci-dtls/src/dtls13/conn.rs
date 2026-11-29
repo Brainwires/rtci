@@ -992,7 +992,6 @@ impl Conn13 {
     /// (never larger than before). See `DTLSConn::datagram_too_big`.
     pub(crate) fn limit_datagrams(&mut self, limit: usize) {
         self.datagram_limit = self.datagram_limit.min(limit);
-        self.handshake_mtu = self.handshake_mtu.min(limit);
     }
 
     /// RFC 9147 section 4.4: the handshake layer, told that a message is too big, "SHOULD
