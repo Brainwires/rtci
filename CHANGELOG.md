@@ -24,7 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci_crypto::set_record_stack_erasure(bool)` (process-wide, on by default) and
   `record_stack_erasure()`; `scripts/bench-compare.sh` takes `BENCH_FEATURES`. The residue tests
   assert every record key with both providers and every compiler (the AWS-LC known-limit tests are
-  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone).
+  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone). Accepted cost, per record: AWS-LC AES-GCM DTLS x1.14 to
+  x1.16, SRTP AES-GCM with AWS-LC x1.07 to x1.13, ring ChaCha20-Poly1305 DTLS x1.08, AWS-LC
+  AES-256-CBC x1.05 (bench runs 46287911133, 46295133610).
+  Performance: must-3-record-erasure
 - **ICE and TURN passwords the engine keeps are erased** (`conf/must-3-last-open-rows`). The ICE
   agent keeps its local, remote, pending-restart and previous-generation credentials in a wrapper
   that overwrites the password on drop and on replacement, overwrites its TURN `Url` passwords on
