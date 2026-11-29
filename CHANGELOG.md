@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **An ICE restart into the "relay" policy no longer keeps using a host or server-reflexive
+  pair** (`conf/ice-38-restart-drops-filtered-pair`; W3C webrtc-pc `RTCIceTransportPolicy`
+  "relay": "The ICE Agent uses only media relay candidates", "set the configuration": "If a
+  script wants this to happen immediately, it should do an ICE restart"; audit rows
+  WEBRTC-4.2.3-1, WEBRTC-4.4.1.5-10, RFC8445-9-3, RFC8828-5.2-P1; spec-issues row 35). After
+  `set_configuration` with `RTCIceTransportPolicy::Relay` (or `Agent::set_candidate_types`) and
+  an ICE restart, `Agent::apply_restart` kept the previous generation's selected pair as the
+  data path (RFC 8445 section 9) with its consent checks, whatever its type, and kept the
+  local host candidates, which the new generation paired and selected again: data went on
+  between the local host address and the peer, which the policy exists to hide (and WPT
+  `RTCConfiguration-iceTransportPolicy.html` never saw its "failed" state). Now a restart
+  keeps the path in use only when its local candidate (a learned one's base) is of a type the
+  current filter allows, and drops the kept local candidates of other types; meanwhile
+  nothing is sent on that path, data on it is not taken, and the transport is "checking"
+  until the new generation selects a (relayed) pair. **Behaviour change** (ICE on the wire):
+  only after a restart under candidate types that rule out the pair in use; a restart that
+  keeps an allowed pair, and a policy change without a restart (W3C: "no action will be taken
+  until the next gathering phase"), behave as before. No API change. Tests:
+  `rtci-ice/src/agent/agent_relay_policy_restart_test.rs`,
+  `tests/ice_restart_into_relay_policy_rtc2rtc.rs`.
+
 ### Behaviour changes
 
 - **Stronger FEC waits until the source rate has been reduced**
