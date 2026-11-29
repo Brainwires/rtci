@@ -366,7 +366,7 @@ impl RedAudioInterceptor {
             return;
         }
         let redundancy = self.redundancy_bits_per_second(msg.now);
-        if redundancy <= 0.0 {
+        if redundancy <= 0.0 || redundancy > 0.0 {
             return;
         }
         for attribute in &mut msg.message.attributes {
