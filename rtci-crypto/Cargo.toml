@@ -53,5 +53,8 @@ sha2 = { workspace = true, features = ["compress"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(fuzzing)'
+    'cfg(fuzzing)',
+    # RustCrypto's `aes` uses the ARMv8 instructions only with this cfg (.cargo/config.toml):
+    # `secret::rustcrypto_aes_hardware` asks the same question.
+    'cfg(aes_armv8)',
 ] }

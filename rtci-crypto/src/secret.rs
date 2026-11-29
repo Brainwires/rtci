@@ -234,8 +234,60 @@ pub(crate) mod record_depth {
     /// The ring provider's ChaCha20-Poly1305 seal and open.
     #[cfg(feature = "crypto-ring")]
     pub(crate) const RING_CHACHA20: usize = optimised(4 * 1024);
+    /// RustCrypto's AES record operations (AES-CTR for SRTP AES-CM, AES-CBC) on a CPU without
+    /// AES hardware, where `aes` runs its portable fixsliced code
+    /// ([`super::rustcrypto_aes_hardware`]).
+    #[cfg_attr(debug_assertions, allow(dead_code))]
+    pub(crate) const RUSTCRYPTO_AES_PORTABLE: usize = optimised(4 * 1024);
+    /// The ring provider's HMAC-SHA1 (RustCrypto `hmac` / `sha1`) on a CPU without SHA
+    /// instructions, where `sha1` runs its portable code ([`super::rustcrypto_sha1_hardware`]).
+    #[cfg(feature = "crypto-ring")]
+    pub(crate) const RUSTCRYPTO_SHA1_PORTABLE: usize = optimised(4 * 1024);
     /// AES-CCM (RustCrypto's `aes` under `ccm`), either provider.
     pub(crate) const CCM: usize = optimised(4 * 1024);
+}
+
+/// Whether RustCrypto's `aes` uses AES hardware on this CPU, by the test it makes itself
+/// (aes 0.8.4: `cpufeatures::new!(aes_intrinsics, "aes")` on x86 / x86-64; on AArch64 only when
+/// built with `--cfg aes_armv8`, then the `aes` feature). Without it `aes` runs its portable,
+/// fixsliced code, which leaves key schedule copies in stack frames (the portable pass of
+/// `rtci-srtp/tests/key_residue.rs`); the record operations are then followed by an overwrite.
+#[cfg_attr(debug_assertions, allow(dead_code))] // an unoptimised build overwrites every record
+pub(crate) fn rustcrypto_aes_hardware() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        cfg!(aes_armv8) && std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// Whether RustCrypto's `sha1` uses SHA hardware on this CPU, by its own test (sha1 0.11:
+/// `cpufeatures::new!(shani_cpuid, "sha", "sse2", "ssse3", "sse4.1")` on x86 / x86-64,
+/// `cpufeatures::new!(sha2_hwcap, "sha2")` on AArch64).
+#[cfg(feature = "crypto-ring")]
+pub(crate) fn rustcrypto_sha1_hardware() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("sse2")
+            && std::arch::is_x86_feature_detected!("ssse3")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("sha2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
 }
 
 /// Overwrites `N` bytes of stack below the caller's frame: [`scrub_stack`] of a given depth.
@@ -472,9 +524,63 @@ mod record_stack_erasure_tests {
                     );
                 }
             }
+            // RustCrypto's AES record operations (either provider builds them), measured on this
+            // CPU: the hardware or the portable code, whichever `aes` chooses here.
+            {
+                let provider = crate::default_provider().expect("a provider");
+                let crypto = provider.crypto();
+                let mut ctr = crypto
+                    .new_stream_cipher(crate::StreamCipherAlgorithm::Aes128Ctr, &[0x24; 16])
+                    .expect("an AES-CTR cipher");
+                let mut data = vec![0x11u8; 1200];
+                let depth = depth_of(|| ctr.apply_keystream(&[0; 16], &mut data).expect("applied"));
+                assert_within(
+                    &mut short,
+                    "RustCrypto AES-128-CTR",
+                    depth,
+                    record_depth::RUSTCRYPTO_AES_PORTABLE,
+                );
+                let mut cbc = crypto
+                    .new_cbc(crate::CbcAlgorithm::Aes256Cbc, &[0x25; 32])
+                    .expect("an AES-CBC cipher");
+                let mut blocks = vec![0x12u8; 1024];
+                let depth = depth_of(|| {
+                    cbc.encrypt_blocks(&[0; 16], &mut blocks)
+                        .expect("encrypted")
+                });
+                assert_within(
+                    &mut short,
+                    "RustCrypto AES-256-CBC encrypt",
+                    depth,
+                    record_depth::RUSTCRYPTO_AES_PORTABLE,
+                );
+                let depth = depth_of(|| {
+                    cbc.decrypt_blocks(&[0; 16], &mut blocks)
+                        .expect("decrypted")
+                });
+                assert_within(
+                    &mut short,
+                    "RustCrypto AES-256-CBC decrypt",
+                    depth,
+                    record_depth::RUSTCRYPTO_AES_PORTABLE,
+                );
+            }
             #[cfg(feature = "crypto-ring")]
             {
                 let provider = crate::providers::RingProvider::new();
+                let mut mac = crate::RTCCryptoProvider::crypto(&provider)
+                    .new_hmac(crate::HmacAlgorithm::Sha1, &[0x26; 20])
+                    .expect("an HMAC-SHA1");
+                let data = vec![0x13u8; 1200];
+                let mut out = [0u8; 20];
+                let depth = depth_of(|| mac.sign(&[&data], &mut out).expect("signed"));
+                assert_within(
+                    &mut short,
+                    "ring provider HMAC-SHA1 (RustCrypto)",
+                    depth,
+                    record_depth::RUSTCRYPTO_SHA1_PORTABLE,
+                );
+                drop(mac);
                 let (seal, open) = aead_depths(&provider, crate::AeadAlgorithm::ChaCha20Poly1305);
                 assert_within(
                     &mut short,

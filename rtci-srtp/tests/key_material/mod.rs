@@ -450,7 +450,49 @@ fn aes_needles(
     #[cfg(target_arch = "x86_64")]
     if !std::arch::is_x86_feature_detected!("aes") {
         portable_schedule_needles(out, key_name, key);
+        #[cfg(target_os = "linux")]
+        provider_schedule_needles(out, key_name, key);
     }
+}
+
+/// On a CPU without AES-NI, ring and AWS-LC keep an AES key in the schedule of their portable
+/// code: vpaes's (with SSSE3) or the no-hardware one (without), which share nothing with the
+/// FIPS-197 round keys. Both choose it the same way and build it with the same routines (ring
+/// 0.17.14 `src/aead/aes/vp.rs` `vpaes_set_encrypt_key`, `fallback.rs`
+/// `aes_nohw_set_encrypt_key`; AWS-LC `crypto/fipsmodule/aes/aes.c` `AES_set_encrypt_key`:
+/// hardware, else vpaes, else no-hardware), so AWS-LC's `AES_set_encrypt_key` on this CPU gives
+/// the schedule both hold. Each 16-byte block of it with at least ten distinct byte values is a
+/// needle.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn provider_schedule_needles(out: &mut Vec<Needle>, key_name: &'static str, key: &[u8]) {
+    // SAFETY: `AES_KEY` is plain data; all zeros is a valid value.
+    let mut schedule: aws_lc_sys::AES_KEY = unsafe { std::mem::zeroed() };
+    let bits = u32::try_from(key.len() * 8).expect("an AES key length");
+    // SAFETY: `key` holds `bits / 8` bytes and `schedule` is a valid `AES_KEY` to write.
+    let made = unsafe { aws_lc_sys::AES_set_encrypt_key(key.as_ptr(), bits, &mut schedule) };
+    assert_eq!(made, 0, "AES_set_encrypt_key");
+    // SAFETY: `schedule` is initialised (zeroed, then written by AWS-LC); read as bytes only.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&mut schedule as *mut aws_lc_sys::AES_KEY).cast::<u8>(),
+            std::mem::size_of::<aws_lc_sys::AES_KEY>(),
+        )
+    };
+    for (i, block) in bytes.as_chunks::<16>().0.iter().enumerate() {
+        let mut seen = [false; 256];
+        for &b in block {
+            seen[usize::from(b)] = true;
+        }
+        if seen.iter().filter(|&&s| s).count() < 10 {
+            continue;
+        }
+        let form: &'static str = Box::leak(
+            format!("portable AES schedule (ring / AWS-LC: vpaes or no-hardware), block {i}")
+                .into_boxed_str(),
+        );
+        out.push(Needle::new(key_name, form, false, block));
+    }
+    wipe(bytes);
 }
 
 /// On a CPU without AES-NI, RustCrypto's `aes` (the AES-CM payload cipher and the key

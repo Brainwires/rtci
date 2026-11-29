@@ -32,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Without AES or SHA hardware, RustCrypto's record operations are followed by the record
+  overwrite** (`conf/must-4-key-erasure-scope`; RFC 7714 section 13.1). On a CPU without AES
+  instructions RustCrypto's `aes` runs its portable fixsliced code, and without SHA instructions
+  `sha1` runs its portable code; both leave key schedule or HMAC state copies in stack frames
+  (measured under an emulated CPU, run 46320274694). There, each AES-CTR (SRTP AES-CM) and
+  AES-CBC record operation, and the ring provider's HMAC-SHA1, now runs under the overwrite of
+  `crypto::set_record_stack_erasure` (4 KiB each, checked by the depth probe). CPUs with the
+  instructions are unaffected (the check is the crates' own feature test, cached).
 - **Stronger FEC waits until the source rate has been reduced**
   (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
   FEC protection MAY be applied only after the source rate has been reduced"; audit row

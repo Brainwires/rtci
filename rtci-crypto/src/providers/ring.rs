@@ -807,10 +807,23 @@ impl Mac for RustCryptoHmacSha1 {
 
     fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
         check_tag_len(20, output.len())?;
-        for part in input {
-            self.keyed.update(part);
+        let keyed = &mut self.keyed;
+        let mut mac = || {
+            for part in input {
+                keyed.update(part);
+            }
+            output.copy_from_slice(&keyed.finalize_reset().into_bytes());
+        };
+        // Without SHA instructions `sha1` runs its portable code, which leaves the HMAC states'
+        // copies in its stack frames: overwritten after the call (`record_depth`).
+        if crate::secret::rustcrypto_sha1_hardware() {
+            mac();
+        } else {
+            crate::secret::erased_record_call::<
+                { crate::secret::record_depth::RUSTCRYPTO_SHA1_PORTABLE },
+                _,
+            >(mac);
         }
-        output.copy_from_slice(&self.keyed.finalize_reset().into_bytes());
         Ok(())
     }
 

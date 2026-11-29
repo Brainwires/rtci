@@ -174,7 +174,8 @@ impl ExpandedAesKey {
 /// One record's work with RustCrypto's AES (AES-CTR, AES-CBC, AES-CCM). In an unoptimised build
 /// it runs in a frame of its own and the stack below the caller is overwritten afterwards
 /// ([`crate::secret::scrub_record_stack`]: the unoptimised AES-NI code leaves round keys in
-/// stack temporaries); in an optimised build it is `work()`, inlined, and adds nothing.
+/// stack temporaries); in an optimised build it is `work()`, inlined, on a CPU with AES hardware,
+/// and followed by an overwrite of its measured depth on one without (`aes`'s portable code).
 #[inline(always)]
 fn record_work<R>(work: impl FnOnce() -> R) -> R {
     #[cfg(debug_assertions)]
@@ -189,7 +190,16 @@ fn record_work<R>(work: impl FnOnce() -> R) -> R {
     }
     #[cfg(not(debug_assertions))]
     {
-        work()
+        // Without AES hardware `aes` runs its portable fixsliced code, which leaves schedule
+        // copies in its stack frames: overwritten after the call (`record_depth`).
+        if crate::secret::rustcrypto_aes_hardware() {
+            work()
+        } else {
+            crate::secret::erased_record_call::<
+                { crate::secret::record_depth::RUSTCRYPTO_AES_PORTABLE },
+                _,
+            >(work)
+        }
     }
 }
 

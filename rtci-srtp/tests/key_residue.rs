@@ -327,12 +327,6 @@ mod residue_tests {
             found
         }
 
-        /// Whether this is the portable pass: an emulated CPU named by
-        /// `RTCI_EXPECT_PORTABLE_CRYPTO` (`rtci-crypto/tests/portable_paths.rs`).
-        fn portable_pass() -> bool {
-            std::env::var("RTCI_EXPECT_PORTABLE_CRYPTO").is_ok_and(|v| !v.trim().is_empty())
-        }
-
         /// While the contexts are alive: each key in `expected` is, in some form, somewhere
         /// outside the workers' stacks (where the contexts keep it).
         pub(super) fn live(m: &mut Measured, expected: &[String]) {
@@ -343,23 +337,6 @@ mod residue_tests {
                     needle.key == key.as_str()
                         && !m.stages.iter().any(|s| s.stack.contains(&hit.address))
                 });
-                // On the portable pass (`RTCI_EXPECT_PORTABLE_CRYPTO`, an emulated CPU without
-                // AES-NI) a provider may keep an AES key in a schedule the needles do not model
-                // (ring's and AWS-LC's vpaes form): then that key's residue is not measured there,
-                // which is said, loudly, instead of failing the pass.
-                if !seen && portable_pass() {
-                    let note = format!(
-                        "NOT MODELLED {} {:?} {}: the live form of the {key} is not among the \
-                         needles on this CPU (a schedule such as vpaes): its residue is not \
-                         measured on this path",
-                        m.provider,
-                        m.profile,
-                        m.variant.name()
-                    );
-                    println!("{note}");
-                    m.notes.push(note);
-                    continue;
-                }
                 assert!(
                     seen,
                     "{} {:?} {}: the {key} was not found outside the workers' stacks while \
