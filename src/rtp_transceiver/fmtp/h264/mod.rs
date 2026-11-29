@@ -12,6 +12,153 @@ pub(crate) const DEFAULT_PROFILE_LEVEL_ID: &str = "42000a";
 /// MUST be used").
 const DEFAULT_PACKETIZATION_MODE: &str = "0";
 
+/// Every media type parameter of H.264 (RFC 6184 section 8.1) with its role and use, as RFC
+/// 6184 section 8.2.2 Table 6 gives them ("A receiver SHOULD understand all media type
+/// parameters"). What the engine does with each:
+///
+/// - `profile-level-id`, `packetization-mode` (C): the format's identity ([`H264Fmtp`]
+///   `match_fmtp`); the answer keeps the profile and states the level of section 8.2.2
+///   (`h264_answer_fmtp`); the mode selects the payloader and depacketizer.
+/// - `level-asymmetry-allowed` (O): the answer's level (`h264_answer_fmtp`).
+/// - `max-mbps`, `max-fs`, `max-br` (R): the peer's are send limits
+///   (`RTCRtpSender::send_restrictions`). `deint-buf-cap` (R): this endpoint states its own
+///   (`h264_generated_fmtp`). `max-recv-level`, `max-smbps`, `max-cpb`, `max-dpb`,
+///   `redundant-pic-cap`, `max-rcmd-nalu-size`, `sar-understood`, `sar-supported` (R): limits
+///   of the encoder, which is the application's; they reach it in the remote description's
+///   fmtp line. `in-band-parameter-sets`, `use-level-src-parameter-sets` (R): the engine
+///   writes no out-of-band parameter sets (RFC 7742 section 6.2), so parameter sets travel
+///   in-band whatever their value.
+/// - `sprop-interleaving-depth`, `sprop-max-don-diff` (P): the peer's configure the
+///   de-interleaving buffer (`RTCRtpCodec::h264_depacketizer`). `sprop-deint-buf-req` (P):
+///   the buffer holds `MAX_DEINTERLEAVING_BYTES`, the `deint-buf-cap` this endpoint states,
+///   so a stream within it needs nothing more. `sprop-init-buf-time` (P): when decoding may
+///   start, the decoder's to apply (`H264DeinterleavingBuffer::with_init_buf_time` for a
+///   receiver that holds its own buffer; the depacketizer has no clock).
+/// - `sprop-parameter-sets`, `sprop-level-parameter-sets` (S): the peer's are decoded for the
+///   application's decoder (`RTCRtpCodec::sprop_parameter_sets`); this endpoint never writes
+///   `sprop-parameter-sets` (`h264_generated_fmtp`).
+///
+/// [`written_parameters`] leaves out of a description what its direction cannot use.
+pub(crate) const PARAMETERS: &[ParameterUse] = &[
+    row("profile-level-id", ParameterRole::Configuration, true, true),
+    row(
+        "max-recv-level",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "packetization-mode",
+        ParameterRole::Configuration,
+        true,
+        true,
+    ),
+    row(
+        "sprop-deint-buf-req",
+        ParameterRole::StreamProperty,
+        false,
+        true,
+    ),
+    row(
+        "sprop-interleaving-depth",
+        ParameterRole::StreamProperty,
+        false,
+        true,
+    ),
+    row(
+        "sprop-max-don-diff",
+        ParameterRole::StreamProperty,
+        false,
+        true,
+    ),
+    row(
+        "sprop-init-buf-time",
+        ParameterRole::StreamProperty,
+        false,
+        true,
+    ),
+    row("max-mbps", ParameterRole::ReceiverCapability, true, false),
+    row("max-smbps", ParameterRole::ReceiverCapability, true, false),
+    row("max-fs", ParameterRole::ReceiverCapability, true, false),
+    row("max-cpb", ParameterRole::ReceiverCapability, true, false),
+    row("max-dpb", ParameterRole::ReceiverCapability, true, false),
+    row("max-br", ParameterRole::ReceiverCapability, true, false),
+    row(
+        "redundant-pic-cap",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "deint-buf-cap",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "max-rcmd-nalu-size",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "sar-understood",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "sar-supported",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "in-band-parameter-sets",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "use-level-src-parameter-sets",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "level-asymmetry-allowed",
+        ParameterRole::OfferAnswer,
+        false,
+        false,
+    ),
+    row(
+        "sprop-parameter-sets",
+        ParameterRole::ParameterSets,
+        false,
+        true,
+    ),
+    row(
+        "sprop-level-parameter-sets",
+        ParameterRole::ParameterSets,
+        false,
+        true,
+    ),
+];
+
+const fn row(
+    name: &'static str,
+    role: ParameterRole,
+    recvonly: bool,
+    sendonly: bool,
+) -> ParameterUse {
+    ParameterUse {
+        name,
+        role,
+        recvonly,
+        sendonly,
+    }
+}
+
 /// RFC 6184 section 8.1, Table 5: the combinations of `profile_idc` and `profile-iop` that
 /// stand for the full set of coding tools of one profile, as (profile, profile_idc, mask,
 /// value): a `profile-iop` byte `iop` is one of them when `iop & mask == value` (the bits

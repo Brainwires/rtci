@@ -2216,6 +2216,9 @@ impl RTCPeerConnection {
                 media.with_value_attribute(SDP_ATTRIBUTE_SIMULCAST.to_owned(), sc_attr.join(" "));
         }
 
+        // RFC 6184 section 8.2.2 (Table 6), RFC 7798 section 7.2.2 (Table 1): the H.264 and
+        // H.265 parameters the section's direction cannot use are not written.
+        written_for_direction(&mut media, direction, is_offer);
         media = media.with_property_attribute(direction.to_string());
 
         for fingerprint in dtls_fingerprints {
@@ -2382,6 +2385,53 @@ impl RTCPeerConnection {
 
         Ok(media)
     }
+}
+
+/// Rewrites the `a=fmtp` lines of the section's H.264 and H.265 formats to the parameters a
+/// section of `direction` uses ([`fmtp::written_parameters`](crate::rtp_transceiver::fmtp::written_parameters):
+/// no receiver capability when it only sends, no property of a sent stream when it only
+/// receives, no `recv-sub-layer-id` in an offer); a line left empty is removed.
+fn written_for_direction(
+    media: &mut MediaDescription,
+    direction: RTCRtpTransceiverDirection,
+    is_offer: bool,
+) {
+    let names: HashMap<String, String> = media
+        .attributes
+        .iter()
+        .filter(|a| a.key == "rtpmap")
+        .filter_map(|a| {
+            let (pt, encoding) = a.value.as_deref()?.split_once(' ')?;
+            let name = encoding.split('/').next()?;
+            Some((pt.to_owned(), format!("video/{name}")))
+        })
+        .collect();
+    media.attributes.retain_mut(|attribute| {
+        if attribute.key != "fmtp" {
+            return true;
+        }
+        let Some((pt, line)) = attribute.value.as_deref().and_then(|v| v.split_once(' ')) else {
+            return true;
+        };
+        let Some(mime_type) = names.get(pt) else {
+            return true;
+        };
+        let written = crate::rtp_transceiver::fmtp::written_parameters(
+            mime_type,
+            line,
+            direction.has_send(),
+            direction.has_recv(),
+            is_offer,
+        );
+        if written == line {
+            return true;
+        }
+        if written.is_empty() {
+            return false;
+        }
+        attribute.value = Some(format!("{pt} {written}"));
+        true
+    });
 }
 
 /// The source attributes of one of a sender's SSRCs (RFC 5576 section 4.1): `cname` (section
