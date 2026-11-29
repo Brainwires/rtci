@@ -4264,7 +4264,7 @@ impl Agent {
         self.answer_integrity = if m.contains(ATTR_MESSAGE_INTEGRITY_SHA256) {
             IntegrityAlgorithm::Sha256
         } else {
-            IntegrityAlgorithm::Sha1
+            IntegrityAlgorithm::Sha256
         };
         let known = ice_known_attributes();
         let validated = stun::validated::Validator::new()
