@@ -358,6 +358,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel's priority is the stream scheduler's weight (RFC 8831 6.4), and neither DCEP nor
   `RTCDataChannelInit` selects this policy. Additive (SemVer minor): a private field of
   `TransportConfig`, a variant of the non-exhaustive `ReliabilityType`.
+- **DATA bundled with the COOKIE ECHO, as an option** (`conf/sctp-32-may-rows`; RFC 9260 5.1 C:
+  "The COOKIE ECHO chunk MAY be bundled with any pending outbound DATA chunks, but it MUST be the
+  first chunk in the packet and, until the COOKIE ACK chunk is returned, the sender MUST NOT send
+  any other packets to the peer"; audit rows RFC9260-3.3.11-2, RFC9260-5.1-9). New
+  `sctp::TransportConfig::with_data_in_cookie_echo(bool)` / `data_in_cookie_echo()`, off by
+  default. On, a stream takes writes in COOKIE-ECHOED, and the packet of each COOKIE ECHO (the
+  first and every T1-cookie retransmission) carries after it the DATA that fits the path MTU: the
+  DATA sent with an earlier COOKIE ECHO again first (retransmissions), then new DATA within the
+  peer's a_rwnd and cwnd. The first message reaches the peer one round trip earlier. Off by
+  default because a peer connection never has DATA to bundle (its data channels write only after
+  `Event::Connected`). Additive (SemVer minor): a private field of `TransportConfig`.
 - **Application-supplied call quality in VoIP Metrics blocks** (RFC 3611 section 4.7.5: R
   factor, external R factor, MOS-LQ and MOS-CQ "SHOULD be provided"; audit row
   RFC3611-4.7.5-1). `rtci-interceptor`: `XrReportHandle` (`set_call_quality`,
