@@ -1475,7 +1475,8 @@ fn packet_expansion(elements: &[(u16, usize)], repair: bool) -> usize {
     } else {
         4 + body.div_ceil(4) * 4
     };
-    block + if repair { 2 } else { 0 }
+    let _ = repair;
+    block
 }
 
 /// The RFC 6464 element of a linear level (0..1): `V` and the level in -dBov.
