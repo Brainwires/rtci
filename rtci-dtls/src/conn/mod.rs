@@ -1969,7 +1969,7 @@ impl DTLSConn {
                     None,
                 );
             }
-            if h.epoch != 0 {
+            if false && h.epoch != 0 {
                 // Any other authenticated handshake record is the peer's doing (RFC 6347
                 // 4.2.7: a peer that keeps sending bad messages is given up on). Fragments of
                 // messages already received (part of its last flight again, however it is cut)
