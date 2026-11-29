@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A packet that bundles a SHUTDOWN COMPLETE is discarded; DATA after a SHUTDOWN ACK is not
+  taken** (`conf/sctp-33-peer-misbehaviour-tests`; RFC 9260 3.1 and 6.10: "INIT, INIT ACK, and
+  SHUTDOWN COMPLETE chunks MUST NOT be bundled with any other chunk"; 9.2: on the SHUTDOWN ACK
+  "send a SHUTDOWN COMPLETE chunk to its peer, and remove all record of the association"; ETSI
+  TS 102 369 bdc-i-7-3, bdc-v-7-8; audit rows RFC9260-3-1, 9.2-21, 12.4-2). rtci-sctp ended an
+  association on a SHUTDOWN COMPLETE bundled with DATA; such a packet is now dropped like one
+  that bundles an INIT, and T2-shutdown sends the SHUTDOWN ACK again (FreeBSD's behaviour). DATA
+  bundled after a SHUTDOWN ACK in SHUTDOWN-SENT was taken and drew a SACK and a new SHUTDOWN
+  before the SHUTDOWN COMPLETE; the rest of the packet is now discarded and the answer is a lone
+  SHUTDOWN COMPLETE. Only a peer that breaks the bundling rules sees a change. Adds
+  `Error::ErrShutdownCompleteChunkBundled` (rtci-shared; the enum is non-exhaustive).
 - **rtci-video's `VideoSender` encodes at most at the size the peer's `a=imageattr` permits**
   (`conf/media-27-cvo-receive-and-imageattr`; RFC 7742 section 6: "Senders SHOULD interpret and
   honor this attribute by limiting the encoded resolution to the indicated maximum size"; RFC
@@ -461,6 +472,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A FORWARD TSN for a stream the receiver has not seen yet is no longer lost**
+  (`conf/sctp-33-peer-misbehaviour-tests`; RFC 3758 3.6, RFC 8260 2.3.1; audit rows
+  RFC3758-3.6-7, RFC8260-2.3.1-5). rtci-sctp applied a FORWARD TSN's (or I-FORWARD-TSN's) stream
+  entries only to streams it held: an ordered stream whose first message was abandoned before
+  any of it arrived (a negotiated data channel with maxRetransmits 0 losing its first message)
+  forgot the skipped SSN, and its next message waited for it for good. The skipped SSN (MID) is
+  kept for such a stream, within the negotiated inbound stream count, and the stream starts after
+  it when created; a stream reset voids it.
+- **Malformed Gap Ack Blocks no longer abort or skew Fast Recovery**
+  (`conf/sctp-33-peer-misbehaviour-tests`; RFC 9260 3.3.4, 7.2.4, 12.4; audit rows
+  RFC9260-3.3.4-3, 7.2.4-3, 12.4-4). A block at offset 0 (the Cumulative TSN Ack itself, a TSN
+  that was sent) aborted the association as if it acknowledged a TSN never sent; a reversed
+  block (Start past End) covers no TSN, but its End counted as the highest TSN reported, so in
+  Fast Recovery it counted misses up to it, and an End past the last TSN sent aborted. Both are
+  now taken as the SACK without them.
 - **RFC 7728 PAUSED sent before any packet names the next packet** (RFC 7728 section 8.2 as
   corrected by Verified erratum 5540: "or, if no packet has been sent, the value one less than
   the sequence number that will be chosen for the next packet sent (modulo 2^32)"; audit row
@@ -516,6 +542,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **SCTP peer-misbehaviour tests** (`conf/sctp-33-peer-misbehaviour-tests`, test audit package
+  5): SACK validation (Gap Ack Blocks out of order, overlapping, reversed, at offset 0, at and
+  past the last TSN sent; a Cumulative TSN Ack behind the ack point or past the last TSN sent; a
+  flood of duplicate TSNs), INIT and COOKIE ECHO retransmitted up to Max.Init.Retransmits with
+  the RTO backed off to RTO.Max (closes the `TestAssocT1CookieTimer` TODO; re-judges
+  RFC9260-4-6, which cited an INIT-only test), the ETSI TS 102 369 purposes the audit found
+  without a test (as-i-1-3-2, imh-i-3-2, dm-o-4-7-2, bdc-i-7-3, bdc-v-7-8, plus at-i-2-7-1/3,
+  imh-i-3-9, fh-i-5-1-2), a forged HEARTBEAT ACK, a peer SHUTDOWN with lost partially reliable
+  DATA, malformed and stale FORWARD TSN / I-FORWARD-TSN chunks. A ledger of the ETSI suite's 121
+  test purposes: `docs/external-suites/etsi-ts-102-369.md`.
 - **Five SHOULD rows closed by tests of behaviour that already existed**
   (`conf/media-26-should-tests`; no code change, no default change):
   - AV1RTP-10-2 and RFC8852-5-1: between two peers built with the defaults the Dependency
