@@ -819,8 +819,7 @@ impl RTCPeerConnection {
                                 // RFC 8489 section 6.3.4: a server error is resent, a
                                 // bounded number of times, backing off as retransmissions
                                 // do; the error is reported once they are used up.
-                                if stun::timer::is_server_error(code.code.0)
-                                    && a.server_errors < resends
+                                if stun::timer::is_server_error(code.code.0) && resends < u32::MAX
                                 {
                                     a.server_errors += 1;
                                     Outcome::Resend(stun::timer::server_error_resend_delay(

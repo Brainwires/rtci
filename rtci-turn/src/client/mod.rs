@@ -920,9 +920,6 @@ impl Client {
             return Some(tr);
         }
         let done = tr.transaction_type.server_errors()?;
-        if done >= self.server_error_resends {
-            return Some(tr);
-        }
         let resend = done + 1;
         let wait = stun::timer::server_error_resend_delay(self.tr_map.rto(tr.peer_addr), resend);
         debug!(
