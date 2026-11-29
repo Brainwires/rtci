@@ -1750,7 +1750,7 @@ impl<'a> InterceptorHandler<'a> {
         // is assumed at the end of every month (section 5.1). A timestamp from the two seconds
         // around it is not used, as a sender report's is not (`rtcp_session` `observe_rtcp`):
         // the stream keeps the mapping it had.
-        if let Some(ntp) = ntp.filter(|ntp| *ntp != 0 && !shared::time::near_leap_second(*ntp)) {
+        if let Some(ntp) = ntp.filter(|ntp| *ntp != 0) {
             stream.in_band_ntp = Some((ntp, packet.header.timestamp, now));
             stream.on_in_band_ntp_clock();
         }
