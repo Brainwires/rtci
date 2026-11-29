@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Stronger FEC waits until the source rate has been reduced**
+  (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
+  FEC protection MAY be applied only after the source rate has been reduced"; audit row
+  RFC8627-8-2, `missing` -> `tested`). The FEC encoders raised the amount of FEC at the next
+  block when the reported loss rose, and took the FEC sent out of the target for the
+  application only afterwards, so for up to a second media and FEC together went above the
+  congestion controller's target. Now, once a target has gone by, more FEC than is in force
+  waits until the source packets handed to the encoder in the last second plus the FEC the
+  higher amount adds fit within the target (5% tolerance; for RFC 8627 rows and columns the
+  whole shape), the target for the application is lowered by the FEC asked for (and, when no
+  target goes by, the lowered one rides up on the next inbound packet), and the stronger FEC
+  goes once the source has slowed. Less FEC is never held; a source below its target gets the
+  stronger FEC at once when both fit. Affects every FEC encoder (FlexFEC draft-03, RFC 8627
+  FlexFEC, ULPFEC: `configure_ulpfec_sessions`, `DefaultInterceptorOptions::video_flexfec` (on
+  in `StrictRfc`) and `video_red_ulpfec` (on in `Chrome`)); the default chain runs none and is
+  unchanged, as is a chain without a congestion controller. The 0.3 form:
+  `with_source_rate_first(false)` on the builders.
 - **A TURN client with a credential no longer believes a success response nothing signs**
   (`conf/turn-2-client-hardening`; RFC 8489 section 9.2.5, RFC 8656 section 21.1.5: an
   impersonated server's "faked relayed address" "is prevented through the long-term credential
@@ -124,6 +141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
+  `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
+  `UlpfecSendBuilder` (`rtci-interceptor`). Additive
+  (`conf/fec-18-stronger-fec-after-rate-reduction`).
 - `SettingEngineBuilder::with_turn_unauthenticated_allocations`,
   `rtci_turn::client::Client::set_unauthenticated_allocations` (off) and
   `rtci_stun::alternate::is_usable_alternate` (`conf/turn-2-client-hardening`).

@@ -41,6 +41,7 @@ pub struct FlexFec03SendBuilder {
     initial_timestamp: Option<u32>,
     latency_budget: Option<std::time::Duration>,
     base_layer_only: bool,
+    source_rate_first: bool,
 }
 
 impl Default for FlexFec03SendBuilder {
@@ -53,6 +54,7 @@ impl Default for FlexFec03SendBuilder {
             initial_timestamp: None,
             latency_budget: Some(crate::FEC_DEFAULT_LATENCY_BUDGET),
             base_layer_only: true,
+            source_rate_first: true,
         }
     }
 }
@@ -126,6 +128,17 @@ impl FlexFec03SendBuilder {
         self
     }
 
+    /// Whether stronger FEC waits until the source rate has been reduced (RFC 8627 section 8:
+    /// "stronger FEC protection MAY be applied only after the source rate has been reduced";
+    /// the default). Once a congestion controller's target went by, the amount of FEC rises
+    /// only when the source sent in the last second plus the FEC the higher amount adds fit
+    /// within the target, and the target for the application is lowered by the FEC asked for
+    /// so the source makes the room. See [`FecRate::with_source_rate_first`](crate::FecRate::with_source_rate_first).
+    pub fn with_source_rate_first(mut self, source_rate_first: bool) -> Self {
+        self.source_rate_first = source_rate_first;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> FlexFec03SendInterceptor {
         let mut interceptor =
@@ -135,7 +148,8 @@ impl FlexFec03SendBuilder {
             self.num_fec_packets,
             self.adaptive_rate,
         )
-        .with_latency_budget(self.latency_budget);
+        .with_latency_budget(self.latency_budget)
+        .with_source_rate_first(self.source_rate_first);
         interceptor.base_layer_only = self.base_layer_only;
         interceptor.initial_sequence_number = self.initial_sequence_number;
         interceptor.initial_timestamp = self.initial_timestamp;
@@ -374,6 +388,9 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        // The source's rate, which stronger FEC waits on (RFC 8627 section 8).
+        let streams = &self.streams;
+        self.rate.on_write(&msg, |ssrc| streams.contains_key(&ssrc));
         if self.wire.is_some() {
             // The packets are protected as they leave, from the tap: here they only pass.
             self.protect_wire_images();

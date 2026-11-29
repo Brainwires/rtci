@@ -143,6 +143,7 @@ pub struct FlexFecSendBuilder {
     latency_budget: Option<Duration>,
     base_layer_only: bool,
     probe_fill: bool,
+    source_rate_first: bool,
 }
 
 impl Default for FlexFecSendBuilder {
@@ -157,6 +158,7 @@ impl Default for FlexFecSendBuilder {
             latency_budget: Some(FEC_DEFAULT_LATENCY_BUDGET),
             base_layer_only: true,
             probe_fill: true,
+            source_rate_first: true,
         }
     }
 }
@@ -252,12 +254,26 @@ impl FlexFecSendBuilder {
         self
     }
 
+    /// Whether stronger FEC waits until the source rate has been reduced (RFC 8627 section 8:
+    /// "stronger FEC protection MAY be applied only after the source rate has been reduced";
+    /// the default). Once a congestion controller's target went by, the amount of FEC rises
+    /// only when the source sent in the last second plus the FEC the higher amount adds fit
+    /// within the target, and the target for the application is lowered by the FEC asked for
+    /// so the source makes the room. See [`FecRate::with_source_rate_first`](crate::FecRate::with_source_rate_first).
+    pub fn with_source_rate_first(mut self, source_rate_first: bool) -> Self {
+        self.source_rate_first = source_rate_first;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> FlexFecSendInterceptor {
         let (media_packets, fec_packets) = protection_shape(self.protection);
         FlexFecSendInterceptor {
             rate: FecRate::new(media_packets, fec_packets, self.adaptive_rate)
-                .with_latency_budget(self.latency_budget),
+                .with_latency_budget(self.latency_budget)
+                .with_source_rate_first(self.source_rate_first)
+                // Rows and columns are sent whole or not at all.
+                .with_fixed_shape(!matches!(self.protection, FlexFecProtection::Mask { .. })),
             base_layer_only: self.base_layer_only,
             probe_fill: self.probe_fill,
             protection: self.protection,
@@ -673,6 +689,9 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
     }
 
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+        // The source's rate, which stronger FEC waits on (RFC 8627 section 8).
+        let streams = &self.streams;
+        self.rate.on_write(&msg, |ssrc| streams.contains_key(&ssrc));
         // The NACK responder learns that this encoder fills the stream's probe clusters.
         if self.probe_fill
             && let Packet::Rtp(rtp_packet) = &msg.message.packet

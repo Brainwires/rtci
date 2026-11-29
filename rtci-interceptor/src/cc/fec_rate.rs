@@ -36,6 +36,18 @@
 //!   [`FecRate::loss_pattern`] says whether the recent losses were isolated, in bursts, or both
 //!   (section 1.1.3: rows recover random losses, columns bursts; section 1.1.4: both for mixed
 //!   patterns).
+//! * RFC 8627 section 8: "the applications MUST NOT arbitrarily increase the amount of FEC
+//!   protection since doing so may lead to a congestion collapse. If desired, stronger FEC
+//!   protection MAY be applied only after the source rate has been reduced." Once a congestion
+//!   controller's target has gone by ([`Attribute::TargetBitrateChanged`]), more FEC than is
+//!   sent now waits until the source's rate leaves room for it under that target: the source
+//!   packets handed to the sender in the last second ([`FecRate::on_media_sent`]) plus the FEC
+//!   the stronger amount would add (its share of the protected packets) within the target (5%
+//!   tolerance for an encoder's aim). Meanwhile the target on its way to the application is
+//!   lowered by the FEC asked for, not only by the FEC sent, so the application makes the room;
+//!   when it passes no target, the lowered one rides up on the next inbound packet. Less FEC is
+//!   never held. Without a target (no congestion controller in the chain) the amount follows
+//!   the loss as before; [`FecRate::with_source_rate_first`] `false` turns the rule off.
 
 use crate::rtpfb::acknowledgement::Acknowledgement;
 use crate::{Attribute, Packet, TaggedPacket};
@@ -54,6 +66,14 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// takes a one-way delay of up to 150 ms as acceptable to most interactive applications; a
 /// retransmission delays the packet it repairs by about one round trip.
 pub const FEC_DEFAULT_LATENCY_BUDGET: Duration = Duration::from_millis(150);
+
+/// How far above the congestion controller's target the source and the stronger FEC may be
+/// measured and still count as within it (RFC 8627 section 8; an encoder aims at its target and
+/// lands about it).
+const SOURCE_RATE_TOLERANCE: f64 = 0.05;
+/// How far (of the target) the target for the application must fall before it is told again
+/// while stronger FEC waits.
+const ANNOUNCE_STEP: f64 = 0.01;
 
 /// How many of the most recent runs of lost packets [`FecRate::loss_pattern`] reads.
 const LOSS_RUN_WINDOW: usize = 32;
@@ -158,6 +178,24 @@ pub struct FecRate {
     round_trip_time: Option<Duration>,
     /// The runs of lost packets the feedback reported.
     loss_runs: LossRuns,
+    /// Stronger FEC only after the source rate has been reduced (RFC 8627 section 8).
+    source_rate_first: bool,
+    /// The protection is a fixed shape (RFC 8627 rows / columns), sent whole or not at all: its
+    /// cost is the configured amount whenever any is sent.
+    fixed_shape: bool,
+    /// Source packets handed to the sender in the last [`RATE_WINDOW`]: when, how many octets,
+    /// and whether their stream is protected.
+    media: VecDeque<(Instant, usize, bool)>,
+    /// The octets of `media`, all and protected.
+    media_octets: usize,
+    protected_octets: usize,
+    /// The newest congestion controller's target that went by, before the FEC was taken out.
+    target: Option<f64>,
+    /// The FEC (repair packets per source packet) in force since the rule applies: more waits
+    /// for room under `target`. `None` until a target went by.
+    granted: Option<f64>,
+    /// The target the application was last told on this sender's way.
+    announced: Option<f64>,
 }
 
 impl FecRate {
@@ -175,7 +213,166 @@ impl FecRate {
             latency_budget: Some(FEC_DEFAULT_LATENCY_BUDGET),
             round_trip_time: None,
             loss_runs: LossRuns::default(),
+            source_rate_first: true,
+            fixed_shape: false,
+            media: VecDeque::new(),
+            media_octets: 0,
+            protected_octets: 0,
+            target: None,
+            granted: None,
+            announced: None,
         }
+    }
+
+    /// Whether stronger FEC waits until the source rate has been reduced (RFC 8627 section 8;
+    /// the default): once a congestion controller's target went by, the amount of FEC rises
+    /// only when the source sent in the last second plus the FEC the higher amount adds fit
+    /// within that target, and the target for the application is lowered by the FEC asked for
+    /// so the source makes the room. `false`: the amount follows the loss at once, and only
+    /// the FEC sent is taken out of the target.
+    pub fn with_source_rate_first(mut self, source_rate_first: bool) -> Self {
+        self.source_rate_first = source_rate_first;
+        self
+    }
+
+    /// Whether stronger FEC waits until the source rate has been reduced.
+    pub fn source_rate_first(&self) -> bool {
+        self.source_rate_first
+    }
+
+    /// The protection is a fixed shape (sent whole or not at all), whose cost is the configured
+    /// amount whenever any is sent.
+    pub(crate) fn with_fixed_shape(mut self, fixed_shape: bool) -> Self {
+        self.fixed_shape = fixed_shape;
+        self
+    }
+
+    /// A source packet of `size` octets was handed to the sender at `now`; `protected`: its
+    /// stream is one this sender protects. Retransmissions and repair packets are not source
+    /// packets.
+    pub fn on_media_sent(&mut self, now: Instant, size: usize, protected: bool) {
+        self.media.push_back((now, size, protected));
+        self.media_octets += size;
+        if protected {
+            self.protected_octets += size;
+        }
+        self.admit(now);
+    }
+
+    /// Reads what an outbound packet tells the rate: an RTP packet that is no retransmission is
+    /// a source packet ([`on_media_sent`](Self::on_media_sent)).
+    pub(crate) fn on_write(&mut self, msg: &TaggedPacket, protected: impl Fn(u32) -> bool) {
+        if let Packet::Rtp(rtp_packet) = &msg.message.packet
+            && !msg.message.has(&Attribute::Retransmission)
+        {
+            let size = shared::marshal::MarshalSize::marshal_size(rtp_packet);
+            self.on_media_sent(msg.now, size, protected(rtp_packet.header.ssrc));
+        }
+    }
+
+    fn expire_media(&mut self, now: Instant) {
+        while let Some(&(at, size, protected)) = self.media.front() {
+            if now.saturating_duration_since(at) <= RATE_WINDOW {
+                break;
+            }
+            self.media.pop_front();
+            self.media_octets -= size;
+            if protected {
+                self.protected_octets -= size;
+            }
+        }
+    }
+
+    /// The bit rate of the source packets handed to the sender in the last second at `now`.
+    pub fn media_bitrate(&mut self, now: Instant) -> f64 {
+        self.expire_media(now);
+        self.media_octets as f64 * 8.0 / RATE_WINDOW.as_secs_f64()
+    }
+
+    /// [`media_bitrate`](Self::media_bitrate) of the protected streams.
+    fn protected_bitrate(&mut self, now: Instant) -> f64 {
+        self.expire_media(now);
+        self.protected_octets as f64 * 8.0 / RATE_WINDOW.as_secs_f64()
+    }
+
+    /// Whether the rule of RFC 8627 section 8 applies now: the amount follows the loss, the rule
+    /// is on, and a congestion controller's target went by.
+    fn gated(&self) -> bool {
+        self.adaptive && self.source_rate_first && self.target.is_some()
+    }
+
+    /// Repair packets per source packet the loss asks for (the configured shape's whole amount
+    /// for a fixed shape).
+    fn wanted_overhead(&self) -> f64 {
+        let wanted = self.wanted_packets();
+        if wanted == 0 {
+            0.0
+        } else if self.fixed_shape {
+            f64::from(self.configured) / f64::from(self.media_packets)
+        } else {
+            f64::from(wanted) / f64::from(self.media_packets)
+        }
+    }
+
+    /// Raises the FEC in force towards what the loss asks for as far as the source leaves room
+    /// under the target, or lowers it to that at once.
+    fn admit(&mut self, now: Instant) {
+        if !self.gated() {
+            return;
+        }
+        let wanted = self.wanted_overhead();
+        let granted = *self.granted.get_or_insert(wanted);
+        if wanted <= granted {
+            self.granted = Some(wanted);
+            return;
+        }
+        let Some(target) = self.target else {
+            return;
+        };
+        let media = self.media_bitrate(now);
+        let protected = self.protected_bitrate(now);
+        let room = target * (1.0 + SOURCE_RATE_TOLERANCE) - media;
+        let fits = if protected > 0.0 {
+            room / protected
+        } else if room >= 0.0 {
+            wanted
+        } else {
+            0.0
+        };
+        let admitted = if self.fixed_shape {
+            if fits >= wanted { wanted } else { granted }
+        } else {
+            // Whole repair packets per block.
+            let block = f64::from(self.media_packets);
+            (fits.min(wanted) * block + 1e-9).floor() / block
+        };
+        if admitted > granted {
+            self.granted = Some(admitted);
+        }
+    }
+
+    /// `wanted` repair packets for a block of `media_packets`, held to the FEC in force while
+    /// the rule applies.
+    fn held(&self, wanted: u32, media_packets: u32) -> u32 {
+        let Some(granted) = self.granted.filter(|_| self.gated()) else {
+            return wanted;
+        };
+        if self.fixed_shape {
+            let whole = f64::from(self.configured) / f64::from(self.media_packets);
+            return if granted + 1e-9 >= whole { wanted } else { 0 };
+        }
+        wanted.min((granted * f64::from(media_packets) - 1e-9).ceil().max(0.0) as u32)
+    }
+
+    /// The FEC to take out of the target on its way to the application at `now`: the FEC sent
+    /// in the last second, or, while the rule is on, the FEC the loss asks for if that is more.
+    fn reserve(&mut self, now: Instant) -> f64 {
+        let sent = self.fec_bitrate(now);
+        if !(self.adaptive && self.source_rate_first) {
+            return sent;
+        }
+        let asked = self.wanted_overhead() * self.protected_bitrate(now);
+        sent.max(asked)
     }
 
     /// The round trip within which a stream that can be repaired by retransmission gets no FEC
@@ -232,7 +429,7 @@ impl FecRate {
         if retransmission && self.retransmission_preferred() {
             return 0;
         }
-        match self.loss {
+        let wanted = match self.loss {
             Some(loss) if self.adaptive => {
                 if loss < MIN_LOSS {
                     0
@@ -244,7 +441,8 @@ impl FecRate {
                 }
             }
             _ => self.configured.min(media_packets),
-        }
+        };
+        self.held(wanted, media_packets)
     }
 
     /// Per-packet feedback for one sequence number space: `ssrc` names the stream an RFC 8888
@@ -289,8 +487,14 @@ impl FecRate {
         });
     }
 
-    /// Repair packets for the next block.
+    /// Repair packets for the next block: what the loss asks for, held, while the rule of RFC
+    /// 8627 section 8 applies, to the amount in force until the source leaves room for more.
     pub fn fec_packets(&self) -> u32 {
+        self.held(self.wanted_packets(), self.media_packets)
+    }
+
+    /// Repair packets per block the loss asks for.
+    fn wanted_packets(&self) -> u32 {
         match self.loss {
             Some(loss) if self.adaptive => {
                 if loss < MIN_LOSS {
@@ -339,9 +543,10 @@ impl FecRate {
     }
 
     /// The target the application encodes at, out of the congestion controller's `target`:
-    /// what is left after the FEC.
+    /// what is left after the FEC (the FEC sent in the last second, or, while stronger FEC
+    /// waits for the source to give up rate, the FEC asked for if that is more).
     pub fn media_target(&mut self, now: Instant, target: f64) -> f64 {
-        (target - self.fec_bitrate(now)).max(0.0)
+        (target - self.reserve(now)).max(0.0)
     }
 
     /// Reads what an inbound packet tells the FEC rate, and takes the FEC out of a target it
@@ -395,12 +600,43 @@ impl FecRate {
             }
         }
         let now = msg.now;
-        let fec = self.fec_bitrate(now);
-        if fec > 0.0 {
-            for attribute in &mut msg.message.attributes {
-                if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
-                    *bits_per_second = (*bits_per_second - fec).max(0.0);
+        // The congestion controller's target, before the FEC is taken out of it.
+        for attribute in &msg.message.attributes {
+            if let Attribute::TargetBitrateChanged { bits_per_second } = attribute
+                && bits_per_second.is_finite()
+                && *bits_per_second >= 0.0
+            {
+                self.target = Some(*bits_per_second);
+            }
+        }
+        self.admit(now);
+        let reserve = self.reserve(now);
+        let mut carried = false;
+        for attribute in &mut msg.message.attributes {
+            if let Attribute::TargetBitrateChanged { bits_per_second } = attribute {
+                carried = true;
+                if reserve > 0.0 {
+                    *bits_per_second = (*bits_per_second - reserve).max(0.0);
                 }
+                self.announced = Some(*bits_per_second);
+            }
+        }
+        // RFC 8627 section 8: while stronger FEC waits for the source to give up rate, the
+        // application is asked for the room even when no new target goes by.
+        if !carried
+            && self.gated()
+            && let Some(target) = self.target.filter(|target| *target > 0.0)
+            && self.wanted_overhead() > self.granted.unwrap_or(0.0) + 1e-9
+        {
+            let lowered = (target - reserve).max(0.0);
+            if self
+                .announced
+                .is_none_or(|announced| lowered < announced - ANNOUNCE_STEP * target)
+            {
+                msg.message.add(Attribute::TargetBitrateChanged {
+                    bits_per_second: lowered,
+                });
+                self.announced = Some(lowered);
             }
         }
     }
@@ -456,6 +692,145 @@ mod tests {
         assert_eq!(rate.fec_packets(), 1);
         rate.on_fraction_lost(128);
         assert_eq!(rate.fec_packets(), 1);
+    }
+
+    fn carrier(now: Instant, target: Option<f64>, fraction_lost: Option<u8>) -> TaggedPacket {
+        let mut packets: Vec<Box<dyn rtcp::Packet>> = Vec::new();
+        if let Some(fraction_lost) = fraction_lost {
+            packets.push(Box::new(rtcp::receiver_report::ReceiverReport {
+                ssrc: 0x7777,
+                reports: vec![rtcp::reception_report::ReceptionReport {
+                    ssrc: 1000,
+                    fraction_lost,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+        }
+        let mut message = crate::AttributedPacket::new(Packet::Rtcp(packets));
+        if let Some(bits_per_second) = target {
+            message.add(Attribute::TargetBitrateChanged { bits_per_second });
+        }
+        TaggedPacket {
+            now,
+            transport: shared::TransportContext::default(),
+            message,
+        }
+    }
+
+    fn target_of(msg: &TaggedPacket) -> Option<f64> {
+        msg.message
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                Attribute::TargetBitrateChanged { bits_per_second } => Some(*bits_per_second),
+                _ => None,
+            })
+    }
+
+    /// `count` source packets of 1000 octets of the protected stream, `interval_ms` apart from
+    /// `from`; returns the instant of the last.
+    fn source(rate: &mut FecRate, from: Instant, count: u64, interval_ms: u64) -> Instant {
+        let mut at = from;
+        for n in 0..count {
+            at = from + Duration::from_millis(n * interval_ms);
+            rate.on_media_sent(at, 1000, true);
+        }
+        at
+    }
+
+    /// RFC 8627 section 8: "stronger FEC protection MAY be applied only after the source rate
+    /// has been reduced". A source at the 800 kbit/s target: the 20% loss asks for four repair
+    /// packets per ten and gets the one in force; the application is told the target less the
+    /// FEC asked for; once the source sent half as much for a second, the four go. Less FEC is
+    /// never held.
+    #[test]
+    fn stronger_fec_waits_for_room_under_the_target_and_less_is_never_held() {
+        let t0 = Instant::now();
+        let mut rate = FecRate::new(10, 1, true);
+        let mut msg = carrier(t0, Some(800_000.0), None);
+        rate.on_read(&mut msg, |_| true);
+        assert_eq!(target_of(&msg), Some(800_000.0));
+        let at = source(&mut rate, t0, 100, 10);
+        assert!((rate.media_bitrate(at) - 800_000.0).abs() < 1e-6);
+        rate.on_fraction_lost(51);
+        assert_eq!(rate.loss_pattern(), None);
+        assert_eq!(
+            rate.fec_packets(),
+            1,
+            "the amount in force, not the four the loss asks for"
+        );
+        let at = source(&mut rate, at + Duration::from_millis(10), 1, 10);
+        assert_eq!(rate.fec_packets(), 1, "the source has not slowed");
+        let told = rate.media_target(at, 800_000.0);
+        assert!(
+            (told - 480_000.0).abs() < 10_000.0,
+            "the application is asked for the room: {told}"
+        );
+        // A second at half the rate.
+        let at = source(&mut rate, at + Duration::from_millis(20), 50, 20);
+        assert!(rate.media_bitrate(at) <= 410_000.0);
+        assert_eq!(rate.fec_packets(), 4, "the source gave the rate up");
+        rate.on_fraction_lost(0);
+        assert_eq!(rate.fec_packets(), 3, "less FEC at once");
+    }
+
+    /// Rows and columns are sent whole or not at all: they start only when the source leaves
+    /// room for the whole shape (seven repair packets per twelve).
+    #[test]
+    fn a_fixed_shape_waits_for_room_for_the_whole_shape() {
+        let t0 = Instant::now();
+        let mut rate = FecRate::new(12, 7, true).with_fixed_shape(true);
+        rate.on_read(&mut carrier(t0, Some(800_000.0), Some(0)), |_| true);
+        let at = source(&mut rate, t0, 100, 10);
+        assert_eq!(rate.fec_packets(), 0, "no loss, no repair");
+        rate.on_fraction_lost(51);
+        assert_eq!(rate.fec_packets(), 0, "no room for 7/12 more");
+        // A second at about 570 kbit/s: room for the two repair packets the loss asks for,
+        // not for the seven of the shape.
+        let at = source(&mut rate, at + Duration::from_millis(14), 72, 14);
+        let media = rate.media_bitrate(at);
+        assert!(media > 560_000.0 && media < 580_000.0, "{media}");
+        assert_eq!(rate.fec_packets(), 0, "no room for the whole shape");
+        let at = source(&mut rate, at + Duration::from_millis(20), 50, 20);
+        assert!(rate.media_bitrate(at) <= 410_000.0);
+        assert!(rate.fec_packets() > 0, "room for the shape");
+    }
+
+    /// While stronger FEC waits and no target goes by, the lowered target rides up on an inbound
+    /// packet, once until it falls further.
+    #[test]
+    fn a_held_increase_asks_the_application_for_room() {
+        let t0 = Instant::now();
+        let mut rate = FecRate::new(10, 1, true);
+        rate.on_read(&mut carrier(t0, Some(800_000.0), None), |_| true);
+        let at = source(&mut rate, t0, 100, 10);
+        let mut report = carrier(at, None, Some(51));
+        rate.on_read(&mut report, |_| true);
+        assert_eq!(rate.fec_packets(), 1, "held at the amount in force");
+        let told = target_of(&report).expect("the room is asked for");
+        assert!((told - 480_000.0).abs() < 10_000.0, "{told}");
+        let mut again = carrier(at + Duration::from_millis(5), None, None);
+        rate.on_read(&mut again, |_| true);
+        assert_eq!(target_of(&again), None, "told once");
+    }
+
+    /// Without a congestion controller's target, or with the rule off, the amount follows the
+    /// loss at once (and only the FEC sent comes out of the target).
+    #[test]
+    fn without_a_target_or_with_the_rule_off_the_amount_follows_the_loss_at_once() {
+        let t0 = Instant::now();
+        let mut rate = FecRate::new(10, 1, true);
+        let at = source(&mut rate, t0, 100, 10);
+        rate.on_fraction_lost(51);
+        assert_eq!(rate.fec_packets(), 4);
+        let mut rate = FecRate::new(10, 1, true).with_source_rate_first(false);
+        assert!(!rate.source_rate_first());
+        rate.on_read(&mut carrier(t0, Some(800_000.0), None), |_| true);
+        source(&mut rate, t0, 100, 10);
+        rate.on_fraction_lost(51);
+        assert_eq!(rate.fec_packets(), 4);
+        assert_eq!(rate.media_target(at, 800_000.0), 800_000.0);
     }
 
     #[test]
