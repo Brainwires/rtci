@@ -121,6 +121,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `XR_DEFAULT_MAX_BLOCK_SIZE` (256 octets), or to the stream's signalled size when that is
   smaller; 0.3.0 thinned only to a signalled size, so one block could cover 65,533 sequence
   numbers. `XrReportBuilder::with_max_block_size` changes the limit.
+- **The pacer shares what waits in it among the streams by priority** (`conf/pacer-5-priority-recut`;
+  RFC 8835 section 4.1: "each stream at each level of priority is being given approximately
+  twice the transmission capacity (measured in payload bytes) of the level below"; RFC 8836
+  section 2 requirement 6b; audit rows RFC8835-4.1-1, now `partial`, and RFC8836-2-6b, now
+  `tested`). The pacer's new media was one queue in the order written, so a stream written
+  above its target took the path from the others whatever their priority. Among the video and
+  FEC streams with packets waiting it now serves by start-time fair queuing over payload octets,
+  each stream weighted by its encoding's `priority` (very-low 1, low 2, medium 4, high 8, the
+  weights the congestion controller's target is already divided by; a stream's RTX and FEC
+  streams weigh with it; equal priorities share equally). Each stream still leaves in the order
+  written; retransmissions keep their place ahead of new media and are charged to their
+  stream's share; audio is still never queued and padding still waits for spare budget. What
+  changes on the wire: with several video streams waiting at once (several senders, or the
+  layers of a simulcast sender, written above their targets, or a burst larger than the budget)
+  their packets interleave by weight instead of leaving in the order written, and the queue time
+  bound then discards first the frames of the streams over their share. With one stream waiting
+  nothing changes. The peer connection gives the pacer the weights when a description is applied
+  and after `setParameters`.
+  - New, additive (`rtci-interceptor`): `PacerPriorities` (`#[non_exhaustive]`, `new`,
+    `into_packet`), the write-ward carrier of the weights, exported at the crate root.
+  - Cost: nothing on the path of a packet that leaves when it is written (the
+    `Interceptor/Pacer/write+poll` benchmark's path: queue empty, budget to spare) and nothing
+    allocated per packet; for a packet that waits, a search of the few streams that waited since
+    the queue last held no new media (kept in a vector that is cleared, not freed), and, with
+    several streams waiting, a search of the queue up to the chosen stream's oldest packet.
 
 ### Added
 

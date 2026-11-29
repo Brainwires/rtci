@@ -251,8 +251,20 @@ impl PacerBuilder {
 ///    ([`PacerInterceptor::duplicate_retransmissions`]), and each that leaves or is dropped is
 ///    reported application-ward ([`RetransmissionsLeft`]), so the NACK responder does not make
 ///    another while one waits.
-/// 4. **Video and FEC** (every other RTP packet that is not padding) wait behind them, in the
-///    order written. The **queue time bound** (2 s by default,
+/// 4. **Video and FEC** (every other RTP packet that is not padding) wait behind them. Each
+///    stream's packets leave in the order written; **among the streams with packets waiting the
+///    payload octets are shared by priority** (RFC 8835 section 4.1: "each stream at each level
+///    of priority is being given approximately twice the transmission capacity (measured in
+///    payload bytes) of the level below"), by start-time fair queuing: each stream weighs what
+///    [`PacerPriorities`] gives it (very-low 1, low 2, medium 4, high 8; a stream it does not
+///    name weighs as `low`, the W3C default), and a bound stream's FEC and RTX streams are one
+///    flow with it. A retransmission keeps its place ahead of new media (3), and its payload is
+///    charged to its stream's share, so the repairs of a stream change the order, not the
+///    shares. Streams of one priority share equally; with one stream waiting, its packets leave
+///    in the order written, as before. Only packets that wait are shared out: what leaves the
+///    moment it is written (nothing waiting, budget to spare) is not counted, and the shares
+///    start afresh each time the queue holds no new media. Audio (1, 2) is not in the share.
+///    The **queue time bound** (2 s by default,
 ///    [`PacerBuilder::with_queue_time_limit`]) and the queue limit are this queue's (3 and 4):
 ///    by default ([`QueueOverflow::Drop`]) what has waited the bound, or the oldest packet when
 ///    the queue is full, is discarded, so nothing leaves above the target (a retransmission
@@ -479,6 +491,17 @@ pub struct PacerInterceptor {
     /// The repair flows (RTX, FEC SSRCs) of the bound streams other than audio: a discard on
     /// one asks for no key frame.
     repair_flows: HashSet<u32>,
+    /// (repair SSRC, media SSRC) of the bound streams other than audio: a repair flow is one
+    /// flow with its stream in the share by priority. A few entries, searched in order.
+    repaired_by: Vec<(u32, u32)>,
+    /// The streams' weights ([`PacerPriorities`]), by media SSRC.
+    priorities: Vec<(u32, f64)>,
+    /// The flows of the share by priority since the queue last held no new media (see the
+    /// order of service): one entry per stream that has waited or been repaired since. Cleared,
+    /// not freed, when a new share starts, so a steady run allocates nothing.
+    flows: Vec<FairFlow>,
+    /// Start-time fair queuing's virtual time: the start tag of the new media served last.
+    virtual_time: f64,
     /// The RTP timestamp of the newest frame discarded on each stream: its packets written
     /// later are discarded too.
     discarded_frame: HashMap<u32, u32>,
@@ -533,6 +556,10 @@ impl PacerInterceptor {
             dropped: 0,
             discarded_frames: 0,
             repair_flows: HashSet::new(),
+            repaired_by: Vec::new(),
+            priorities: Vec::new(),
+            flows: Vec::new(),
+            virtual_time: 0.0,
             discarded_frame: HashMap::new(),
             paused: false,
             pause_began: None,
@@ -705,6 +732,137 @@ impl PacerInterceptor {
         }
     }
 
+    /// The flow of the stream `ssrc` in the share by priority: the media stream a bound repair
+    /// flow belongs to, otherwise the stream itself.
+    fn flow_key(&self, ssrc: u32) -> u32 {
+        self.repaired_by
+            .iter()
+            .find(|(repair, _)| *repair == ssrc)
+            .map_or(ssrc, |(_, media)| *media)
+    }
+
+    /// The index in `flows` of the RTP packet's flow, if it has one yet.
+    fn flow_of(&self, packet: &TaggedPacket) -> Option<usize> {
+        let Packet::Rtp(rtp) = &packet.message.packet else {
+            return None;
+        };
+        let key = self.flow_key(rtp.header.ssrc);
+        self.flows.iter().position(|flow| flow.ssrc == key)
+    }
+
+    /// The index in `flows` of the flow `key`, entered (with no share used) if it was not.
+    fn flow_index(&mut self, key: u32) -> usize {
+        if let Some(index) = self.flows.iter().position(|flow| flow.ssrc == key) {
+            return index;
+        }
+        let weight = self.weight_for(key);
+        self.flows.push(FairFlow {
+            ssrc: key,
+            queued: 0,
+            weight,
+            finish: 0.0,
+        });
+        self.flows.len() - 1
+    }
+
+    /// The weight of the stream `key` in the share ([`PacerPriorities`]; `low`'s when it is
+    /// not named, or named with a weight that is not a positive number).
+    fn weight_for(&self, key: u32) -> f64 {
+        self.priorities
+            .iter()
+            .find(|(ssrc, _)| *ssrc == key)
+            .map(|(_, weight)| *weight)
+            .filter(|weight| weight.is_finite() && *weight > 0.0)
+            .unwrap_or(DEFAULT_STREAM_WEIGHT)
+    }
+
+    /// New media joins the queue: counted to its flow. With no new media waiting before it, a
+    /// new share starts (nothing that left before counts in it).
+    fn count_queued(&mut self, packet: &TaggedPacket) {
+        let Packet::Rtp(rtp) = &packet.message.packet else {
+            return;
+        };
+        if self.queue.is_empty() || self.flows.iter().all(|flow| flow.queued == 0) {
+            self.flows.clear();
+            self.virtual_time = 0.0;
+        }
+        let key = self.flow_key(rtp.header.ssrc);
+        let index = self.flow_index(key);
+        self.flows[index].queued += 1;
+    }
+
+    /// Queued new media leaves the queue without being sent (discarded or dropped).
+    fn uncount(&mut self, packet: &TaggedPacket) {
+        if packet.message.has(&Attribute::Retransmission) {
+            return;
+        }
+        if let Some(index) = self.flow_of(packet) {
+            let flow = &mut self.flows[index];
+            flow.queued = flow.queued.saturating_sub(1);
+        }
+    }
+
+    /// A queued packet leaves: its payload octets are charged to its flow's share (start-time
+    /// fair queuing: its start tag is the later of the flow's finish tag and the virtual time,
+    /// its finish tag the start plus the octets over the weight). New media also moves the
+    /// virtual time to its start tag; a retransmission does not (it went ahead of its turn,
+    /// and the other streams are not to lose theirs for it).
+    fn charge(&mut self, packet: &TaggedPacket) {
+        let Packet::Rtp(rtp) = &packet.message.packet else {
+            return;
+        };
+        let octets = rtp.payload.len() as f64;
+        let repair = packet.message.has(&Attribute::Retransmission);
+        let key = self.flow_key(rtp.header.ssrc);
+        let index = self.flow_index(key);
+        let virtual_time = self.virtual_time;
+        let flow = &mut self.flows[index];
+        let start = flow.finish.max(virtual_time);
+        flow.finish = start + octets / flow.weight;
+        if !repair {
+            flow.queued = flow.queued.saturating_sub(1);
+            self.virtual_time = start;
+        }
+    }
+
+    /// The index in the queue of the packet to leave next when the budget allows (see the
+    /// order of service): the front while it is a retransmission (they wait at the front) or
+    /// while one stream has new media waiting; otherwise the oldest packet of the stream
+    /// whose start tag is lowest, the older stream's on a tie. Allocates nothing: the flows
+    /// are a few entries, and the queue is searched only as far as that stream's oldest
+    /// packet.
+    fn next_index(&self) -> usize {
+        if self.flows.len() < 2 {
+            return 0;
+        }
+        let Some(front) = self.queue.front() else {
+            return 0;
+        };
+        if front.message.has(&Attribute::Retransmission) {
+            return 0;
+        }
+        let mut waiting = 0;
+        let mut lowest = f64::INFINITY;
+        for flow in &self.flows {
+            if flow.queued > 0 {
+                waiting += 1;
+                lowest = lowest.min(flow.start(self.virtual_time));
+            }
+        }
+        if waiting < 2 {
+            return 0;
+        }
+        self.queue
+            .iter()
+            .position(|packet| {
+                self.flow_of(packet).is_some_and(|index| {
+                    let flow = &self.flows[index];
+                    flow.queued > 0 && flow.start(self.virtual_time) == lowest
+                })
+            })
+            .unwrap_or(0)
+    }
+
     /// The bucket releases are metered through now: the probe cluster's while one is being
     /// sent, the target rate's otherwise.
     fn bucket(&self) -> &LeakyBucket {
@@ -720,7 +878,10 @@ impl PacerInterceptor {
             let (_, head) = self.padding.front()?;
             return self.bucket().releasable_at(Self::bits_of(head));
         };
-        let by_budget = self.bucket().releasable_at(Self::bits_of(head)).map(|at| {
+        // The budget is waited for by the packet whose turn it is (the share by priority), the
+        // queue time bound by the oldest.
+        let next = self.queue.get(self.next_index()).unwrap_or(head);
+        let by_budget = self.bucket().releasable_at(Self::bits_of(next)).map(|at| {
             // While the rate is raised it moves with every call, and the instant computed at
             // one rate can come out a hair short of the budget at the next: a microsecond
             // later it is not, and the deadline advances (webrtc#862).
@@ -956,6 +1117,8 @@ impl PacerInterceptor {
             }
         }
         self.queued_bits = 0.0;
+        self.flows.clear();
+        self.virtual_time = 0.0;
         self.flushes += 1;
         let mut asked: HashSet<u32> = HashSet::new();
         for (ssrc, packets) in &streams {
@@ -1074,12 +1237,32 @@ impl PacerInterceptor {
     #[cold]
     #[inline(never)]
     fn apply_notice(&mut self, packet: &TaggedPacket) -> bool {
+        // The streams' priorities (the peer connection's, on an RTCP carrier: an RTP packet
+        // with attributes is not searched for them): they weigh in the shares from now on.
+        if matches!(packet.message.packet, Packet::Rtcp(_))
+            && let Some(priorities) = packet.message.custom::<PacerPriorities>()
+        {
+            self.set_priorities(&priorities.weights);
+        }
         match packet.message.custom::<StreamsNotSending>() {
             Some(notice) => {
                 self.stop_streams(packet.now, &notice.ssrcs);
                 true
             }
             None => false,
+        }
+    }
+
+    /// The streams' weights in the share by priority from now on ([`PacerPriorities`]),
+    /// replacing those given before; a flow already in the share takes its new weight for what
+    /// it sends from now on.
+    #[cold]
+    #[inline(never)]
+    fn set_priorities(&mut self, weights: &[(u32, f64)]) {
+        self.priorities.clear();
+        self.priorities.extend_from_slice(weights);
+        for index in 0..self.flows.len() {
+            self.flows[index].weight = self.weight_for(self.flows[index].ssrc);
         }
     }
 
@@ -1120,6 +1303,7 @@ impl PacerInterceptor {
         for packet in std::mem::take(&mut self.queue) {
             if self.is_not_sending(&packet) {
                 self.queued_bits = (self.queued_bits - Self::bits_of(&packet)).max(0.0);
+                self.uncount(&packet);
                 self.drop_not_sending(&packet);
             } else {
                 kept.push_back(packet);
@@ -1193,6 +1377,9 @@ impl PacerInterceptor {
             }
         }
         self.queue = kept;
+        for packet in &discarded {
+            self.uncount(packet);
+        }
         let bits: f64 = discarded.iter().map(Self::bits_of).sum();
         self.queued_bits = (self.queued_bits - bits).max(0.0);
         self.discard(now, ssrc, &discarded, LocalKeyFrameRequest::PacerDiscard);
@@ -1370,6 +1557,64 @@ const PAUSE_GRACE: Duration = Duration::from_millis(250);
 pub struct PacerPause {
     /// The congestion controller's target, bits per second.
     pub target_bits_per_second: f64,
+}
+
+/// The weight of a stream no [`PacerPriorities`] names: `low`'s (2), the W3C default priority.
+const DEFAULT_STREAM_WEIGHT: f64 = 2.0;
+
+/// One flow (a stream with its repair flows) in the pacer's share by priority.
+#[derive(Debug, Clone, Copy)]
+struct FairFlow {
+    /// The media SSRC.
+    ssrc: u32,
+    /// Its new-media packets waiting in the queue.
+    queued: u32,
+    weight: f64,
+    /// The finish tag of the last of its packets served: payload octets over the weight, in
+    /// the share's virtual time.
+    finish: f64,
+}
+
+impl FairFlow {
+    /// The start tag of its next packet at the virtual time `virtual_time`.
+    fn start(&self, virtual_time: f64) -> f64 {
+        self.finish.max(virtual_time)
+    }
+}
+
+/// The streams' weights in the pacer's share by priority (see "Order of service" on
+/// [`PacerInterceptor`]): each media SSRC with the weight of its encoding's priority, each
+/// level twice the level below (RFC 8835 section 4.1; the peer connection gives very-low 1,
+/// low 2, medium 4, high 8). A bound stream's RTX and FEC streams weigh with it; a stream not
+/// named weighs 2 (`low`, the W3C default). Each replaces the weights given before.
+///
+/// The peer connection writes it into the chain, as an [`Attribute::Custom`] on an empty RTCP
+/// packet ([`PacerPriorities::into_packet`]), each time a description is applied and after
+/// `setParameters`. The pacer takes the weights and passes the carrier on, which reaches the
+/// end of the chain and is dropped there. Read with
+/// [`AttributedPacket::custom`](crate::AttributedPacket::custom).
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct PacerPriorities {
+    /// (media SSRC, weight); a weight that is not a positive number counts as 2.
+    pub weights: Vec<(u32, f64)>,
+}
+
+impl PacerPriorities {
+    /// The weights `weights`, as (media SSRC, weight).
+    pub fn new(weights: Vec<(u32, f64)>) -> Self {
+        Self { weights }
+    }
+
+    /// The packet that carries this into the chain when written at `now`.
+    pub fn into_packet(self, now: Instant) -> TaggedPacket {
+        TaggedPacket {
+            now,
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![]))
+                .with(Attribute::Custom(Arc::new(self))),
+        }
+    }
 }
 
 /// The retransmissions that left the pacer, or were dropped there, since the last notice: each
@@ -1645,6 +1890,7 @@ impl PacerInterceptor {
                         let bits = Self::bits_of(&oldest);
                         self.queued_bits -= bits;
                         if self.queue_overflow == QueueOverflow::Drain {
+                            self.charge(&oldest);
                             self.pacer.consume(bits);
                             oldest.now = msg.now;
                             self.forced += 1;
@@ -1701,6 +1947,7 @@ impl PacerInterceptor {
             self.follow_queue(now);
             return Ok(not_sending);
         }
+        self.count_queued(&msg);
         self.queue.push_back(msg);
         self.follow_queue(now);
         Ok(not_sending)
@@ -1712,13 +1959,16 @@ impl PacerInterceptor {
         self.follow_queue(now);
 
         while let Some(head) = self.queue.front() {
-            let bits = Self::bits_of(head);
+            let mut bits = Self::bits_of(head);
             // Past the queue time limit the head is dropped (`Drop`) or leaves whatever the
             // budget says (`Drain`).
             let overdue = self
                 .queue_time_limit
                 .is_some_and(|limit| now.saturating_duration_since(head.now) >= limit)
                 && (self.queue_overflow == QueueOverflow::Drain || self.ages_out(head));
+            // The packet that leaves: the overdue head, or the one whose turn it is in the
+            // share by priority (the head unless several streams wait).
+            let mut index = 0;
             if overdue {
                 if self.queue_overflow == QueueOverflow::Drop {
                     // A retransmission is dropped alone; new media with every queued frame
@@ -1736,11 +1986,18 @@ impl PacerInterceptor {
                 }
                 self.pacer.consume(bits);
                 self.forced += 1;
-            } else if !self.try_spend(bits) {
-                break;
+            } else {
+                index = self.next_index();
+                if index != 0 {
+                    bits = self.queue.get(index).map_or(bits, Self::bits_of);
+                }
+                if !self.try_spend(bits) {
+                    break;
+                }
             }
 
-            let mut packet = self.queue.pop_front().expect("front just checked");
+            let mut packet = self.queue.remove(index).expect("index within the queue");
+            self.charge(&packet);
             self.queued_bits = (self.queued_bits - bits).max(0.0);
             // Rule 3: the packet departs now. Anything below recording departure — the send
             // history congestion control reads — must see the release instant, not the enqueue
@@ -1777,6 +2034,10 @@ impl Interceptor for PacerInterceptor {
             self.video.insert(info.ssrc);
             self.repair_flows
                 .extend(info.ssrc_rtx.into_iter().chain(info.ssrc_fec));
+            for repair in info.ssrc_rtx.into_iter().chain(info.ssrc_fec) {
+                self.repaired_by.retain(|(ssrc, _)| *ssrc != repair);
+                self.repaired_by.push((repair, info.ssrc));
+            }
         }
     }
 
@@ -1789,6 +2050,7 @@ impl Interceptor for PacerInterceptor {
         }
         for ssrc in info.ssrc_rtx.into_iter().chain(info.ssrc_fec) {
             self.repair_flows.remove(&ssrc);
+            self.repaired_by.retain(|(repair, _)| *repair != ssrc);
         }
     }
 

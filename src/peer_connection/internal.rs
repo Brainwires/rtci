@@ -2777,6 +2777,14 @@ impl RTCPeerConnection {
             }
         }
         controls.push(interceptor::StreamsNotSending { ssrcs: not_sending }.into_packet(now));
+        // The encodings' priorities, for the pacer's share among the streams waiting in it
+        // (RFC 8835 section 4.1): the SSRCs are known from here on.
+        controls.push(
+            interceptor::PacerPriorities::new(crate::peer_connection::priority::pacer_priorities(
+                &self.rtp_transceivers,
+            ))
+            .into_packet(now),
+        );
         for control in controls {
             self.interceptor.handle_write(control)?;
         }
