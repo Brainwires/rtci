@@ -350,6 +350,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A congestion control feedback interval that stretches while the path is stable**, off
+  by default (`conf/should-7-congestion-and-fec`; RFC 8836 section 2, requirement 8c; audit row
+  RFC8836-2-8c `missing` -> `partial`, awaiting a capacity-instrument measurement):
+  `TwccReceiverBuilder::with_stability_stretch`, `Rfc8888Builder::with_stability_stretch`,
+  `DefaultInterceptorOptions::congestion_feedback_stretch_when_stable`, constants
+  `STABLE_FEEDBACK_REPORTS`, `STABLE_FEEDBACK_JITTER`, `STABLE_FEEDBACK_STRETCH`,
+  `STABLE_FEEDBACK_MAX_INTERVAL`. After four reports with no packet missing and the
+  interarrival jitter under 5 ms the interval doubles (up to 500 ms); a loss or a jitter rise
+  brings it back at once.
 - **The remote description's `a=framerate` and `a=content` are reported per transceiver**
   (`conf/jsep-99-framerate-and-content`; RFC 9429 section 5.8.2: "Other attributes that are not
   relevant to JSEP may also be present, and implementations SHOULD process any that they

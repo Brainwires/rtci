@@ -47,6 +47,8 @@ pub struct TwccReceiverBuilder {
     /// Whether the header extension alone, without `transport-cc` feedback, makes a stream
     /// reported.
     extension_alone: bool,
+    /// See [`Self::with_stability_stretch`].
+    stability_stretch: bool,
 }
 
 impl Default for TwccReceiverBuilder {
@@ -59,6 +61,7 @@ impl Default for TwccReceiverBuilder {
             max_adaptive_interval: crate::cc::feedback_cadence::MAX_ADAPTIVE_INTERVAL,
             rereport_received: false,
             extension_alone: false,
+            stability_stretch: false,
         }
     }
 }
@@ -140,12 +143,26 @@ impl TwccReceiverBuilder {
         self
     }
 
+    /// RFC 8836 section 2, requirement 8c ("In areas of stability, backchannel data may be
+    /// sent more infrequently ... When the channel is unstable ... more frequent"): while the
+    /// path reads stable (no packet missing and the interarrival jitter of every reported
+    /// stream under [`STABLE_JITTER`](crate::STABLE_FEEDBACK_JITTER) for
+    /// [`STABLE_REPORTS`](crate::STABLE_FEEDBACK_REPORTS) reports in a row), the adaptive
+    /// interval is twice what the cadence gives, up to 500 ms; a loss or the jitter rising
+    /// brings it back at once. Off by default: no cadence change becomes the default without a
+    /// capacity-instrument measurement (`DefaultInterceptorOptions::congestion_feedback_stretch_when_stable`).
+    pub fn with_stability_stretch(mut self, stretch: bool) -> Self {
+        self.stability_stretch = stretch;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> TwccReceiverInterceptor {
         let mut interceptor = TwccReceiverInterceptor::new(self.interval, self.adaptive_interval);
         interceptor.cadence = FeedbackCadence::new(self.interval, self.adaptive_interval)
             .with_form(self.cadence)
-            .with_limits(self.feedback_share, self.max_adaptive_interval);
+            .with_limits(self.feedback_share, self.max_adaptive_interval)
+            .with_stability_stretch(self.stability_stretch);
         interceptor.rereport_received = self.rereport_received;
         interceptor.extension_alone = self.extension_alone;
         interceptor

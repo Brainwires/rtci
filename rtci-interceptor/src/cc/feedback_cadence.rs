@@ -88,6 +88,30 @@ pub enum CongestionFeedbackCadence {
     SendEstimate,
 }
 
+/// RFC 8836 section 2, requirement 8c, with
+/// [`TwccReceiverBuilder::with_stability_stretch`](crate::TwccReceiverBuilder::with_stability_stretch):
+/// how many reports in a row must see a stable path before the interval stretches.
+pub const STABLE_REPORTS: u32 = 4;
+/// The interarrival jitter (RFC 3550 section 6.4.1, of frame starts) under which the path
+/// counts as stable, with no packet missing.
+pub const STABLE_JITTER: Duration = Duration::from_millis(5);
+/// How much longer the interval is while the path is stable.
+pub const STABLE_STRETCH: f64 = 2.0;
+/// The longest a stretched interval goes to.
+pub const STABLE_MAX_INTERVAL: Duration = Duration::from_millis(500);
+
+/// One reported stream's arrivals, for the stability of the path (requirement 8c).
+#[derive(Debug, Clone, Copy, Default)]
+struct StreamArrivals {
+    clock_rate: u32,
+    /// The newest sequence number seen.
+    highest: Option<u16>,
+    /// The arrival and RTP timestamp of the last frame start (a packet of a new timestamp).
+    last_frame: Option<(Instant, u32)>,
+    /// RFC 3550 section 6.4.1's interarrival jitter of the frame starts, seconds.
+    jitter: f64,
+}
+
 /// The interval between two feedback packets of a generator (TWCC or RFC 8888): fixed, or
 /// one of the forms of [`CongestionFeedbackCadence`].
 pub(crate) struct FeedbackCadence {
@@ -115,6 +139,14 @@ pub(crate) struct FeedbackCadence {
     streams: HashMap<u32, bool>,
     /// When feedback was last built.
     last_feedback: Option<Instant>,
+    /// RFC 8836 section 2, requirement 8c: the interval stretches while the path is stable.
+    stability_stretch: bool,
+    /// Each reported stream's arrivals, for the stability of the path.
+    arrivals: HashMap<u32, StreamArrivals>,
+    /// A packet went missing since the last report.
+    lost_since_report: bool,
+    /// Reports in a row that saw a stable path.
+    stable_reports: u32,
 }
 
 impl FeedbackCadence {
@@ -134,6 +166,67 @@ impl FeedbackCadence {
             rtcp_share: None,
             streams: HashMap::new(),
             last_feedback: None,
+            stability_stretch: false,
+            arrivals: HashMap::new(),
+            lost_since_report: false,
+            stable_reports: 0,
+        }
+    }
+
+    /// RFC 8836 section 2, requirement 8c: "In areas of stability, backchannel data may be
+    /// sent more infrequently ... When the channel is unstable or has not yet reached
+    /// equilibrium after a change, backchannel feedback may be more frequent". With it, once
+    /// [`STABLE_REPORTS`] reports in a row saw no packet missing and the interarrival jitter
+    /// of every reported stream under [`STABLE_JITTER`], the interval is [`STABLE_STRETCH`]
+    /// times what the form gives (up to [`STABLE_MAX_INTERVAL`]); a missing packet or the
+    /// jitter going over the bound brings it back at once.
+    pub(crate) fn with_stability_stretch(mut self, stretch: bool) -> Self {
+        self.stability_stretch = stretch;
+        self
+    }
+
+    /// Whether the path reads stable now: enough stable reports, nothing missing since the
+    /// last, every stream's jitter under the bound.
+    fn stable(&self) -> bool {
+        self.stable_reports >= STABLE_REPORTS && !self.lost_since_report && self.jitter_low()
+    }
+
+    fn jitter_low(&self) -> bool {
+        self.arrivals
+            .values()
+            .all(|stream| stream.jitter < STABLE_JITTER.as_secs_f64())
+    }
+
+    /// One RTP packet of a reported stream arrived at `now`: its loss and jitter.
+    fn on_arrival(&mut self, now: Instant, header: &rtp::header::Header) {
+        let Some(stream) = self.arrivals.get_mut(&header.ssrc) else {
+            return;
+        };
+        match stream.highest {
+            Some(highest) => {
+                let ahead = header.sequence_number.wrapping_sub(highest);
+                if ahead > 1 && ahead < 0x8000 {
+                    self.lost_since_report = true;
+                }
+                if ahead > 0 && ahead < 0x8000 {
+                    stream.highest = Some(header.sequence_number);
+                }
+            }
+            None => stream.highest = Some(header.sequence_number),
+        }
+        if stream.clock_rate == 0 {
+            return;
+        }
+        match stream.last_frame {
+            Some((_, timestamp)) if timestamp == header.timestamp => {}
+            Some((at, timestamp)) => {
+                let transit_change = now.saturating_duration_since(at).as_secs_f64()
+                    - f64::from(header.timestamp.wrapping_sub(timestamp) as i32)
+                        / f64::from(stream.clock_rate);
+                stream.jitter += (transit_change.abs() - stream.jitter) / 16.0;
+                stream.last_frame = Some((now, header.timestamp));
+            }
+            None => stream.last_frame = Some((now, header.timestamp)),
         }
     }
 
@@ -147,11 +240,19 @@ impl FeedbackCadence {
     pub(crate) fn bind_remote(&mut self, info: &StreamInfo) {
         let video = info.mime_type.to_ascii_lowercase().starts_with("video/");
         self.streams.insert(info.ssrc, video);
+        self.arrivals.insert(
+            info.ssrc,
+            StreamArrivals {
+                clock_rate: info.clock_rate,
+                ..Default::default()
+            },
+        );
     }
 
     /// It was unbound.
     pub(crate) fn unbind_remote(&mut self, info: &StreamInfo) {
         self.streams.remove(&info.ssrc);
+        self.arrivals.remove(&info.ssrc);
     }
 
     /// draft-ietf-rmcat-gcc-02 section 3: whether the session is one video stream (reported
@@ -189,6 +290,9 @@ impl FeedbackCadence {
             return false;
         };
         let now = message.now;
+        if self.stability_stretch {
+            self.on_arrival(now, &packet.header);
+        }
         let frame_ended =
             packet.header.marker && self.streams.get(&packet.header.ssrc).copied() == Some(true);
         let octets = packet.marshal_size() as u64;
@@ -219,6 +323,14 @@ impl FeedbackCadence {
     /// Feedback was built at `now` (or there was nothing to report then).
     pub(crate) fn reported(&mut self, now: Instant) {
         self.last_feedback = Some(now);
+        if self.stability_stretch {
+            if self.lost_since_report || !self.jitter_low() {
+                self.stable_reports = 0;
+            } else {
+                self.stable_reports = self.stable_reports.saturating_add(1);
+            }
+            self.lost_since_report = false;
+        }
     }
 
     /// A feedback packet with what travels with it, octets on the wire.
@@ -281,8 +393,22 @@ impl FeedbackCadence {
         octets as f64 * 8.0 / span
     }
 
-    /// The interval to the next feedback packet, as of `now`.
+    /// The interval to the next feedback packet, as of `now`: the form's, stretched while the
+    /// path is stable ([`Self::with_stability_stretch`]).
     pub(crate) fn interval(&self, now: Instant) -> Duration {
+        let interval = self.form_interval(now);
+        if self.stability_stretch && self.adaptive && !self.floor.is_zero() && self.stable() {
+            interval
+                .mul_f64(STABLE_STRETCH)
+                .min(STABLE_MAX_INTERVAL)
+                .max(interval)
+        } else {
+            interval
+        }
+    }
+
+    /// The interval the form gives, as of `now`.
+    fn form_interval(&self, now: Instant) -> Duration {
         if !self.adaptive || self.floor.is_zero() {
             return self.floor;
         }
@@ -600,5 +726,176 @@ mod tests {
         let mut cadence = received_media(Duration::from_millis(100), false);
         let now = after_media(&mut cadence, 64_000.0);
         assert_eq!(Duration::from_millis(100), cadence.interval(now));
+    }
+
+    /// A video packet of SSRC 7 with `sequence_number` and RTP `timestamp`, 500 octets.
+    fn video(now: Instant, sequence_number: u16, timestamp: u32) -> TaggedPacket {
+        TaggedPacket {
+            now,
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+                header: rtp::header::Header {
+                    version: 2,
+                    ssrc: 7,
+                    sequence_number,
+                    timestamp,
+                    ..Default::default()
+                },
+                payload: vec![0u8; 488].into(),
+            })),
+        }
+    }
+
+    fn video_stream() -> StreamInfo {
+        StreamInfo {
+            ssrc: 7,
+            clock_rate: 90_000,
+            mime_type: "video/VP8".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// Feeds both cadences `frames` frames of two packets from frame `first` on (30 a second,
+    /// the frame start arriving `wobble(frame)` late), a report every 100 ms; `skip` leaves a
+    /// sequence number out after that frame. Returns the instant after the last frame.
+    fn frames(
+        cadences: &mut [&mut FeedbackCadence],
+        epoch: Instant,
+        first: u32,
+        count: u32,
+        wobble: impl Fn(u32) -> Duration,
+        skip: Option<u32>,
+    ) -> Instant {
+        let frame_time = |frame: u32| epoch + Duration::from_nanos(33_333_333 * u64::from(frame));
+        let mut sequence = (first * 2) as u16 + u16::from(skip.is_some_and(|s| first > s));
+        for frame in first..first + count {
+            let at = frame_time(frame) + wobble(frame);
+            for part in 0..2u64 {
+                for cadence in cadences.iter_mut() {
+                    cadence.on_packet(&video(
+                        at + Duration::from_millis(part),
+                        sequence,
+                        frame * 3000,
+                    ));
+                }
+                sequence = sequence.wrapping_add(1);
+            }
+            if skip == Some(frame) {
+                sequence = sequence.wrapping_add(1);
+            }
+            if frame % 3 == 2 {
+                for cadence in cadences.iter_mut() {
+                    cadence.reported(at);
+                }
+            }
+        }
+        frame_time(first + count)
+    }
+
+    /// RFC 8836 section 2, requirement 8c: "In areas of stability, backchannel data may be sent
+    /// more infrequently so long as algorithm stability and fairness are maintained. When the
+    /// channel is unstable or has not yet reached equilibrium after a change, backchannel
+    /// feedback may be more frequent". With the stretch, after `STABLE_REPORTS` reports of a
+    /// path with no loss and no jitter, the interval is twice the form's; a missing packet
+    /// brings the form's back at once, and so does it stay until the path has been stable for
+    /// `STABLE_REPORTS` reports again. The form's own interval is the same with and without
+    /// the stretch (the precondition: both saw the same media).
+    #[test]
+    fn with_the_stability_stretch_the_interval_doubles_on_a_stable_path_only() {
+        let epoch = Instant::now();
+        let mut plain = received_media(Duration::from_millis(100), true);
+        let mut stretched =
+            received_media(Duration::from_millis(100), true).with_stability_stretch(true);
+        plain.bind_remote(&video_stream());
+        stretched.bind_remote(&video_stream());
+        let steady = |_| Duration::ZERO;
+        let now = frames(
+            &mut [&mut plain, &mut stretched],
+            epoch,
+            0,
+            90,
+            steady,
+            None,
+        );
+        let base = plain.interval(now);
+        assert!(base < STABLE_MAX_INTERVAL / 2, "the precondition: {base:?}");
+        assert_eq!(stretched.form_interval(now), base);
+        assert_eq!(
+            stretched.interval(now),
+            base.mul_f64(STABLE_STRETCH),
+            "stable"
+        );
+
+        // A packet missing: the form's interval at once.
+        frames(
+            &mut [&mut plain, &mut stretched],
+            epoch,
+            90,
+            1,
+            steady,
+            Some(90),
+        );
+        let now = frames(
+            &mut [&mut plain, &mut stretched],
+            epoch,
+            91,
+            1,
+            steady,
+            Some(90),
+        );
+        assert_eq!(stretched.interval(now), plain.interval(now), "a loss");
+        // Stable again for fewer than STABLE_REPORTS reports: still the form's.
+        let now = frames(
+            &mut [&mut plain, &mut stretched],
+            epoch,
+            92,
+            4,
+            steady,
+            Some(90),
+        );
+        assert_eq!(
+            stretched.interval(now),
+            plain.interval(now),
+            "not yet stable again"
+        );
+        let now = frames(
+            &mut [&mut plain, &mut stretched],
+            epoch,
+            96,
+            30,
+            steady,
+            Some(90),
+        );
+        assert_eq!(
+            stretched.interval(now),
+            plain.interval(now).mul_f64(STABLE_STRETCH),
+            "stable again"
+        );
+    }
+
+    /// With frame starts arriving up to 30 ms late in turn (jitter over `STABLE_JITTER`) and no
+    /// loss, the path never reads stable: the interval stays the form's.
+    #[test]
+    fn with_the_stability_stretch_a_jittery_path_keeps_the_forms_interval() {
+        let epoch = Instant::now();
+        let mut plain = received_media(Duration::from_millis(100), true);
+        let mut stretched =
+            received_media(Duration::from_millis(100), true).with_stability_stretch(true);
+        plain.bind_remote(&video_stream());
+        stretched.bind_remote(&video_stream());
+        let jittery = |frame: u32| Duration::from_millis(if frame % 2 == 0 { 0 } else { 30 });
+        let now = frames(
+            &mut [&mut plain, &mut stretched],
+            epoch,
+            0,
+            90,
+            jittery,
+            None,
+        );
+        assert!(
+            !stretched.jitter_low(),
+            "the precondition: the jitter is high"
+        );
+        assert_eq!(stretched.interval(now), plain.interval(now));
     }
 }

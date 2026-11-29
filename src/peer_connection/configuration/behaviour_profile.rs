@@ -1961,6 +1961,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "one earlier packet per RED packet in every profile, as libwebrtc sends Opus RED: modules/audio_coding/codecs/red/audio_encoder_copy_red.cc @ a222406d (lines 46-61: kRedNumberOfRedundantEncodings 1, unless the WebRTC-Audio-Red-For-Opus field trial names 0 to 9)",
     },
     NotGoverned {
+        setting: "DefaultInterceptorOptions::congestion_feedback_stretch_when_stable",
+        class: NotGovernedClass::EngineOnly,
+        note: "the congestion control feedback interval doubled while the path reads stable (RFC 8836 2, requirement 8c), off in every profile: libwebrtc sizes its interval to its send estimate only (modules/remote_bitrate_estimator/transport_sequence_number_feedback_generator.cc::OnSendBandwidthEstimateChanged @ a222406d, the cadence row's source), and the default waits for a capacity-instrument measurement",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
         class: NotGovernedClass::EngineOnly,
         note: "RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), off in every profile: libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), and the default waits for a measurement under congestion (RFC 8854 section 8: redundancy against congestion loss \"may actually make the situation worse\")",

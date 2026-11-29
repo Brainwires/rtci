@@ -276,6 +276,8 @@ pub use cc::fec_rate::{
 pub use cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
 pub use cc::feedback_cadence::{
     CongestionFeedbackCadence, PER_FRAME_INTERVAL, PER_FRAME_MAX_INTERVAL,
+    STABLE_JITTER as STABLE_FEEDBACK_JITTER, STABLE_MAX_INTERVAL as STABLE_FEEDBACK_MAX_INTERVAL,
+    STABLE_REPORTS as STABLE_FEEDBACK_REPORTS, STABLE_STRETCH as STABLE_FEEDBACK_STRETCH,
 };
 pub use cc::interceptor::{
     CongestionControlBuilder, CongestionControlHandle, CongestionControlInterceptor,

@@ -62,6 +62,8 @@ pub struct Rfc8888Builder {
     sender_ssrc: Option<u32>,
     /// The wall-clock anchor report timestamps derive from (`None`: the process-wide one).
     wall_clock: Option<SystemInstant>,
+    /// See [`Self::with_stability_stretch`].
+    stability_stretch: bool,
 }
 
 impl Default for Rfc8888Builder {
@@ -75,6 +77,7 @@ impl Default for Rfc8888Builder {
             max_report_size: DEFAULT_MAX_REPORT_SIZE,
             sender_ssrc: None,
             wall_clock: None,
+            stability_stretch: false,
         }
     }
 }
@@ -185,6 +188,15 @@ impl Rfc8888Builder {
         self
     }
 
+    /// RFC 8836 section 2, requirement 8c: the adaptive interval doubles (up to 500 ms) while
+    /// the path reads stable, and comes back at once when it does not; see
+    /// [`TwccReceiverBuilder::with_stability_stretch`](crate::TwccReceiverBuilder::with_stability_stretch).
+    /// Off by default.
+    pub fn with_stability_stretch(mut self, stretch: bool) -> Self {
+        self.stability_stretch = stretch;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> Rfc8888Interceptor {
         let mut interceptor = Rfc8888Interceptor::new(
@@ -195,7 +207,8 @@ impl Rfc8888Builder {
         );
         interceptor.cadence = FeedbackCadence::new(self.interval, self.adaptive_interval)
             .with_form(self.cadence)
-            .with_limits(self.feedback_share, self.max_adaptive_interval);
+            .with_limits(self.feedback_share, self.max_adaptive_interval)
+            .with_stability_stretch(self.stability_stretch);
         interceptor.epoch = self.wall_clock;
         interceptor
     }
