@@ -117,6 +117,7 @@ fn the_extmap_uri_is_the_specifications() {
     );
 }
 
+// vector-set av1-dd-a.10.2.1: 1 case
 /// A.8.2 with the structure of A.10.2.1: the first packet of a key frame (one-packet frame
 /// 100, template 0, the structure attached), bit for bit, and back.
 #[test]
@@ -266,6 +267,7 @@ fn custom_indications_chains_and_the_bitmask_are_written_bit_for_bit() -> Result
     Ok(())
 }
 
+// vector-set av1-dd-a.10.2.2: 1 case
 /// A.8.2 with the structure of A.10.2.2 and three resolutions: 95 bytes, bit for bit, and all
 /// fifteen templates, the chains and the decode target layers back.
 #[test]
@@ -314,6 +316,7 @@ fn the_l3t3_example_structure_is_written_bit_for_bit() -> Result<()> {
     Ok(())
 }
 
+// vector-set av1-dd-a.10.2.3: 1 case
 /// The twenty templates of A.10.2.3 (K-SVC with temporal shift) and every frame that uses
 /// one of them read back as written.
 #[test]
@@ -344,6 +347,7 @@ fn the_l3t3_key_shift_example_structure_round_trips() -> Result<()> {
     Ok(())
 }
 
+// vector-set av1-dd-a.10.1.3: 1 case
 /// A.10.1.3, "Dynamic Prediction Structure": two quality layers, the first set of templates,
 /// and frames 105 to 108 with the custom chain and frame differences of the example's table.
 #[test]

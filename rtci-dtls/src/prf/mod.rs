@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod cavp_tls_kdf_test;
+#[cfg(test)]
 mod prf_test;
 
 use crate::record_layer::record_layer_header::RecordLayerHeader;

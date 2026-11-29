@@ -96,6 +96,8 @@ pub mod option;
 pub mod protection_profile;
 
 #[cfg(test)]
+mod cavp_srtp_kdf_test;
+#[cfg(test)]
 mod rfc_vectors_test;
 
 /// Helpers shared by the unit tests.

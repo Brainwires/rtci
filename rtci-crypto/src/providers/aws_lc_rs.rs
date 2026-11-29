@@ -535,6 +535,7 @@ impl ActiveKeyExchange for AwsLcRsKeyExchange {
     }
 
     fn complete(self: Box<Self>, peer_public_key: &[u8]) -> Result<SecretVec, CryptoError> {
+        check_wire_share(self.algorithm, peer_public_key)?;
         let peer = agreement::UnparsedPublicKey::new(self.backend_algorithm, peer_public_key);
         agreement::agree(
             &self.private_key,
@@ -542,6 +543,26 @@ impl ActiveKeyExchange for AwsLcRsKeyExchange {
             CryptoError::InvalidPublicKey,
             |secret| Ok(SecretVec::new(secret.to_vec())),
         )
+    }
+}
+
+/// Takes only the wire form of a key share: the uncompressed point for P-256 and P-384 (RFC
+/// 8446 section 4.2.8.2, `legacy_form = 4`; RFC 8422 section 5.4.1) and the 32-byte
+/// u-coordinate for X25519, which is all ring takes. aws-lc-rs also parses a
+/// SubjectPublicKeyInfo and a compressed or hybrid point, so a peer could send those
+/// (Wycheproof `ecdh_secp256r1_ecpoint_test.json` tcId 2).
+fn check_wire_share(algorithm: KeyExchangeAlgorithm, share: &[u8]) -> Result<(), CryptoError> {
+    let wire = match algorithm {
+        KeyExchangeAlgorithm::P256 => share.len() == 65 && share[0] == 0x04,
+        KeyExchangeAlgorithm::P384 => share.len() == 97 && share[0] == 0x04,
+        KeyExchangeAlgorithm::X25519 => share.len() == 32,
+        // Its own type (`HybridKeyExchange`) splits the share at fixed lengths.
+        KeyExchangeAlgorithm::X25519MlKem768 => true,
+    };
+    if wire {
+        Ok(())
+    } else {
+        Err(CryptoError::InvalidPublicKey)
     }
 }
 

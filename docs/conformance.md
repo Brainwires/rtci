@@ -31,6 +31,11 @@ The rest of the evidence that the claims hold:
   no allowlist entry naming a row.
 - Fuzzing: every parser a peer, a server or an untrusted file reaches has a fuzz target, run by
   `fuzz.yml` and built by OSS-Fuzz ([fuzzing and gates](conformance/w7.md)).
+- [Test-vector registry](conformance/vectors.tsv): every published vector set the tests run
+  (RFC appendices, Wycheproof files for the primitives the engine uses, NIST CAVP sets) with its
+  case count, its test and its licence, and the sets deliberately not run;
+  `scripts/check-vector-registry.py --check` (the `Test inventory` job) fails on a missing test
+  or a count the test or the vendored file does not declare.
 
 ## Claims, by area
 

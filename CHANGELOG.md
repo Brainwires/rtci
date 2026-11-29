@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the SHUTDOWN COMPLETE; the rest of the packet is now discarded and the answer is a lone
   SHUTDOWN COMPLETE. Only a peer that breaks the bundling rules sees a change. Adds
   `Error::ErrShutdownCompleteChunkBundled` (rtci-shared; the enum is non-exhaustive).
+- **The aws-lc-rs provider takes a key share only in its wire form**
+  (`conf/vec-1-wycheproof-and-vector-registry`; RFC 8446 section 4.2.8.2, `legacy_form = 4`;
+  RFC 8422 section 5.4.1). aws-lc-rs's agreement also parses a SubjectPublicKeyInfo and a
+  compressed or hybrid point, so with `crypto-aws-lc-rs` a DTLS 1.2 key exchange or a DTLS 1.3
+  `key_share` carrying a compressed P-256 / P-384 point (or a DER-wrapped X25519 key) was
+  accepted; `ActiveKeyExchange::complete` (and `key_exchange_respond`) now refuses anything but
+  the 65- / 97-byte uncompressed point and the 32-byte X25519 key, as the ring provider always
+  did. Found by Wycheproof `ecdh_secp256r1_ecpoint_test.json` tcId 2. No API change; ring
+  unchanged.
 
 ### Added
 
@@ -90,6 +99,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imh-i-3-9, fh-i-5-1-2), a forged HEARTBEAT ACK, a peer SHUTDOWN with lost partially reliable
   DATA, malformed and stale FORWARD TSN / I-FORWARD-TSN chunks. A ledger of the ETSI suite's 121
   test purposes: `docs/external-suites/etsi-ts-102-369.md`.
+- **Wycheproof for every provider, static-vector completeness, a vector registry**
+  (`conf/vec-1-wycheproof-and-vector-registry`):
+  - 25 C2SP/wycheproof `testvectors_v1` files (Apache-2.0, commit 65ca4947, 6,998 cases,
+    unmodified under `rtci-crypto/tests/vectors/wycheproof/`, excluded from the published
+    package) run through `RTCCrypto` for ring and aws-lc-rs (`rtci-crypto/tests/wycheproof.rs`):
+    AES-GCM, ChaCha20-Poly1305, AES-CCM, AES-256-CBC, HMAC-SHA1/256/384/512,
+    HKDF-SHA256/384/512, ECDH P-256 / P-384 and X25519 (the public-key verdict: the trait has
+    no private-key import), ECDSA P-256 / P-384, Ed25519, RSA PKCS#1 v1.5 (the provider and the
+    engine's no-parameters fallback) and RSA-PSS. Each file declares how many cases are run,
+    refused, verdict-only and not expressible, and the policy for each `acceptable` flag is in
+    the test's documentation. `serde_json` is a dev-dependency of `rtci-crypto`.
+  - RFC 4231 test cases 1 to 7 for HMAC-SHA-256/384/512 (only case 1 was in the tree, SHA-384
+    never); RFC 8448 sections 5 (HelloRetryRequest), 6 (client authentication) and 7
+    (compatibility mode) through the DTLS 1.3 transcript and key schedule; NIST CAVP SP 800-135
+    `srtp.rsp` (30 cases: the SRTP keys match; the SRTCP keys follow erratum 3712, CAVP the text
+    before it, pinned as different) and `tls.rsp` (the 20 TLS 1.2 SHA-256 / SHA-384 cases
+    through the DTLS 1.2 PRF), public domain, under `src/testdata`; the AV1 RTP section 7.3
+    fmtp lines as printed; the draft-ietf-avtcore-rtp-sframe-03 vectors and the RFC 9335 ones now
+    assert their counts.
+  - `docs/conformance/vectors.tsv` registers 62 vector sets (source, section, cases, test,
+    licence) and `scripts/check-vector-registry.py --check` (with
+    `scripts/test_check_vector_registry.py`, in the cargo.yml inventory job) fails when a
+    registered test is missing or its declared count, or a vendored file's, differs.
 
 ## [0.4.0] - 2026-11-29
 

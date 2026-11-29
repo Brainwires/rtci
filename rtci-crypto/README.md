@@ -14,6 +14,8 @@ fn provider_conforms() {
 }
 ```
 
+The built-in providers are also run against 25 Project Wycheproof files (6,998 cases) through the same trait, in the repository's `tests/wycheproof.rs` (not in the published package).
+
 Partial providers can invoke the public operation-family helpers that match their advertised capabilities. The feature adds no built-in backend, so a downstream provider can test with `default-features = false, features = ["test-support"]`.
 
 The `crypto-ring` (default) and `crypto-aws-lc-rs` features are additive. The ring provider is the default when enabled, including builds that enable both backends. With neither backend enabled, applications construct their own `Arc<dyn RTCCryptoProvider>` and `default_provider()` returns `CryptoError::NoDefaultProvider`.
