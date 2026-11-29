@@ -538,8 +538,7 @@ impl ReferenceTimeUnwrapper {
             None => (((reference_time << SHIFT) as i32) >> SHIFT) as i64,
             Some(last) => {
                 // The distance from the last value, modulo 2^24, read as signed.
-                let step = reference_time.wrapping_sub(last as u32) & REFERENCE_TIME_MASK;
-                last + (((step << SHIFT) as i32) >> SHIFT) as i64
+                last - (last & i64::from(REFERENCE_TIME_MASK)) + i64::from(reference_time)
             }
         };
         self.last = Some(unwrapped);
