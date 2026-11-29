@@ -107,12 +107,7 @@ impl LossRuns {
                         continue;
                     }
                     // Packets no feedback reported: the run cannot be known to go on.
-                    if step > 1 {
-                        self.close(open);
-                        0
-                    } else {
-                        open
-                    }
+                    open
                 }
                 None => 0,
             };
