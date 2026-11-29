@@ -975,6 +975,9 @@ pub struct RTCPeerConnection {
     /// The marked media flows watched for blocking, and those turned back to Default
     /// Forwarding (RFC 8835 section 4.2; `priority.rs`).
     pub(crate) dscp_fallback: priority::DscpFallback,
+    /// The data channels' send rate and the bound on their association (RFC 8836 section 2,
+    /// requirement 6a; `priority.rs`).
+    pub(crate) data_channel_coupling: priority::DataChannelCoupling,
     /// The engine's stream transports: its ICE-TCP candidates and their connections.
     pub(crate) streams: streams::EngineStreams,
 }

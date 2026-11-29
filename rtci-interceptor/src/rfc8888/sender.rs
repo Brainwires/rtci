@@ -81,6 +81,8 @@ pub struct Rfc8888Builder {
     wall_clock: Option<SystemInstant>,
     /// RFC 7164's form: no report in the two seconds around a month end.
     leap_second_window: bool,
+    /// See [`Self::with_stability_stretch`].
+    stability_stretch: bool,
 }
 
 impl Default for Rfc8888Builder {
@@ -95,6 +97,7 @@ impl Default for Rfc8888Builder {
             sender_ssrc: None,
             wall_clock: None,
             leap_second_window: false,
+            stability_stretch: false,
         }
     }
 }
@@ -219,6 +222,15 @@ impl Rfc8888Builder {
         self
     }
 
+    /// RFC 8836 section 2, requirement 8c: the adaptive interval doubles (up to 500 ms) while
+    /// the path reads stable, and comes back at once when it does not; see
+    /// [`TwccReceiverBuilder::with_stability_stretch`](crate::TwccReceiverBuilder::with_stability_stretch).
+    /// Off by default.
+    pub fn with_stability_stretch(mut self, stretch: bool) -> Self {
+        self.stability_stretch = stretch;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> Rfc8888Interceptor {
         let mut interceptor = Rfc8888Interceptor::new(
@@ -229,7 +241,8 @@ impl Rfc8888Builder {
         );
         interceptor.cadence = FeedbackCadence::new(self.interval, self.adaptive_interval)
             .with_form(self.cadence)
-            .with_limits(self.feedback_share, self.max_adaptive_interval);
+            .with_limits(self.feedback_share, self.max_adaptive_interval)
+            .with_stability_stretch(self.stability_stretch);
         interceptor.epoch = self.wall_clock;
         interceptor.leap_second_window = self.leap_second_window;
         interceptor
@@ -372,6 +385,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Rfc8888Interceptor {
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         // Whether this packet ends a frame the cadence reports at once (per-frame feedback).
         let frame_ended = self.cadence.on_packet(&msg);
+        // A report scheduled with a stretched interval is due sooner once the path stops
+        // reading stable (RFC 8836 section 2, requirement 8c).
+        if let (Some(due), Some(next)) =
+            (self.cadence.stretched_deadline(msg.now), self.next_timeout)
+            && due < next
+        {
+            self.next_timeout = Some(due.max(msg.now));
+        }
         if let Packet::Rtp(rtp_packet) = &msg.message.packet {
             // An RTX packet reaches the chain rewritten into the original it carries; what
             // arrived on the wire was a packet of the retransmission stream, and that is what

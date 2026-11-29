@@ -812,8 +812,8 @@ pub struct NackResponderInterceptor {
     fec_probe_streams: HashSet<u32>,
     /// The clusters left to the FEC encoder, newest last, until it says how much of each it
     /// filled ([`FecProbeFilled`](crate::cc::probe::FecProbeFilled)): the request, the pacer's
-    /// fill and the request's RTP session.
-    fec_probe_pending: VecDeque<(ProbeRequest, usize, Option<usize>)>,
+    /// fill (`None`: no pacer, the whole cluster) and the request's RTP session.
+    fec_probe_pending: VecDeque<(ProbeRequest, Option<usize>, Option<usize>)>,
 
     /// See [`NackResponderBuilder::with_rate_limit`].
     rate_limit: RetransmissionRateLimit,
@@ -1431,14 +1431,14 @@ impl NackResponderInterceptor {
         };
         // RFC 8854 section 8: "when probing bandwidth ... FEC data SHOULD be used as the
         // additional data". A FEC encoder that fills clusters for a stream of the session that
-        // sends gets the request next and fills it; the pacer (`fill`) sends what it makes.
-        // What its repair packets leave unfilled is padded when it says how much it filled
-        // (`fec_probe_filled`): the cluster is always the size asked for.
-        if let Some(fill) = fill
-            && self
-                .fec_probe_streams
-                .iter()
-                .any(|ssrc| in_session(ssrc) && !not_sending.contains(ssrc))
+        // sends gets the request next and fills it; the pacer (`fill`) sends what it makes, or
+        // without a pacer it leaves at once, marked by the encoder. What its repair packets
+        // leave unfilled is padded when it says how much it filled (`fec_probe_filled`): the
+        // cluster is always the size asked for.
+        if self
+            .fec_probe_streams
+            .iter()
+            .any(|ssrc| in_session(ssrc) && !not_sending.contains(ssrc))
         {
             if self.fec_probe_pending.len() == MAX_FEC_PROBE_PENDING {
                 self.fec_probe_pending.pop_front();
@@ -1462,9 +1462,19 @@ impl NackResponderInterceptor {
         let Some((request, fill, session)) = self.fec_probe_pending.remove(at) else {
             return;
         };
-        let rest = fill.min(request.octets).saturating_sub(filled.octets);
+        let rest = fill
+            .unwrap_or(request.octets)
+            .min(request.octets)
+            .saturating_sub(filled.octets);
         if rest > 0 {
-            self.pad_probe(now, &request, Some(rest), session);
+            self.pad_probe_octets(
+                now,
+                &request,
+                rest,
+                fill.is_some(),
+                filled.octets == 0,
+                session,
+            );
         }
     }
 
@@ -1478,6 +1488,31 @@ impl NackResponderInterceptor {
         fill: Option<usize>,
         session: Option<usize>,
     ) {
+        // The pacer says how much padding the cluster needs beyond the media it holds
+        // ([`ProbeFill`](crate::ProbeFill)); without a pacer, the whole cluster.
+        let wanted = fill.map_or(request.octets, |octets| octets.min(request.octets));
+        self.pad_probe_octets(now, request, wanted, fill.is_some(), true, session);
+    }
+
+    /// Pads `wanted` octets of `request`'s cluster (see [`Self::pad_probe`]). `paced`: a pacer
+    /// sends the cluster (the padding leaves through it); otherwise it leaves at once, marked
+    /// with the cluster here. `unsent_if_none`: with nothing to pad on and no pacer, the
+    /// cluster is reported unsent (nothing else left for it).
+    fn pad_probe_octets(
+        &mut self,
+        now: Instant,
+        request: &ProbeRequest,
+        wanted: usize,
+        paced: bool,
+        unsent_if_none: bool,
+        session: Option<usize>,
+    ) {
+        let fill = paced.then_some(wanted);
+        let unsent = |this: &mut Self| {
+            if unsent_if_none {
+                this.probe_unsent(now, request, fill, session);
+            }
+        };
         let sessions = &self.sessions;
         let not_sending = &self.not_sending;
         let Some(stream) = self
@@ -1498,13 +1533,13 @@ impl NackResponderInterceptor {
             .filter(|stream| stream.last_sent.is_some())
             .max_by_key(|stream| stream.last_sent.map(|(_, at)| at))
         else {
-            self.probe_unsent(now, request, fill, session);
+            unsent(self);
             return;
         };
         let (Some(ssrc_rtx), Some(pt_rtx), Some((newest, _))) =
             (stream.ssrc_rtx, stream.payload_type_rtx, stream.last_sent)
         else {
-            self.probe_unsent(now, request, fill, session);
+            unsent(self);
             return;
         };
 
@@ -1517,15 +1552,11 @@ impl NackResponderInterceptor {
             .cloned()
             .or_else(|| stream.probe_template.clone())
         else {
-            self.probe_unsent(now, request, fill, session);
+            unsent(self);
             return;
         };
 
-        // The pacer says how much padding the cluster needs beyond the media it holds
-        // ([`ProbeFill`](crate::ProbeFill)); without a pacer, the whole cluster.
-        let wanted = fill
-            .map_or(request.octets, |octets| octets.min(request.octets))
-            .min(MAX_PROBE_FILL_OCTETS);
+        let wanted = wanted.min(MAX_PROBE_FILL_OCTETS);
         let mut filled = 0usize;
         for _ in 0..MAX_PROBE_FILL_PACKETS {
             if filled >= wanted || self.retransmissions_queued >= MAX_QUEUED_RETRANSMISSIONS {

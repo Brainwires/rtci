@@ -209,6 +209,7 @@ pub(crate) fn allocate_target_bitrate(
         total,
         |_| true,
         &std::collections::BTreeSet::new(),
+        None,
     )
 }
 
@@ -219,12 +220,49 @@ pub(crate) fn allocate_target_bitrate(
 /// An encoding whose media SSRC is in `ceased` takes no share: the RTP circuit breaker
 /// stopped it (RFC 8083 section 4.5), nothing of it leaves, and what it would have had goes to
 /// the encodings that still send. It has its share again when it is restarted.
+///
+/// `data`, when the data channels share the transport's congestion control (RFC 8836 section 2,
+/// requirement 6a; [`DataChannelCoupling`]): their weight and what they may take, a flow of the
+/// division like an encoding capped at its `maxBitrate`. The encodings get what it leaves.
 pub(crate) fn allocate_target_bitrate_on(
     transceivers: &mut [crate::rtp_transceiver::internal::RTCRtpTransceiverInternal],
     total: f64,
     on_transport: impl Fn(&str) -> bool,
     ceased: &std::collections::BTreeSet<u32>,
+    data: Option<(f64, f64)>,
 ) -> std::collections::HashMap<u32, f64> {
+    let (mut flows, owners) = media_flows_on(transceivers, on_transport, ceased);
+    if let Some((weight, demand)) = data {
+        flows.push((weight, Some(demand.max(0.0))));
+    }
+    let shares = allocate_bandwidth(total, &flows);
+    let mut by_ssrc = std::collections::HashMap::new();
+    for transceiver in transceivers.iter_mut() {
+        if let Some(sender) = transceiver.sender_mut() {
+            sender.set_allocated_bitrates(vec![]);
+        }
+    }
+    // The data channels' flow, last, has no owner: the zip ends before it.
+    for ((index, ssrc), share) in owners.into_iter().zip(shares) {
+        by_ssrc.insert(ssrc, share);
+        if let Some(sender) = transceivers[index].sender_mut() {
+            let mut current = sender.allocated_bitrates().to_vec();
+            current.push((ssrc, share));
+            sender.set_allocated_bitrates(current);
+        }
+    }
+    by_ssrc
+}
+
+/// The flows of [`allocate_target_bitrate_on`]'s division: each active, not ceased encoding
+/// with an SSRC of a sending transceiver on the transport, as (weight, `maxBitrate` cap), with
+/// (transceiver index, SSRC).
+#[allow(clippy::type_complexity)]
+fn media_flows_on(
+    transceivers: &[crate::rtp_transceiver::internal::RTCRtpTransceiverInternal],
+    on_transport: impl Fn(&str) -> bool,
+    ceased: &std::collections::BTreeSet<u32>,
+) -> (Vec<(f64, Option<f64>)>, Vec<(usize, u32)>) {
     let mut flows = Vec::new();
     let mut owners = Vec::new();
     for (index, transceiver) in transceivers.iter().enumerate() {
@@ -251,22 +289,59 @@ pub(crate) fn allocate_target_bitrate_on(
             owners.push((index, ssrc));
         }
     }
-    let shares = allocate_bandwidth(total, &flows);
-    let mut by_ssrc = std::collections::HashMap::new();
-    for transceiver in transceivers.iter_mut() {
-        if let Some(sender) = transceiver.sender_mut() {
-            sender.set_allocated_bitrates(vec![]);
+    (flows, owners)
+}
+
+/// How long the data channels' send rate is measured over (RFC 8836 section 2, requirement
+/// 6a; [`DataChannelCoupling`]).
+pub const DATA_CHANNEL_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the data channels may take of the target beyond what they sent in the last
+/// [`DATA_CHANNEL_RATE_WINDOW`]: a quarter more, so a channel that sends more than it did can
+/// grow into its share (it may always send up to its share: the bound on the association is
+/// the whole share).
+pub const DATA_CHANNEL_DEMAND_HEADROOM: f64 = 1.25;
+
+/// How often the data channels' octets sent are sampled for their rate.
+const DATA_CHANNEL_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The data channels' part in the connection's congestion control (RFC 8836 section 2,
+/// requirement 6a; RFC 8835 section 4.1;
+/// [`SettingEngineBuilder::with_data_channel_congestion_coupling`](crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_data_channel_congestion_coupling)).
+#[derive(Debug, Default)]
+pub(crate) struct DataChannelCoupling {
+    /// What the associations had sent in all, sampled at each timeout: (when, octets).
+    samples: std::collections::VecDeque<(std::time::Instant, usize)>,
+    /// Whether a bound is set on the associations.
+    bounded: bool,
+}
+
+impl DataChannelCoupling {
+    /// The data channels' send rate over the last [`DATA_CHANNEL_RATE_WINDOW`], bits per
+    /// second, from the associations' octets sent (`sent`) at `now`.
+    fn rate(&mut self, now: std::time::Instant, sent: usize) -> f64 {
+        if self.samples.back().is_some_and(|(_, last)| sent < *last) {
+            // A new association: its count starts again.
+            self.samples.clear();
         }
-    }
-    for ((index, ssrc), share) in owners.into_iter().zip(shares) {
-        by_ssrc.insert(ssrc, share);
-        if let Some(sender) = transceivers[index].sender_mut() {
-            let mut current = sender.allocated_bitrates().to_vec();
-            current.push((ssrc, share));
-            sender.set_allocated_bitrates(current);
+        // One sample per [`DATA_CHANNEL_SAMPLE_INTERVAL`] at most: the rate is read from the
+        // oldest sample of the window to `now` whatever the spacing.
+        if self.samples.back().is_none_or(|(at, _)| {
+            now.saturating_duration_since(*at) >= DATA_CHANNEL_SAMPLE_INTERVAL
+        }) {
+            self.samples.push_back((now, sent));
         }
+        while self.samples.len() > 2 && self.samples[1].0 + DATA_CHANNEL_RATE_WINDOW <= now {
+            self.samples.pop_front();
+        }
+        let (first_at, first) = self.samples[0];
+        let sent = sent.max(first);
+        let elapsed = now.saturating_duration_since(first_at).as_secs_f64();
+        if elapsed <= 0.0 {
+            return 0.0;
+        }
+        (sent - first) as f64 * 8.0 / elapsed.max(DATA_CHANNEL_RATE_WINDOW.as_secs_f64() / 10.0)
     }
-    by_ssrc
 }
 
 /// The weights the pacer shares the rate by among the streams waiting in it (RFC 8835 section
@@ -292,12 +367,160 @@ pub(crate) fn pacer_priorities(
 }
 
 impl crate::peer_connection::RTCPeerConnection {
-    /// Writes the encodings' priorities to the pacer ([`pacer_priorities`]).
+    /// Writes the encodings' priorities to the pacer ([`pacer_priorities`]), and the codepoints
+    /// their packets are marked with to the congestion controller
+    /// ([`Self::flow_codepoints`]).
     pub(crate) fn write_pacer_priorities(&mut self) -> shared::error::Result<()> {
         let weights = pacer_priorities(&self.rtp_transceivers);
         let now = self.pipeline_context.now;
         self.interceptor
-            .handle_write(interceptor::PacerPriorities::new(weights).into_packet(now))
+            .handle_write(interceptor::PacerPriorities::new(weights).into_packet(now))?;
+        self.write_flow_codepoints()
+    }
+
+    /// Writes the codepoints of the streams sent ([`Self::flow_codepoints`]) to the congestion
+    /// controller (`interceptor::FlowCodepoints`).
+    pub(crate) fn write_flow_codepoints(&mut self) -> shared::error::Result<()> {
+        let codepoints = self.flow_codepoints();
+        let now = self.pipeline_context.now;
+        self.interceptor
+            .handle_write(interceptor::FlowCodepoints::new(codepoints).into_packet(now))
+    }
+
+    /// The DSCP each stream the connection sends is marked with, by SSRC: each encoding's
+    /// media, RTX and FEC streams with the encoding's codepoint ([`Self::dscp`]: RFC 8837
+    /// Table 1, 0 once the DSCP fallback turned the flow back, 0 for everything under
+    /// [`RTCDscpMarking::Off`]). For the congestion controller, which reads the delay of each
+    /// codepoint's packets on its own (RFC 8836 section 2, requirement 9: "The algorithm
+    /// SHOULD attempt to leverage DSCP markings when they're available"). Sorted by SSRC.
+    pub(crate) fn flow_codepoints(&self) -> Vec<(u32, u8)> {
+        let off = self.setting_engine.dscp_marking == RTCDscpMarking::Off;
+        let mut codepoints: Vec<(u32, u8)> = self
+            .rtp_transceivers
+            .iter()
+            .filter_map(|transceiver| transceiver.sender().as_ref())
+            .flat_map(|sender| sender.send_encodings())
+            .flat_map(|encoding| {
+                let coding = &encoding.rtp_coding_parameters;
+                [
+                    coding.ssrc,
+                    coding.rtx.as_ref().map(|rtx| rtx.ssrc),
+                    coding.fec.as_ref().map(|fec| fec.ssrc),
+                ]
+            })
+            .flatten()
+            .map(|ssrc| {
+                let dscp = if off {
+                    DSCP_DF
+                } else {
+                    self.rtp_dscp(ssrc).unwrap_or(DSCP_DF)
+                };
+                (ssrc, dscp)
+            })
+            .collect();
+        codepoints.sort_unstable();
+        codepoints.dedup();
+        codepoints
+    }
+
+    /// RFC 8836 section 2, requirement 6a: the data channels "share information and adaptation"
+    /// with the media's congestion control
+    /// ([`SettingEngineBuilder::with_data_channel_congestion_coupling`](crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_data_channel_congestion_coupling)).
+    /// Run at each timeout: their send rate (the associations' octets sent, over the last
+    /// [`DATA_CHANNEL_RATE_WINDOW`]) becomes a flow of the transport's division of the target,
+    /// weighted by the highest priority of the open channels and capped at
+    /// [`DATA_CHANNEL_DEMAND_HEADROOM`] times the rate (the encodings' next shares are lowered
+    /// by it), and each association sends new DATA at no more than the channels' whole share
+    /// of the target (`sctp::Association::set_max_send_rate`). Only while the connection has one transport,
+    /// a congestion controller's target for it, media flows that send and open channels; the
+    /// bound is lifted otherwise.
+    pub(crate) fn couple_data_channels(&mut self, now: std::time::Instant) {
+        if self.data_channels.is_empty() && !self.data_channel_coupling.bounded {
+            self.data_channel_coupling.samples.clear();
+            if !self
+                .pipeline_context
+                .interceptor_handler_context
+                .data_channel_flows
+                .is_empty()
+            {
+                self.pipeline_context
+                    .interceptor_handler_context
+                    .data_channel_flows
+                    .clear();
+            }
+            return;
+        }
+        let sent: usize = self
+            .sctp_transport()
+            .sctp_associations
+            .values()
+            .map(|association| association.bytes_sent())
+            .sum();
+        let rate = self.data_channel_coupling.rate(now, sent);
+        let context = &self.pipeline_context.interceptor_handler_context;
+        let weight = self
+            .data_channels
+            .values()
+            .map(|dc| RTCPriorityType::from_dcep_priority(dc.priority))
+            .max()
+            .map(bandwidth_weight);
+        let coupled = match (
+            self.setting_engine.data_channel_congestion_coupling,
+            weight,
+            context.transport_targets.len(),
+            self.pipeline_context.transports.len() <= 1,
+        ) {
+            (true, Some(weight), 1, true) => context
+                .transport_targets
+                .iter()
+                .next()
+                .map(|(key, total)| (*key, *total, weight)),
+            _ => None,
+        };
+        let share = coupled.and_then(|(key, total, weight)| {
+            let stats = &self.pipeline_context.stats;
+            let (mut flows, _) = media_flows_on(
+                &self.rtp_transceivers,
+                |mid| stats.section_transport_key(mid) == key,
+                &context.ceased_flows,
+            );
+            if flows.is_empty() {
+                return None;
+            }
+            flows.push((weight, None));
+            let whole = allocate_bandwidth(total, &flows).last().copied()?;
+            Some((key, weight, whole))
+        });
+        let context = &mut self.pipeline_context.interceptor_handler_context;
+        context.data_channel_flows.clear();
+        if let Some((key, weight, _)) = share {
+            context
+                .data_channel_flows
+                .insert(key, (weight, rate * DATA_CHANNEL_DEMAND_HEADROOM));
+        }
+        let bounded = share.is_some();
+        if !bounded && !self.data_channel_coupling.bounded {
+            return;
+        }
+        self.data_channel_coupling.bounded = bounded;
+        let bound = share.map(|(_, _, whole)| whole);
+        for association in self.sctp_transport_mut().sctp_associations.values_mut() {
+            association.set_max_send_rate(bound);
+        }
+    }
+
+    /// While the data channels' association is held to their share
+    /// ([`Self::couple_data_channels`]) and has DATA waiting, the next instant to let more of
+    /// it out: the association sets no timer for its bound on the send rate.
+    pub(crate) fn data_channel_coupling_timeout(&self) -> Option<std::time::Instant> {
+        if !self.data_channel_coupling.bounded {
+            return None;
+        }
+        self.sctp_transport()
+            .sctp_associations
+            .values()
+            .any(|association| association.status().pending_data_chunks > 0)
+            .then(|| self.pipeline_context.now + DATA_CHANNEL_SAMPLE_INTERVAL / 5)
     }
 
     /// Divides the congestion controller's last target among the encodings again
@@ -315,12 +538,19 @@ impl crate::peer_connection::RTCPeerConnection {
             .ceased_flows
             .clone();
         for (key, total) in targets {
+            let data = self
+                .pipeline_context
+                .interceptor_handler_context
+                .data_channel_flows
+                .get(&key)
+                .copied();
             let stats = &self.pipeline_context.stats;
             let shares = allocate_target_bitrate_on(
                 &mut self.rtp_transceivers,
                 total,
                 |mid| stats.section_transport_key(mid) == key,
                 &ceased,
+                data,
             );
             // The shares only: `total` is the target the streams were last given (zero while
             // the pacer has the source paused), not a new estimate from the congestion
@@ -502,6 +732,11 @@ impl crate::peer_connection::RTCPeerConnection {
                 );
                 self.dscp_fallback.watched.remove(&ssrc);
                 self.dscp_fallback.blocked.insert(ssrc);
+                // The flow's packets go with DSCP 0 from now on: so does its delay signal
+                // (RFC 8836 section 2, requirement 9).
+                if let Err(err) = self.write_flow_codepoints() {
+                    log::warn!("flow codepoints after ssrc {ssrc} went back to DSCP 0: {err}");
+                }
             }
         }
     }
@@ -764,5 +999,63 @@ mod tests {
         sender.set_parameters(parameters, None).unwrap();
         assert_eq!(shares(&mut pc, high), vec![300_000.0]);
         assert_eq!(shares(&mut pc, low), vec![100_000.0]);
+    }
+
+    /// RFC 8836 section 2, requirement 6a, and RFC 8835 section 4.1 ("configure each codec and
+    /// each data channel with a target send rate that is appropriate to its share"): the data
+    /// channels coupled to the transport's congestion control are a flow of the division. What
+    /// they send (with the headroom) is taken from the encodings' targets, up to their share
+    /// by priority; idle, they take nothing.
+    #[test]
+    fn the_data_channels_take_what_they_send_of_the_target_up_to_their_share() {
+        use crate::peer_connection::RTCPeerConnectionBuilder;
+        use crate::peer_connection::configuration::media_engine::MediaEngine;
+        use crate::rtp_transceiver::rtp_sender::{RTCRtpEncodingParameters, RtpCodecKind};
+        use crate::rtp_transceiver::{
+            RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
+        };
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs().unwrap();
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .build(std::time::Instant::now())
+            .unwrap();
+        let video = RTCRtpSenderId::from(
+            pc.add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    streams: vec![],
+                    send_encodings: vec![RTCRtpEncodingParameters {
+                        active: true,
+                        priority: RTCPriorityType::High,
+                        ..Default::default()
+                    }],
+                }),
+            )
+            .unwrap(),
+        );
+        let share = |pc: &mut crate::peer_connection::RTCPeerConnection,
+                     data: Option<(f64, f64)>| {
+            let context = &mut pc.pipeline_context.interceptor_handler_context;
+            context.transport_targets.insert(0, 900_000.0);
+            context.data_channel_flows.clear();
+            context.data_channel_flows.extend(data.map(|d| (0, d)));
+            pc.reallocate_target_bitrate();
+            pc.rtp_sender(video).unwrap().target_bitrates()[0].1
+        };
+        let very_low = bandwidth_weight(RTCPriorityType::VeryLow);
+        assert_eq!(share(&mut pc, None), 900_000.0, "no data channels coupled");
+        assert_eq!(share(&mut pc, Some((very_low, 0.0))), 900_000.0, "idle");
+        assert_eq!(
+            share(&mut pc, Some((very_low, 50_000.0))),
+            850_000.0,
+            "what they send, under their share"
+        );
+        assert_eq!(
+            share(&mut pc, Some((very_low, 500_000.0))),
+            800_000.0,
+            "their share at most: 1 : 8"
+        );
     }
 }

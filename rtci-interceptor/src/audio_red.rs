@@ -25,10 +25,14 @@
 //!   0.5% or more ([`RED_AUDIO_LOSS_ON`], smoothed over reports as `FecRate` smooths it), and
 //!   back to the primary once it falls under half that: RFC 8854 section 5, "FEC should only
 //!   be activated if network conditions warrant it", and section 7, "Use of these formats
-//!   when sending ... is RECOMMENDED". Off by default: RED about doubles the audio rate, and
-//!   section 8 warns that when "the loss is caused by network congestion, the additional
-//!   bandwidth used by the redundant data may actually make the situation worse"; the default
-//!   waits for a measurement under congestion.
+//!   when sending ... is RECOMMENDED", within section 8's limits: not while the loss is
+//!   congestion loss (the congestion controller's estimate fell in the last
+//!   [`RED_AUDIO_CONGESTION_HOLD`]: "if the loss is caused by network congestion, the
+//!   additional bandwidth used by the redundant data may actually make the situation worse"),
+//!   and only while the target leaves room for the redundancy above the controller's floor and
+//!   the audio ("the total amount of data must remain within any bandwidth limits indicated by
+//!   congestion control"). What RED adds is taken out of the target the application encodes
+//!   at.
 //! - **Send, how.** A packet of a local stream sent in RED, whose payload type is the primary
 //!   of the negotiated RED format, leaves as a RED packet: the RED payload type in the header,
 //!   the copies of the last [`RedAudioBuilder::with_redundancy`] primaries (one by default, as
@@ -199,6 +203,12 @@ impl RedAudioBuilder {
         RedAudioInterceptor {
             config: self,
             senders: HashMap::new(),
+            redundancy_sent: VecDeque::new(),
+            primaries_sent: VecDeque::new(),
+            estimate: None,
+            target: None,
+            minimum: 0.0,
+            estimate_fell: None,
             receivers: HashMap::new(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
@@ -236,9 +246,10 @@ impl SendStream {
         };
     }
 
-    /// Whether the packets written now go in RED.
-    fn sends_red(&self) -> bool {
-        !self.on_loss || self.lossy
+    /// Whether the packets written now go in RED, `room` the congestion state's answer for the
+    /// loss rule ([`RedAudioInterceptor::room_for_redundancy`]).
+    fn sends_red(&self, room: bool) -> bool {
+        !self.on_loss || (self.lossy && room)
     }
 }
 
@@ -263,11 +274,40 @@ fn level_extension_ids(info: &StreamInfo) -> Vec<u8> {
         .collect()
 }
 
+/// How long after a fall of the congestion controller's estimate RED is not turned on by loss
+/// (RFC 8854 section 8: redundancy against congestion loss "may actually make the situation
+/// worse"): the loss of a path whose estimate is falling is congestion loss.
+pub const RED_AUDIO_CONGESTION_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+/// A fall of the estimate by more than this share counts as a decrease.
+const ESTIMATE_DECREASE: f64 = 0.05;
+
+/// How long the redundancy sent is measured over, for what is taken out of the target.
+const REDUNDANCY_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// The shortest span the redundancy rate is computed over (the first packets after RED went on).
+const REDUNDANCY_RATE_MIN_SPAN: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// RFC 2198 audio redundancy for the streams that negotiated it; see the module
 /// documentation.
 pub struct RedAudioInterceptor {
     config: RedAudioBuilder,
     senders: HashMap<u32, SendStream>,
+    /// The octets RED added to the packets sent (the redundant blocks and the RED headers),
+    /// and when, over the last [`REDUNDANCY_RATE_WINDOW`]: RFC 8854 section 8, "the total
+    /// amount of data must remain within any bandwidth limits indicated by congestion
+    /// control", so their rate is taken out of the congestion controller's target on its way
+    /// to the application (as the FEC encoders take out theirs, `FecRate`).
+    redundancy_sent: VecDeque<(Instant, usize)>,
+    /// The primaries of the streams sent in RED on loss, and when: (octets on the wire, payload
+    /// octets), over the last [`REDUNDANCY_RATE_WINDOW`]: the audio rate, and what a copy of it
+    /// would add.
+    primaries_sent: VecDeque<(Instant, usize, usize)>,
+    /// The congestion controller's last estimate (`SendEstimate`), its last target for the
+    /// application as it reaches this interceptor, and its floor (`MinimumTarget`).
+    estimate: Option<f64>,
+    target: Option<f64>,
+    minimum: f64,
+    /// When the estimate last fell by more than [`ESTIMATE_DECREASE`].
+    estimate_fell: Option<Instant>,
     receivers: HashMap<u32, ReceiveStream>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
@@ -321,6 +361,128 @@ fn red_is_preferred(info: &StreamInfo, red: u8) -> bool {
 }
 
 impl RedAudioInterceptor {
+    /// Reads what the congestion controller says on its way to the application: its estimate
+    /// (and whether it fell), its target and its floor.
+    fn observe_congestion(&mut self, msg: &TaggedPacket) {
+        if let Some(estimate) = msg.message.custom::<crate::SendEstimate>() {
+            let estimate = estimate.bits_per_second;
+            if self
+                .estimate
+                .is_some_and(|previous| estimate < previous * (1.0 - ESTIMATE_DECREASE))
+            {
+                self.estimate_fell = Some(msg.now);
+            }
+            self.estimate = Some(estimate);
+        }
+        if let Some(minimum) = msg.message.custom::<crate::MinimumTarget>() {
+            self.minimum = minimum.bits_per_second;
+        }
+        for attribute in &msg.message.attributes {
+            if let crate::Attribute::TargetBitrateChanged { bits_per_second } = attribute {
+                // A controller that announces no estimate (`GccInterceptor`): its target's
+                // fall is the estimate's.
+                if self.estimate.is_none()
+                    && self.target.is_some_and(|previous| {
+                        *bits_per_second < previous * (1.0 - ESTIMATE_DECREASE)
+                    })
+                {
+                    self.estimate_fell = Some(msg.now);
+                }
+                self.target = Some(*bits_per_second);
+            }
+        }
+    }
+
+    /// RFC 8854 sections 7 and 8, the loss rule within the congestion limits: whether a stream
+    /// that negotiated RED may be sent in it on reported loss. Not while the loss is congestion
+    /// loss (the estimate fell less than [`RED_AUDIO_CONGESTION_HOLD`] ago: "if the loss is
+    /// caused by network congestion, the additional bandwidth used by the redundant data may
+    /// actually make the situation worse"), and only while the target leaves room for it above
+    /// the floor and the audio ("the total amount of data must remain within any bandwidth
+    /// limits indicated by congestion control"): target - floor - audio >= redundancy, the
+    /// redundancy that sent, or a copy of the primaries. With no congestion controller in the
+    /// chain (no target seen), the loss alone decides.
+    fn room_for_redundancy(&mut self, now: Instant) -> bool {
+        let Some(target) = self.target else {
+            return true;
+        };
+        if self
+            .estimate_fell
+            .is_some_and(|fell| now.saturating_duration_since(fell) < RED_AUDIO_CONGESTION_HOLD)
+        {
+            return false;
+        }
+        while self
+            .primaries_sent
+            .front()
+            .is_some_and(|(at, _, _)| now.saturating_duration_since(*at) > REDUNDANCY_RATE_WINDOW)
+        {
+            self.primaries_sent.pop_front();
+        }
+        let span = self
+            .primaries_sent
+            .front()
+            .map_or(REDUNDANCY_RATE_MIN_SPAN, |(first, _, _)| {
+                now.saturating_duration_since(*first)
+                    .max(REDUNDANCY_RATE_MIN_SPAN)
+            })
+            .as_secs_f64();
+        let (wire, payload, packets) = self
+            .primaries_sent
+            .iter()
+            .fold((0usize, 0usize, 0usize), |(w, p, n), (_, wire, payload)| {
+                (w + wire, p + payload, n + 1)
+            });
+        let audio = wire as f64 * 8.0 / span;
+        // A copy of each primary per level of redundancy, with its 4-octet block header.
+        let copy = (payload + 4 * packets) as f64 * 8.0 / span * self.config.redundancy as f64;
+        let redundancy = self.redundancy_bits_per_second(now).max(copy);
+        target - self.minimum - audio >= redundancy
+    }
+
+    /// The bit rate of what RED added to the packets sent, over the last
+    /// [`REDUNDANCY_RATE_WINDOW`] (at least [`REDUNDANCY_RATE_MIN_SPAN`] of it).
+    fn redundancy_bits_per_second(&mut self, now: Instant) -> f64 {
+        while self
+            .redundancy_sent
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > REDUNDANCY_RATE_WINDOW)
+        {
+            self.redundancy_sent.pop_front();
+        }
+        let Some((first, _)) = self.redundancy_sent.front() else {
+            return 0.0;
+        };
+        let span = now
+            .saturating_duration_since(*first)
+            .max(REDUNDANCY_RATE_MIN_SPAN)
+            .as_secs_f64();
+        let octets: usize = self.redundancy_sent.iter().map(|(_, octets)| octets).sum();
+        octets as f64 * 8.0 / span
+    }
+
+    /// A target on its way to the application (`TargetBitrateChanged`) is lowered by the rate
+    /// of the redundancy sent, to half of it at most (RFC 8854 section 8).
+    fn lower_target(&mut self, msg: &mut TaggedPacket) {
+        if !msg
+            .message
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, crate::Attribute::TargetBitrateChanged { .. }))
+        {
+            return;
+        }
+        let redundancy = self.redundancy_bits_per_second(msg.now);
+        if redundancy <= 0.0 {
+            return;
+        }
+        for attribute in &mut msg.message.attributes {
+            if let crate::Attribute::TargetBitrateChanged { bits_per_second } = attribute {
+                *bits_per_second = (*bits_per_second - redundancy).max(*bits_per_second / 2.0);
+            }
+        }
+    }
+
     /// The RED payload type a local stream may be sent with, and whether only while the loss
     /// asks for it ([`RedAudioBuilder::with_redundancy_on_loss`]); `None` to send it as it is.
     fn red_mode(&self, info: &StreamInfo) -> Option<(u8, bool)> {
@@ -414,7 +576,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
     type Error = Error;
     type Time = Instant;
 
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+        // The congestion state the loss rule reads (before this interceptor lowers the target).
+        self.observe_congestion(&msg);
+        // RFC 8854 section 8: what RED adds is taken out of the target the application
+        // encodes at, so media and redundancy together stay within the estimate.
+        self.lower_target(&mut msg);
         // The receiver reports of the streams sent in RED on loss.
         if let Packet::Rtcp(packets) = &msg.message.packet
             && self.senders.values().any(|stream| stream.on_loss)
@@ -494,7 +661,20 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
                 stream.encoder.reset();
             }
             stream.last_sequence_number = Some(packet.header.sequence_number);
-            if stream.sends_red() {
+            let on_loss = stream.on_loss;
+            let size = (
+                shared::marshal::MarshalSize::marshal_size(&*packet),
+                packet.payload.len(),
+            );
+            let room = !on_loss || self.room_for_redundancy(msg.now);
+            if on_loss {
+                self.primaries_sent.push_back((msg.now, size.0, size.1));
+            }
+            let Some(stream) = self.senders.get_mut(&packet.header.ssrc) else {
+                self.write_queue.push_back(msg);
+                return Ok(());
+            };
+            if stream.sends_red(room) {
                 // A primary that does not fit a RED payload goes as it is.
                 let red = match redundant {
                     Some(redundant) => stream.encoder.encode_rtp_with_redundant(
@@ -505,7 +685,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
                     None => stream.encoder.encode_rtp(stream.red_payload_type, packet),
                 };
                 if let Ok(red) = red {
+                    let added = red.payload.len().saturating_sub(packet.payload.len());
                     *packet = red;
+                    if added > 0 {
+                        self.redundancy_sent.push_back((msg.now, added));
+                    }
                 }
             } else {
                 // Not in RED while the loss does not ask for it: the first RED packet after
@@ -868,6 +1052,130 @@ mod tests {
                 },
             )])),
         }
+    }
+
+    /// RFC 8854 sections 7 and 8: the loss rule acts within the congestion limits. A stream that
+    /// negotiated RED, its receiver reporting loss, 150-octet Opus every 20 ms (about 65 kbit/s
+    /// with the header; a copy adds about 62): with a target of 1 Mbit/s above a 100 kbit/s floor
+    /// it goes in RED; once the estimate falls (1 Mbit/s to 230 kbit/s: the loss is congestion
+    /// loss) it goes as Opus for `RED_AUDIO_CONGESTION_HOLD`; after that, with a target of 200
+    /// kbit/s that leaves no room above the floor and the audio for a copy, still Opus; with the
+    /// estimate and the target back at 1 Mbit/s, RED again.
+    #[test]
+    fn red_on_loss_waits_for_room_and_stays_off_for_congestion_loss() {
+        use std::time::Duration;
+        let epoch = Instant::now();
+        let mut sender = RedAudioBuilder::new().with_redundancy_on_loss(true).build();
+        sender.bind_local_stream(&info(1, "111/111"));
+        sender.handle_read(report(64, 1)).unwrap();
+        while sender.poll_read().is_some() {}
+        let mut seq = 0u16;
+        let mut at = Duration::ZERO;
+        // Writes a second of packets from `at` on; returns the payload type of the last.
+        let mut second = |sender: &mut RedAudioInterceptor| {
+            let mut last = 0;
+            for _ in 0..50 {
+                seq += 1;
+                let mut packet = opus(1, seq, &[0x5a; 150]);
+                packet.now = epoch + at;
+                sender.handle_write(packet).unwrap();
+                last = rtp(sender.poll_write().unwrap()).header.payload_type;
+                at += Duration::from_millis(20);
+            }
+            (last, epoch + at)
+        };
+        let told = |sender: &mut RedAudioInterceptor, now: Instant, estimate: f64, target: f64| {
+            let carrier = TaggedPacket {
+                now,
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtcp(vec![]))
+                    .with(crate::Attribute::TargetBitrateChanged {
+                        bits_per_second: target,
+                    })
+                    .with(crate::Attribute::Custom(std::sync::Arc::new(
+                        crate::SendEstimate {
+                            bits_per_second: estimate,
+                        },
+                    )))
+                    .with(crate::Attribute::Custom(std::sync::Arc::new(
+                        crate::MinimumTarget {
+                            bits_per_second: 100_000.0,
+                        },
+                    ))),
+            };
+            sender.handle_read(carrier).unwrap();
+            while sender.poll_read().is_some() {}
+        };
+        told(&mut sender, epoch, 1_000_000.0, 1_000_000.0);
+        let (last, now) = second(&mut sender);
+        assert_eq!(last, RED, "room, and the estimate steady: RED");
+        told(&mut sender, now, 230_000.0, 230_000.0);
+        let (last, _) = second(&mut sender);
+        assert_eq!(last, OPUS, "the estimate fell: congestion loss, no RED");
+        let mut now = epoch;
+        for _ in 0..5 {
+            now = second(&mut sender).1;
+        }
+        assert!(now > epoch + Duration::from_secs(1) + RED_AUDIO_CONGESTION_HOLD);
+        told(&mut sender, now, 230_000.0, 200_000.0);
+        let (last, now) = second(&mut sender);
+        assert_eq!(last, OPUS, "no room above the floor and the audio: no RED");
+        told(&mut sender, now, 1_000_000.0, 1_000_000.0);
+        let (last, _) = second(&mut sender);
+        assert_eq!(last, RED, "room again: RED");
+    }
+
+    /// RFC 8854 section 8: "the total amount of data must remain within any bandwidth limits
+    /// indicated by congestion control". A stream sent in RED on loss: one second of 20 ms
+    /// packets of 150 octets each carry a copy of the one before (155 octets more, about 62
+    /// kbit/s), and the congestion controller's target of 300 kbit/s reaches the application
+    /// lowered by that rate, so the media it encodes and the redundancy fit the estimate
+    /// together. Without the loss nothing is added and the target passes as it came.
+    #[test]
+    fn the_redundancy_sent_is_taken_out_of_the_target() {
+        let epoch = Instant::now();
+        let target_after = |loss: u8| {
+            let mut sender = RedAudioBuilder::new().with_redundancy_on_loss(true).build();
+            sender.bind_local_stream(&info(1, "111/111"));
+            sender.handle_read(report(loss, 1)).unwrap();
+            while sender.poll_read().is_some() {}
+            let mut red = 0;
+            for n in 0..50u16 {
+                let mut packet = opus(1, n + 1, &[0x5a; 150]);
+                packet.now = epoch + std::time::Duration::from_millis(20 * u64::from(n));
+                sender.handle_write(packet).unwrap();
+                red += usize::from(rtp(sender.poll_write().unwrap()).header.payload_type == RED);
+            }
+            let carrier = TaggedPacket {
+                now: epoch + std::time::Duration::from_millis(1000),
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtcp(vec![])).with(
+                    crate::Attribute::TargetBitrateChanged {
+                        bits_per_second: 300_000.0,
+                    },
+                ),
+            };
+            sender.handle_read(carrier).unwrap();
+            let out = sender.poll_read().unwrap();
+            let target = out.message.attributes.iter().find_map(|a| match a {
+                crate::Attribute::TargetBitrateChanged { bits_per_second } => {
+                    Some(*bits_per_second)
+                }
+                _ => None,
+            });
+            (red, target.unwrap())
+        };
+        let (red, target) = target_after(64);
+        assert_eq!(red, 50, "the precondition: the loss turned RED on");
+        assert!(
+            (230_000.0..=245_000.0).contains(&target),
+            "300 kbit/s less about 62 kbit/s of redundancy: {target}"
+        );
+        assert_eq!(
+            target_after(0),
+            (0, 300_000.0),
+            "no loss, no RED: the target as it came"
+        );
     }
 
     /// RFC 8854 section 5 ("FEC should only be activated if network conditions warrant it")

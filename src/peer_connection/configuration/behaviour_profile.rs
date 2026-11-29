@@ -184,8 +184,7 @@ pub(crate) enum Evidence {
     /// the revision (`docs/behaviour-profiles.md` the full commit).
     Source,
     /// Neither observed nor established from the source: marked "unverified" in the table,
-    /// with the reason. No row is at present.
-    #[allow(dead_code)]
+    /// with the reason.
     Unverified,
 }
 
@@ -848,6 +847,18 @@ governed_behaviours! {
         read: |s: &SettingEngine| s.sctp_zero_window_renege,
     },
     {
+        id: "sctp.coupled-congestion-control",
+        setting: "SettingEngineBuilder::with_data_channel_congestion_coupling",
+        clause: "RFC 8836 2 (6a, should), RFC 8835 4.1 (SHOULD)",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "not read at a222406d: libwebrtc's data channels run dcSCTP (media/sctp/dcsctp_transport.cc), whose congestion window is the association's own (RFC 9260 7.2); no path from the call's send-side bandwidth estimation into the SCTP transport is known to the engine's maintainers. The value is the engine's reading of that design, not a line of the source",
+        evidence: Unverified,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_data_channel_congestion_coupling(v),
+        read: |s: &SettingEngine| s.data_channel_congestion_coupling,
+    },
+    {
         id: "datachannel.send-before-ack",
         setting: "SettingEngineBuilder::with_data_channel_send_before_ack",
         clause: "RFC 8832 6 (MAY), W3C webrtc-pc 6.2 send()",
@@ -1197,6 +1208,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.fec_latency_budget,
     },
     {
+        id: "fec.audio-redundancy-on-loss",
+        setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
+        clause: "RFC 8854 7 (RECOMMENDED), 8",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only (lines 1610-1622: \"RED codec needs to be negotiated before the actual codec they reference\"), and modules/audio_coding/codecs/red/audio_encoder_copy_red.cc (lines 46-47, kRedNumberOfRedundantEncodings 1) then sends one copy always: no loss rule, no congestion gate",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_audio_redundancy_on_loss(v),
+        read: |s: &SettingEngine| s.audio_redundancy_on_loss,
+    },
+    {
         id: "fec.video-flexfec",
         setting: "DefaultInterceptorOptions::video_flexfec",
         clause: "RFC 8854 5.2 (SHOULD), RFC 8627 1.1.7",
@@ -1207,6 +1230,18 @@ governed_behaviours! {
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.video_flexfec = v,
         read: |o: &DefaultInterceptorOptions| o.video_flexfec,
+    },
+    {
+        id: "cc.feedback-stretch-when-stable",
+        setting: "DefaultInterceptorOptions::congestion_feedback_stretch_when_stable",
+        clause: "RFC 8836 2 (8c, may)",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc modules/remote_bitrate_estimator/transport_sequence_number_feedback_generator.cc::OnSendBandwidthEstimateChanged @ a222406d: the interval follows the send estimate only, nothing stretches it on a stable path. The Rfc value is measured: the capacity instrument broke the merge-point rule with the stretch on (audit row RFC8836-2-8c, runs 46273767959 and 46284528739)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.congestion_feedback_stretch_when_stable = v,
+        read: |o: &DefaultInterceptorOptions| o.congestion_feedback_stretch_when_stable,
     },
     {
         id: "gcc.threshold-time-base",
@@ -1977,11 +2012,6 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_audio_redundancy_depth",
         class: NotGovernedClass::Same,
         note: "one earlier packet per RED packet in every profile, as libwebrtc sends Opus RED: modules/audio_coding/codecs/red/audio_encoder_copy_red.cc @ a222406d (lines 46-61: kRedNumberOfRedundantEncodings 1, unless the WebRTC-Audio-Red-For-Opus field trial names 0 to 9)",
-    },
-    NotGoverned {
-        setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
-        class: NotGovernedClass::EngineOnly,
-        note: "RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), off in every profile: libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), and the default waits for a measurement under congestion (RFC 8854 section 8: redundancy against congestion loss \"may actually make the situation worse\")",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_own_payload_types_in_answers",

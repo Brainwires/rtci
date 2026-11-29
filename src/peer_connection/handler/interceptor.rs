@@ -120,6 +120,10 @@ pub(crate) struct InterceptorHandlerContext {
     /// (`CircuitBreakerNotice`): an encoding whose media SSRC is here takes no share of the
     /// target.
     pub(crate) ceased_flows: std::collections::BTreeSet<u32>,
+    /// The data channels as a flow of each transport's division of the target (RFC 8836
+    /// section 2, requirement 6a; `priority::DataChannelCoupling`): (weight, what they may
+    /// take, bits per second), by transport key. Empty while they are not coupled.
+    pub(crate) data_channel_flows: std::collections::BTreeMap<usize, (f64, f64)>,
     /// The RTP sessions (transport ids) whose RTCP session has been told to join and not to
     /// leave since (`RTCPeerConnection::sync_rtcp_sessions`).
     pub(crate) rtcp_joined: std::collections::BTreeSet<usize>,
@@ -244,6 +248,7 @@ impl Default for InterceptorHandlerContext {
             target_bitrate: None,
             transport_targets: std::collections::BTreeMap::new(),
             ceased_flows: std::collections::BTreeSet::new(),
+            data_channel_flows: std::collections::BTreeMap::new(),
             rtcp_joined: Default::default(),
             rtcp_leaving: Default::default(),
             fec_session_map: None,
@@ -2541,6 +2546,7 @@ impl<'a> InterceptorHandler<'a> {
                     total,
                     |mid: &str| stats.section_transport_key(mid) == key,
                     &self.ctx.ceased_flows,
+                    self.ctx.data_channel_flows.get(&key).copied(),
                 );
                 // The shares only: `total` is the target the streams were last given, zero
                 // while the pacer has the source paused, and not the path's estimate
@@ -3147,6 +3153,7 @@ impl<'a>
                                     *bits_per_second,
                                     on_transport,
                                     &self.ctx.ceased_flows,
+                                    self.ctx.data_channel_flows.get(&key).copied(),
                                 );
                             self.stats.on_target_bitrate(key, *bits_per_second, &shares);
                             // A pause of the source (the pacer's queue is long) is a target

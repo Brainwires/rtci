@@ -517,6 +517,43 @@ fn max_burst_limits_what_is_released_at_once() {
     }
 }
 
+/// A bound from outside on the send rate (`set_max_send_rate`, for a controller that shares one
+/// estimate among the flows of a path: RFC 8836 section 2, requirement 6a): with cwnd and the
+/// peer's window wide open, new DATA leaves at the rate (50 chunks a second here: one per 20 ms
+/// step, give or take the first burst), not all at once; the bound lifted, the rest leaves.
+#[test]
+fn a_bound_on_the_send_rate_paces_new_data() {
+    let now = Instant::now();
+    let mut a = sender(config().with_max_burst(None), 200, now);
+    a.cwnd = 1000 * CHUNK as u32;
+    let rate = (WIRE * 8 * 50) as f64;
+    a.set_max_send_rate(Some(rate));
+    assert_eq!(Some(rate), a.max_send_rate());
+    let mut sent: usize = send(&mut a, now).iter().map(Vec::len).sum();
+    assert!((1..=2).contains(&sent), "the first burst: {sent}");
+    for step in 1..=50u64 {
+        sent += send(&mut a, now + Duration::from_millis(20 * step))
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>();
+    }
+    assert!(
+        (45..=56).contains(&sent),
+        "about 50 chunks in one second at 50 a second: {sent}"
+    );
+    a.set_max_send_rate(None);
+    assert_eq!(None, a.max_send_rate());
+    let rest: usize = send(&mut a, now + Duration::from_millis(1020))
+        .iter()
+        .map(Vec::len)
+        .sum();
+    assert_eq!(
+        200 - sent,
+        rest,
+        "the rest at once once the bound is lifted"
+    );
+}
+
 /// RFC 9260 7.2.5: when the path changes, congestion control and the RTO start again from
 /// their initial values, and the timer of what is outstanding runs on the initial RTO.
 #[test]

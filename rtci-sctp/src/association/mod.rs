@@ -344,6 +344,32 @@ struct MessageToAbandon {
     sent_tsn: Option<u32>,
 }
 
+/// The most a bound on the send rate ([`Association::set_max_send_rate`]) lets out at once:
+/// what the rate gives in this long (two PMDCS at least).
+pub const SEND_RATE_BURST: Duration = Duration::from_millis(20);
+
+/// [`Association::set_max_send_rate`]: a token bucket in bytes on the wire.
+#[derive(Debug, Clone, Copy)]
+struct SendRateLimit {
+    bits_per_second: f64,
+    tokens: f64,
+    updated: Option<Instant>,
+}
+
+impl SendRateLimit {
+    /// Fills the bucket for the time since it was last filled, up to the burst.
+    fn fill(&mut self, now: Instant, pmdcs: u32) {
+        let burst = (self.bits_per_second / 8.0 * SEND_RATE_BURST.as_secs_f64())
+            .max(2.0 * f64::from(pmdcs));
+        if let Some(updated) = self.updated {
+            let elapsed = now.saturating_duration_since(updated).as_secs_f64();
+            self.tokens += elapsed * self.bits_per_second / 8.0;
+        }
+        self.tokens = self.tokens.min(burst);
+        self.updated = Some(now);
+    }
+}
+
 ///Association represents an SCTP association
 //13.2.  Parameters Necessary per Association (i.e., the TCB)
 //Peer : Tag value to be sent in every packet and is received
@@ -600,6 +626,9 @@ pub struct Association {
     slow_start_growth_limit: u32,
     /// Max.Burst (RFC 9260 6.1 D), when applied.
     pub(crate) max_burst: Option<u32>,
+    /// A bound from outside the association on the rate new DATA is sent at
+    /// ([`Association::set_max_send_rate`]), when set.
+    send_rate: Option<SendRateLimit>,
     /// When DATA was last sent, for the decay of an idle congestion window (7.2.1).
     last_data_sent: Option<Instant>,
     /// Set by a T3-rtx expiry: the retransmission that follows is one packet (6.3.3 E3).
@@ -806,6 +835,7 @@ impl Default for Association {
             max_receive_buffer_size: 0,
             // my congestion window size
             cwnd: 0,
+            send_rate: None,
             // calculated peer's receiver windows size
             rwnd: 0,
             // slow start threshold
@@ -938,6 +968,7 @@ impl Association {
 
             mtu,
             cwnd,
+            send_rate: None,
             pmdcs,
             slow_start_growth_limit: config.slow_start_growth_limit(),
             max_burst: config.max_burst(),
@@ -1006,6 +1037,42 @@ impl Association {
 
     /// The congestion window, in bytes of user data.
     pub fn congestion_window(&self) -> u32 {
+        self.cwnd
+    }
+
+    /// Bounds the rate new DATA is sent at to `bits_per_second` (DATA chunks on the wire), or
+    /// lifts the bound with `None` (the default). The association's own congestion control
+    /// runs as ever (RFC 9260 7.2) and new DATA goes when both it and the bound let it: a
+    /// token bucket that fills at the rate, holds at most [`SEND_RATE_BURST`] of it (and two
+    /// PMDCS at least), and lets the chunk out that takes it below empty, the last. A window
+    /// held under cwnd by the bound is not in full use, so cwnd does not grow meanwhile (7.2.1,
+    /// 7.2.2). Retransmissions are not held. The caller wakes the association
+    /// (`handle_timeout`, `poll_transmit`) while DATA waits on the bound: it sets no timer.
+    ///
+    /// For an application that shares one congestion controller's estimate among several
+    /// flows over one path (RFC 8836 section 2, requirement 6a; RFC 8699): the data channels
+    /// of a WebRTC peer connection take their share of the media's estimate this way.
+    pub fn set_max_send_rate(&mut self, bits_per_second: Option<f64>) {
+        match (bits_per_second, self.send_rate.as_mut()) {
+            (Some(rate), Some(limit)) => limit.bits_per_second = rate.max(0.0),
+            (Some(rate), None) => {
+                self.send_rate = Some(SendRateLimit {
+                    bits_per_second: rate.max(0.0),
+                    tokens: f64::from(self.pmdcs),
+                    updated: None,
+                });
+            }
+            (None, _) => self.send_rate = None,
+        }
+    }
+
+    /// The bound [`set_max_send_rate`](Self::set_max_send_rate) set, bits per second.
+    pub fn max_send_rate(&self) -> Option<f64> {
+        self.send_rate.as_ref().map(|limit| limit.bits_per_second)
+    }
+
+    /// The window DATA is sent in: the congestion window.
+    fn send_window(&self) -> u32 {
         self.cwnd
     }
 
@@ -1748,7 +1815,7 @@ impl Association {
     }
 
     /// The bytes of every SCTP packet handed out by `poll_transmit`, common headers included.
-    pub(crate) fn bytes_sent(&self) -> usize {
+    pub fn bytes_sent(&self) -> usize {
         self.bytes_sent
     }
 
@@ -5955,7 +6022,8 @@ impl Association {
                     // Send it as a zero window probe
                     done = true;
                     chunks_remaining = true;
-                } else if (in_flight + c.user_data.len() > self.cwnd as usize && in_flight > 0)
+                } else if (in_flight + c.user_data.len() > self.send_window() as usize
+                    && in_flight > 0)
                     || (retransmitted + c.user_data.len() > self.rwnd as usize
                         && !chunks.is_empty())
                 {
@@ -6424,6 +6492,8 @@ impl Association {
         // RFC 6525 5.1.4 C2: while an SSN/TSN reset is under way no new DATA is sent. A
         // message part sent is finished first: its fragments have consecutive TSNs.
         let suspended = self.sending_suspended();
+        // New DATA held by the bound on the send rate: no zero window probe stands in for it.
+        let mut rate_limited = false;
         if !self.pending_queue.is_empty() {
             self.decay_idle_congestion_window(now);
             // RFC 9260 6.1 D: with Max.Burst, cwnd is brought down to what is outstanding
@@ -6504,8 +6574,18 @@ impl Association {
                 // chunk that crosses cwnd is still sent (by less than one PMDCS), and it is
                 // the last: a window that the next chunk does not fit exactly would
                 // otherwise never be in full use, and so never grow.
-                if self.inflight_queue.get_num_wire_bytes() >= self.cwnd as usize {
+                if self.inflight_queue.get_num_wire_bytes() >= self.send_window() as usize {
                     break; // cwnd is in full use
+                }
+
+                // The bound on the send rate from outside, when set: the chunk that empties
+                // the bucket is the last.
+                if let Some(limit) = self.send_rate.as_mut() {
+                    limit.fill(now, self.pmdcs);
+                    if limit.tokens <= 0.0 {
+                        rate_limited = true;
+                        break;
+                    }
                 }
 
                 if self.my_next_tsn.wrapping_sub(self.cumulative_tsn_ack_point)
@@ -6524,6 +6604,9 @@ impl Association {
                     now,
                 ) {
                     self.rwnd -= data_len as u32;
+                    if let Some(limit) = self.send_rate.as_mut() {
+                        limit.tokens -= chunk.wire_size() as f64;
+                    }
                     chunks.push(chunk);
                 } else {
                     self.fail_message_queue(Error::OtherSctpErr(
@@ -6537,6 +6620,7 @@ impl Association {
             // the receiver closed its window, from one RTO on (RFC 9260 6.1 A)
             if chunks.is_empty()
                 && self.inflight_queue.is_empty()
+                && !rate_limited
                 && !(suspended && !self.pending_queue.is_mid_message())
                 // Its time is cleared by `handle_timeout` once it has come.
                 && self.zero_window_probe_at.is_none()

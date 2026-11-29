@@ -178,6 +178,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Audit: RFC6347-4.2.1-8 `partial` -> `tested`, RFC6347-4.2.1-3 (the SHOULD) `tested` ->
   `conflict`. Tests renamed: `hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0`
   (endpoint) and `the_connections_hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0` (flight 2).
+- **The loss rule of audio RED acts within the congestion limits, and `StrictRfc` turns it on**
+  (`conf/should-7-congestion-and-fec`; RFC 8854 sections 7 and 8; audit row RFC8854-7-3, still
+  `partial` until measured). With `with_audio_redundancy_on_loss(true)` a stream goes in RED on
+  reported loss only while the congestion controller's estimate has not fallen in the last 5 s
+  (`RED_AUDIO_CONGESTION_HOLD`: that loss is congestion loss) and the target leaves room for the
+  redundancy above the controller's floor and the audio. The `StrictRfc` profile now turns this
+  rule and the feedback stability stretch on (profile rows `fec.audio-redundancy-on-loss`,
+  `cc.feedback-stretch-when-stable`); the default and `Chrome` keep both off.
+- **FlexFEC fills probe clusters without a pacer, and fills them whole where there is no RTX**
+  (`conf/should-7-congestion-and-fec`; RFC 8854 section 8: "when probing bandwidth ... FEC data
+  SHOULD be used as the additional data"; audit row RFC8854-8-3 stays `partial`: draft-03 and
+  ULPFEC do not fill). In a chain without a pacer the RFC 8627 encoder fills the cluster the
+  NACK responder used to pad, its repair packets marked `ProbePacket`; on a stream without RTX
+  (RFC 8627 1.1.7, the `StrictRfc` profile) it makes repair packets until the cluster is full
+  instead of leaving it short. Chains with RTX and a pacer are unchanged.
+- **Data channels share the media's congestion control estimate** (`conf/should-7-congestion-and-fec`;
+  RFC 8836 section 2, requirement 6a: "share information and adaptation with other non-RTP
+  flows between the same endpoints, such as a WebRTC data channel"; RFC 8835 section 4.1;
+  audit row RFC8836-2-6a `missing` -> `tested`, RFC8835-4.1-1 stays `partial` for audio).
+  While a connection sends media over its one transport and has a congestion controller's
+  target, the data channels' send rate (last second) is a flow of the division of the target
+  among the encodings (weight of the highest-priority open channel, capped at 1.25 times what
+  they sent): `RTCRtpSender::target_bitrates` are lowered by what the channels send, up to
+  their share. The SCTP association sends new DATA at no more than that share. Before, SCTP's
+  congestion control and the media's acted as two independent senders on the path; a bulk
+  transfer beside video now leaves the video its share. New
+  `SettingEngineBuilder::with_data_channel_congestion_coupling` (`true` by default and in
+  `StrictRfc`, `false` in `Chrome`: profile row `sctp.coupled-congestion-control`, unverified),
+  `rtci_sctp::Association::set_max_send_rate` / `max_send_rate` (a token bucket on new DATA,
+  `SEND_RATE_BURST`), `Association::bytes_sent` now public, and
+  `priority::DATA_CHANNEL_RATE_WINDOW` / `DATA_CHANNEL_DEMAND_HEADROOM`. Connections without
+  data channels, or without media sent, are unchanged (the capacity instrument's calls have
+  none).
+- **The congestion controller reads the delay of each DSCP codepoint on its own**
+  (`conf/should-7-congestion-and-fec`; RFC 8836 section 2, requirement 9: "The algorithm SHOULD
+  attempt to leverage DSCP markings when they're available"; audit row RFC8836-2-9, `partial`
+  -> `tested`). The peer connection tells the chain the codepoint of every stream it sends
+  (new `interceptor::FlowCodepoints`, written at each applied description, after
+  `setParameters` and when the DSCP fallback turns a flow back), the congestion control
+  interceptor hands it to its estimator (new provided method
+  `BandwidthEstimator::on_flow_codepoints`), and `Gcc` groups, filters and detects each
+  codepoint's packets separately, reading over-use when any of them grows. Flows of one
+  codepoint keep one delay signal: with the default priorities (`low`, DSCP 0 for every flow)
+  nothing changes, and the capacity instrument's figures do not move. A connection whose
+  encodings have different priorities (voice EF, video AF4x) is affected.
 
 ### Added
 
@@ -269,6 +314,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mode-2 stream (numbered from DON 0: 31 of 32 NAL units passed on before the SPS), which makes
   the row a measured `setting` (`MediaEngine::set_h264_literal_pdon(true)`, `StrictRfc`).
   Packetization mode 2 is not negotiated by default.
+- **A congestion control feedback interval that stretches while the path is stable**, off
+  by default (`conf/should-7-congestion-and-fec`; RFC 8836 section 2, requirement 8c; audit row
+  RFC8836-2-8c `missing` -> `partial`, awaiting a capacity-instrument measurement):
+  `TwccReceiverBuilder::with_stability_stretch`, `Rfc8888Builder::with_stability_stretch`,
+  `DefaultInterceptorOptions::congestion_feedback_stretch_when_stable`, constants
+  `STABLE_FEEDBACK_REPORTS`, `STABLE_FEEDBACK_JITTER`, `STABLE_FEEDBACK_STRETCH`,
+  `STABLE_FEEDBACK_MAX_INTERVAL`, `STABLE_FEEDBACK_QUEUE`. After four reports with no packet
+  missing, the interarrival jitter under 5 ms and no queue of 20 ms the interval doubles (up to
+  500 ms); a loss, a jitter rise or a queue brings it back at once. Measured worse as the
+  default (capacity instrument runs 46273767959 and 46284528739: the 1000 ms queue cell's
+  audio gap over 1 s in 29 % -> 64 / 69 % of calls), so it stays off: new audit row
+  RFC8836-2-8cm `setting` (measured), on in `StrictRfc`. RFC8836-2-8c ("Backchannel data should
+  be minimized") is `tested` on the default cadence (5 % of the media received, 50 to 250 ms).
 
 ### Fixed
 
@@ -315,6 +373,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without erasure. Key contexts are now boxed (the map moves a pointer), and each is derived and
   built over stack overwritten before and after (`crypto::scrub_stack`, `on_erased_stack`), so
   the unwritten bytes of the new value carry nothing from the key derivation's dead frames.
+- **Audio redundancy is taken out of the target the application encodes at**
+  (`conf/should-7-congestion-and-fec`; RFC 8854 section 8: "the total amount of data must
+  remain within any bandwidth limits indicated by congestion control"). The RED interceptor
+  lowers each `TargetBitrateChanged` on its way to the application (and so
+  `RTCRtpSender::target_bitrates`) by the rate of the redundancy it sent in the last second,
+  to half the target at most. Before, RED (about 62 kbit/s for 20 ms Opus at 60 kbit/s) came on
+  top of the media the target was sized for; with the loss rule on it doubled the audio just
+  as a capacity collapse caused loss, and the video backlog grew in the pacer (capacity
+  instrument run 46273764799). Streams not sent in RED are unchanged.
+- **The stability stretch of the feedback interval snaps back on time and sees a building
+  queue** (opt-in, RFC8836-2-8c): a report scheduled at the stretched interval is brought
+  forward as soon as the path stops reading stable, and frame starts waiting 20 ms or more
+  above the lowest transit seen (`STABLE_FEEDBACK_QUEUE`) are not an equilibrium. Before, the
+  1000 ms queue cell of the capacity instrument lost audio for over a second in 64 % of calls
+  with the stretch on, against 29 % without (run 46273767959).
 
 ### Documentation
 
@@ -332,6 +405,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not set that aside); the other form is a named setting. `scripts/audit-count.py --check`
   requires the spec-issues row and `Evidence:` for such a row (unit tests in
   `scripts/test_audit_count.py`). First use: RFC6347-4.2.1-3.
+- **RFC8834-12.1.3-1 (MAY, differentiated treatment of RTP streams) `missing` -> `tested`**
+  (`conf/should-7-congestion-and-fec`): the note was stale. The encodings' priorities divide the
+  target and the pacer's rate (repair streams with their source), and every datagram carries its
+  RFC 8837 codepoint (`RTCPeerConnection::dscp`, `traffic_class`); tests already existed.
 
 ### Testing
 
@@ -436,6 +513,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while contexts are keyed, frames sealed and opened, a key removed and a ratchet advanced. No
   code change. The audit of every struct holding key material (RFC7714-13.1-3, still `partial`)
   is in docs/key-erasure.md; the ICE password is recorded there as a plain `String`.
+- **The capacity instrument can measure redundant audio turned on by loss** (RFC 8854
+  section 7 / 8, audit row RFC8854-7-3, which stays `partial` until the measurement is read):
+  `RTC_INSTR_AUDIO_RED=1` registers `audio/red` (63, `111/111`, after Opus) in both peers,
+  `RTC_INSTR_RED_ON_LOSS=1` also turns `with_audio_redundancy_on_loss` on; nothing changes
+  without them. New `scripts/dev/instrument-ab.sh`: one job measures one tree under two
+  environments, or two commits under this checkout's instrument, on chosen cells and seeds, and
+  applies the merge-point rule (`scripts/capacity-instrument.py compare`).
+- **Feedback as negotiated: the PLI of rtci-video's receive pipeline and the FIR of
+  `send_key_frame_request` are tested on the wire** (`conf/should-7-congestion-and-fec`; audit
+  row RFC4585-4.2-9, `partial` -> `tested`; RFC 4585 section 4.2: receivers "SHOULD provide
+  feedback information ... using any of the RTCP feedback packets as specified in one of the
+  'rtcp-fb' attributes"). New test
+  `rtci-video/tests/receive_rtc2rtc.rs::the_receive_pipelines_key_frame_request_reaches_the_sender_as_a_pli`:
+  a key-frame request of the pipeline (a packet lost past the repair window) leaves as a PLI
+  and reaches the sending peer as a remote PLI, one for one. No code change.
 
 ## [0.4.0] - 2026-11-29
 

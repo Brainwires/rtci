@@ -521,6 +521,7 @@ impl RTCPeerConnection {
             announced: super::states_events::AnnouncedStates::new(),
             last_data_dscp: None,
             dscp_fallback: Default::default(),
+            data_channel_coupling: Default::default(),
             streams: super::streams::EngineStreams::new(
                 streams_settings,
                 engine_turn,
@@ -2805,6 +2806,9 @@ impl RTCPeerConnection {
             ))
             .into_packet(now),
         );
+        // The codepoints of the streams, for the congestion controller's delay signal of each
+        // (RFC 8836 section 2, requirement 9).
+        controls.push(interceptor::FlowCodepoints::new(self.flow_codepoints()).into_packet(now));
         for control in controls {
             self.interceptor.handle_write(control)?;
         }

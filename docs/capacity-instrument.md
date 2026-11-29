@@ -73,6 +73,16 @@ on hosted runners, and applies the merge-point rule. Any cell, seed range or pha
       cargo test --release -p rtci --test capacity_instrument -- --ignored --nocapture --exact measure > rows.log
     python3 scripts/capacity-instrument.py table master=rows.log
 
+Two settings no cell name carries are switched for every cell of the process by the
+environment: `RTC_INSTR_AUDIO_RED=1` (both peers register redundant audio after Opus, as
+browsers offer it; sent only by a rule that asks for it) and `RTC_INSTR_RED_ON_LOSS=1` (that,
+and `SettingEngineBuilder::with_audio_redundancy_on_loss(true)`, audit row RFC8854-7-3).
+`scripts/dev/instrument-ab.sh` measures both sides in one job and applies the rule below: one
+tree under two environments (`env`), or two commits under this checkout's instrument (`trees`,
+for cells `capacity-compare.yml` does not run):
+
+    bash scripts/dev/instrument-ab.sh env 'fl3/paced/gap300/up/q300/rl0,cap/paced/gap300/up/q300/rl0' 1-200 'RTC_INSTR_RED_ON_LOSS=1' 'RTC_INSTR_AUDIO_RED=1'
+
 ## The merge-point rule
 
 For a change to congestion control, pacing, retransmission or RTCP timing (and anything else
