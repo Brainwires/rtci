@@ -838,8 +838,14 @@ impl Interceptor for FlexFecSendInterceptor {
                 block_started: None,
                 history: VecDeque::new(),
                 last_retransmit: HashMap::new(),
+                // RTX, this encoder's own retransmissions, or (a stream with `nack` and no RTX:
+                // RFC 8627 section 1.1.7 left FlexFEC alone negotiated) the NACK responder's
+                // FlexFEC retransmissions on the repair stream (`RepairForm::FlexFec`): RFC 8854
+                // section 8's "RTX or Flexible FEC retransmissions", so no FEC within the
+                // latency budget.
                 retransmission: self.retransmissions
-                    || crate::nack::stream_supports_rtx_repair(info),
+                    || crate::nack::stream_supports_rtx_repair(info)
+                    || crate::nack::stream_supports_nack(info),
                 layers: LayerReader::for_mime_type(&info.mime_type),
                 recent: VecDeque::new(),
                 announced: None,

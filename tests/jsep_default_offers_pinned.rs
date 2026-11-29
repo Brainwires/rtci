@@ -12,6 +12,12 @@
 //! shows the default form is the one before that setting. To write them again after a change
 //! meant to alter a default offer, run the test with `RTC_UPDATE_OFFER_FIXTURES=1` (it prints
 //! each file too) and review the difference.
+//!
+//! Rewritten on `conf/fec-19-flexfec-offered-by-default` (agent-test run 46312635348) when
+//! video began to offer RFC 8627 FlexFEC by default: each video section gained payload type 49,
+//! `a=rtpmap:49 flexfec/90000`, `a=fmtp:49 repair-window=10000000`, an `a=ssrc-group:FEC-FR`
+//! and the FEC SSRC's `a=ssrc` lines, and nothing else changed (the `<ssrc-N>` placeholders of
+//! the later sections are numbered one further).
 
 mod jsep_common;
 

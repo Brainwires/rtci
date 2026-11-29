@@ -38,11 +38,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the default set registers `video/flexfec` (49, `repair-window=10000000`) and the RFC 8627
   coder, and every video offer lists it beside RTX with an `a=ssrc-group:FEC-FR`. RFC 8627
   section 1.1.7 is kept: two engines with the default answer each other with FlexFEC alone, so
-  between them there is no RTX stream: a lost packet is rebuilt by FlexFEC (sent by the
-  reported loss, none while the round trip is within the 150 ms latency budget for a stream
-  with RTX, which these streams no longer have) or retransmitted on the media SSRC, probe
-  clusters are filled with FlexFEC, and an application that reads RTX (`encodings[].rtx`, the
-  RTX statistics) finds none. Browsers do not know `flexfec` and answer RTX as before. The
+  between them there is no RTX stream: a lost packet is retransmitted as a FlexFEC
+  retransmission (R=1, RFC 8627 section 4.2.2.3) on the repair stream, by the NACK responder
+  with everything it does for RTX (rate limit, give-up at a collapse, pacer accounting,
+  duplicate suppression; the pacer and the transport-wide sequence numbering read such a
+  packet's source SSRC and sequence number), FEC is sent only beyond the 150 ms latency
+  budget (RFC 8854 section 8), probe clusters are filled with FlexFEC, and an application that
+  reads RTX (`encodings[].rtx`, the RTX statistics) finds none. Before (a retransmission under
+  the media SSRC) the congestion controller read each repaired loss as a late arrival: the
+  retransmission keeps the original's transport-wide number. Browsers do not know `flexfec` and answer RTX as before. The
   repair streams' first sequence number and timestamp come from
   `DefaultInterceptorOptions::rtcp_random` when it is given (seeded runs stay reproducible).
   Performance: flexfec-default

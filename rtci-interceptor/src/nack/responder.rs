@@ -446,6 +446,10 @@ enum RepairForm {
     /// the media SSRC under its sequence number (RFC 4585 section 6.2.1 leaves the form of a
     /// retransmission to the sender).
     Original,
+    /// The stream negotiated RFC 8627 FlexFEC and no RTX (section 1.1.7: an answer to an
+    /// offer of both keeps FlexFEC alone, its own retransmission in RTX's place): a FlexFEC
+    /// retransmission packet (R=1, F=0, section 4.2.2.3) on the repair stream.
+    FlexFec,
 }
 
 /// Per-stream state for the responder.
@@ -515,6 +519,9 @@ struct LocalStream {
     repairs_order: VecDeque<(u16, Instant)>,
     /// Whether the stream is video (not audio): a key frame can be asked for it.
     video: bool,
+    /// The RFC 8627 FlexFEC repair stream (SSRC, payload type) when the stream negotiated
+    /// FlexFEC and no RTX: its retransmissions go there in FlexFEC's retransmission form.
+    flexfec: Option<(u32, u8)>,
     /// The newest packet the buffer held when it was last emptied (a give-up, the pacer's
     /// flush): the header of a probe's padding until the next packet is written.
     probe_template: Option<rtp::Packet>,
@@ -618,6 +625,9 @@ impl LocalStream {
     fn repair_form(&self, packet: &rtp::Packet) -> Option<RepairForm> {
         let fec = self.is_fec(packet);
         let (Some(_), Some(stream_rtx)) = (self.ssrc_rtx, self.payload_type_rtx) else {
+            if self.flexfec.is_some() {
+                return (!fec).then_some(RepairForm::FlexFec);
+            }
             return (!fec).then_some(RepairForm::Original);
         };
         let payload_type = packet.header.payload_type;
@@ -793,6 +803,9 @@ pub struct NackResponderInterceptor {
     /// numbers on a live SSRC, which SRTP refuses to protect twice (the packet index is the
     /// SSRC's rollover counter and sequence number).
     rtx_sequence_numbers: HashMap<u32, u16>,
+    /// The RFC 8627 FlexFEC repair streams this responder retransmits on, by repair SSRC
+    /// ([`FlexFecRepairStream`]).
+    flexfec_repair: HashMap<u32, FlexFecRepairStream>,
 
     /// Queue for retransmitted packets
     write_queue: VecDeque<TaggedPacket>,
@@ -868,6 +881,7 @@ impl NackResponderInterceptor {
             local_rtx_times: HashMap::new(),
             streams: HashMap::new(),
             rtx_sequence_numbers: HashMap::new(),
+            flexfec_repair: HashMap::new(),
             write_queue: VecDeque::new(),
             retransmissions_queued: 0,
             sessions: HashMap::new(),
@@ -1010,6 +1024,8 @@ impl NackResponderInterceptor {
             // The header, the original sequence number and the RED block header.
             RepairForm::RtxWithoutFec(_) => packet.marshal_size() - packet.payload.len() + 3,
             RepairForm::Original => packet.marshal_size(),
+            // The repair stream's 12-octet header ahead of the whole original packet.
+            RepairForm::FlexFec => packet.marshal_size() + 12,
         }
     }
 
@@ -1025,7 +1041,7 @@ impl NackResponderInterceptor {
             RepairForm::Rtx(payload_type_rtx) | RepairForm::RtxWithoutFec(payload_type_rtx) => {
                 Some(payload_type_rtx)
             }
-            RepairForm::Original => stream.payload_type_rtx,
+            RepairForm::Original | RepairForm::FlexFec => stream.payload_type_rtx,
         };
         payload_type_rtx
             .and_then(|payload_type_rtx| self.local_rtx_times.get(&payload_type_rtx))
@@ -1215,6 +1231,34 @@ impl NackResponderInterceptor {
                     ssrc_rtx,
                     pt_rtx,
                 )
+            } else if let (RepairForm::FlexFec, Some((ssrc_fec, pt_fec))) = (form, stream.flexfec) {
+                let Some(packet) = flexfec_retransmission(
+                    self.flexfec_repair.entry(ssrc_fec).or_default(),
+                    now,
+                    original_packet,
+                    ssrc_fec,
+                    pt_fec,
+                ) else {
+                    return;
+                };
+                // As for RTX: RFC 8888 feedback names the repair stream's packets by their
+                // own sequence numbers.
+                if stream.repairs_order.len() >= usize::from(self.size).max(1)
+                    && let Some((oldest, made)) = stream.repairs_order.pop_front()
+                    && stream
+                        .repairs_by_rtx
+                        .get(&oldest)
+                        .is_some_and(|(_, at)| *at == made)
+                {
+                    stream.repairs_by_rtx.remove(&oldest);
+                }
+                stream
+                    .repairs_by_rtx
+                    .insert(packet.header.sequence_number, (seq, now));
+                stream
+                    .repairs_order
+                    .push_back((packet.header.sequence_number, now));
+                packet
             } else {
                 // No RTX negotiated for the stream: retransmit the original packet as-is
                 original_packet.clone()
@@ -2076,19 +2120,32 @@ impl NackResponderInterceptor {
         }) {
             let (_, per_stream) = crate::rtpfb::convert::convert_ccfb(feedback);
             for (ssrc, acknowledgements) in per_stream {
-                let Some(stream) = self
+                // The RTX stream of one stream, or a FlexFEC repair stream that one or more
+                // streams retransmit on (named then by the media SSRC).
+                let streams: Vec<(u32, &LocalStream)> = self
                     .streams
-                    .values()
-                    .find(|stream| stream.ssrc_rtx == Some(ssrc))
-                else {
-                    continue;
-                };
+                    .iter()
+                    .filter_map(|(media, stream)| {
+                        if stream.ssrc_rtx == Some(ssrc) {
+                            Some((ssrc, stream))
+                        } else if stream.flexfec.is_some_and(|(fec, _)| fec == ssrc) {
+                            Some((*media, stream))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 for acknowledgement in acknowledgements {
-                    if let Some(&(sequence_number, sent)) =
-                        stream.repairs_by_rtx.get(&acknowledgement.sequence_number)
+                    if let Some((named, &(sequence_number, sent))) =
+                        streams.iter().find_map(|(named, stream)| {
+                            stream
+                                .repairs_by_rtx
+                                .get(&acknowledgement.sequence_number)
+                                .map(|repair| (*named, repair))
+                        })
                     {
                         let reported = crate::ReportedRetransmission {
-                            ssrc,
+                            ssrc: named,
                             sequence_number,
                             sent,
                         };
@@ -2247,6 +2304,80 @@ impl NackResponderInterceptor {
         self.announce_reserve(now, false);
         self.release(now);
     }
+}
+
+/// An RFC 8627 FlexFEC repair stream as the NACK responder sees it: the sequence numbers of
+/// its packets, which the responder owns (the FEC encoder's repair packets pass it on their way
+/// to the wire and are numbered here, so its retransmissions share one sequence space with
+/// them), and the timestamp of its last packet, from which a retransmission's is read.
+#[derive(Debug, Default)]
+struct FlexFecRepairStream {
+    /// The next sequence number; `None` until the first packet (the encoder's first, or, for a
+    /// retransmission before any, a start drawn from the repair SSRC: random as the SSRC is,
+    /// RFC 3550 section 5.1, and the same in every run of a seeded call).
+    next: Option<u16>,
+    /// The last packet's instant and RTP timestamp on the repair stream's clock.
+    last: Option<(Instant, u32)>,
+}
+
+impl FlexFecRepairStream {
+    /// The sequence number the next packet on the repair stream takes; `seen` is the one the
+    /// encoder gave a packet of its own (the start of the space when nothing came before).
+    fn take(&mut self, seen: Option<u16>, ssrc: u32) -> u16 {
+        let next = *self
+            .next
+            .get_or_insert_with(|| seen.unwrap_or((ssrc >> 16) as u16 ^ ssrc as u16));
+        self.next = Some(next.wrapping_add(1));
+        next
+    }
+}
+
+/// RFC 8627 section 4.2.2.3, a FlexFEC retransmission packet (R=1, F=0) that carries
+/// `original` again on the repair stream: the repair stream's SSRC, payload type, next sequence
+/// number and timestamp (its last packet's moved on by the time since, on a 90 kHz clock, or
+/// the original's when the stream has sent nothing yet), and as payload the original RTP
+/// packet as it was sent ("The retransmission includes the RTP header of the source packet in
+/// addition to the payload", section 1.1.7: version 2 reads as R=1 F=0).
+fn flexfec_retransmission(
+    repair: &mut FlexFecRepairStream,
+    now: Instant,
+    original_packet: &rtp::Packet,
+    ssrc_fec: u32,
+    pt_fec: u8,
+) -> Option<rtp::Packet> {
+    use shared::marshal::Marshal;
+    let mut source = original_packet.clone();
+    source.header.version = 2;
+    source.header.padding = false;
+    source.header.padding_size = 0;
+    let payload = source.marshal().ok()?.freeze();
+    let timestamp = repair
+        .last
+        .map_or(original_packet.header.timestamp, |(at, ts)| {
+            let ticks = now.saturating_duration_since(at).as_nanos() * 90_000 / 1_000_000_000;
+            ts.wrapping_add(ticks as u32)
+        });
+    repair.last = Some((now, timestamp));
+    Some(rtp::Packet {
+        header: rtp::header::Header {
+            version: 2,
+            payload_type: pt_fec,
+            sequence_number: repair.take(None, ssrc_fec),
+            timestamp,
+            ssrc: ssrc_fec,
+            ..Default::default()
+        },
+        payload,
+    })
+}
+
+/// The FlexFEC repair stream (SSRC, payload type) a stream's retransmissions go to: one that
+/// negotiated RFC 8627 FlexFEC and no RTX (section 1.1.7).
+fn flexfec_retransmission_stream(info: &StreamInfo) -> Option<(u32, u8)> {
+    if info.ssrc_rtx.is_some() || !info.fec_is_flexfec() {
+        return None;
+    }
+    Some((info.ssrc_fec?, info.payload_type_fec?))
 }
 
 /// The RTX packet (RFC 4588 section 4) that carries `original` again: the RTX SSRC and
@@ -2481,7 +2612,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
         self.read_queue.pop_front()
     }
 
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+        // A packet of a FlexFEC repair stream this responder retransmits on (the encoder's
+        // repair packets): numbered in the one sequence space the retransmissions share.
+        if let Packet::Rtp(packet) = &mut msg.message.packet
+            && let Some(repair) = self.flexfec_repair.get_mut(&packet.header.ssrc)
+        {
+            packet.header.sequence_number =
+                repair.take(Some(packet.header.sequence_number), packet.header.ssrc);
+            repair.last = Some((msg.now, packet.header.timestamp));
+        }
         if let Some(assignment) = msg.message.custom::<crate::RtpSessionAssignment>() {
             for ssrc in &assignment.ssrcs {
                 self.sessions.insert(*ssrc, assignment.session);
@@ -2655,8 +2795,12 @@ impl Interceptor for NackResponderInterceptor {
                     repairs_order: VecDeque::new(),
                     video: !info.mime_type.to_ascii_lowercase().starts_with("audio/"),
                     probe_template: None,
+                    flexfec: flexfec_retransmission_stream(info),
                 },
             );
+            if let Some((ssrc_fec, _)) = flexfec_retransmission_stream(info) {
+                self.flexfec_repair.entry(ssrc_fec).or_default();
+            }
         }
     }
 

@@ -491,6 +491,9 @@ pub struct PacerInterceptor {
     /// The repair flows (RTX, FEC SSRCs) of the bound streams other than audio: a discard on
     /// one asks for no key frame.
     repair_flows: HashSet<u32>,
+    /// The RFC 8627 FlexFEC repair flows among them: a retransmission there (R=1, F=0) carries
+    /// the whole source packet, not an RTX original sequence number.
+    flexfec_flows: HashSet<u32>,
     /// (repair SSRC, media SSRC) of the bound streams other than audio: a repair flow is one
     /// flow with its stream in the share by priority. A few entries, searched in order.
     repaired_by: Vec<(u32, u32)>,
@@ -556,6 +559,7 @@ impl PacerInterceptor {
             dropped: 0,
             discarded_frames: 0,
             repair_flows: HashSet::new(),
+            flexfec_flows: HashSet::new(),
             repaired_by: Vec::new(),
             priorities: Vec::new(),
             flows: Vec::new(),
@@ -977,6 +981,15 @@ impl PacerInterceptor {
             return None;
         };
         let ssrc = rtp.header.ssrc;
+        // A FlexFEC retransmission (RFC 8627 section 4.2.2.3): its payload is the source
+        // packet, whose SSRC and sequence number name it.
+        if self.flexfec_flows.contains(&ssrc) {
+            let source = rtp.payload.get(..12)?;
+            return Some((
+                u32::from_be_bytes([source[8], source[9], source[10], source[11]]),
+                u16::from_be_bytes([source[2], source[3]]),
+            ));
+        }
         if self.repair_flows.contains(&ssrc) {
             let osn = rtp.payload.get(..2)?;
             return Some((ssrc, u16::from_be_bytes([osn[0], osn[1]])));
@@ -2038,6 +2051,9 @@ impl Interceptor for PacerInterceptor {
                 self.repaired_by.retain(|(ssrc, _)| *ssrc != repair);
                 self.repaired_by.push((repair, info.ssrc));
             }
+            if info.fec_is_flexfec() {
+                self.flexfec_flows.extend(info.ssrc_fec);
+            }
         }
     }
 
@@ -2050,6 +2066,7 @@ impl Interceptor for PacerInterceptor {
         }
         for ssrc in info.ssrc_rtx.into_iter().chain(info.ssrc_fec) {
             self.repair_flows.remove(&ssrc);
+            self.flexfec_flows.remove(&ssrc);
             self.repaired_by.retain(|(repair, _)| *repair != ssrc);
         }
     }
