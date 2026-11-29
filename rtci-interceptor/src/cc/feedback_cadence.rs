@@ -486,7 +486,7 @@ impl FeedbackCadence {
             CongestionFeedbackCadence::ReceivedMedia => {
                 let share = match self.negotiated.rr {
                     Some(rr) => rr as f64,
-                    None => self.share * self.media_bits_per_second(now),
+                    None => self.share * self.media_bits_per_second(now).min(0.0),
                 };
                 if share <= 0.0 {
                     return self.max_interval;
