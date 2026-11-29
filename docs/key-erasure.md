@@ -233,7 +233,9 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
 **The record overwrite (must-3).** `crypto::set_record_stack_erasure(bool)`, on by default, makes
 each call of the paths above (AWS-LC's AEAD and HMAC, ring's ChaCha20-Poly1305, AES-CCM) run under
 a frame of its own followed by an overwrite of the stack below, as deep as that path was measured
-to dirty (`record_depth` in rtci-crypto/src/secret.rs, optimised: 4 KiB for AWS-LC's AEAD, ring's
+to dirty (`record_depth` in rtci-crypto/src/secret.rs, optimised: 4 KiB for AWS-LC's AEAD and its DTLS 1.3
+record-number mask (added after the AArch64 macOS AWS-LC DTLS measurement still found a record key
+with the AEAD and HMAC covered, run 46287924076), ring's
 ChaCha20-Poly1305 and AES-CCM, 8 KiB for AWS-LC's HMAC; 128 KiB unoptimised; measured optimised
 by the probe, runs 46285590132 / 46285596360, x86-64 Linux / AArch64 macOS: AWS-LC AES-GCM at most
 2,752 / 1,160 bytes, ChaCha20-Poly1305 1,192 / 792, HMAC-SHA1 5,256 / 5,304; the high-water probe `each_record_path_dirties_no_more_stack_than_its_overwrite`

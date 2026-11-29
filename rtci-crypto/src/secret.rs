@@ -225,6 +225,10 @@ pub(crate) mod record_depth {
     /// 46285596360), so 8 KiB.
     #[cfg(feature = "crypto-aws-lc-rs")]
     pub(crate) const AWS_LC_HMAC: usize = optimised(8 * 1024);
+    /// The AWS-LC provider's DTLS 1.3 record-number mask (AES-ECB or a ChaCha20 block of the
+    /// record-number key), once per record.
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    pub(crate) const AWS_LC_HEADER_MASK: usize = optimised(4 * 1024);
     /// The ring provider's ChaCha20-Poly1305 seal and open.
     #[cfg(feature = "crypto-ring")]
     pub(crate) const RING_CHACHA20: usize = optimised(4 * 1024);
@@ -426,6 +430,25 @@ mod record_stack_erasure_tests {
                         &format!("aws-lc-rs HMAC {algorithm:?}"),
                         depth,
                         record_depth::AWS_LC_HMAC,
+                    );
+                }
+                for algorithm in [
+                    crate::HeaderMaskAlgorithm::Aes128,
+                    crate::HeaderMaskAlgorithm::Aes256,
+                    crate::HeaderMaskAlgorithm::ChaCha20,
+                ] {
+                    let mut mask = crate::RTCCryptoProvider::crypto(&provider)
+                        .new_header_mask(algorithm, &[0x61; 32][..algorithm.key_len()])
+                        .expect("a header mask");
+                    let sample = [0x17u8; crate::HEADER_MASK_SAMPLE_LEN];
+                    let depth = depth_of(|| {
+                        std::hint::black_box(mask.mask(&sample).expect("a mask"));
+                    });
+                    assert_within(
+                        &mut short,
+                        &format!("aws-lc-rs header mask {algorithm:?}"),
+                        depth,
+                        record_depth::AWS_LC_HEADER_MASK,
                     );
                 }
                 for algorithm in [

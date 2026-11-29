@@ -324,9 +324,16 @@ impl HeaderMask for AwsLcRsHeaderMask {
         &mut self,
         sample: &[u8; HEADER_MASK_SAMPLE_LEN],
     ) -> Result<[u8; HEADER_MASK_LEN], CryptoError> {
-        self.key
-            .new_mask(sample)
-            .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
+        // The DTLS 1.3 record-number mask, once per record: AES-ECB or a ChaCha20 block keyed
+        // by the record-number key in AWS-LC's own frames, overwritten after the call
+        // (`set_record_stack_erasure`).
+        let key = &self.key;
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HEADER_MASK }, _>(
+            || {
+                key.new_mask(sample)
+                    .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
+            },
+        )
     }
 }
 

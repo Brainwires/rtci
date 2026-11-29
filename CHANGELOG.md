@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RFC7714-13.1-3, still `partial`). Each record call of the paths measured to leave key copies in
   stack frames of code the crate cannot change now runs in a frame of its own with the stack
   below overwritten afterwards: the AWS-LC provider's AEAD (SRTP AES-GCM, DTLS AES-GCM /
-  ChaCha20-Poly1305) and HMAC (SRTP HMAC-SHA1, the DTLS AES-CBC suites' MAC, every HMAC-based
+  ChaCha20-Poly1305), its DTLS 1.3 record-number mask and HMAC (SRTP HMAC-SHA1, the DTLS AES-CBC suites' MAC, every HMAC-based
   derivation), the ring provider's ChaCha20-Poly1305, and AES-CCM with either provider in an
   optimised build too. Cost: an overwrite of the measured depth of that path per record (4 KiB
   optimised, 8 KiB for AWS-LC's HMAC, checked by a high-water probe test; about 50 to 60 ns per
