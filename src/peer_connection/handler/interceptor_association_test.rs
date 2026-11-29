@@ -1000,6 +1000,10 @@ enum Step {
     Nack(u32, &'static [u16]),
     /// The RTCP session reporting the SDES CNAME of `ssrc`.
     Cname(u32, &'static str),
+    /// An RTCP BYE for `ssrc` (RFC 3550 6.6).
+    Bye(u32),
+    /// The RTCP session reporting that `ssrc` timed out (RFC 3550 6.3.5).
+    TimedOut(u32),
     /// Time passes.
     After(Duration),
 }
@@ -1146,6 +1150,16 @@ fn requests_and_retransmissions(
                 }
                 sent.push((*ssrc, asked));
             }
+            Step::Bye(ssrc) => read(
+                &mut handler,
+                now,
+                Packet::Rtcp(vec![Box::new(Goodbye {
+                    sources: vec![*ssrc],
+                    reason: Bytes::new(),
+                })]),
+            ),
+            Step::TimedOut(ssrc) => handler
+                .process_session_event(now, &RtcpSessionEvent::SourceTimedOut { ssrc: *ssrc }),
             Step::After(duration) => now += *duration,
         }
     }
@@ -1469,5 +1483,110 @@ fn requests_of_streams_with_a_declared_retransmission_stream_go_as_written() {
     assert_eq!(
         receive_codings(&after, 1),
         vec![(Some(0xaaaa), Some(0xa0a0))]
+    );
+}
+
+/// A media SSRC no description declares, in [`sim_section`] after `before`: the receive codings
+/// of the video section the handler leaves.
+fn after_new_media_source(before: &[Step]) -> Vec<(Option<u32>, Option<u32>)> {
+    let mut steps = vec![
+        Step::Media(L1, 100),
+        Step::Media(L2, 500),
+        Step::Media(L3, 900),
+    ];
+    steps.extend_from_slice(before);
+    steps.push(Step::Media(0x5104, 7000));
+    let (after, _) = requests_and_retransmissions(sim_section(), &steps);
+    receive_codings(&after, 1)
+}
+
+const UNCHANGED: [(Option<u32>, Option<u32>); 3] =
+    [(Some(L1), None), (Some(L2), None), (Some(L3), None)];
+
+/// RFC 5576 section 5 (RFC5576-5-6): "If only a single source with a given CNAME has collided,
+/// the other RTP session members can infer a correspondence between the source's old and new
+/// SSRC IDs without requiring an updated session description." In a section that declares
+/// several sources (`a=ssrc-group:SIM`), an undeclared media SSRC takes the place of the one
+/// declared source that left: by an RTCP BYE (RFC 3550 8.2 sends one for the old SSRC of a
+/// collision) or by the RTCP session's member timeout (RFC 3550 6.3.5). Its packets are then
+/// that source's, and a later one changes nothing.
+#[test]
+fn a_new_source_takes_the_place_of_the_one_declared_source_that_left() {
+    let replaced = vec![(Some(L1), None), (Some(0x5104), None), (Some(L3), None)];
+    assert_eq!(after_new_media_source(&[Step::Bye(L2)]), replaced, "BYE");
+    assert_eq!(
+        after_new_media_source(&[Step::TimedOut(L2)]),
+        replaced,
+        "timeout"
+    );
+    // Where CNAMEs are known, those of the source that left and the new one agree.
+    assert_eq!(
+        after_new_media_source(&[
+            Step::Cname(L2, "alice"),
+            Step::Bye(L2),
+            Step::Cname(0x5104, "alice"),
+        ]),
+        replaced,
+        "same CNAME"
+    );
+    // "a single source with a given CNAME": of two that left, the one with the new source's.
+    assert_eq!(
+        after_new_media_source(&[
+            Step::Cname(L1, "bob"),
+            Step::Cname(L2, "alice"),
+            Step::Bye(L1),
+            Step::Bye(L2),
+            Step::Cname(0x5104, "alice"),
+        ]),
+        vec![(Some(L1), None), (Some(0x5104), None), (Some(L3), None)],
+        "the one with the given CNAME"
+    );
+}
+
+/// RFC 5576 section 5: "However, if more than one source collides at once, or if sources are
+/// leaving and re-joining, this inference is not possible." Nothing is replaced, and the
+/// packet is dropped: when no declared source left; when two did (with no CNAME telling them
+/// apart); when the one that left came back; when the one that left has another CNAME than
+/// the new source. Each case is the positive one of the test above with one condition
+/// broken, which that test shows replaces.
+#[test]
+fn a_new_source_replaces_nothing_unless_exactly_one_declared_source_left() {
+    // Preconditions: the new source's packet is media of the section, which one BYE, or one
+    // with the same CNAME, would let replace.
+    let replaced = vec![(Some(L1), None), (Some(0x5104), None), (Some(L3), None)];
+    assert_eq!(after_new_media_source(&[Step::Bye(L2)]), replaced);
+    assert_eq!(
+        after_new_media_source(&[
+            Step::Cname(L2, "alice"),
+            Step::Bye(L2),
+            Step::Cname(0x5104, "alice"),
+        ]),
+        replaced
+    );
+
+    assert_eq!(after_new_media_source(&[]), UNCHANGED, "none left");
+    assert_eq!(
+        after_new_media_source(&[Step::Bye(L1), Step::Bye(L2)]),
+        UNCHANGED,
+        "two left"
+    );
+    assert_eq!(
+        after_new_media_source(&[Step::Bye(L1), Step::TimedOut(L2)]),
+        UNCHANGED,
+        "two left, one by timeout"
+    );
+    assert_eq!(
+        after_new_media_source(&[Step::Bye(L2), Step::Media(L2, 501)]),
+        UNCHANGED,
+        "left and came back"
+    );
+    assert_eq!(
+        after_new_media_source(&[
+            Step::Cname(L2, "alice"),
+            Step::Bye(L2),
+            Step::Cname(0x5104, "mallory"),
+        ]),
+        UNCHANGED,
+        "another CNAME"
     );
 }
