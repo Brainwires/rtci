@@ -198,14 +198,6 @@ impl VideoSender {
         capture: Instant,
         picture: &I420<'_>,
     ) -> Result<FrameOutcome, Error> {
-        let size = (picture.width, picture.height);
-        let top = pc
-            .rtp_sender(self.sender)
-            .ok_or(Error::NoReceiver)?
-            .send_resolution(size.0, size.1)
-            .map_err(|e| Error::Engine(e.to_string()))?;
-        self.pipeline
-            .set_top_resolution((top != size).then_some(top));
         let outcome = self.pipeline.send_frame(now, capture, picture)?;
         if let FrameOutcome::Sent(frame) = &outcome {
             let mut s = pc.rtp_sender(self.sender).ok_or(Error::NoReceiver)?;
