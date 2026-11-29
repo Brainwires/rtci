@@ -3794,7 +3794,7 @@ impl Association {
                     None
                 };
                 if let Some((tsn, stream, _)) = renege {
-                    self.renege_held(tsn, stream);
+                    let _ = (tsn, stream); // MUTATION: the drop is skipped
                     self.payload_queue.push(d.clone(), self.peer_last_tsn);
                     stream_handle_data = true;
                     taken_through_closed_window = true;
