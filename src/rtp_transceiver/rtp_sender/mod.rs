@@ -816,10 +816,7 @@ impl RTCRtpSender<'_> {
             .iter()
             .find(|e| e.uri == rtp::extension::ABS_CAPTURE_TIME_URI && !e.encrypted)
             .map(|e| e.id);
-        if let Some(id) = id
-            .and_then(|id| u8::try_from(id).ok())
-            .filter(|_| !shared::time::near_leap_second(capture_ntp))
-        {
+        if let Some(id) = id.and_then(|id| u8::try_from(id).ok()) {
             let element = rtp::extension::abs_capture_time_extension::AbsCaptureTimeExtension {
                 timestamp: capture_ntp,
                 estimated_capture_clock_offset: clock_offset,
