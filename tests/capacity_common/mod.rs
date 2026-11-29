@@ -196,6 +196,16 @@ pub struct Setup {
     /// Per cent of the datagrams the callee sends (its media and all its feedback: the
     /// caller's reverse path) that are lost, drawn from the run's seed. Zero: none.
     pub reverse_loss: u32,
+    /// Whether the peers register redundant audio ([`RED_PT`], after Opus): offered and
+    /// answered, sent only by a rule that asks for it ([`Setup::red_on_loss`]). From the
+    /// environment: `RTC_INSTR_AUDIO_RED=1`, or implied by `RTC_INSTR_RED_ON_LOSS=1`.
+    pub audio_red: bool,
+    /// `SettingEngineBuilder::with_audio_redundancy_on_loss(true)` in both peers (RFC 8854
+    /// sections 7 and 8: a stream that negotiated RED goes in RED while its receiver reports
+    /// 0.5% loss or more), with [`Setup::audio_red`]. From the environment:
+    /// `RTC_INSTR_RED_ON_LOSS=1`. The measurement of audit row RFC8854-7-3: the same cells and
+    /// seeds with and without it (docs/capacity-instrument.md).
+    pub red_on_loss: bool,
     /// Whether the chain probes for bandwidth (`GccInterceptorBuilder::with_bandwidth_probing`
     /// in ParolNet's chain, `DefaultInterceptorOptions::bandwidth_probing` in the default
     /// ones); the chain's own default (on) when `None`.
@@ -279,6 +289,11 @@ pub const PERTURBATIONS: [(&str, Perturbation); 6] = [
     ("draw2", Perturbation::Draws(2)),
 ];
 
+/// Whether the environment variable `name` is `1`.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value == "1")
+}
+
 impl Setup {
     pub fn new(seed: u64, rate_limit: Option<RetransmissionRateLimit>) -> Self {
         Self {
@@ -302,6 +317,8 @@ impl Setup {
             bandwidth_probing: None,
             recovery_probing: false,
             start_order: StartOrder::Together,
+            audio_red: env_flag("RTC_INSTR_AUDIO_RED") || env_flag("RTC_INSTR_RED_ON_LOSS"),
+            red_on_loss: env_flag("RTC_INSTR_RED_ON_LOSS"),
         }
     }
 
@@ -432,6 +449,9 @@ pub const RTX_PT: u8 = 97;
 pub const RED_RTX_PT: u8 =
     rtci::peer_connection::configuration::interceptor_registry::VIDEO_RED_RTX_PAYLOAD_TYPE;
 pub const OPUS_PT: u8 = 111;
+/// Redundant audio (RFC 2198, `a=rtpmap:63 red/48000/2`, `a=fmtp:63 111/111`, after Opus, as
+/// Chromium and WebKit offer it), registered by the peers of a run with [`Setup::audio_red`].
+pub const RED_PT: u8 = 63;
 /// Payload size of an outgoing RTP packet (ParolNet's `RTP_OUTBOUND_MTU`).
 pub const RTP_MTU: usize = 1200;
 pub const VIDEO_FPS: u32 = 30;
@@ -803,6 +823,23 @@ impl Peer {
             },
             RtpCodecKind::Audio,
         )?;
+        if setup.audio_red {
+            media_engine.register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: RTCRtpCodec {
+                        mime_type:
+                            rtci::peer_connection::configuration::media_engine::MIME_TYPE_RED
+                                .to_owned(),
+                        clock_rate: 48_000,
+                        channels: 2,
+                        sdp_fmtp_line: format!("{OPUS_PT}/{OPUS_PT}"),
+                        rtcp_feedback: vec![],
+                    },
+                    payload_type: RED_PT,
+                },
+                RtpCodecKind::Audio,
+            )?;
+        }
         if setup.chain != Chain::ParolNet {
             let mut options = match setup.profile {
                 Some(profile) => DefaultInterceptorOptions::for_profile(profile),
@@ -936,7 +973,9 @@ impl Peer {
         handles: Option<DefaultInterceptorHandles>,
         start: Instant,
     ) -> Result<Self> {
-        let setting_engine = SettingEngineBuilder::new().with_crypto_provider(provider);
+        let setting_engine = SettingEngineBuilder::new()
+            .with_crypto_provider(provider)
+            .with_audio_redundancy_on_loss(setup.red_on_loss);
         let setting_engine = match setup.perturbation {
             Perturbation::NoSoftware => setting_engine.with_ice_software(None),
             Perturbation::Software(text) => setting_engine.with_ice_software(Some(text.to_owned())),
@@ -1343,7 +1382,7 @@ impl World {
                             link.rtx_dropped += u64::from(arrives.is_none());
                         }
                     }
-                    if payload_type == Some(OPUS_PT) {
+                    if payload_type == Some(OPUS_PT) || payload_type == Some(RED_PT) {
                         self.uplinks[i].audio_dropped += u64::from(arrives.is_none());
                     }
                     if stun && arrives.is_none() {

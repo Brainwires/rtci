@@ -546,6 +546,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **The capacity instrument can measure redundant audio turned on by loss** (RFC 8854
+  section 7 / 8, audit row RFC8854-7-3, which stays `partial` until the measurement is read):
+  `RTC_INSTR_AUDIO_RED=1` registers `audio/red` (63, `111/111`, after Opus) in both peers,
+  `RTC_INSTR_RED_ON_LOSS=1` also turns `with_audio_redundancy_on_loss` on; nothing changes
+  without them. New `scripts/dev/instrument-ab.sh`: one job measures one tree under two
+  environments, or two commits under this checkout's instrument, on chosen cells and seeds, and
+  applies the merge-point rule (`scripts/capacity-instrument.py compare`).
 - **Feedback as negotiated: the PLI of rtci-video's receive pipeline and the FIR of
   `send_key_frame_request` are tested on the wire** (`conf/should-7-congestion-and-fec`; audit
   row RFC4585-4.2-9, `partial` -> `tested`; RFC 4585 section 4.2: receivers "SHOULD provide

@@ -162,7 +162,11 @@
 //! - `cargo test --release --test capacity_instrument -- --ignored --nocapture --exact
 //!   measure`: one `IROW` line per run of the cells and seeds the environment names
 //!   (`RTC_INSTR_CELLS`, `RTC_INSTR_SEEDS`, `RTC_INSTR_PHASE`, `RTC_INSTR_THREADS`), for
-//!   `scripts/capacity-instrument.py`.
+//!   `scripts/capacity-instrument.py`. Two settings no cell name carries are switched for every
+//!   cell of a process by the environment: `RTC_INSTR_AUDIO_RED=1` (both peers register
+//!   redundant audio, after Opus, as browsers offer it) and `RTC_INSTR_RED_ON_LOSS=1` (that, and
+//!   `SettingEngineBuilder::with_audio_redundancy_on_loss(true)`): the same cells and seeds
+//!   measured with and without them are compared with `scripts/capacity-instrument.py compare`.
 
 mod capacity_common;
 
