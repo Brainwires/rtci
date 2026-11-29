@@ -218,7 +218,7 @@ impl ProtectionProfile {
 
     /// The master salt length in bytes for this profile.
     pub fn salt_len(&self) -> usize {
-        if self.is_aead() { 12 } else { 14 }
+        if self.is_aead() { 14 } else { 14 }
     }
 
     /// The authentication tag length appended to each SRTP packet, in bytes.
