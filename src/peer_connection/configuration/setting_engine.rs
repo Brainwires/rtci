@@ -3354,8 +3354,9 @@ impl SettingEngineBuilder {
     /// by default (and in the `Rfc`, `Chrome` and `Performance` profiles); on in `StrictRfc`.
     ///
     /// The dropped chunk was reported in a Gap Ack Block, so this is a renege (RFC 9260
-    /// 6.2.1): the sender has to send it again. libwebrtc's dcSCTP (Chromium) never sends
-    /// again a chunk a Gap Ack Block acknowledged, so a reliable channel from Chromium stops
+    /// 6.2.1): the sender has to send it again. libwebrtc's dcSCTP (the SCTP stack of
+    /// Chromium, WebKit and, since Firefox 146, Firefox) never sends again a chunk a Gap Ack
+    /// Block acknowledged, so a reliable channel from any of them stops
     /// for good at the dropped chunk: that is why it is off. Off, the gap filler is taken with
     /// nothing dropped, up to one message beyond the receive buffer. See
     /// `sctp::TransportConfig::with_zero_window_renege`.

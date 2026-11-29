@@ -215,6 +215,61 @@ fn data_tsns(datagram: &Bytes) -> Vec<u32> {
     tsns
 }
 
+/// The SACK chunks in an SCTP packet: their Cumulative TSN Ack and the TSNs their Gap Ack
+/// Blocks report (RFC 9260 3.3.4: after the chunk header, the Cumulative TSN Ack, a_rwnd, the
+/// numbers of Gap Ack Blocks and of Duplicate TSNs, then the blocks as 16-bit offsets).
+fn sacks(datagram: &Bytes) -> Vec<(u32, Vec<u32>)> {
+    let u16_at = |i: usize| u16::from_be_bytes([datagram[i], datagram[i + 1]]);
+    let mut out = vec![];
+    let mut at = 12;
+    while at + 4 <= datagram.len() {
+        let len = usize::from(u16_at(at + 2));
+        if len < 4 || at + len > datagram.len() {
+            break;
+        }
+        if datagram[at] == 3 && len >= 16 {
+            let cum = u32::from_be_bytes([
+                datagram[at + 4],
+                datagram[at + 5],
+                datagram[at + 6],
+                datagram[at + 7],
+            ]);
+            let blocks = usize::from(u16_at(at + 12));
+            let mut tsns = vec![];
+            for b in 0..blocks {
+                let i = at + 16 + 4 * b;
+                if i + 4 > at + len {
+                    break;
+                }
+                for offset in u16_at(i)..=u16_at(i + 2) {
+                    tsns.push(cum.wrapping_add(u32::from(offset)));
+                }
+            }
+            out.push((cum, tsns));
+        }
+        at += len.div_ceil(4) * 4;
+    }
+    out
+}
+
+/// The TSNs that a SACK reported in a Gap Ack Block and a later SACK, its Cumulative TSN Ack
+/// still below them, no longer reports: reneges as the sender sees them on the wire.
+fn reneged_on_the_wire(sacks: &[(u32, Vec<u32>)]) -> Vec<u32> {
+    let mut reneged = vec![];
+    for (i, (_, gaps)) in sacks.iter().enumerate() {
+        for &tsn in gaps {
+            if !reneged.contains(&tsn)
+                && sacks[i + 1..]
+                    .iter()
+                    .any(|(cum, later)| sna32lt(*cum, tsn) && !later.contains(&tsn))
+            {
+                reneged.push(tsn);
+            }
+        }
+    }
+    reneged
+}
+
 /// Two associations of this crate over a link. The sender writes 40 messages of 1000 bytes on
 /// an ordered stream to a receiver with a 4 KiB buffer; the link loses the third DATA chunk
 /// twice (its first transmission and its first retransmission), so the messages after it fill
@@ -222,7 +277,9 @@ fn data_tsns(datagram: &Bytes) -> Vec<u32> {
 ///
 /// With the setting the receiver reneges on the largest TSN it holds, and this crate's sender
 /// (RFC 9260 6.2.1 D iii: a chunk a Gap Ack Block covered that a later SACK leaves out is
-/// outstanding again) sends it again: every message arrives, in order. Without it nothing is
+/// outstanding again) sends it again: every message arrives, in order. The receiver's SACKs
+/// as they cross the link show it: a TSN a Gap Ack Block reported is left out of a later SACK
+/// whose Cumulative TSN Ack is below it (all a sender can see of a renege). Without it nothing is
 /// dropped and every message arrives as well. libwebrtc's dcSCTP never sends such a chunk
 /// again (see `TransportConfig::with_zero_window_renege`): the browser cell for that is in
 /// scripts/test-env/interop/scenarios.spec.mjs.
@@ -240,8 +297,11 @@ fn with_zero_window_renege_this_crates_sender_sends_the_dropped_chunk_again() ->
         let lost = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let (mut first_tsn, mut copies) = (None::<u32>, 0usize);
         let seen = lost.clone();
+        let wire_sacks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded = wire_sacks.clone();
         link.filter = Some(Box::new(move |from_client, datagram| {
             if !from_client {
+                recorded.borrow_mut().extend(sacks(datagram));
                 return false;
             }
             let tsns = data_tsns(datagram);
@@ -282,10 +342,16 @@ fn with_zero_window_renege_this_crates_sender_sends_the_dropped_chunk_again() ->
             .map(|(_, b)| b.clone())
             .collect();
         assert_eq!(got, messages, "in order, each whole");
+        let on_the_wire = reneged_on_the_wire(&wire_sacks.borrow());
         if renege {
             assert!(reneged >= 1, "the receiver reneged");
+            assert!(
+                !on_the_wire.is_empty(),
+                "a later SACK on the wire leaves out the reneged TSN"
+            );
         } else {
             assert_eq!(reneged, 0);
+            assert_eq!(on_the_wire, Vec::<u32>::new(), "no renege on the wire");
         }
     }
     Ok(())

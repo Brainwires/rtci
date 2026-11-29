@@ -1807,11 +1807,14 @@ test("loss recovery with the browser's SSRCs unsignalled: RTX is associated by i
 // By default Rust takes it with nothing dropped (up to one message beyond the buffer). With
 // `?zero_window_renege=1` (`with_sctp_zero_window_renege(true)`, the RFC form) it drops the
 // largest TSN held, which a Gap Ack Block had acknowledged: a renege (6.2.1), and the browser
-// must send that chunk again. usrsctp (Firefox) does (sctp_indata.c: a chunk marked acked
-// that a later SACK leaves out is sent again). libwebrtc's dcSCTP never sends again a chunk a
-// Gap Ack Block acknowledged (net/dcsctp/tx/outstanding_data.cc: `NackItem` returns for
-// `is_acked()`, `NackAll` skips them), so the channel stops at the dropped chunk: observed,
-// that is the cell's na-browser, the evidence that keeps the RFC form out of the default.
+// must send that chunk again. libwebrtc's dcSCTP never sends again a chunk a Gap Ack Block
+// acknowledged (net/dcsctp/tx/outstanding_data.cc: `NackItem` returns for `is_acked()`,
+// `NackAll` skips them), so the channel stops at the dropped chunk. dcSCTP is the SCTP stack
+// of all three browsers here: Chromium, WebKit (libwebrtc), and Firefox, which turned it on
+// in Firefox 146 (Mozilla bug 1997590, `media.peerconnection.sctp.use_dcsctp` true) and
+// removed usrsctp in bug 2072337 (the image's Firefox is 157, Playwright 1.64.1). Observed,
+// that is the cell's na-browser, the evidence that keeps the RFC form out of the default; a
+// browser that sends the chunk again makes the cell a pass.
 const ZERO_WINDOW_COUNT = 200;
 
 async function zeroWindowGapFill(page, query) {
@@ -1864,10 +1867,11 @@ test("SCTP: a gap filled through a closed receive window, with_sctp_zero_window_
   const r = await zeroWindowGapFill(page, "&zero_window_renege=1");
   expectGapFillScenario(r);
   expect(r.sctpStats?.reneged, `precondition: Rust reneged on the largest TSN held: ${JSON.stringify(r)}`).toBeGreaterThan(0);
-  const libwebrtc = /^(chromium|webkit)/.test(test.info().project.name);
+  // dcSCTP in every browser of the matrix (Firefox since 146).
+  const dcsctp = /^(chromium|webkit|firefox)/.test(test.info().project.name);
   naBrowser(
-    libwebrtc && r.received < r.count,
-    "libwebrtc's dcSCTP never sends again a chunk a Gap Ack Block acknowledged, so a reliable channel stops at the chunk the receiver reneged on (RFC 9260 6.2.1)",
+    dcsctp && r.received < r.count,
+    "the browser's SCTP stack (dcSCTP: libwebrtc's, Firefox's since 146, Mozilla bug 1997590) never sends again a chunk a Gap Ack Block acknowledged, so a reliable channel stops at the chunk the receiver reneged on (RFC 9260 6.2.1)",
     `observed: Rust reneged on ${r.sctpStats?.reneged} TSN; ${r.received} of ${r.count} messages delivered after ${r.seconds} s, ` +
       `the browser's bufferedAmount ${r.bufferedAmount}; net/dcsctp/tx/outstanding_data.cc @ a222406d (NackItem, NackAll)`,
   );

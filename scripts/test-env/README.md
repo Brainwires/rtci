@@ -116,7 +116,8 @@ variables the tests read.
   unordered, unreliable, negotiated, 64 KiB and 256 KiB messages, both sides' max-message-size),
   a gap filled through a closed SCTP receive window (both forms of RFC 9260 6.2: taken with
   nothing dropped, the default, and with the largest TSN held reneged on,
-  `with_sctp_zero_window_renege(true)`, n/a on libwebrtc by observation), renegotiation from
+  `with_sctp_zero_window_renege(true)`, n/a by observation on every browser here, all of them
+  dcSCTP), renegotiation from
   either side, ICE restart, DTLS / SRTP state, media reflected per codec (VP8,
   VP9, H.264, H.265, AV1, Opus), the GStreamer fixtures sent from Rust and decoded by the browser
   (multi-slice H.264 and multi-packet Ogg included), three-layer simulcast (RIDs) with and

@@ -192,11 +192,12 @@ impl TransportConfig {
     ///
     /// The chunk dropped was reported in a Gap Ack Block, so dropping it is a renege (RFC
     /// 9260 6.2.1 D iii): it is no longer reported (6.2: "MUST NOT include" it), and the
-    /// sender has to send it again. libwebrtc's dcSCTP sender (Chromium) never sends again a
-    /// chunk a Gap Ack Block acknowledged (net/dcsctp/tx/outstanding_data.cc @ a222406d,
-    /// `NackItem` returns for an acknowledged item and `NackAll` skips them), so a reliable
-    /// channel from Chromium stops for good at the dropped chunk; usrsctp (Firefox) and this
-    /// crate send it again. A chunk is dropped only when its message is still held for
+    /// sender has to send it again. libwebrtc's dcSCTP sender never sends again a chunk a Gap
+    /// Ack Block acknowledged (net/dcsctp/tx/outstanding_data.cc @ a222406d, `NackItem` returns
+    /// for an acknowledged item and `NackAll` skips them), so a reliable channel from a
+    /// browser stops for good at the dropped chunk: dcSCTP is the SCTP stack of Chromium, of
+    /// WebKit's libwebrtc and, since Firefox 146 (Mozilla bug 1997590), of Firefox. This crate
+    /// sends it again. A chunk is dropped only when its message is still held for
     /// reordering: not readable whole, and not in partial delivery (RFC 9260 6.9). When no
     /// held chunk is such, the gap filler is taken as without the setting.
     pub fn with_zero_window_renege(mut self, value: bool) -> Self {

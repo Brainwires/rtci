@@ -22,9 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the next SACK's Gap Ack Blocks (6.2, "MUST NOT include"), and the peer sends it again.
   Off (unchanged), the gap filler is taken with nothing dropped, up to one message beyond the
   receive buffer. Not the default because the drop is a renege of a gap-acknowledged chunk
-  (6.2.1), and libwebrtc's dcSCTP sender (Chromium) never sends such a chunk again
-  (net/dcsctp/tx/outstanding_data.cc @ a222406d): a reliable channel from Chromium would stop
-  for good at it. New `sctp::AssociationStats::get_num_reneged` / `inc_reneged` count the chunks
+  (6.2.1), and dcSCTP, the SCTP stack of Chromium, WebKit and (since Firefox 146) Firefox,
+  never sends such a chunk again (net/dcsctp/tx/outstanding_data.cc @ a222406d): a reliable
+  channel from a browser would stop for good at it. New `sctp::AssociationStats::get_num_reneged` / `inc_reneged` count the chunks
   a receiver reneged on. Additive (SemVer minor): a private field of `TransportConfig` and of
   `AssociationStats`.
 
@@ -36,8 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chunk twice at the wire (`examples/interop-peer` `?sctp_receive_buffer=`,
   `?drop_inbound_data=`, `?zero_window_renege=1`, scenario `"echo": false`; the report's new
   `sctpStats` and `inboundDropped`). The default form must deliver all 200 with nothing reneged;
-  the RFC form must renege and deliver all 200, and is n/a on libwebrtc when the channel is seen
-  to stop at the reneged chunk.
+  the RFC form must renege and deliver all 200, and is n/a when the channel is seen to stop at
+  the reneged chunk. Every browser of the matrix is dcSCTP (Firefox since 146, Mozilla bug
+  1997590), and each stops there.
 
 ## [0.3.0] - 2026-11-29
 
