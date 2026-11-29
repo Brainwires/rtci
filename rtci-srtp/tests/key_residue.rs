@@ -25,15 +25,20 @@
 //! either provider; with the ring provider nothing in them after any step, in any build. What the dead frames hold after each step is printed either way (`STAGE`, `FORM`,
 //! `SUMMARY`, `INVENTORY` lines; `scripts/key-residue-report.sh` collects them).
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod key_material;
 #[cfg(unix)]
+mod owned_stack;
+/// Windows: a thread with a stack reservation whose filled area the work runs in.
+#[cfg(windows)]
+#[path = "owned_stack_windows/mod.rs"]
 mod owned_stack;
 #[cfg(target_os = "linux")]
 mod process_scan;
 
-/// Unix only: a thread on a stack of the test's own needs `pthread_attr_setstack`.
-#[cfg(unix)]
+/// Unix (a thread on a stack of the test's own, `pthread_attr_setstack`) and Windows (a thread
+/// whose stack area the test fills and reads while it is parked: `owned_stack_windows`).
+#[cfg(any(unix, windows))]
 mod residue_tests {
     use std::ops::Range;
     use std::sync::{Arc, Mutex};

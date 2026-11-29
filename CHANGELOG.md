@@ -459,6 +459,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **Key residue measured on Windows and on the providers' portable code paths; RFC 7714 13.1
+  split by who holds the memory** (`conf/must-4-key-erasure-scope`). The stack measurements of
+  `rtci-srtp` and `rtci-dtls` run on Windows (`owned_stack_windows`: a thread's reserved stack
+  whose area the test fills and reads while the thread is parked) and, in the new CI job
+  `key_residue_portable`, under qemu-user CPUs without AES / CLMUL / SHA (`Nehalem`) and without
+  SSSE3 / AVX (`qemu64`), with the depth probe and the heap tests; `rtci-crypto/tests/portable_paths.rs`
+  checks the emulated CPU first. Audit: RFC7714-13.1-3 (memory the engine owns and the stack of
+  its calls) `partial` -> `tested`; new RFC7714-13.1-3r (registers, signal frames, a provider's
+  own C allocations) `partial`, class E. No code change.
 - **Feedback edge tests and wraparound soaks** (`conf/wrap-1-feedback-edges-and-wrap-soaks`,
   test audit packages 9 and 12). TWCC builder and codec: the longest and shortest runs, one- to
   two-bit vector splits, 250 us aliasing, the delta limits, messages across the sequence wrap,

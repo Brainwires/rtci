@@ -213,16 +213,25 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
   stack (seen once during this work: one AES-GCM round key of the ring provider, when a
   thread-local was first used in a thread right after a packet). The engine's packet path uses
   no thread-local and installs no signal handler; it cannot speak for the application's.
-- **Windows; architectures other than x86-64 and AArch64** (must-3: no Windows stack measurement was
-  built: Windows is not the only gap left, since processors without the AES and SHA instructions
-  run portable code that nothing measures either; and a sound harness needs a stack the test owns
-  and reads while the thread waits, which on Windows means a fiber or a thread on a stack mapped
-  by the test, with the guard page and stack probes of the platform's own threads to get right,
-  not something to build without running it). The code is the same and the heap
-  searches run on Windows, but the stack measurement needs a thread on a stack of the test's
-  own (`pthread_attr_setstack`) and has run on x86-64 Linux and AArch64 macOS only. On
-  processors without the AES and SHA instructions the portable routines of `aes`, `sha1` and
-  ring run instead, which nothing here has measured.
+- **Windows and the portable code paths: measured since must-4.** Windows x86-64 runs both stack
+  measurements (`key_residue` CI job, unoptimised and optimised): the worker is a
+  `std::thread` with a 4 MiB stack reservation that first enters a frame holding a 1 MiB array
+  filled with the marker (the stack probes commit every page of it), then runs the work from the
+  same depth through the moat, and parks while the test thread reads the filled area below the
+  floor (`rtci-srtp/tests/owned_stack_windows`; no Windows API, the same one read of a parked
+  thread's dead frames as the Unix form). The providers' portable paths run in the CI job
+  `key_residue_portable` under qemu-user: `-cpu Nehalem` (no AES-NI, CLMUL, SHA, AVX) and `-cpu
+  qemu64` (no SSSE3 either: the generic C and Rust code), both providers, the stack and heap
+  measurements and the depth probe; `rtci-crypto/tests/portable_paths.rs` fails first if the
+  emulated CPU still reports an instruction it should lack. Emulation is the only way for ring
+  0.17.14 (`crypto/cpu_intel.c` reads CPUID and no environment variable); AWS-LC also honours
+  `OPENSSL_ia32cap` (x86-64) and `OPENSSL_armcap` (Apple AArch64), and RustCrypto's `aes` and
+  `sha1` take `--cfg aes_force_soft` / `--cfg sha1_backend="soft"`, but under the emulated CPU
+  all three choose their portable paths from CPUID alone. Not measured: AArch64 without the
+  crypto extensions (ring reads the CPU from the system there; AWS-LC's `OPENSSL_armcap` is
+  read, but no API reports the capabilities it ends up with, so a masked run could not show it
+  took effect).
+
 - **Deeper than the overwrite.** `on_erased_stack` overwrites 32 KiB below its frame in an
   optimised build and 128 KiB in an unoptimised one (the depth follows `debug_assertions`: a
   build profile with opt-level 0 and `debug-assertions = false` gets 32 KiB, which rustc 1.99.1
@@ -495,3 +504,15 @@ part of the residue in one environment and none in another:
 `State::marshal_binary` returns the session's master secret in the clear inside its bytes, and
 `unmarshal_binary` reads it from bytes the caller holds: protecting and erasing those bytes is
 the application's responsibility. The format is unchanged.
+
+## The audit row, split by who holds the memory (must-4)
+
+RFC 7714 section 13.1: "The secret master key and all keys derived from it MUST be kept secret.
+All keys MUST be properly erased when no longer needed." The audit judges that sentence in two
+rows. RFC7714-13.1-3, `tested`: every copy in memory the engine owns (every block of the Rust
+allocator, whoever allocated it) and every copy its calls, provider calls included, leave in the
+dead frames of the calling thread's stack, on every platform and provider path measured above.
+RFC7714-13.1-3r, `partial` (class E, never testable from the engine): CPU registers, signal
+frames, and a provider's own allocations outside the Rust allocator. It is not `n/a`: the clause
+binds the implementation, the default provider is the engine's own default feature (not the
+application's choice), and registers and signal frames belong to the process the engine runs in.

@@ -35,8 +35,8 @@
 //! found" cannot come from a wrong computation.
 //!
 //! What it does not see: registers, signal frames, the heap (the quarantine tests of
-//! `tests/dtls_secret_erasure.rs` are the heap side), and Windows (unix only: the owned stack
-//! needs `pthread_attr_setstack`). The recording wrapper adds one frame per provider call; it
+//! `tests/dtls_secret_erasure.rs` are the heap side). On Windows the worker's stack is a
+//! reservation whose area the test fills first (`owned_stack_windows`). The recording wrapper adds one frame per provider call; it
 //! handles keys only through references and writes them only inverted.
 //!
 //! What is asserted is in each test's documentation; what the dead frames hold after each step
@@ -46,11 +46,18 @@
 #[cfg(unix)]
 #[path = "../../rtci-srtp/tests/owned_stack/mod.rs"]
 mod owned_stack;
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "../../rtci-srtp/tests/owned_stack_windows/mod.rs"]
+mod owned_stack;
+#[cfg(any(unix, windows))]
 mod residue_forms;
 
-/// Unix only: a thread on a stack of the test's own needs `pthread_attr_setstack`.
-#[cfg(all(unix, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
+/// Unix (`pthread_attr_setstack`) and Windows (`owned_stack_windows`: a thread whose stack area
+/// the test fills and reads while it is parked).
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+))]
 mod residue_tests {
     use std::net::SocketAddr;
     use std::ops::Range;

@@ -429,6 +429,10 @@ jobs:
         include:
           - { os: 'macos-latest', toolchain: 'stable', profile: 'unoptimised' }
           - { os: 'macos-latest', toolchain: 'stable', profile: 'optimised' }
+          # Windows: the stack is a thread's reservation whose area the test fills and reads
+          # while the thread is parked (rtci-srtp/tests/owned_stack_windows; must-4).
+          - { os: 'windows-latest', toolchain: 'stable', profile: 'unoptimised' }
+          - { os: 'windows-latest', toolchain: 'stable', profile: 'optimised' }
     runs-on: ${{ matrix.os }}
     env:
       CARGO_INCREMENTAL: 0
@@ -436,6 +440,9 @@ jobs:
       # that support it. With stable, as in every other job.
       CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: ${{ matrix.toolchain == 'rust-version' && 'fallback' || 'allow' }}
       RELEASE: ${{ matrix.profile == 'optimised' && '--release' || '' }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: The toolchain to measure with
@@ -469,6 +476,51 @@ jobs:
         run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
       - name: HMAC-SHA1 computed in the keyed object (RFC 2202, object reuse)
         run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --test hmac_sha1_vectors --verbose
+
+  # The same measurements on the providers' PORTABLE code paths: an emulated x86-64 CPU without
+  # the AES, carry-less multiply and SHA instructions (qemu-user, `-cpu Nehalem`), and one
+  # without SSSE3 and AVX either (`-cpu qemu64`, the generic C and Rust code). Every provider
+  # picks its path from CPUID (ring 0.17 reads no environment variable, so emulation is the only
+  # way to move it); `rtci-crypto/tests/portable_paths.rs` checks first that the emulated CPU
+  # really lacks them. Optimised build only (emulation is slow). The probe prints each path's
+  # stack depth there (`RECORD DEPTH`) and fails when one digs deeper than its overwrite.
+  key_residue_portable:
+    timeout-minutes: 120
+    name: Key residue on portable code paths (qemu ${{ matrix.cpu }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cpu: 'Nehalem', missing: 'aes,pclmulqdq,sha,avx,vaes,vpclmulqdq' }
+          - { cpu: 'qemu64', missing: 'aes,pclmulqdq,sha,avx,ssse3,vaes,vpclmulqdq' }
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: qemu-x86_64 -cpu ${{ matrix.cpu }}
+      RTCI_EXPECT_PORTABLE_CRYPTO: ${{ matrix.missing }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: portable
+      - name: qemu-user
+        run: sudo apt-get update && sudo apt-get install -y qemu-user && qemu-x86_64 --version
+      - name: The emulated CPU lacks the instructions
+        run: cargo test --release --package rtci-crypto --features crypto-aws-lc-rs --test portable_paths -- --nocapture
+      - name: Each record path dirties no more stack than its overwrite (portable paths)
+        run: cargo test --release --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
+      - name: No SRTP key is left in a dead stack frame (portable paths)
+        run: cargo test --release --package rtci-srtp --features crypto-aws-lc-rs --test key_residue -- --nocapture
+      - name: No DTLS key is left in a dead stack frame (portable paths)
+        run: cargo test --release --package rtci-dtls --features crypto-aws-lc-rs --test key_residue -- --nocapture
+      - name: No key is left in freed memory (portable paths)
+        run: |
+          cargo test --release --package rtci-srtp --features crypto-aws-lc-rs --test key_erasure --test key_schedule_erasure
+          cargo test --release --package rtci-sframe --features crypto-aws-lc-rs --test key_erasure
+          cargo test --release --package rtci --test dtls_secret_erasure --test dtls_srtp_keying_material_erasure
 
   crypto_backend_baseline:
     timeout-minutes: 45
