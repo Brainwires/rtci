@@ -802,7 +802,9 @@ Receive: `rtci_video::engine::VideoReceiver::new(&mut pc, receiver_id, config)`;
 `RTCMessage::RtpPacket(track, packet)` of its track `handle_rtp(now, &packet)`; `poll(&mut pc,
 now)` writes due PLI, returns `DecodeRequest`s; `on_decoded(&mut pc, now, outcome)` reports
 the decoded size (`report_received_frame`) and statistics; `poll_timeout()` for the next
-deadline; `update_stats(&mut pc)` for `update_decoder_stats`. The receiver's RTT comes from the
+deadline; `update_stats(&mut pc)` for `update_decoder_stats`; `video_orientation(ssrc,
+rtp_timestamp)` gives a released picture's Coordination of Video Orientation element (RFC 7742
+section 4), which the renderer turns the picture by. The receiver's RTT comes from the
 engine's statistics (remote-inbound / candidate pair RTT) for the jitter estimator's NACK term.
 
 Send (phase 3): `VideoSender` takes frames, follows `target_bitrates()` and
@@ -1076,7 +1078,10 @@ a hosted ubuntu runner: `cargo test -p rtci` 251 binaries, 2344 passed, 0 failed
 **Built** (`rtci-video/src/send.rs`, `engine_send.rs`): `SendPipeline` (picture in, RTP packets
 out) and `engine::VideoSender` (the glue to an `RTCRtpSender`: its SSRC, the negotiated
 codec's payload type and payloader, `target_bitrates()`, `OnKeyFrameRequest`,
-`OnPacerDiscard`, the nominated pair's round trip, `update_encoder_stats`). The encoder runs
+`OnPacerDiscard`, the nominated pair's round trip, `update_encoder_stats`, and the peer's
+`a=imageattr` through `RTCRtpSender::send_resolution`: RFC 7742 section 6, the highest
+resolution step is the size the peer permits, `SendPipeline::set_top_resolution`, and a picture
+no set permits is not sent). The encoder runs
 synchronously inside `send_frame`; the pipeline is `Send`, so an application that wants it off
 its network thread runs the whole pipeline on a worker (the single-slot mailbox of 5.4 is the
 application's: it decides which picture to hand in). `VideoEncoder` gained `set_rates(bitrate,

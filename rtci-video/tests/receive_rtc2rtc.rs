@@ -44,10 +44,13 @@ use rtci::peer_connection::transport::{
 };
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
+use rtci::rtp::extension::video_orientation_extension::{
+    CameraDirection, VideoOrientationExtension, VideoRotation,
+};
 use rtci::rtp::packetizer::Packetizer;
 use rtci::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
-    RTCRtpEncodingParameters, RTCRtpRtxParameters, RtpCodecKind,
+    RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RTCRtpRtxParameters, RtpCodecKind,
 };
 use rtci::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId};
 use rtci::sansio::Protocol;
@@ -465,6 +468,10 @@ struct Sender {
     force_key: bool,
     sent: HashMap<u32, Bytes>,
     plis: u32,
+    /// When set, each picture's last packet carries a Coordination of Video Orientation
+    /// element (`write_rtp_with_video_orientation`), and the element of each picture is kept
+    /// here by RTP timestamp.
+    orientations: Option<HashMap<u32, VideoOrientationExtension>>,
     /// The real VP8 encoder and the synthetic source (feature `vp8`), instead of the
     /// rate-following fake frames; and each source picture by RTP timestamp.
     #[cfg(feature = "vp8")]
@@ -496,6 +503,12 @@ struct Receiver {
     last_number: Option<u32>,
     reasons: Vec<(Duration, KeyFrameReason)>,
     first_render: Option<Instant>,
+    /// For each picture decoded: the orientation `VideoReceiver::video_orientation` gave and
+    /// the one sent (`Sender::orientations`), when the sender sent orientations.
+    orientations: Vec<(
+        Option<VideoOrientationExtension>,
+        Option<VideoOrientationExtension>,
+    )>,
 }
 
 /// Whether the sender's congestion controller probes for bandwidth.
@@ -547,6 +560,15 @@ fn build_pc(
             payload_type: RTX_PT,
         },
         RtpCodecKind::Video,
+    )?;
+    // Coordination of Video Orientation (RFC 7742 section 4): negotiated on every call of the
+    // file; only `Sender::orientations` puts the element on the wire.
+    media_engine.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: rtci::rtp::extension::VIDEO_ORIENTATION_URI.to_owned(),
+        },
+        RtpCodecKind::Video,
+        None,
     )?;
     let mut registry = configure_nack(Registry::new(), &mut media_engine);
     if let Some(interval) = nack_interval {
@@ -710,6 +732,7 @@ impl Call {
                 force_key: true,
                 sent: HashMap::new(),
                 plis: 0,
+                orientations: None,
                 #[cfg(feature = "vp8")]
                 real: None,
                 #[cfg(feature = "vp8")]
@@ -733,6 +756,7 @@ impl Call {
                 last_number: None,
                 reasons: Vec::new(),
                 first_render: None,
+                orientations: Vec::new(),
             },
             link,
             impaired: false,
@@ -850,15 +874,44 @@ impl Call {
                 .as_mut()
                 .expect("set")
                 .packetize(now, &data, 90_000 / FPS)?;
+        // The picture's orientation, from its RTP timestamp: every rotation in turn, the camera
+        // and the flip changing as well.
+        let orientation = packets.first().map(|p| {
+            let n = p.header.timestamp / (90_000 / FPS);
+            VideoOrientationExtension {
+                direction: if n % 8 < 4 {
+                    CameraDirection::Front
+                } else {
+                    CameraDirection::Back
+                },
+                flip: n.is_multiple_of(3),
+                rotation: [
+                    VideoRotation::Degree0,
+                    VideoRotation::Degree90,
+                    VideoRotation::Degree180,
+                    VideoRotation::Degree270,
+                ][(n % 4) as usize],
+            }
+        });
         if let Some(p) = packets.first() {
             self.sender.sent.insert(p.header.timestamp, data.clone());
+            if let (Some(sent), Some(orientation)) = (&mut self.sender.orientations, orientation) {
+                sent.insert(p.header.timestamp, orientation);
+            }
             #[cfg(feature = "vp8")]
             if let Some(picture) = source_picture {
                 self.sender.sources.insert(p.header.timestamp, picture);
             }
         }
-        for p in packets {
-            s.write_rtp(now, p)?;
+        let count = packets.len();
+        for (i, p) in packets.into_iter().enumerate() {
+            match orientation {
+                // TS 26.114 7.4.5: in the picture's last packet.
+                Some(o) if i + 1 == count && self.sender.orientations.is_some() => {
+                    s.write_rtp_with_video_orientation(now, p, o)?
+                }
+                _ => s.write_rtp(now, p)?,
+            }
         }
         Ok(())
     }
@@ -1005,6 +1058,11 @@ impl Call {
             r.reasons.push((elapsed, reason));
         }
         while let Some((ssrc, request)) = v.poll_frame(now) {
+            if let Some(sent) = &self.sender.orientations {
+                let ts = request.frame.frame.rtp_timestamp;
+                r.orientations
+                    .push((v.video_orientation(ssrc, ts), sent.get(&ts).copied()));
+            }
             let sent = self.sender.sent.get(&request.frame.frame.rtp_timestamp);
             if sent != Some(request.frame.data()) {
                 r.corrupt += 1;
@@ -1349,5 +1407,48 @@ fn a_call_with_the_real_vp8_codecs_decodes_every_released_picture() -> Result<()
     assert!(s.frames_decoded > 550, "decoded {}", s.frames_decoded);
     assert!(worst > 28.0, "worst picture {worst:.2} dB");
     assert_no_wait_beyond_repair(&s);
+    Ok(())
+}
+
+/// RFC 7742 section 4: "All implementations SHOULD support interpretation of the R0 and R1
+/// bits and MAY support the other CVO bits". The sender puts a Coordination of Video
+/// Orientation element on each picture's last packet (every rotation in turn, the camera and
+/// the flip changing too); for every picture the pipeline releases, the receiver gives the
+/// orientation that picture was sent with (`VideoReceiver::video_orientation`), as a typed
+/// value the renderer turns the picture by.
+#[test]
+fn every_picture_comes_with_the_orientation_it_was_sent_with() -> Result<()> {
+    let mut call = Call::new(Link::lossy(0.0, 0), 21, Some(500_000))?;
+    call.sender.orientations = Some(HashMap::new());
+    call.run_for(Duration::from_secs(5))?;
+    let checked = &call.receiver.orientations;
+    let sent = call.sender.orientations.as_ref().map_or(0, HashMap::len);
+    println!(
+        "MEASURE orientation: {sent} pictures sent with one, {} released",
+        checked.len()
+    );
+    assert!(checked.len() > 120, "{} pictures released", checked.len());
+    assert!(
+        checked.iter().all(|(_, sent)| sent.is_some()),
+        "the precondition: every picture released was sent with an orientation"
+    );
+    let rotations: std::collections::HashSet<u8> = checked
+        .iter()
+        .filter_map(|(_, sent)| sent.map(|o| o.rotation as u8))
+        .collect();
+    assert_eq!(
+        rotations.len(),
+        4,
+        "the precondition: all four rotations were sent"
+    );
+    let wrong: Vec<_> = checked.iter().filter(|(read, sent)| read != sent).collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {}: {:?}",
+        wrong.len(),
+        checked.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+    assert_eq!(call.receiver.corrupt, 0, "every picture decoded as sent");
     Ok(())
 }

@@ -505,3 +505,37 @@ fn a_lower_frame_rate_step_encodes_two_pictures_of_three_and_tells_the_encoder()
     assert_eq!(sent, 20, "20 fps from a 30 fps source");
     assert_eq!(b.last_rate(), (100_000, 20.0));
 }
+
+/// RFC 7742 section 6 ("Senders SHOULD interpret and honor this attribute by limiting the
+/// encoded resolution to the indicated maximum size"): a top resolution (what the peer's
+/// `a=imageattr` permits, `RTCRtpSender::send_resolution`) replaces the pictures' own size:
+/// 640x360 pictures are scaled to 320x180 and encoded at that size by an encoder made for
+/// it; the degradation steps start from it; without it the pictures go at their own size.
+#[test]
+fn a_top_resolution_limits_what_is_encoded() {
+    let mut b = Bench::new(SendConfig::default(), 640, 360);
+    b.target(2_000_000.0);
+    let own = b.sent();
+    assert_eq!((own.width, own.height), (640, 360), "the precondition");
+    b.pipeline.set_top_resolution(Some((320, 180)));
+    let limited = b.sent();
+    assert_eq!((limited.width, limited.height), (320, 180));
+    assert_eq!(b.pipeline.current_format(), Some((320, 180, 30.0)));
+    {
+        let log = b.log.lock().expect("log");
+        assert_eq!(log.created.last().map(|c| (c.0, c.1)), Some((320, 180)));
+        assert_eq!(log.encoded.last().map(|e| (e.0, e.1)), Some((320, 180)));
+    }
+    // The degradation steps start from the top: 480x270 needs 150 kbit/s, so 100 kbit/s
+    // takes a smaller step (balanced: resolution first).
+    b.pipeline.set_top_resolution(Some((480, 270)));
+    let middle = b.sent();
+    assert_eq!((middle.width, middle.height), (480, 270));
+    b.target(100_000.0);
+    let (w, h, _) = b.pipeline.current_format().expect("a step");
+    assert!(w < 480 && h < 270, "{w}x{h}");
+    b.target(2_000_000.0);
+    b.pipeline.set_top_resolution(None);
+    let own = b.sent();
+    assert_eq!((own.width, own.height), (640, 360));
+}
