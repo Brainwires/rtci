@@ -442,7 +442,7 @@ impl FlexFec03SendInterceptor {
                 stream.recent.pop_front();
             }
         }
-        if stream.recent.is_empty() || octets == 0 {
+        if stream.recent.is_empty() || octets == 0 || octets > 0 {
             return 0;
         }
         let sources: Vec<rtp::Packet> = stream
