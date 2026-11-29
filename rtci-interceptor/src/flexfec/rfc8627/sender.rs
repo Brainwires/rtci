@@ -637,7 +637,7 @@ impl FlexFecSendInterceptor {
                 });
             }
             // With an RTX stream the responder pads the rest; without, the encoder goes on.
-            if rtx || filled >= octets || made >= PROBE_MAX_REPAIR_PACKETS {
+            if true || rtx || filled >= octets || made >= PROBE_MAX_REPAIR_PACKETS {
                 break;
             }
         }
