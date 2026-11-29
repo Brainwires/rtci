@@ -168,6 +168,11 @@ pub(crate) struct InterceptorHandlerContext {
     /// nothing else associates (RFC 4588 section 5.3,
     /// [`InterceptorHandler::awaiting_rtx_association`]). Bounded by [`MAX_RTX_REQUESTS`].
     rtx_requests: HashMap<SSRC, HashMap<u16, Instant>>,
+    /// The declared remote sources that left (RTCP BYE, RFC 3550 6.6; or the RTCP session's
+    /// member timeout, RFC 3550 6.3.5) and have not been heard since, for RFC 5576 section
+    /// 5's inference ([`InterceptorHandler::replace_departed_source`]). Bounded by
+    /// `MAX_REMOTE_CNAMES`.
+    departed_declared: HashSet<SSRC>,
 }
 
 impl InterceptorHandlerContext {
@@ -236,6 +241,7 @@ impl Default for InterceptorHandlerContext {
             departed_sources: Default::default(),
             reporting_ssrc: None,
             rtx_requests: Default::default(),
+            departed_declared: Default::default(),
         }
     }
 }
@@ -360,6 +366,9 @@ impl<'a> InterceptorHandler<'a> {
         // A source heard again has not left.
         if !self.ctx.departed_sources.is_empty() {
             self.ctx.departed_sources.remove(&rtp_header.ssrc);
+        }
+        if !self.ctx.departed_declared.is_empty() {
+            self.ctx.departed_declared.remove(&rtp_header.ssrc);
         }
         self.bind_remote_stream_of(now, rtp_header, first_payload_bytes);
         // RFC 3264 section 5.1: a stream that arrives while this endpoint's offer is pending
@@ -861,6 +870,25 @@ impl<'a> InterceptorHandler<'a> {
     fn source_left(&mut self, now: Instant, source: SSRC, timed_out: bool) {
         // RFC 4588 section 5.3: no more requests for it, so none outstanding.
         self.ctx.rtx_requests.remove(&source);
+        // RFC 5576 section 5: a declared source that left, by a BYE or the member timeout
+        // (`timed_out`, whatever the track does about it).
+        if self
+            .rtp_transceivers
+            .iter()
+            .any(|transceiver| receiver_declares_ssrc(transceiver, source))
+        {
+            if self.ctx.departed_declared.len() >= MAX_REMOTE_CNAMES {
+                let transceivers = &*self.rtp_transceivers;
+                self.ctx.departed_declared.retain(|departed| {
+                    transceivers
+                        .iter()
+                        .any(|transceiver| receiver_declares_ssrc(transceiver, *departed))
+                });
+            }
+            if self.ctx.departed_declared.len() < MAX_REMOTE_CNAMES {
+                self.ctx.departed_declared.insert(source);
+            }
+        }
         // The source left, whether it was a stream of its own or a contributor to a mixer's
         // (a CSRC): no receiver lists it any more.
         for transceiver in self.rtp_transceivers.iter_mut() {
@@ -1380,6 +1408,11 @@ impl<'a> InterceptorHandler<'a> {
                     && !is_repair_mime_type(&codec.rtp_codec.mime_type)
             });
             if !(single && media) {
+                // A section that declares several sources: the new SSRC takes the place of the
+                // one that left, when exactly one did (RFC 5576 section 5).
+                if media && codings.len() > 1 {
+                    return self.replace_departed_source(index, ssrc, payload_type);
+                }
                 // it is rid-based (or already bound), let's use the rid path
                 return false;
             }
@@ -1477,6 +1510,154 @@ impl<'a> InterceptorHandler<'a> {
         if !takeover {
             self.emit_on_open(now, index, track_id, stream_id, ssrc, None);
         }
+        true
+    }
+
+    /// RFC 5576 section 5: "If only a single source with a given CNAME has collided, the other
+    /// RTP session members can infer a correspondence between the source's old and new SSRC
+    /// IDs without requiring an updated session description. However, if more than one source
+    /// collides at once, or if sources are leaving and re-joining, this inference is not
+    /// possible." A media packet from an SSRC no description declares, in transceiver
+    /// `index`'s section whose receiver has several declared sources (an
+    /// `a=ssrc-group:SIM`), takes the place of the declared source that left (an RTCP BYE,
+    /// which RFC 3550 section 8.2 sends for the old SSRC of a collision, or the RTCP
+    /// session's member timeout, RFC 3550 section 6.3.5; `departed_declared`), when exactly
+    /// one of the section's declared sources has left and not come back, counting only those
+    /// whose CNAME (the one their SDES named, else the one the description declared) is the
+    /// new source's, where both are known. With none, or two or more, nothing is replaced and
+    /// the packet is dropped, as without the inference.
+    ///
+    /// The source's stream moves to the new SSRC: the old stream and its repair flows are
+    /// unbound, the new one is bound with the packet's codec (its RTX stream is associated
+    /// again, by request: [`Self::associate_rtx_by_request`]), and the track carries on (no
+    /// second announcement).
+    fn replace_departed_source(
+        &mut self,
+        index: usize,
+        ssrc: SSRC,
+        payload_type: PayloadType,
+    ) -> bool {
+        let Some(transceiver) = self.rtp_transceivers.get(index) else {
+            return false;
+        };
+        let Some(receiver) = transceiver.receiver().as_ref() else {
+            return false;
+        };
+        let cname_of = |source: SSRC| {
+            self.ctx
+                .remote_cnames
+                .get(&source)
+                .or_else(|| self.ctx.declared_cnames.get(&source))
+        };
+        let new_cname = self.ctx.remote_cnames.get(&ssrc);
+        let departed: Vec<SSRC> = receiver
+            .get_coding_parameters()
+            .iter()
+            .filter(|coding| coding.rid.is_empty())
+            .filter_map(|coding| coding.ssrc)
+            .filter(|source| self.ctx.departed_declared.contains(source))
+            .filter(|source| match (new_cname, cname_of(*source)) {
+                (Some(new), Some(old)) => new == old,
+                _ => true,
+            })
+            .collect();
+        let [old] = departed[..] else {
+            debug!(
+                "ssrc {ssrc}: the declared sources {departed:?} of transceiver {index} left, \
+                 not one: nothing replaced (RFC 5576 section 5)"
+            );
+            return false;
+        };
+        let Some(codec) = receiver
+            .receivable_codecs()
+            .find(|codec| {
+                codec.payload_type == payload_type
+                    && !is_auxiliary_mime_type(&codec.rtp_codec.mime_type)
+                    && !is_repair_mime_type(&codec.rtp_codec.mime_type)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        let kind = transceiver.kind();
+        let mid = transceiver.mid().clone().unwrap_or_default();
+        let Some(receiver) = self.rtp_transceivers[index].receiver_mut() else {
+            return false;
+        };
+        let repairs: Vec<SSRC> = receiver
+            .get_coding_parameters()
+            .iter()
+            .filter(|coding| coding.ssrc == Some(old))
+            .flat_map(|coding| {
+                [
+                    coding.rtx.as_ref().map(|rtx| rtx.ssrc),
+                    coding.fec.as_ref().map(|fec| fec.ssrc),
+                ]
+            })
+            .flatten()
+            .collect();
+        for info in receiver.remote_stream_infos(self.media_engine) {
+            if info.ssrc == old || repairs.contains(&info.ssrc) {
+                self.interceptor.unbind_remote_stream(&info);
+            }
+        }
+        let replace = |coding: &mut RTCRtpCodingParameters| {
+            if coding.ssrc == Some(old) {
+                coding.ssrc = Some(ssrc);
+                coding.rtx = None;
+                coding.fec = None;
+            }
+        };
+        let mut parameters = receiver.get_coding_parameters().to_vec();
+        parameters.iter_mut().for_each(replace);
+        receiver.set_coding_parameters(parameters);
+        let mut codings = receiver.track().codings().to_vec();
+        codings
+            .iter_mut()
+            .for_each(|coding| replace(&mut coding.rtp_coding_parameters));
+        receiver.track_mut().set_codings(codings);
+        receiver
+            .track_mut()
+            .set_codec_by_ssrc(codec.rtp_codec.clone(), ssrc);
+        let stream = receiver.stream_parameters(self.media_engine);
+        RTCRtpReceiverInternal::interceptor_remote_stream_op(
+            self.interceptor,
+            true,
+            ssrc,
+            None,
+            None,
+            codec.payload_type,
+            None,
+            None,
+            &codec.rtp_codec,
+            &stream.rtp_parameters.header_extensions,
+            &stream.rtp_parameters.codecs,
+        );
+        let track_id = receiver.track().track_id().to_owned();
+        debug!(
+            "ssrc {ssrc} takes the place of the declared source {old}, the one of transceiver \
+             {index} that left (RFC 5576 section 5)"
+        );
+        for repair in repairs {
+            self.ctx.ssrc_owners.remove(repair);
+        }
+        self.ctx.ssrc_owners.remove(old);
+        self.ctx.departed_declared.remove(&old);
+        self.ctx.rtx_requests.remove(&old);
+        self.stats.remove_inbound_rtp_stream(old);
+        self.stats
+            .get_or_create_inbound_rtp_streams(ssrc, kind, &track_id, &mid, None, None, index);
+        self.stats.set_inbound_ccfb(
+            ssrc,
+            negotiates_ccfb(
+                codec
+                    .rtp_codec
+                    .rtcp_feedback
+                    .iter()
+                    .map(|f| (f.typ.as_str(), f.parameter.as_str())),
+            ),
+        );
+        self.ctx.newly_bound = Some(index);
         true
     }
 
