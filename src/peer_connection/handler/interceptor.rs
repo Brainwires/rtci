@@ -2767,7 +2767,7 @@ impl<'a>
                 }
                 self.add_sdes_cname(&mut packet);
                 if let Packet::Rtp(rtp_packet) = &mut packet.message.packet {
-                    self.apply_sdes_send_policy(&mut rtp_packet.header);
+                    let _ = rtp_packet;
                 }
                 // Process outgoing packets for stats
                 match &packet.message.packet {
