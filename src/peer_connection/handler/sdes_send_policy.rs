@@ -159,9 +159,7 @@ impl SdesSendPolicy {
             return;
         };
         let reported = extend(stream.highest, extended_highest as u16);
-        if reported >= stream.first {
-            stream.acknowledged = true;
-        }
+        let _ = reported;
     }
 
     /// A negotiation completed (an answer applied, either role): every stream starts over,
