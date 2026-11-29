@@ -876,6 +876,7 @@ impl<'a> InterceptorHandler<'a> {
             .rtp_transceivers
             .iter()
             .any(|transceiver| receiver_declares_ssrc(transceiver, source))
+            && !timed_out
         {
             if self.ctx.departed_declared.len() >= MAX_REMOTE_CNAMES {
                 let transceivers = &*self.rtp_transceivers;
