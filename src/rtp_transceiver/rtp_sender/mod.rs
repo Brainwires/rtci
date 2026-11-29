@@ -794,6 +794,97 @@ impl RTCRtpSender<'_> {
         self.sender().rewritten_from_another_codec_rtp_packets()
     }
 
+    /// The most octets the engine may add to an RTP packet this sender writes: the header
+    /// extension elements it stamps (with the extension block's 4-octet header and its padding
+    /// to 32 bits), and the original sequence number a retransmission carries.
+    ///
+    /// RFC 7941 section 4.2.2: an RTP payload sized for the MTU "taking the addition of
+    /// IP/UDP/RTP headers but not RTP header extensions into account, could exceed the MTU when
+    /// the header extensions are present"; "some reasonable worst-case packet expansion should
+    /// be calculated and used to reduce the RTP payload size". RFC 8852 section 3.3: "the
+    /// header extension's size needs to be taken into account when encoding media". So an
+    /// application that keeps its RTP packets (header included) to `mtu` octets sizes each
+    /// payload to at most `mtu - 12 - 4 * csrc_count - max_packet_expansion()`, less what its
+    /// own extension elements take (rtci-video's `VideoSender` does).
+    ///
+    /// Counted, for each extension negotiated for this sender: the MID (the transceiver's mid)
+    /// and the RtpStreamId or RepairedRtpStreamId (the longest rid of its encodings;
+    /// `write_rtp`, the NACK responder), the transport-wide sequence number (2 octets) and
+    /// abs-send-time (3) of the congestion control interceptors, the RFC 6051 NTP timestamp
+    /// (8), and the elements the `write_rtp_with_*` methods add (abs-capture-time, 16 with
+    /// its clock offset; the audio level of an audio sender and the video orientation of a
+    /// video sender, 1 each). With RTX negotiated a retransmission is the original packet with
+    /// 2 more octets (RFC 4588 section 4), which is added. The one-byte form (RFC 8285 section
+    /// 4.2) is counted when every id is at most 14 and every element at most 16 octets,
+    /// otherwise the two-byte form; a packet the application puts in the two-byte form itself
+    /// takes 1 more octet per element. Not counted: CSRCs, the application's own elements,
+    /// SRTP's authentication tag, and FEC or RED framing.
+    ///
+    /// The worst case: the elements of RFC 7941 section 4.2.3 go only on a stream's first
+    /// packets (until the peer acknowledges them), and NTP timestamps on a few, but which
+    /// packet carries them is not known when the payload is made. 0 before negotiation.
+    pub fn max_packet_expansion(&mut self) -> usize {
+        let mid_length = self.peer_connection.rtp_transceivers[self.id.0]
+            .mid()
+            .as_ref()
+            .map_or(0, String::len);
+        let kind = self.sender().kind();
+        let parameters = self.get_parameters();
+        let rid_length = parameters
+            .encodings
+            .iter()
+            .map(|encoding| encoding.rtp_coding_parameters.rid.len())
+            .max()
+            .unwrap_or(0);
+        let repair = parameters.rtp_parameters.codecs.iter().any(|codec| {
+            codec.rtp_codec.mime_type.eq_ignore_ascii_case(
+                crate::peer_connection::configuration::media_engine::MIME_TYPE_RTX,
+            )
+        });
+        // (slot, id, octets): one element per slot, whichever of its URIs is negotiated
+        // (the RID and the repaired RID never travel together, nor the two NTP forms, nor an
+        // extension and its RFC 6904 encrypted form).
+        let mut slots: Vec<(u8, u16, usize)> = Vec::new();
+        for extension in &parameters.rtp_parameters.header_extensions {
+            let uri = extension.uri.as_str();
+            let (slot, octets) = if uri == ::sdp::extmap::SDES_MID_URI {
+                (0, mid_length)
+            } else if uri == ::sdp::extmap::SDES_RTP_STREAM_ID_URI
+                || uri == ::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI
+            {
+                (1, rid_length)
+            } else if uri == ::sdp::extmap::TRANSPORT_CC_URI {
+                (2, 2)
+            } else if uri == ::sdp::extmap::ABS_SEND_TIME_URI {
+                (3, 3)
+            } else if uri == rtp::extension::NTP_64_URI {
+                (4, 8)
+            } else if uri == rtp::extension::NTP_56_URI {
+                (4, 7)
+            } else if uri == rtp::extension::ABS_CAPTURE_TIME_URI {
+                (5, 16)
+            } else if uri == ::sdp::extmap::AUDIO_LEVEL_URI && kind == RtpCodecKind::Audio {
+                (6, 1)
+            } else if uri == ::sdp::extmap::VIDEO_ORIENTATION_URI && kind == RtpCodecKind::Video {
+                (7, 1)
+            } else {
+                continue;
+            };
+            if octets == 0 {
+                continue;
+            }
+            match slots.iter_mut().find(|(s, _, _)| *s == slot) {
+                Some(entry) => {
+                    entry.1 = entry.1.max(extension.id);
+                    entry.2 = entry.2.max(octets);
+                }
+                None => slots.push((slot, extension.id, octets)),
+            }
+        }
+        let elements: Vec<(u16, usize)> = slots.iter().map(|&(_, id, n)| (id, n)).collect();
+        packet_expansion(&elements, repair)
+    }
+
     /// [`Self::write_rtp`] with the packet's absolute capture time (webrtc-extensions 8, the
     /// `abs-capture-time` header extension): `capture_ntp` is when its first frame was
     /// captured, an NTP timestamp (32.32 fixed point seconds since 1900) on the capture
@@ -1272,6 +1363,23 @@ impl RTCRtpSender<'_> {
             }
         }
 
+        let sdes_ids = {
+            let id = |uri: &str| {
+                parameters
+                    .rtp_parameters
+                    .header_extensions
+                    .iter()
+                    .find(|negotiated| negotiated.uri == uri)
+                    .and_then(|negotiated| u8::try_from(negotiated.id).ok())
+                    .unwrap_or(0)
+            };
+            crate::peer_connection::handler::sdes_send_policy::SdesExtensionIds {
+                mid: id(::sdp::extmap::SDES_MID_URI),
+                rid: id(::sdp::extmap::SDES_RTP_STREAM_ID_URI),
+                rrid: id(::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI),
+            }
+        };
+
         // RFC 8285 sections 4.1.2 and 6: without `a=extmap-allow-mixed` on both sides, a
         // stream is all one-byte or all two-byte. It is two-byte throughout when the session
         // negotiated an id above 14 for it (section 4.1.2: a transmitter that intends the
@@ -1303,6 +1411,21 @@ impl RTCRtpSender<'_> {
         }
 
         let track_id = sender.track().track_id().to_string();
+
+        // RFC 7941 sections 4.2.3 and 4.2.4: the MID and RID leave the packets of an SSRC its
+        // receiver has reported on (`handler::sdes_send_policy`). Decided here, before the
+        // interceptor chain, so that what the chain keeps and builds from the packet is the
+        // packet as it goes out: the FEC that protects it (RFC 5109, FlexFEC: the header
+        // extension is protected data), the copy the NACK responder sends again as it was
+        // (SRTP protects one packet index once, RFC 3711 3.3.1), the sizes the pacer and the
+        // congestion controller count. After the DTMF renumbering: the sequence number is
+        // the one on the wire. The RTX stream takes them back (the NACK responder).
+        self.peer_connection
+            .pipeline_context
+            .interceptor_handler_context
+            .sdes_send_policy
+            .on_send(&mut packet.header, sdes_ids);
+
         self.peer_connection.handle_write(TaggedRTCMessage {
             now,
             message: RTCMessage::RtpPacket(track_id, packet),
@@ -1378,6 +1501,26 @@ fn names_another_format(
         .peekable();
     named.peek().is_some()
         && !named.any(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(sent_as))
+}
+
+/// The octets `elements` (each an id and the length of its value) add to a packet without an
+/// extension block (RFC 8285 section 4: a 4-octet block header, each element in the one-byte
+/// form when every id is at most 14 and every value at most 16 octets, otherwise the two-byte
+/// form, the block padded to 32 bits), and 2 more when `repair` (RFC 4588 section 4: the
+/// original sequence number before a retransmission's payload).
+fn packet_expansion(elements: &[(u16, usize)], repair: bool) -> usize {
+    let two_byte = elements.iter().any(|&(id, octets)| id > 14 || octets > 16);
+    let element_header = if two_byte { 2 } else { 1 };
+    let body: usize = elements
+        .iter()
+        .map(|&(_, octets)| element_header + octets)
+        .sum();
+    let block = if elements.is_empty() {
+        0
+    } else {
+        4 + body.div_ceil(4) * 4
+    };
+    block + if repair { 2 } else { 0 }
 }
 
 /// The RFC 6464 element of a linear level (0..1): `V` and the level in -dBov.

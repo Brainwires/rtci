@@ -264,6 +264,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controlling agent's choice (RFC 8445 8.2, RFC 8839 4.4.2.2). Rows: RFC9429-5.8.2-8
   `violated` to `tested`, RFC8839-4.4.2-4 `n/a` to `conflict`; `draft-work.md` #30 updated and
   #31, `spec-issues.md` row 33 (`conf/jsep-100-remote-candidates-ignored`).
+- **MID, RtpStreamId and RepairedRtpStreamId stop once the peer has reported on the stream**
+  (`conf/rtp-12-sdes-extension-send-policy`; RFC 7941 sections 4.2.3, 4.2.4.1 and 4.2.4.3, RFC
+  9143 section 15; audit rows RFC7941-4.2.3-1, -4.2.4-1 and -4.2.4-2, now `tested`). Every RTP
+  packet carried the SDES header extensions when they were negotiated. Now each SSRC's packets
+  carry them until the peer's SR or RR reports an extended highest sequence number at or past
+  the first packet with their current values; after that `write_rtp` leaves them out of that
+  SSRC's packets (an extension block left empty goes too), before the interceptor chain, so
+  FEC, NACK resends and the pacer see the packet as sent. A new SSRC (a new stream, an SSRC a
+  collision or a clock rate change moved to), a changed value and every completed negotiation
+  (an answer applied) start over: Firefox builds its MID filter only for a bundled section, so
+  a section bundled by renegotiation needs the MID again. RTX packets carry
+  the stream's MID and RepairedRtpStreamId on every packet: the NACK responder puts them back
+  when the packet repaired went without them. With RTCP from the
+  peer this saves the elements' bytes (4 to 8 octets a packet with a short MID and RID) after
+  the first report, about a second in. libwebrtc does the same (`always_send_mid_and_rid` off by
+  default; it stops at the first report naming the SSRC), and Chromium, Firefox and WebKit keep
+  the SSRC they bound once the elements stop. Setting for the old form:
+  `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet(true)` (for a middlebox
+  that needs them on every packet).
+- **rtci-video's `VideoSender` leaves room for the engine's header extensions**
+  (`conf/rtp-13-header-extension-mtu-budget`; RFC 7941 section 4.2.2, RFC 8852 section 3.3;
+  audit rows RFC7941-4.2.2-1 and RFC8852-3.3-4, now `tested`). It gave its pipeline the whole
+  `DEFAULT_RTP_MTU` (1200) for the RTP packet, and the engine then added the MID, the
+  transport-wide sequence number, abs-send-time and the rest on top: key frames went out in
+  packets of up to about 1216 octets of RTP (and 2 more as RTX). Its payloads are now smaller by
+  `RTCRtpSender::max_packet_expansion` (about 18 octets with the default extensions and RTX), so
+  the RTP packet on the wire stays within `DEFAULT_RTP_MTU`. No setting: a `SendPipeline` made
+  directly keeps the `mtu` its `RtpStreamConfig` gives.
 
 ### Added
 
@@ -381,6 +409,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WSAEMSGSIZE`; its sockets do not read ICMP errors. Audit: RFC6347-4.1.1.1-5 and
   RFC9147-4.4-7 (MUST) `missing` to `tested` (open MUST 6 to 4); RFC8261-6.1-6 (MUST NOT)
   `n/a` to `tested`; RFC9147-4.4-6, RFC9147-4.4-12 and RFC9260-10-7 (SHOULD) `n/a` to `tested`.
+- `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet` (rtp-12, above).
+- `RTCRtpSender::max_packet_expansion` (rtp-13): the most octets the engine adds to a packet
+  the sender writes (the header extension elements it stamps, with the block header and
+  padding, and RTX's original sequence number), for sizing payloads to an MTU (RFC 7941
+  section 4.2.2).
 
 ### Fixed
 

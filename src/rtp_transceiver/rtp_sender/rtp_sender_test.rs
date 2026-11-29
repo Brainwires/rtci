@@ -1295,3 +1295,331 @@ fn a_packet_that_carries_its_mid_is_not_stamped_again() -> Result<()> {
     );
     pair.close()
 }
+
+/// RFC 7941 section 4.2.2's arithmetic (RFC 8285 section 4): a 4-octet block header, 1 + n
+/// octets an element in the one-byte form, the block padded to 32 bits; the two-byte form (2 +
+/// n) as soon as one id is above 14 or one value above 16 octets; 2 more for an RTX
+/// retransmission's original sequence number (RFC 4588 section 4).
+#[test]
+fn the_packet_expansion_is_the_extension_block_and_the_rtx_header() {
+    assert_eq!(0, packet_expansion(&[], false));
+    assert_eq!(2, packet_expansion(&[], true));
+    // MID "0" (1 + 1), transport-cc (1 + 2), abs-send-time (1 + 3): 9 octets, padded to 12.
+    assert_eq!(16, packet_expansion(&[(1, 1), (3, 2), (2, 3)], false));
+    assert_eq!(18, packet_expansion(&[(1, 1), (3, 2), (2, 3)], true));
+    // Exactly a word: no padding.
+    assert_eq!(8, packet_expansion(&[(1, 3)], false));
+    // An id above 14: every element takes the two-byte form (2 + 1, 2 + 2, 2 + 3 = 12).
+    assert_eq!(16, packet_expansion(&[(15, 1), (3, 2), (2, 3)], false));
+    // A value over 16 octets: the two-byte form too (2 + 17 = 19, padded to 20).
+    assert_eq!(24, packet_expansion(&[(1, 17)], false));
+}
+
+/// The two-byte form's extra octet per element counted where the padding does not hide it.
+/// Each case asserts first that the one-byte arithmetic gives another figure, so the case
+/// tells the two forms apart: an id above 14 (MID "0" and the video orientation, 2 + 1 each =
+/// 6, padded to 8; one-byte 4) and a value over 16 octets (2 + 17, 2 + 1, 2 + 1 = 25, padded to
+/// 28; one-byte 22, padded to 24).
+#[test]
+fn the_two_byte_form_costs_an_octet_more_per_element_in_the_packet_expansion() {
+    let one_byte = |elements: &[(u16, usize)]| {
+        let body: usize = elements.iter().map(|&(_, octets)| 1 + octets).sum();
+        4 + body.div_ceil(4) * 4
+    };
+    let two_byte = |elements: &[(u16, usize)]| {
+        let body: usize = elements.iter().map(|&(_, octets)| 2 + octets).sum();
+        4 + body.div_ceil(4) * 4
+    };
+    for (elements, expected) in [
+        (&[(15u16, 1usize), (2, 1)][..], 12),
+        (&[(1, 17), (2, 1), (3, 1)][..], 32),
+    ] {
+        // Preconditions: the case needs the two-byte form, and its padding does not hide it.
+        assert!(elements.iter().any(|&(id, octets)| id > 14 || octets > 16));
+        assert_eq!(expected, two_byte(elements));
+        assert_ne!(one_byte(elements), two_byte(elements), "{elements:?}");
+        assert_eq!(expected, packet_expansion(elements, false), "{elements:?}");
+        assert_eq!(
+            expected + 2,
+            packet_expansion(elements, true),
+            "{elements:?}"
+        );
+    }
+    // And the one-byte form when nothing needs the other (2 + 2 = 4, no padding).
+    let fits = [(14u16, 1usize), (2, 1)];
+    assert_eq!(one_byte(&fits), packet_expansion(&fits, false));
+    assert_eq!(8, packet_expansion(&fits, false));
+}
+
+/// The stream identifiers and the default header extensions, and abs-capture-time for video.
+fn media_engine_with_capture_time() -> Result<MediaEngine> {
+    let mut media_engine = media_engine_with_stream_ids()?;
+    media_engine.register_header_extension(
+        crate::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionCapability {
+            uri: rtp::extension::ABS_CAPTURE_TIME_URI.to_owned(),
+        },
+        RtpCodecKind::Video,
+        None,
+    )?;
+    Ok(media_engine)
+}
+
+/// RFC 7941 section 4.2.2, RFC 8852 section 3.3: what `max_packet_expansion` says covers
+/// what the engine adds. For a video sender with the MID, the video orientation and the
+/// abs-capture-time negotiated (and no interceptor) it is exactly those three elements and
+/// the RTX header. A packet written without extensions, with the abs-capture-time and its
+/// clock offset (the largest element the engine writes), arrives with its header grown by no
+/// more than the expansion (less the RTX header, for a media packet).
+#[test]
+fn the_engine_adds_no_more_than_the_packet_expansion() -> Result<()> {
+    let (mut offerer, mut answerer) = new_pair_with(
+        media_engine_with_capture_time()?,
+        media_engine_with_capture_time()?,
+    )?;
+    let ssrc = 0x0d0d_0001;
+    let sender_id = offerer.add_track(track(MIME_TYPE_VP8, "", Some(ssrc)))?;
+    signal_pair(&mut offerer, &mut answerer)?;
+    let mut pair = Pair::new(offerer, answerer);
+    pair.connect()?;
+
+    let mid = pair.offerer.rtp_transceivers[sender_id.0]
+        .mid()
+        .clone()
+        .expect("a mid");
+    let (payload_type, mid_id, expansion, rtx, expected) = {
+        let mut sender = pair.offerer.rtp_sender(sender_id).expect("sender");
+        let capture_id = negotiated_extension_id(&mut sender, rtp::extension::ABS_CAPTURE_TIME_URI);
+        let orientation_id =
+            negotiated_extension_id(&mut sender, ::sdp::extmap::VIDEO_ORIENTATION_URI);
+        let mid_id = negotiated_extension_id(&mut sender, ::sdp::extmap::SDES_MID_URI);
+        let rtx = sender
+            .get_parameters()
+            .rtp_parameters
+            .codecs
+            .iter()
+            .any(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_RTX));
+        let expected = packet_expansion(
+            &[
+                (u16::from(mid_id), mid.len()),
+                (u16::from(orientation_id), 1),
+                (u16::from(capture_id), 16),
+            ],
+            rtx,
+        );
+        (
+            negotiated_payload_type(&mut sender, MIME_TYPE_VP8),
+            mid_id,
+            sender.max_packet_expansion(),
+            rtx,
+            expected,
+        )
+    };
+    assert_eq!(
+        expected, expansion,
+        "MID, orientation, abs-capture-time, RTX"
+    );
+
+    let payload = bytes::Bytes::from(vec![0xe5; 1200 - 12 - expansion]);
+    let header = rtp::header::Header {
+        version: 2,
+        payload_type,
+        sequence_number: 77,
+        timestamp: 7700,
+        ssrc,
+        ..Default::default()
+    };
+    let now = pair.now;
+    pair.offerer
+        .rtp_sender(sender_id)
+        .expect("sender")
+        .write_rtp_with_capture_time(
+            now,
+            rtp::Packet {
+                header,
+                payload: payload.clone(),
+            },
+            0x1234_5678_9abc_def0,
+            Some(-5),
+        )?;
+    let seen = |pair: &mut Pair| {
+        pair.answerer_seen
+            .reads
+            .iter()
+            .any(|m| matches!(m, RTCMessage::RtpPacket(_, p) if p.payload.first() == Some(&0xe5)))
+    };
+    assert!(pair.run_until(std::time::Duration::from_secs(2), seen)?);
+    let received = pair
+        .answerer_seen
+        .reads
+        .iter()
+        .find_map(|m| match m {
+            RTCMessage::RtpPacket(_, p) if p.payload.first() == Some(&0xe5) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("seen");
+    assert!(
+        received.header.get_extension(mid_id).is_some(),
+        "precondition: the engine stamped the MID"
+    );
+    assert!(
+        received.header.extensions.len() >= 2,
+        "precondition: and the abs-capture-time"
+    );
+    use shared::marshal::MarshalSize;
+    let added = received.header.marshal_size() - 12;
+    let budget = expansion.saturating_sub(if rtx { 2 } else { 0 });
+    assert!(
+        added <= budget,
+        "the engine added {added} octets; the expansion allows {budget}"
+    );
+    assert!(received.marshal_size() <= 1200);
+    pair.close()
+}
+
+/// RFC 7941 sections 4.2.3 and 4.2.4, end to end between two peers: the first packets carry
+/// the MID; once the answerer's report on the stream has reached the offerer, `write_rtp`
+/// sends the stream's packets without it, and the answerer, which bound the SSRC from the
+/// first ones, still delivers them to the track.
+#[test]
+fn the_mid_stops_once_the_peer_has_reported_on_the_stream_and_the_media_still_arrives() -> Result<()>
+{
+    let (mut offerer, mut answerer) = new_pair_with(
+        media_engine_with_stream_ids()?,
+        media_engine_with_stream_ids()?,
+    )?;
+    let ssrc = 0x0e0e_0001;
+    let sender_id = offerer.add_track(track(MIME_TYPE_VP8, "", Some(ssrc)))?;
+    signal_pair(&mut offerer, &mut answerer)?;
+    let mut pair = Pair::new(offerer, answerer);
+    pair.connect()?;
+
+    let (payload_type, mid_id) = {
+        let mut sender = pair.offerer.rtp_sender(sender_id).expect("sender");
+        (
+            negotiated_payload_type(&mut sender, MIME_TYPE_VP8),
+            negotiated_extension_id(&mut sender, ::sdp::extmap::SDES_MID_URI),
+        )
+    };
+    let mut sequence_number = 500;
+    let first = send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xc1,
+        &mut sequence_number,
+    );
+    assert!(
+        first.header.get_extension(mid_id).is_some(),
+        "the first packets carry the MID"
+    );
+
+    let acknowledged = |pair: &mut Pair| {
+        pair.offerer
+            .pipeline_context
+            .interceptor_handler_context
+            .sdes_send_policy
+            .acknowledged(ssrc)
+    };
+    assert!(
+        pair.run_until(std::time::Duration::from_secs(15), acknowledged)?,
+        "precondition: the answerer reported on the stream"
+    );
+
+    let later = send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xc2,
+        &mut sequence_number,
+    );
+    assert_eq!(
+        None,
+        later.header.get_extension(mid_id),
+        "after the report the MID is not sent"
+    );
+    pair.close()
+}
+
+/// RFC 7941 section 4.2.4.1, RFC 9143 section 15: a completed negotiation starts every stream
+/// over. A receiver may rebuild its demultiplexing at a new description (Firefox makes its MID
+/// filter only for a section in a BUNDLE group, so a section bundled by renegotiation has no
+/// binding for an SSRC it received unbundled): after the answer the MID goes out again until
+/// the receiver has reported on the stream once more.
+#[test]
+fn after_a_renegotiation_the_mid_goes_out_again_until_the_next_report() -> Result<()> {
+    let (mut offerer, mut answerer) = new_pair_with(
+        media_engine_with_stream_ids()?,
+        media_engine_with_stream_ids()?,
+    )?;
+    let ssrc = 0x0e0e_0002;
+    let sender_id = offerer.add_track(track(MIME_TYPE_VP8, "", Some(ssrc)))?;
+    signal_pair(&mut offerer, &mut answerer)?;
+    let mut pair = Pair::new(offerer, answerer);
+    pair.connect()?;
+
+    let (payload_type, mid_id) = {
+        let mut sender = pair.offerer.rtp_sender(sender_id).expect("sender");
+        (
+            negotiated_payload_type(&mut sender, MIME_TYPE_VP8),
+            negotiated_extension_id(&mut sender, ::sdp::extmap::SDES_MID_URI),
+        )
+    };
+    let acknowledged = move |pair: &mut Pair| {
+        pair.offerer
+            .pipeline_context
+            .interceptor_handler_context
+            .sdes_send_policy
+            .acknowledged(ssrc)
+    };
+    let mut sequence_number = 700;
+    send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xd1,
+        &mut sequence_number,
+    );
+    assert!(
+        pair.run_until(std::time::Duration::from_secs(15), acknowledged)?,
+        "precondition: the answerer reported on the stream"
+    );
+    let before = send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xd2,
+        &mut sequence_number,
+    );
+    assert_eq!(
+        None,
+        before.header.get_extension(mid_id),
+        "precondition: the MID had stopped"
+    );
+
+    // A new offer and answer, the same media.
+    let now = pair.now;
+    let offer = pair.offerer.create_offer(None)?;
+    pair.offerer.set_local_description(now, offer.clone())?;
+    pair.answerer.set_remote_description(now, offer)?;
+    let answer = pair.answerer.create_answer(None)?;
+    pair.answerer.set_local_description(now, answer.clone())?;
+    pair.offerer.set_remote_description(now, answer)?;
+
+    let after = send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xd3,
+        &mut sequence_number,
+    );
+    assert!(
+        after.header.get_extension(mid_id).is_some(),
+        "after the negotiation the MID goes out again"
+    );
+    pair.close()
+}

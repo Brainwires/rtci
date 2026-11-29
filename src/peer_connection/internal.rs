@@ -425,7 +425,10 @@ impl RTCPeerConnection {
             interceptor_handler_context: InterceptorHandlerContext::default()
                 .with_source_departure_ending_tracks(setting_engine.source_departure_ends_track)
                 .with_rtp_timeout_muting(setting_engine.rtp_timeout_mutes_track)
-                .with_wall_clock(setting_engine.wall_clock),
+                .with_wall_clock(setting_engine.wall_clock)
+                .with_sdes_header_extensions_on_every_packet(
+                    setting_engine.sdes_header_extensions_on_every_packet,
+                ),
             endpoint_handler_context: EndpointHandlerContext::default(),
             media_read_outs: VecDeque::new(),
             data_read_outs: VecDeque::new(),
@@ -2493,6 +2496,13 @@ impl RTCPeerConnection {
     ) -> Result<()> {
         use interceptor::{NackControl, RtcpBandwidth, RtcpSessionControl};
         use std::time::Duration;
+
+        // RFC 7941 section 4.2.4.1, RFC 9143 section 15: after a negotiation the MID and RID go
+        // out again until the receiver reports on each stream (`SdesSendPolicy::restart`).
+        self.pipeline_context
+            .interceptor_handler_context
+            .sdes_send_policy
+            .restart();
 
         let live = |t: &&RTCRtpTransceiverInternal| t.mid().is_some() && !t.stopped();
         let sum = |values: Vec<Option<u64>>| -> Option<u64> {

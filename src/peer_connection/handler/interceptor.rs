@@ -141,6 +141,10 @@ pub(crate) struct InterceptorHandlerContext {
     /// them (RFC 5764 section 4.1). Kept while the transport lives, so that a new association
     /// on it (re-keying) does not end the RTP session.
     pub(crate) srtp_keyed: HashSet<usize>,
+    /// When the SDES header extensions stop going out on each SSRC (RFC 7941 sections 4.2.3
+    /// and 4.2.4): [`super::sdes_send_policy`]. Read here (the peer's reports), applied by
+    /// `RTCRtpSender::write_rtp` before the interceptor chain.
+    pub(crate) sdes_send_policy: super::sdes_send_policy::SdesSendPolicy,
     /// The transceiver whose receiver bound a stream for the packet being read
     /// (`InterceptorHandler::ensure_remote_stream_bound`).
     newly_bound: Option<usize>,
@@ -194,6 +198,12 @@ impl InterceptorHandlerContext {
         self
     }
 
+    /// `SettingEngineBuilder::with_sdes_header_extensions_on_every_packet`.
+    pub(crate) fn with_sdes_header_extensions_on_every_packet(mut self, every: bool) -> Self {
+        self.sdes_send_policy = super::sdes_send_policy::SdesSendPolicy::new(every);
+        self
+    }
+
     /// `SettingEngineBuilder::with_wall_clock`: the receivers' source timestamps on the
     /// application's wall clock. `None` leaves the clock to be read at the first packet.
     pub(crate) fn with_wall_clock(mut self, wall_clock: Option<SystemInstant>) -> Self {
@@ -240,6 +250,7 @@ impl Default for InterceptorHandlerContext {
             fec_session_transports: Default::default(),
             fec_session_remote_streams: Default::default(),
             srtp_keyed: Default::default(),
+            sdes_send_policy: Default::default(),
             newly_bound: None,
             source_departure_ends_track: false,
             rtp_timeout_mutes_track: false,
@@ -3054,6 +3065,7 @@ impl<'a>
                     self.process_read_rtcp_for_stats(rtcp_packets, msg.now);
                     self.process_sdes_mids(rtcp_packets);
                     self.process_goodbyes(msg.now, rtcp_packets);
+                    self.ctx.sdes_send_policy.on_rtcp(rtcp_packets);
                 }
                 _ => {}
             }
@@ -3359,6 +3371,10 @@ mod interceptor_rtx_test;
 #[cfg(test)]
 #[path = "interceptor_sdes_test.rs"]
 mod interceptor_sdes_test;
+
+#[cfg(test)]
+#[path = "interceptor_sdes_send_test.rs"]
+mod interceptor_sdes_send_test;
 
 #[cfg(test)]
 #[path = "interceptor_goodbye_test.rs"]

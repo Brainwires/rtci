@@ -6,6 +6,7 @@ pub(crate) mod endpoint;
 pub(crate) mod ice;
 pub(crate) mod interceptor;
 pub(crate) mod sctp;
+pub(crate) mod sdes_send_policy;
 pub(crate) mod srtp;
 pub(crate) mod transport_set;
 
