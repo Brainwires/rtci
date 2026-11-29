@@ -200,6 +200,12 @@ bump as the breaking one), and that round's instrument runs A, B and C (46148600
 46148606771, 46148610926) gave rows byte-identical to the rounds before it: no baseline re-record
 and no ledger row. The cut commit changes only the CHANGELOG section, the README's install
 snippets, FORK.md and this note.
+0.4.0: `rtci-ice 0.4.0` is as long as `rtci-ice 0.3.0` (14 bytes). The version is raised in the cut
+commit itself (train 37 was additive against 0.3.0, so its SemVer Check needed no earlier bump).
+The baseline was re-recorded on the train (24247adf, measured on 74f8d344: runs 46266202575,
+46266210610, 46266214443; merge-point rule against master: capacity-compare 46264751279). The cut
+commit changes the workspace version, the CHANGELOG section, the README's install snippets, FORK.md,
+the nested lock files and this note.
 
 ## Publish
 
