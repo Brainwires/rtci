@@ -441,13 +441,14 @@ impl AeadCipher for RingAead {
                 actual: nonce.len(),
             }
         })?;
-        let tag = self
-            .key
-            .get()
-            .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
-            .map_err(|_| CryptoError::AuthenticationFailed)?;
-        tag_out.copy_from_slice(tag.as_ref());
-        Ok(())
+        let key = self.key.get();
+        record_call(key, || {
+            let tag = key
+                .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
+                .map_err(|_| CryptoError::AuthenticationFailed)?;
+            tag_out.copy_from_slice(tag.as_ref());
+            Ok(())
+        })
     }
 
     fn open_in_place(
@@ -469,9 +470,9 @@ impl AeadCipher for RingAead {
             expected: self.tag_len(),
             actual: tag.len(),
         })?;
-        self.key
-            .get()
-            .open_in_place_separate_tag(
+        let key = self.key.get();
+        record_call(key, || {
+            key.open_in_place_separate_tag(
                 nonce,
                 aead::Aad::from(aad),
                 tag,
@@ -480,6 +481,20 @@ impl AeadCipher for RingAead {
             )
             .map(|_| ())
             .map_err(|_| CryptoError::AuthenticationFailed)
+        })
+    }
+}
+
+/// One record of a ring AEAD. ring's ChaCha20-Poly1305 copies the key to the stack for every
+/// record (measured: DTLS key-block bytes of the write keys in dead stack frames after the
+/// records, `rtci-dtls/tests/key_residue.rs`), so it runs under the stack overwrite of
+/// `set_record_stack_erasure`; ring's AES-GCM was measured to leave nothing and runs as it is.
+#[inline(always)]
+fn record_call<R>(key: &aead::LessSafeKey, work: impl FnOnce() -> R) -> R {
+    if key.algorithm() == &aead::CHACHA20_POLY1305 {
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::RING_CHACHA20 }, _>(work)
+    } else {
+        work()
     }
 }
 

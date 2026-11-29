@@ -204,6 +204,7 @@ crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs", "dtls/crypto-aws-lc-rs", "rustls/
 [dependencies]
 shared = { workspace = true, default-features = false, features = ["marshal", "replay"] }
 crypto.workspace = true
+zeroize.workspace = true
 sansio.workspace = true
 datachannel.workspace = true
 dtls.workspace = true

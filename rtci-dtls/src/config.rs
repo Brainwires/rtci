@@ -209,7 +209,7 @@ impl Default for ConfigBuilder {
             maximum_flight_interval: MAXIMUM_RETRANSMIT_INTERVAL,
             handshake_timeout: None,
             cookie_exchange: true,
-            hello_verify_request_version: PROTOCOL_VERSION1_0,
+            hello_verify_request_version: PROTOCOL_VERSION1_2,
             early_data_retransmit: true,
             min_version: DtlsVersion::Dtls1_2,
             max_version: DtlsVersion::Dtls1_3,
@@ -406,12 +406,16 @@ impl ConfigBuilder {
         self
     }
 
-    /// The server_version a server writes into its HelloVerifyRequest. The default is DTLS 1.0
-    /// ([`PROTOCOL_VERSION1_0`]): RFC 6347 4.2.1 says a server should use it there whatever
-    /// version it goes on to negotiate, so that a client of any version takes the message.
-    /// [`PROTOCOL_VERSION1_2`] writes the version the ServerHello will carry instead, which is
-    /// what this stack sent before and what some stacks do. A client is required to ignore the
-    /// field, and this one does, so the setting changes nothing but that field.
+    /// The server_version a server writes into its HelloVerifyRequest. The default is DTLS 1.2
+    /// ([`PROTOCOL_VERSION1_2`]), the version its ServerHello carries: RFC 6347 4.2.1, "The
+    /// server MUST use the same version number in the HelloVerifyRequest that it would use when
+    /// sending a ServerHello" (this server never negotiates DTLS 1.0: a ClientHello offering
+    /// nothing later is refused). [`PROTOCOL_VERSION1_0`] writes DTLS 1.0 whatever follows, the
+    /// same section's SHOULD ("DTLS 1.2 server implementations SHOULD use DTLS version 1.0
+    /// regardless of the version of TLS that is expected to be negotiated") and what OpenSSL
+    /// sends; the MUST governs where the two contradict (owner ruling 2026-11-29). A client is
+    /// required to ignore the field, and this one does, so the setting changes nothing but that
+    /// field.
     ///
     /// [`Self::build`] refuses any other version.
     pub fn with_hello_verify_request_version(mut self, version: ProtocolVersion) -> Self {
@@ -1439,7 +1443,7 @@ impl HandshakeConfig {
             maximum_retransmit_interval: MAXIMUM_RETRANSMIT_INTERVAL,
             handshake_timeout: None,
             cookie_exchange: true,
-            hello_verify_request_version: PROTOCOL_VERSION1_0,
+            hello_verify_request_version: PROTOCOL_VERSION1_2,
             early_data_retransmit: true,
             min_version: DtlsVersion::Dtls1_2,
             max_version: DtlsVersion::Dtls1_2,

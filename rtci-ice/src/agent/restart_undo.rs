@@ -9,8 +9,8 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct RestartUndo {
     connection_state: ConnectionState,
-    local_credentials: Credentials,
-    remote_credentials: Option<Credentials>,
+    local_credentials: ErasedCredentials,
+    remote_credentials: Option<ErasedCredentials>,
     local_candidates: Vec<Candidate>,
     remote_candidates: Vec<Candidate>,
     candidate_pairs: Vec<CandidatePair>,

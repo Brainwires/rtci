@@ -4525,6 +4525,9 @@ impl RTCPeerConnection {
         // its list.
         self.streams.srflx.set_servers(&urls);
         self.streams.turn.set_servers(&urls);
+        crate::peer_connection::configuration::erase_ice_server_credentials(
+            &mut self.configuration.ice_servers,
+        );
         self.configuration.ice_servers = configuration.ice_servers;
         if needs_ice_restart {
             self.restart_ice();
@@ -7630,5 +7633,17 @@ mod datagram_too_big_test {
         assert_eq!(reported_path_mtu(true, Some(1280)), Some(1280));
         assert_eq!(reported_path_mtu(false, None), Some(576));
         assert_eq!(reported_path_mtu(true, None), Some(1280));
+    }
+}
+
+/// The TURN credentials of the connection's configuration are overwritten when the connection
+/// is dropped (the crate's key-erasure rule, docs/key-erasure.md; `set_configuration` does the
+/// same for the ones it replaces). `RTCConfiguration` cannot carry this itself: its serde
+/// derive moves its fields.
+impl Drop for RTCPeerConnection {
+    fn drop(&mut self) {
+        crate::peer_connection::configuration::erase_ice_server_credentials(
+            &mut self.configuration.ice_servers,
+        );
     }
 }

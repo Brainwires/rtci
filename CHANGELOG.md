@@ -138,6 +138,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (RFC 7741 / RFC 9628 section 5.1), H.265 by the `nuh_layer_id` and `PicOrderCntVal` the
   decoder gives (RFC 7798 section 8.3). Only for a format that negotiated `nack rpsi`, which no
   browser offers and the default codec list does not: the default wire is unchanged.
+- **Keys left in dead stack frames by the record paths are erased** (`conf/must-3-last-open-rows`;
+  RFC 7714 section 13.1: "All keys MUST be properly erased when no longer needed"; audit row
+  RFC7714-13.1-3, still `partial`). Each record call of the paths measured to leave key copies in
+  stack frames of code the crate cannot change now runs in a frame of its own with the stack
+  below overwritten afterwards: the AWS-LC provider's AEAD (SRTP AES-GCM, DTLS AES-GCM /
+  ChaCha20-Poly1305), its DTLS 1.3 record-number mask and HMAC (SRTP HMAC-SHA1, the DTLS AES-CBC suites' MAC, every HMAC-based
+  derivation), the ring provider's ChaCha20-Poly1305, and AES-CCM with either provider in an
+  optimised build too. Cost: an overwrite of the measured depth of that path per record (4 KiB
+  optimised, 8 KiB for AWS-LC's HMAC, checked by a high-water probe test; about 50 to 60 ns per
+  AEAD record, within the benchmark gate, bench run 46285582566; 128 KiB unoptimised; a first 32 KiB form cost
+  about 350 ns per record and failed the benchmark gate, bench run 46281647380); ring's
+  AES-GCM and the SRTP AES-CM / HMAC path of the ring provider are untouched. New
+  `rtci_crypto::set_record_stack_erasure(bool)` (process-wide, on by default) and
+  `record_stack_erasure()`; `scripts/bench-compare.sh` takes `BENCH_FEATURES`. The residue tests
+  assert every record key with both providers and every compiler (the AWS-LC known-limit tests are
+  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone).
+- **ICE and TURN passwords the engine keeps are erased** (`conf/must-3-last-open-rows`). The ICE
+  agent keeps its local, remote, pending-restart and previous-generation credentials in a wrapper
+  that overwrites the password on drop and on replacement, overwrites its TURN `Url` passwords on
+  drop and in `set_ice_servers`, and `RTCPeerConnection` overwrites its configuration's TURN
+  credentials on drop and in `set_configuration` (new `rtci-ice/tests/credential_erasure.rs`).
+  No public type changed; the application's own values and the SDP text are not covered (a 1.0
+  item: public `String` fields), nor yet the peer connection's transient `Url` lists
+  (docs/key-erasure.md).
+- **DTLS 1.2 server: the HelloVerifyRequest carries the ServerHello's version, DTLS 1.2**
+  (`conf/must-3-last-open-rows`; on the wire; RFC 6347 4.2.1: "The server MUST use the same
+  version number in the HelloVerifyRequest that it would use when sending a ServerHello"; owner
+  ruling 2026-11-29, "the MUST governs, the SHOULD gives"). The HelloVerifyRequest's
+  server_version is now fe fd (was fe ff, the same section's SHOULD, "DTLS 1.2 server
+  implementations SHOULD use DTLS version 1.0 regardless of the version of TLS that is expected
+  to be negotiated", which OpenSSL follows), on the endpoint path and on the connection's own
+  flight 2. The engine never negotiates DTLS 1.0, so the SHOULD's reason (no version negotiation
+  with DTLS 1.0 peers) does not arise; clients are required to ignore the field. Who sees it: a
+  DTLS server (in a peer connection, the side that is not `a=setup:active`) answering a
+  ClientHello that does not offer DTLS 1.3 (one that does gets a HelloRetryRequest); the cookie
+  exchange is on by default. `rtci-dtls`
+  `ConfigBuilder::with_hello_verify_request_version(PROTOCOL_VERSION1_0)` restores DTLS 1.0.
+  Audit: RFC6347-4.2.1-8 `partial` -> `tested`, RFC6347-4.2.1-3 (the SHOULD) `tested` ->
+  `conflict`. Tests renamed: `hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0`
+  (endpoint) and `the_connections_hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0` (flight 2).
 
 ### Added
 
@@ -217,6 +257,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DecodedPicture`, `ReceivePipeline::set_hevc_picture_order`,
   `VideoReceiver::set_hevc_picture_order`, `VideoReceiver::rpsis_sent`
   (`conf/should-6-mdns-and-misc`, see Behaviour changes).
+- **H.264 interleaved mode: `sprop-init-buf-time` from the sender's fmtp line, and initial
+  buffering ended by it** (`conf/must-3-last-open-rows`; RFC 6184 section 7.2.2: initial
+  buffering lasts until "Initial buffering has lasted for the duration equal to or greater than
+  the value of the OPTIONAL sprop-init-buf-time media type parameter"; audit row
+  RFC6184-7.2.2-1, now `setting`, measured). `RTCRtpCodec::h264_depacketizer` and the media
+  engine's depacketizers give the buffer the stream's `sprop-init-buf-time`; new
+  `H264Packet::depacketize_at(now, packet)` gives the buffer each packet's arrival time and
+  `H264Packet::is_initial_buffering(now)` says whether decoding may start. Additions only. The
+  default PDON is unchanged: a test now measures what the RFC's PDON 0 does to the engine's own
+  mode-2 stream (numbered from DON 0: 31 of 32 NAL units passed on before the SPS), which makes
+  the row a measured `setting` (`MediaEngine::set_h264_literal_pdon(true)`, `StrictRfc`).
+  Packetization mode 2 is not negotiated by default.
 
 ### Fixed
 
@@ -255,6 +307,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   block (Start past End) covers no TSN, but its End counted as the highest TSN reported, so in
   Fast Recovery it counted misses up to it, and an End past the last TSN sent aborted. Both are
   now taken as the SACK without them.
+- **SFrame: no copy of a key's salt is freed unerased** (`conf/must-3-last-open-rows`; found by
+  the new `rtci-sframe/tests/key_erasure.rs`, which failed on CI at 980a587c: one freed block
+  per session with the ring provider, for every suite). `SFrameContext` kept each key's context
+  (the keyed AEAD and the 12-byte salt, inline) by value in a `HashMap`; removing a key, or the
+  map growing, moves the value out bitwise and leaves its bytes in the table, which is freed
+  without erasure. Key contexts are now boxed (the map moves a pointer), and each is derived and
+  built over stack overwritten before and after (`crypto::scrub_stack`, `on_erased_stack`), so
+  the unwritten bytes of the new value carry nothing from the key derivation's dead frames.
 
 ### Documentation
 
@@ -263,6 +323,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   API-observable, and a module safe from the process's own memory is a platform facility; the
   engine signs through `SigningKey` without holding the key). RFC8842-5.5-3 stays `partial`
   (its note says what would close it, and that the text is a NOTE without an RFC 2119 keyword).
+- **Audit rules: `conflict` covers two clauses of one specification** (`conf/must-3-last-open-rows`;
+  RULES.md amended 2026-11-29, coordinator decision and owner ruling under the owner's
+  contradiction rule). Four conditions: the contradiction is a spec-issues.md row quoting both
+  clauses; both forms are implemented and mutation-tested; the governing form is the
+  contradiction rule's, with its evidence cited (absent a Verified erratum, a MUST outranks a
+  SHOULD or MAY of the same section, unless draft work says otherwise; a Reported erratum alone
+  does not set that aside); the other form is a named setting. `scripts/audit-count.py --check`
+  requires the spec-issues row and `Evidence:` for such a row (unit tests in
+  `scripts/test_audit_count.py`). First use: RFC6347-4.2.1-3.
 
 ### Testing
 
@@ -360,6 +429,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2023). `rtci-dtls/src/handshake/malformed_message_test.rs` holds 65 malformed-message cases
   over every DTLS 1.2 handshake type; the connection-level cases drop a malformed copy of every
   message of both flights in the clear and refuse a protected Finished of the wrong length.
+- **SFrame keys are searched for in freed memory** (`conf/must-3-last-open-rows`; the crate's
+  erasure rule, docs/key-erasure.md). New `rtci-sframe/tests/key_erasure.rs`: every suite with
+  every provider of the build, the `base_key`, the derived `sframe_key` and `sframe_salt` (needles
+  checked against RFC 9605 appendix C.4) and the ratchet's next base key are in no block freed
+  while contexts are keyed, frames sealed and opened, a key removed and a ratchet advanced. No
+  code change. The audit of every struct holding key material (RFC7714-13.1-3, still `partial`)
+  is in docs/key-erasure.md; the ICE password is recorded there as a plain `String`.
 
 ## [0.4.0] - 2026-11-29
 

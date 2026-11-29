@@ -1651,6 +1651,7 @@ dependencies = [
  "serde",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

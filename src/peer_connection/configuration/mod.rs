@@ -242,6 +242,14 @@ pub use sdp_semantics::RTCSdpSemantics;
 
 pub(crate) const UNSPECIFIED_STR: &str = "Unspecified";
 
+/// Overwrites the TURN credentials of `servers` in place, before they are freed (the crate's
+/// key-erasure rule, docs/key-erasure.md).
+pub(crate) fn erase_ice_server_credentials(servers: &mut [RTCIceServer]) {
+    for server in servers {
+        zeroize::Zeroize::zeroize(&mut server.credential);
+    }
+}
+
 /// A Configuration defines how peer-to-peer communication via PeerConnection
 /// is established or re-established.
 /// Configurations may be set up once and reused across multiple connections.

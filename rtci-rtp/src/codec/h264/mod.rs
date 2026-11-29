@@ -1002,6 +1002,36 @@ impl H264Packet {
         self.format(&units)
     }
 
+    /// As [`depacketize`](Depacketizer::depacketize), for a packet received at `now`: the
+    /// first NAL unit given to the de-interleaving buffer starts its `sprop-init-buf-time`
+    /// ([`H264DeinterleavingBuffer::push_at`]), so that
+    /// [`is_initial_buffering`](Self::is_initial_buffering) can end by the time as RFC 6184
+    /// section 7.2.2 has it, and not only by the depth or the DON spread.
+    ///
+    /// # Errors
+    ///
+    /// As [`depacketize`](Depacketizer::depacketize).
+    pub fn depacketize_at(&mut self, now: Instant, packet: &Bytes) -> Result<Bytes> {
+        let mut units = self.nal_units(packet)?;
+        if let Some(buffer) = &mut self.deinterleaving {
+            units = units
+                .into_iter()
+                .flat_map(|unit| buffer.push_at(now, unit))
+                .collect();
+        }
+        Ok(self.format(&units))
+    }
+
+    /// Whether an interleaved stream's receiver is still in initial buffering at `now` and so
+    /// is not to start decoding (RFC 6184 section 7.2.2;
+    /// [`H264DeinterleavingBuffer::is_initial_buffering`]). False without a de-interleaving
+    /// buffer: modes 0 and 1 have no initial buffering of their own.
+    pub fn is_initial_buffering(&self, now: Instant) -> bool {
+        self.deinterleaving
+            .as_ref()
+            .is_some_and(|buffer| buffer.is_initial_buffering(now))
+    }
+
     /// As [`depacketize`](Depacketizer::depacketize), given the packet's RTP sequence number:
     /// when a packet is missing before this one, the fragments collected so far are discarded
     /// with the rest of their NAL unit, in place of a NAL unit with a hole in it (RFC 6184
