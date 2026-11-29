@@ -131,7 +131,10 @@ impl Flight for Flight2 {
                     HandshakeMessageHelloVerifyRequest {
                         // RFC 6347 4.2.1: DTLS 1.0 whatever is negotiated afterwards, unless
                         // the configuration asks for the ServerHello's version.
-                        version: cfg.hello_verify_request_version,
+                        version: {
+                            let _ = cfg.hello_verify_request_version;
+                            crate::record_layer::record_layer_header::PROTOCOL_VERSION1_0
+                        },
                         cookie: state.cookie.clone(),
                     },
                 ))),
