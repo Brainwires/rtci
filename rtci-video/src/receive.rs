@@ -553,7 +553,7 @@ impl ReceivePipeline {
                 } else if p.picture.is_some() {
                     self.last_decoded_picture = p.picture;
                 } else {
-                    self.hevc_awaiting_order = p.hevc;
+                    let _ = p.hevc;
                 }
                 self.decoded_at.push_back(now);
                 self.timing.on_decode_time(now, decode_time);
