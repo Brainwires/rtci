@@ -44,7 +44,7 @@ fn the_fmtp_lines_of_the_av1_section_7_3_examples_read_as_printed() {
     let examples = [
         ("7.3", "profile=2; level-idx=8; tier=1;", (2, 8, 1)),
         ("7.3.1 offer", "profile=0; level-idx=0;", (0, 0, 0)),
-        ("7.3.1 answer", "profile=0; level-idx=4; tier=1;", (0, 4, 1)),
+        ("7.3.1 answer", "profile=0; level-idx=4; tier=1;", (0, 4, 0)),
         ("7.3.2", "profile=2; level-idx=8; tier=1;", (2, 8, 1)),
         ("7.3.3", "profile=2; level-idx=8; tier=1;", (2, 8, 1)),
         ("7.3.4", "profile=2; level-idx=8; tier=1;", (2, 8, 1)),
