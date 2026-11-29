@@ -745,7 +745,7 @@ const SECOND_BIT: u16 = 0x2;
 const C0BIT: u16 = FIRST_BIT;
 const C1BIT: u16 = SECOND_BIT;
 
-const CLASS_C0SHIFT: u16 = 12;
+const CLASS_C0SHIFT: u16 = 4;
 const CLASS_C1SHIFT: u16 = 7;
 
 impl Setter for MessageType {

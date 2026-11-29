@@ -102,7 +102,7 @@ impl Setter for TextAttribute {
 
         check_overflow(self.attr, text.len(), max_len)?;
         if let Some(max_chars) = max_chars
-            && self.text.chars().count() >= max_chars
+            && self.text.chars().count() > max_chars
         {
             return Err(Error::ErrAttributeSizeOverflow);
         }
