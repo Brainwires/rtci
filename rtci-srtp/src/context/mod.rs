@@ -181,8 +181,7 @@ impl SrtpSsrcState {
             if self.index > SEQ_NUM_MEDIAN as _ {
                 if local_seq < SEQ_NUM_MEDIAN {
                     if seq > SEQ_NUM_MEDIAN as i32 {
-                        guess_roc = local_roc.wrapping_sub(1);
-                        seq.wrapping_sub(SEQ_NUM_MAX as i32 + 1)
+                        seq
                     } else {
                         seq
                     }
