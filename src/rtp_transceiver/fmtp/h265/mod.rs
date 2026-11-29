@@ -7,6 +7,145 @@ use super::*;
 /// the value of level-id is inferred to be equal to 93").
 pub(crate) const DEFAULT_LEVEL_ID: u8 = 93;
 
+/// Every media type parameter of H.265 (RFC 7798 section 7.1) with its role and use, as RFC
+/// 7798 section 7.2.2 Table 1 gives them ("A receiver SHOULD understand all media type
+/// parameters"). What the engine does with each:
+///
+/// - `profile-space`, `profile-id`, `tier-flag`, `interop-constraints`,
+///   `profile-compatibility-indicator`, `tx-mode` (C) and `level-id` (D): the format's
+///   identity ([`H265Fmtp`] `match_fmtp`, `level-id` aside); the answer states a `level-id`
+///   no higher than the offer's (`h265_answer_fmtp`); a `tx-mode` other than SRST has no
+///   depacketizer (`RTCRtpCodec::h265_depacketizer`).
+/// - `max-lsr`, `max-lps`, `max-br`, `max-fps` (R): the peer's are send limits
+///   (`RTCRtpSender::send_restrictions`). `depack-buf-cap` (R): this endpoint states its own
+///   (`h265_generated_fmtp`). `max-recv-level-id`, `max-cpb`, `max-dpb`, `max-tr`, `max-tc`,
+///   `dec-parallel-cap`, `include-dph` (R): limits and abilities of the decoder the encoder
+///   is to respect, the application's; they reach it in the remote description's fmtp line.
+/// - `sprop-max-don-diff`, `sprop-depack-buf-nalus` (P): the peer's configure the
+///   de-packetization buffer (`RTCRtpCodec::h265_depacketizer`). `sprop-depack-buf-bytes`
+///   (P): the buffer holds `MAX_DEPACKETIZATION_BYTES`, the `depack-buf-cap` this endpoint
+///   states. `sprop-segmentation-id`, `sprop-spatial-segmentation-idc`, `sprop-sub-layer-id`
+///   (P): properties of the bitstream for the decoder, the application's.
+/// - `sprop-vps`, `sprop-sps`, `sprop-pps` (P, parameter sets) and `sprop-sei` (section 7.1;
+///   Table 1 does not list it: used as the parameter sets it travels with,
+///   `docs/conformance/spec-issues.md`): the peer's are decoded for the application's decoder
+///   (`RTCRtpCodec::sprop_parameter_sets`).
+/// - `recv-sub-layer-id` (O / X): the engine selects no operation point; an application's
+///   value is never written in an offer.
+///
+/// [`written_parameters`] leaves out of a description what its direction cannot use.
+pub(crate) const PARAMETERS: &[ParameterUse] = &[
+    row("profile-space", ParameterRole::Configuration, true, true),
+    row("profile-id", ParameterRole::Configuration, true, true),
+    row("tier-flag", ParameterRole::Configuration, true, true),
+    row("level-id", ParameterRole::Configuration, true, true),
+    row(
+        "interop-constraints",
+        ParameterRole::Configuration,
+        true,
+        true,
+    ),
+    row(
+        "profile-compatibility-indicator",
+        ParameterRole::Configuration,
+        true,
+        true,
+    ),
+    row("tx-mode", ParameterRole::Configuration, true, true),
+    row(
+        "max-recv-level-id",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "sprop-max-don-diff",
+        ParameterRole::StreamProperty,
+        false,
+        true,
+    ),
+    row(
+        "sprop-depack-buf-nalus",
+        ParameterRole::StreamProperty,
+        false,
+        true,
+    ),
+    row(
+        "sprop-depack-buf-bytes",
+        ParameterRole::StreamProperty,
+        false,
+        true,
+    ),
+    row(
+        "depack-buf-cap",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "sprop-segmentation-id",
+        ParameterRole::StreamProperty,
+        true,
+        true,
+    ),
+    row(
+        "sprop-spatial-segmentation-idc",
+        ParameterRole::StreamProperty,
+        true,
+        true,
+    ),
+    row("max-br", ParameterRole::ReceiverCapability, true, false),
+    row("max-cpb", ParameterRole::ReceiverCapability, true, false),
+    row("max-dpb", ParameterRole::ReceiverCapability, true, false),
+    row("max-lsr", ParameterRole::ReceiverCapability, true, false),
+    row("max-lps", ParameterRole::ReceiverCapability, true, false),
+    row("max-tr", ParameterRole::ReceiverCapability, true, false),
+    row("max-tc", ParameterRole::ReceiverCapability, true, false),
+    row("max-fps", ParameterRole::ReceiverCapability, true, false),
+    row("sprop-vps", ParameterRole::ParameterSets, false, true),
+    row("sprop-sps", ParameterRole::ParameterSets, false, true),
+    row("sprop-pps", ParameterRole::ParameterSets, false, true),
+    row("sprop-sei", ParameterRole::ParameterSets, false, true),
+    row(
+        "sprop-sub-layer-id",
+        ParameterRole::StreamProperty,
+        false,
+        true,
+    ),
+    row(
+        "recv-sub-layer-id",
+        ParameterRole::OperationPoint,
+        true,
+        false,
+    ),
+    row(
+        "dec-parallel-cap",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+    row(
+        "include-dph",
+        ParameterRole::ReceiverCapability,
+        true,
+        false,
+    ),
+];
+
+const fn row(
+    name: &'static str,
+    role: ParameterRole,
+    recvonly: bool,
+    sendonly: bool,
+) -> ParameterUse {
+    ParameterUse {
+        name,
+        role,
+        recvonly,
+        sendonly,
+    }
+}
+
 /// The fmtp parameters of H.265 (RFC 7798 section 7.1).
 ///
 /// Two H.265 formats are the same format when the parameters that identify a media format

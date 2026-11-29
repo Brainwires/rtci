@@ -215,3 +215,98 @@ fn h264_profile_level_ids_of_one_table_5_profile_match() {
         assert_eq!(same, plid(a).match_fmtp(&*plid(b)), "{a} and {b}");
     }
 }
+
+/// RFC 6184 section 8.2.2: "A receiver SHOULD understand all media type parameters". Every
+/// parameter section 8.1 registers has its Table 6 row, and the rows give each its column.
+#[test]
+fn every_rfc_6184_parameter_has_its_table_6_role() {
+    let section_8_1 = [
+        "profile-level-id",
+        "max-recv-level",
+        "max-mbps",
+        "max-smbps",
+        "max-fs",
+        "max-cpb",
+        "max-dpb",
+        "max-br",
+        "redundant-pic-cap",
+        "sprop-parameter-sets",
+        "sprop-level-parameter-sets",
+        "use-level-src-parameter-sets",
+        "in-band-parameter-sets",
+        "level-asymmetry-allowed",
+        "packetization-mode",
+        "sprop-interleaving-depth",
+        "sprop-deint-buf-req",
+        "deint-buf-cap",
+        "sprop-init-buf-time",
+        "sprop-max-don-diff",
+        "max-rcmd-nalu-size",
+        "sar-understood",
+        "sar-supported",
+    ];
+    assert_eq!(PARAMETERS.len(), section_8_1.len());
+    for name in section_8_1 {
+        assert!(
+            PARAMETERS.iter().any(|r| r.name == name),
+            "{name} has no Table 6 row"
+        );
+    }
+    let role = |name: &str| PARAMETERS.iter().find(|r| r.name == name).unwrap();
+    assert_eq!(role("profile-level-id").role, ParameterRole::Configuration);
+    assert!(role("profile-level-id").recvonly && role("profile-level-id").sendonly);
+    assert_eq!(role("max-fs").role, ParameterRole::ReceiverCapability);
+    assert!(role("max-fs").recvonly && !role("max-fs").sendonly);
+    assert_eq!(
+        role("sprop-init-buf-time").role,
+        ParameterRole::StreamProperty
+    );
+    assert!(!role("sprop-init-buf-time").recvonly && role("sprop-init-buf-time").sendonly);
+    assert_eq!(
+        role("sprop-parameter-sets").role,
+        ParameterRole::ParameterSets
+    );
+    assert_eq!(
+        role("level-asymmetry-allowed").role,
+        ParameterRole::OfferAnswer
+    );
+}
+
+/// What a description of each direction keeps of an H.264 line: no receiver capability in
+/// sendonly, no stream property or parameter sets in recvonly, `level-asymmetry-allowed`
+/// everywhere, a parameter outside the media type and every parameter of sendrecv / inactive
+/// as given (the line itself when nothing is left out).
+#[test]
+fn an_h264_line_keeps_what_the_direction_uses() {
+    let line = "level-asymmetry-allowed=1;packetization-mode=2;profile-level-id=42e01f;\
+                max-fs=8160;sprop-interleaving-depth=4;x-private=1";
+    let h264 = |sends, receives| written_parameters("video/H264", line, sends, receives, true);
+    assert_eq!(h264(true, true), line);
+    assert_eq!(h264(false, false), line);
+    assert_eq!(
+        h264(true, false),
+        "level-asymmetry-allowed=1;packetization-mode=2;profile-level-id=42e01f;\
+         sprop-interleaving-depth=4;x-private=1"
+    );
+    assert_eq!(
+        h264(false, true),
+        "level-asymmetry-allowed=1;packetization-mode=2;profile-level-id=42e01f;max-fs=8160;\
+         x-private=1"
+    );
+    // Parameter names compare without regard to case.
+    assert_eq!(
+        written_parameters(
+            "video/h264",
+            "profile-level-id=42e01f;MAX-FS=1",
+            true,
+            false,
+            false
+        ),
+        "profile-level-id=42e01f"
+    );
+    // Another media type is not touched.
+    assert_eq!(
+        written_parameters("video/VP8", "max-fs=1", true, false, true),
+        "max-fs=1"
+    );
+}

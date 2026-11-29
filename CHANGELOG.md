@@ -41,6 +41,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audit row RFC7728-8.2-5): while a stream is paused or local paused, a CNAME the RTCP session
   has not seen before sends PAUSED with the current PauseID and asks the session to carry it in
   the next two Regular packets (the section 6.4 count for a local pause).
+- **H.264 and H.265 format parameters are written by their role for the section's direction**
+  (`conf/payload-8-fmtp-parameters`; RFC 6184 section 8.2.2 Table 6, RFC 7798 section 7.2.2
+  Table 1: "A receiver SHOULD understand all media type parameters"). Every media type
+  parameter of both payload formats now has its role in the engine (configuration, receiver
+  capability, stream property, parameter sets, offer/answer, operation point: `fmtp::h264` and
+  `fmtp::h265` `PARAMETERS`), and what this endpoint writes in an offer, an answer or a later
+  offer follows it:
+  - a `sendonly` section no longer states receiver capabilities (`max-fs`, `max-mbps`,
+    `max-br`, `max-recv-level`, `deint-buf-cap`, H.265 `max-lsr`, `max-fps`, `depack-buf-cap`,
+    ...: RFC 6184 section 8.2.2 "MUST NOT be present when the direction attribute is
+    "sendonly"", RFC 7798 section 7.2.2 the same, Table 1 "-");
+  - a `recvonly` section no longer states the properties or parameter sets of a sent stream
+    (`sprop-interleaving-depth`, `sprop-max-don-diff`, `sprop-vps`, ...: Table 6 / Table 1 "-");
+    H.265's `sprop-segmentation-id` and `sprop-spatial-segmentation-idc` stay (P in every
+    column);
+  - an offer never states H.265's `recv-sub-layer-id` (Table 1 "X: MUST NOT be present").
+  H.264's `level-asymmetry-allowed` stays in every direction (Table 6 marks it "-" for one-way
+  sections, but section 8.2.2 decides each direction's level from its presence "in either the
+  offer or the answer"). The default codecs carry none of these parameters, so the default
+  offers and answers, and every pinned browser answer (`tests/fixtures/browser-sdp-answers`),
+  are unchanged; an application's registered format, or the `depack-buf-cap` an answer to a
+  reordering H.265 offer adds, is what changes in one-way sections. Before, an application's
+  format line was written unchanged whatever the direction.
+- **An H.265 receiver's `max-lps`, `max-lsr`, `max-br` and `max-fps` are send limits**
+  (`RTCRtpSender::send_restrictions`; RFC 7798 section 7.1), as H.264's `max-fs`, `max-mbps`
+  and `max-br` were: picture size and luma samples per second in pixels, `max-br` in
+  `CpbBrNalFactor` units (1100 bits per second), `max-fps` in pictures per 100 seconds (whole
+  frames per second, rounded down); the smaller of each with the `a=rid` restriction. Before,
+  an H.265 format's receiver limits restricted nothing.
+- Tests: `tests/jsep_answer_fmtp.rs::a_sendonly_description_states_no_receiver_capability`,
+  `a_recvonly_description_states_no_property_of_a_sent_stream`,
+  `recv_sub_layer_id_is_never_offered`,
+  `neither_the_answer_nor_a_later_offer_states_the_peers_h26x_parameters`;
+  `send_limits.rs::an_h265_receivers_limits_are_send_limits_in_their_units`; the table and
+  filter unit tests in `fmtp/h264/h264_test.rs` and `fmtp/h265/h265_test.rs`. Audit rows
+  RFC6184-8.2.2-15 and RFC7798-7.2.2-20 (SHOULD) `partial` -> `tested`; RFC6184-8.2.2-8 and
+  RFC7798-7.2.2-8 (MUST) `n/a` -> `tested`.
 
 ### Added
 
