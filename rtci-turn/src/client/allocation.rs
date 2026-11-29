@@ -1,6 +1,6 @@
 //! Allocate: what the request asks for, the exchange that authenticates it, and what the
 //! client takes from the success response (RFC 8656 §7).
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Add;
 use std::time::{Duration, Instant};
 
@@ -197,6 +197,16 @@ pub(crate) enum FamilyBlock {
 
 fn family_index(family: RequestedAddressFamily) -> usize {
     usize::from(family == REQUESTED_FAMILY_IPV6)
+}
+
+/// Whether `addr`, read from an XOR-RELAYED-ADDRESS or XOR-MAPPED-ADDRESS, is a transport
+/// address a datagram can be sent to: not port 0, not the unspecified address, not a multicast
+/// address, not the IPv4 broadcast address. A relayed address is where peers send (RFC 8656
+/// §7.3); a mapped one is a server-reflexive candidate for ICE.
+pub(super) fn is_transport_address(addr: &SocketAddr) -> bool {
+    let ip = addr.ip();
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !broadcast
 }
 
 /// Every address `m` carries in attributes of type `t`, XOR-decoded.
@@ -497,11 +507,20 @@ impl Client {
             if relayed.is_empty() {
                 return Err(Error::ErrAttributeNotFound);
             }
+            // Any other address peers could not send to (port 0, unspecified, multicast,
+            // broadcast) is an allocation the client cannot use.
+            if let Some(unusable) = relayed.iter().find(|addr| !is_transport_address(addr)) {
+                return Err(Error::Other(format!(
+                    "XOR-RELAYED-ADDRESS {unusable} is no address a peer can send to"
+                )));
+            }
             lifetime.get_from(response)?;
+            // A mapped address that is no transport address is not passed on as one.
             let mapped = if response.contains(ATTR_XORMAPPED_ADDRESS) {
                 xor_addresses(response, ATTR_XORMAPPED_ADDRESS)?
                     .into_iter()
                     .next()
+                    .filter(is_transport_address)
             } else {
                 None
             };

@@ -775,6 +775,22 @@ impl Client {
                 } else {
                     let mut refl_addr = XorMappedAddress::default();
                     match refl_addr.get_from(&res) {
+                        Ok(_)
+                            if !allocation::is_transport_address(&SocketAddr::new(
+                                refl_addr.ip,
+                                refl_addr.port,
+                            )) =>
+                        {
+                            // Port 0, unspecified, multicast or broadcast: no address the
+                            // server can have seen this client at.
+                            self.events.push_back(Event::BindingError(
+                                id,
+                                Error::Other(format!(
+                                    "XOR-MAPPED-ADDRESS {}:{} is no transport address",
+                                    refl_addr.ip, refl_addr.port
+                                )),
+                            ));
+                        }
                         Ok(_) => {
                             self.events.push_back(Event::BindingResponse(
                                 id,
