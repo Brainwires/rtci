@@ -1983,9 +1983,13 @@ impl<'a> InterceptorHandler<'a> {
                 continue;
             };
             let media_ssrc = nack.media_ssrc;
-            let Some(awaiting) = (0..self.rtp_transceivers.len())
+            let every_awaiting: Vec<Vec<SSRC>> = (0..self.rtp_transceivers.len())
                 .map(|index| self.awaiting_rtx_association(index))
+                .collect();
+            let Some(awaiting) = every_awaiting
+                .iter()
                 .find(|awaiting| awaiting.contains(&media_ssrc))
+                .cloned()
             else {
                 continue;
             };
@@ -1994,13 +1998,18 @@ impl<'a> InterceptorHandler<'a> {
                 .iter()
                 .flat_map(|pair| pair.packet_list())
                 .collect();
-            for original in &awaiting {
-                if let Some(requests) = self.ctx.rtx_requests.get_mut(original) {
-                    requests.retain(|_, sent| {
-                        now.saturating_duration_since(*sent) < RTX_REQUEST_LIFETIME
-                    });
+            // Every request that lapsed goes, and so does every stream's that no longer awaits
+            // association (another description declared its retransmission stream, say): left
+            // in, they would count against `MAX_RTX_REQUESTS` for good and hold back the
+            // requests of the streams that still await it.
+            self.ctx.rtx_requests.retain(|original, requests| {
+                if !every_awaiting.iter().any(|ssrcs| ssrcs.contains(original)) {
+                    return false;
                 }
-            }
+                requests
+                    .retain(|_, sent| now.saturating_duration_since(*sent) < RTX_REQUEST_LIFETIME);
+                !requests.is_empty()
+            });
             let mut remembered: usize = self.ctx.rtx_requests.values().map(HashMap::len).sum();
             let mut sent = Vec::with_capacity(asked.len());
             for sequence_number in asked {

@@ -447,6 +447,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on reporting. The handler now looks in the encodings, and a sender without a track unbinds
   each stream whose SSRC its encodings no longer hold (BYE), keeping a stream that lost only
   its RTX / FEC SSRC bound without that flow.
+- **Stale retransmission requests could fill their bound and hold back NACKs** (train 37
+  review, from rtx-3; RFC 4588 5.3). The requests remembered for the association of an RTX
+  stream by request were aged out only for the streams awaiting association in the receiver
+  being asked; a stream that stopped awaiting another way (a later description declaring its
+  `a=ssrc-group:FID`) kept its entries for good, and once they reached the 8192 bound every
+  new request of a stream still awaiting association was held. Every lapsed request, and every
+  request of a stream no longer awaiting association, is now dropped before a NACK is checked.
 
 ### Documentation
 
