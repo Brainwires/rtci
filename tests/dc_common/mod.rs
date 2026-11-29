@@ -58,6 +58,10 @@ pub struct Peer {
     /// The largest datagram that reaches this peer; larger ones are lost on the way, as on
     /// a path with that MTU and the DF bit set. `None`: any size arrives.
     pub max_datagram: Option<usize>,
+    /// While set, every datagram this peer writes is also kept in `kept`, with its context.
+    pub keep_written: bool,
+    /// The datagrams written while `keep_written` was set.
+    pub kept: Vec<TaggedBytesMut>,
     /// The addresses this peer had before [`Peer::move_to`].
     earlier_addrs: Vec<SocketAddr>,
 }
@@ -112,6 +116,8 @@ impl Peer {
             written_first_bytes: Vec::new(),
             tolerate_read_errors: false,
             max_datagram: None,
+            keep_written: false,
+            kept: Vec::new(),
             earlier_addrs: Vec::new(),
         };
         let candidate = peer.candidate()?;
@@ -165,6 +171,13 @@ impl Peer {
             self.written_to.push(datagram.transport.peer_addr);
             self.written_first_bytes
                 .push(datagram.message.first().copied().unwrap_or(0));
+            if self.keep_written {
+                self.kept.push(TaggedBytesMut {
+                    now: datagram.now,
+                    transport: datagram.transport,
+                    message: datagram.message.clone(),
+                });
+            }
             written.push(datagram);
         }
         if self.drop_outgoing {

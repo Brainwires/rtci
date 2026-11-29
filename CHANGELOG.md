@@ -364,6 +364,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocks go with the SSRC that carries them. `None`, the default in every behaviour profile,
   aggregates as before (every SSRC whose report fits the MTU). For an application whose peers
   predate RFC 8108 and so do not divide a compound packet's size by its reporting SSRCs.
+- A datagram-too-big input (`conf/dtls-37-datagram-too-big`; RFC 6347 4.1.1.1 and RFC 9147
+  section 4.4: "If there is a transport protocol indication [...], then the DTLS record layer
+  MUST inform the upper layer protocol of the error"). Additive API, no default changes:
+  `RTCPeerConnection::handle_datagram_too_big(now, transport, path_mtu, quoted)` takes an ICMP
+  Packet Too Big / Fragmentation Needed, or a send refused for its size, for the path a
+  transport sends DTLS on; `RTCPeerConnectionEvent::OnPathMtuExceeded` tells the application
+  (path MTU, largest datagram, largest DTLS write); `rtci-dtls`: `Endpoint::datagram_too_big`,
+  `DatagramTooBig`, `DTLSConn::datagram_too_big`, `DTLSConn::max_datagram`,
+  `DTLSConn::sent_datagram_begins_with`; `rtci-sctp`: `Association::handle_packet_too_big`. The
+  DTLS 1.2 and 1.3 handshakes cut their records for the reported size and send a waiting flight
+  again at once (once until its timer); SCTP takes a report whose quote matched a DTLS datagram
+  sent as an RFC 8899 4.6.2 input (back to BASE_PLPMTU, never up). Guards: an MTU below 576 /
+  1280 is ignored (RFC 9147 4.4), so is a quote of nothing sent (RFC 8899 4.6.1), and no report
+  raises a size (RFC 8201 4). `rtci-stream-driver` reports a send refused with `EMSGSIZE` /
+  `WSAEMSGSIZE`; its sockets do not read ICMP errors. Audit: RFC6347-4.1.1.1-5 and
+  RFC9147-4.4-7 (MUST) `missing` to `tested` (open MUST 6 to 4); RFC8261-6.1-6 (MUST NOT)
+  `n/a` to `tested`; RFC9147-4.4-6, RFC9147-4.4-12 and RFC9260-10-7 (SHOULD) `n/a` to `tested`.
 
 ### Fixed
 

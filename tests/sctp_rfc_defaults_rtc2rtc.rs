@@ -15,6 +15,7 @@ use dc_common::Pair;
 use dtls::cipher_suite::{CipherSuite, CipherSuiteId, cipher_suite_for_id};
 use dtls::record_layer::record_layer_header::RECORD_LAYER_HEADER_SIZE;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtci::peer_connection::event::RTCPeerConnectionEvent;
 use rtci::peer_connection::transport::RTCSctpTransportState;
 use rtci::shared::error::Error;
 use rtci::statistics::StatsSelector;
@@ -560,6 +561,118 @@ fn path_mtu_discovery_grows_the_packets_to_the_path_and_back_when_it_shrinks() -
             .max()
             .unwrap_or(0);
         assert!(largest <= 1250 && largest > 1250 - 64, "{dtls}: {largest}");
+        assert_eq!(
+            pair.offerer.pc.sctp().expect("SCTP").state(),
+            RTCSctpTransportState::Connected,
+            "{dtls}"
+        );
+    }
+    Ok(())
+}
+
+/// RFC 6347 4.1.1.1 / RFC 9147 section 4.4: "If there is a transport protocol indication
+/// that the PMTU was exceeded [...], then the DTLS record layer MUST inform the upper layer
+/// protocol of the error." Discovery has grown the offerer's packets to the 1400-byte path;
+/// the path shrinks to 1250 and the driver reports an ICMP Packet Too Big quoting one of the
+/// large datagrams, with an MTU of 1278 (1250 + IPv4 and UDP headers). The application gets
+/// `OnPathMtuExceeded` (the reported path MTU, the 1250-byte datagram it carries and the
+/// largest write that fits: 1250 less the negotiated record overhead), and SCTP, told because
+/// the quote matched a datagram sent, goes back to BASE_PLPMTU at once (RFC 8899 section 4.6.2): the next large message is sent in
+/// packets that cross the path (at most the one probe for MAX_PLPMTU is larger), not lost
+/// until a black hole is detected. Reports the texts say to ignore are ignored: an MTU below
+/// IPv4's 576 (RFC 9147 section 4.4) and a quote of nothing sent (RFC 8899 section 4.6.1).
+#[test]
+fn a_datagram_too_big_report_reaches_sctp_and_the_application() -> Result<()> {
+    for (dtls, settings) in with_discovery() {
+        let mut pair = Pair::with_setting_engines(OFFERER, settings(), ANSWERER, settings())?;
+        for peer in [&mut pair.offerer, &mut pair.answerer] {
+            peer.max_datagram = Some(1400);
+        }
+        let local = pair.open_channel("data")?;
+        let remote = *pair
+            .answerer
+            .opened()
+            .last()
+            .expect("the answerer's channel");
+        pair.run_for(std::time::Duration::from_secs(200))?;
+        let largest = largest_datagram_of_a_large_message(&mut pair, local, remote)?;
+        assert!(
+            largest > 1300,
+            "{dtls}: precondition: discovery grew the packets past 1250: {largest}"
+        );
+        pair.offerer.keep_written = true;
+        assert!(pair.deliver(false, local, &vec![1u8; 65536])?, "{dtls}");
+        pair.offerer.keep_written = false;
+        let too_big = pair
+            .offerer
+            .kept
+            .iter()
+            .rev()
+            .find(|datagram| datagram.message.len() > 1250)
+            .map(|datagram| (datagram.transport, datagram.message[..48].to_vec()))
+            .expect("a datagram larger than 1250");
+        let overhead = negotiated_record_overhead(&mut pair);
+        // The path shrinks.
+        pair.answerer.max_datagram = Some(1250);
+        let now = pair.now;
+        let (transport, quote) = too_big;
+        assert!(
+            !pair
+                .offerer
+                .pc
+                .handle_datagram_too_big(now, transport, Some(575), Some(&quote)),
+            "{dtls}: below IPv4's minimum"
+        );
+        assert!(
+            !pair
+                .offerer
+                .pc
+                .handle_datagram_too_big(now, transport, Some(1278), Some(&[0x17; 48])),
+            "{dtls}: a quote of nothing sent"
+        );
+        pair.offerer.other_events.clear();
+        assert!(
+            pair.offerer
+                .pc
+                .handle_datagram_too_big(now, transport, Some(1278), Some(&quote)),
+            "{dtls}: the report is taken"
+        );
+        // The event comes out at the next turn.
+        pair.run_for(std::time::Duration::from_millis(1))?;
+        let event = pair
+            .offerer
+            .other_events
+            .iter()
+            .find_map(|event| match event {
+                RTCPeerConnectionEvent::OnPathMtuExceeded {
+                    path_mtu,
+                    max_datagram,
+                    max_write,
+                    validated,
+                    ..
+                } => Some((*path_mtu, *max_datagram, *max_write, *validated)),
+                _ => None,
+            });
+        assert_eq!(
+            event,
+            Some((1278, 1250, Some(1250 - overhead), true)),
+            "{dtls}: the application is told"
+        );
+        pair.offerer.written_sizes.clear();
+        assert!(
+            pair.deliver(false, local, &vec![4u8; 65536])?,
+            "{dtls}: the message after the report arrives"
+        );
+        let over = pair
+            .offerer
+            .written_sizes
+            .iter()
+            .filter(|&&size| size > 1250)
+            .count();
+        assert!(
+            over <= 1,
+            "{dtls}: {over} datagrams larger than the path after the report"
+        );
         assert_eq!(
             pair.offerer.pc.sctp().expect("SCTP").state(),
             RTCSctpTransportState::Connected,

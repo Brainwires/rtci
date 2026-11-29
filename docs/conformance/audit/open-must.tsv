@@ -110,5 +110,3 @@ RFC6347-4.2.1-8	E	S	dtls-srtp	Cannot be met: RFC 6347 4.2.1 contradicts itself (
 RFC9429-5.3.1-16	A	S	jsep (running)	`setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (draft erratum handoff/erratum-rfc9429-5.3.1.md)
 
 RFC8445-10-1	E	S	jsep (jsep-98)	`conflict` (jsep-98): as RFC8839-4.3.2-3; offers always say `ice2`
-RFC6347-4.1.1.1-5	D	M	dtls-srtp	audit-12: an input for a datagram that exceeded the path MTU (refused send, ICMP Packet Too Big), as handle_ice_transport_error takes ICMP for ICE, carried to the DTLS connection and from it to SCTP (set_path_mtu) and the application
-RFC9147-4.4-7	D	M	dtls-srtp	audit-12: as RFC6347-4.1.1.1-5 (one input serves DTLS 1.2 and 1.3)

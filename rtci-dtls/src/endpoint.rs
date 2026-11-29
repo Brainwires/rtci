@@ -25,6 +25,25 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// What [`Endpoint::datagram_too_big`] made of a report that a datagram was too big for the
+/// path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DatagramTooBig {
+    /// The largest datagram (UDP payload) the association sends from now on.
+    pub max_datagram: usize,
+    /// The largest write of application data whose record fits such a datagram (RFC 9147
+    /// section 4.4: an implementation "MAY report PMTU estimates minus the estimated
+    /// expansion from the transport layer and DTLS record framing"); `None` before the
+    /// association has keys.
+    pub max_write: Option<usize>,
+    /// The report quoted the beginning of a datagram this association sent: it comes from
+    /// the path (RFC 8899 section 4.6.1).
+    pub validated: bool,
+    /// The size went down: the report said something new.
+    pub lowered: bool,
+}
+
 /// What the endpoint reports to its caller.
 #[non_exhaustive]
 pub enum EndpointEvent {
@@ -742,6 +761,70 @@ impl Endpoint {
             Ok(())
         })?;
         Ok(switched)
+    }
+
+    /// The transport reported that a datagram to `remote` was too big for the path: an ICMP
+    /// Packet Too Big (ICMPv6) or Fragmentation Needed (ICMPv4) for it, or a send refused for
+    /// its size. `max_datagram` is the largest datagram (UDP payload) the path carries, the
+    /// headers below DTLS taken off the reported MTU; `quoted`, when the report has it, is the
+    /// beginning of the datagram as the report quotes it (from its UDP payload on) or the
+    /// datagram the send refused.
+    ///
+    /// RFC 6347 4.1.1.1 and RFC 9147 section 4.4: "the DTLS record layer MUST inform the
+    /// upper layer protocol of the error". The handshake is told at once
+    /// ([`DTLSConn::datagram_too_big`]: records cut for the new size, a waiting flight sent
+    /// again); the caller, the record layer's other upper layer, gets what this returns.
+    ///
+    /// A quote that is not the beginning of one of the datagrams the association sent last
+    /// is a report not made by the path, and changes nothing: `Ok(None)` (RFC 8899 section
+    /// 4.6.1: "A PTB message that does not complete the validation MUST NOT be further
+    /// utilized"). A quote shorter than a record header cannot be checked and counts as
+    /// none. Without a quote the report is acted on, not `validated`: what the caller lets
+    /// through is its own check (ports, addresses, and RFC 9147 section 4.4's: "ignore any
+    /// such messages that indicate PMTUs below the IPv4 and IPv6 minimums of 576 and 1280
+    /// bytes").
+    ///
+    /// # Errors
+    ///
+    /// When `remote` names no association, or sending the flight again failed.
+    pub fn datagram_too_big(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        max_datagram: usize,
+        quoted: Option<&[u8]>,
+    ) -> Result<Option<DatagramTooBig>> {
+        let Some(conn) = self.connections.get_mut(&remote) else {
+            return Err(Error::InvalidRemoteAddress(remote));
+        };
+        let validated = match quoted.and_then(|quoted| conn.sent_datagram_begins_with(quoted)) {
+            Some(false) => {
+                log::debug!("a datagram-too-big report for {remote} quotes nothing sent: ignored");
+                return Ok(None);
+            }
+            Some(true) => true,
+            None => false,
+        };
+        let result = conn.datagram_too_big(now, max_datagram);
+        Self::queue_transmits(
+            &mut self.transmits,
+            conn,
+            now,
+            self.local_addr,
+            remote,
+            None,
+            self.transport_protocol,
+        );
+        let lowered = result?;
+        let max_datagram = conn.max_datagram();
+        Ok(Some(DatagramTooBig {
+            max_datagram,
+            max_write: conn
+                .record_overhead()
+                .map(|overhead| max_datagram.saturating_sub(overhead)),
+            validated,
+            lowered,
+        }))
     }
 
     /// Runs `action` on the association with `remote`, sets its timers and queues what it

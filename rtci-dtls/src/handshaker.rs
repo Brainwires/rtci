@@ -138,7 +138,7 @@ impl DTLSConn {
         self.handshake_steps(now)
     }
 
-    fn handshake_steps(&mut self, now: Instant) -> Result<()> {
+    pub(crate) fn handshake_steps(&mut self, now: Instant) -> Result<()> {
         loop {
             debug!(
                 "[handshake:{}] {}: {}",
@@ -193,6 +193,7 @@ impl DTLSConn {
 
         // Prepare flights
         self.current_retransmit_count = 0;
+        self.resent_for_too_big = false;
         self.early_data_retransmit_done = false;
         self.retransmit = self.current_flight.has_retransmit();
 
@@ -450,6 +451,7 @@ impl DTLSConn {
                 self.maximum_retransmit_number,
             );
             if self.retransmit {
+                self.resent_for_too_big = false;
                 // RFC 6347 4.2.4.1: retransmit, and double the timer up to its maximum. There
                 // is no count of retransmissions to run out of: the handshake deadline
                 // (`handle_timeout`) is what gives a handshake up.

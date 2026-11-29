@@ -58,6 +58,11 @@ pub(crate) struct DtlsHandlerContext {
     /// the `active` endpoint starts the handshake when ICE has a path; RFC 6347 section 4.2.4
     /// and RFC 9147 section 5.8 time the flight's retransmission, not its first sending).
     pub(crate) first_flight_due: Option<Instant>,
+
+    /// The smallest path MTU a datagram-too-big report gave for the path DTLS sends on (its
+    /// local and remote addresses), as `RTCPeerConnection::handle_datagram_too_big` took it:
+    /// a later report lowers it, never raises it (RFC 8201 section 4).
+    pub(crate) reported_path_mtu: Option<(std::net::SocketAddr, std::net::SocketAddr, u32)>,
 }
 
 impl DtlsHandlerContext {
@@ -71,6 +76,7 @@ impl DtlsHandlerContext {
             connect_requested: None,
             waiting_for_session: None,
             first_flight_due: None,
+            reported_path_mtu: None,
         }
     }
 }

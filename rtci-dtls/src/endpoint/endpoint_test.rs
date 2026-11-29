@@ -1823,6 +1823,124 @@ fn unanswered_retransmissions_are_sent_in_smaller_records() -> Result<()> {
     Ok(())
 }
 
+/// RFC 6347 4.1.1.1: "If there is a transport protocol indication (either via ICMP or via a
+/// refusal to send the datagram [...]), then the DTLS record layer MUST inform the upper
+/// layer protocol of the error", and the handshake, so informed, "SHOULD immediately attempt
+/// to fragment it". The client's flight with its certificate goes out in datagrams larger
+/// than 400 bytes; a report that quotes one of them and gives 400 bytes has the flight sent
+/// again at once in datagrams of at most 400, and the retransmission after the timer too. A
+/// second report does not send it again before the timer (a report is not authenticated), a
+/// report that quotes nothing sent changes nothing, and none raises the size.
+#[test]
+fn a_flight_too_big_for_the_path_is_sent_again_cut_for_it() -> Result<()> {
+    let mtu = 1200;
+    let path = 400;
+    let start = Instant::now();
+    let provider = provider();
+    let certificate =
+        Certificate::generate_self_signed(vec!["localhost".to_owned()], provider.crypto())?;
+    let builder = || {
+        ConfigBuilder::default()
+            .with_crypto_provider(provider.clone())
+            .with_cipher_suites(vec![SUITE])
+            .with_insecure_skip_verify(true)
+            .with_certificates(vec![certificate.clone()])
+            .with_client_auth(crate::config::ClientAuthType::RequireAnyClientCert)
+            .with_mtu(mtu)
+    };
+    let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+    let mut server = Endpoint::new(
+        server_addr(),
+        TransportProtocol::UDP,
+        Some(Arc::new(builder().build(false, None)?)),
+    );
+    client.connect(
+        start,
+        server_addr(),
+        Arc::new(builder().build(true, None)?),
+        None,
+    )?;
+    for _ in 0..2 {
+        let to_server = take_transmits(&mut client);
+        deliver(&mut server, client_addr(), to_server, start);
+        let to_client = take_transmits(&mut server);
+        deliver(&mut client, server_addr(), to_client, start);
+    }
+    let largest = |datagrams: &[BytesMut]| datagrams.iter().map(|d| d.len()).max().unwrap_or(0);
+    let first = take_transmits(&mut client);
+    assert!(
+        largest(&first) > path,
+        "precondition: the flight has a datagram larger than the path: {}",
+        largest(&first)
+    );
+    let too_big = first
+        .iter()
+        .find(|d| d.len() > path)
+        .expect("a datagram larger than the path");
+    let timer = client.poll_timeout(&server_addr()).expect("armed");
+
+    // A quote of nothing the client sent: not from the path, nothing changes.
+    let forged = vec![0x16u8; 40];
+    assert_eq!(
+        client.datagram_too_big(start, server_addr(), path, Some(&forged))?,
+        None
+    );
+    assert!(take_transmits(&mut client).is_empty());
+
+    // The report quotes the datagram: the flight goes again at once, cut for the path.
+    let report = client
+        .datagram_too_big(start, server_addr(), path, Some(&too_big[..48]))?
+        .expect("a report that quotes a datagram sent is taken");
+    assert!(report.validated && report.lowered);
+    assert_eq!(report.max_datagram, path);
+    let again = take_transmits(&mut client);
+    assert!(!again.is_empty(), "the flight is sent again at once");
+    assert!(largest(&again) <= path, "{}", largest(&again));
+    assert!(again.len() > first.len(), "cut into more datagrams");
+
+    // A second, lower report before the timer: the size goes down, nothing is sent again.
+    let report = client
+        .datagram_too_big(start, server_addr(), path - 50, None)?
+        .expect("taken");
+    assert!(!report.validated && report.lowered);
+    assert!(take_transmits(&mut client).is_empty());
+    // A report of a larger size does not raise it.
+    let report = client
+        .datagram_too_big(start, server_addr(), mtu, None)?
+        .expect("taken");
+    assert!(!report.lowered);
+    assert_eq!(report.max_datagram, path - 50);
+
+    // The retransmission after the timer is cut for the lowest size reported.
+    let now = client.poll_timeout(&server_addr()).expect("armed");
+    assert!(now >= timer, "the timer started again with the resend");
+    client.handle_timeout(server_addr(), now)?;
+    let retransmitted = take_transmits(&mut client);
+    assert!(!retransmitted.is_empty());
+    assert!(
+        largest(&retransmitted) <= path - 50,
+        "{}",
+        largest(&retransmitted)
+    );
+
+    // The server completes from it.
+    let (events, errored) = deliver(&mut server, client_addr(), retransmitted, now);
+    assert!(!errored);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, EndpointEvent::HandshakeComplete))
+    );
+    let to_client = take_transmits(&mut server);
+    let (events, _) = deliver(&mut client, server_addr(), to_client, now);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, EndpointEvent::HandshakeComplete))
+    );
+    Ok(())
+}
+
 /// RFC 6347 4.2.1: the ClientHello that answers HelloVerifyRequest repeats the first one's
 /// version, random, session id, cipher suites, compression methods (and extensions), with the
 /// cookie added.
