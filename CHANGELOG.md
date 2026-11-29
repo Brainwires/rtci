@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Video offers RFC 8627 FlexFEC by default** (`conf/should-7-flip-video-flexfec`; RFC 8854
+  sections 5.1 and 5.2; audit rows RFC8854-5.1-1 and -5.2-1 `partial` -> `tested`):
+  `DefaultInterceptorOptions::video_flexfec` is `true` (the `Chrome` profile keeps `false`).
+  A browser leaves `flexfec` out of its answer and keeps RTX; two engines with the default
+  negotiate FlexFEC alone (RFC 8627 section 1.1.7): repair by FEC and by retransmission on the
+  media SSRC, probe clusters filled with FEC. Interop gate and capacity instrument: runs FILL IN.
 - **FlexFEC fills probe clusters without a pacer, and fills them whole where there is no RTX**
   (`conf/should-7-congestion-and-fec`; RFC 8854 section 8: "when probing bandwidth ... FEC data
   SHOULD be used as the additional data"; audit row RFC8854-8-3 stays `partial`: draft-03 and

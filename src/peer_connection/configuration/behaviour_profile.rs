@@ -1187,7 +1187,7 @@ governed_behaviours! {
         id: "fec.video-flexfec",
         setting: "DefaultInterceptorOptions::video_flexfec",
         clause: "RFC 8854 5.2 (SHOULD), RFC 8627 1.1.7",
-        rfc: false => "false",
+        rfc: true => "true",
         chrome: false => "false",
         strict_rfc: true => "true",
         chrome_source: "libwebrtc media/engine/webrtc_video_engine.cc::GetDefaultSupportedFormats @ a222406d: flexfec-03 (the draft, not RFC 8627's flexfec) is pushed only with the WebRTC-FlexFEC-03-Advertised field trial; the Chromium fixtures carry no FlexFEC format",

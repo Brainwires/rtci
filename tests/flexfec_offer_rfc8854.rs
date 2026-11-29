@@ -99,11 +99,11 @@ fn offer_video(pc: &mut RTCPeerConnection) -> Result<String> {
     Ok(pc.create_offer(None)?.sdp)
 }
 
-/// The default (the `Rfc` profile): the video offer has RTX and no FlexFEC, and the chain no
-/// FlexFEC coder, so two default peers keep RFC 4588 retransmission (RFC 8627 section 1.1.7
-/// never applies).
+/// The default (the `Rfc` profile, RFC 8854 section 5.2): the video offer has RTX and
+/// FlexFEC (RFC 8627's `flexfec`, with its FEC SSRC group), and the chain the FlexFEC coder;
+/// the `Chrome` profile keeps RTX alone.
 #[test]
-fn by_default_video_offers_rtx_and_no_flexfec() -> Result<()> {
+fn by_default_video_offers_rtx_and_flexfec() -> Result<()> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs()?;
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
@@ -117,7 +117,7 @@ fn by_default_video_offers_rtx_and_no_flexfec() -> Result<()> {
         FLEXFEC_WIRE_IMAGE_SLOT,
         FLEXFEC_DECODER_SLOT,
     ] {
-        assert!(!slots.contains(&slot), "{slots:?}");
+        assert!(slots.contains(&slot), "{slots:?}");
     }
     let mut pc = RTCPeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new().build())
@@ -128,16 +128,16 @@ fn by_default_video_offers_rtx_and_no_flexfec() -> Result<()> {
     let encodings = encodings(&video);
     assert!(encodings.iter().any(|e| e == "rtx/90000"), "{video:#?}");
     assert!(
-        !encodings.iter().any(|e| e.starts_with("flexfec")),
+        encodings.iter().any(|e| e.starts_with("flexfec/")),
         "{video:#?}"
     );
     assert!(
-        !video
+        video
             .iter()
             .any(|line| line.starts_with("a=ssrc-group:FEC-FR")),
         "{video:#?}"
     );
-    assert!(!DefaultInterceptorOptions::default().video_flexfec);
+    assert!(DefaultInterceptorOptions::default().video_flexfec);
     assert!(!DefaultInterceptorOptions::for_profile(BehaviourProfile::Chrome).video_flexfec);
     Ok(())
 }

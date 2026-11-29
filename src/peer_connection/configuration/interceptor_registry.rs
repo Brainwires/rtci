@@ -509,15 +509,16 @@ pub struct DefaultInterceptorOptions {
     /// exact (those values zero) instead of carrying XOR noise in them.
     pub ulpfec_zero_mutable_extensions: bool,
     /// Whether video offers RFC 8627 FlexFEC (`video/flexfec`) and the chain sends and
-    /// recovers it ([`configure_video_flexfec`]). `false` by default; `true` in the
-    /// `StrictRfc` profile.
+    /// recovers it ([`configure_video_flexfec`]). `true` by default and in the `StrictRfc`
+    /// profile; `false` in the `Chrome` profile (libwebrtc advertises only `flexfec-03`, under
+    /// a field trial).
     ///
     /// RFC 8854 section 5.2: support for an SSRC-multiplexed FlexFEC stream "SHOULD be
     /// indicated by including video/flexfec ... in the SDP offer". RFC 8627 section 1.1.7: an
     /// answerer that supports FlexFEC and RTX and is offered both "MUST respond with an Answer
     /// containing only FLEX FEC", so with this on at both ends RTX is not negotiated for video
-    /// (repair of what FEC cannot rebuild is then by retransmission on the media SSRC). The
-    /// default keeps RTX: it is not offered.
+    /// (repair of what FEC cannot rebuild is then by retransmission on the media SSRC, and
+    /// probe clusters are filled with FEC). A browser does not know `flexfec` and keeps RTX.
     pub video_flexfec: bool,
     /// The application's latency budget for the FEC encoders of [`Self::video_red_ulpfec`] and
     /// [`Self::video_flexfec`] (RFC 8854 section 8: retransmission is preferred to FEC "when the
@@ -761,7 +762,7 @@ impl DefaultInterceptorOptions {
             receiver_reference_time_on_audio: false,
             video_red_ulpfec: false,
             ulpfec_zero_mutable_extensions: false,
-            video_flexfec: false,
+            video_flexfec: true,
             fec_latency_budget: Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
             circuit_breaker_packet_size: interceptor::CircuitBreakerPacketSize::default(),
             circuit_breaker: true,
