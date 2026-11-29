@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+The first release of the 0.4 line: train 37, the SHOULD pass of the clause-by-clause conformance
+work. No public API was removed or changed (the SemVer Check of the train compares with 0.3.0 and
+passes: additions only); the version is a new 0.x minor line because twenty-six defaults change,
+each listed under "Behaviour changes" with the setting that gives the 0.3 form where there is one:
+the pacer shares waiting streams by priority, RFC 8888 feedback goes early when a report's share is
+waiting, MID / RID header extensions leave a stream once the peer has reported it, `removeTrack`
+keeps the sender's stream and its BYE rules follow RFC 8108, an RTX stream nothing declares is
+associated by the request it answers, H.264 / H.265 format parameters are written by direction,
+SCTP probes a closed window rather than accepting past it, authenticated bad DTLS handshake
+messages get a fatal alert, a received `a=remote-candidates` is parsed and ignored, and more.
+Security: a DTLS Certificate message no longer allocates the length it announces before the octets
+arrive. Fixed before the release: five defects an independent review of the train found (RFC 8888
+early reports could be forced one per packet; no BYE for a colliding SSRC after `removeTrack`;
+FlexFEC probe clusters under-filled; stale retransmission requests could suppress NACKs; pacer
+weights stale after an SSRC change). New: `RTCPeerConnection::handle_datagram_too_big` and
+`OnPathMtuExceeded`, `RTCRtpSender::max_packet_expansion`, `RTCRtpReceiver::video_orientation`,
+remote `a=framerate` / `a=content`, the RFC 4733 redundant tone sender. Audit: 3 MUST rows open,
+none violated (as 0.3.0); 17 SHOULD rows open (0.3.0: 63). The capacity-instrument baseline is
+re-recorded on this tree; the merge-point rule holds against 0.3.0.
+
+### Security
+
+- **A DTLS Certificate message no longer allocates the certificate length it announces before
+  the octets arrive** (`conf/fuzz-3-corpora-oracles-regressions`). `HandshakeMessageCertificate::unmarshal`
+  sized each certificate's buffer from its three-octet length (`vec![0; len]`) and then read
+  into it, so a ten-octet message announcing a 16 MiB certificate cost a 16 MiB zeroed
+  allocation before failing. The buffer now grows with what is read; the message is refused
+  as before. Test: `rtci-dtls/tests/certificate_allocation.rs`.
+
 ### Behaviour changes
 
 - **rtci-video's `VideoSender` encodes at most at the size the peer's `a=imageattr` permits**
@@ -555,15 +586,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the RFC form must renege and deliver all 200, and is n/a when the channel is seen to stop at
   the reneged chunk. Every browser of the matrix is dcSCTP (Firefox since 146, Mozilla bug
   1997590), and each stops there.
-
-### Security
-
-- **A DTLS Certificate message no longer allocates the certificate length it announces before
-  the octets arrive** (`conf/fuzz-3-corpora-oracles-regressions`). `HandshakeMessageCertificate::unmarshal`
-  sized each certificate's buffer from its three-octet length (`vec![0; len]`) and then read
-  into it, so a ten-octet message announcing a 16 MiB certificate cost a 16 MiB zeroed
-  allocation before failing. The buffer now grows with what is read; the message is refused
-  as before. Test: `rtci-dtls/tests/certificate_allocation.rs`.
 
 ## [0.3.0] - 2026-11-29
 
