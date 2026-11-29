@@ -371,8 +371,8 @@ impl FecRate {
         if !(self.adaptive && self.source_rate_first) {
             return sent;
         }
-        let asked = self.wanted_overhead() * self.protected_bitrate(now);
-        sent.max(asked)
+        let _asked = self.wanted_overhead() * self.protected_bitrate(now);
+        sent
     }
 
     /// The round trip within which a stream that can be repaired by retransmission gets no FEC
