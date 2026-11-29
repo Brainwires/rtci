@@ -1502,3 +1502,56 @@ fn a_charset_attribute_selects_how_the_text_is_read() {
     let no_charset = with("UTF-8", b"x").unwrap();
     assert_eq!(no_charset.charset(), Charset::Utf8);
 }
+
+/// RFC 8866 section 6.10: the charset-dependent text is in the set `a=charset` names, so the
+/// octets written for a description are in that set, the inverse of what `unmarshal` reads
+/// (found by the `description_roundtrip` fuzz target: `marshal()` is UTF-8 text, and its
+/// bytes read back under ISO-8859-1 or an unsupported set turned each character above 127
+/// into two).
+#[test]
+fn a_description_is_written_in_the_character_set_it_names() {
+    let read = |charset: &str, name: &[u8]| {
+        let mut bytes = format!("{V}{O}").into_bytes();
+        bytes.extend_from_slice(b"s=");
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(b"\r\n");
+        bytes.extend_from_slice(T.as_bytes());
+        bytes.extend_from_slice(format!("a=charset:{charset}\r\n").as_bytes());
+        SessionDescription::unmarshal(&mut Cursor::new(&bytes)).unwrap()
+    };
+    for (charset, name) in [
+        ("ISO-8859-1", &b"caf\xe9"[..]),
+        ("x-unknown-set", &b"\xa4\xe9\xff"[..]),
+    ] {
+        let sd = read(charset, name);
+        // Precondition: the text holds characters above 127, which UTF-8 writes as two octets.
+        assert!(
+            sd.session_name.chars().any(|c| u32::from(c) > 127),
+            "{charset}"
+        );
+        let written = sd.marshal_bytes().unwrap();
+        let mut line = b"s=".to_vec();
+        line.extend_from_slice(name);
+        line.extend_from_slice(b"\r\n");
+        assert!(
+            written.windows(line.len()).any(|w| w == line),
+            "{charset}: the name is written as the octets it was read from"
+        );
+        let again = SessionDescription::unmarshal(&mut Cursor::new(&written)).unwrap();
+        assert_eq!(again.session_name, sd.session_name, "{charset}");
+        assert_eq!(again.marshal_bytes().unwrap(), written, "{charset}");
+    }
+
+    // UTF-8, named or not, is the text as it is.
+    let utf8 = read("UTF-8", "caf\u{e9}".as_bytes());
+    assert_eq!(utf8.marshal_bytes().unwrap(), utf8.marshal().into_bytes());
+
+    // A character the named set cannot hold is refused rather than written in another set.
+    let mut latin1 = read("ISO-8859-1", b"cafe");
+    latin1.session_name = "\u{20ac}".to_owned();
+    assert!(latin1.marshal_bytes().is_err());
+    let mut ascii = read("US-ASCII", b"cafe");
+    assert!(ascii.marshal_bytes().is_ok());
+    ascii.session_name = "caf\u{e9}".to_owned();
+    assert!(ascii.marshal_bytes().is_err());
+}

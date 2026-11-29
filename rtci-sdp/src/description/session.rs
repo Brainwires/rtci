@@ -804,6 +804,35 @@ impl SessionDescription {
         self.to_string()
     }
 
+    /// [`marshal`](Self::marshal) as the octets to send: the text in the character set the
+    /// description names with `a=charset` (RFC 8866 section 6.10), the inverse of what
+    /// [`unmarshal`](Self::unmarshal) does with the bytes it reads. UTF-8 (named, or no
+    /// `a=charset`) is the text as it is; ISO-8859-1 and an unsupported set (whose strings are
+    /// octet strings) write each character as the octet of its code point; US-ASCII writes
+    /// 7-bit text. `marshal` returns the text as a Rust string, which is UTF-8 whatever the
+    /// description names: sending those bytes for a description that names another set would
+    /// have the peer read every character above 127 as two or more others.
+    ///
+    /// # Errors
+    ///
+    /// A character the named set cannot hold (above U+00FF for ISO-8859-1 or an unsupported
+    /// set, above U+007F for US-ASCII), or an `a=charset` value whose octets would no longer
+    /// name a set of the same kind.
+    pub fn marshal_bytes(&self) -> Result<Vec<u8>> {
+        let text = self.marshal();
+        let charset = declared_charset(text.as_bytes()).unwrap_or(Charset::Utf8);
+        let bytes = encode(&text, &charset)?;
+        // What a reader will take the octets to be in: the same kind of set (an unsupported
+        // set's name may read differently once written as octets, but stays unsupported).
+        let read_as = declared_charset(&bytes).unwrap_or(Charset::Utf8);
+        if std::mem::discriminant(&read_as) != std::mem::discriminant(&charset) {
+            return Err(Error::SdpInvalidValue(format!(
+                "a=charset:{charset:?} cannot be written so that it still names that set"
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// Unmarshal deserializes a session description, with [`ParseOptions::strict`]: the
     /// RFC 8866 section 9 grammar, line by line and in its order.
     ///
@@ -1039,6 +1068,27 @@ fn decode(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
             bytes.iter().map(|&b| char::from(b)).collect(),
         )),
     }
+}
+
+/// The octets of `text` in `charset`: the inverse of [`decode`].
+fn encode(text: &str, charset: &Charset) -> Result<Vec<u8>> {
+    let limit = match charset {
+        Charset::Utf8 => return Ok(text.as_bytes().to_vec()),
+        Charset::Ascii => 0x7f,
+        Charset::Latin1 | Charset::Other(_) => 0xff,
+    };
+    text.chars()
+        .map(|c| {
+            u8::try_from(u32::from(c))
+                .ok()
+                .filter(|&b| u32::from(b) <= limit)
+                .ok_or_else(|| {
+                    Error::SdpInvalidValue(format!(
+                        "{c:?} cannot be written in a=charset {charset:?} (RFC 8866 section 6.10)"
+                    ))
+                })
+        })
+        .collect()
 }
 
 /// A description that does not parse, and where: what

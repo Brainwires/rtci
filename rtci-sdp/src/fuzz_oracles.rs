@@ -137,7 +137,8 @@ fn read_everything(session: &SessionDescription) {
 /// the payload type lookups both ways, every typed accessor, `validate`, and a marshal and
 /// second parse of the result. Beyond "no panic", it checks two properties:
 ///
-/// * what the strict parser accepted is written as text the strict parser accepts again, and
+/// * what the strict parser accepted from bytes is written, in the character set the
+///   description names (`marshal_bytes`), as octets the strict parser accepts again, and
 ///   writing that again changes nothing (parse and marshal are a fixed point);
 /// * the same for the lenient parser, with itself.
 pub fn description_roundtrip(data: &[u8]) {
@@ -145,9 +146,19 @@ pub fn description_roundtrip(data: &[u8]) {
     if let Ok(session) = SessionDescription::unmarshal(&mut cursor) {
         read_everything(&session);
         let text = session.marshal();
-        let again = SessionDescription::unmarshal(&mut std::io::Cursor::new(text.as_bytes()))
+        // Bytes in, bytes out: written in the character set the description names
+        // (`a=charset`), as `unmarshal` read them.
+        let bytes = session
+            .marshal_bytes()
+            .expect("a description read from bytes is written in the set it names");
+        let again = SessionDescription::unmarshal(&mut std::io::Cursor::new(&bytes))
             .expect("what the strict parser accepted is written as valid SDP");
         assert_eq!(again.marshal(), text);
+        assert_eq!(
+            again.marshal_bytes().ok(),
+            Some(bytes),
+            "and as the same octets"
+        );
     }
 
     let lenient = ParseOptions::lenient();
