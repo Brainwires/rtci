@@ -105,3 +105,38 @@ fn a_one_bit_vector_carries_no_large_delta() -> Result<()> {
     );
     Ok(())
 }
+
+/// libwebrtc `TransportFeedbackPaddingBackwardsCompatibility`: old senders padded with up to
+/// three zero octets without setting the P bit. The packet still reads as the same feedback:
+/// the chunks and deltas the status count calls for, and nothing from the padding.
+#[test]
+fn zero_padding_without_the_p_bit_reads_as_the_same_feedback() -> Result<()> {
+    let feedback = TransportLayerCc {
+        sender_ssrc: 1,
+        media_ssrc: 2,
+        base_sequence_number: 7,
+        packet_status_count: 1,
+        reference_time: 3,
+        fb_pkt_count: 4,
+        packet_chunks: vec![PacketStatusChunk::RunLengthChunk(run(
+            SymbolTypeTcc::PacketReceivedSmallDelta,
+            1,
+        ))],
+        recv_deltas: vec![RecvDelta {
+            type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
+            delta: 1_000,
+        }],
+    };
+    let mut raw = feedback.marshal()?.to_vec();
+    // 20 octets, one chunk, one delta: 23, padded to 24 with the P bit and a count of 1.
+    assert_eq!(24, raw.len());
+    assert_eq!(0x20, raw[0] & 0x20);
+    assert_eq!(1, raw[23]);
+    raw[0] &= !0x20;
+    raw[23] = 0;
+    assert_eq!(
+        feedback,
+        TransportLayerCc::unmarshal(&mut Bytes::from(raw))?
+    );
+    Ok(())
+}
