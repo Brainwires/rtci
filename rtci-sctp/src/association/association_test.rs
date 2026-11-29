@@ -2427,3 +2427,6 @@ mod partial_delivery_test;
 
 #[path = "reset_answer_test.rs"]
 mod reset_answer_test;
+
+#[path = "wrap_soak_test.rs"]
+mod wrap_soak_test;
