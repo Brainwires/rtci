@@ -549,7 +549,7 @@ fn the_estimator_is_updated_within_every_response_time_under_the_drafts_cadence(
     // Delivery is stepped by 1 ms: a gap may read up to 1 ms long.
     const STEP: Duration = Duration::from_millis(1);
 
-    let (updates, last_sent) = estimator_updates(CongestionFeedbackCadence::PerFrame);
+    let (updates, last_sent) = estimator_updates(CongestionFeedbackCadence::ReceivedMedia);
     assert!(
         updates.len() >= 45,
         "{} updates: {updates:?}",
