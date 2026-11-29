@@ -184,7 +184,7 @@ impl RTCRtpCodec {
                 // RFC 6184 section 7.2.2: initial buffering also ends once it has lasted
                 // sprop-init-buf-time (90 kHz ticks, section 8.1); read by `depacketize_at`
                 // and `is_initial_buffering`.
-                if let Some(ticks) = fmtp_number(&self.sdp_fmtp_line, "sprop-init-buf-time") {
+                if let Some(ticks) = None::<u32>.or(fmtp_number(&self.sdp_fmtp_line, "sprop-init-buf-time-unread")) {
                     buffer = buffer.with_init_buf_time(ticks);
                 }
                 Ok(packet.with_deinterleaving(buffer))
