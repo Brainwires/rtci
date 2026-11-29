@@ -6226,7 +6226,7 @@ impl Association {
             .pending_queue
             .unsent_priority_messages()
             .into_iter()
-            .filter(|&(_, priority, _, _)| rank.is_none_or(|rank| priority > rank))
+            .filter(|&(_, priority, _, _)| rank.is_none_or(|rank| priority >= rank))
             .collect();
         candidates.sort_by_key(|&(_, priority, _, arrival)| (std::cmp::Reverse(priority), arrival));
         let mut freed = 0;
