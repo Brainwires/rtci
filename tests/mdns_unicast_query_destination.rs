@@ -14,6 +14,7 @@ use rtci::peer_connection::RTCPeerConnection;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::transport::RTCIceCandidateInit;
 use rtci::sansio::Protocol;
 use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
@@ -154,5 +155,60 @@ fn a_unicast_query_from_off_the_link_is_ignored() -> Result<(), Box<dyn std::err
         responses(&mut pc),
         vec!["10.0.0.50:5353".parse::<SocketAddr>()?]
     );
+    Ok(())
+}
+
+/// The class field of the last question of the first mDNS query the answerer of a data-channel
+/// session sends for a remote `.local` candidate, with
+/// `with_multicast_dns_unicast_response(unicast_response)`.
+fn first_query_class(unicast_response: bool) -> Result<[u8; 2], Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    let mut offerer = RTCPeerConnectionBuilder::new().build(now)?;
+    offerer.create_data_channel("data", None)?;
+    let offer = offerer.create_offer(None)?;
+    offerer.set_local_description(now, offer.clone())?;
+    let mut answerer = RTCPeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_multicast_dns_unicast_response(unicast_response)
+                .build(),
+        )
+        .build(now)?;
+    answerer.set_remote_description(now, RTCSessionDescription::offer(offer.sdp)?)?;
+    let answer = answerer.create_answer(None)?;
+    answerer.set_local_description(now, answer)?;
+    answerer.add_remote_candidate(RTCIceCandidateInit {
+        candidate:
+            "candidate:1 1 udp 2130706431 61b445d2-6503-41ac-96ce-ee3edac00e9f.local 5000 typ host"
+                .to_owned(),
+        sdp_mid: Some("0".to_owned()),
+        ..Default::default()
+    })?;
+    let mut at = now;
+    while at < now + Duration::from_secs(1) {
+        answerer.handle_timeout(at)?;
+        while let Some(w) = answerer.poll_write() {
+            if w.transport.peer_addr == GROUP.parse::<SocketAddr>()? && w.message.len() > 2 {
+                assert_eq!(w.message[2] & 0x80, 0, "a query");
+                let n = w.message.len();
+                return Ok([w.message[n - 2], w.message[n - 1]]);
+            }
+        }
+        while answerer.poll_event().is_some() {}
+        at += Duration::from_millis(5);
+    }
+    panic!("no mDNS query for the .local candidate");
+}
+
+/// draft-ietf-mmusic-mdns-ice-candidates 3.2.1: "The ICE agent SHOULD set the unicast-response
+/// bit of the corresponding mDNS query message" (RFC 6762 section 5.4: the top bit of the
+/// question's class). With the setting the first query asks QU; by default (RFC 6762 section
+/// 15.1: the socket may not be the first on port 5353, measured in rtci-mdns
+/// `the_unicast_response_bit_costs_a_second_when_another_socket_holds_the_port`) it asks QM.
+#[test]
+fn with_the_setting_the_first_query_asks_for_a_unicast_response()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(first_query_class(true)?, [0x80, 0x01], "QU, class IN");
+    assert_eq!(first_query_class(false)?, [0x00, 0x01], "QM, class IN");
     Ok(())
 }
