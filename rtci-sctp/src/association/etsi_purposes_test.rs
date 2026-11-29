@@ -34,6 +34,55 @@ fn connecting() -> (Association, Instant) {
     (a, now)
 }
 
+/// imh-i-3-2: an INIT ACK too small for its mandatory fields (Chunk Length 8) in COOKIE-WAIT.
+/// The chunk does not parse and its packet is discarded (FreeBSD's behaviour; RFC 9260
+/// prescribes no answer to a malformed INIT ACK): the endpoint stays in COOKIE-WAIT, T1-init
+/// sends the INIT again, and a proper INIT ACK still completes the step.
+#[test]
+fn an_init_ack_too_small_for_its_fields_is_discarded_in_cookie_wait() {
+    let (mut a, now) = connecting();
+    let raw = packet_to(&a, &[raw_chunk(CT_INIT_ACK.0, 0, &[1, 2, 3, 4])]);
+    inject(&mut a, now, raw);
+    assert_eq!(AssociationState::CookieWait, a.state());
+    assert!(!a.is_ended());
+    assert!(sent_datagrams(&mut a, now).is_empty(), "nothing answers it");
+
+    let due = a.timers.get(Timer::T1Init).expect("T1-init still runs");
+    a.handle_timeout(due);
+    assert_eq!(
+        1,
+        chunks_of_type(&sent_datagrams(&mut a, due), CT_INIT.0).len(),
+        "the INIT is sent again"
+    );
+    let init_ack = init_chunk(CT_INIT_ACK.0, 4242, 9000, &[raw_tlv(7, b"cookie")]);
+    let raw = packet_to(&a, &[init_ack]);
+    inject(&mut a, due, raw);
+    assert_eq!(AssociationState::CookieEchoed, a.state());
+}
+
+/// dm-o-4-7-2: a SHUTDOWN ACK in ESTABLISHED. RFC 9260 acts on one in SHUTDOWN-SENT and
+/// SHUTDOWN-ACK-SENT (9.2) and in COOKIE-WAIT / COOKIE-ECHOED (8.5.1 E); in ESTABLISHED it is
+/// silently discarded: nothing is answered, and the association carries on.
+#[test]
+fn a_shutdown_ack_in_established_is_discarded() {
+    let mut link = connected_link(361);
+    let now = link.now;
+    let a = link.server.conn();
+    let raw = packet_to(a, &[raw_chunk(CT_SHUTDOWN_ACK.0, 0, &[])]);
+    inject(a, now, raw);
+    assert_eq!(AssociationState::Established, a.state());
+    let sent = sent_after(a, now, Duration::from_secs(1));
+    assert!(
+        sent.iter().all(|d| !types(d).contains(&CT_SHUTDOWN_COMPLETE.0)
+            && !types(d).contains(&CT_ABORT.0)),
+        "nothing answers it: {sent:?}"
+    );
+    let tsn = a.peer_last_tsn.wrapping_add(1);
+    let raw = packet_to(a, &[data_chunk(tsn, 1, 0, b"after")]);
+    inject(a, now + Duration::from_secs(1), raw);
+    assert_eq!(vec![Bytes::from_static(b"after")], read_all(a, 1));
+}
+
 /// The server of a connected link after the client's SHUTDOWN: in SHUTDOWN-ACK-SENT, its
 /// SHUTDOWN ACK sent.
 fn in_shutdown_ack_sent(seed: u64) -> (crate::endpoint::link_test::Link, Instant) {
@@ -135,3 +184,32 @@ fn a_shutdown_ack_bundled_with_data_completes_the_shutdown_alone() {
     assert!(a.is_ended());
 }
 
+/// RFC 9260 8.3: "the sender of the HEARTBEAT chunk ... SHOULD ... compute an RTT" from the
+/// HEARTBEAT ACK that answers it. One that echoes information this side did not send (a
+/// forged or stale one, dcSCTP's case) is no answer: it gives no RTT sample and leaves the
+/// HEARTBEAT outstanding, which the genuine answer then completes.
+#[test]
+fn a_heartbeat_ack_that_echoes_other_information_gives_no_rtt() {
+    let mut link = connected_link(364);
+    let a = link.server.conn();
+    let due = a
+        .timers
+        .get(Timer::Heartbeat)
+        .expect("the heartbeat timer runs");
+    a.handle_timeout(due);
+    let heartbeat = chunks_of_type(&sent_datagrams(a, due), CT_HEARTBEAT.0).remove(0);
+    let srtt = a.rto_mgr.srtt;
+    assert!(a.heartbeat_outstanding.is_some(), "precondition");
+
+    let answered = due + Duration::from_millis(400);
+    for forged in [raw_tlv(1, &[9; 16]), raw_tlv(1, &heartbeat[8..16])] {
+        let raw = packet_to(a, &[raw_chunk(CT_HEARTBEAT_ACK.0, 0, &forged)]);
+        inject(a, answered, raw);
+        assert_eq!(srtt, a.rto_mgr.srtt, "no RTT from {forged:?}");
+        assert!(a.heartbeat_outstanding.is_some());
+    }
+    let raw = packet_to(a, &[raw_chunk(CT_HEARTBEAT_ACK.0, 0, &heartbeat[4..])]);
+    inject(a, answered, raw);
+    assert_ne!(srtt, a.rto_mgr.srtt, "the genuine answer is a sample");
+    assert!(a.heartbeat_outstanding.is_none());
+}
