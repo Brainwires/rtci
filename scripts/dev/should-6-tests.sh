@@ -18,7 +18,7 @@ run() {
         fi
     done
 }
-run "cargo test -p rtci-mdns --lib -- test_a_query_given_with_its_unicast_destination test_a_unicast_query_from_off_the_link test_query_received_by_unicast_is_answered the_unicast_response_bit_costs test_unicast_response_bit_is_set_on_the_first_query_only --nocapture" \
+run "cargo test -p rtci-mdns --lib -- test_a_query_given_with_its_unicast_destination test_a_unicast_query_from_off_the_link test_query_received_by_unicast_is_answered the_unicast_response_bit_costs test_unicast_response_bit_is_set_on_the_first_query_only --show-output" \
     the_unicast_response_bit_costs_a_second_when_another_socket_holds_the_port \
     test_unicast_response_bit_is_set_on_the_first_query_only \
     test_a_query_given_with_its_unicast_destination_is_answered_as_qu_by_default \
@@ -42,7 +42,7 @@ run "cargo test -p rtci-interceptor --test rtcp_session_leap_seconds" \
 run "cargo test -p rtci-interceptor --test rfc8888_leap_seconds" \
     with_the_setting_no_report_is_generated_near_a_leap_second \
     with_the_setting_a_report_stamped_near_a_leap_second_gives_no_arrival_times
-run "cargo test -p rtci-interceptor --test congestion_control_limits -- two_seconds_without_feedback_cut_the_target --nocapture" \
+run "cargo test -p rtci-interceptor --test congestion_control_limits -- two_seconds_without_feedback_cut_the_target --show-output" \
     two_seconds_without_feedback_cut_the_target
 run "cargo test -p rtci-video --lib -- rpsi the_last_picture_decoded an_h265_picture" \
     a_key_frame_request_names_the_last_decoded_picture_in_an_rpsi \
