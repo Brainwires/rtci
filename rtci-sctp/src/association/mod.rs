@@ -4338,9 +4338,12 @@ impl Association {
 
         // The highest TSN this SACK acknowledges: every outstanding TSN below it is one the
         // SACK reports missing (RFC 9260 7.2.4).
+        // A block whose Start is past its End covers no TSN (RFC 9260 3.3.4: the TSNs from
+        // Start to End): it reports nothing received, so nothing missing below it either.
         let highest_reported = d
             .gap_ack_blocks
             .iter()
+            .filter(|g| g.start <= g.end)
             .map(|g| d.cumulative_tsn_ack.wrapping_add(g.end as u32))
             .fold(d.cumulative_tsn_ack, |highest, tsn| {
                 if sna32gt(tsn, highest) { tsn } else { highest }
