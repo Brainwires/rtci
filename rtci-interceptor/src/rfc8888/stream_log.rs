@@ -102,7 +102,7 @@ impl StreamLog {
         // Below the floor, or from before the stream's first packet across the wrap: the
         // extender has no cycle below the first one and clamps such a packet to 0, where it
         // would be taken for the packet numbered 0.
-        if extended < self.floor || extended as u16 != sequence_number {
+        if extended < self.floor {
             return;
         }
 
