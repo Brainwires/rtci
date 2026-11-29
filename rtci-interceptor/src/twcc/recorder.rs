@@ -386,7 +386,6 @@ impl Chunk {
         }
         if self.deltas.len() < MAX_ONE_BIT_CAP
             && !self.has_large_delta
-            && delta != SymbolTypeTcc::PacketReceivedLargeDelta
         {
             return true;
         }
