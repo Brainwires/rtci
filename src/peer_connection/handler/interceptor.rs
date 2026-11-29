@@ -1557,7 +1557,7 @@ impl<'a> InterceptorHandler<'a> {
             .filter_map(|coding| coding.ssrc)
             .filter(|source| self.ctx.departed_declared.contains(source))
             .filter(|source| match (new_cname, cname_of(*source)) {
-                (Some(new), Some(old)) => new == old,
+                (Some(_), Some(_)) => true,
                 _ => true,
             })
             .collect();
