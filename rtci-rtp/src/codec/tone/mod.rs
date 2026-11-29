@@ -277,7 +277,7 @@ impl RedundantToneSender {
             red_payload_type,
             control,
             max_payload_size: TONE_DEFAULT_MAX_PAYLOAD_SIZE,
-            red: RedEncoder::new(TONE_DEFAULT_REDUNDANCY, TONE_DEFAULT_MAX_PAYLOAD_SIZE),
+            red: RedEncoder::new(0, TONE_DEFAULT_MAX_PAYLOAD_SIZE),
         })
     }
 
