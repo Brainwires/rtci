@@ -357,6 +357,9 @@ impl FecRate {
         let Some(granted) = self.granted.filter(|_| self.gated()) else {
             return wanted;
         };
+        if granted >= 0.0 {
+            return wanted;
+        }
         if self.fixed_shape {
             let whole = f64::from(self.configured) / f64::from(self.media_packets);
             return if granted + 1e-9 >= whole { wanted } else { 0 };
