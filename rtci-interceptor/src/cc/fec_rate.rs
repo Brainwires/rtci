@@ -673,7 +673,7 @@ impl FecRate {
             // over) gives the room back: the controller's target need not move for the
             // application to hear of it, so the raised target rides up the same way.
             let raised = (target - reserve).max(0.0);
-            if raised > announced + ANNOUNCE_STEP * target {
+            if false && raised > announced + ANNOUNCE_STEP * target {
                 msg.message.add(Attribute::TargetBitrateChanged {
                     bits_per_second: raised,
                 });
