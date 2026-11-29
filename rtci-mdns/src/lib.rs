@@ -58,9 +58,11 @@
 //! let query_id = conn.query_now(Instant::now(), "mydevice.local");
 //! assert!(conn.is_query_pending(query_id));
 //!
-//! // Get the packet to send (would be sent via UDP to 224.0.0.251:5353)
+//! // Get the packets to send (would be sent via UDP to 224.0.0.251:5353): the A question,
+//! // then the AAAA question, each in a message of its own
 //! let packet = conn.poll_write().expect("should have a query packet");
 //! assert_eq!(packet.transport.peer_addr.to_string(), "224.0.0.251:5353");
+//! assert!(conn.poll_write().is_some(), "the AAAA question");
 //!
 //! // When a response arrives, call handle_read() and check for events
 //! // Events will contain QueryAnswered with the resolved address
