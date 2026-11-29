@@ -231,6 +231,9 @@ pub(crate) struct TurnLink {
     /// ALTERNATE-SERVER redirects followed in this resolution (RFC 8489 section 10: at most
     /// a few, against loops).
     redirects: u8,
+    /// The servers this resolution's Allocate went to, against a redirection back to one of
+    /// them (RFC 8489 section 10).
+    redirect_guard: stun::alternate::RedirectGuard,
     /// A link whose server left the list a new ICE generation took (new credentials, say)
     /// while its relayed candidate carried the data: kept, refreshed and relaying, until the
     /// agent no longer uses that path (RFC 8445 section 9: "during the restart, data can
@@ -510,6 +513,7 @@ impl EngineTurn {
                     held: HashMap::new(),
                     generation: None,
                     redirects: 0,
+                    redirect_guard: stun::alternate::RedirectGuard::new(),
                     retiring: false,
                 });
             }
@@ -779,6 +783,7 @@ impl RTCPeerConnection {
             let link = &mut self.streams.turn.links[index];
             link.generation = Some(generation);
             link.redirects = 0;
+            link.redirect_guard = stun::alternate::RedirectGuard::new();
             match link.url.host.parse::<IpAddr>() {
                 Ok(ip) => {
                     let addr = SocketAddr::new(ip, link.url.port);
@@ -1348,11 +1353,20 @@ impl RTCPeerConnection {
         let original = server
             .map(|s| s.ip())
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        // RFC 8489 section 10: "If the client has been redirected to a server to which it has
+        // already sent this request within the last five minutes, it MUST ignore the
+        // redirection and consider the transaction to have failed."
+        if code == Some(ErrorCode(300))
+            && let Some(server) = server
+        {
+            link.redirect_guard.sent_to(server, now);
+        }
         if code == Some(ErrorCode(300))
             && link.redirects < MAX_REDIRECTS
             && let turn::client::RequestError::Rejected(response) = &err
             && let Some(alternate) = response.alternate_server
             && stun::alternate::is_usable_alternate(alternate, original)
+            && link.redirect_guard.follow(alternate, now)
         {
             debug!("{}: trying the alternate server {alternate}", link.url);
             link.redirects += 1;

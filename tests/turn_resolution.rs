@@ -372,6 +372,25 @@ fn a_300_to_an_address_that_names_no_server_is_not_followed() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8489 section 10: "If the client has been redirected to a server to which it has already
+/// sent this request within the last five minutes, it MUST ignore the redirection and consider
+/// the transaction to have failed." The server redirects to the alternate, which redirects
+/// back: the engine does not go back, and the link fails.
+#[test]
+fn a_redirection_back_to_a_server_already_tried_is_not_followed() -> Result<()> {
+    let h = Harness::new(&[
+        (a(SERVER), 300, Some(a(ALTERNATE))),
+        (a(ALTERNATE), 300, Some(a(SERVER))),
+    ])?;
+    assert_eq!(
+        h.connects,
+        vec![a(SERVER), a(ALTERNATE)],
+        "the redirection back to the first server was followed"
+    );
+    assert!(h.relayed().is_empty(), "{:?}", h.relayed());
+    Ok(())
+}
+
 /// RFC 5928 section 3: "After an allocation succeeds or all the allocations fail, the
 /// resolution context MUST be discarded, and the resolution algorithm MUST be restarted from
 /// the beginning for any subsequent allocation." A server refusing with 403 fails the link;
