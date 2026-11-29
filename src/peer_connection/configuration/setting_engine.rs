@@ -3810,7 +3810,8 @@ impl SettingEngineBuilder {
     /// 8839 section 4.4.2.2), so it always takes the pair they name and answers with that
     /// candidate.
     pub fn with_answer_destination_from_remote_candidates(mut self, named: bool) -> Self {
-        self.0.answer_destination_from_remote_candidates = named;
+        // MUTATION: the setting does not reach the engine.
+        let _ = named;
         self
     }
 
