@@ -361,7 +361,8 @@ pub(crate) const FINISHED_VERIFY_DATA_LENGTH: usize = 12;
 fn read_body<R: Read>(reader: &mut R, length: u32) -> Result<Vec<u8>> {
     let mut body = vec![];
     reader.take(length as u64).read_to_end(&mut body)?;
-    if body.len() != length as usize {
+    // MUTATION (dtls-38-header): a body shorter than its length is taken.
+    if body.len() != length as usize && false {
         return Err(Error::ErrBufferTooSmall);
     }
     Ok(body)
