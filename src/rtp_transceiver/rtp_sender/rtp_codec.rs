@@ -135,7 +135,10 @@ impl RTCRtpCodec {
     /// Creates an H.264 depacketizer for a stream received with this codec, configured from
     /// the sender's stream properties in its fmtp line: with `packetization-mode=2` NAL units
     /// leave in decoding order through a de-interleaving buffer sized by
-    /// `sprop-interleaving-depth` and `sprop-max-don-diff` (RFC 6184 sections 7.2.2, 8.1).
+    /// `sprop-interleaving-depth` and `sprop-max-don-diff` (RFC 6184 sections 7.2.2, 8.1),
+    /// whose initial buffering also ends after `sprop-init-buf-time` when the packets are
+    /// given with their arrival time (`H264Packet::depacketize_at`,
+    /// `H264Packet::is_initial_buffering`).
     ///
     /// Use it on a remote track's codec: its fmtp line is the one the sender described.
     ///
@@ -172,13 +175,20 @@ impl RTCRtpCodec {
         let packet = rtp::codec::h264::H264Packet::default();
         match h264_packetization_mode(&self.sdp_fmtp_line) {
             0 | 1 => Ok(packet),
-            2 => Ok(packet.with_deinterleaving(
-                rtp::codec::h264::H264DeinterleavingBuffer::new(
+            2 => {
+                let mut buffer = rtp::codec::h264::H264DeinterleavingBuffer::new(
                     fmtp_number(&self.sdp_fmtp_line, "sprop-interleaving-depth").unwrap_or(0),
                     fmtp_number(&self.sdp_fmtp_line, "sprop-max-don-diff"),
                 )
-                .with_literal_pdon(literal_pdon),
-            )),
+                .with_literal_pdon(literal_pdon);
+                // RFC 6184 section 7.2.2: initial buffering also ends once it has lasted
+                // sprop-init-buf-time (90 kHz ticks, section 8.1); read by `depacketize_at`
+                // and `is_initial_buffering`.
+                if let Some(ticks) = fmtp_number(&self.sdp_fmtp_line, "sprop-init-buf-time") {
+                    buffer = buffer.with_init_buf_time(ticks);
+                }
+                Ok(packet.with_deinterleaving(buffer))
+            }
             other => Err(Error::Other(format!(
                 "H.264 packetization-mode is 0, 1 or 2, not {other}"
             ))),

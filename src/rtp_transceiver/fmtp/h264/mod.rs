@@ -32,8 +32,9 @@ const DEFAULT_PACKETIZATION_MODE: &str = "0";
 ///   de-interleaving buffer (`RTCRtpCodec::h264_depacketizer`). `sprop-deint-buf-req` (P):
 ///   the buffer holds `MAX_DEINTERLEAVING_BYTES`, the `deint-buf-cap` this endpoint states,
 ///   so a stream within it needs nothing more. `sprop-init-buf-time` (P): when decoding may
-///   start, the decoder's to apply (`H264DeinterleavingBuffer::with_init_buf_time` for a
-///   receiver that holds its own buffer; the depacketizer has no clock).
+///   start; the depacketizer's buffer takes it (`H264DeinterleavingBuffer::with_init_buf_time`)
+///   and ends initial buffering by it when packets are given with their arrival time
+///   (`H264Packet::depacketize_at`, `H264Packet::is_initial_buffering`).
 /// - `sprop-parameter-sets`, `sprop-level-parameter-sets` (S): the peer's are decoded for the
 ///   application's decoder (`RTCRtpCodec::sprop_parameter_sets`); this endpoint never writes
 ///   `sprop-parameter-sets` (`h264_generated_fmtp`).

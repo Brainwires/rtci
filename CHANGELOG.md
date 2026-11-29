@@ -303,6 +303,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **H.264 interleaved mode: `sprop-init-buf-time` from the sender's fmtp line, and initial
+  buffering ended by it** (`conf/must-3-last-open-rows`; RFC 6184 section 7.2.2: initial
+  buffering lasts until "Initial buffering has lasted for the duration equal to or greater than
+  the value of the OPTIONAL sprop-init-buf-time media type parameter"; audit row
+  RFC6184-7.2.2-1, now `setting`, measured). `RTCRtpCodec::h264_depacketizer` and the media
+  engine's depacketizers give the buffer the stream's `sprop-init-buf-time`; new
+  `H264Packet::depacketize_at(now, packet)` gives the buffer each packet's arrival time and
+  `H264Packet::is_initial_buffering(now)` says whether decoding may start. Additions only. The
+  default PDON is unchanged: a test now measures what the RFC's PDON 0 does to the engine's own
+  mode-2 stream (numbered from DON 0: 31 of 32 NAL units passed on before the SPS), which makes
+  the row a measured `setting` (`MediaEngine::set_h264_literal_pdon(true)`, `StrictRfc`).
+  Packetization mode 2 is not negotiated by default.
+
 - **The remote description's `a=framerate` and `a=content` are reported per transceiver**
   (`conf/jsep-99-framerate-and-content`; RFC 9429 section 5.8.2: "Other attributes that are not
   relevant to JSEP may also be present, and implementations SHOULD process any that they

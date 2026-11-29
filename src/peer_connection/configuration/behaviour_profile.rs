@@ -972,7 +972,7 @@ governed_behaviours! {
     {
         id: "h264.literal-pdon",
         setting: "MediaEngine::set_h264_literal_pdon",
-        clause: "RFC 6184 7.2.2 (MUST; the default departs, docs/conformance.md)",
+        clause: "RFC 6184 7.2.2 (MUST; the default departs, measured: docs/conformance.md)",
         rfc: false => "false",
         chrome: false => "false",
         strict_rfc: true => "true",
