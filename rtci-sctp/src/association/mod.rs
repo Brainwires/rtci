@@ -392,6 +392,9 @@ pub struct Association {
     // for RTT measurement
     min_tsn2measure_rtt: u32,
     will_send_forward_tsn: bool,
+    /// When a FORWARD TSN held back in the hope of DATA to bundle it with goes alone
+    /// (`TransportConfig::with_forward_tsn_delay`, RFC 3758 3.5 F2, F3).
+    forward_tsn_due_at: Option<Instant>,
     will_retransmit_fast: bool,
     will_retransmit_reconfig: bool,
     /// The peer answered a request "In progress": the reconfiguration timer starts over,
@@ -704,6 +707,7 @@ impl Default for Association {
             // for RTT measurement
             min_tsn2measure_rtt: 0,
             will_send_forward_tsn: false,
+            forward_tsn_due_at: None,
             will_retransmit_fast: false,
             will_retransmit_reconfig: false,
             restart_reconfig_timer: false,
@@ -1216,7 +1220,11 @@ impl Association {
             .and_then(|p| p.deadline());
         // The first zero window probe's time, while there is DATA to probe with.
         let probe = self.zero_window_probe_at;
-        [self.timers.next_timeout(), pmtud, probe]
+        // A FORWARD TSN held back for DATA goes at the end of its delay.
+        let forward_tsn = self
+            .forward_tsn_due_at
+            .filter(|_| self.will_send_forward_tsn);
+        [self.timers.next_timeout(), pmtud, probe, forward_tsn]
             .into_iter()
             .flatten()
             .min()
@@ -5360,7 +5368,7 @@ impl Association {
                     return (vec![], false);
                 }
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);
-                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
+                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets, now);
                 self.gather_path_mtu_probe(&mut raw_packets, now);
                 (raw_packets, true)
             }
@@ -5385,7 +5393,7 @@ impl Association {
                     return (vec![], false);
                 }
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);
-                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
+                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets, now);
                 // Everything handed over is sent and acknowledged (a queue can also empty by
                 // abandonment, with no SACK to notice it): the shutdown proceeds.
                 if self.nothing_left_to_send() {
@@ -5675,44 +5683,54 @@ impl Association {
         raw_packets
     }
 
-    fn gather_outbound_forward_tsn_packets(&mut self, mut raw_packets: Vec<Bytes>) -> Vec<Bytes> {
-        /*log::debug!(
-            "[{}] gatherOutboundForwardTSNPackets {}",
-            self.name,
-            self.will_send_forward_tsn
-        );*/
-        if self.will_send_forward_tsn {
+    fn gather_outbound_forward_tsn_packets(
+        &mut self,
+        mut raw_packets: Vec<Bytes>,
+        now: Instant,
+    ) -> Vec<Bytes> {
+        if !self.will_send_forward_tsn {
+            return raw_packets;
+        }
+        if !sna32gt(
+            self.advanced_peer_tsn_ack_point,
+            self.cumulative_tsn_ack_point,
+        ) {
             self.will_send_forward_tsn = false;
-            if sna32gt(
-                self.advanced_peer_tsn_ack_point,
-                self.cumulative_tsn_ack_point,
-            ) {
-                // RFC 8260 2.3.1: with I-DATA the chunk is I-FORWARD-TSN.
-                // RFC 3758 3.5 F2: it goes with outbound DATA when a packet has room.
-                let first_data_packet = self.first_data_packet;
-                let raw = if self.use_interleaving {
-                    let fwd_tsn = self.create_i_forward_tsn();
-                    self.stats.inc_forward_tsns();
-                    if self.bundle_with_data(&fwd_tsn, &mut raw_packets, first_data_packet) {
-                        return raw_packets;
-                    }
-                    self.marshal_control_chunk(&fwd_tsn)
-                } else {
-                    let fwd_tsn = self.create_forward_tsn();
-                    self.stats.inc_forward_tsns();
-                    if self.bundle_with_data(&fwd_tsn, &mut raw_packets, first_data_packet) {
-                        return raw_packets;
-                    }
-                    self.marshal_control_chunk(&fwd_tsn)
-                };
-                if let Ok(raw) = raw {
-                    raw_packets.push(raw);
-                } else {
+            self.forward_tsn_due_at = None;
+            return raw_packets;
+        }
+        // RFC 8260 2.3.1: with I-DATA the chunk is I-FORWARD-TSN.
+        let fwd_tsn: Box<dyn Chunk> = if self.use_interleaving {
+            Box::new(self.create_i_forward_tsn())
+        } else {
+            Box::new(self.create_forward_tsn())
+        };
+        // RFC 3758 3.5 F2: it goes with outbound DATA when a packet has room.
+        let first_data_packet = self.first_data_packet;
+        if !self.bundle_with_data(fwd_tsn.as_ref(), &mut raw_packets, first_data_packet) {
+            // F2: "A sender MAY even choose to delay the sending of the FORWARD TSN in the
+            // hope of bundling it with an outbound DATA chunk"
+            // (`TransportConfig::with_forward_tsn_delay`), F3: for no more than the delay,
+            // counted from when it was first due.
+            if let Some(delay) = self.forward_tsn_delay() {
+                let due = *self.forward_tsn_due_at.get_or_insert(now + delay);
+                if now < due {
+                    return raw_packets;
+                }
+            }
+            match self.marshal_control_chunk(fwd_tsn.as_ref()) {
+                Ok(raw) => raw_packets.push(raw),
+                Err(_) => {
                     warn!("[{}] failed to serialize a Forward TSN packet", self.side);
+                    self.will_send_forward_tsn = false;
+                    self.forward_tsn_due_at = None;
+                    return raw_packets;
                 }
             }
         }
-
+        self.stats.inc_forward_tsns();
+        self.will_send_forward_tsn = false;
+        self.forward_tsn_due_at = None;
         raw_packets
     }
 
@@ -6819,6 +6837,13 @@ impl Association {
     }
 
     /// Allocate an identity before consuming input or changing stream state.
+    /// See `TransportConfig::with_forward_tsn_delay`.
+    fn forward_tsn_delay(&self) -> Option<Duration> {
+        self.transport_config
+            .as_ref()
+            .and_then(|config| config.forward_tsn_delay())
+    }
+
     /// See `TransportConfig::with_data_in_cookie_echo`.
     pub(crate) fn data_in_cookie_echo(&self) -> bool {
         self.transport_config
@@ -7169,8 +7194,10 @@ impl Association {
     /// Whether no timers are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        // A zero window probe waiting for its time (RFC 9260 6.1 A) is something to wake for.
+        // A zero window probe waiting for its time (RFC 9260 6.1 A) is something to wake for,
+        // and so is a FORWARD TSN held back for DATA.
         self.zero_window_probe_at.is_none()
+            && !(self.will_send_forward_tsn && self.forward_tsn_due_at.is_some())
             && Timer::VALUES
                 .iter()
                 // The heartbeat timer always runs on an established association.

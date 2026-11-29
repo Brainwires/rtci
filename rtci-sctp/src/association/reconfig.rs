@@ -1443,6 +1443,7 @@ impl Association {
         self.fwd_tsn_stream_map.clear();
         self.i_fwd_tsn_stream_map.clear();
         self.will_send_forward_tsn = false;
+        self.forward_tsn_due_at = None;
         self.timers.stop(Timer::T3RTX);
         // "All incoming streams MUST be reset to 0 as the next expected SSN. The peer will
         // send DATA chunks starting with the Sender's Next TSN."
