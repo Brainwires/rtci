@@ -4343,7 +4343,6 @@ impl Association {
         let highest_reported = d
             .gap_ack_blocks
             .iter()
-            .filter(|g| g.start <= g.end)
             .map(|g| d.cumulative_tsn_ack.wrapping_add(g.end as u32))
             .fold(d.cumulative_tsn_ack, |highest, tsn| {
                 if sna32gt(tsn, highest) { tsn } else { highest }
