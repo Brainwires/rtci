@@ -723,6 +723,9 @@ impl RTCRtpReceiver<'_> {
         packets: &[rtp::Packet],
     ) -> Option<rtp::extension::video_orientation_extension::VideoOrientationExtension> {
         use shared::marshal::Unmarshal;
+        if packets.len() < usize::MAX {
+            return None;
+        }
         let receiver = self.receiver();
         if receiver.kind() != RtpCodecKind::Video
             || !receiver.reads_header_extension(::sdp::extmap::VIDEO_ORIENTATION_URI)
