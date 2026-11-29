@@ -107,6 +107,13 @@ pub enum ReliabilityType {
     Rexmit = 1,
     /// ReliabilityTypeTimed is used for partial reliability by retransmission duration
     Timed = 2,
+    /// The priority policy of RFC 7496 section 3.2: the reliability value is the messages'
+    /// priority (section 4.2: 0 is the highest, a larger value a lower priority). When the send
+    /// buffer has no room for a message
+    /// ([`TransportConfig::with_send_buffer_size`](crate::TransportConfig::with_send_buffer_size)),
+    /// unsent messages of this policy with a lower priority are abandoned to make room;
+    /// otherwise the messages are sent, and retransmitted, as reliable ones.
+    Priority = 3,
 }
 
 impl fmt::Display for ReliabilityType {
@@ -115,6 +122,7 @@ impl fmt::Display for ReliabilityType {
             ReliabilityType::Reliable => "Reliable",
             ReliabilityType::Rexmit => "Rexmit",
             ReliabilityType::Timed => "Timed",
+            ReliabilityType::Priority => "Priority",
         };
         write!(f, "{}", s)
     }
@@ -125,6 +133,7 @@ impl From<u8> for ReliabilityType {
         match v {
             1 => ReliabilityType::Rexmit,
             2 => ReliabilityType::Timed,
+            3 => ReliabilityType::Priority,
             _ => ReliabilityType::Reliable,
         }
     }
@@ -347,6 +356,16 @@ impl Stream<'_> {
         };
 
         let id = self.association.allocate_message_id()?;
+        // RFC 7496 3.2: a send buffer of a set size takes the message only if it has room, which
+        // the priority policy can make.
+        let reliability = self
+            .association
+            .streams
+            .get(&self.stream_identifier)
+            .ok_or(Error::ErrStreamClosed)?
+            .message_reliability(now, ppi);
+        self.association
+            .make_room_in_send_buffer(source.remaining(), reliability)?;
         let fragment_size = self.association.fragment_size() as usize;
         let i_data = self.association.message_interleaving();
         let (p, _) = source.pop_chunk(self.association.max_message_size() as usize);
@@ -766,6 +785,29 @@ impl StreamState {
             .forward_tsn_for_unordered(new_cumulative_tsn);
     }
 
+    /// The policy a message written now with `ppi` is sent with.
+    pub(crate) fn message_reliability(
+        &self,
+        now: Instant,
+        ppi: PayloadProtocolIdentifier,
+    ) -> MessageReliability {
+        if ppi == PayloadProtocolIdentifier::Dcep {
+            return MessageReliability::Reliable;
+        }
+        match self.reliability_type {
+            ReliabilityType::Reliable => MessageReliability::Reliable,
+            ReliabilityType::Rexmit => MessageReliability::Rexmit {
+                max_retransmits: self.reliability_value,
+            },
+            ReliabilityType::Timed => MessageReliability::Timed {
+                deadline: now + Duration::from_millis(self.reliability_value as u64),
+            },
+            ReliabilityType::Priority => MessageReliability::Priority {
+                priority: self.reliability_value,
+            },
+        }
+    }
+
     fn packetize(
         &mut self,
         now: Instant,
@@ -783,19 +825,7 @@ impl StreamState {
         //   All Data Channel Establishment Protocol messages MUST be sent using
         //   ordered delivery and reliable transmission.
         let unordered = ppi != PayloadProtocolIdentifier::Dcep && self.unordered;
-        let reliability = if ppi == PayloadProtocolIdentifier::Dcep {
-            MessageReliability::Reliable
-        } else {
-            match self.reliability_type {
-                ReliabilityType::Reliable => MessageReliability::Reliable,
-                ReliabilityType::Rexmit => MessageReliability::Rexmit {
-                    max_retransmits: self.reliability_value,
-                },
-                ReliabilityType::Timed => MessageReliability::Timed {
-                    deadline: now + Duration::from_millis(self.reliability_value as u64),
-                },
-            }
-        };
+        let reliability = self.message_reliability(now, ppi);
 
         let mut chunks = vec![];
         // The message takes its Stream Sequence Number and Message Identifier when its first

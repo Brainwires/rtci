@@ -123,6 +123,14 @@ impl Association {
                     }));
                 }
                 self.reindex_stream(forwarded.identifier, bytes_before);
+            } else {
+                // As for FORWARD TSN (RFC 3758 3.6): a stream that has no state here yet
+                // starts after the messages skipped on it.
+                self.remember_skipped_on_absent_stream(
+                    forwarded.identifier,
+                    forwarded.unordered,
+                    forwarded.mid,
+                );
             }
         }
 

@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **A packet that bundles a SHUTDOWN COMPLETE is discarded; DATA after a SHUTDOWN ACK is not
+  taken** (`conf/sctp-33-peer-misbehaviour-tests`; RFC 9260 3.1 and 6.10: "INIT, INIT ACK, and
+  SHUTDOWN COMPLETE chunks MUST NOT be bundled with any other chunk"; 9.2: on the SHUTDOWN ACK
+  "send a SHUTDOWN COMPLETE chunk to its peer, and remove all record of the association"; ETSI
+  TS 102 369 bdc-i-7-3, bdc-v-7-8; audit rows RFC9260-3-1, 9.2-21, 12.4-2). rtci-sctp ended an
+  association on a SHUTDOWN COMPLETE bundled with DATA; such a packet is now dropped like one
+  that bundles an INIT, and T2-shutdown sends the SHUTDOWN ACK again (FreeBSD's behaviour). DATA
+  bundled after a SHUTDOWN ACK in SHUTDOWN-SENT was taken and drew a SACK and a new SHUTDOWN
+  before the SHUTDOWN COMPLETE; the rest of the packet is now discarded and the answer is a lone
+  SHUTDOWN COMPLETE. Only a peer that breaks the bundling rules sees a change. Adds
+  `Error::ErrShutdownCompleteChunkBundled` (rtci-shared; the enum is non-exhaustive).
+
+### Added
+
+- **The PR-SCTP priority policy and a bounded send buffer** (`conf/sctp-32-may-rows`; RFC 7496
+  section 3.2: "When storing a user message in the send buffer while there is not enough
+  available space, the SCTP stack at the sender side MAY abandon other user message(s) ... with
+  a priority lower than the provided one. User messages sent reliably are considered to have a
+  priority higher than all messages sent with the Priority Policy"; audit rows RFC7496-3.2-1,
+  RFC7496-3.2-2). New `sctp::TransportConfig::with_send_buffer_size(Option<u32>)` /
+  `send_buffer_size()` (default `None`: no limit, unchanged) and
+  `sctp::ReliabilityType::Priority` (the reliability value is the priority, 0 the highest, RFC
+  7496 4.2). With a size set, a write that does not fit fails with `Error::ErrBufferFull` and
+  queues nothing, unless abandoning unsent messages of the policy with a lower priority (the
+  lowest first, the earliest written among equals) makes room; a message written without the
+  policy ranks above all of them. Abandoned messages took no TSN (no FORWARD TSN) and are
+  reported as `StreamEvent::MessageAbandoned { transmitted: false }`. Crate level only: a data
+  channel's priority is the stream scheduler's weight (RFC 8831 6.4), and neither DCEP nor
+  `RTCDataChannelInit` selects this policy. Additive (SemVer minor): a private field of
+  `TransportConfig`, a variant of the non-exhaustive `ReliabilityType`.
+- **DATA bundled with the COOKIE ECHO, as an option** (`conf/sctp-32-may-rows`; RFC 9260 5.1 C:
+  "The COOKIE ECHO chunk MAY be bundled with any pending outbound DATA chunks, but it MUST be the
+  first chunk in the packet and, until the COOKIE ACK chunk is returned, the sender MUST NOT send
+  any other packets to the peer"; audit rows RFC9260-3.3.11-2, RFC9260-5.1-9). New
+  `sctp::TransportConfig::with_data_in_cookie_echo(bool)` / `data_in_cookie_echo()`, off by
+  default. On, a stream takes writes in COOKIE-ECHOED, and the packet of each COOKIE ECHO (the
+  first and every T1-cookie retransmission) carries after it the DATA that fits the path MTU: the
+  DATA sent with an earlier COOKIE ECHO again first (retransmissions), then new DATA within the
+  peer's a_rwnd and cwnd. The first message reaches the peer one round trip earlier. Off by
+  default because a peer connection never has DATA to bundle (its data channels write only after
+  `Event::Connected`). Additive (SemVer minor): a private field of `TransportConfig`.
+- **A FORWARD TSN may wait for DATA to go with, as an option** (`conf/sctp-32-may-rows`; RFC
+  3758 3.5 F2: "A sender MAY even choose to delay the sending of the FORWARD TSN in the hope of
+  bundling it with an outbound DATA chunk", F3: "SHOULD NOT exceed 200ms and MUST NOT exceed
+  500ms"; audit row RFC3758-3.5-17). New `sctp::TransportConfig::with_forward_tsn_delay(Option<Duration>)`
+  / `forward_tsn_delay()`, default `None` (no wait, unchanged); a longer delay than 200 ms is
+  taken as 200 ms. With a delay, a FORWARD TSN or I-FORWARD-TSN that finds no DATA packet with
+  room is held: DATA sent within the delay carries it, otherwise it goes alone when the delay,
+  counted from when it was first due, runs out (`Association::poll_timeout` reports that
+  instant). Additive (SemVer minor): a private field of `TransportConfig`.
+
+### Fixed
+
+- **A FORWARD TSN for a stream the receiver has not seen yet is no longer lost**
+  (`conf/sctp-33-peer-misbehaviour-tests`; RFC 3758 3.6, RFC 8260 2.3.1; audit rows
+  RFC3758-3.6-7, RFC8260-2.3.1-5). rtci-sctp applied a FORWARD TSN's (or I-FORWARD-TSN's) stream
+  entries only to streams it held: an ordered stream whose first message was abandoned before
+  any of it arrived (a negotiated data channel with maxRetransmits 0 losing its first message)
+  forgot the skipped SSN, and its next message waited for it for good. The skipped SSN (MID) is
+  kept for such a stream, within the negotiated inbound stream count, and the stream starts after
+  it when created; a stream reset voids it.
+- **Malformed Gap Ack Blocks no longer abort or skew Fast Recovery**
+  (`conf/sctp-33-peer-misbehaviour-tests`; RFC 9260 3.3.4, 7.2.4, 12.4; audit rows
+  RFC9260-3.3.4-3, 7.2.4-3, 12.4-4). A block at offset 0 (the Cumulative TSN Ack itself, a TSN
+  that was sent) aborted the association as if it acknowledged a TSN never sent; a reversed
+  block (Start past End) covers no TSN, but its End counted as the highest TSN reported, so in
+  Fast Recovery it counted misses up to it, and an End past the last TSN sent aborted. Both are
+  now taken as the SACK without them.
+
+### Testing
+
+- **SCTP peer-misbehaviour tests** (`conf/sctp-33-peer-misbehaviour-tests`, test audit package
+  5): SACK validation (Gap Ack Blocks out of order, overlapping, reversed, at offset 0, at and
+  past the last TSN sent; a Cumulative TSN Ack behind the ack point or past the last TSN sent; a
+  flood of duplicate TSNs), INIT and COOKIE ECHO retransmitted up to Max.Init.Retransmits with
+  the RTO backed off to RTO.Max (closes the `TestAssocT1CookieTimer` TODO; re-judges
+  RFC9260-4-6, which cited an INIT-only test), the ETSI TS 102 369 purposes the audit found
+  without a test (as-i-1-3-2, imh-i-3-2, dm-o-4-7-2, bdc-i-7-3, bdc-v-7-8, plus at-i-2-7-1/3,
+  imh-i-3-9, fh-i-5-1-2), a forged HEARTBEAT ACK, a peer SHUTDOWN with lost partially reliable
+  DATA, malformed and stale FORWARD TSN / I-FORWARD-TSN chunks. A ledger of the ETSI suite's 121
+  test purposes: `docs/external-suites/etsi-ts-102-369.md`.
+
 ## [0.4.0] - 2026-11-29
 
 The first release of the 0.4 line: train 37, the SHOULD pass of the clause-by-clause conformance

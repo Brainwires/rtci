@@ -226,6 +226,8 @@ jobs:
         run: python3 scripts/test_check_test_inventory.py && python3 scripts/check-test-inventory.py --check
       - name: Upstream test parity
         run: python3 scripts/check-test-parity.py
+      - name: External suite ledgers (docs/external-suites; no port rows, every named test exists)
+        run: python3 scripts/check-suite-ledgers.py
       - name: Every fuzz target is built and run
         run: python3 scripts/check-fuzz-registry.py
       - name: Actions pinned, self-hosted runners kept from fork pull requests

@@ -2427,3 +2427,27 @@ mod partial_delivery_test;
 
 #[path = "reset_answer_test.rs"]
 mod reset_answer_test;
+
+#[path = "priority_policy_test.rs"]
+mod priority_policy_test;
+
+#[path = "cookie_echo_data_test.rs"]
+mod cookie_echo_data_test;
+
+#[path = "forward_tsn_delay_test.rs"]
+mod forward_tsn_delay_test;
+
+#[path = "forward_tsn_unseen_stream_test.rs"]
+mod forward_tsn_unseen_stream_test;
+
+#[path = "sack_validation_test.rs"]
+mod sack_validation_test;
+
+#[path = "handshake_retransmission_test.rs"]
+mod handshake_retransmission_test;
+
+#[path = "etsi_purposes_test.rs"]
+mod etsi_purposes_test;
+
+#[path = "pr_sctp_misbehaviour_test.rs"]
+mod pr_sctp_misbehaviour_test;

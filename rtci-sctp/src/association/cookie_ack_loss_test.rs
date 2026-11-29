@@ -161,7 +161,8 @@ fn a_t3_retransmission_carries_a_cookie_ack_while_the_peer_may_be_in_cookie_echo
 /// RFC 9260 5.1 E: on the COOKIE ACK the client is ESTABLISHED, and DATA written as it learns
 /// so (what the data channel's DATA_CHANNEL_OPEN is) leaves at that instant, not on a timer.
 /// (The stream refuses DATA before: COOKIE-ECHOED sends no packet but the COOKIE ECHO, 5.1 C,
-/// and this side does not bundle DATA with it, the MAY of 5.1 C.)
+/// and by default this side does not bundle DATA with it, the MAY of 5.1 C; see
+/// `cookie_echo_data_test.rs` for `TransportConfig::with_data_in_cookie_echo(true)`.)
 #[test]
 fn data_written_when_the_cookie_ack_arrives_leaves_at_once() {
     let mut link = Link::new(TransportConfig::default(), TransportConfig::default(), 8);

@@ -103,9 +103,20 @@ pub(crate) enum MessageReliability {
     Timed {
         deadline: Instant,
     },
+    /// RFC 7496 3.2: abandoned only unsent, to make room in the send buffer for a message of a
+    /// higher priority (a lower value); otherwise sent as a reliable message.
+    Priority {
+        priority: u32,
+    },
 }
 
 impl MessageReliability {
+    /// Whether a lifetime or a retransmission limit can abandon the message once it is sent
+    /// (RFC 3758, RFC 7496 3.1).
+    pub(crate) fn limits_retransmission(self) -> bool {
+        matches!(self, Self::Rexmit { .. } | Self::Timed { .. })
+    }
+
     pub(crate) fn deadline(self) -> Option<Instant> {
         match self {
             Self::Timed { deadline } => Some(deadline),

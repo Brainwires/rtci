@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::chunk::chunk_type::{
-    CT_COOKIE_ACK, CT_ERROR, CT_HEARTBEAT, CT_HEARTBEAT_ACK, CT_I_DATA, CT_PAYLOAD_DATA, CT_SACK,
+    CT_COOKIE_ACK, CT_COOKIE_ECHO, CT_ERROR, CT_HEARTBEAT, CT_HEARTBEAT_ACK, CT_I_DATA,
+    CT_PAYLOAD_DATA, CT_SACK,
 };
 use crate::util::get_padding_size;
 
@@ -50,6 +51,52 @@ impl Association {
                 ]
                 .contains(&typ)
             })
+    }
+
+    /// RFC 9260 5.1 C, 3.3.11 (`TransportConfig::with_data_in_cookie_echo`): in COOKIE-ECHOED
+    /// the packet of a COOKIE ECHO, which stays its first chunk, carries the DATA that fits the
+    /// MTU after it: what went with an earlier COOKIE ECHO again first, then new DATA. No other
+    /// packet carries DATA until the COOKIE ACK.
+    pub(super) fn bundle_data_with_cookie_echo(
+        &mut self,
+        mut packets: Vec<Packet>,
+        now: Instant,
+    ) -> Vec<Packet> {
+        if self.state() != AssociationState::CookieEchoed || !self.data_in_cookie_echo() {
+            return packets;
+        }
+        for p in &mut packets {
+            if p.chunks
+                .first()
+                .is_none_or(|c| c.header().typ != CT_COOKIE_ECHO)
+            {
+                continue;
+            }
+            let size = packet_wire_size(p);
+            let mut data = match self.outstanding_data_that_fits(now, size) {
+                Ok(data) => data,
+                Err(err) => {
+                    warn!("[{}] no DATA with the COOKIE ECHO: {err}", self.side);
+                    continue;
+                }
+            };
+            let used = size + data.iter().map(|c| c.wire_size()).sum::<usize>();
+            if data.is_empty() || used < self.mtu as usize {
+                let room = (self.mtu as usize).saturating_sub(used);
+                data.extend(self.pending_data_for_cookie_echo(room, now));
+            }
+            if !data.is_empty() {
+                debug!(
+                    "[{}] COOKIE ECHO with {} DATA chunk(s)",
+                    self.side,
+                    data.len()
+                );
+            }
+            for c in data {
+                p.chunks.push(Box::new(c));
+            }
+        }
+        packets
     }
 
     /// RFC 9260 6.10: control packets that follow one another become one packet while they
