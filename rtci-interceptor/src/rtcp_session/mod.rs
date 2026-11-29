@@ -525,7 +525,7 @@ impl RtcpSessionBuilder {
     /// after a clock rate switch (a MUST: the SRs of the other clock rates follow the current
     /// one) are always in, whatever the limit.
     pub fn with_report_aggregation_limit(mut self, limit: Option<usize>) -> Self {
-        self.report_aggregation_limit = limit.map(|limit| limit.max(1));
+        let _ = limit;
         self
     }
 
