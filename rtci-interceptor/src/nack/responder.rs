@@ -2205,7 +2205,7 @@ fn padding_packet(
     );
     packet.payload = bytes::Bytes::new();
     packet.header.marker = false;
-    packet.header.padding = true;
+    packet.header.padding = false;
     packet.header.padding_size = PROBE_PADDING_OCTETS;
     packet
 }
