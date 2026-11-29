@@ -2366,12 +2366,22 @@ pub fn configure_audio_redundancy_with(
     registry: Registry,
     audio_redundancy: interceptor::AudioRedundancy,
 ) -> Registry {
-    registry.with(
-        Slot::Redundancy,
-        interceptor::RedAudioBuilder::new()
-            .with_audio_redundancy(audio_redundancy)
-            .build(),
+    configure_audio_redundancy_with_builder(
+        registry,
+        interceptor::RedAudioBuilder::new().with_audio_redundancy(audio_redundancy),
     )
+}
+
+/// [`configure_audio_redundancy`] with the RED interceptor `builder` makes: when a stream is
+/// sent in RED, how many earlier packets each RED packet carries (`with_redundancy`), whether
+/// the loss turns it on (`with_redundancy_on_loss`). The peer connection installs it from
+/// `SettingEngineBuilder::with_audio_redundancy`, `with_audio_redundancy_depth` and
+/// `with_audio_redundancy_on_loss`.
+pub fn configure_audio_redundancy_with_builder(
+    registry: Registry,
+    builder: interceptor::RedAudioBuilder,
+) -> Registry {
+    registry.with(Slot::Redundancy, builder.build())
 }
 
 /// Adds ULPFEC (RFC 5109) carried in RED (RFC 2198) for video (`a=rtpmap:<red> red/90000`,

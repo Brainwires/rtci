@@ -267,7 +267,7 @@ pub use adaptive_jitter_buffer::{
 };
 pub use audio_red::{
     AudioRedundancy, RED_AUDIO_DEFAULT_MAX_PAYLOAD_SIZE, RED_AUDIO_DEFAULT_REDUNDANCY,
-    RedAudioBuilder, RedAudioInterceptor,
+    RED_AUDIO_LOSS_ON, RedAudioBuilder, RedAudioInterceptor, RedundantEncoding,
 };
 pub use cc::estimator::{BandwidthEstimator, ConstantBitrate, EstimatorStats};
 pub use cc::fec_rate::{

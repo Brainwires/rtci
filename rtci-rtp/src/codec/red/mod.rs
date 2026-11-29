@@ -340,6 +340,38 @@ impl RedEncoder {
         timestamp: u32,
         payload: Bytes,
     ) -> Result<RedPacket> {
+        self.encode_packet_keeping(payload_type, timestamp, payload, None)
+    }
+
+    /// As [`encode_packet`](Self::encode_packet), but the later packets carry `redundant` as
+    /// this primary's redundant copy instead of the primary itself: another encoding of the
+    /// same audio, at the primary's payload type and timestamp, at a lower bitrate (RFC 2198
+    /// section 3: "It is expected that the redundant encoding shall use significantly less
+    /// bandwidth that the primary encoding"; RFC 8854 section 4.1: "redundant encoding with
+    /// reduced-bitrate Opus encodings"). A `redundant` larger than the primary is not kept
+    /// (RFC 2198 section 3: it "MUST NOT be higher bandwidth than the primary"): the primary
+    /// is, as [`encode_packet`](Self::encode_packet) keeps it.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_packet`](Self::encode_packet).
+    pub fn encode_packet_with_redundant(
+        &mut self,
+        payload_type: u8,
+        timestamp: u32,
+        payload: Bytes,
+        redundant: Bytes,
+    ) -> Result<RedPacket> {
+        self.encode_packet_keeping(payload_type, timestamp, payload, Some(redundant))
+    }
+
+    fn encode_packet_keeping(
+        &mut self,
+        payload_type: u8,
+        timestamp: u32,
+        payload: Bytes,
+        redundant_copy: Option<Bytes>,
+    ) -> Result<RedPacket> {
         if payload_type > RED_MAX_PAYLOAD_TYPE {
             return Err(Error::Other(format!(
                 "RED block payload type {payload_type} exceeds 127"
@@ -378,7 +410,10 @@ impl RedEncoder {
             if self.history.len() == self.redundancy {
                 self.history.pop_front();
             }
-            self.history.push_back((timestamp, payload_type, payload));
+            let copy = redundant_copy
+                .filter(|redundant| redundant.len() <= payload.len())
+                .unwrap_or(payload);
+            self.history.push_back((timestamp, payload_type, copy));
         }
         Ok(packet)
     }
@@ -396,16 +431,41 @@ impl RedEncoder {
         red_payload_type: u8,
         primary: &crate::packet::Packet,
     ) -> Result<crate::packet::Packet> {
+        self.encode_rtp_keeping(red_payload_type, primary, None)
+    }
+
+    /// As [`encode_rtp`](Self::encode_rtp), the later packets carrying `redundant` as this
+    /// primary's copy ([`encode_packet_with_redundant`](Self::encode_packet_with_redundant)).
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_rtp`](Self::encode_rtp).
+    pub fn encode_rtp_with_redundant(
+        &mut self,
+        red_payload_type: u8,
+        primary: &crate::packet::Packet,
+        redundant: Bytes,
+    ) -> Result<crate::packet::Packet> {
+        self.encode_rtp_keeping(red_payload_type, primary, Some(redundant))
+    }
+
+    fn encode_rtp_keeping(
+        &mut self,
+        red_payload_type: u8,
+        primary: &crate::packet::Packet,
+        redundant: Option<Bytes>,
+    ) -> Result<crate::packet::Packet> {
         if red_payload_type > RED_MAX_PAYLOAD_TYPE {
             return Err(Error::Other(format!(
                 "RED payload type {red_payload_type} exceeds 127"
             )));
         }
         let payload = self
-            .encode_packet(
+            .encode_packet_keeping(
                 primary.header.payload_type,
                 primary.header.timestamp,
                 primary.payload.clone(),
+                redundant,
             )?
             .marshal()?
             .freeze();

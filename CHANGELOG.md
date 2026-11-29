@@ -46,6 +46,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Audio RED depth and reduced-bitrate copies from the peer connection, and an opt-in loss
+  rule** (`conf/red-4-loss-rule-and-depth`; RFC 8854 sections 4.1, 5, 7 and 8; audit row
+  RFC8854-4.1-3, now `tested`; RFC8854-7-3 stays `partial`). No default changes.
+  `SettingEngineBuilder::with_audio_redundancy_depth(n)`: n earlier packets in each RED packet
+  (one by default, as libwebrtc sends), so n packets lost in a row come back (RFC 8854 4.1:
+  "if multi-packet protection is needed, the aforementioned redundant encoding ... SHOULD be
+  used"). `RedundantEncoding` (`rtci-interceptor`), put on a written packet as
+  `Attribute::Custom`: the lower-bitrate encoding the RED packets after it carry instead of a
+  copy (one larger than the primary is not used, RFC 2198 section 3); `RedEncoder::
+  encode_packet_with_redundant` / `encode_rtp_with_redundant` (`rtci-rtp`).
+  `SettingEngineBuilder::with_audio_redundancy_on_loss(true)` /
+  `RedAudioBuilder::with_redundancy_on_loss`: under `AudioRedundancy::WhenPreferred`, a stream
+  that negotiated RED goes in RED while its receiver reports 0.5% loss or more (smoothed,
+  `RED_AUDIO_LOSS_ON`), back to the codec under half of it. Off by default: RED about doubles
+  the audio rate, and RFC 8854 section 8 warns that against congestion loss it "may actually
+  make the situation worse"; the default waits for a capacity-instrument measurement.
+  `configure_audio_redundancy_with_builder` installs a RED interceptor of the application's
+  making. Additive.
 - `FEC_DEFAULT_LATENCY_BUDGET`, `FecLossPattern`; `FecRate::with_latency_budget`,
   `latency_budget`, `round_trip_time`, `on_round_trip_time`, `retransmission_preferred`,
   `fec_packets_with`, `fec_packets_for`, `on_acknowledgements`, `loss_pattern`, `adaptive`;

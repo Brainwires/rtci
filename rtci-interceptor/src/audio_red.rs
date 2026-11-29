@@ -19,12 +19,25 @@
 //!   other by default. RFC 8854 section 4.1 recommends Opus's own in-band FEC over RED for
 //!   Opus, and section 8 has FEC sent only for the loss observed or when the application asks:
 //!   [`AudioRedundancy::Always`] is that request.
+//! - **Send, when the loss asks for it.** With [`RedAudioBuilder::with_redundancy_on_loss`]
+//!   (off by default), a stream that negotiated RED and is not otherwise sent in it (under
+//!   [`AudioRedundancy::WhenPreferred`]) goes in RED while the loss its receiver reports is
+//!   0.5% or more ([`RED_AUDIO_LOSS_ON`], smoothed over reports as `FecRate` smooths it), and
+//!   back to the primary once it falls under half that: RFC 8854 section 5, "FEC should only
+//!   be activated if network conditions warrant it", and section 7, "Use of these formats
+//!   when sending ... is RECOMMENDED". Off by default: RED about doubles the audio rate, and
+//!   section 8 warns that when "the loss is caused by network congestion, the additional
+//!   bandwidth used by the redundant data may actually make the situation worse"; the default
+//!   waits for a measurement under congestion.
 //! - **Send, how.** A packet of a local stream sent in RED, whose payload type is the primary
 //!   of the negotiated RED format, leaves as a RED packet: the RED payload type in the header,
 //!   the copies of the last [`RedAudioBuilder::with_redundancy`] primaries (one by default, as
 //!   Chromium sends) before the new primary, the header otherwise the primary's (RFC 2198
 //!   section 3). A primary too large to be wrapped, or of another payload type (comfort noise,
-//!   DTMF), leaves as it is: the receiver negotiated it too.
+//!   DTMF), leaves as it is: the receiver negotiated it too. A packet written with a
+//!   [`RedundantEncoding`] (another, lower-bitrate encoding of its audio, RFC 8854 section 4.1:
+//!   "redundant encoding with reduced-bitrate Opus encodings") is carried as that encoding in
+//!   the packets after it instead of a copy.
 //! - **Receive.** A RED packet of a remote stream is taken apart into the packets of its
 //!   blocks (RFC 2198 section 4): the primary with the RED packet's sequence number, marker
 //!   and CSRCs, and the earlier primaries a lost packet carried, recovered from the redundant
@@ -47,6 +60,7 @@
 
 use crate::stream_info::StreamInfo;
 use crate::{Interceptor, Packet, TaggedPacket};
+use bytes::Bytes;
 use rtp::codec::red::{RedDecoder, RedEncoder, RedPacket, parse_red_fmtp};
 use sansio::Protocol;
 use shared::error::Error;
@@ -62,6 +76,49 @@ pub const RED_AUDIO_DEFAULT_REDUNDANCY: usize = 1;
 /// stays within the path MTU the application sized the primary for, with the header, its
 /// extensions and the SRTP tag.
 pub const RED_AUDIO_DEFAULT_MAX_PAYLOAD_SIZE: usize = 1000;
+
+/// The smoothed loss at which a stream sent in RED on loss
+/// ([`RedAudioBuilder::with_redundancy_on_loss`]) goes in RED: the loss under which the FEC
+/// senders send no repair ([`FEC_MIN_LOSS`](crate::FEC_MIN_LOSS)). It goes back to the primary
+/// under half of it.
+pub const RED_AUDIO_LOSS_ON: f64 = crate::cc::fec_rate::MIN_LOSS;
+
+/// Weight of a new receiver report in the smoothed loss (as `FecRate` smooths it).
+const LOSS_WEIGHT: f64 = 0.3;
+
+/// Another encoding of a packet's audio, for the RED packets after it to carry instead of a
+/// copy of the packet (RFC 8854 section 4.1: when multi-packet protection is needed,
+/// "redundant encoding with reduced-bitrate Opus encodings SHOULD be used"; RFC 2198 section 3:
+/// "the redundant encoding shall use significantly less bandwidth"). The engine does not
+/// encode audio: the application's encoder makes it, at the primary's payload type and
+/// timestamp, and puts it on the packet it writes as [`Attribute::Custom`](crate::Attribute::Custom).
+/// One larger than the primary is not used (RFC 2198: it "MUST NOT be higher bandwidth than
+/// the primary"); a stream not sent in RED ignores it.
+///
+/// ```
+/// use bytes::Bytes;
+/// use rtci_interceptor::{Attribute, AttributedPacket, Packet, RedundantEncoding};
+/// use std::sync::Arc;
+///
+/// # let primary = rtp::Packet::default();
+/// let low_bitrate = Bytes::from_static(&[0x08, 0x01, 0x02]);
+/// let message = AttributedPacket::new(Packet::Rtp(primary))
+///     .with(Attribute::Custom(Arc::new(RedundantEncoding::new(low_bitrate))));
+/// # let _ = message;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RedundantEncoding {
+    /// The payload of the other encoding.
+    pub payload: Bytes,
+}
+
+impl RedundantEncoding {
+    /// `payload` as the redundant encoding of the packet it rides on.
+    pub fn new(payload: Bytes) -> Self {
+        Self { payload }
+    }
+}
 
 /// When a local audio stream whose section negotiated RED (RFC 2198) is sent in RED. Received
 /// RED is taken apart in every case.
@@ -87,6 +144,7 @@ pub struct RedAudioBuilder {
     redundancy: usize,
     max_payload_size: usize,
     audio_redundancy: AudioRedundancy,
+    redundancy_on_loss: bool,
 }
 
 impl Default for RedAudioBuilder {
@@ -95,6 +153,7 @@ impl Default for RedAudioBuilder {
             redundancy: RED_AUDIO_DEFAULT_REDUNDANCY,
             max_payload_size: RED_AUDIO_DEFAULT_MAX_PAYLOAD_SIZE,
             audio_redundancy: AudioRedundancy::default(),
+            redundancy_on_loss: false,
         }
     }
 }
@@ -126,6 +185,15 @@ impl RedAudioBuilder {
         self
     }
 
+    /// Under [`AudioRedundancy::WhenPreferred`], also send a stream that negotiated RED, and
+    /// whose remote side did not prefer it, in RED while the loss its receiver reports is at
+    /// least [`RED_AUDIO_LOSS_ON`] (smoothed), back to the primary under half of it (RFC 8854
+    /// sections 5, 7 and 8). Off by default: see the module documentation.
+    pub fn with_redundancy_on_loss(mut self, redundancy_on_loss: bool) -> Self {
+        self.redundancy_on_loss = redundancy_on_loss;
+        self
+    }
+
     /// The interceptor.
     pub fn build(self) -> RedAudioInterceptor {
         RedAudioInterceptor {
@@ -144,6 +212,34 @@ struct SendStream {
     encoder: RedEncoder,
     /// The sequence number of the last primary wrapped.
     last_sequence_number: Option<u16>,
+    /// Sent in RED only while `lossy` ([`RedAudioBuilder::with_redundancy_on_loss`]).
+    on_loss: bool,
+    /// The loss the receiver reports, smoothed.
+    loss: Option<f64>,
+    /// Whether the loss asks for RED: on at [`RED_AUDIO_LOSS_ON`], off under half of it.
+    lossy: bool,
+}
+
+impl SendStream {
+    /// A receiver report's fraction lost (RFC 3550 6.4.1, in 1/256) for this stream.
+    fn on_fraction_lost(&mut self, fraction_lost: u8) {
+        let sample = f64::from(fraction_lost) / 256.0;
+        let loss = match self.loss {
+            Some(loss) => (1.0 - LOSS_WEIGHT) * loss + LOSS_WEIGHT * sample,
+            None => sample,
+        };
+        self.loss = Some(loss);
+        self.lossy = if self.lossy {
+            loss >= RED_AUDIO_LOSS_ON / 2.0
+        } else {
+            loss >= RED_AUDIO_LOSS_ON
+        };
+    }
+
+    /// Whether the packets written now go in RED.
+    fn sends_red(&self) -> bool {
+        !self.on_loss || self.lossy
+    }
 }
 
 struct ReceiveStream {
@@ -225,6 +321,20 @@ fn red_is_preferred(info: &StreamInfo, red: u8) -> bool {
 }
 
 impl RedAudioInterceptor {
+    /// The RED payload type a local stream may be sent with, and whether only while the loss
+    /// asks for it ([`RedAudioBuilder::with_redundancy_on_loss`]); `None` to send it as it is.
+    fn red_mode(&self, info: &StreamInfo) -> Option<(u8, bool)> {
+        if let Some(red) = self.red_to_send(info) {
+            return Some((red, false));
+        }
+        if self.config.redundancy_on_loss
+            && self.config.audio_redundancy == AudioRedundancy::WhenPreferred
+        {
+            return negotiated_red(info, info.payload_type).map(|red| (red, true));
+        }
+        None
+    }
+
     /// The RED payload type a local stream is sent with under the builder's
     /// [`AudioRedundancy`], or `None` to send it as it is.
     fn red_to_send(&self, info: &StreamInfo) -> Option<u8> {
@@ -305,6 +415,30 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        // The receiver reports of the streams sent in RED on loss.
+        if let Packet::Rtcp(packets) = &msg.message.packet
+            && self.senders.values().any(|stream| stream.on_loss)
+        {
+            for packet in packets {
+                let any = packet.as_any();
+                let reports = if let Some(rr) =
+                    any.downcast_ref::<rtcp::receiver_report::ReceiverReport>()
+                {
+                    &rr.reports
+                } else if let Some(sr) = any.downcast_ref::<rtcp::sender_report::SenderReport>() {
+                    &sr.reports
+                } else {
+                    continue;
+                };
+                for report in reports {
+                    if let Some(stream) = self.senders.get_mut(&report.ssrc)
+                        && stream.on_loss
+                    {
+                        stream.on_fraction_lost(report.fraction_lost);
+                    }
+                }
+            }
+        }
         let red = match &msg.message.packet {
             Packet::Rtp(packet) => self
                 .receivers
@@ -341,6 +475,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
     }
 
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+        let redundant = msg
+            .message
+            .custom::<RedundantEncoding>()
+            .map(|redundant| redundant.payload.clone());
         if let Packet::Rtp(packet) = &mut msg.message.packet
             && !packet.payload.is_empty()
             && let Some(stream) = self.senders.get_mut(&packet.header.ssrc)
@@ -356,9 +494,23 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
                 stream.encoder.reset();
             }
             stream.last_sequence_number = Some(packet.header.sequence_number);
-            // A primary that does not fit a RED payload goes as it is.
-            if let Ok(red) = stream.encoder.encode_rtp(stream.red_payload_type, packet) {
-                *packet = red;
+            if stream.sends_red() {
+                // A primary that does not fit a RED payload goes as it is.
+                let red = match redundant {
+                    Some(redundant) => stream.encoder.encode_rtp_with_redundant(
+                        stream.red_payload_type,
+                        packet,
+                        redundant,
+                    ),
+                    None => stream.encoder.encode_rtp(stream.red_payload_type, packet),
+                };
+                if let Ok(red) = red {
+                    *packet = red;
+                }
+            } else {
+                // Not in RED while the loss does not ask for it: the first RED packet after
+                // carries no copy of a packet that left as the primary.
+                stream.encoder.reset();
             }
         }
         self.write_queue.push_back(msg);
@@ -380,14 +532,18 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
 
 impl Interceptor for RedAudioInterceptor {
     fn bind_local_stream(&mut self, info: &StreamInfo) {
-        match self.red_to_send(info) {
-            Some(red_payload_type) => {
+        match self.red_mode(info) {
+            Some((red_payload_type, on_loss)) => {
                 let stream = self.senders.entry(info.ssrc).or_insert(SendStream {
                     red_payload_type,
                     primary_payload_type: info.payload_type,
                     encoder: RedEncoder::new(self.config.redundancy, self.config.max_payload_size),
                     last_sequence_number: None,
+                    on_loss,
+                    loss: None,
+                    lossy: false,
                 });
+                stream.on_loss = on_loss;
                 if (stream.red_payload_type, stream.primary_payload_type)
                     != (red_payload_type, info.payload_type)
                 {
@@ -693,6 +849,172 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A receiver report on `ssrc` with `fraction_lost` (in 1/256).
+    fn report(fraction_lost: u8, ssrc: u32) -> TaggedPacket {
+        TaggedPacket {
+            now: Instant::now(),
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(
+                rtcp::receiver_report::ReceiverReport {
+                    ssrc: 0x7777,
+                    reports: vec![rtcp::reception_report::ReceptionReport {
+                        ssrc,
+                        fraction_lost,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )])),
+        }
+    }
+
+    /// RFC 8854 section 5 ("FEC should only be activated if network conditions warrant it")
+    /// and section 7 ("Use of these formats when sending ... is RECOMMENDED"): with
+    /// `with_redundancy_on_loss`, a stream whose remote side lists RED after Opus goes as Opus
+    /// until its receiver reports loss of 0.5% or more (smoothed), then in RED, and back to
+    /// Opus once the smoothed loss is under half of that. Another stream's report changes
+    /// nothing; without the setting the loss changes nothing.
+    #[test]
+    fn with_redundancy_on_loss_red_follows_the_reported_loss() {
+        let mut sender = RedAudioBuilder::new().with_redundancy_on_loss(true).build();
+        sender.bind_local_stream(&info(1, "111/111"));
+        let mut seq = 0u16;
+        let mut send = |sender: &mut RedAudioInterceptor| {
+            seq += 1;
+            sender.handle_write(opus(1, seq, b"opus")).unwrap();
+            rtp(sender.poll_write().unwrap())
+        };
+        let read = |sender: &mut RedAudioInterceptor, msg: TaggedPacket| {
+            sender.handle_read(msg).unwrap();
+            while sender.poll_read().is_some() {}
+        };
+        assert_eq!(
+            send(&mut sender).header.payload_type,
+            OPUS,
+            "no loss reported"
+        );
+        read(&mut sender, report(0, 1));
+        assert_eq!(send(&mut sender).header.payload_type, OPUS, "no loss");
+        read(&mut sender, report(64, 2));
+        assert_eq!(
+            send(&mut sender).header.payload_type,
+            OPUS,
+            "another stream's loss"
+        );
+        read(&mut sender, report(3, 1)); // 0.3 x 1.2%: 0.35%
+        assert_eq!(send(&mut sender).header.payload_type, OPUS, "under 0.5%");
+        read(&mut sender, report(13, 1)); // 5%: smoothed 1.7%
+        let red = send(&mut sender);
+        assert_eq!(red.header.payload_type, RED, "the loss turned RED on");
+        assert!(
+            RedPacket::parse(&red.payload)
+                .unwrap()
+                .redundant()
+                .is_empty(),
+            "no copy of a packet that left as Opus"
+        );
+        let red = send(&mut sender);
+        assert_eq!(red.header.payload_type, RED);
+        assert_eq!(RedPacket::parse(&red.payload).unwrap().redundant().len(), 1);
+        // Reports of no loss: 1.7% x 0.7^n; over 0.25% until the sixth.
+        for n in 1..=6 {
+            read(&mut sender, report(0, 1));
+            let expected = if n < 6 { RED } else { OPUS };
+            assert_eq!(
+                send(&mut sender).header.payload_type,
+                expected,
+                "report {n}"
+            );
+        }
+
+        // Without the setting, or with another policy, the loss decides nothing.
+        for (builder, expected) in [
+            (RedAudioBuilder::new(), OPUS),
+            (
+                RedAudioBuilder::new()
+                    .with_redundancy_on_loss(true)
+                    .with_audio_redundancy(AudioRedundancy::Never),
+                OPUS,
+            ),
+            (
+                RedAudioBuilder::new()
+                    .with_redundancy_on_loss(true)
+                    .with_audio_redundancy(AudioRedundancy::Always),
+                RED,
+            ),
+        ] {
+            let mut sender = builder.build();
+            sender.bind_local_stream(&info(1, "111/111"));
+            assert_eq!(sent_payload_type(&mut sender, 1), expected);
+            for _ in 0..4 {
+                sender.handle_read(report(128, 1)).unwrap();
+                while sender.poll_read().is_some() {}
+            }
+            sender.handle_write(opus(1, 2, b"x")).unwrap();
+            assert_eq!(
+                rtp(sender.poll_write().unwrap()).header.payload_type,
+                expected
+            );
+        }
+    }
+
+    /// RFC 8854 section 4.1: "redundant encoding with reduced-bitrate Opus encodings": a packet
+    /// written with a `RedundantEncoding` is carried as that encoding in the RED packets after
+    /// it, and a receiver that lost it rebuilds that encoding. One larger than the primary is
+    /// not used (RFC 2198 section 3: "MUST NOT be higher bandwidth than the primary").
+    #[test]
+    fn a_lower_bitrate_encoding_supplied_with_a_packet_is_the_copy_the_next_packet_carries() {
+        let mut sender = RedAudioBuilder::new().with_redundancy(2).build();
+        let mut receiver = RedAudioBuilder::new().build();
+        sender.bind_local_stream(&info_red_first(1, "111/111/111"));
+        receiver.bind_remote_stream(&info(1, "111/111/111"));
+        let with = |mut msg: TaggedPacket, redundant: &'static [u8]| {
+            msg.message
+                .add(crate::Attribute::Custom(std::sync::Arc::new(
+                    RedundantEncoding::new(Bytes::from_static(redundant)),
+                )));
+            msg
+        };
+        let packets = [
+            with(opus(1, 1, b"primary one"), b"low1"),
+            with(opus(1, 2, b"two"), b"larger than two"),
+            opus(1, 3, b"three"),
+        ];
+        let mut wire = vec![];
+        for packet in packets {
+            sender.handle_write(packet).unwrap();
+            wire.push(rtp(sender.poll_write().unwrap()));
+        }
+        let third = RedPacket::parse(&wire[2].payload).unwrap();
+        let copies: Vec<&[u8]> = third
+            .redundant()
+            .iter()
+            .map(|block| block.data.as_ref())
+            .collect();
+        assert_eq!(copies, vec![b"low1".as_ref(), b"two".as_ref()]);
+        // The first two are lost: the third rebuilds the low-bitrate first and the second.
+        receiver
+            .handle_read(TaggedPacket {
+                now: Instant::now(),
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtp(wire[2].clone())),
+            })
+            .unwrap();
+        let mut delivered = vec![];
+        while let Some(out) = receiver.poll_read() {
+            let packet = rtp(out);
+            delivered.push((packet.header.sequence_number, packet.payload));
+        }
+        assert_eq!(
+            delivered,
+            vec![
+                (1, Bytes::from_static(b"low1")),
+                (2, Bytes::from_static(b"two")),
+                (3, Bytes::from_static(b"three")),
+            ]
+        );
     }
 
     /// RFC 8854 section 4.1: "When using constant-bitrate codecs, e.g., PCMU [RFC5391],
