@@ -749,12 +749,15 @@ fn udp_allocates_race_across_the_families_and_the_first_401_wins() -> Result<()>
 
 /// RFC 8656 section 3.9: with a server that does not authenticate (RFC 8155 section 9) both
 /// families' Allocates may succeed; "the TURN client sends a Refresh with a LIFETIME value of
-/// zero on the allocation using the IP address family with lower precedence".
+/// zero on the allocation using the IP address family with lower precedence". Such a server's
+/// unsigned success is taken under `with_turn_unauthenticated_allocations` only.
 #[test]
 fn an_allocation_the_losing_family_made_is_deleted_with_lifetime_zero() -> Result<()> {
     let mut h = Harness::with(
         "turn:turn.example:3478",
-        SettingEngineBuilder::new().build(),
+        SettingEngineBuilder::new()
+            .with_turn_unauthenticated_allocations(true)
+            .build(),
         vec![a(SERVER), a(SERVER6)],
     )?;
     h.server.open = true;
@@ -781,6 +784,51 @@ fn an_allocation_the_losing_family_made_is_deleted_with_lifetime_zero() -> Resul
         relayed[0].0.contains("50000"),
         "the IPv4 allocation is kept"
     );
+    Ok(())
+}
+
+/// RFC 8489 section 9.2.5 with RFC 8656 section 21.1.5: the engine has the TURN credential,
+/// so a success to its first (unsigned) Allocate that carries no integrity attribute is not
+/// believed: the Allocate is retransmitted, and no relayed candidate comes of it. A server
+/// that asks for no credential (RFC 8656 section 7.2 step 1) is used under
+/// `with_turn_unauthenticated_allocations`.
+#[test]
+fn an_unsigned_allocate_success_gives_a_relayed_candidate_only_under_the_setting() -> Result<()> {
+    for accept in [false, true] {
+        let mut h = Harness::with(
+            &format!("turn:{SERVER}"),
+            SettingEngineBuilder::new()
+                .with_tcp_candidate_gathering(false)
+                .with_turn_unauthenticated_allocations(accept)
+                .build(),
+            vec![a(SERVER)],
+        )?;
+        h.server.open = true;
+        h.add_host(HOST)?;
+        h.run(h.now + Duration::from_secs(5))?;
+        let allocates = h.server.requests_of(METHOD_ALLOCATE);
+        assert!(
+            !allocates.is_empty()
+                && allocates
+                    .iter()
+                    .all(|(_, m)| !m.contains(ATTR_MESSAGE_INTEGRITY)),
+            "accept={accept}: only unsigned Allocates: {allocates:?}"
+        );
+        let relayed = h.relayed();
+        if accept {
+            assert_eq!(allocates.len(), 1, "taken at once");
+            assert_eq!(relayed.len(), 1, "{relayed:?}");
+        } else {
+            assert!(
+                allocates.len() > 1
+                    && allocates
+                        .iter()
+                        .all(|(_, m)| m.transaction_id == allocates[0].1.transaction_id),
+                "the same Allocate is retransmitted: {allocates:?}"
+            );
+            assert!(relayed.is_empty(), "{relayed:?}");
+        }
+    }
     Ok(())
 }
 

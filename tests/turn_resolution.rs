@@ -340,6 +340,57 @@ fn a_300_is_followed_to_the_alternate_server() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8489 section 14.15: an ALTERNATE-SERVER names "a different STUN server". A 300 naming
+/// an address that can be none (a loopback address from a server elsewhere, the unspecified
+/// address, a multicast address, port 0) is not followed: nothing connects there, the
+/// application sees the 300 as an `icecandidateerror`, and the link fails as after any other
+/// refusal (no relayed candidate).
+#[test]
+fn a_300_to_an_address_that_names_no_server_is_not_followed() -> Result<()> {
+    for unusable in [
+        "127.0.0.1:3478",
+        "0.0.0.0:3478",
+        "224.0.0.1:3478",
+        "192.0.2.41:0",
+    ] {
+        let h = Harness::new(&[(a(SERVER), 300, Some(a(unusable)))])?;
+        assert_eq!(h.connects_to(SERVER), 1, "{unusable}");
+        assert_eq!(
+            h.connects,
+            vec![a(SERVER)],
+            "{unusable}: only the first server was connected to"
+        );
+        assert!(
+            h.events.iter().any(|e| matches!(
+                e,
+                RTCPeerConnectionEvent::OnIceCandidateErrorEvent(err) if err.error_code == 300
+            )),
+            "{unusable}: the 300 is reported"
+        );
+        assert!(h.relayed().is_empty(), "{unusable}: {:?}", h.relayed());
+    }
+    Ok(())
+}
+
+/// RFC 8489 section 10: "If the client has been redirected to a server to which it has already
+/// sent this request within the last five minutes, it MUST ignore the redirection and consider
+/// the transaction to have failed." The server redirects to the alternate, which redirects
+/// back: the engine does not go back, and the link fails.
+#[test]
+fn a_redirection_back_to_a_server_already_tried_is_not_followed() -> Result<()> {
+    let h = Harness::new(&[
+        (a(SERVER), 300, Some(a(ALTERNATE))),
+        (a(ALTERNATE), 300, Some(a(SERVER))),
+    ])?;
+    assert_eq!(
+        h.connects,
+        vec![a(SERVER), a(ALTERNATE)],
+        "the redirection back to the first server was followed"
+    );
+    assert!(h.relayed().is_empty(), "{:?}", h.relayed());
+    Ok(())
+}
+
 /// RFC 5928 section 3: "After an allocation succeeds or all the allocations fail, the
 /// resolution context MUST be discarded, and the resolution algorithm MUST be restarted from
 /// the beginning for any subsequent allocation." A server refusing with 403 fails the link;

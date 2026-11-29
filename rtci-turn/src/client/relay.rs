@@ -498,7 +498,7 @@ impl Relay<'_> {
         }
     }
 
-    fn connect_with(
+    pub(super) fn connect_with(
         &mut self,
         now: Instant,
         peer_addr: SocketAddr,
@@ -941,6 +941,7 @@ impl Relay<'_> {
         self.client
             .tr_map
             .delete_where(|tr| tr.relay() == Some(relayed_addr));
+        self.client.drop_resends_of(relayed_addr);
         self.refresh_allocation(now, Duration::from_secs(0))
     }
 
@@ -951,6 +952,7 @@ impl Relay<'_> {
         self.client
             .tr_map
             .delete_where(|tr| tr.relay() == Some(relayed_addr));
+        self.client.drop_resends_of(relayed_addr);
     }
 
     /// The server no longer holds the allocation: the client drops its copy, with its
@@ -974,7 +976,7 @@ impl Relay<'_> {
             .push_back(Event::AllocationReleased(name));
     }
 
-    fn create_permissions(
+    pub(super) fn create_permissions(
         &mut self,
         now: Instant,
         peer_addrs: &[SocketAddr],

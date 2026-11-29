@@ -96,6 +96,11 @@ struct Attempt {
     /// Over TCP / TLS: this is the new connection opened after one whose transaction failed
     /// (RFC 8489 section 6.2.2: RST, then a new connection), so a second failure fails it.
     retried: bool,
+    /// How many times the Binding request was sent again after a server error (RFC 8489
+    /// section 6.3.4).
+    server_errors: u32,
+    /// When the request answered with a server error is sent again.
+    resend_at: Option<Instant>,
 }
 
 /// How an attempt's transaction ended.
@@ -106,6 +111,9 @@ enum Outcome {
     TimedOut,
     /// An error response, a response without an address, or another end.
     Failed,
+    /// A server error (500 to 599) while resends are left: the request is sent again after
+    /// this wait (RFC 8489 section 6.3.4).
+    Resend(Duration),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,15 +689,8 @@ impl RTCPeerConnection {
         } else {
             TransportProtocol::TCP
         };
-        let software = self.setting_engine.srflx_software();
         let started = (|| -> shared::error::Result<Attempt> {
-            let mut client = ClientBuilder::new().build(now, base, server, protocol)?;
-            let request = binding_request(software.as_deref())?;
-            let transaction = request.transaction_id.0;
-            client.handle_write(TaggedMessage {
-                now,
-                message: request,
-            })?;
+            let (client, transaction) = self.binding_client(now, base, server, protocol)?;
             let stream = if kind == Base::Udp {
                 None
             } else if let Some(id) = reuse {
@@ -718,6 +719,8 @@ impl RTCPeerConnection {
                 transaction,
                 stream,
                 retried,
+                server_errors: 0,
+                resend_at: None,
             })
         })();
         match started {
@@ -738,9 +741,58 @@ impl RTCPeerConnection {
         }
     }
 
+    /// A client for one Binding transaction from `base` to `server`, its request written:
+    /// the client and the request's transaction id.
+    fn binding_client(
+        &self,
+        now: Instant,
+        base: SocketAddr,
+        server: SocketAddr,
+        protocol: TransportProtocol,
+    ) -> shared::error::Result<(Client, [u8; 12])> {
+        let software = self.setting_engine.srflx_software();
+        let mut client = ClientBuilder::new().build(now, base, server, protocol)?;
+        let request = binding_request(software.as_deref())?;
+        let transaction = request.transaction_id.0;
+        client.handle_write(TaggedMessage {
+            now,
+            message: request,
+        })?;
+        Ok((client, transaction))
+    }
+
+    /// RFC 8489 section 6.3.4: sends the Binding request of an attempt that was answered
+    /// with a server error again, as a new transaction under a new transaction id, from the
+    /// same base to the same server address (over TCP / TLS on the same connection).
+    fn resend_srflx_attempt(&mut self, now: Instant, index: usize, attempt: usize) {
+        let (base, kind, server) = {
+            let p = &self.streams.srflx.probes[index];
+            (p.base, p.kind, p.attempts[attempt].server)
+        };
+        let protocol = if kind == Base::Udp {
+            TransportProtocol::UDP
+        } else {
+            TransportProtocol::TCP
+        };
+        match self.binding_client(now, base, server, protocol) {
+            Ok((client, transaction)) => {
+                let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+                a.client = client;
+                a.transaction = transaction;
+                a.resend_at = None;
+                self.pump_srflx_attempt(now, index, attempt);
+            }
+            Err(err) => {
+                debug!("Binding request to {server} from {base} not sent again: {err}");
+                self.srflx_attempt_failed(now, index, attempt);
+            }
+        }
+    }
+
     /// Sends what an attempt's client has to send and acts on its events.
     fn pump_srflx_attempt(&mut self, now: Instant, index: usize, attempt: usize) {
         let mut outcome: Option<Outcome> = None;
+        let resends = self.setting_engine.stun_server_error_resends;
         {
             let probe = &mut self.streams.srflx.probes[index];
             let a = &mut probe.attempts[attempt];
@@ -764,8 +816,23 @@ impl RTCPeerConnection {
                                     code.code.0,
                                     String::from_utf8_lossy(&code.reason).into_owned(),
                                 ));
+                                // RFC 8489 section 6.3.4: a server error is resent, a
+                                // bounded number of times, backing off as retransmissions
+                                // do; the error is reported once they are used up.
+                                if stun::timer::is_server_error(code.code.0)
+                                    && a.server_errors < resends
+                                {
+                                    a.server_errors += 1;
+                                    Outcome::Resend(stun::timer::server_error_resend_delay(
+                                        a.client.rto(),
+                                        a.server_errors,
+                                    ))
+                                } else {
+                                    Outcome::Failed
+                                }
+                            } else {
+                                Outcome::Failed
                             }
-                            Outcome::Failed
                         }
                     },
                     StunEvent::TransactionTimeOut => {
@@ -784,6 +851,14 @@ impl RTCPeerConnection {
             Some(Outcome::Mapped(mapped)) => self.srflx_won(now, index, attempt, mapped),
             Some(Outcome::TimedOut) => self.srflx_attempt_timed_out(now, index, attempt),
             Some(Outcome::Failed) => self.srflx_attempt_failed(now, index, attempt),
+            Some(Outcome::Resend(wait)) => {
+                let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+                debug!(
+                    "{}: server error; Binding request sent again in {wait:?} (resend {})",
+                    a.server, a.server_errors
+                );
+                a.resend_at = Some(stun::timer::after(now, wait));
+            }
         }
     }
 
@@ -1158,7 +1233,7 @@ impl RTCPeerConnection {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
             for a in probe.attempts.iter_mut() {
-                if let Some(t) = a.client.poll_timeout() {
+                if let Some(t) = a.client.poll_timeout().into_iter().chain(a.resend_at).min() {
                     next = Some(next.map_or(t, |n| n.min(t)));
                 }
             }
@@ -1187,6 +1262,13 @@ impl RTCPeerConnection {
                 if index >= self.streams.srflx.probes.len()
                     || attempt >= self.streams.srflx.probes[index].attempts.len()
                 {
+                    continue;
+                }
+                if self.streams.srflx.probes[index].attempts[attempt]
+                    .resend_at
+                    .is_some_and(|t| t <= now)
+                {
+                    self.resend_srflx_attempt(now, index, attempt);
                     continue;
                 }
                 let a = &mut self.streams.srflx.probes[index].attempts[attempt];

@@ -393,11 +393,14 @@ user name sent in the clear, as it is to any RFC 5389 server). The one downgrade
 guard, PASSWORD-ALGORITHMS stripped from a response whose nonce cookie announces it, is
 refused.
 
-Also as the RFC has it: a success response to the first, unauthenticated Allocate is an
-allocation (RFC 8656 section 7.2 step 1 lets a server ask for no credential). Nothing can sign
-that response, so a sender that passes the server-address filter and knows the request's
-transaction id can make the client believe in an allocation; requests for such an allocation
-carry no credential until the server asks for one with a 401.
+A success response to the first, unauthenticated Allocate is an allocation only for a client
+without a credential, or one told to take it (`Client::set_unauthenticated_allocations`,
+`SettingEngineBuilder::with_turn_unauthenticated_allocations`; RFC 8656 section 7.2 step 1 lets
+a server ask for no credential, RFC 8155 section 9). Nothing can sign that response, so a
+sender that passes the server-address filter and knows the request's transaction id could make
+the client believe in an allocation: a client with a credential discards it by default (RFC
+8489 section 9.2.5, RFC 8656 section 21.1.5, `conf/turn-2-client-hardening`). Requests for an
+allocation taken that way carry no credential until the server asks for one with a 401.
 
 Key erasure (`conf/zeroize-1-dtls-srtp-key-erasure`, docs/key-erasure.md): every secret
 `rtci-dtls`, `rtci-srtp` and `rtci-crypto` hold is overwritten before its memory is freed (the

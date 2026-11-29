@@ -1336,6 +1336,11 @@ pub(crate) struct NotGoverned {
 pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     // ---- engine-only capabilities (class 2) ----
     NotGoverned {
+        setting: "SettingEngineBuilder::with_stun_server_error_resends",
+        class: NotGovernedClass::EngineOnly,
+        note: "RFC 8489 6.3.4 MAY: a STUN / TURN request answered with 500 to 599 is resent, at most 4 times, backing off from RTO; libwebrtc fails the request on the first server error (from memory of p2p/base/stun_port.cc and turn_port.cc, not rechecked at a222406d), and a peer does not see the difference",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_sctp_message_interleaving",
         class: NotGovernedClass::EngineOnly,
         note: "RFC 8260 I-DATA announced; libwebrtc announces it only under the WebRTC-DataChannelMessageInterleaving field trial (media/sctp/dcsctp_transport.cc::CreateDcSctpOptions @ a222406d), off by default, so it negotiates down to DATA chunks",
@@ -1434,6 +1439,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_published_rid_id_grammar",
         class: NotGovernedClass::Same,
         note: "off: received rid-ids follow RFC 8851 10 as corrected by erratum 7132, 1*255(alpha-numeric). libwebrtc is stricter (modules/rtp_rtcp/include/rtp_rtcp_defines.cc @ a222406d: IsLegalRsidName takes 1 to kMidRsidMaxSize 16 alphanumerics; pc/webrtc_sdp.cc discards a malformed a=rid line), and Firefox refuses '-' and '_' and more than 255 (dom/media/webrtc/sdp/SdpAttribute.cpp, CheckRidValidity, citing eid7132); no browser in the fixtures writes another rid",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_turn_unauthenticated_allocations",
+        class: NotGovernedClass::Same,
+        note: "off: with the TURN credential the engine always has, an Allocate success without an integrity attribute is discarded (RFC 8489 9.2.5, RFC 8656 21.1.5); libwebrtc rejects it as well (the test audit's reading of p2p/base/turn_port_unittest.cc TestUnauthenticatedAllocateSuccessRejected, not rechecked at a222406d). On, for a server that asks for no credential (RFC 8656 7.2 step 1, RFC 8155 9)",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_ice_unauthenticated_requests",

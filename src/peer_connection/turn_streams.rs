@@ -231,6 +231,9 @@ pub(crate) struct TurnLink {
     /// ALTERNATE-SERVER redirects followed in this resolution (RFC 8489 section 10: at most
     /// a few, against loops).
     redirects: u8,
+    /// The servers this resolution's Allocate went to, against a redirection back to one of
+    /// them (RFC 8489 section 10).
+    redirect_guard: stun::alternate::RedirectGuard,
     /// A link whose server left the list a new ICE generation took (new credentials, say)
     /// while its relayed candidate carried the data: kept, refreshed and relaying, until the
     /// agent no longer uses that path (RFC 8445 section 9: "during the restart, data can
@@ -510,6 +513,7 @@ impl EngineTurn {
                     held: HashMap::new(),
                     generation: None,
                     redirects: 0,
+                    redirect_guard: stun::alternate::RedirectGuard::new(),
                     retiring: false,
                 });
             }
@@ -779,6 +783,7 @@ impl RTCPeerConnection {
             let link = &mut self.streams.turn.links[index];
             link.generation = Some(generation);
             link.redirects = 0;
+            link.redirect_guard = stun::alternate::RedirectGuard::new();
             match link.url.host.parse::<IpAddr>() {
                 Ok(ip) => {
                     let addr = SocketAddr::new(ip, link.url.port);
@@ -1144,7 +1149,11 @@ impl RTCPeerConnection {
             ..Default::default()
         };
         let tcp = link.relay_tcp;
+        let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
         match turn::client::Client::new(config, provider).and_then(|mut client| {
+            client.set_server_error_resends(resends);
+            client.set_unauthenticated_allocations(unauthenticated);
             if tcp {
                 // RFC 6062 section 4.1: REQUESTED-TRANSPORT TCP.
                 client.allocate_with(now, tcp_relay::tcp_allocation())?;
@@ -1337,10 +1346,27 @@ impl RTCPeerConnection {
             self.streams.turn.held_back.push((server, now + hold));
         }
         let link = &mut self.streams.turn.links[index];
+        // RFC 8489 section 14.15: the ALTERNATE-SERVER names "a different STUN server"; one
+        // that can be none (port 0, an unspecified, multicast, broadcast or IPv4-mapped
+        // address, a loopback address from a server elsewhere) is not followed, and the link
+        // goes on as after any other refusal.
+        let original = server
+            .map(|s| s.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        // RFC 8489 section 10: "If the client has been redirected to a server to which it has
+        // already sent this request within the last five minutes, it MUST ignore the
+        // redirection and consider the transaction to have failed."
+        if code == Some(ErrorCode(300))
+            && let Some(server) = server
+        {
+            link.redirect_guard.sent_to(server, now);
+        }
         if code == Some(ErrorCode(300))
             && link.redirects < MAX_REDIRECTS
             && let turn::client::RequestError::Rejected(response) = &err
             && let Some(alternate) = response.alternate_server
+            && stun::alternate::is_usable_alternate(alternate, original)
+            && link.redirect_guard.follow(alternate, now)
         {
             debug!("{}: trying the alternate server {alternate}", link.url);
             link.redirects += 1;
@@ -2361,7 +2387,11 @@ impl RTCPeerConnection {
             software: self.setting_engine.turn_software(),
             ..Default::default()
         };
+        let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
         match turn::client::Client::new(config, provider).and_then(|mut client| {
+            client.set_server_error_resends(resends);
+            client.set_unauthenticated_allocations(unauthenticated);
             client.allocate(now)?;
             Ok(client)
         }) {
@@ -2627,7 +2657,11 @@ impl RTCPeerConnection {
         // The 5-tuple's previous allocation is still being deleted: the Allocate waits for
         // the release to end (`start_waiting_udp_attempts`).
         let sent = !self.streams.turn.five_tuple_in_release(base, addr, now);
+        let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
         let mut client = match turn::client::Client::new(config, provider).and_then(|mut c| {
+            c.set_server_error_resends(resends);
+            c.set_unauthenticated_allocations(unauthenticated);
             if sent {
                 c.allocate(now)?;
             }

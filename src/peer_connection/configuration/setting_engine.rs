@@ -436,6 +436,10 @@ pub struct SettingEngine {
     pub(crate) data_channel: DataChannel,
     pub(crate) turn_allocation_refresh_interval_cap: Option<Duration>,
     pub(crate) turn_reallocation_delay: Duration,
+    /// See [`SettingEngineBuilder::with_stun_server_error_resends`].
+    pub(crate) stun_server_error_resends: u32,
+    /// See [`SettingEngineBuilder::with_turn_unauthenticated_allocations`].
+    pub(crate) turn_unauthenticated_allocations: bool,
     pub(crate) candidates: Candidates,
     pub(crate) ice: IceBehaviour,
     pub(crate) multicast_dns: MulticastDNS,
@@ -736,6 +740,8 @@ impl SettingEngine {
             data_channel: Default::default(),
             turn_allocation_refresh_interval_cap: Default::default(),
             turn_reallocation_delay: Duration::ZERO,
+            stun_server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
+            turn_unauthenticated_allocations: false,
             candidates: Default::default(),
             ice: Default::default(),
             multicast_dns: Default::default(),
@@ -1121,6 +1127,47 @@ impl SettingEngineBuilder {
     /// one second are rounded up by the TURN client.
     pub fn with_turn_allocation_refresh_interval_cap(mut self, cap: Duration) -> Self {
         self.0.turn_allocation_refresh_interval_cap = Some(cap);
+        self
+    }
+
+    /// How many times a request to a STUN or TURN server that is answered with a server error
+    /// (500 to 599) is sent again before the error counts (RFC 8489 section 6.3.4: the client
+    /// "MAY resend the request; clients that do so MUST limit the number of times they do
+    /// this. Unless a specific error code specifies a different value, the number of
+    /// retransmissions SHOULD be limited to 4"). The default is 4; `0` takes the first
+    /// server error as the answer.
+    ///
+    /// It governs the engine's server-reflexive gathering (each Binding request) and its TURN
+    /// clients (Allocate, Refresh, CreatePermission, ChannelBind, Connect: see
+    /// `rtci_turn::client::Client::set_server_error_resends`; a 508 (Insufficient Capacity)
+    /// is never resent, RFC 8656 section 7.4). A resend is a new transaction under a new
+    /// transaction id and waits after the error as long as the retransmission of the same
+    /// number would: RTO, 2 RTO, 4 RTO, 8 RTO (7.5 s in all at the default 500 ms). The
+    /// application sees the error (an `icecandidateerror` with the server's code, the
+    /// TURN link moving to its next server address) only once the resends are used up.
+    /// Connectivity checks are not resent this way: an error response to one fails its pair
+    /// (RFC 8445 section 7.2.5.2.4).
+    pub fn with_stun_server_error_resends(mut self, resends: u32) -> Self {
+        self.0.stun_server_error_resends = resends;
+        self
+    }
+
+    /// Whether the engine's TURN clients take an allocation from a success response that
+    /// carries no integrity attribute (off by default). The engine always has a credential for
+    /// a TURN server (`RTCIceServer::username`, `credential`), and its first Allocate goes
+    /// without it (RFC 8489 section 9.2.3.1), so a server that asks for no credential
+    /// (RFC 8656 section 7.2 step 1, the access-network servers of RFC 8155 section 9) answers
+    /// it with an unsigned success.
+    ///
+    /// Off, that success is discarded as one that fails its integrity check (RFC 8489 section
+    /// 9.2.5): over UDP the Allocate is retransmitted and, answered by nothing else, fails
+    /// after its last retransmission; over TCP or TLS it fails at once. The server gives no
+    /// relayed candidate. RFC 8656 section 21.1.5 relies on the integrity of responses to stop
+    /// an attacker handing the client "a faked relayed address". On, the allocation is taken
+    /// and its requests go without the credential until the server asks for it with a 401
+    /// (`rtci_turn::client::Client::set_unauthenticated_allocations`).
+    pub fn with_turn_unauthenticated_allocations(mut self, accept: bool) -> Self {
+        self.0.turn_unauthenticated_allocations = accept;
         self
     }
 

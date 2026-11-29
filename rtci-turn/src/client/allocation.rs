@@ -1,6 +1,6 @@
 //! Allocate: what the request asks for, the exchange that authenticates it, and what the
 //! client takes from the success response (RFC 8656 §7).
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Add;
 use std::time::{Duration, Instant};
 
@@ -161,6 +161,8 @@ pub(crate) struct AllocateState {
     unauthenticated_retries: u8,
     /// Whether the request was already sent again after a 438 (Stale Nonce).
     stale_nonce_retried: bool,
+    /// How many times the request was sent again after a server error (RFC 8489 §6.3.4).
+    pub(crate) server_errors: u32,
 }
 
 /// Most 401 responses one Allocate is sent again after: the one that asks for the
@@ -179,6 +181,7 @@ impl AllocateState {
             credential: Credential::established(),
             unauthenticated_retries: 1,
             stale_nonce_retried: false,
+            server_errors: 0,
         }
     }
 }
@@ -194,6 +197,16 @@ pub(crate) enum FamilyBlock {
 
 fn family_index(family: RequestedAddressFamily) -> usize {
     usize::from(family == REQUESTED_FAMILY_IPV6)
+}
+
+/// Whether `addr`, read from an XOR-RELAYED-ADDRESS or XOR-MAPPED-ADDRESS, is a transport
+/// address a datagram can be sent to: not port 0, not the unspecified address, not a multicast
+/// address, not the IPv4 broadcast address. A relayed address is where peers send (RFC 8656
+/// §7.3); a mapped one is a server-reflexive candidate for ICE.
+pub(super) fn is_transport_address(addr: &SocketAddr) -> bool {
+    let ip = addr.ip();
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !broadcast
 }
 
 /// Every address `m` carries in attributes of type `t`, XOR-decoded.
@@ -285,6 +298,7 @@ impl Client {
             credential: Arc::new(Credential::new(self.login.clone())),
             unauthenticated_retries: 0,
             stale_nonce_retried: false,
+            server_errors: 0,
         };
         // The servers this request went to, against a redirection back to one of them
         // (RFC 8489 §10).
@@ -307,7 +321,7 @@ impl Client {
 
     /// Sends the Allocate of `state` under `id`: with the credential once the server asked
     /// for it, without before.
-    fn send_allocate(
+    pub(super) fn send_allocate(
         &mut self,
         now: Instant,
         id: TransactionId,
@@ -361,7 +375,8 @@ impl Client {
         mut state: AllocateState,
     ) -> Result<()> {
         // A server that wants no credential answers the first request with the allocation
-        // (RFC 8656 §7.2 step 1).
+        // (RFC 8656 §7.2 step 1). One that nothing signs reaches here only when the client
+        // has no credential or was told to take it (`Client::set_unauthenticated_allocations`).
         if response.typ.class != CLASS_ERROR_RESPONSE {
             return self.handle_allocate_success(now, &response, state);
         }
@@ -492,11 +507,20 @@ impl Client {
             if relayed.is_empty() {
                 return Err(Error::ErrAttributeNotFound);
             }
+            // Any other address peers could not send to (port 0, unspecified, multicast,
+            // broadcast) is an allocation the client cannot use.
+            if let Some(unusable) = relayed.iter().find(|addr| !is_transport_address(addr)) {
+                return Err(Error::Other(format!(
+                    "XOR-RELAYED-ADDRESS {unusable} is no address a peer can send to"
+                )));
+            }
             lifetime.get_from(response)?;
+            // A mapped address that is no transport address is not passed on as one.
             let mapped = if response.contains(ATTR_XORMAPPED_ADDRESS) {
                 xor_addresses(response, ATTR_XORMAPPED_ADDRESS)?
                     .into_iter()
                     .next()
+                    .filter(is_transport_address)
             } else {
                 None
             };

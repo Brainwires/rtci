@@ -516,6 +516,35 @@ fn test_error_response_fails_the_pair() {
     assert!(a.is_controlling);
 }
 
+/// RFC 8489 section 6.3.4 lets a client resend a request answered with 500 to 599; the
+/// engine's gathering and TURN clients do. A connectivity check is not resent that way: its
+/// error response fails the pair (RFC 8445 section 7.2.5.2.4), and nothing more is sent on
+/// it.
+#[test]
+fn test_a_server_error_to_a_check_fails_the_pair_and_is_not_resent() {
+    let now = Instant::now();
+    let mut a = started_agent(now, config(true), &[REMOTE_A]);
+    let (check, to) = first_check(&mut a, now);
+    let response = peer_response(
+        BINDING_ERROR,
+        check.transaction_id,
+        addr(LOCAL),
+        Some(stun::error_code::CODE_SERVER_ERROR),
+    );
+    deliver(&mut a, now, &response, &to.to_string()).unwrap();
+    assert_eq!(a.candidate_pairs[0].state, CandidatePairState::Failed);
+    let mut checks = vec![];
+    for ms in (50..=8_000).step_by(50) {
+        let _ = a.handle_timeout(now + Duration::from_millis(ms));
+        checks.extend(
+            sent(&mut a)
+                .into_iter()
+                .filter(|(m, dest)| m.typ == BINDING_REQUEST && *dest == to),
+        );
+    }
+    assert!(checks.is_empty(), "the check is not resent: {checks:?}");
+}
+
 // --- Section 7.3: requests before the peer's candidate information ---
 
 /// Section 7.3: a Binding request that arrives before the remote description is answered at
