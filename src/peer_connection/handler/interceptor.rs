@@ -1721,7 +1721,7 @@ impl<'a> InterceptorHandler<'a> {
                 },
             )
             .collect();
-        let [primary] = answered[..] else {
+        let Some(&primary) = answered.first() else {
             debug!(
                 "rtx ssrc {ssrc}: original sequence number {osn} answers the outstanding \
                  requests of {answered:?}, not of one stream: not associated (RFC 4588 5.3)"
