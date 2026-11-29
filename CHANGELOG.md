@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **rtci-video's `VideoSender` encodes at most at the size the peer's `a=imageattr` permits**
+  (`conf/media-27-cvo-receive-and-imageattr`; RFC 7742 section 6: "Senders SHOULD interpret and
+  honor this attribute by limiting the encoded resolution to the indicated maximum size"; RFC
+  9429 section 3.6.2; audit row RFC7742-6-2). Before each picture `VideoSender::send_frame` asks
+  the engine's `RTCRtpSender::send_resolution` and the pipeline's resolution steps start from
+  the answer: a 640x360 camera under `a=imageattr:* recv [x=[48:320],y=[48:180]]` goes as
+  320x180 (it went as 640x360). When no set of the peer can be satisfied (the picture is below
+  every minimum, or only non-square pixels are accepted) the picture is not encoded and
+  `send_frame` returns `Error::Engine` ("the encoding MUST NOT be transmitted"). Only a peer
+  that sends `a=imageattr recv` sees a change (browsers send none); the engine's wire and
+  negotiation defaults are unchanged. rtci-video is not published.
+
+### Added
+
+- **`RTCRtpReceiver::video_orientation(packets)`** (`conf/media-27-cvo-receive-and-imageattr`;
+  RFC 7742 section 4: "All implementations SHOULD support interpretation of the R0 and R1 bits";
+  audit row RFC7742-4-4): the Coordination of Video Orientation element (3GPP TS 26.114 section
+  7.4.5: rotation, camera, flip) of a received video frame, typed, from the frame's packets;
+  `None` without the element or when the receiver does not read the negotiated extension (RFC
+  8834 section 10). The receiving counterpart of `RTCRtpSender::write_rtp_with_video_orientation`.
+  Additive. rtci-video: `VideoReceiver::video_orientation(ssrc, rtp_timestamp)` gives the
+  orientation each released picture was sent with, and `SendPipeline::set_top_resolution` sets
+  the size the highest resolution step encodes at (what `VideoSender` uses for `a=imageattr`).
+  Turning the picture stays the renderer's.
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x

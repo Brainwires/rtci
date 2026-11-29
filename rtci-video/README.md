@@ -16,7 +16,8 @@ the retransmission reserve) with the encoder's own minimum respected, stops enco
 target is 0 (the pacer's pause) and starts again with a key frame, serves key-frame requests
 (PLI, FIR, the pacer's discards) at most once per two round trips of the last key frame (RFC
 5104 3.5.1), and lowers resolution or frame rate when the target falls under what the format
-needs, as the W3C `degradationPreference` says (default `balanced`). `SendConfig::chrome()`
+needs, as the W3C `degradationPreference` says (default `balanced`), never above the size the
+peer's `a=imageattr` permits (RFC 7742 section 6). `SendConfig::chrome()`
 has libwebrtc's choices where they differ. Simulcast, SVC and the rate allocators are not built
 yet.
 

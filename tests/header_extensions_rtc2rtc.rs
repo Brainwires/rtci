@@ -754,7 +754,10 @@ fn extmap_id(sdp: &str, uri: &str) -> Option<u8> {
 /// CVO is among the default header extensions; a frame written with each of the four
 /// rotations (and the back camera, flipped, once) reaches the receiving application with its
 /// CVO element. A peer that leaves `urn:3gpp:video-orientation` out of its answer gets no
-/// element: the sender only sends what was negotiated.
+/// element: the sender only sends what was negotiated. On the receiving side
+/// (`RTCRtpReceiver::video_orientation`, RFC 7742 section 4 "All implementations SHOULD
+/// support interpretation of the R0 and R1 bits") each frame's element is read as a typed
+/// orientation (rotation, camera, flip), and nothing without the extension.
 #[test]
 fn every_video_orientation_is_sent_when_the_peer_indicates_support() -> Result<()> {
     use rtci::rtp::extension::video_orientation_extension::{
@@ -842,6 +845,39 @@ fn every_video_orientation_is_sent_when_the_peer_indicates_support() -> Result<(
                     .transpose()
             })
             .collect::<Result<_, _>>()?;
+        // RFC 7742 section 4: "All implementations SHOULD support interpretation of the R0
+        // and R1 bits": the receiver reads the element of each frame (a frame here is one
+        // packet) as a typed orientation.
+        let transceiver = world.peers[1]
+            .pc
+            .get_transceivers()
+            .next()
+            .expect("the receiving transceiver");
+        let receiver = world.peers[1]
+            .pc
+            .rtp_transceiver(transceiver)
+            .and_then(|t| t.receiver())
+            .expect("a receiver");
+        let headers: Vec<Header> = world.peers[1]
+            .read_rtp
+            .iter()
+            .filter(|h| h.ssrc == ssrc && h.sequence_number >= 500)
+            .cloned()
+            .collect();
+        let rtp_receiver = world.peers[1]
+            .pc
+            .rtp_receiver(receiver)
+            .expect("the receiver");
+        let interpreted: Vec<Option<VideoOrientationExtension>> = headers
+            .into_iter()
+            .map(|header| {
+                rtp_receiver.video_orientation(&[rtci::rtp::Packet {
+                    header,
+                    payload: Bytes::new(),
+                }])
+            })
+            .collect();
+        assert_eq!(interpreted, read, "the receiver interprets what was read");
         if supported {
             assert_eq!(
                 read,
