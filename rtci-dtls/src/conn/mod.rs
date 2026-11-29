@@ -2251,6 +2251,12 @@ impl DTLSConn {
                     );
                     self.peer_repeated_flight = true;
                     delivered = true;
+                } else {
+                    // MUTATION (dtls-38-same-seq): a changed message under a taken sequence
+                    // number replaces the one received.
+                    let typ = HandshakeType::from(out[0]);
+                    self.cache
+                        .replace(out, epoch, message_sequence, typ, !self.is_client);
                 }
             }
 

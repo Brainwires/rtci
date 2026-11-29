@@ -200,6 +200,20 @@ impl HandshakeCache {
 
     /// Whether a message of the peer (`is_client`) under `message_sequence`, of any type and
     /// epoch, has been received.
+    /// MUTATION (dtls-38-same-seq): replaces the message under a sequence number.
+    pub(crate) fn replace(
+        &mut self,
+        data: Vec<u8>,
+        epoch: u16,
+        message_sequence: u16,
+        typ: HandshakeType,
+        is_client: bool,
+    ) {
+        self.cache
+            .retain(|i| !(i.message_sequence == message_sequence && i.is_client == is_client));
+        self.push(data, epoch, message_sequence, typ, is_client);
+    }
+
     pub(crate) fn holds_message_at(&self, message_sequence: u16, is_client: bool) -> bool {
         self.cache
             .iter()
