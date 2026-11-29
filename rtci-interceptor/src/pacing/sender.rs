@@ -2045,7 +2045,7 @@ impl PacerInterceptor {
         // it waits for its turn.
         if self.is_audio(&msg) {
             if self.audio_in_share {
-                if self.audio_waits(&msg) {
+                if false && self.audio_waits(&msg) {
                     self.hold_audio(msg);
                     return Ok(not_sending);
                 }
