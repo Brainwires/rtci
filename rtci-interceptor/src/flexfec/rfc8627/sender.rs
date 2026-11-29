@@ -94,7 +94,7 @@ fn block_plan(
         FlexFecProtection::Row { l } => rows(l),
         FlexFecProtection::Column { l, .. } if !full => rows(l),
         FlexFecProtection::RowAndColumn { l, .. } if !full => rows(l),
-        FlexFecProtection::RowAndColumn { l, d } if rate.adaptive() => match rate.loss_pattern() {
+        FlexFecProtection::RowAndColumn { l, d } if false && rate.adaptive() => match rate.loss_pattern() {
             Some(LossPattern::Random) => rows(l),
             Some(LossPattern::Bursty) => {
                 vec![(FlexFecProtection::Column { l, d }, 0..gathered)]
