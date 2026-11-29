@@ -2760,10 +2760,16 @@ fn video_flexfec(
             RtpCodecKind::Video,
         )?;
     }
-    let mut encoder = interceptor::FlexFecSendBuilder::new()
+    let builder = interceptor::FlexFecSendBuilder::new()
         .with_latency_budget(latency_budget)
-        .with_probe_fill(probe_fill)
-        .build();
+        .with_probe_fill(probe_fill && std::env::var_os("RTC_DIAG_NO_PROBE_FILL").is_none());
+    // DIAGNOSTIC toggle (exp/fec-19-q1000 only): the encoder's target reservation off.
+    let builder = if std::env::var_os("RTC_DIAG_FEC_TARGET_OFF").is_some() {
+        builder.with_source_rate_first(false)
+    } else {
+        builder
+    };
+    let mut encoder = builder.build();
     let tap = encoder.wire_tap();
     Ok(registry
         .with(Slot::Custom(FLEXFEC_ENCODER_SLOT), encoder)
