@@ -1182,11 +1182,19 @@ fn another_receivers_resume_keeps_the_receiver_from_pausing_again() {
     assert_eq!(pair.of(false, PauseResumeType::Pause).len(), 1);
     assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Playing));
 
-    // Two report intervals (5 s each at the receiver) after the RESUME it may.
+    // Two report intervals (5 s each at the receiver) after the RESUME it may: the PAUSE
+    // with PauseID 0 is refused with 1 (the RESUME played the stream on) and asked again
+    // with 1 (section 8.4), which the sender takes.
     pair.advance(Duration::from_secs(9));
     pair.receiver_handle.pause(MEDIA);
     pair.advance(Duration::from_millis(1));
-    assert_eq!(pair.of(false, PauseResumeType::Pause).len(), 2);
+    let pauses: Vec<u16> = pair
+        .of(false, PauseResumeType::Pause)
+        .iter()
+        .map(|pause| pause.pause_id)
+        .collect();
+    assert_eq!(pauses, vec![0, 0, 1]);
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Pausing));
 }
 
 /// Section 8.2: "When in paused or local paused states, whenever the RTP stream sender learns
