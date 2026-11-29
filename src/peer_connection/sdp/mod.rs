@@ -2050,7 +2050,8 @@ impl RTCPeerConnection {
         if let Some(tias) = transceiver.receive_bandwidth()
             && direction.has_recv()
         {
-            media.bandwidth.extend(receive_bandwidth_lines(tias));
+            // MUTATION (audit-10): the receiving section gets no b= line.
+            let _ = receive_bandwidth_lines(tias);
         }
 
         // `a=rid` and `a=simulcast` (RFC 8851, RFC 8853).
