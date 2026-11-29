@@ -1187,7 +1187,7 @@ governed_behaviours! {
         id: "fec.audio-redundancy-on-loss",
         setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
         clause: "RFC 8854 7 (RECOMMENDED), 8",
-        rfc: true => "true",
+        rfc: false => "false",
         chrome: false => "false",
         strict_rfc: true => "true",
         chrome_source: "libwebrtc media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only (lines 1610-1622: \"RED codec needs to be negotiated before the actual codec they reference\"), and modules/audio_coding/codecs/red/audio_encoder_copy_red.cc (lines 46-47, kRedNumberOfRedundantEncodings 1) then sends one copy always: no loss rule, no congestion gate",
