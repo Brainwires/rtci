@@ -31,6 +31,10 @@
 //!   type the answer gave that format: a codec of another clock rate mid-stream (RFC 7160).
 //!   Each SSRC's sequence numbers run on across the switches (RFC 3550 5.1), and the tone's
 //!   timestamps across a switch between the two G.711 laws.
+//! - `{"type":"replace-track","kind":"video"|"audio","track":false|true}`: W3C `replaceTrack`
+//!   on the streamed track of that kind: `false` replaces it with null (the fixture stops),
+//!   `true` gives the track back (the fixture goes on, its timestamps skipping the time it was
+//!   not sent). The report's `sent[].suspended` says which tracks have none.
 //!
 //! The WebSocket URL's query `?ssrc_per_clock_rate=1` builds the peer connection with
 //! `SettingEngineBuilder::with_ssrc_per_clock_rate(true)` (RFC 7160 section 4.1: a new SSRC
@@ -431,6 +435,10 @@ struct Outgoing {
     tone: Option<ToneSource>,
     /// When the fixture was last sent from (its timestamps skip the time the tone took).
     paused_at: Option<Instant>,
+    /// The track the sender was given, for `replace-track` to give back.
+    track: MediaStreamTrack,
+    /// `replace-track` with `"track":false`: the sender has no track and nothing is sent.
+    suspended: bool,
     /// The track's next sequence number: the fixture's and the tone's packetizers number on
     /// their own, and with one SSRC across clock rates (`switch-codec`) both run on the same
     /// stream, so the track numbers its packets itself (each new SSRC goes on from there).
@@ -1170,6 +1178,31 @@ impl Session {
                     other => return Err(anyhow!("switch-codec: unknown codec {other:?}")),
                 };
             }
+            "replace-track" => {
+                let kind = match v["kind"].as_str() {
+                    Some("audio") => RtpCodecKind::Audio,
+                    _ => RtpCodecKind::Video,
+                };
+                let with_track = v["track"].as_bool().unwrap_or(true);
+                let i = self
+                    .outgoing
+                    .iter()
+                    .position(|o| codec_kind(&o.codec) == kind)
+                    .ok_or_else(|| anyhow!("replace-track: no {kind} track"))?;
+                let (sender, track) = (self.outgoing[i].sender, self.outgoing[i].track.clone());
+                self.pc
+                    .rtp_sender(sender)
+                    .ok_or_else(|| anyhow!("replace-track: no sender"))?
+                    .replace_track(with_track.then_some(track))?;
+                let now = Instant::now();
+                let o = &mut self.outgoing[i];
+                o.suspended = !with_track;
+                if with_track {
+                    o.next = now;
+                } else {
+                    o.paused_at.get_or_insert(now);
+                }
+            }
             "report" => {
                 let mut sent: Vec<Value> = vec![];
                 for o in &self.outgoing {
@@ -1186,6 +1219,7 @@ impl Session {
                         "ssrc": o.ssrc,
                         "wireSsrc": wire,
                         "tone": o.tone.as_ref().map(|t| t.mime.clone()),
+                        "suspended": o.suspended,
                     }));
                 }
                 let coverage: Vec<Value> = self.coverage.values().map(|c| c.report(50)).collect();
@@ -1452,7 +1486,7 @@ impl Session {
     fn add_send_track(&mut self, name: &str, with_source: bool) -> Result<()> {
         let (c, kind) = codec(name).ok_or_else(|| anyhow!("unknown codec {name}"))?;
         let ssrc = rand::random::<u32>();
-        let sender = self.pc.add_track(MediaStreamTrack::new(
+        let track = MediaStreamTrack::new(
             format!("rust-stream-{kind}"),
             format!("rust-track-{kind}-{name}"),
             format!("rust-track-{kind}"),
@@ -1465,7 +1499,8 @@ impl Session {
                 codec: c.clone(),
                 ..Default::default()
             }],
-        ))?;
+        );
+        let sender = self.pc.add_track(track.clone())?;
         if kind == RtpCodecKind::Audio
             && let Some(names) = self.scenario["audio_codecs"].as_array()
         {
@@ -1524,6 +1559,8 @@ impl Session {
             sent_frames: 0,
             tone: None,
             paused_at: None,
+            track,
+            suspended: false,
             next_sequence: None,
         });
         Ok(())
@@ -1773,7 +1810,7 @@ impl Session {
         let now = Instant::now();
         for i in 0..self.outgoing.len() {
             let o = &mut self.outgoing[i];
-            if o.source.is_none() || o.next > now {
+            if o.source.is_none() || o.suspended || o.next > now {
                 continue;
             }
             if o.tone.is_some() {
