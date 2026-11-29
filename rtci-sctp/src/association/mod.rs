@@ -1101,6 +1101,35 @@ impl Association {
         self.use_path_mtu(mtu, true);
     }
 
+    /// The layer below reported, from a Packet Too Big it validated (RFC 8899 section
+    /// 4.6.1), that the path carries SCTP packets of `ptb_size` bytes (PL_PTB_SIZE: the
+    /// headers below SCTP taken off). Returns whether the packet size went down.
+    ///
+    /// With path MTU discovery the report is one of its inputs, never the size itself (RFC
+    /// 8899 section 4.6.2; see `PathMtuDiscovery::on_packet_too_big`): a size below the
+    /// PLPMTU and not below BASE_PLPMTU takes the PLPMTU back to BASE_PLPMTU and the search
+    /// starts again. Without discovery the packet size comes down to the size reported (RFC
+    /// 9260 section 10, ICMP7: for an ICMPv6 Packet Too Big or ICMPv4 Fragmentation Needed
+    /// "an implementation SHOULD process this information as defined for PMTU discovery";
+    /// RFC 8201 section 4), never below
+    /// [`MIN_DATA_PACKET_MTU`](crate::MIN_DATA_PACKET_MTU) and never up. A report never
+    /// raises the congestion window, and SCTP does not rely on reports: discovery goes on
+    /// without them (RFC 8261 section 6.1, RFC 8831 section 5).
+    pub fn handle_packet_too_big(&mut self, ptb_size: u32) -> bool {
+        let before = self.mtu;
+        match self.pmtud.as_mut() {
+            Some(pmtud) => {
+                if let Some(mtu) = pmtud.on_packet_too_big(ptb_size) {
+                    debug!("[{}] packet too big: back to {mtu} bytes", self.side);
+                    self.use_path_mtu(mtu, false);
+                }
+            }
+            None if ptb_size < self.mtu => self.use_path_mtu(ptb_size, false),
+            None => {}
+        }
+        self.mtu < before
+    }
+
     /// MAX_PLPMTU of the path MTU discovery (RFC 8899 section 5.1.2): the largest SCTP packet
     /// the search tries, the local interface MTU less what lies under SCTP. Nothing without
     /// discovery.

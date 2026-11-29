@@ -834,16 +834,20 @@ impl PeerDriver {
             return;
         };
         // UDP: a datagram the socket cannot take now is lost, as on the wire.
-        let sent = host
-            .socket
-            .try_send(&Transmit {
-                destination: datagram.transport.peer_addr,
-                contents: &datagram.message,
-                traffic_class,
-                segment_size: None,
-                source: None,
-            })
-            .is_ok();
+        let result = host.socket.try_send(&Transmit {
+            destination: datagram.transport.peer_addr,
+            contents: &datagram.message,
+            traffic_class,
+            segment_size: None,
+            source: None,
+        });
+        let sent = result.is_ok();
+        // A send refused for its size is the one transport indication of RFC 6347 4.1.1.1 /
+        // RFC 9147 section 4.4 these sockets observe: they leave DF to the system's default
+        // and do not read the ICMP error queue (no IP_RECVERR), so an ICMP Packet Too Big
+        // never reaches the driver, and the system fragments locally what exceeds the path
+        // MTU it knows. A refusal names no MTU.
+        let too_big = result.as_ref().is_err_and(refused_for_size);
         // The platform does not mark (RFC 8835 4.2: "appropriate to depart ... on platforms
         // where QoS marking is not implemented"): counted once per socket.
         let unmarked = host.socket.unmarked();
@@ -856,6 +860,11 @@ impl PeerDriver {
             *self.sent_by_traffic_class.entry(applied).or_default() += 1;
         } else {
             self.unsent += 1;
+        }
+        if too_big {
+            let now = self.runtime.now();
+            self.pc
+                .handle_datagram_too_big(now, datagram.transport, None, Some(&datagram.message));
         }
     }
 
@@ -1443,6 +1452,18 @@ enum Woke {
     Mdns(Received),
     Stream(DriverInput),
     Timer,
+}
+
+/// Whether a send was refused because the datagram is larger than the system sends
+/// (`EMSGSIZE`, Windows `WSAEMSGSIZE`).
+fn refused_for_size(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    let code = libc::EMSGSIZE;
+    #[cfg(windows)]
+    let code = 10040;
+    #[cfg(not(any(unix, windows)))]
+    let code = -1;
+    e.raw_os_error() == Some(code)
 }
 
 /// Whether an mDNS send error says sending cannot work (no route to the group, no

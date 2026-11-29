@@ -1069,6 +1069,22 @@ impl<'a> SctpHandler<'a> {
         }
     }
 
+    /// A Packet Too Big the DTLS layer validated: the path carries SCTP packets of
+    /// `ptb_size` bytes (RFC 8899 section 6.2.3: the DTLS record and the headers below taken
+    /// off). Each association takes it as its rules say ([`Association::handle_packet_too_big`]).
+    /// Returns whether one lowered its packet size.
+    pub(crate) fn packet_too_big(&mut self, ptb_size: u32) -> bool {
+        let mut lowered = false;
+        for association in self.ctx.sctp_transport.sctp_associations.values_mut() {
+            if !association.is_ended() {
+                lowered |= association.handle_packet_too_big(ptb_size);
+            }
+        }
+        // A probe of BASE_PLPMTU may be due.
+        self.ctx.flush_dirty = true;
+        lowered
+    }
+
     /// Closes the associations because signalling said so (RFC 8841 section 10: a rejected
     /// data section, an `a=sctp-port` of zero, or a new `a=sctp-port`), ahead of
     /// [`SctpTransport::negotiate`] replacing or dropping the transport's configuration.

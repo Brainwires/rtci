@@ -765,6 +765,30 @@ pub enum RTCPeerConnectionEvent {
     /// dropped. Not a W3C event: a fork addition.
     OnCryptexRequiredViolation(u32),
 
+    /// The driver reported, through [`RTCPeerConnection::handle_datagram_too_big`], that a
+    /// datagram exceeded the path MTU, and the connection took the report (RFC 6347 4.1.1.1
+    /// and RFC 9147 section 4.4: "the DTLS record layer MUST inform the upper layer protocol
+    /// of the error"). The DTLS handshake already cuts its records for the new size; SCTP
+    /// was told when the report was `validated`. The application's own upper layers (an RTP
+    /// packetizer, the size of its data-channel messages) can size what they send from it.
+    /// Not a W3C event: a fork addition.
+    ///
+    /// [`RTCPeerConnection::handle_datagram_too_big`]: crate::peer_connection::RTCPeerConnection::handle_datagram_too_big
+    #[non_exhaustive]
+    OnPathMtuExceeded {
+        /// The path MTU the connection now assumes, as an IP packet (the smallest reported).
+        path_mtu: u32,
+        /// The largest DTLS datagram it carries (UDP payload, less any TURN framing).
+        max_datagram: usize,
+        /// The largest DTLS write of application data that fits (RFC 9147 section 4.4: "PMTU
+        /// estimates minus the estimated expansion from the transport layer and DTLS record
+        /// framing"); `None` before the DTLS association has keys.
+        max_write: Option<usize>,
+        /// The report quoted the beginning of a DTLS datagram this side sent (RFC 8899 section
+        /// 4.6.1).
+        validated: bool,
+    },
+
     /// An event of one of the connection's transports, with the transport's ids: the ICE
     /// transport's `statechange`, `gatheringstatechange` and `selectedcandidatepairchange`,
     /// the candidate pair events, and the DTLS transport's `statechange` and `error` (W3C

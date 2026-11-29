@@ -130,6 +130,60 @@ fn unanswered_retransmissions_make_the_records_smaller() -> Result<()> {
     Ok(())
 }
 
+/// RFC 9147 section 4.4: "If there is a transport protocol indication that the PMTU was
+/// exceeded [...], then the DTLS record layer MUST inform the upper layer protocol of the
+/// error", and "If the DTLS record layer informs the DTLS handshake layer that a message is
+/// too big, the handshake layer SHOULD immediately attempt to fragment the message". The
+/// server's flight goes out in datagrams larger than 700 bytes; a report that quotes one and
+/// gives 700 has what is unacknowledged of it sent again at once in datagrams of at most 700,
+/// from which the client completes. A quote of nothing sent changes nothing.
+#[test]
+fn a_flight_too_big_for_the_path_is_sent_again_cut_for_it() -> Result<()> {
+    let path = 700;
+    let mut pair = Pair::new(client_builder(), server_with_a_long_chain(3))?;
+    let client_hello = take(&mut pair.client);
+    pair.deliver_to_server(client_hello);
+    let largest = |datagrams: &[BytesMut]| datagrams.iter().map(|d| d.len()).max().unwrap_or(0);
+    let first = take(&mut pair.server);
+    assert!(
+        largest(&first) > path,
+        "precondition: the flight has a datagram larger than the path: {}",
+        largest(&first)
+    );
+    let too_big = first
+        .iter()
+        .find(|d| d.len() > path)
+        .expect("a datagram larger than the path")
+        .clone();
+    let now = pair.now;
+    assert_eq!(
+        pair.server
+            .datagram_too_big(now, client_addr(), path, Some(&[0x2fu8; 40]))?,
+        None,
+        "a quote of nothing sent"
+    );
+    assert!(take(&mut pair.server).is_empty());
+    let report = pair
+        .server
+        .datagram_too_big(now, client_addr(), path, Some(&too_big[..40]))?
+        .expect("a report that quotes a datagram sent is taken");
+    assert!(report.validated && report.lowered);
+    let again = take(&mut pair.server);
+    assert!(!again.is_empty(), "the flight is sent again at once");
+    assert!(largest(&again) <= path, "{}", largest(&again));
+    // Once only before the timer.
+    assert!(
+        pair.server
+            .datagram_too_big(now, client_addr(), path - 50, None)?
+            .is_some_and(|report| report.lowered)
+    );
+    assert!(take(&mut pair.server).is_empty());
+    pair.deliver_to_client(again);
+    let mut pair = pair.complete();
+    assert_eq!(pair.client_sends(b"through"), vec![b"through".to_vec()]);
+    Ok(())
+}
+
 /// RFC 9147 section 5.8.2: "Implementations SHOULD retain the current timer value until a
 /// message is transmitted and acknowledged without having to be retransmitted". The client's
 /// ClientHello is lost once, so its timer doubles to two seconds; the retransmission is

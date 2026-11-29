@@ -56,13 +56,13 @@ WebRTC uses); every row names the code and the test that proves it. From
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5105 | 5099 (99.9 %) | 5061 (99.1 %) |
-| SHOULD | 983 | 929 (94.5 %) | 924 (94.0 %) |
+| MUST | 5106 | 5102 (99.9 %) | 5064 (99.2 %) |
+| SHOULD | 986 | 932 (94.5 %) | 927 (94.0 %) |
 | MAY | 605 | 503 (83.1 %) | 501 (82.8 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
-browser or a deployed peer cannot interoperate with it by default. 6 MUST rows are open (0 untested,
-3 partial, 2 missing, 1 violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
+browser or a deployed peer cannot interoperate with it by default. 4 MUST rows are open (0 untested,
+3 partial, 0 missing, 1 violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
 is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST by
 the owner's decision, not for interoperability, and are listed in docs/conformance.md ("Standing departures from a
 MUST"), each with the setting that gives the RFC form (the `StrictRfc` profile sets all three): the H.264

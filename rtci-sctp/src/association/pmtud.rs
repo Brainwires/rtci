@@ -407,6 +407,27 @@ impl PathMtuDiscovery {
         Some(self.plpmtu)
     }
 
+    /// A validated Packet Too Big reported the path to carry SCTP packets of `ptb_size`
+    /// bytes (PL_PTB_SIZE, the headers below SCTP taken off). RFC 8899 section 4.6.2: PTB
+    /// messages "MUST NOT be used directly to set the PLPMTU"; by the size reported:
+    ///
+    /// - below BASE_PLPMTU (below MIN_PLPMTU: "ought to be discarded"; between the two "A
+    ///   robust PL MAY enter an error state"): nothing changes, probing stays the judge;
+    /// - BASE_PLPMTU <= PL_PTB_SIZE < PLPMTU: "This could be an indication of a black hole.
+    ///   The PLPMTU SHOULD be set to BASE_PLPMTU", which is confirmed by a probe, and the
+    ///   search starts again from there;
+    /// - at or above the PLPMTU (a probe larger than the path, or "Inconsistent network
+    ///   signal"): "The PLPMTU is not updated".
+    ///
+    /// Returns the new PLPMTU when it changed.
+    pub(crate) fn on_packet_too_big(&mut self, ptb_size: u32) -> Option<u32> {
+        if self.state == PathMtuState::Disabled || ptb_size < self.base || ptb_size >= self.plpmtu {
+            return None;
+        }
+        self.enter_base();
+        Some(self.plpmtu)
+    }
+
     /// The cumulative TSN moved: data crosses the path at the PLPMTU.
     pub(crate) fn on_progress(&mut self) {
         self.stalled_timeouts = 0;
@@ -421,6 +442,30 @@ fn round_down(size: u32) -> u32 {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// RFC 8899 section 4.6.2: a Packet Too Big below the PLPMTU and not below BASE_PLPMTU
+    /// takes the PLPMTU back to BASE_PLPMTU, to be confirmed by a probe; one below the base,
+    /// or not below the PLPMTU, changes nothing; none raises it.
+    #[test]
+    fn a_packet_too_big_takes_the_plpmtu_back_to_the_base_and_never_up() {
+        let now = Instant::now();
+        let config = PathMtuDiscoveryConfig::default().with_max_path_mtu(1400);
+        let mut d = PathMtuDiscovery::new(config, 1100);
+        d.start();
+        acked(&mut d, now);
+        acked(&mut d, now);
+        assert_eq!(
+            d.plpmtu, 1400,
+            "precondition: the search reached MAX_PLPMTU"
+        );
+        assert_eq!(d.on_packet_too_big(1400), None, "not below the PLPMTU");
+        assert_eq!(d.on_packet_too_big(1099), None, "below the base");
+        assert_eq!(d.plpmtu, 1400);
+        assert_eq!(d.on_packet_too_big(1250), Some(1100), "back to the base");
+        assert_eq!(d.state(), PathMtuState::Base);
+        assert_eq!(d.poll_probe(), Some(1100), "the base is confirmed again");
+        assert_eq!(d.on_packet_too_big(1200), None, "never raised");
+    }
 
     fn acked(d: &mut PathMtuDiscovery, now: Instant) -> Option<u32> {
         let size = d.poll_probe()?;

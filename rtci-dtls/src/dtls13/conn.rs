@@ -344,6 +344,12 @@ pub(crate) struct Conn13 {
     pub(crate) post_handshake: Vec<Flight>,
     retransmit_interval: Duration,
     handshake_mtu: usize,
+    /// The largest datagram sent: the configured MTU, or less when the transport reported
+    /// the path to carry less (RFC 9147 section 4.4; see `DTLSConn::datagram_too_big`).
+    datagram_limit: usize,
+    /// The flight has been sent again, at once, for such a report: not again before its
+    /// timer fires or a new flight replaces it.
+    resent_for_too_big: bool,
     handshake_started: Option<Instant>,
     /// The peer repeated a flight this side has answered: the answer is sent again.
     peer_retransmitted: bool,
@@ -481,6 +487,8 @@ impl Conn13 {
             post_handshake: vec![],
             retransmit_interval: cfg.retransmit_interval,
             handshake_mtu: cfg.maximum_transmission_unit,
+            datagram_limit: cfg.maximum_transmission_unit,
+            resent_for_too_big: false,
             handshake_started: None,
             peer_retransmitted: false,
             early_data_seen: false,
@@ -813,7 +821,7 @@ impl Conn13 {
 
     /// Packs the queued records into datagrams no larger than the MTU, in order.
     fn flush(&mut self) {
-        let mtu = self.cfg.maximum_transmission_unit;
+        let mtu = self.datagram_limit;
         let mut datagram = BytesMut::new();
         for record in self.pending_records.drain(..) {
             if !datagram.is_empty() && datagram.len() + record.len() > mtu {
@@ -954,6 +962,7 @@ impl Conn13 {
 
     /// Sends a new flight of the handshake, which replaces the one before it.
     pub(crate) fn send_flight(&mut self, mut flight: Flight) -> Result<()> {
+        self.resent_for_too_big = false;
         self.transmit(&mut flight)?;
         self.flight = Some(flight);
         // RFC 9147 section 7: what was received of the peer's flight is answered by this
@@ -977,6 +986,35 @@ impl Conn13 {
             self.answered = Some(flight.first_sent);
             self.flight = None;
         }
+    }
+
+    /// Datagrams of at most `limit` bytes from now on, and handshake records cut for them
+    /// (never larger than before). See `DTLSConn::datagram_too_big`.
+    pub(crate) fn limit_datagrams(&mut self, limit: usize) {
+        self.datagram_limit = self.datagram_limit.min(limit);
+        self.handshake_mtu = self.handshake_mtu.min(limit);
+    }
+
+    /// RFC 9147 section 4.4: the handshake layer, told that a message is too big, "SHOULD
+    /// immediately attempt to fragment the message": what the flight waiting for its answer
+    /// still has unacknowledged is sent again, cut for the size now in use, once until its
+    /// timer fires or a new flight replaces it. The retransmission count is left as it is;
+    /// the timer starts again, as after any transmission. A HelloRetryRequest, which is not
+    /// retransmitted (RFC 9147 section 5.1), is not sent again either.
+    pub(crate) fn resend_flight_for_too_big(&mut self) -> Result<()> {
+        if self.resent_for_too_big || self.failed || self.closed {
+            return Ok(());
+        }
+        let Some(mut flight) = self
+            .flight
+            .take_if(|flight| flight.kind != FlightKind::HelloRetryRequest)
+        else {
+            return Ok(());
+        };
+        self.resent_for_too_big = true;
+        let result = self.transmit(&mut flight);
+        self.flight = Some(flight);
+        result
     }
 
     fn retransmit_handshake_flight(&mut self) -> Result<()> {
@@ -1114,8 +1152,7 @@ impl Conn13 {
         self.received_records.dedup();
         // RFC 9147 section 7: an ACK travels in an epoch no lower than the records it names.
         let room = self
-            .cfg
-            .maximum_transmission_unit
+            .datagram_limit
             .saturating_sub(self.record_overhead(epoch) + 2)
             / 16;
         let mut numbers: Vec<RecordNumber> = self
@@ -1314,6 +1351,7 @@ impl Conn13 {
         if let Some(mut flight) = self.flight.take() {
             if flight.timer.is_some_and(|at| now >= at) {
                 expired = true;
+                self.resent_for_too_big = false;
                 flight.timer = None;
                 flight.retransmissions += 1;
                 flight.first_sent = None;
