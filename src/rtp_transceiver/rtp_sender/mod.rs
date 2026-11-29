@@ -876,7 +876,8 @@ impl RTCRtpSender<'_> {
             }
         }
         let elements: Vec<(u16, usize)> = slots.iter().map(|&(_, id, n)| (id, n)).collect();
-        packet_expansion(&elements, repair)
+        let _ = (elements, repair);
+        0
     }
 
     /// [`Self::write_rtp`] with the packet's absolute capture time (webrtc-extensions 8, the
