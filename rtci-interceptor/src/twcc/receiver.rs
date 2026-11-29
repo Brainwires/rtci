@@ -268,6 +268,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
         // reading stable (RFC 8836 section 2, requirement 8c).
         if let (Some(due), Some(next)) =
             (self.cadence.stretched_deadline(msg.now), self.next_timeout)
+            && false
             && due < next
         {
             self.next_timeout = Some(due.max(msg.now));
