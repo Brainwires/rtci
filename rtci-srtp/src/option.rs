@@ -42,7 +42,7 @@ pub(crate) fn srtcp_window(window_size: usize) -> ContextOption {
     Box::new(move || -> Box<dyn ReplayDetector> {
         Box::new(WrappedSlidingWindowDetector::new(
             window_size,
-            MAX_SRTCP_INDEX as u64,
+            MAX_SRTCP_INDEX as u64 * 2 + 1,
         ))
     })
 }
