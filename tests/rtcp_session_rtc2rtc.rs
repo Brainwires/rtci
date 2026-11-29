@@ -1086,6 +1086,86 @@ fn closing_the_sender_mutes_the_receivers_track() -> Result<()> {
     Ok(())
 }
 
+/// The Loss RLE and VoIP Metrics blocks (RFC 3611 4.1, 4.7) about `ssrc` among the RTCP
+/// packets a peer read.
+fn xr_blocks_about(peer: &Peer, ssrc: u32) -> (usize, usize) {
+    use rtci::rtcp::extended_report::{ExtendedReport, RLEReportBlock, VoIPMetricsReportBlock};
+    let mut found = (0, 0);
+    for packet in &peer.read_rtcp {
+        let Some(xr) = packet.as_any().downcast_ref::<ExtendedReport>() else {
+            continue;
+        };
+        for block in &xr.reports {
+            if let Some(rle) = block.as_any().downcast_ref::<RLEReportBlock>()
+                && rle.is_loss_rle
+                && rle.ssrc == ssrc
+            {
+                found.0 += 1;
+            }
+            if let Some(vm) = block.as_any().downcast_ref::<VoIPMetricsReportBlock>()
+                && vm.ssrc == ssrc
+            {
+                found.1 += 1;
+            }
+        }
+    }
+    found
+}
+
+/// RFC 3611 section 5.2: "For "sendonly" and "sendrecv" media stream offers that specify
+/// unilateral "rtcp-xr" attribute parameters, the answerer SHOULD send the corresponding XR
+/// blocks." A sendonly offer whose `a=rtcp-xr` asks for `pkt-loss-rle` and `voip-metrics`
+/// gets both blocks about its stream from the answerer, whose own `a=rtcp-xr` does not ask
+/// for them back; the same offer without them gets neither (section 5.1: no blocks other than
+/// the ones indicated).
+#[test]
+fn the_answerer_sends_the_unilateral_xr_blocks_the_offer_asks_for() -> Result<()> {
+    fn asking(sdp: &str) -> String {
+        assert!(sdp.contains("a=sendonly\r\n"), "a sendonly offer: {sdp}");
+        assert!(sdp.contains("a=rtcp-xr:rcvr-rtt=all\r\n"), "{sdp}");
+        sdp.replace(
+            "a=rtcp-xr:rcvr-rtt=all\r\n",
+            "a=rtcp-xr:rcvr-rtt=all pkt-loss-rle voip-metrics\r\n",
+        )
+    }
+    let offerers = || -> Result<[Peer; 2]> {
+        Ok([
+            Peer::new("10.0.0.1:5000", false)?,
+            Peer::new("10.0.0.2:5000", false)?,
+        ])
+    };
+
+    let (mut world, sender) = World::connected_peers_edited(offerers()?, None, asking, false)?;
+    let answer = world.peers[1]
+        .pc
+        .current_local_description()
+        .expect("the answer")
+        .sdp;
+    let rtcp_xr: Vec<&str> = answer
+        .lines()
+        .filter(|l| l.starts_with("a=rtcp-xr"))
+        .collect();
+    assert_eq!(vec!["a=rtcp-xr:rcvr-rtt=all"], rtcp_xr, "{answer}");
+    let (ssrc, _, _) = world.sender_stream(sender);
+    world.send_media(sender, FIRST_SEQ, 150)?;
+    let (loss, voip) = xr_blocks_about(&world.peers[0], ssrc);
+    assert!(loss > 0 && voip > 0, "Loss RLE {loss}, VoIP Metrics {voip}");
+
+    let (mut world, sender) = World::connected_peers(offerers()?)?;
+    let (ssrc, _, _) = world.sender_stream(sender);
+    world.send_media(sender, FIRST_SEQ, 150)?;
+    assert!(
+        !world.peers[0].read_rtcp.is_empty(),
+        "the sender reads the receiver's RTCP"
+    );
+    assert_eq!(
+        (0, 0),
+        xr_blocks_about(&world.peers[0], ssrc),
+        "not asked for"
+    );
+    Ok(())
+}
+
 const SHARED: u32 = 0x5151_5151;
 
 /// Two peers whose video senders both have the SSRC [`SHARED`]; `signal` is what the

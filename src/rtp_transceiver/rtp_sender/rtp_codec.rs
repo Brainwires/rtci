@@ -864,6 +864,17 @@ fn pause_intersection(a: &RTCPFeedback, b: &RTCPFeedback) -> Option<Option<RTCPF
     )
 }
 
+/// Whether an `xr-format` of `a=rtcp-xr` is one of the unilateral formats the engine's XR
+/// generator writes blocks for (RFC 3611 section 5.1: `pkt-loss-rle`, `pkt-dup-rle`,
+/// `pkt-rcpt-times`, `stat-summary`, `voip-metrics`, each with or without its value).
+pub(crate) fn is_unilateral_xr_format(format: &str) -> bool {
+    let name = format.split_once('=').map_or(format, |(name, _)| name);
+    matches!(
+        name,
+        "pkt-loss-rle" | "pkt-dup-rle" | "pkt-rcpt-times" | "stat-summary" | "voip-metrics"
+    )
+}
+
 pub(crate) fn rtcp_feedback_intersection(
     a: &[RTCPFeedback],
     b: &[RTCPFeedback],
@@ -897,6 +908,21 @@ pub(crate) fn rtcp_feedback_intersection(
                 out.push(tmmbr);
                 break;
             }
+        }
+    }
+    // RFC 3611 section 5.2: "For "sendonly" and "sendrecv" media stream offers that specify
+    // unilateral "rtcp-xr" attribute parameters, the answerer SHOULD send the corresponding XR
+    // blocks" (and an offerer the ones a "sendrecv" answer asks for). A unilateral format the
+    // remote side (`b`) asks for is negotiated in its form, size limit and fields included,
+    // whatever this endpoint registered: it is a request to this endpoint's receiver, which the
+    // XR generator answers (`interceptor::XrReportInterceptor`). It is not repeated in this
+    // endpoint's own `a=rtcp-xr` (`add_transceiver_sdp`), where it would ask the peer for blocks.
+    for b_feedback in b {
+        if b_feedback.typ == interceptor::RTCP_FB_XR
+            && is_unilateral_xr_format(&b_feedback.parameter)
+            && !out.contains(b_feedback)
+        {
+            out.push(b_feedback.clone());
         }
     }
 
@@ -1166,6 +1192,45 @@ mod rtx_apt_test {
         assert_eq!(
             super::rtcp_feedback_intersection(&rrtr("rcvr-rtt=all"), &rrtr("rcvr-rtt=sender:64")),
             rrtr("rcvr-rtt=sender:64")
+        );
+    }
+
+    /// RFC 3611 section 5.2: the unilateral formats the remote side's `a=rtcp-xr` asks for
+    /// are negotiated in the remote form (this endpoint sends those blocks), although this
+    /// endpoint registered none of them; a format the generator does not write, and `ecn-sum`
+    /// (RFC 6679, which both sides must have), are not.
+    #[test]
+    fn the_unilateral_xr_formats_the_remote_side_asks_for_are_negotiated() {
+        let feedback = |typ: &str, parameter: &str| super::RTCPFeedback {
+            typ: typ.to_owned(),
+            parameter: parameter.to_owned(),
+        };
+        let ours = vec![feedback("nack", "")];
+        let remote = vec![
+            feedback("nack", ""),
+            feedback(interceptor::RTCP_FB_XR, "pkt-loss-rle=1024"),
+            feedback(interceptor::RTCP_FB_XR, "voip-metrics"),
+            feedback(interceptor::RTCP_FB_XR, "stat-summary=loss,jitt"),
+            feedback(interceptor::RTCP_FB_XR, "x-unknown"),
+            feedback(interceptor::RTCP_FB_XR, interceptor::RTCP_XR_ECN_SUMMARY),
+        ];
+        assert!(
+            !ours.iter().any(|f| f.typ == interceptor::RTCP_FB_XR),
+            "this endpoint registered no XR format"
+        );
+        assert_eq!(
+            super::rtcp_feedback_intersection(&ours, &remote),
+            vec![
+                feedback("nack", ""),
+                feedback(interceptor::RTCP_FB_XR, "pkt-loss-rle=1024"),
+                feedback(interceptor::RTCP_FB_XR, "voip-metrics"),
+                feedback(interceptor::RTCP_FB_XR, "stat-summary=loss,jitt"),
+            ]
+        );
+        // Not without the remote side asking.
+        assert_eq!(
+            super::rtcp_feedback_intersection(&ours, &ours),
+            vec![feedback("nack", "")]
         );
     }
 }

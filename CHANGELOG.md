@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **The XR blocks a remote `a=rtcp-xr` asks for are sent** (`conf/rtcp-6-xr-answer-and-bounds`;
+  RFC 3611 section 5.2: "For "sendonly" and "sendrecv" media stream offers that specify
+  unilateral "rtcp-xr" attribute parameters, the answerer SHOULD send the corresponding XR
+  blocks"; audit row RFC3611-5.2-1). The unilateral formats of the remote description's
+  `a=rtcp-xr` (`pkt-loss-rle`, `pkt-dup-rle`, `pkt-rcpt-times`, `stat-summary`, `voip-metrics`)
+  are now negotiated in the remote form whatever this endpoint registered, so the receiving
+  stream's feedback carries them and the default XR generator (`configure_extended_reports`)
+  writes the blocks; 0.3.0 dropped them in the feedback intersection and sent none. This
+  endpoint's own `a=rtcp-xr` does not repeat them (it would ask the peer for blocks): an answer
+  is what it was. Only a peer that signals such a format sees a change; the recorded browser
+  descriptions carry `rcvr-rtt=all` alone. The same holds for a remote answer, as section 5.2
+  asks of the offerer of a "sendrecv" offer.
+- **Per-packet XR blocks are bounded by default** (RFC 3611 section 7: "applications SHOULD
+  place an upper limit on the size of the XR report blocks they employ"; audit row
+  RFC3611-7-1). A Loss RLE, Duplicate RLE or Packet Receipt Times block is thinned (section 4.1)
+  to `XR_DEFAULT_MAX_BLOCK_SIZE` (256 octets), or to the stream's signalled size when that is
+  smaller; 0.3.0 thinned only to a signalled size, so one block could cover 65,533 sequence
+  numbers. `XrReportBuilder::with_max_block_size` changes the limit.
+
+### Added
+
+- **Application-supplied call quality in VoIP Metrics blocks** (RFC 3611 section 4.7.5: R
+  factor, external R factor, MOS-LQ and MOS-CQ "SHOULD be provided"; audit row
+  RFC3611-4.7.5-1). `rtci-interceptor`: `XrReportHandle` (`set_call_quality`,
+  `clear_call_quality`, `call_quality`), `CallQuality`, `XrReportBuilder::build_with_handle`,
+  `XrReportBuilder::with_max_block_size` and `XR_DEFAULT_MAX_BLOCK_SIZE`. The figures come from a
+  call quality model of the decoded media (ITU-T G.107), which is the application's; a stream's
+  next VoIP Metrics blocks carry what it gave, and a value outside its range, or none, is sent
+  as 127 ("unavailable") as before. Additive: `XrReportBuilder::build` is unchanged.
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x

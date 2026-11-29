@@ -339,7 +339,7 @@ use crate::peer_connection::transport::ice::parameters::RTCIceParameters;
 use crate::rtp_transceiver::direction::RTCRtpTransceiverDirection;
 use crate::rtp_transceiver::rtp_sender::rtp_codec::{
     CodecMatch, RTCRtpCodec, RtpCodecKind, codec_parameters_fuzzy_search, codec_parameters_search,
-    is_fec_mime_type, repair_family, rtcp_feedback_intersection,
+    is_fec_mime_type, is_unilateral_xr_format, repair_family, rtcp_feedback_intersection,
 };
 use crate::rtp_transceiver::rtp_sender::rtp_codec_parameters::RTCRtpCodecParameters;
 use crate::rtp_transceiver::rtp_sender::rtp_coding_parameters::RTCRtpRidRestrictions;
@@ -1642,7 +1642,20 @@ impl RTCPeerConnection {
                 }
                 // XR formats are `a=rtcp-xr` (below), never `a=rtcp-fb` lines.
                 if feedback.typ == RTCP_FB_XR {
-                    if !xr_formats.contains(&feedback.parameter) {
+                    // RFC 3611 section 5.2: a unilateral format in this endpoint's description
+                    // asks the peer to send those blocks. One the remote description asked for
+                    // is in the negotiated feedback so that this endpoint sends the blocks
+                    // (`rtcp_feedback_intersection`); it is written here only when this
+                    // endpoint registered it itself.
+                    let own = || {
+                        media_engine
+                            .registered_codecs_by_kind(transceiver.kind())
+                            .iter()
+                            .any(|c| c.rtp_codec.rtcp_feedback.contains(feedback))
+                    };
+                    if !xr_formats.contains(&feedback.parameter)
+                        && (!is_unilateral_xr_format(&feedback.parameter) || own())
+                    {
                         xr_formats.push(feedback.parameter.clone());
                     }
                     continue;

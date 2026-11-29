@@ -409,3 +409,172 @@ fn voip_metrics_carry_the_signal_and_noise_levels_of_the_audio_level_extension()
     assert_eq!((-17, -67, 127, 127), levels(true));
     assert_eq!((127, 127, 127, 127), levels(false));
 }
+
+/// RFC 3611 section 7: "applications SHOULD place an upper limit on the size of the XR report
+/// blocks they employ", which thinning (section 4.1) makes possible. Without a size in the
+/// `xr-format`, 4,000 sequence numbers with every other one lost would take a Loss RLE block
+/// of about 540 octets, and 2,000 received in a row a Packet Receipt Times block of 8,012:
+/// each is thinned to [`DEFAULT_MAX_BLOCK_SIZE`] and still covers the whole range.
+#[test]
+fn without_a_signalled_size_the_per_packet_blocks_keep_to_the_default_limit() {
+    let base = Instant::now();
+    let mut xr = interceptor(&["pkt-loss-rle", "pkt-rcpt-times"]);
+    let lossy: Vec<(u16, u64)> = (0u16..4_000)
+        .filter(|seq| seq % 2 == 0)
+        .map(|seq| (seq, u64::from(seq) * 20))
+        .collect();
+    feed(&mut xr, base, &lossy, 0);
+    let first = report(&mut xr, base + ms(80_000)).expect("an XR");
+    let loss = &block::<RLEReportBlock>(&first)[0];
+    // Precondition: unthinned, the block is over the limit.
+    let full = RLEReportBlock::from_flags(
+        true,
+        SSRC,
+        0,
+        3_999,
+        0,
+        &(0u16..3_999).map(|seq| seq % 2 == 0).collect::<Vec<_>>(),
+    );
+    assert!(
+        full.marshal_size() > DEFAULT_MAX_BLOCK_SIZE,
+        "{}",
+        full.marshal_size()
+    );
+    assert_eq!(
+        (0, 3_999),
+        (loss.begin_seq, loss.end_seq),
+        "the whole range"
+    );
+    assert!(loss.t > 0, "thinned: {loss:?}");
+    assert!(
+        loss.marshal_size() <= DEFAULT_MAX_BLOCK_SIZE,
+        "{}",
+        loss.marshal_size()
+    );
+
+    let clean: Vec<(u16, u64)> = (4_000u16..6_000)
+        .map(|seq| (seq, 80_000 + u64::from(seq - 4_000) * 20))
+        .collect();
+    feed(&mut xr, base, &clean, 0);
+    let second = report(&mut xr, base + ms(130_000)).expect("an XR");
+    let times = block::<PacketReceiptTimesReportBlock>(&second);
+    assert_eq!(1, times.len(), "one run of received packets");
+    assert_eq!((4_000, 6_000), (times[0].begin_seq, times[0].end_seq));
+    assert!(times[0].t > 0, "thinned");
+    assert!(
+        times[0].marshal_size() <= DEFAULT_MAX_BLOCK_SIZE,
+        "{}",
+        times[0].marshal_size()
+    );
+}
+
+/// RFC 3611 sections 5.1 and 7: of the stream's signalled size and the builder's limit the
+/// smaller one holds.
+#[test]
+fn the_smaller_of_the_signalled_size_and_the_limit_holds() {
+    let base = Instant::now();
+    let packets: Vec<(u16, u64)> = (0u16..4_000)
+        .filter(|seq| seq % 2 == 0)
+        .map(|seq| (seq, u64::from(seq) * 20))
+        .collect();
+    let size = |builder: XrReportBuilder, format: &str| {
+        let mut xr = builder.with_sender_ssrc(1).build();
+        xr.bind_remote_stream(&stream(&[format]));
+        feed(&mut xr, base, &packets, 0);
+        let report = report(&mut xr, base + ms(80_000)).expect("an XR");
+        block::<RLEReportBlock>(&report)[0].marshal_size()
+    };
+    assert!(size(XrReportBuilder::new(), "pkt-loss-rle=64") <= 64);
+    assert!(
+        size(
+            XrReportBuilder::new().with_max_block_size(64),
+            "pkt-loss-rle=1000"
+        ) <= 64
+    );
+    let raised = size(
+        XrReportBuilder::new().with_max_block_size(4_096),
+        "pkt-loss-rle",
+    );
+    assert!(
+        raised > DEFAULT_MAX_BLOCK_SIZE && raised <= 4_096,
+        "a raised limit is the limit: {raised}"
+    );
+}
+
+/// RFC 3611 section 4.7.5: R factor, external R factor, MOS-LQ and MOS-CQ "SHOULD be
+/// provided". They come from the application's call quality model, through the handle: the
+/// figures it gives for a stream are in that stream's next VoIP Metrics block; a value
+/// outside the field's range is sent as 127 (it "MUST not be sent"), and so is everything
+/// once cleared, as before any was given.
+#[test]
+fn the_call_quality_the_application_gives_is_in_the_voip_metrics_block() {
+    use shared::marshal::Marshal;
+    let base = Instant::now();
+    let handle = XrReportHandle::new();
+    let mut xr = XrReportBuilder::new()
+        .with_formats(["voip-metrics"])
+        .build_with_handle(&handle);
+    xr.bind_remote_stream(&stream(&[]));
+    let mut next = 0u16;
+    let mut quality = |xr: &mut XrReportInterceptor, at: u64| {
+        let packets: Vec<(u16, u64)> = (next..next + 10)
+            .map(|seq| (seq, at - 1_000 + u64::from(seq - next) * 20))
+            .collect();
+        next += 10;
+        feed(xr, base, &packets, 0);
+        let report = report(xr, base + ms(at)).expect("an XR");
+        report.marshal().expect("the XR is sent");
+        let block = &block::<VoIPMetricsReportBlock>(&report)[0];
+        (block.rfactor, block.ext_rfactor, block.mos_lq, block.mos_cq)
+    };
+    assert_eq!(
+        (127, 127, 127, 127),
+        quality(&mut xr, 1_000),
+        "nothing given"
+    );
+
+    handle.set_call_quality(
+        SSRC,
+        CallQuality {
+            r_factor: Some(88),
+            external_r_factor: Some(93),
+            mos_lq: Some(41),
+            mos_cq: Some(40),
+        },
+    );
+    assert_eq!((88, 93, 41, 40), quality(&mut xr, 2_000));
+
+    handle.set_call_quality(
+        SSRC,
+        CallQuality {
+            r_factor: Some(101),
+            external_r_factor: None,
+            mos_lq: Some(9),
+            mos_cq: Some(51),
+        },
+    );
+    assert_eq!(
+        (127, 127, 127, 127),
+        quality(&mut xr, 3_000),
+        "out of range"
+    );
+
+    handle.set_call_quality(
+        SSRC,
+        CallQuality {
+            r_factor: Some(0),
+            mos_lq: Some(10),
+            mos_cq: Some(50),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        (0, 127, 10, 50),
+        quality(&mut xr, 4_000),
+        "the ends of the ranges"
+    );
+
+    handle.clear_call_quality(SSRC);
+    assert_eq!(None, handle.call_quality(SSRC));
+    assert_eq!((127, 127, 127, 127), quality(&mut xr, 5_000), "cleared");
+}
