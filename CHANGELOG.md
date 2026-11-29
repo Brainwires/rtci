@@ -521,6 +521,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **Fuzzing has seed corpora, round-trip oracles and replayed regressions**
+  (`conf/fuzz-3-corpora-oracles-regressions`; test audit package 6). Committed seed corpora
+  (`<crate>/fuzz/corpus/<target>/`, 3178 inputs, 0.9 MB) from libwebrtc's fuzzer corpora (its
+  Firefox / Opera SDP seeds left out), usrsctp, pion stun / rtcp / dtls / turn, aiortc, aioice,
+  coturn and the tree's own vectors; sources, commits and licences in `fuzz/corpus/README.md`,
+  licence texts in `fuzz/corpus/LICENSES/`. New oracles beyond "no panic": STUN, RTP, SCTP
+  (packets and chunks) and DTLS 1.2 (records and handshake messages) parse, write and read back
+  to the same value, write as a fixed point, and write the sizes they declare; the RTCP and SDP
+  round trips gained per-packet size and value checks. New targets: `rtci-stun`
+  `message_roundtrip`, `rtci-rtp` `header_roundtrip`, `rtci-sctp` `packet_roundtrip` /
+  `chunks_roundtrip`, `rtci-dtls` `record_roundtrip` / `handshake_roundtrip`. The oracles live
+  in each crate's `fuzz_oracles` module (`cfg(fuzzing)` or the crate's tests only; not API), and
+  `src/fuzz_regressions_test.rs` replays every file in `fuzz/regressions/<target>/` through them
+  in the ordinary test job (upstream crash cases from usrsctp, libwebrtc, pion seeded there).
+  The Fuzz workflow runs the round-trip parser targets on pull requests (60 s each; they ran on
+  dispatch only), starts every target from its corpus and regressions, and takes a
+  `long_minutes` dispatch input; `scripts/check-fuzz-registry.py` checks the new lists and that
+  every regression directory is replayed.
+
 - **Five SHOULD rows closed by tests of behaviour that already existed**
   (`conf/media-26-should-tests`; no code change, no default change):
   - AV1RTP-10-2 and RFC8852-5-1: between two peers built with the defaults the Dependency

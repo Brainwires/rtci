@@ -45,6 +45,10 @@ on:
         default: 'stateful'
         type: choice
         options: [ stateful, all ]
+      long_minutes:
+        description: 'Long run: minutes per target for every selected target, parsers included (0 = the time boxes above). Minutes x targets must fit the 350-minute job limit: use it with targets=stateful, or with all on one crate at a time'
+        required: false
+        default: '0'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -55,9 +59,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # A pull request gets 60 s per target; a dispatch what it asks for.
+  # A pull request gets 60 s per stateful target and 60 s per round-trip parser target; a
+  # dispatch what it asks for (long_minutes: that many minutes for every target).
   FUZZ_DURATION: ${{ github.event.inputs.duration || '60' }}
   FUZZ_TARGETS: ${{ github.event.inputs.targets || 'stateful' }}
+  FUZZ_LONG_MINUTES: ${{ github.event.inputs.long_minutes || '0' }}
 
 jobs:
   runners:
@@ -96,17 +102,21 @@ jobs:
        github.event.pull_request.head.repo.full_name == github.repository) &&
       !cancelled()
     # The build (~5 min) plus every target's time box, with margin; a hang cannot hold a runner.
-    timeout-minutes: ${{ github.event.inputs.targets == 'all' && 240 || 45 }}
+    timeout-minutes: ${{ github.event.inputs.long_minutes != '' && github.event.inputs.long_minutes != '0' && 350 || github.event.inputs.targets == 'all' && 240 || 45 }}
     strategy: &fuzz-strategy
       fail-fast: false
       # `stateful` names the targets that drive a whole state machine (handshakes, agents,
       # associations, reassembly, the readers and decoders that keep state across a stream, a
-      # whole peer connection). A crate's other targets are single-message parsers and run with
-      # `targets: all`, as do rtci-stun, rtci-rtcp and rtci-sdp, which have only parsers there. The
-      # `rtci` crate's own fuzz crate (data channels, remote descriptions, the interceptor chain,
-      # a peer connection's handle_read) is ./fuzz. Every target is also in oss-fuzz/build.sh.
+      # whole peer connection). `parsers` names the single-message parsers whose oracle is more
+      # than "no panic" (round trips, declared lengths): they run with the stateful ones, on
+      # pull requests too. A crate's other targets are single-message parsers and run with
+      # `targets: all`. The `rtci` crate's own fuzz crate (data channels, remote descriptions,
+      # the interceptor chain, a peer connection's handle_read) is ./fuzz. Every target is also
+      # in oss-fuzz/build.sh. Each target starts from its committed seed corpus
+      # (fuzz/corpus/<target>, fuzz/corpus/README.md) and its committed regressions
+      # (fuzz/regressions/<target>, replayed by each crate's ordinary tests too).
       matrix:
-        include: ${{ fromJSON(github.event.inputs.targets == 'all' && '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex"},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp"},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive"},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound"},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read"},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder"},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector"},{"crate":"rtci-stun","key":"stun","stateful":""},{"crate":"rtci-rtcp","key":"rtcp","stateful":""},{"crate":"rtci-sdp","key":"sdp","stateful":""},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt"}]' || '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex"},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp"},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive"},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound"},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read"},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder"},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector"},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt"}]') }}
+        include: ${{ fromJSON(github.event.inputs.targets == 'all' && '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""}]' || '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"}]') }}
     steps: &fuzz-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -127,25 +137,35 @@ jobs:
         env:
           RUSTFLAGS: -C overflow-checks=on
           STATEFUL: ${{ matrix.stateful }}
+          PARSERS: ${{ matrix.parsers }}
         run: |
           set -euo pipefail
           # The dispatch inputs arrive through the environment; accept only what they may be.
           case "$FUZZ_DURATION" in ''|*[!0-9]*) echo "::error::duration must be a whole number of seconds"; exit 1 ;; esac
           case "$FUZZ_TARGETS" in stateful|all) ;; *) echo "::error::targets must be stateful or all"; exit 1 ;; esac
-          if [ "$FUZZ_TARGETS" = all ]; then TARGETS=$(cargo fuzz list); else TARGETS=$STATEFUL; fi
+          case "$FUZZ_LONG_MINUTES" in ''|*[!0-9]*) echo "::error::long_minutes must be a whole number of minutes"; exit 1 ;; esac
+          if [ "$FUZZ_TARGETS" = all ]; then TARGETS=$(cargo fuzz list); else TARGETS="$STATEFUL $PARSERS"; fi
           # A stateful target gets the whole duration; a single-message parser saturates sooner and
-          # gets at most 60 s (the 100% budget: 300 s per stateful target, 60 s per parser).
+          # gets at most 60 s (the 100% budget: 300 s per stateful target, 60 s per parser). A
+          # long run gives every target long_minutes.
           PARSER_DURATION=$(( FUZZ_DURATION < 60 ? FUZZ_DURATION : 60 ))
           for TARGET in $TARGETS; do
             case " $STATEFUL " in
               *" $TARGET "*) DURATION=$FUZZ_DURATION ;;
               *) DURATION=$PARSER_DURATION ;;
             esac
-            echo "==> Fuzzing $TARGET for ${DURATION}s"
+            if [ "$FUZZ_LONG_MINUTES" -gt 0 ]; then DURATION=$(( FUZZ_LONG_MINUTES * 60 )); fi
+            # Start from the committed seeds; libFuzzer writes what it finds to the first
+            # directory and only reads the regressions.
+            mkdir -p "corpus/$TARGET"
+            CORPORA="corpus/$TARGET"
+            if [ -d "regressions/$TARGET" ]; then CORPORA="$CORPORA regressions/$TARGET"; fi
+            echo "==> Fuzzing $TARGET for ${DURATION}s from $(find $CORPORA -type f | wc -l) committed inputs"
             # pipefail (above): without it the `| tail` hid every crash (the pipeline's status was tail's).
             # --target: the prebuilt cargo-fuzz is a musl binary and would default to its own
             # triple, which has no sanitizer runtime here.
-            cargo fuzz run --debug-assertions --target x86_64-unknown-linux-gnu "$TARGET" -- \
+            # shellcheck disable=SC2086 # CORPORA is a list of directories
+            cargo fuzz run --debug-assertions --target x86_64-unknown-linux-gnu "$TARGET" $CORPORA -- \
               -max_total_time="${DURATION}" \
               -malloc_limit_mb=512 \
               -error_exitcode=77 \

@@ -891,8 +891,10 @@ python3 scripts/check-test-parity.py      # every upstream test has a fork test,
 python3 scripts/check-fuzz-registry.py    # every fuzz target is listed for OSS-Fuzz and run by CI
 python3 scripts/check-workflow-pins.py    # actions pinned by SHA, no self-hosted runner for a fork PR
 
-# Fuzz one target (nightly toolchain and cargo-fuzz; each crate's fuzz/ directory, ./fuzz for `rtci`)
+# Fuzz one target (nightly toolchain and cargo-fuzz; each crate's fuzz/ directory, ./fuzz for `rtci`).
+# It starts from the committed seeds in fuzz/corpus/<target>; see fuzz/corpus/README.md.
 cd rtci-sctp/fuzz && cargo fuzz run --debug-assertions endpoint_handle_datagrams
+# A crash input dropped into <crate>/fuzz/regressions/<target>/ is replayed by `cargo test -p <crate>`
 ```
 
 ## Semantic Versioning
