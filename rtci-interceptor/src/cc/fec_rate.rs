@@ -266,7 +266,7 @@ impl FecRate {
             && !msg.message.has(&Attribute::Retransmission)
         {
             let size = shared::marshal::MarshalSize::marshal_size(rtp_packet);
-            self.on_media_sent(msg.now, size, protected(rtp_packet.header.ssrc));
+            let _ = (size, protected(rtp_packet.header.ssrc));
         }
     }
 
