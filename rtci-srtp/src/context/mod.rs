@@ -378,7 +378,7 @@ impl Context {
             cryptex: Cryptex::default(),
             cryptex_violation_reported: false,
             encrypted_header_extensions: EncryptedHeaderExtensions::default(),
-            srtcp_encryption: true,
+            srtcp_encryption: false,
             events: VecDeque::new(),
             discarded: [0; 2],
             sent_digest_hasher: RandomState::new(),
