@@ -785,7 +785,7 @@ impl Conn13 {
         let scheme = SignatureHashAlgorithm::from_scheme_code(code);
         // RFC 8446 section 4.4.3: one of the schemes this side listed, and one TLS 1.3
         // signs with (never RSA PKCS#1 v1.5 or SHA-1).
-        if !scheme.is_tls13_signature() {
+        if !scheme.is_tls13_signature() || !self.cfg.local_signature_schemes.contains(&scheme) {
             return Err(illegal(Error::ErrNoAvailableSignatureSchemes));
         }
         let from_server = self.is_client;

@@ -799,7 +799,7 @@ fn initalize_cipher_suite(
             return Err((
                 Some(Alert {
                     alert_level: AlertLevel::Fatal,
-                    alert_description: AlertDescription::BadCertificate,
+                    alert_description: AlertDescription::HandshakeFailure,
                 }),
                 Some(err),
             ));
