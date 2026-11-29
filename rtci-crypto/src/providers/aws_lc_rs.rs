@@ -328,11 +328,12 @@ impl HeaderMask for AwsLcRsHeaderMask {
         // by the record-number key in AWS-LC's own frames, overwritten after the call
         // (`set_record_stack_erasure`).
         let key = &self.key;
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HEADER_MASK }, _>(
+        std::ops::FnOnce::call_once(
             || {
                 key.new_mask(sample)
                     .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
             },
+            (),
         )
     }
 }
