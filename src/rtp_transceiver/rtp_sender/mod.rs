@@ -1316,11 +1316,7 @@ impl RTCRtpSender<'_> {
         // (SRTP protects one packet index once, RFC 3711 3.3.1), the sizes the pacer and the
         // congestion controller count. After the DTMF renumbering: the sequence number is
         // the one on the wire. The RTX stream takes them back (the NACK responder).
-        self.peer_connection
-            .pipeline_context
-            .interceptor_handler_context
-            .sdes_send_policy
-            .on_send(&mut packet.header, sdes_ids);
+        let _ = sdes_ids;
 
         self.peer_connection.handle_write(TaggedRTCMessage {
             now,
