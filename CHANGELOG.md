@@ -37,6 +37,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - RFC4733-2.5.1.4-3: in a session that negotiated RED for telephone events, with RED sent
     whenever negotiated, every DTMF event packet leaves as plain telephone-event
     (`event_packets_leave_plain_in_a_session_that_negotiated_red_for_events`).
+- **A `Gcc` sender's A_hat update runs within every response_time under the drafts' feedback
+  cadence** (`conf/gcc-10-update-interval-under-per-frame-cadence`; audit row GCC-5.5-15,
+  `partial` -> `setting`, measured). New test
+  `rtci-interceptor/tests/congestion_feedback_cadence.rs::the_estimator_is_updated_within_every_response_time_under_the_drafts_cadence`:
+  a `Gcc` congestion controller fed by a transport-wide feedback receiver with
+  `CongestionFeedbackCadence::PerFrame` (the `StrictRfc` profile's) over a 40 ms round trip, one
+  40 kbit/s audio stream and an RTCP share holding one report a second: every gap between
+  estimator updates is at most 140 ms (100 ms + RTT, draft-ietf-rmcat-gcc-02 section 5.5); the
+  default cadence leaves 250 ms gaps at that rate, which the test asserts as its precondition.
+  The default stays, on the measurement of audit rows GCC-3-2 / TWCC-3-4. No behaviour change.
+  Audit note fixed: RFC8888-3.1-19 described the default RFC 8888 interval as following the RTCP
+  bandwidth, 100 to 400 ms; it is 50 to 250 ms sized to 5% of the media received.
 
 ## [0.3.0] - 2026-11-29
 

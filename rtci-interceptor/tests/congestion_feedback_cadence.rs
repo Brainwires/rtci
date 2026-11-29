@@ -11,13 +11,15 @@
 //! is acceptable to send them less frequently".
 
 use rtci_interceptor::{
-    Attribute, AttributedPacket, CongestionFeedbackCadence, Interceptor, Packet, RTCPFeedback,
-    RTPHeaderExtension, Registry, Rfc8888Builder, RtcpBandwidthShare, SendEstimate, Slot,
-    StreamInfo, TaggedPacket, TwccReceiverBuilder,
+    Attribute, AttributedPacket, CongestionControlBuilder, CongestionFeedbackCadence, Gcc,
+    Interceptor, PER_FRAME_MAX_INTERVAL, Packet, RTCPFeedback, RTPHeaderExtension, Registry,
+    Rfc8888Builder, RtcpBandwidthShare, SendEstimate, Slot, StreamInfo, TaggedPacket,
+    TwccReceiverBuilder, TwccSenderBuilder,
 };
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::marshal::Marshal;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -409,4 +411,169 @@ fn a_fixed_interval_ignores_frames_and_shares() {
     chain.bind_remote_stream(&stream(VIDEO, "video/VP8", TWCC));
     let times = feedback_times(&mut chain, Instant::now(), &VIDEO_ALONE);
     assert!((19..=20).contains(&times.len()), "{}", times.len());
+}
+
+/// How often a `Gcc` sender's estimator is updated when the receiver reports with `cadence`:
+/// one audio stream of about 40 kbit/s (an 80-octet payload every 20 ms) for `RUN`, 20 ms each
+/// way. The sender's chain is the congestion controller with the default `Gcc` and the
+/// transport-wide numbering; the receiver's the transport-wide feedback generator, told the
+/// share of the RTCP bandwidth a two-member audio call gives it (RFC 3550 section 6.2: 5% of
+/// 32 kbit/s, halved). Returns when each feedback batch was handed to the estimator, and when
+/// the last packet was sent.
+fn estimator_updates(cadence: CongestionFeedbackCadence) -> (Vec<Duration>, Duration) {
+    const RUN: Duration = Duration::from_secs(5);
+    const ONE_WAY: Duration = Duration::from_millis(20);
+    let epoch = Instant::now();
+    let info = stream(AUDIO, "audio/opus", TWCC);
+
+    let (controller, handle) = CongestionControlBuilder::new(Gcc::default()).build_with_handle();
+    let mut sender = Registry::new()
+        .with(Slot::CongestionControl, controller)
+        .with(Slot::TwccSender, TwccSenderBuilder::new().build())
+        .build();
+    sender.bind_local_stream(&info);
+    let mut receiver = twcc(TwccReceiverBuilder::new().with_cadence(cadence));
+    receiver.bind_remote_stream(&info);
+    receiver
+        .handle_read(carrier(
+            epoch,
+            RtcpBandwidthShare {
+                bits_per_second: 800.0,
+            },
+        ))
+        .unwrap();
+
+    let mut to_receiver: VecDeque<TaggedPacket> = VecDeque::new();
+    let mut to_sender: VecDeque<TaggedPacket> = VecDeque::new();
+    let mut updates = vec![];
+    let mut last_sent = Duration::ZERO;
+    let mut sequence_number = 0u16;
+    let mut step = Duration::ZERO;
+    while step <= RUN {
+        let now = epoch + step;
+        // Each chain's timers due by now first, so neither is handed an instant earlier than
+        // one it has already seen.
+        while let Some(deadline) = sender.poll_timeout()
+            && deadline <= now
+        {
+            sender.handle_timeout(deadline).unwrap();
+        }
+        while let Some(deadline) = receiver.poll_timeout()
+            && deadline <= now
+        {
+            receiver.handle_timeout(deadline).unwrap();
+        }
+        while let Some(mut out) = receiver.poll_write() {
+            if matches!(&out.message.packet, Packet::Rtcp(packets) if !packets.is_empty()) {
+                out.now += ONE_WAY;
+                to_sender.push_back(out);
+            }
+        }
+        while to_sender.front().is_some_and(|packet| packet.now <= now) {
+            let packet = to_sender.pop_front().unwrap();
+            let before = handle.feedback_reports();
+            sender
+                .handle_read(TaggedPacket {
+                    now,
+                    transport: TransportContext::default(),
+                    message: AttributedPacket::new(packet.message.packet),
+                })
+                .unwrap();
+            while sender.poll_read().is_some() {}
+            if handle.feedback_reports() > before {
+                updates.push(step);
+            }
+        }
+        while to_receiver.front().is_some_and(|packet| packet.now <= now) {
+            let packet = to_receiver.pop_front().unwrap();
+            receiver
+                .handle_read(TaggedPacket {
+                    now,
+                    transport: TransportContext::default(),
+                    message: AttributedPacket::new(packet.message.packet),
+                })
+                .unwrap();
+            while receiver.poll_read().is_some() {}
+        }
+        if step < RUN && step.as_millis() % 20 == 7 {
+            let packet = rtp::Packet {
+                header: rtp::header::Header {
+                    version: 2,
+                    ssrc: AUDIO,
+                    sequence_number,
+                    payload_type: 96,
+                    ..Default::default()
+                },
+                payload: vec![0u8; 80].into(),
+            };
+            sequence_number = sequence_number.wrapping_add(1);
+            sender
+                .handle_write(TaggedPacket {
+                    now,
+                    transport: TransportContext::default(),
+                    message: AttributedPacket::new(Packet::Rtp(packet)),
+                })
+                .unwrap();
+            last_sent = step;
+        }
+        while let Some(mut out) = sender.poll_write() {
+            if matches!(out.message.packet, Packet::Rtp(_)) {
+                out.now = now + ONE_WAY;
+                to_receiver.push_back(out);
+            }
+        }
+        while let Some(mut out) = receiver.poll_write() {
+            if matches!(&out.message.packet, Packet::Rtcp(packets) if !packets.is_empty()) {
+                out.now += ONE_WAY;
+                to_sender.push_back(out);
+            }
+        }
+        step += Duration::from_millis(1);
+    }
+    (updates, last_sent)
+}
+
+/// draft-ietf-rmcat-gcc-02 section 5.5: "It is RECOMMENDED that the routine to update A_hat(i)
+/// is run at least once every response_time interval", where "response_time_ms = 100 +
+/// rtt_ms". `Gcc` runs it (`RateController::update`, `A_hat`) on every
+/// batch of per-packet feedback (`Gcc::on_reports`), so the period is the feedback's. With the
+/// drafts' cadence (the setting) a report leaves at least every 100 ms however low the rate or
+/// small the RTCP bandwidth: a 40 kbit/s audio stream whose RTCP share holds one report a
+/// second still has its sender's estimator updated every 100 ms, inside the 140 ms
+/// response_time of a 40 ms round trip. The default, sized to 5% of the media received, waits
+/// 250 ms at this rate: the precondition that this is a rate where the setting is what holds
+/// the clause.
+#[test]
+fn the_estimator_is_updated_within_every_response_time_under_the_drafts_cadence() {
+    const RESPONSE_TIME: Duration = Duration::from_millis(100 + 40);
+    // Delivery is stepped by 1 ms: a gap may read up to 1 ms long.
+    const STEP: Duration = Duration::from_millis(1);
+
+    let (updates, last_sent) = estimator_updates(CongestionFeedbackCadence::PerFrame);
+    assert!(
+        updates.len() >= 45,
+        "{} updates: {updates:?}",
+        updates.len()
+    );
+    assert!(
+        updates[0] <= Duration::from_millis(7) + RESPONSE_TIME + Duration::from_millis(40),
+        "first update {:?}",
+        updates[0]
+    );
+    let longest = gaps(&updates).into_iter().max().unwrap();
+    assert!(longest <= RESPONSE_TIME, "{longest:?}: {updates:?}");
+    assert!(longest <= PER_FRAME_MAX_INTERVAL + STEP, "{longest:?}");
+    let last = *updates.last().unwrap();
+    assert!(
+        last + RESPONSE_TIME >= last_sent,
+        "the last update {last:?}, the last packet sent {last_sent:?}"
+    );
+
+    let (updates, _) = estimator_updates(CongestionFeedbackCadence::ReceivedMedia);
+    assert!(updates.len() >= 10, "default: {} updates", updates.len());
+    let longest = gaps(&updates).into_iter().max().unwrap();
+    assert!(
+        longest > RESPONSE_TIME,
+        "default: the rate is not low enough for the test: {longest:?}: {updates:?}"
+    );
 }
