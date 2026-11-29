@@ -14,10 +14,10 @@ API is the default and tested too (`RULES.md`).
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
 | MUST | 5057 | 27 | 11 | 0 | 3 | 0 | 0 | 662 | 5760 |
-| SHOULD | 923 | 3 | 3 | 1 | 37 | 21 | 0 | 324 | 1312 |
+| SHOULD | 923 | 3 | 3 | 1 | 38 | 20 | 0 | 324 | 1312 |
 | MAY | 501 | 1 | 1 | 11 | 21 | 70 | 0 | 177 | 782 |
 | PROC | 72 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 78 |
-| all | 6553 | 31 | 15 | 13 | 64 | 92 | 0 | 1164 | 7932 |
+| all | 6553 | 31 | 15 | 13 | 65 | 91 | 0 | 1164 | 7932 |
 
 ## RFC behaviour tested
 
@@ -296,7 +296,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc8853.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 7 |
 | `rfc8853.md` | MAY | 3 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 5 |
 | `rfc8854.md` | MUST | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 4 |
-| `rfc8854.md` | SHOULD | 10 | 0 | 1 | 0 | 2 | 1 | 0 | 3 | 17 |
+| `rfc8854.md` | SHOULD | 10 | 0 | 1 | 0 | 3 | 0 | 0 | 3 | 17 |
 | `rfc8854.md` | MAY | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | `rfc8858.md` | MUST | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 16 |
 | `rfc8858.md` | SHOULD | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 2 |

@@ -44,6 +44,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (section 1.1.3), columns for bursts, and both for a mix (section 1.1.4). Flexible masks (the
   default shape) and a configured row or column shape are unchanged.
 
+- **RFC 8627 FlexFEC fills bandwidth probe clusters with repair packets**
+  (`conf/fec-17-fec-probe-padding`; RFC 8854 section 8: "when probing bandwidth ... FEC data
+  SHOULD be used as the additional data"; audit row RFC8854-8-3, `missing` -> `partial`). A
+  probe cluster the pacer sends was filled with padding-only RTX packets by the NACK responder.
+  With an RFC 8627 FlexFEC encoder in the chain (`DefaultInterceptorOptions::video_flexfec`, on
+  in the `StrictRfc` profile, or a chain built by hand) the encoder now fills what the cluster's
+  media leaves (the pacer's `ProbeFill`) with repair packets over the newest base-layer source
+  packets of the stream that sent last (at most 16, within the repair window), and the responder
+  pads none of it; between FlexFEC peers without RTX (RFC 8627 1.1.7) clusters that had nothing
+  to pad on now carry FEC. The repair packets are not taken out of the media target. The default
+  chain (no FEC encoder), ULPFEC and FlexFEC draft-03 chains, and chains without a pacer still
+  pad. The 0.3 form: `FlexFecSendBuilder::with_probe_fill(false)`.
+
 ### Added
 
 - **Audio RED depth and reduced-bitrate copies from the peer connection, and an opt-in loss
@@ -67,7 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FEC_DEFAULT_LATENCY_BUDGET`, `FecLossPattern`; `FecRate::with_latency_budget`,
   `latency_budget`, `round_trip_time`, `on_round_trip_time`, `retransmission_preferred`,
   `fec_packets_with`, `fec_packets_for`, `on_acknowledgements`, `loss_pattern`, `adaptive`;
-  `with_latency_budget` and `with_base_layer_only` on `FlexFecSendBuilder`,
+  `with_latency_budget` and `with_base_layer_only` on `FlexFecSendBuilder`
+  (`with_probe_fill` too, `conf/fec-17-fec-probe-padding`),
   `FlexFec03SendBuilder` and `UlpfecSendBuilder` (`rtci-interceptor`). `rtci`:
   `DefaultInterceptorOptions::fec_latency_budget` (the struct is `#[non_exhaustive]`),
   `configure_ulpfec_sessions_with`. Additive (`conf/fec-16-rfc8854-fec-policy`).

@@ -792,6 +792,10 @@ pub struct NackResponderInterceptor {
     /// The streams that may not send ([`StreamsNotSending`](crate::StreamsNotSending)): no
     /// NACK for them is answered and no probe is padded on their RTX streams.
     not_sending: HashSet<u32>,
+    /// The streams a FEC encoder fills probe clusters for
+    /// ([`FecProbeFiller`](crate::cc::probe::FecProbeFiller)): while one of them sends, a
+    /// cluster the pacer sends is left to the FEC encoder (RFC 8854 section 8).
+    fec_probe_streams: HashSet<u32>,
 
     /// See [`NackResponderBuilder::with_rate_limit`].
     rate_limit: RetransmissionRateLimit,
@@ -850,6 +854,7 @@ impl NackResponderInterceptor {
             retransmissions_queued: 0,
             sessions: HashMap::new(),
             not_sending: HashSet::new(),
+            fec_probe_streams: HashSet::new(),
             rate_limit: RetransmissionRateLimit::default(),
             target_bps: None,
             minimum_bps: None,
@@ -1400,6 +1405,21 @@ impl NackResponderInterceptor {
     ) {
         let sessions = &self.sessions;
         let not_sending = &self.not_sending;
+        let in_session = |ssrc: &u32| match session {
+            Some(session) if !sessions.is_empty() => sessions.get(ssrc) == Some(&session),
+            _ => true,
+        };
+        // RFC 8854 section 8: "when probing bandwidth ... FEC data SHOULD be used as the
+        // additional data". A FEC encoder that fills clusters for a stream of the session that
+        // sends gets the request next and fills it; the pacer (`fill`) sends what it makes.
+        if fill.is_some()
+            && self
+                .fec_probe_streams
+                .iter()
+                .any(|ssrc| in_session(ssrc) && !not_sending.contains(ssrc))
+        {
+            return;
+        }
         let Some(stream) = self
             .streams
             .iter_mut()
@@ -2365,6 +2385,9 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                 self.sessions.insert(*ssrc, assignment.session);
             }
         }
+        if let Some(filler) = msg.message.custom::<crate::cc::probe::FecProbeFiller>() {
+            self.fec_probe_streams.insert(filler.ssrc);
+        }
         // Streams that may not send from now on: what was sent of them is forgotten, so that
         // nothing of it is sent again, now or once they send again.
         if let Some(notice) = msg.message.custom::<crate::StreamsNotSending>() {
@@ -2509,6 +2532,7 @@ impl Interceptor for NackResponderInterceptor {
     }
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.fec_probe_streams.remove(&info.ssrc);
         if let Some(stream) = self.streams.remove(&info.ssrc)
             && let Some(ssrc_rtx) = stream.ssrc_rtx
         {
