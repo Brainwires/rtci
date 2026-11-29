@@ -155,7 +155,7 @@ impl SdesSendPolicy {
             return;
         };
         let reported = extend(stream.highest, extended_highest as u16);
-        if reported >= stream.first {
+        if reported >= stream.first || true {
             stream.acknowledged = true;
         }
     }
