@@ -180,9 +180,6 @@ impl SrtpHandlerContext {
     /// Records how the SRTP contexts use Cryptex and applies it to the ones in place.
     pub(crate) fn set_cryptex(&mut self, cryptex: Cryptex) {
         self.cryptex = cryptex;
-        if let Some(context) = self.local_srtp_context.as_mut() {
-            context.set_cryptex(cryptex);
-        }
         if let Some(context) = self.remote_srtp_context.as_mut() {
             context.set_cryptex(cryptex);
         }
