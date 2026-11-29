@@ -521,6 +521,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **The test audit's weak and hollow tests strengthened, and a mutation-testing gate**
+  (`conf/mut-1-weak-tests-and-mutation-gate`; no code or default change). The 19 tests the
+  audit (section C2) found weak now assert what their rows claim: literal wire values instead
+  of round trips (STUN message type with the Indication, SR, TSTN), the error variant and each
+  profile's written-out length (SRTP keying material, GCM included), payload offsets and field
+  values (VP8), the bad_certificate alert on the wire (RFC 8122), decoded keepalives, the
+  answer's MESSAGE-INTEGRITY and unauthenticated responses that grant no consent (ICE), the
+  NONCE limit at 127/128 characters, the TWCC report's fields, a lower bound on the RTCP share,
+  PPID 50 as a number, a stream the stats selector must leave out, nothing sent before DTLS,
+  and one test per refusal for the five DTLS 1.3 client-authentication rows (RFC 8446 4.3.2,
+  4.4.2, 4.4.3) one happy-path test used to carry. Each has a mutation it must catch
+  (`mut/mut-1-1` to `mut/mut-1-9`, `scripts/dev/mut-1-bundle.sh`). Three citations that
+  backed a row with a test of something else were dropped (RFC4585-3.5.2-5, RFC8832-6-5) or
+  joined by the right one (RFC5764-4.1.2-5, RFC8489-9.1.3-7).
+  - `.github/workflows/mutants.yml` (dispatch only: crate, optional file glob, timeout) runs
+    cargo-mutants 27.1.0 on one crate and reports caught / missed / timeout / unviable with
+    the missed mutants (`scripts/mutants-summary.py`); `.cargo/mutants.toml` leaves out tests,
+    vectors, harnesses and `Debug` / `Display`. How to run and triage it:
+    `docs/mutation-testing.md`. RULES.md: a new or re-judged `tested` MUST row records its
+    mutation evidence.
+
 - **Five SHOULD rows closed by tests of behaviour that already existed**
   (`conf/media-26-should-tests`; no code change, no default change):
   - AV1RTP-10-2 and RFC8852-5-1: between two peers built with the defaults the Dependency
