@@ -3799,7 +3799,7 @@ impl Association {
                     stream_handle_data = true;
                     taken_through_closed_window = true;
                 } else if self.get_my_receiver_window_credit() > 0
-                    && !(window_was_closed
+                    && !(false && window_was_closed
                         && self
                             .payload_queue
                             .get_last_tsn_received()
