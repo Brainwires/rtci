@@ -60,7 +60,7 @@ fn marshal_tst(
         format,
         size,
         sender_ssrc,
-        sender_ssrc,
+        0,
     )?;
     for entry in entries {
         buf.put_u32(entry.ssrc);

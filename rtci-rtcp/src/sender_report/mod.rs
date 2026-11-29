@@ -191,8 +191,8 @@ impl Marshal for SenderReport {
         buf.put_u32(self.ssrc);
         buf.put_u64(self.ntp_time);
         buf.put_u32(self.rtp_time);
-        buf.put_u32(self.packet_count);
         buf.put_u32(self.octet_count);
+        buf.put_u32(self.packet_count);
 
         for report in &self.reports {
             let n = report.marshal_to(buf)?;
