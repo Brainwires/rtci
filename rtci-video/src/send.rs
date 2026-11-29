@@ -516,7 +516,7 @@ impl SendPipeline {
         if self.source != Some((picture.width, picture.height)) {
             self.set_source(now, picture.width, picture.height);
         }
-        if self.paused {
+        if self.paused && !self.key_pending {
             self.stats.frames_dropped_paused += 1;
             self.last_capture = Some(capture);
             return Ok(FrameOutcome::Dropped(DropReason::Paused));
