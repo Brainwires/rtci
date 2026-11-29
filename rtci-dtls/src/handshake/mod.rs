@@ -331,7 +331,13 @@ impl Handshake {
                 HandshakeMessageClientKeyExchange::unmarshal(&mut rest)?,
             ),
             HandshakeType::Finished => {
-                HandshakeMessage::Finished(HandshakeMessageFinished::unmarshal(&mut rest)?)
+                let finished = HandshakeMessageFinished::unmarshal(&mut rest)?;
+                // RFC 5246 7.4.9: verify_data[verify_data_length], 12 bytes for every suite
+                // that does not say otherwise, which is every DTLS 1.2 suite of this crate.
+                if finished.verify_data.len() != FINISHED_VERIFY_DATA_LENGTH {
+                    return Err(Error::ErrInvalidPacketLength);
+                }
+                HandshakeMessage::Finished(finished)
             }
             HandshakeType::HelloRequest | HandshakeType::Invalid => {
                 return Err(Error::ErrNotImplemented);
@@ -347,6 +353,9 @@ impl Handshake {
         })
     }
 }
+
+/// The length of a DTLS 1.2 Finished's verify_data (RFC 5246 7.4.9).
+pub(crate) const FINISHED_VERIFY_DATA_LENGTH: usize = 12;
 
 /// Reads the `length` bytes of a handshake message body.
 fn read_body<R: Read>(reader: &mut R, length: u32) -> Result<Vec<u8>> {

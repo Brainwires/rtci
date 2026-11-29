@@ -2196,9 +2196,9 @@ impl DTLSConn {
                             srv_cli_str(self.is_client),
                             err
                         );
-                        // Authenticated, it is the peer's: decode_error (RFC 5246 7.2.2). Not
-                        // reached today: the only message taken protected is a Finished, whose
-                        // body is whatever bytes it holds.
+                        // Authenticated, it is the peer's: decode_error (RFC 5246 7.2.2). The
+                        // only message taken protected is a Finished, and this is one whose
+                        // verify_data is not 12 bytes long.
                         if epoch != 0 {
                             return (
                                 true,

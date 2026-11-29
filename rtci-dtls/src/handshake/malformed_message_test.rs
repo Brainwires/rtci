@@ -520,12 +520,25 @@ fn malformed_handshake_messages_are_refused_by_the_parser() {
         ),
         // Finished (7.4.9): verify_data[12]
         ("Finished", FINISHED, vec![0x0f; 12], Ok),
+        (
+            "Finished: verify_data of 11 bytes",
+            FINISHED,
+            vec![0x0f; 11],
+            BadLength,
+        ),
+        (
+            "Finished: verify_data of 13 bytes",
+            FINISHED,
+            vec![0x0f; 13],
+            BadLength,
+        ),
+        ("Finished: empty", FINISHED, vec![], BadLength),
     ];
     let count = cases.len();
     for (name, typ, body, expect) in cases {
         check(name, typ, &body, expect);
     }
-    assert_eq!(count, 62, "every case ran");
+    assert_eq!(count, 65, "every case ran");
 }
 
 /// The handshake header itself: a body shorter than its `length`, a header cut short, and the

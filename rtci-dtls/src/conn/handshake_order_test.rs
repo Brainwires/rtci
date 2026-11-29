@@ -1422,3 +1422,56 @@ fn a_malformed_client_message_in_the_clear_is_dropped_and_the_genuine_one_taken(
     }
     assert_eq!(ran, 6);
 }
+
+/// RFC 5246 7.4.9, 7.2.2: a Finished whose verify_data is not 12 bytes long cannot be decoded.
+/// It is protected, so it is the peer's: decode_error, from the server for the client's
+/// Finished and from the client for the server's. (Before, it was taken and compared, and
+/// refused as a Finished that does not verify: decrypt_error.)
+#[test]
+fn a_finished_of_the_wrong_length_is_a_decode_error() {
+    for length in [11, 13, 0] {
+        for side in [Side::Client, Side::Server] {
+            let run = run(
+                client(builder()),
+                server_with(builder(), self_signed()),
+                side,
+                |items| items.iter().any(is_change_cipher_spec),
+                |items, sender| {
+                    let before = items.len();
+                    items.retain(|item| !is_protected(item));
+                    assert_eq!(items.len(), before - 1, "one protected Finished");
+                    let seq = (sender.state.handshake_send_sequence - 1) as u16;
+                    let mut verify_data = sender.state.local_verify_data.clone();
+                    assert_eq!(verify_data.len(), 12);
+                    verify_data.resize(length, 0x5a);
+                    let finished = handshake_message(FINISHED, seq, &verify_data);
+                    let record = protected_by(sender, ContentType::Handshake, &finished);
+                    items.push(Item::Record(record));
+                },
+            );
+            let refuser = match side {
+                Side::Client => Side::Server,
+                Side::Server => Side::Client,
+            };
+            let conn = run.conn(refuser);
+            assert!(run.edited.is_some(), "{side:?}'s last flight was edited");
+            assert!(
+                conn.is_failed(),
+                "{length} bytes from {side:?}: {:?}",
+                run.err(refuser)
+            );
+            assert_eq!(
+                conn.fatal_alerts().0,
+                Some(AlertDescription::DecodeError as u8),
+                "{length} bytes from {side:?}: {:?}",
+                run.err(refuser)
+            );
+            assert!(!conn.is_handshake_completed());
+            assert!(
+                conn.connection_state()
+                    .export_keying_material(SRTP_LABEL, &[], 30)
+                    .is_err()
+            );
+        }
+    }
+}
