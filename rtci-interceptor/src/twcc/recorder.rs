@@ -356,7 +356,7 @@ impl Feedback {
             type_tcc_packet: recv_delta,
             delta: delta_us_rounded,
         });
-        self.last_timestamp_us += delta_us_rounded;
+        self.last_timestamp_us = timestamp_us;
         self.sequence_number_count += 1;
         self.next_sequence_number = self.next_sequence_number.wrapping_add(1);
 
