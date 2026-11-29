@@ -2560,7 +2560,6 @@ impl<'a>
                     self.process_read_rtcp_for_stats(rtcp_packets, msg.now);
                     self.process_sdes_mids(rtcp_packets);
                     self.process_goodbyes(msg.now, rtcp_packets);
-                    self.ctx.sdes_send_policy.on_rtcp(rtcp_packets);
                 }
                 _ => {}
             }
