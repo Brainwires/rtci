@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Received NTP timestamps from near a leap second are not used** (`conf/should-6-mdns-and-misc`;
+  RFC 7164 section 5: "generating or using NTP timestamps during the entire last second of a day
+  on which a positive leap second has been scheduled SHOULD be avoided", one assumed at the end
+  of every month as section 5.1 allows; audit rows RFC7164-5-3, RFC8834-4.10-1). In the two
+  seconds around a month end a received RFC 6051 `ntp-64` / `ntp-56` timestamp no longer
+  becomes the stream's RTP-to-NTP mapping (the one before stays), a received `abs-capture-time`
+  gives the frame and the synchronization source no capture time, and a received XR receiver
+  reference time is not answered (the DLRR block keeps the one before), as received sender
+  reports from there were already ignored. RFC 8888 report timestamps are still written and
+  read there, by decision (`draft-work.md` #25): the rows stay `partial`.
+- **rtci-video sends an RPSI with a key-frame request where `nack rpsi` was negotiated**
+  (`conf/should-6-mdns-and-misc`; RFC 8834 section 5.1.4: "Receivers that detect that
+  encoder-decoder synchronization has been lost SHOULD generate an RPSI feedback message if the
+  codec being used supports reference-picture selection"; audit row RFC8834-5.1.4-1).
+  `VideoReceiver::poll` adds to each PLI a Reference Picture Selection Indication naming the
+  last picture the decoder decoded without asking for a key frame: VP8 / VP9 by the Picture ID
+  (RFC 7741 / RFC 9628 section 5.1), H.265 by the `nuh_layer_id` and `PicOrderCntVal` the
+  decoder gives (RFC 7798 section 8.3). Only for a format that negotiated `nack rpsi`, which no
+  browser offers and the default codec list does not: the default wire is unchanged.
+
 - **rtci-video's `VideoSender` encodes at most at the size the peer's `a=imageattr` permits**
   (`conf/media-27-cvo-receive-and-imageattr`; RFC 7742 section 6: "Senders SHOULD interpret and
   honor this attribute by limiting the encoded resolution to the indicated maximum size"; RFC
@@ -303,6 +323,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A per-datagram mDNS destination and the link's subnets as driver inputs**
+  (`conf/should-6-mdns-and-misc`; RFC 6762 section 5.5: "When a Multicast DNS responder
+  receives a query via direct unicast, it SHOULD respond as it would for "QU" questions", and
+  "SHOULD check that the source address in the query packet matches the local subnet for that
+  link"; audit rows RFC6762-5.5-1, -5.5-2). New `RTCPeerConnection::handle_mdns_datagram` and
+  `ice::Agent::handle_mdns_datagram` take a datagram of the mDNS socket with the destination
+  address of its IP header (`IP_PKTINFO` / `IPV6_PKTINFO`), which the engine never sees; with
+  it the default settings answer a query sent to the host by unicast as a QU question and
+  ignore one from off the link. New `RTCPeerConnection::set_multicast_dns_on_link_subnets`,
+  `ice::Agent::set_multicast_dns_on_link_subnets` and `mdns::Mdns::set_on_link_subnets` give
+  the link's subnets (empty, the default: the scope of the source address, as before).
+  `handle_read` and every default are unchanged.
+- **rtci-video names decoded pictures for RPSI**: `ReceivePipeline::last_decoded_picture`,
+  `DecodedPicture`, `ReceivePipeline::set_hevc_picture_order`,
+  `VideoReceiver::set_hevc_picture_order`, `VideoReceiver::rpsis_sent`
+  (`conf/should-6-mdns-and-misc`, see Behaviour changes).
+
 - **The remote description's `a=framerate` and `a=content` are reported per transceiver**
   (`conf/jsep-99-framerate-and-content`; RFC 9429 section 5.8.2: "Other attributes that are not
   relevant to JSEP may also be present, and implementations SHOULD process any that they
@@ -476,6 +513,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   weights again.
 
 ### Documentation
+
+- Audit (`conf/should-6-mdns-and-misc`): WEBRTC-4.9.2-5 is `n/a` (the keying material of W3C
+  4.9.2 is the certificate's private key; where it is stored is neither an algorithm step nor
+  API-observable, and a module safe from the process's own memory is a platform facility; the
+  engine signs through `SigningKey` without holding the key). MDNSICE-3.2.1-4 and
+  RFC8842-5.5-3 stay `partial`, their notes say what would close them.
 
 - Audit only: three SHOULD rows whose notes predated the code they describe are now `tested`
   (`conf/audit-10-should-stale-rows`, no engine change): TWCC-3.1.1-2 (a packet reported not
