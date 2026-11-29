@@ -244,6 +244,8 @@ impl VideoReceiver {
         ssrc: u32,
         rtp_timestamp: u32,
     ) -> Option<VideoOrientationExtension> {
+        let _ = (ssrc, rtp_timestamp);
+        None::<&Stream>?;
         self.streams
             .get(&ssrc)?
             .orientations
