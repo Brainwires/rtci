@@ -1926,6 +1926,55 @@ fn after_silly_window_avoidance_advertised_a_closed_window_new_data_above_the_la
     Ok(())
 }
 
+/// RFC 9260 6.2: the window advertised as closed stays closed until it has space to reopen.
+/// Once the application has read enough, the SACK that announces the window is due at once
+/// ("When the window opens up, an SCTP receiver SHOULD send additional SACK chunks"), and a
+/// chunk that arrives before that SACK is built is taken, not dropped.
+#[test]
+fn a_chunk_that_arrives_once_the_window_has_reopened_is_taken_before_the_window_update()
+-> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    let whole = |tsn: u32| {
+        let mut c = ordered_fragment(tsn, true, true);
+        c.unordered = true;
+        c
+    };
+    for offset in 0..3u32 {
+        a.handle_data(&whole(first.wrapping_add(offset)))?;
+    }
+    assert_eq!(
+        a.create_selective_ack_chunk()
+            .advertised_receiver_window_credit,
+        0
+    );
+    assert!(
+        a.get_my_receiver_window_credit() > 0,
+        "closed with space left"
+    );
+
+    // Above the largest TSN while the window is closed: dropped.
+    a.handle_data(&whole(first.wrapping_add(3)))?;
+    assert_eq!(
+        a.bytes_in_reassembly_queues(),
+        3 * FULL_BUFFER_CHUNK,
+        "dropped"
+    );
+
+    // The application reads one message: the window reopens and its SACK is due.
+    assert!(a.stream(0)?.read_sctp()?.is_some());
+    assert!(a.advertised_window() > 0, "space to reopen");
+    assert_eq!(a.last_advertised_window, 0, "not announced yet");
+    a.handle_data(&whole(first.wrapping_add(3)))?;
+    assert_eq!(
+        a.bytes_in_reassembly_queues(),
+        3 * FULL_BUFFER_CHUNK,
+        "taken before the window update"
+    );
+    assert_eq!(a.peer_last_tsn, first.wrapping_add(3));
+    Ok(())
+}
+
 #[path = "message_selection_test.rs"]
 mod message_selection_test;
 
