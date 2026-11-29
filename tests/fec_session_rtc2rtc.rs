@@ -17,7 +17,7 @@ use rtci::interceptor::{
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, DefaultInterceptorOptions, configure_ulpfec_sessions,
-    register_default_interceptors_with_options,
+    configure_ulpfec_sessions_with, register_default_interceptors_with_options,
 };
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
@@ -182,9 +182,13 @@ struct Peer {
 /// The ULPFEC interceptors of a peer's chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FecChain {
-    /// `configure_ulpfec_sessions`: the amount of FEC follows the reported loss (none while
-    /// no loss is reported: RFC 8854 section 8).
+    /// `configure_ulpfec_sessions_with(.., None)`: the amount of FEC follows the reported loss
+    /// (none while no loss is reported: RFC 8854 section 8), whatever the round trip. The
+    /// video has RTX and the simulated round trip is short, so with the default latency
+    /// budget the loss would be left to retransmission; the tests of this chain are of the FEC.
     Helper,
+    /// `configure_ulpfec_sessions` as it comes: the default latency budget.
+    HelperWithLatencyBudget,
     /// One FEC packet for each frame, whatever loss is reported.
     FixedAmount,
     /// No ULPFEC interceptor at all.
@@ -226,7 +230,8 @@ impl Peer {
                     .with(Slot::FecWireImage, tap)
                     .with(Slot::FecDecoder, UlpfecReceiveBuilder::sessions().build())
             }
-            FecChain::Helper => configure_ulpfec_sessions(registry),
+            FecChain::Helper => configure_ulpfec_sessions_with(registry, None),
+            FecChain::HelperWithLatencyBudget => configure_ulpfec_sessions(registry),
             FecChain::None => registry,
         };
         let feedback = Arc::new(Mutex::new(FeedbackSeen::default()));
@@ -305,6 +310,9 @@ struct World {
     /// gets through: retransmissions (RFC 4588, on the RTX payload type or as a repeat) are
     /// lost, so that whatever repairs a loss is FEC.
     only_first_transmissions: Option<(SocketAddr, u8)>,
+    /// When set, `lose` takes only packets of this payload type: an RTX packet whose sequence
+    /// number happens to be one of them gets through.
+    lose_only_payload_type: Option<u8>,
 }
 
 impl World {
@@ -329,6 +337,7 @@ impl World {
             rtcp: vec![],
             lose: HashSet::new(),
             only_first_transmissions: None,
+            lose_only_payload_type: None,
         })
     }
 
@@ -383,7 +392,11 @@ impl World {
                                         && sent.sequence_number == sequence_number
                                 }))
                     });
-                let lost = repair || self.lose.contains(&(from, sequence_number));
+                let lost = repair
+                    || (self.lose.contains(&(from, sequence_number))
+                        && self
+                            .lose_only_payload_type
+                            .is_none_or(|lost_type| lost_type == payload_type));
                 self.srtp.push(OnTheWire {
                     from,
                     to,
@@ -609,7 +622,15 @@ fn video_payload(sequence_number: u16) -> Bytes {
     let length = 200 + usize::from(sequence_number % 7) * 31;
     Bytes::from(
         (0..length)
-            .map(|index| (index as u8).wrapping_mul(17) ^ (sequence_number as u8).wrapping_mul(3))
+            .map(|index| {
+                // A VP8 payload descriptor (RFC 7741 section 4.2: no extension, so no temporal
+                // layer): the FEC encoders protect base-layer packets only (RFC 8854 section 8).
+                if index == 0 {
+                    0x10
+                } else {
+                    (index as u8).wrapping_mul(17) ^ (sequence_number as u8).wrapping_mul(3)
+                }
+            })
             .collect::<Vec<u8>>(),
     )
 }
@@ -1128,6 +1149,89 @@ fn with_the_default_helper_the_amount_of_fec_follows_the_reported_loss() -> Resu
                          each frame left: {fec_by_frame:?}"
                     )
                 })?;
+            assert_eq!(packet.payload, video_payload(sequence_number));
+        }
+    }
+    Ok(())
+}
+
+/// RFC 8854 section 8: "WebRTC implementations SHOULD prefer using RTX or Flexible FEC
+/// retransmissions instead of FEC when the connection RTT is within the application's latency
+/// budget". `configure_ulpfec_sessions` as it comes has the default budget (150 ms,
+/// `FEC_DEFAULT_LATENCY_BUDGET`); the simulated round trip is far shorter and the video has
+/// RTX, so once the RTCP session has measured the round trip, the loss the receiver reports is
+/// left to retransmission: no FEC leaves, and RTX brings every lost packet back. The same call
+/// with no budget (`configure_ulpfec_sessions_with(.., None)`, the application paying for
+/// proactive FEC) sends FEC for the same loss, which shows the FEC session works.
+#[test]
+fn within_the_latency_budget_the_loss_is_left_to_rtx_and_no_fec_is_sent() -> Result<()> {
+    const QUIET: u16 = 50;
+    const FRAMES: u16 = 200;
+    // Five seconds without loss (the round trip is measured), then fifteen in which the
+    // network loses the third packet of every fourth frame, first transmissions only.
+    fn lossy_call(chain: FecChain) -> Result<(Vec<usize>, usize, World)> {
+        let mut world = World::with_chains(true, chain, chain)?;
+        let (sender, _, _) = world.add_video_with_fec_session(RTCFecGroupSemantics::FecFr)?;
+        let (offer, _) = world.negotiate()?;
+        let mids: Vec<String> = sections(&offer)
+            .iter()
+            .filter_map(|section| value(section, "mid").map(str::to_owned))
+            .collect();
+        world.gather()?;
+        world.run("connect", |p| p[0].connected && p[1].connected)?;
+        let media_from = world.peers[0].addr_of(&mids[0])?;
+        let fec_from = world.peers[0].addr_of(&mids[1])?;
+        world.lose_only_payload_type = Some(world.media_payload_type(sender));
+        let mut fec_by_frame = vec![0usize; usize::from(FRAMES)];
+        for frame in 0..FRAMES {
+            if frame >= QUIET && frame % 4 == 0 {
+                world.lose.insert((media_from, frame * 5 + 2));
+            }
+            let before = world.srtp.iter().filter(|p| p.from == fec_from).count();
+            for index in 0..5u16 {
+                world.send_video(sender, frame * 5 + index, u32::from(frame), index == 4)?;
+            }
+            world.advance(Duration::from_millis(100))?;
+            fec_by_frame[usize::from(frame)] =
+                world.srtp.iter().filter(|p| p.from == fec_from).count() - before;
+        }
+        world.advance(Duration::from_millis(500))?;
+        let lost = world
+            .srtp
+            .iter()
+            .filter(|packet| packet.from == media_from && packet.lost)
+            .count();
+        Ok((fec_by_frame, lost, world))
+    }
+    let last = |fec_by_frame: &[usize]| {
+        fec_by_frame[usize::from(FRAMES) - 40..]
+            .iter()
+            .sum::<usize>()
+    };
+
+    let (proactive, lost, _) = lossy_call(FecChain::Helper)?;
+    assert!(lost >= 30, "the network lost media packets: {lost}");
+    assert!(
+        last(&proactive) >= 10,
+        "without a budget the loss is met with FEC: {proactive:?}"
+    );
+
+    let (fec_by_frame, lost, world) = lossy_call(FecChain::HelperWithLatencyBudget)?;
+    assert!(lost >= 30, "the network lost media packets: {lost}");
+    assert_eq!(
+        last(&fec_by_frame),
+        0,
+        "within the latency budget no FEC is sent for the loss: {fec_by_frame:?}"
+    );
+    // Retransmission repaired it: every packet of the last four seconds was delivered whole.
+    let received = &world.peers[1].rtp;
+    for frame in FRAMES - 40..FRAMES {
+        for index in 0..5u16 {
+            let sequence_number = frame * 5 + index;
+            let packet = received
+                .iter()
+                .find(|packet| packet.header.sequence_number == sequence_number)
+                .with_context(|| format!("packet {sequence_number} was not delivered"))?;
             assert_eq!(packet.payload, video_payload(sequence_number));
         }
     }

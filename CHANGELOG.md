@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **A FEC encoder leaves a stream with RTX to retransmission while the round trip is within
+  the latency budget** (`conf/fec-16-rfc8854-fec-policy`; RFC 8854 section 8: "WebRTC
+  implementations SHOULD prefer using RTX or Flexible FEC retransmissions instead of FEC when
+  the connection RTT is within the application's latency budget"; audit row RFC8854-8-1, now
+  `tested`). The FlexFEC draft-03, RFC 8627 FlexFEC and ULPFEC encoders sent FEC by the
+  reported loss whatever the round trip. They now read the round trip the RTCP session
+  measured to the receiver of each protected stream (`RtcpSessionEvent::RoundTripTime`), and a
+  stream that can be repaired by RTX (`nack` and an RTX stream negotiated; or RFC 8627 FlexFEC
+  retransmissions on) gets no FEC while that round trip is within the budget: 150 ms by default
+  (`FEC_DEFAULT_LATENCY_BUDGET`; ITU-T G.114). Beyond it, before the first measurement, for a
+  stream without RTX, and with a fixed amount (`with_adaptive_rate(false)`) nothing changes.
+  The default interceptor set runs no FEC encoder, so the default chain is unchanged; the
+  `Chrome` profile's ULPFEC in RED (RTX of RED negotiated) and `configure_ulpfec_sessions` now
+  send no FEC on short paths. The 0.3 form: `with_latency_budget(None)` on the builders,
+  `DefaultInterceptorOptions::fec_latency_budget = None`, `configure_ulpfec_sessions_with(..,
+  None)` (the application paying for proactive FEC, the clause's "unless").
+- **FEC protects only the base-layer frames of a layered codec** (`conf/fec-16-rfc8854-fec-policy`;
+  RFC 8854 section 8: "implementations SHOULD only apply FEC to these base layer frames"; audit
+  row RFC8854-8-4, now `tested`). The encoders protected every packet. They now read each
+  packet's temporal layer (VP8 `TID`, VP9 layer indices, H.265 `TID`, AV1 OBU extension header)
+  and leave a packet of a layer above the base out: ULPFEC skips it, the FlexFEC encoders close
+  the block there and protect what it holds (a flexible mask of that length; for rows and
+  columns the complete rows). A packet that names no layer is protected as before. The 0.3 form:
+  `with_base_layer_only(false)` on the builders.
+- **RFC 8627 rows and columns follow the burst length of the losses** (`conf/fec-16-rfc8854-fec-policy`;
+  RFC 8627 section 8: "It is RECOMMENDED that the amount and type (row, column, or both) of FEC
+  protection is adjusted dynamically based on the packet loss rate and burst loss length
+  observed"; audit row RFC8627-8-3, now `tested`). With `FlexFecProtection::RowAndColumn`
+  configured and the adaptive rate on, the runs of lost packets in the transport-wide feedback
+  (and RFC 8888 reports of the protected streams) make the protection rows for isolated losses
+  (section 1.1.3), columns for bursts, and both for a mix (section 1.1.4). Flexible masks (the
+  default shape) and a configured row or column shape are unchanged.
+
+### Added
+
+- `FEC_DEFAULT_LATENCY_BUDGET`, `FecLossPattern`; `FecRate::with_latency_budget`,
+  `latency_budget`, `round_trip_time`, `on_round_trip_time`, `retransmission_preferred`,
+  `fec_packets_with`, `fec_packets_for`, `on_acknowledgements`, `loss_pattern`, `adaptive`;
+  `with_latency_budget` and `with_base_layer_only` on `FlexFecSendBuilder`,
+  `FlexFec03SendBuilder` and `UlpfecSendBuilder` (`rtci-interceptor`). `rtci`:
+  `DefaultInterceptorOptions::fec_latency_budget` (the struct is `#[non_exhaustive]`),
+  `configure_ulpfec_sessions_with`. Additive (`conf/fec-16-rfc8854-fec-policy`).
+
 ## [0.3.0] - 2026-11-29
 
 The first release of the 0.3 line: train 36 of the clause-by-clause conformance work. On a 0.x

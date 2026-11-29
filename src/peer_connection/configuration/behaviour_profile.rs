@@ -1786,6 +1786,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     },
     // ---- interceptor options ----
     NotGoverned {
+        setting: "DefaultInterceptorOptions::fec_latency_budget",
+        class: NotGovernedClass::Input,
+        note: "the application's latency budget, under which a FEC encoder leaves a stream with RTX to retransmission (RFC 8854 section 8 leaves the budget to the application); 150 ms in every profile when none is given (ITU-T G.114). libwebrtc has no budget to set: its hybrid NACK/FEC sends no delta-frame FEC below a fixed low round trip (modules/video_coding/media_opt_util.cc::VCMNackFecMethod::ProtectionFactor @ a222406d, kLowRttNackMs)",
+    },
+    NotGoverned {
         setting: "DefaultInterceptorOptions::congestion_feedback",
         class: NotGovernedClass::EngineOnly,
         note: "RFC 8888 (ack ccfb) offered beside transport-cc; libwebrtc offers and accepts it only under the WebRTC-RFC8888CongestionControlFeedback field trial (pc/media_session.cc::OfferRfc8888 @ a222406d), so Chromium answers transport-cc",

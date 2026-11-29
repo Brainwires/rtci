@@ -99,6 +99,13 @@ pub(crate) fn stream_supports_nack(info: &StreamInfo) -> bool {
         .any(|fb| fb.typ == "nack" && fb.parameter.is_empty())
 }
 
+/// Whether a lost packet of the stream can be repaired by RTX (RFC 4588): `nack` was
+/// negotiated and the stream has an RTX stream. RFC 8854 section 8 prefers "RTX [RFC4588] or
+/// Flexible FEC's retransmission mode" to FEC; a retransmission on the media SSRC is neither.
+pub(crate) fn stream_supports_rtx_repair(info: &StreamInfo) -> bool {
+    stream_supports_nack(info) && info.ssrc_rtx.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

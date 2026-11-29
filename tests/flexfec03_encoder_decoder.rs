@@ -304,7 +304,10 @@ impl Fec {
         match self {
             Fec::Draft03 => registry.with(
                 Slot::FecEncoder,
+                // The payloads here are not VP8 (no payload descriptor): no temporal layer is to be read from
+                // them, so every packet is protected (`with_base_layer_only(false)`; RFC 8854 section 8).
                 FlexFec03SendBuilder::new()
+                    .with_base_layer_only(false)
                     .with_num_media_packets(NUM_MEDIA_PACKETS)
                     .with_num_fec_packets(NUM_FEC_PACKETS)
                     .with_adaptive_rate(false)
@@ -314,6 +317,7 @@ impl Fec {
             Fec::Rfc8627 => registry.with(
                 Slot::FecEncoder,
                 FlexFecSendBuilder::new()
+                    .with_base_layer_only(false)
                     .with_protection(FlexFecProtection::Row {
                         l: NUM_MEDIA_PACKETS as u8,
                     })

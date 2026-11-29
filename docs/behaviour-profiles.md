@@ -284,7 +284,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `SettingEngineBuilder::with_audio_redundancy` | WhenPreferred in every profile: a local audio stream is sent in RED (RFC 2198) only when the remote description lists RED ahead of the primary (RFC 3264 5.1, 6.1). libwebrtc the same: media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d (lines 1507-1641) looks for RED only among the codecs before the send codec (lines 1610-1622: "RED codec needs to be negotiated before the actual codec they reference", for (i = 0; i < send_codec_position; ++i)) |
 | `SettingEngineBuilder::with_own_payload_types_in_answers` | off: an answer uses the offer's payload type numbers (RFC 3264 6.1 SHOULD). libwebrtc the same: pc/codec_vendor.cc::NegotiateCodecs @ a222406d (lines 801-...) "Use their ID, if available" (lines 846-848: negotiated.id = theirs->id), apt values remapped after (lines 853-) |
 
-## Application input: no default to choose (37)
+## Application input: no default to choose (38)
 
 | Setting | Note |
 |---|---|
@@ -320,6 +320,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `SettingEngineBuilder::with_behaviour_profile` | the profile itself |
 | `SettingEngineBuilder::without_sctp_rto` | back to the RFC 9260 timers (the sctp.rto row's Rfc value) |
 | `SettingEngineBuilder::without_sctp_max_retransmissions` | back to RFC 9260's 10 (the sctp.max-retransmissions row's Rfc value) |
+| `DefaultInterceptorOptions::fec_latency_budget` | the application's latency budget, under which a FEC encoder leaves a stream with RTX to retransmission (RFC 8854 section 8 leaves the budget to the application); 150 ms in every profile when none is given (ITU-T G.114). libwebrtc has no budget to set: its hybrid NACK/FEC sends no delta-frame FEC below a fixed low round trip (modules/video_coding/media_opt_util.cc::VCMNackFecMethod::ProtectionFactor @ a222406d, kLowRttNackMs) |
 | `DefaultInterceptorOptions::congestion_min_bitrate` | 100 kbit/s in every profile, the estimator's floor since before the profiles; libwebrtc's is 30 kbit/s (pc/peer_connection_factory.cc min_bandwidth @ a222406d), not taken into the Chrome profile: a floor is a limit of the application's own deployment, set here or with CongestionControlHandle::set_min_bitrate |
 | `DefaultInterceptorOptions::congestion_max_bitrate` | 100 Mbit/s in every profile; libwebrtc's is 2 Mbit/s (pc/peer_connection_factory.cc max_bandwidth @ a222406d), not taken into the Chrome profile: a ceiling is a limit of the application's own deployment (b=AS / b=TIAS and set_session_bitrate_limit lower it during a call) |
 | `DefaultInterceptorOptions::rtcp_random` | an injected random source for the RTCP sessions (report interval variation, RFC 3550 6.3.1; early feedback dither, RFC 4585 3.5.2; SSRC and CNAME), for runs a seeded provider makes repeatable; `None` (rand) in every profile |

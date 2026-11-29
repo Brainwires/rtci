@@ -39,6 +39,8 @@ pub struct FlexFec03SendBuilder {
     adaptive_rate: bool,
     initial_sequence_number: Option<u16>,
     initial_timestamp: Option<u32>,
+    latency_budget: Option<std::time::Duration>,
+    base_layer_only: bool,
 }
 
 impl Default for FlexFec03SendBuilder {
@@ -49,6 +51,8 @@ impl Default for FlexFec03SendBuilder {
             adaptive_rate: true,
             initial_sequence_number: None,
             initial_timestamp: None,
+            latency_budget: Some(crate::FEC_DEFAULT_LATENCY_BUDGET),
+            base_layer_only: true,
         }
     }
 }
@@ -104,6 +108,24 @@ impl FlexFec03SendBuilder {
         self
     }
 
+    /// The application's latency budget (RFC 8854 section 8): while the round trip measured to
+    /// the receiver is within it, a stream that can be repaired by RTX (`nack` and an RTX stream
+    /// negotiated) gets no FEC.
+    /// [`FEC_DEFAULT_LATENCY_BUDGET`](crate::FEC_DEFAULT_LATENCY_BUDGET) by default; `None`
+    /// sends FEC by the loss whatever the round trip (proactive FEC).
+    pub fn with_latency_budget(mut self, latency_budget: Option<std::time::Duration>) -> Self {
+        self.latency_budget = latency_budget;
+        self
+    }
+
+    /// Whether only base-layer frames of a layered codec are protected (RFC 8854 section 8;
+    /// the default): a packet of a temporal layer above the base (VP8, VP9, H.265, AV1) is
+    /// left out, and ends the block gathered so far, which is protected as it is.
+    pub fn with_base_layer_only(mut self, base_layer_only: bool) -> Self {
+        self.base_layer_only = base_layer_only;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> FlexFec03SendInterceptor {
         let mut interceptor =
@@ -112,7 +134,9 @@ impl FlexFec03SendBuilder {
             self.num_media_packets,
             self.num_fec_packets,
             self.adaptive_rate,
-        );
+        )
+        .with_latency_budget(self.latency_budget);
+        interceptor.base_layer_only = self.base_layer_only;
         interceptor.initial_sequence_number = self.initial_sequence_number;
         interceptor.initial_timestamp = self.initial_timestamp;
         interceptor
@@ -132,6 +156,10 @@ struct ProtectedStream {
     repair_window: Option<std::time::Duration>,
     /// The repair stream's send clock: its rate, and the timestamp it carries at `epoch`.
     clock: RepairClock,
+    /// Whether the stream can be repaired by RTX (`nack` and an RTX stream negotiated).
+    retransmission: bool,
+    /// The temporal layer of its packets.
+    layers: crate::fec_layer::LayerReader,
 }
 
 /// The repair stream's RTP clock, driven by the instants packets are written with.
@@ -166,6 +194,8 @@ pub struct FlexFec03SendInterceptor {
     num_fec_packets: u32,
     /// The loss-driven amount of FEC.
     rate: FecRate,
+    /// Only base-layer frames are protected.
+    base_layer_only: bool,
     /// Keyed by the **media** SSRC being protected.
     streams: HashMap<u32, ProtectedStream>,
     /// Pinned by the builder; random per repair stream when unset.
@@ -190,6 +220,7 @@ impl FlexFec03SendInterceptor {
             num_media_packets: num_media_packets.max(1),
             num_fec_packets,
             rate: FecRate::new(num_media_packets, num_fec_packets, true),
+            base_layer_only: true,
             streams: HashMap::new(),
             initial_sequence_number: None,
             initial_timestamp: None,
@@ -235,6 +266,16 @@ impl FlexFec03SendInterceptor {
             return;
         };
 
+        // RFC 8854 section 8: with a layered codec only base-layer frames are protected. A
+        // packet of a higher temporal layer is left out; a block is a run of consecutive
+        // packets, so it ends the block, which is protected with what it has.
+        if self.base_layer_only && stream.layers.is_enhancement(&rtp_packet.payload) {
+            if !stream.block.is_empty() {
+                self.complete_block(ssrc, now, transport);
+            }
+            return;
+        }
+
         stream.block.push(rtp_packet.clone());
         stream.block_started.get_or_insert((now, transport));
         if (stream.block.len() as u32) < self.num_media_packets {
@@ -266,7 +307,8 @@ impl FlexFec03SendInterceptor {
         // The repair packets carry the send clock at `now`: the instant the block's last packet
         // was written with (from the wire tap, the instant the pacer released it).
         let timestamp = stream.clock.timestamp_at(now);
-        self.num_fec_packets = self.rate.fec_packets();
+        // None while retransmission is preferred (RFC 8854 section 8).
+        self.num_fec_packets = self.rate.fec_packets_with(stream.retransmission);
         let repair_packets = if self.num_fec_packets == 0 {
             Vec::new()
         } else {
@@ -411,6 +453,8 @@ impl Interceptor for FlexFec03SendInterceptor {
                         initial_timestamp: self.initial_timestamp.unwrap_or_else(rand::random),
                         epoch: None,
                     },
+                    retransmission: crate::nack::stream_supports_rtx_repair(info),
+                    layers: crate::fec_layer::LayerReader::for_mime_type(&info.mime_type),
                 },
             );
             if let Some(images) = &self.wire {
