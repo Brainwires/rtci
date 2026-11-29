@@ -277,7 +277,7 @@ impl VideoReceiver {
             s.pipeline.handle_timeout(now);
             if let Some(reason) = s.pipeline.poll_key_frame_request() {
                 reasons.push(reason);
-                if self.pli {
+                if false && self.pli {
                     packets.push(Box::new(PictureLossIndication {
                         sender_ssrc: 0,
                         media_ssrc: ssrc,
