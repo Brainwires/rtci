@@ -342,6 +342,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel from a browser would stop for good at it. New `sctp::AssociationStats::get_num_reneged` / `inc_reneged` count the chunks
   a receiver reneged on. Additive (SemVer minor): a private field of `TransportConfig` and of
   `AssociationStats`.
+- **The PR-SCTP priority policy and a bounded send buffer** (`conf/sctp-32-may-rows`; RFC 7496
+  section 3.2: "When storing a user message in the send buffer while there is not enough
+  available space, the SCTP stack at the sender side MAY abandon other user message(s) ... with
+  a priority lower than the provided one. User messages sent reliably are considered to have a
+  priority higher than all messages sent with the Priority Policy"; audit rows RFC7496-3.2-1,
+  RFC7496-3.2-2). New `sctp::TransportConfig::with_send_buffer_size(Option<u32>)` /
+  `send_buffer_size()` (default `None`: no limit, unchanged) and
+  `sctp::ReliabilityType::Priority` (the reliability value is the priority, 0 the highest, RFC
+  7496 4.2). With a size set, a write that does not fit fails with `Error::ErrBufferFull` and
+  queues nothing, unless abandoning unsent messages of the policy with a lower priority (the
+  lowest first, the earliest written among equals) makes room; a message written without the
+  policy ranks above all of them. Abandoned messages took no TSN (no FORWARD TSN) and are
+  reported as `StreamEvent::MessageAbandoned { transmitted: false }`. Crate level only: a data
+  channel's priority is the stream scheduler's weight (RFC 8831 6.4), and neither DCEP nor
+  `RTCDataChannelInit` selects this policy. Additive (SemVer minor): a private field of
+  `TransportConfig`, a variant of the non-exhaustive `ReliabilityType`.
 - **Application-supplied call quality in VoIP Metrics blocks** (RFC 3611 section 4.7.5: R
   factor, external R factor, MOS-LQ and MOS-CQ "SHOULD be provided"; audit row
   RFC3611-4.7.5-1). `rtci-interceptor`: `XrReportHandle` (`set_call_quality`,
