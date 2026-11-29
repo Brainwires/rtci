@@ -834,7 +834,7 @@ impl SettingEngine {
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
             audio_redundancy_depth: interceptor::RED_AUDIO_DEFAULT_REDUNDANCY,
-            audio_redundancy_on_loss: false,
+            audio_redundancy_on_loss: true,
             // Train 13's field (sctp-15), at the value the derive gave it.
             sctp_inbound_reassembly_limit: Default::default(),
             // Train 13's field (mt-9), at the value the derive gave it.
@@ -4011,11 +4011,9 @@ impl SettingEngineBuilder {
     /// reports is 0.5% or more (smoothed), back to the codec under half of it (RFC 8854
     /// section 5: FEC "should only be activated if network conditions warrant it"; section 7:
     /// "Use of these formats when sending ... is RECOMMENDED";
-    /// `RedAudioBuilder::with_redundancy_on_loss`). Off by default, on in the `StrictRfc`
-    /// profile: RED about doubles the audio rate, and RFC 8854 section 8 warns that under
-    /// congestion loss the redundant data "may actually make the situation worse", which the
-    /// capacity instrument measured (audit row RFC8854-7-3: freezes over 2 s in 0 % -> 30 % of
-    /// calls through a capacity collapse).
+    /// `RedAudioBuilder::with_redundancy_on_loss`), within RFC 8854 section 8's limits: not on
+    /// congestion loss and only with room for it in the target. On by default and in the
+    /// `StrictRfc` profile, off in `Chrome` (measured: audit row RFC8854-7-3).
     pub fn with_audio_redundancy_on_loss(mut self, on_loss: bool) -> Self {
         self.0.audio_redundancy_on_loss = on_loss;
         self

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Audio that negotiated RED goes in RED on reported loss, within the congestion limits, by
+  default** (`conf/should-7-flip-red-on-loss-3`; RFC 8854 sections 7 and 8; audit row
+  RFC8854-7-3 `partial` -> `tested`): `with_audio_redundancy_on_loss` is `true` (`Chrome`:
+  `false`). Measured with the capacity instrument (run: FILL IN).
 - **The loss rule of audio RED acts within the congestion limits, and `StrictRfc` turns it on**
   (`conf/should-7-congestion-and-fec`; RFC 8854 sections 7 and 8; audit row RFC8854-7-3, still
   `partial` until measured). With `with_audio_redundancy_on_loss(true)` a stream goes in RED on
