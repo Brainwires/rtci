@@ -1561,7 +1561,7 @@ impl<'a> InterceptorHandler<'a> {
                 _ => true,
             })
             .collect();
-        let [old] = departed[..] else {
+        let Some(&old) = departed.first() else {
             debug!(
                 "ssrc {ssrc}: the declared sources {departed:?} of transceiver {index} left, \
                  not one: nothing replaced (RFC 5576 section 5)"
