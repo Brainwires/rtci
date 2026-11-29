@@ -397,7 +397,7 @@ impl FeedbackCadence {
     /// path is stable ([`Self::with_stability_stretch`]).
     pub(crate) fn interval(&self, now: Instant) -> Duration {
         let interval = self.form_interval(now);
-        if self.stability_stretch && self.adaptive && !self.floor.is_zero() && self.stable() {
+        if false && self.stability_stretch && self.adaptive && !self.floor.is_zero() && self.stable() {
             interval
                 .mul_f64(STABLE_STRETCH)
                 .min(STABLE_MAX_INTERVAL)
