@@ -1968,7 +1968,7 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     NotGoverned {
         setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
         class: NotGovernedClass::EngineOnly,
-        note: "RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), off in every profile: libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), and the default waits for a measurement under congestion (RFC 8854 section 8: redundancy against congestion loss \"may actually make the situation worse\")",
+        note: "RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), on in every profile (measured under congestion with the capacity instrument: the merge-point rule held): libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), so a Chrome peer receives RED from the engine under loss and takes it apart",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_own_payload_types_in_answers",
