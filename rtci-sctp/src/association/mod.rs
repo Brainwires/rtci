@@ -3800,7 +3800,6 @@ impl Association {
                     taken_through_closed_window = true;
                 } else if self.get_my_receiver_window_credit() > 0
                     && !(window_was_closed
-                        && self.advertised_window() == 0
                         && self
                             .payload_queue
                             .get_last_tsn_received()
