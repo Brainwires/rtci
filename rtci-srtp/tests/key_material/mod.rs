@@ -447,6 +447,59 @@ fn aes_needles(
         out.push(Needle::new(key_name, "GHASH key H", false, &h));
         wipe(&mut h);
     }
+    #[cfg(target_arch = "x86_64")]
+    if !std::arch::is_x86_feature_detected!("aes") {
+        portable_schedule_needles(out, key_name, key);
+    }
+}
+
+/// On a CPU without AES-NI, RustCrypto's `aes` (the AES-CM payload cipher and the key
+/// derivation, with either provider) keeps the key in its portable, fixsliced schedule, which
+/// shares no 16 bytes with the FIPS-197 round keys: without these needles the search could not
+/// see it (the liveness check of `key_residue.rs` failed on the portable pass, run 46318613275).
+/// The schedule is taken from the crate itself, built on this CPU: each 16-byte block of the
+/// object with at least ten distinct byte values is a needle.
+#[cfg(target_arch = "x86_64")]
+fn portable_schedule_needles(out: &mut Vec<Needle>, key_name: &'static str, key: &[u8]) {
+    use aes::cipher::KeyInit;
+
+    fn add_blocks<T>(out: &mut Vec<Needle>, key_name: &'static str, value: &T) {
+        // SAFETY: called only on a CPU without AES-NI, where `aes` keeps its portable schedule:
+        // that arm of its union is the larger (704 bytes for AES-128 against 352, 960 for
+        // AES-256 against 480) and is written in full, and the struct has no padding (the
+        // other field is a zero-sized token), so every byte read is initialised.
+        let bytes = unsafe {
+            std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
+        };
+        for (i, block) in bytes.as_chunks::<16>().0.iter().enumerate() {
+            let mut seen = [false; 256];
+            for &b in block {
+                seen[usize::from(b)] = true;
+            }
+            if seen.iter().filter(|&&s| s).count() < 10 {
+                continue;
+            }
+            let form: &'static str = Box::leak(
+                format!("portable AES schedule (RustCrypto, fixsliced), block {i}")
+                    .into_boxed_str(),
+            );
+            out.push(Needle::new(key_name, form, false, block));
+        }
+    }
+    // The cipher objects are dropped here (the `zeroize` feature erases them).
+    match key.len() {
+        16 => add_blocks(
+            out,
+            key_name,
+            &aes::Aes128::new_from_slice(key).expect("a key"),
+        ),
+        32 => add_blocks(
+            out,
+            key_name,
+            &aes::Aes256::new_from_slice(key).expect("a key"),
+        ),
+        _ => {}
+    }
 }
 
 fn hmac_needles(out: &mut Vec<Needle>, key_name: &'static str, key: &[u8]) {

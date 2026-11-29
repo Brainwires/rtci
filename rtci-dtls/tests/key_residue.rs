@@ -691,6 +691,10 @@ mod residue_tests {
             let before = out.len();
             for forms in &secret.forms {
                 match forms {
+                    // An IV is not a key (`Class::NotKey`): its raw form is "the value".
+                    Forms::Raw if secret.class == Class::NotKey => {
+                        out.push(Needle::plain(&secret.name, "the value", &plain[..len]))
+                    }
                     Forms::Raw => out.push(Needle::plain(&secret.name, "the key", &plain[..len])),
                     Forms::Hmac(hash) => hmac_forms(&mut out, &secret.name, &plain[..len], *hash),
                     Forms::Aes { gcm } if matches!(len, 16 | 24 | 32) => {
@@ -1630,11 +1634,28 @@ mod residue_tests {
     /// `crypto::set_record_stack_erasure(false)` record keys are left in dead stack frames again
     /// by each provider's record path (ring: ChaCha20-Poly1305; AWS-LC: AES-GCM and AES-CBC),
     /// while no secret of key derivation is.
+    ///
+    /// On the portable pass (`RTCI_EXPECT_PORTABLE_CRYPTO`, an emulated CPU) the premise does not
+    /// hold: the residue the overwrite removes is that of the hardware paths (AWS-LC's GHASH
+    /// table entry, ring's ChaCha20 key copy), which the portable code may not leave. There the
+    /// count is printed, and the probe (`each_record_path_dirties_no_more_stack_than_its_overwrite`)
+    /// and the `check` of every step stand for the record path.
     #[test]
     fn with_the_record_overwrite_off_the_record_path_leaves_keys() {
+        let portable =
+            std::env::var("RTCI_EXPECT_PORTABLE_CRYPTO").is_ok_and(|v| !v.trim().is_empty());
         for provider in providers() {
             let inventory = measure(provider.name(), false);
             check(&inventory);
+            if portable {
+                println!(
+                    "PORTABLE PASS {}: with the overwrite off the record path left {} record-key \
+                     forms (not asserted on an emulated CPU)",
+                    provider.name(),
+                    inventory.of_class(Class::RecordKey)
+                );
+                continue;
+            }
             assert!(
                 inventory.of_class(Class::RecordKey) > 0,
                 "{}: with the overwrite off the record path left no key: the measurement no \

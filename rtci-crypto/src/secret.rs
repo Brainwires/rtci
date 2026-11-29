@@ -217,9 +217,11 @@ pub(crate) mod record_depth {
         }
     }
     /// The AWS-LC provider's AEAD (AES-GCM, ChaCha20-Poly1305) seal and open: measured at most
-    /// 2,752 bytes (AES-GCM seal, x86-64 Linux) and 1,160 (AArch64 macOS).
+    /// 2,752 bytes (AES-GCM seal, x86-64 Linux) and 1,160 (AArch64 macOS) on the hardware paths,
+    /// and 4,112 (AES-GCM seal) on its portable path (an emulated CPU without SSSE3, AES-NI or
+    /// CLMUL, run 46318613275), so 5 KiB.
     #[cfg(feature = "crypto-aws-lc-rs")]
-    pub(crate) const AWS_LC_AEAD: usize = optimised(4 * 1024);
+    pub(crate) const AWS_LC_AEAD: usize = optimised(5 * 1024);
     /// The AWS-LC provider's HMAC (SHA-1, SHA-256, SHA-384, SHA-512): measured 5,256 bytes on
     /// x86-64 Linux and 5,304 on AArch64 macOS for HMAC-SHA1 (probe runs 46285590132,
     /// 46285596360), so 8 KiB.
