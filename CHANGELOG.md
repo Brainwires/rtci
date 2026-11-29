@@ -14,6 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   received is held for one more feedback, `rtpfb/history.rs`), RFC7587-5-1 (congestion control
   is in the standard interceptor set) and RFC8834-7.1-4 (`RTCRtpTransceiver::set_receive_bandwidth`
   writes `b=TIAS` / `b=AS`). Each cited test was checked against a mutation of the behaviour.
+- Audit only (`conf/audit-11-should-decisions`, no engine change), the coordinator's SHOULD
+  decisions of 2026-11-29: five rows `n/a` as superseded for this endpoint by a named clause
+  (FLEXFEC03-5.2.1-1 by RFC 8627 5.2.1; RFC4588-3.1-1 by RFC 8834 6.1 and RFC 9429 5.2.1;
+  RFC8866-5.8-3 by RFC 9429 5.10; RFC8839-4.4.2-2 and -4.4.2-3 by RFC 9429 5.8);
+  RFC8854-5.2-1 from `conflict` to `partial`, the verdict of RFC8854-5.1-1 (RFC 8627 1.1.7 is
+  not a governing text in RULES.md's sense); hook notes on MDNSICE-3.2.1-4, RFC6762-5.5-1/-2;
+  the REMB part of RFC4585-4.2-9's note corrected (REMB is generated). `draft-work.md` #26 to
+  #30, `spec-issues.md` rows 30 and 31.
 
 ## [0.3.0] - 2026-11-29
 
