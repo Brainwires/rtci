@@ -1342,3 +1342,85 @@ fn the_mid_stops_once_the_peer_has_reported_on_the_stream_and_the_media_still_ar
     );
     pair.close()
 }
+
+/// RFC 7941 section 4.2.4.1, RFC 9143 section 15: a completed negotiation starts every stream
+/// over. A receiver may rebuild its demultiplexing at a new description (Firefox makes its MID
+/// filter only for a section in a BUNDLE group, so a section bundled by renegotiation has no
+/// binding for an SSRC it received unbundled): after the answer the MID goes out again until
+/// the receiver has reported on the stream once more.
+#[test]
+fn after_a_renegotiation_the_mid_goes_out_again_until_the_next_report() -> Result<()> {
+    let (mut offerer, mut answerer) = new_pair_with(
+        media_engine_with_stream_ids()?,
+        media_engine_with_stream_ids()?,
+    )?;
+    let ssrc = 0x0e0e_0002;
+    let sender_id = offerer.add_track(track(MIME_TYPE_VP8, "", Some(ssrc)))?;
+    signal_pair(&mut offerer, &mut answerer)?;
+    let mut pair = Pair::new(offerer, answerer);
+    pair.connect()?;
+
+    let (payload_type, mid_id) = {
+        let mut sender = pair.offerer.rtp_sender(sender_id).expect("sender");
+        (
+            negotiated_payload_type(&mut sender, MIME_TYPE_VP8),
+            negotiated_extension_id(&mut sender, ::sdp::extmap::SDES_MID_URI),
+        )
+    };
+    let acknowledged = move |pair: &mut Pair| {
+        pair.offerer
+            .pipeline_context
+            .interceptor_handler_context
+            .sdes_send_policy
+            .acknowledged(ssrc)
+    };
+    let mut sequence_number = 700;
+    send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xd1,
+        &mut sequence_number,
+    );
+    assert!(
+        pair.run_until(std::time::Duration::from_secs(15), acknowledged)?,
+        "precondition: the answerer reported on the stream"
+    );
+    let before = send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xd2,
+        &mut sequence_number,
+    );
+    assert_eq!(
+        None,
+        before.header.get_extension(mid_id),
+        "precondition: the MID had stopped"
+    );
+
+    // A new offer and answer, the same media.
+    let now = pair.now;
+    let offer = pair.offerer.create_offer(None)?;
+    pair.offerer.set_local_description(now, offer.clone())?;
+    pair.answerer.set_remote_description(now, offer)?;
+    let answer = pair.answerer.create_answer(None)?;
+    pair.answerer.set_local_description(now, answer.clone())?;
+    pair.offerer.set_remote_description(now, answer)?;
+
+    let after = send_until_seen(
+        &mut pair,
+        sender_id,
+        ssrc,
+        payload_type,
+        0xd3,
+        &mut sequence_number,
+    );
+    assert!(
+        after.header.get_extension(mid_id).is_some(),
+        "after the negotiation the MID goes out again"
+    );
+    pair.close()
+}

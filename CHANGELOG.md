@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first packet with their current values; after that `write_rtp` leaves them out of that
   SSRC's packets (an extension block left empty goes too), before the interceptor chain, so
   FEC, NACK resends and the pacer see the packet as sent. A new SSRC (a new stream, an SSRC a
-  collision or a clock rate change moved to) and a changed value start over. RTX packets carry
+  collision or a clock rate change moved to), a changed value and every completed negotiation
+  (an answer applied) start over: Firefox builds its MID filter only for a bundled section, so
+  a section bundled by renegotiation needs the MID again. RTX packets carry
   the stream's MID and RepairedRtpStreamId on every packet: the NACK responder puts them back
   when the packet repaired went without them. With RTCP from the
   peer this saves the elements' bytes (4 to 8 octets a packet with a short MID and RID) after
