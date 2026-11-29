@@ -322,7 +322,8 @@ impl History {
                 };
                 sent.covered && !packet.arrived && reachable
             });
-            if held {
+            // MUTATION (audit-10): no hold, the loss is released with the feedback that named it.
+            if held && false {
                 // A loss is final only when the next feedback has not reported it received
                 // either (libwebrtc's TransportFeedbackAdapter keeps a lost packet "because
                 // it might be reported as received by a later feedback").
