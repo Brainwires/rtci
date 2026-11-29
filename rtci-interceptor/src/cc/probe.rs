@@ -170,6 +170,16 @@ impl ProbeRequest {
 /// [`ProbeRequest`] reaches first, then leaves a cluster the pacer sends while that stream
 /// sends to the encoder, which fills it as the request goes on to it, and pads what the
 /// encoder's repair packets leave ([`FecProbeFilled`]).
+/// The most recent source packets the repair packets of a probe cluster protect (the ULPFEC
+/// and FlexFEC draft-03 encoders; the RFC 8627 encoder has its own, of the same value).
+pub(crate) const FEC_PROBE_SOURCE_PACKETS: usize = 16;
+
+/// The most repair packets one probe cluster is filled with by those encoders.
+pub(crate) const FEC_PROBE_MAX_REPAIR_PACKETS: usize = 64;
+
+/// How often a stream whose probe clusters such an encoder fills says so ([`FecProbeFiller`]).
+pub(crate) const FEC_PROBE_FILLER_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FecProbeFiller {
     /// The protected stream.

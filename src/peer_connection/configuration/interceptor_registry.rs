@@ -538,6 +538,13 @@ pub struct DefaultInterceptorOptions {
     /// amount follows the reported loss whatever the round trip. See
     /// `FecRate::with_latency_budget`.
     pub fec_latency_budget: Option<Duration>,
+    /// Whether the FEC encoders of [`Self::video_red_ulpfec`] and [`Self::video_flexfec`] fill
+    /// bandwidth probe clusters with FEC (RFC 8854 section 8: "when probing bandwidth ... FEC
+    /// data SHOULD be used as the additional data"), the NACK responder padding only what their
+    /// FEC does not fill. `true` by default; `false` in the `Chrome` profile, whose probes are
+    /// RTX padding as libwebrtc's are. See `UlpfecSendBuilder::with_probe_fill` and
+    /// `FlexFecSendBuilder::with_probe_fill`.
+    pub fec_probe_fill: bool,
     /// How the RTP circuit breaker takes s, the packet size of RFC 8083 section 4.3's TCP
     /// throughput equation: by default the mean size of the packets sent over the reporting
     /// intervals the sending rate is measured over;
@@ -698,6 +705,7 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 &self.receiver_reference_time_on_audio,
             )
             .field("video_red_ulpfec", &self.video_red_ulpfec)
+            .field("fec_probe_fill", &self.fec_probe_fill)
             .field(
                 "ulpfec_zero_mutable_extensions",
                 &self.ulpfec_zero_mutable_extensions,
@@ -787,6 +795,7 @@ impl DefaultInterceptorOptions {
             abs_send_time_on_audio: false,
             receiver_reference_time_on_audio: false,
             video_red_ulpfec: false,
+            fec_probe_fill: true,
             ulpfec_zero_mutable_extensions: false,
             video_flexfec: false,
             fec_latency_budget: Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
@@ -1094,12 +1103,18 @@ pub fn register_default_interceptors_with_options(
             media_engine,
             options.ulpfec_zero_mutable_extensions,
             options.fec_latency_budget,
+            options.fec_probe_fill,
         )?
     } else {
         registry
     };
     let registry = if options.video_flexfec {
-        video_flexfec(registry, media_engine, options.fec_latency_budget)?
+        video_flexfec(
+            registry,
+            media_engine,
+            options.fec_latency_budget,
+            options.fec_probe_fill,
+        )?
     } else {
         registry
     };
@@ -2579,16 +2594,19 @@ pub fn configure_video_red_ulpfec_with(
         media_engine,
         zero_mutable_extensions,
         Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
+        true,
     )
 }
 
 /// [`configure_video_red_ulpfec_with`], the encoder with `latency_budget`
-/// (`DefaultInterceptorOptions::fec_latency_budget`).
+/// (`DefaultInterceptorOptions::fec_latency_budget`) and `probe_fill`
+/// (`DefaultInterceptorOptions::fec_probe_fill`).
 fn video_red_ulpfec(
     registry: Registry,
     media_engine: &mut MediaEngine,
     zero_mutable_extensions: bool,
     latency_budget: Option<Duration>,
+    probe_fill: bool,
 ) -> Result<Registry> {
     let has = |media_engine: &MediaEngine, subtype: &str| {
         media_engine.video_codecs.iter().any(|codec| {
@@ -2632,6 +2650,7 @@ fn video_red_ulpfec(
             .with_flush_on_marker(true)
             .with_mutable_extensions_zeroed(zero_mutable_extensions)
             .with_latency_budget(latency_budget)
+            .with_probe_fill(probe_fill)
             .build();
     let tap = encoder.wire_tap();
     Ok(registry
@@ -2695,15 +2714,18 @@ pub fn configure_video_flexfec(
         registry,
         media_engine,
         Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
+        true,
     )
 }
 
 /// [`configure_video_flexfec`], the encoder with `latency_budget`
-/// (`DefaultInterceptorOptions::fec_latency_budget`).
+/// (`DefaultInterceptorOptions::fec_latency_budget`) and `probe_fill`
+/// (`DefaultInterceptorOptions::fec_probe_fill`).
 fn video_flexfec(
     registry: Registry,
     media_engine: &mut MediaEngine,
     latency_budget: Option<Duration>,
+    probe_fill: bool,
 ) -> Result<Registry> {
     let registered = media_engine.video_codecs.iter().any(|codec| {
         codec.rtp_codec.mime_type.eq_ignore_ascii_case(
@@ -2732,6 +2754,7 @@ fn video_flexfec(
     }
     let mut encoder = interceptor::FlexFecSendBuilder::new()
         .with_latency_budget(latency_budget)
+        .with_probe_fill(probe_fill)
         .build();
     let tap = encoder.wire_tap();
     Ok(registry

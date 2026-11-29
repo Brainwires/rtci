@@ -5,12 +5,16 @@ use super::header::LONG_MASK_BITS;
 use super::red;
 use crate::Interceptor;
 use crate::cc::fec_rate::FecRate;
+use crate::cc::probe::{
+    FEC_PROBE_FILLER_ANNOUNCE_INTERVAL, FEC_PROBE_MAX_REPAIR_PACKETS, FEC_PROBE_SOURCE_PACKETS,
+};
 use crate::stream_info::StreamInfo;
 use crate::wire_image::{WireImageTap, WireImages, wire_image_tap};
 use crate::{Attribute, AttributedPacket, FecSent, Packet, TaggedPacket};
 use bytes::Bytes;
 use sansio::Protocol;
 use shared::error::Error;
+use shared::marshal::MarshalSize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -99,6 +103,7 @@ pub struct UlpfecSendBuilder {
     latency_budget: Option<std::time::Duration>,
     base_layer_only: bool,
     source_rate_first: bool,
+    probe_fill: bool,
 }
 
 impl UlpfecSendBuilder {
@@ -119,7 +124,32 @@ impl UlpfecSendBuilder {
             latency_budget: Some(crate::FEC_DEFAULT_LATENCY_BUDGET),
             base_layer_only: true,
             source_rate_first: true,
+            probe_fill: true,
         }
+    }
+
+    /// Whether bandwidth probe clusters are filled with FEC (RFC 8854 section 8: "when probing
+    /// bandwidth, i.e., speculatively sending extra data to determine if additional link
+    /// capacity exists, FEC data SHOULD be used as the additional data"; the default). When a
+    /// cluster is asked for (the pacer's [`ProbeFill`](crate::ProbeFill) says how much the
+    /// media it holds leaves to fill; without a pacer, the whole cluster), the encoder sends up
+    /// to that much in FEC packets over the newest media packets that left (at most 16, within
+    /// one mask; at most one FEC packet each) of the stream that sent last, and the NACK
+    /// responder pads only what they leave unfilled. These FEC packets are not taken out of the
+    /// target the application encodes at: a cluster is sent above it.
+    ///
+    /// Where the FEC can go: on a separate FEC stream ([`Self::stream`]) always; in RED with
+    /// [`RedPlacement::OwnPacket`] as RED packets of their own that take the media stream's next
+    /// sequence numbers, so only between frames (the last packet written had the marker bit)
+    /// and when every media packet written has left (none of their FEC is still to take a
+    /// number); in RED with [`RedPlacement::WithNextMedia`] never (RFC 5109 section 14.2: "the
+    /// FEC MUST NOT be sent by itself for this stream", and a probe has no media to ride with).
+    /// Where it cannot, the cluster is padded as before. Off, the NACK responder pads every
+    /// cluster on the RTX stream, as libwebrtc does (the `Chrome` profile's
+    /// `DefaultInterceptorOptions::fec_probe_fill`).
+    pub fn with_probe_fill(mut self, probe_fill: bool) -> Self {
+        self.probe_fill = probe_fill;
+        self
     }
 
     /// The application's latency budget (RFC 8854 section 8): while the round trip measured to
@@ -300,6 +330,7 @@ impl UlpfecSendBuilder {
             .with_latency_budget(self.latency_budget)
             .with_source_rate_first(self.source_rate_first),
             base_layer_only: self.base_layer_only,
+            probe_fill: self.probe_fill,
             level_lengths,
             flush_on_marker: self.flush_on_marker,
             fec_after_frame: self.fec_after_frame,
@@ -349,6 +380,18 @@ struct ProtectedStream {
     retransmission: bool,
     /// The temporal layer of its packets.
     layers: crate::fec_layer::LayerReader,
+    /// The newest base-layer media packets that left, as protected (sequence number on the
+    /// wire, image), within one mask's reach: what the FEC of a probe cluster protects.
+    recent: VecDeque<(u16, Bytes)>,
+    /// When the newest of `recent` left.
+    recent_at: Option<Instant>,
+    /// Whether the last media packet written ended a frame (the marker bit): FEC that takes
+    /// sequence numbers of the media stream may go now.
+    between_frames: bool,
+    /// The RTP timestamp of the last media packet written, which a FEC packet in RED carries.
+    last_timestamp: u32,
+    /// When the NACK responder was last told this encoder fills the stream's probe clusters.
+    announced: Option<Instant>,
 }
 
 /// The most media packets remembered between this slot and the wire tap. The pacer between the
@@ -417,6 +460,8 @@ pub struct UlpfecSendInterceptor {
     rate: FecRate,
     /// Only base-layer frames are protected.
     base_layer_only: bool,
+    /// Probe clusters are filled with FEC ([`UlpfecSendBuilder::with_probe_fill`]).
+    probe_fill: bool,
     level_lengths: Vec<u16>,
     flush_on_marker: bool,
     /// See [`UlpfecSendBuilder::with_fec_after_frame`].
@@ -565,6 +610,8 @@ impl UlpfecSendInterceptor {
         let timestamp = rtp_packet.header.timestamp;
         let marker = rtp_packet.header.marker;
         stream.last_wire_sequence = sequence_number;
+        stream.between_frames = marker;
+        stream.last_timestamp = timestamp;
         // RFC 8854 section 8: a packet of a temporal layer above the base is not protected.
         let enhancement = self.base_layer_only && stream.layers.is_enhancement(&rtp_packet.payload);
 
@@ -730,6 +777,9 @@ impl UlpfecSendInterceptor {
         if let Some(protected) = protected
             && !arrived.enhancement
         {
+            if self.probe_fill {
+                remember_for_probes(stream, now, sequence_number, protected.clone());
+            }
             stream.block.push((sequence_number, protected));
         }
         if let Some(packetizer) = stream.packetizer.as_mut() {
@@ -852,6 +902,210 @@ impl UlpfecSendInterceptor {
     }
 }
 
+/// Remembers a base-layer media packet that left (`sequence_number`, its protected `image`) for
+/// the FEC of a probe cluster: the newest [`FEC_PROBE_SOURCE_PACKETS`] within one long mask.
+fn remember_for_probes(
+    stream: &mut ProtectedStream,
+    now: Instant,
+    sequence_number: u16,
+    image: Bytes,
+) {
+    while let Some((first, _)) = stream.recent.front() {
+        if stream.recent.len() >= FEC_PROBE_SOURCE_PACKETS
+            || usize::from(sequence_number.wrapping_sub(*first)) >= LONG_MASK_BITS
+        {
+            stream.recent.pop_front();
+        } else {
+            break;
+        }
+    }
+    stream.recent.push_back((sequence_number, image));
+    stream.recent_at = Some(now);
+}
+
+impl UlpfecSendInterceptor {
+    /// Whether the FEC of the stream `carriage` can fill a probe cluster: on a separate FEC
+    /// stream, or in RED packets of its own; not as a redundant block of the next media packet
+    /// (RFC 5109 section 14.2: "the FEC MUST NOT be sent by itself for this stream").
+    fn carriage_fills_probes(&self, carriage: Carriage) -> bool {
+        match carriage {
+            Carriage::Stream => true,
+            Carriage::Red { .. } => self.placement == RedPlacement::OwnPacket,
+        }
+    }
+
+    /// Whether some protected stream's probe clusters can be filled with this encoder's FEC.
+    fn fills_any_probe(&self) -> bool {
+        self.streams
+            .values()
+            .any(|stream| self.carriage_fills_probes(stream.carriage))
+    }
+
+    /// Marks `msg`, a media packet of a stream whose clusters this encoder fills, with
+    /// [`FecProbeFiller`](crate::cc::probe::FecProbeFiller) for the NACK responder: on the
+    /// stream's first packet, then once a second.
+    fn announce_probe_filler(&mut self, msg: &mut TaggedPacket) {
+        let Packet::Rtp(rtp_packet) = &msg.message.packet else {
+            return;
+        };
+        let ssrc = rtp_packet.header.ssrc;
+        let placement = self.placement;
+        let Some(stream) = self.streams.get_mut(&ssrc) else {
+            return;
+        };
+        let fills = match stream.carriage {
+            Carriage::Stream => true,
+            Carriage::Red { .. } => placement == RedPlacement::OwnPacket,
+        };
+        if !fills
+            || stream.announced.is_some_and(|at| {
+                msg.now.saturating_duration_since(at) < FEC_PROBE_FILLER_ANNOUNCE_INTERVAL
+            })
+        {
+            return;
+        }
+        stream.announced = Some(msg.now);
+        msg.message.add(Attribute::Custom(Arc::new(
+            crate::cc::probe::FecProbeFiller { ssrc },
+        )));
+    }
+
+    /// Fills a probe cluster with `octets` of FEC (RFC 8854 section 8): FEC packets over the
+    /// newest base-layer media packets that left of the stream that sent last, as many as the
+    /// octets ask for (at most one per media packet). Not counted in the FEC bit rate taken out
+    /// of the media target: a cluster is sent above the target.
+    ///
+    /// Returns the octets of the FEC packets made: none where the carriage cannot send FEC by
+    /// itself now (see [`UlpfecSendBuilder::with_probe_fill`]), fewer than asked for when the
+    /// packets held are few; the NACK responder pads the rest on the stream's RTX stream. A
+    /// stream without RTX has nothing the responder could pad on: the encoder makes further
+    /// FEC packets over the same packets until the cluster is filled (at most
+    /// [`FEC_PROBE_MAX_REPAIR_PACKETS`]).
+    ///
+    /// `mark`: the cluster, when no pacer sends it: the FEC packets leave as one burst, marked
+    /// [`ProbePacket`](crate::ProbePacket) here.
+    fn fill_probe(
+        &mut self,
+        now: Instant,
+        transport: shared::TransportContext,
+        octets: usize,
+        mark: Option<u32>,
+    ) -> usize {
+        if octets == 0 {
+            return 0;
+        }
+        let Some((ssrc, sources, one_level_only, rtx)) = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| {
+                self.carriage_fills_probes(stream.carriage) && !stream.recent.is_empty()
+            })
+            .max_by_key(|(_, stream)| stream.recent_at)
+            .filter(|(_, stream)| match stream.carriage {
+                Carriage::Stream => true,
+                // FEC packets that take the media stream's next sequence numbers: between
+                // frames, and with no media written still on its way (its FEC would take
+                // numbers before these).
+                Carriage::Red { .. } => {
+                    stream.between_frames
+                        && stream.in_flight.is_empty()
+                        && stream.held.is_empty()
+                        && stream.promised == 0
+                }
+            })
+            .map(|(ssrc, stream)| {
+                (
+                    *ssrc,
+                    stream.recent.iter().cloned().collect::<Vec<_>>(),
+                    stream.one_level_only,
+                    stream.retransmission,
+                )
+            })
+        else {
+            return 0;
+        };
+        // A FEC packet is about as large as the largest packet it protects, with the ULPFEC
+        // headers (at most 18 octets) and the RED header in front.
+        let fec_size = sources
+            .iter()
+            .map(|(_, image)| image.len())
+            .max()
+            .unwrap_or(0)
+            + 19;
+        let mut payloads = Vec::new();
+        let mut planned = 0usize;
+        loop {
+            let wanted = octets.saturating_sub(planned).div_ceil(fec_size.max(1));
+            let count = wanted
+                .clamp(1, sources.len())
+                .min(FEC_PROBE_MAX_REPAIR_PACKETS - payloads.len());
+            let round = self.encode_block(&sources, one_level_only, count);
+            if round.is_empty() {
+                break;
+            }
+            planned += round.len() * fec_size;
+            payloads.extend(round);
+            // With an RTX stream the responder pads the rest; without, the encoder goes on.
+            if rtx || planned >= octets || payloads.len() >= FEC_PROBE_MAX_REPAIR_PACKETS {
+                break;
+            }
+        }
+        let Some(stream) = self.streams.get_mut(&ssrc) else {
+            return 0;
+        };
+        let mut filled = 0;
+        for fec in payloads {
+            let fec_bytes = fec.len();
+            let packet = match stream.carriage {
+                Carriage::Stream => {
+                    let (Some(packetizer), Ok(parsed)) = (
+                        stream.packetizer.as_mut(),
+                        super::header::UlpfecPacket::parse(&fec),
+                    ) else {
+                        continue;
+                    };
+                    packetizer.packetize(&parsed, now)
+                }
+                Carriage::Red {
+                    red_payload_type,
+                    fec_payload_type,
+                } => {
+                    let Ok(payload) = red::write(&[], fec_payload_type, &fec) else {
+                        continue;
+                    };
+                    let offset = self.sequence_offsets.entry(ssrc).or_insert(0);
+                    *offset = offset.wrapping_add(1);
+                    stream.last_wire_sequence = stream.last_wire_sequence.wrapping_add(1);
+                    rtp::Packet {
+                        header: rtp::header::Header {
+                            version: 2,
+                            marker: false,
+                            payload_type: red_payload_type,
+                            sequence_number: stream.last_wire_sequence,
+                            timestamp: stream.last_timestamp,
+                            ssrc,
+                            ..Default::default()
+                        },
+                        payload,
+                    }
+                }
+            };
+            filled += packet.marshal_size();
+            let mut message =
+                AttributedPacket::new(Packet::Rtp(packet)).with(FecSent::one(ssrc, fec_bytes));
+            if let Some(cluster) = mark {
+                message.add(Attribute::Custom(Arc::new(crate::ProbePacket { cluster })));
+            }
+            self.write_queue.push_back(TaggedPacket {
+                now,
+                transport,
+                message,
+            });
+        }
+        filled
+    }
+}
+
 /// The carriage of `info`'s stream given the builder's (`builder`): see
 /// [`UlpfecSendInterceptor::negotiated_carriage`]. The receive side reads a stream the same way,
 /// so the payload types the section negotiated are the ones it looks for.
@@ -923,6 +1177,31 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
         let streams = &self.streams;
         self.rate
             .on_read(&mut msg, |ssrc| streams.contains_key(&ssrc));
+        // A probe cluster (RFC 8854 section 8): what its media leaves to fill (the pacer's
+        // `ProbeFill`; without a pacer, the whole cluster) is filled with FEC where this
+        // stream's carriage lets FEC go alone, and what it cannot fill the NACK responder pads.
+        if self.probe_fill
+            && self.fills_any_probe()
+            && let Some(request) = msg.message.custom::<crate::ProbeRequest>().copied()
+        {
+            let paced = msg
+                .message
+                .custom::<crate::ProbeFill>()
+                .filter(|fill| fill.cluster == request.cluster)
+                .map(|fill| fill.octets.min(request.octets));
+            let fill = paced.unwrap_or(request.octets);
+            let mark = paced.is_none().then_some(request.cluster);
+            self.protect_wire_images();
+            let filled = self.fill_probe(msg.now, msg.transport, fill, mark);
+            // After the FEC packets, wire-ward: the NACK responder pads what they left.
+            self.write_queue.push_back(
+                crate::cc::probe::FecProbeFilled {
+                    cluster: request.cluster,
+                    octets: filled,
+                }
+                .into_packet(msg.now, msg.transport),
+            );
+        }
         self.read_queue.push_back(msg);
         Ok(())
     }
@@ -935,6 +1214,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
         // The source's rate, which stronger FEC waits on (RFC 8627 section 8).
         let streams = &self.streams;
         self.rate.on_write(&msg, |ssrc| streams.contains_key(&ssrc));
+        // The NACK responder learns that this encoder fills the stream's probe clusters.
+        if self.probe_fill {
+            self.announce_probe_filler(&mut msg);
+        }
         // FEC for what has left goes ahead of what is passing now.
         self.protect_wire_images();
         let Packet::Rtp(rtp_packet) = &mut msg.message.packet else {
@@ -998,9 +1281,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for UlpfecSendInterceptor {
         };
         // RFC 8854 section 8: a packet of a temporal layer above the base is not protected.
         if !(self.base_layer_only && stream.layers.is_enhancement(&rtp_packet.payload)) {
+            if self.probe_fill {
+                remember_for_probes(stream, now, sequence_number, image.clone());
+            }
             stream.block.push((sequence_number, image));
         }
         stream.last_wire_sequence = sequence_number;
+        stream.between_frames = marker;
+        stream.last_timestamp = timestamp;
         if let Some(packetizer) = stream.packetizer.as_mut() {
             packetizer.on_media(timestamp, now);
         }
@@ -1206,6 +1494,11 @@ impl Interceptor for UlpfecSendInterceptor {
                 },
                 retransmission: crate::nack::stream_supports_rtx_repair(info),
                 layers: crate::fec_layer::LayerReader::for_mime_type(&info.mime_type),
+                recent: VecDeque::new(),
+                recent_at: None,
+                between_frames: true,
+                last_timestamp: 0,
+                announced: None,
             },
         );
         if let Some(images) = &self.wire {

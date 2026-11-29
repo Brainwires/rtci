@@ -1220,6 +1220,18 @@ governed_behaviours! {
         read: |s: &SettingEngine| s.audio_redundancy_on_loss,
     },
     {
+        id: "fec.probe-fill",
+        setting: "DefaultInterceptorOptions::fec_probe_fill",
+        clause: "RFC 8854 8",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc modules/pacing/pacing_controller.cc @ a222406d: a probe cluster that the queued media does not fill gets PaddingToAdd(recommended_probe_size, ...) from packet_sender_->GeneratePadding (lines 492-496); modules/rtp_rtcp/source/rtp_sender.cc::RTPSender::GeneratePadding (lines 415-458) makes it of RTX payload padding, old media packets resent on the RTX stream (AppendPayloadPadding, lines 460-487), then padding-only packets: never FEC. Performance: same as Rfc (a cluster carries the same octets)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.fec_probe_fill = v,
+        read: |o: &DefaultInterceptorOptions| o.fec_probe_fill,
+    },
+    {
         id: "fec.video-flexfec",
         setting: "DefaultInterceptorOptions::video_flexfec",
         clause: "RFC 8854 5.2 (SHOULD), RFC 8627 1.1.7",
