@@ -241,9 +241,7 @@ impl FeedbackCadence {
             return Some(PER_FRAME_MAX_INTERVAL);
         }
         let seconds = self.packet_octets() * 8.0 / share;
-        Some(Duration::from_secs_f64(
-            seconds.min(PER_FRAME_MAX_INTERVAL.as_secs_f64()),
-        ))
+        Some(Duration::from_secs_f64(seconds))
     }
 
     /// Something written towards the wire: what the session is told about its bandwidth and
