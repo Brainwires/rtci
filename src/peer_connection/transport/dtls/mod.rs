@@ -878,6 +878,8 @@ impl DtlsTransport {
         replaced_established: bool,
         keep_until: Option<std::time::Instant>,
     ) {
+        // MUTATION (dtls-39): nothing is kept.
+        let keep_until: Option<std::time::Instant> = keep_until.and(None);
         self.previous_association = match (replaced, keep_until) {
             (Some(endpoint), Some(until)) if replaced_established => PreviousAssociation::Open {
                 endpoint: Box::new(endpoint),
