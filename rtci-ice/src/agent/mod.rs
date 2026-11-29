@@ -1714,7 +1714,8 @@ impl Agent {
             && self
                 .find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
                 .is_none();
-        self.read_datagram(msg, mdns_socket.then_some(destination))
+        let _ = (mdns_socket, destination);
+        self.read_datagram(msg, None)
     }
 
     /// Sets the subnets of the link the mDNS socket is on, as (address, prefix length) pairs
