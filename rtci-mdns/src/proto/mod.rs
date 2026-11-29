@@ -693,6 +693,18 @@ impl Mdns {
         self.config.destination_reported = reported;
     }
 
+    /// Sets, from now on, the subnets of the link the mDNS socket is on, as (address, prefix
+    /// length) pairs: what [`MdnsConfig::with_on_link_subnets`] sets at the start, for a
+    /// driver that learns its interfaces' prefixes later or sees them change. RFC 6762
+    /// section 5.5 checks "that the source address in the query packet matches the local
+    /// subnet for that link (or, in the case of IPv6, the source address has an on-link
+    /// prefix)", and section 11 holds unicast answers to the same test: only the driver,
+    /// which enumerates the interfaces, knows those prefixes. An empty list goes back to the
+    /// scope of the source address.
+    pub fn set_on_link_subnets(&mut self, subnets: Vec<(IpAddr, u8)>) {
+        self.config.on_link_subnets = subnets;
+    }
+
     /// Whether `ip` may be on the local link (RFC 6762 section 11): in one of the configured
     /// subnets, or, with none configured, by the scope of the address.
     fn is_on_link(&self, ip: IpAddr) -> bool {

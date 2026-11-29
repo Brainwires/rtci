@@ -1694,6 +1694,43 @@ impl Agent {
         }
     }
 
+    /// Feeds a datagram received on the host's mDNS socket (local port 5353) together with
+    /// the destination address of its IP header, as the driver read it (`IP_PKTINFO`,
+    /// `IPV6_PKTINFO`, `IP_RECVDSTADDR`): `224.0.0.251` or `ff02::fb` for one that arrived on
+    /// the group, the host's own address for one sent to it by unicast. Otherwise as
+    /// `handle_read`, and a datagram that is not the mDNS socket's (its local address is a
+    /// local candidate's, or not on port 5353) is read as `handle_read` reads it.
+    ///
+    /// With the destination known, the mDNS connection applies the RFC 6762 rules that turn
+    /// on it, whatever [`AgentConfig::multicast_dns_destination_reported`] says: a query
+    /// received by direct unicast is answered as a "QU" question, and only when its source is
+    /// on the link (section 5.5); a unicast response is taken only for a recent question that
+    /// asked for one (section 6); a response that arrived on the group is on the link whatever
+    /// its source (section 11). The link is the one
+    /// [`set_multicast_dns_on_link_subnets`](Self::set_multicast_dns_on_link_subnets) gives,
+    /// else the scope of the source address.
+    pub fn handle_mdns_datagram(&mut self, msg: TaggedBytesMut, destination: IpAddr) -> Result<()> {
+        let mdns_socket = msg.transport.local_addr.port() == mdns::MDNS_PORT
+            && self
+                .find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
+                .is_none();
+        self.read_datagram(msg, mdns_socket.then_some(destination))
+    }
+
+    /// Sets the subnets of the link the mDNS socket is on, as (address, prefix length) pairs
+    /// (the driver enumerates the interfaces; the agent cannot know their prefixes). RFC 6762
+    /// section 5.5: a responder checks "that the source address in the query packet matches
+    /// the local subnet for that link (or, in the case of IPv6, the source address has an
+    /// on-link prefix) and silently ignore[s] the packet if not"; section 11 holds the senders
+    /// of answers to the same test. Empty (the default): the scope of the source address
+    /// decides (private, shared, link-local and loopback IPv4; link-local, unique-local and
+    /// loopback IPv6).
+    pub fn set_multicast_dns_on_link_subnets(&mut self, subnets: Vec<(IpAddr, u8)>) {
+        if let Some(mdns_conn) = self.mdns.as_mut() {
+            mdns_conn.set_on_link_subnets(subnets);
+        }
+    }
+
     /// Whether the agent withheld the host candidates of `ip` because their mDNS name could
     /// not be registered ([`AgentConfig::multicast_dns_fail_closed`]). The application may
     /// still gather server-reflexive and relayed candidates from that address: they do not

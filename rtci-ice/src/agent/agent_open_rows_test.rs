@@ -1466,6 +1466,90 @@ fn test_legacy_unicast_query_is_answered_by_unicast() {
     assert_ne!(replies[0].message[2] & 0x80, 0, "a response");
 }
 
+/// An agent in `QueryAndGather` with one host candidate, past its name's probes and
+/// announcements, the time it got there, and a QM query for its name.
+fn announced_agent(now: Instant) -> (Agent, Instant, Vec<u8>) {
+    let cfg = AgentConfig {
+        multicast_dns_mode: MulticastDnsMode::QueryAndGather,
+        ..AgentConfig::default()
+    };
+    let mut a = Agent::new(now, Arc::new(cfg), provider()).unwrap();
+    a.add_local_candidate(host(addr(LOCAL))).unwrap();
+    let name = a.get_local_candidates()[0].address().to_owned();
+    assert!(name.ends_with(".local"));
+    let mut at = now;
+    while at < now + Duration::from_secs(5) {
+        a.handle_timeout(at).unwrap();
+        while a.poll_write().is_some() {}
+        at = a
+            .poll_timeout()
+            .map_or(at + Duration::from_secs(1), |t| t.max(at + MS));
+    }
+    // One QM question (class IN, no unicast-response bit), ID 0.
+    let mut query = vec![0, 0, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        query.push(u8::try_from(label.len()).unwrap());
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    (a, at, query)
+}
+
+/// RFC 6762 Section 5.5: "When a Multicast DNS responder receives a query via direct unicast,
+/// it SHOULD respond as it would for "QU" questions", and responders "SHOULD check that the
+/// source address in the query packet matches the local subnet for that link [...] and
+/// silently ignore the packet if not". The driver gives the destination of the datagram's IP
+/// header with it (`handle_mdns_datagram`) and the link's subnets
+/// (`set_multicast_dns_on_link_subnets`); the agent's default configuration applies both.
+#[test]
+fn test_mdns_query_given_with_a_unicast_destination_is_answered_by_unicast_from_the_link_only() {
+    let now = Instant::now();
+    let datagram = |at: Instant, from: &str, query: &[u8]| TaggedBytesMut {
+        now: at,
+        transport: path("0.0.0.0:5353", from, TransportProtocol::UDP),
+        message: BytesMut::from(query),
+    };
+    let own: IpAddr = "192.168.0.2".parse().unwrap();
+
+    // Sent to the host by unicast: answered by unicast, to the asker.
+    let (mut a, at, query) = announced_agent(now);
+    a.handle_mdns_datagram(datagram(at, "192.168.0.50:5353", &query), own)
+        .unwrap();
+    let replies: Vec<TaggedBytesMut> = std::iter::from_fn(|| a.poll_write()).collect();
+    assert_eq!(replies.len(), 1, "one answer");
+    assert_eq!(replies[0].transport.peer_addr, addr("192.168.0.50:5353"));
+    assert_ne!(replies[0].message[2] & 0x80, 0, "a response");
+
+    // The same query read without its destination (`handle_read`, the default
+    // configuration) is taken to have arrived on the group, and answered there.
+    let (mut a, at, query) = announced_agent(now);
+    a.handle_read(datagram(at, "192.168.0.50:5353", &query))
+        .unwrap();
+    let replies: Vec<TaggedBytesMut> = std::iter::from_fn(|| a.poll_write()).collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].transport.peer_addr, addr(MDNS_GROUP));
+
+    // From off the link the driver gave: ignored.
+    let (mut a, at, query) = announced_agent(now);
+    a.set_multicast_dns_on_link_subnets(vec![("192.168.0.0".parse().unwrap(), 24)]);
+    a.handle_mdns_datagram(datagram(at, "10.9.9.9:5353", &query), own)
+        .unwrap();
+    a.handle_timeout(at + Duration::from_secs(1)).unwrap();
+    assert!(
+        a.poll_write().is_none(),
+        "a unicast query from off the link is ignored"
+    );
+    // And from on it, answered.
+    a.handle_mdns_datagram(
+        datagram(at + Duration::from_secs(2), "192.168.0.50:5353", &query),
+        own,
+    )
+    .unwrap();
+    let replies: Vec<TaggedBytesMut> = std::iter::from_fn(|| a.poll_write()).collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].transport.peer_addr, addr("192.168.0.50:5353"));
+}
+
 /// RFC 6762 Section 9: a host that finds its name in use by another "MUST [...] choose a new
 /// name". The agent's probe for the name it was configured with meets a defender: the
 /// candidate gets a new `<uuid>.local` name, which the responder answers for, and is reported
