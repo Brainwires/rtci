@@ -4562,7 +4562,10 @@ impl Association {
 
     fn handle_shutdown_ack(&mut self, _: &ChunkShutdownAck) -> Result<Vec<Packet>> {
         let state = self.state();
-        if state == AssociationState::ShutdownSent || state == AssociationState::ShutdownAckSent {
+        if state == AssociationState::ShutdownSent
+            || state == AssociationState::ShutdownAckSent
+            || state == AssociationState::Established
+        {
             self.timers.stop(Timer::T2Shutdown);
             self.will_send_shutdown_complete = true;
             // RFC 9260 9.2: the SHUTDOWN ACK ends the association here ("send a SHUTDOWN
