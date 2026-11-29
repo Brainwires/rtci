@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **rtci-dtls refuses DTLS 1.2 handshake messages out of order, and malformed ones**
+  (`conf/dtls-38-handshake-order-and-malformed`; RFC 5246 7.4: "Sending handshake messages in
+  an unexpected order results in a fatal error"; 7.2.2 decode_error; audit rows RFC5246-7.4-2,
+  -7.4.9-3, -7.2.2-9, RFC6347-4.1.2.7-1). Four changes, each with its tests:
+  - A message sent early, sent twice, or in the place of one left out (ClientKeyExchange before
+    Certificate, CertificateVerify before ClientKeyExchange, a second Certificate,
+    ServerKeyExchange, CertificateRequest, ClientKeyExchange or CertificateVerify, a ServerHello
+    after the server's flight) is a fatal unexpected_message. Before, the flight cache could not
+    tell it from a flight still arriving and waited until the handshake deadline, silently.
+  - The server's Certificate is required on a non-PSK suite (RFC 5246 7.4.2), the client's when
+    the server asked for one, and an unrequested client Certificate is refused (7.4.6); each
+    with unexpected_message. A server flight without a Certificate used to fail later with
+    decrypt_error.
+  - Every handshake message is parsed to the exact length its header gives: trailing bytes,
+    empty vectors the format forbids, odd-length signature algorithm lists and inconsistent
+    length fields are refused (a CertificateRequest's `certificate_authorities`, never read
+    before, is now checked). In the clear such a message is dropped and the genuine one under
+    the same sequence number is still taken (RFC 6347 4.1.2.7); one with trailing bytes used to
+    be taken in its place.
+  - A Finished whose verify_data is not 12 bytes is a decode_error (it was refused with
+    decrypt_error).
+
+  A conforming peer sees no change. New variant `Error::ErrHandshakeMessageOutOfOrder` of the
+  non-exhaustive error enum.
 - **rtci-video's `VideoSender` encodes at most at the size the peer's `a=imageattr` permits**
   (`conf/media-27-cvo-receive-and-imageattr`; RFC 7742 section 6: "Senders SHOULD interpret and
   honor this attribute by limiting the encoded resolution to the indicated maximum size"; RFC
@@ -521,6 +545,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **DTLS 1.2 handshake order and authentication tests, and a malformed-message table**
+  (`conf/dtls-38-handshake-order-and-malformed`, test audit packages 1 and 8): a man in the
+  middle that rewrites whole handshake messages (`rtci-dtls/src/conn/handshake_order_test.rs`)
+  drives 30 cases through the production connection: order, repeats and omissions in both
+  flights, the 19 DTLS-SRTP authentication checks of Bach et al. (USENIX Security 2026) where
+  they apply to rtci, and the DTLS state-machine bug patterns of Fiterău-Broştean et al. (NDSS
+  2023). `rtci-dtls/src/handshake/malformed_message_test.rs` holds 65 malformed-message cases
+  over every DTLS 1.2 handshake type; the connection-level cases drop a malformed copy of every
+  message of both flights in the clear and refuse a protected Finished of the wrong length.
 - **Five SHOULD rows closed by tests of behaviour that already existed**
   (`conf/media-26-should-tests`; no code change, no default change):
   - AV1RTP-10-2 and RFC8852-5-1: between two peers built with the defaults the Dependency

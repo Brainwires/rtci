@@ -7,7 +7,7 @@
 //!
 //! What the connection does with a message that does not parse (RFC 6347 4.1.2.7: dropped in
 //! the clear; decode_error when protected) is tested in `conn/handshake_order_test.rs`. Case
-//! ideas from TLS-Anvil `lengthfield/*` and BoGo `TrailingMessageData-*` (behaviours only).
+//! ideas from the TLS-Anvil `lengthfield` tests and BoGo `TrailingMessageData-*` (behaviours only).
 
 use super::*;
 
