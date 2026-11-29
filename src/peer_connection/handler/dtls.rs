@@ -234,17 +234,18 @@ impl<'a> DtlsHandler<'a> {
     /// the current association's does (to SCTP, whose association the replacement does not
     /// affect, RFC 8841 section 10.5). Refused once that association is closed, or past its
     /// bound. What goes wrong in it is not the current association's concern: it is closed
-    /// and dropped, nothing more.
-    fn read_previous_association(&mut self, now: Instant, datagram: bytes::BytesMut) {
+    /// and dropped, nothing more. Returns whether the replaced association took anything from
+    /// the datagram (data, its close, any record it authenticated that gave an event).
+    fn read_previous_association(&mut self, now: Instant, datagram: bytes::BytesMut) -> bool {
         let PreviousAssociation::Open { endpoint, until } =
             &mut self.ctx.dtls_transport.previous_association
         else {
             debug!("drop a datagram of the closed previous dtls association");
-            return;
+            return false;
         };
         if now >= *until {
             self.close_previous_association(now);
-            return;
+            return false;
         }
         let remote = TransportContext::default().peer_addr;
         let events = match endpoint.read(now, remote, None, datagram) {
@@ -255,6 +256,7 @@ impl<'a> DtlsHandler<'a> {
             }
         };
         let mut ended = endpoint.is_connection_failed(&remote);
+        let took = !events.is_empty();
         for event in events {
             match event {
                 EndpointEvent::ApplicationData(message) => {
@@ -283,6 +285,7 @@ impl<'a> DtlsHandler<'a> {
             debug!("the previous dtls association ended");
             self.ctx.dtls_transport.previous_association = PreviousAssociation::Closed;
         }
+        took
     }
 
     /// The replaced association's timer and bound: past [`PREVIOUS_ASSOCIATION_MAX`] it is
@@ -549,7 +552,21 @@ impl<'a>
                     self.ctx.dtls_transport.previous_association,
                     PreviousAssociation::None
                 ) {
-                    self.read_previous_association(msg.now, datagram);
+                    let _ = self.read_previous_association(msg.now, datagram);
+                    return Ok(());
+                }
+                TaggedRTCMessageInternal {
+                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(datagram)),
+                    ..msg
+                }
+            }
+            // On a 5-tuple both associations may use: the replaced association first, while it
+            // is kept; what it takes nothing from is the current association's (a record
+            // authenticates under one association's keys only).
+            RTCMessageInternal::Dtls(DTLSMessage::PreviousPath(datagram)) => {
+                if self.ctx.dtls_transport.previous_association.is_open()
+                    && self.read_previous_association(msg.now, datagram.clone())
+                {
                     return Ok(());
                 }
                 TaggedRTCMessageInternal {

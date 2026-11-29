@@ -496,7 +496,9 @@ The association a new one replaces while the new one's handshake runs (RFC 8842 
 through the same `Drop` these tests measure, so they cover it. What this adds is a bound on
 how long its keys live: until the new handshake completes, the transport fails or closes, the
 peer closes it, or at the latest `PREVIOUS_ASSOCIATION_MAX` (30 seconds) after it was replaced;
-at most one is kept (`previous_association_test.rs`).
+at most one is kept (`previous_association_test.rs`). Telling its records from the new
+association's on a shared 5-tuple tries a protected record with it first: a failed attempt
+leaves no key behind (it is the record layer's ordinary authentication failure).
 
 ## Serialized state
 

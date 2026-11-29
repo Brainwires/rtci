@@ -35,25 +35,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **While a new DTLS association forms, the old one's records are still read**
   (`conf/dtls-39-old-and-new-association`; RFC 8842 section 5.5: "each endpoint needs to be
   prepared to receive data on both the new and old DTLS associations as long as both are
-  alive"; section 5.1: "The only way to demultiplex packets ... is on the basis of the
-  5-tuple"; audit row RFC8842-5.5-3, re-levelled `SHOULD` -> `proc` (the text is a NOTE without
-  an RFC 2119 keyword), still `partial`). A new association replaced the DTLS endpoint at once,
-  so what the peer still sent on the old one (data channel messages from an offerer that had
-  not had the answer yet, retransmissions on the old path) was dropped as undecryptable. Now,
-  when the new association comes with an ICE restart on new local addresses (the default), the
-  replaced association's endpoint is kept if it was established: a DTLS datagram that arrives
-  on one of its local UDP addresses is read with it and its data goes to the SCTP association
-  (which the replacement does not affect, RFC 8841 section 10.5). It is closed, with a
-  `close_notify` on its own path, and dropped with its keys when the new handshake completes,
-  the transport fails or closes, the peer closes it, or at the latest 30 seconds after the
-  replacement; at most one is kept, and records on its addresses are refused afterwards.
-  **Behaviour change** (DTLS on the wire during a renegotiation that sets up a new
+  alive"; section 5.1 on telling them apart; audit row RFC8842-5.5-3 `partial` -> `tested`,
+  re-levelled `SHOULD` -> `proc` (the text is a NOTE without an RFC 2119 keyword), and
+  RFC8842-4-6 `MAY` -> `proc` for the same reason). A new association replaced the DTLS
+  endpoint at once, so what the peer still sent on the old one (data channel messages from an
+  offerer that had not had the answer yet, retransmissions on the old path) was dropped as
+  undecryptable. Now the replaced association's endpoint is kept, if it was established, and
+  reads its records: on this side's previous local UDP addresses (the default, a new 3-tuple);
+  on its ICE-TCP connection, by order (everything before the new association's first record);
+  on a UDP 5-tuple both associations use (`with_dtls_new_association_on_previous_addresses(true)`
+  on both sides, `with_dtls_new_association_without_ice_restart(true)`), by the records: a
+  record in the clear begins the new handshake, a protected one is tried with the old
+  association first and goes to the new one when the old one takes nothing from it. Its data
+  goes to the SCTP association (which the replacement does not affect, RFC 8841 section 10.5).
+  It is closed, with a `close_notify` on its own path (on a TCP connection only before this
+  side sent the new association's first record there), and dropped with its keys when the new
+  handshake completes, the transport fails or closes, the peer closes it, or at the latest 30
+  seconds after the replacement; at most one is kept, and records for it are refused
+  afterwards. **Behaviour change** (DTLS on the wire during a renegotiation that sets up a new
   association): the old association's records are delivered instead of dropped, and its
-  `close_notify` is sent. Not covered: an old association over an ICE-TCP pair,
-  `with_dtls_new_association_on_previous_addresses(true)` and
-  `with_dtls_new_association_without_ice_restart(true)` (nothing is kept, as before). No API
-  change. Tests: `tests/dtls_old_and_new_association.rs`,
-  `src/peer_connection/handler/dtls/previous_association_test.rs`.
+  `close_notify` is sent. No API change. Tests: `tests/dtls_old_and_new_association.rs`,
+  `src/peer_connection/handler/dtls/previous_association_test.rs`,
+  `src/peer_connection/handler/previous_association_path.rs`, env
+  `tests/testenv_dtls.rs::renewing_the_association_delivers_what_is_sent_on_the_old_one_meanwhile`.
 - **Stronger FEC waits until the source rate has been reduced**
   (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
   FEC protection MAY be applied only after the source rate has been reduced"; audit row

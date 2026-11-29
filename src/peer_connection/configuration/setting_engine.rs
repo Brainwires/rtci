@@ -2376,7 +2376,10 @@ impl SettingEngineBuilder {
     /// it. RFC 8842 section 6 asks the same over ICE ("at least one of the endpoints MUST
     /// allocate a completely new set of ICE candidates"). With `true` such a description
     /// establishes a new association on the ICE session it has (RFC 8842 section 3.1 alone),
-    /// for a peer that replaces its DTLS identity on the same ICE session.
+    /// for a peer that replaces its DTLS identity on the same ICE session. The previous
+    /// association is kept while the new one forms (RFC 8842 section 5.5): on the 5-tuple both
+    /// use, a record in the clear begins the new handshake and a protected record is read by
+    /// the association whose keys authenticate it.
     ///
     /// # Examples
     ///
@@ -2422,9 +2425,10 @@ impl SettingEngineBuilder {
     /// `true` keeps the candidates (unless
     /// `with_discard_local_candidates_during_ice_restart` is set) and accepts the previous
     /// addresses, for an application with one fixed socket whose peer allocates the new
-    /// 3-tuple; the previous association is then not kept (the two cannot be told apart by
-    /// this side's address), and its packets that arrive late reach the new one, which drops
-    /// them as records it cannot decrypt.
+    /// 3-tuple. The previous association is kept all the same while the new one forms: on its
+    /// own 5-tuple, a record in the clear begins the new handshake and a protected record is
+    /// read by the association whose keys authenticate it (on an ICE-TCP connection, the order
+    /// decides: RFC 8842 section 5.1).
     ///
     /// A new association without an ICE restart
     /// ([`with_dtls_new_association_without_ice_restart`](Self::with_dtls_new_association_without_ice_restart))

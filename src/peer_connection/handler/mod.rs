@@ -5,6 +5,7 @@ pub(crate) mod dtls;
 pub(crate) mod endpoint;
 pub(crate) mod ice;
 pub(crate) mod interceptor;
+pub(crate) mod previous_association_path;
 pub(crate) mod sctp;
 pub(crate) mod sdes_send_policy;
 pub(crate) mod srtp;

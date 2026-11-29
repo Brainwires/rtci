@@ -45,6 +45,10 @@ pub(crate) enum DTLSMessage {
     /// demultiplex packets ... is on the basis of the 5-tuple"); written: the replaced
     /// association's `close_notify`, sent on its path. Only the ICE and DTLS handlers see it.
     PreviousAssociation(BytesMut),
+    /// A protected DTLS datagram that arrived on a UDP 5-tuple both the replaced association
+    /// and the new one may use (`handler::previous_association_path`): read by the replaced
+    /// association if it takes it, else by the current one. Read only.
+    PreviousPath(BytesMut),
     Sctp(DataChannelMessage),
     DataChannel(ApplicationMessage),
 }
@@ -75,7 +79,9 @@ impl RTCMessageInternal {
             RTCMessageInternal::Raw(bytes) => bytes.len(),
             RTCMessageInternal::Stun(STUNMessage::Raw(bytes)) => bytes.len(),
             RTCMessageInternal::Dtls(msg) => match msg {
-                DTLSMessage::Raw(bytes) | DTLSMessage::PreviousAssociation(bytes) => bytes.len(),
+                DTLSMessage::Raw(bytes)
+                | DTLSMessage::PreviousAssociation(bytes)
+                | DTLSMessage::PreviousPath(bytes) => bytes.len(),
                 DTLSMessage::Sctp(dcm) => dcm.payload.len(),
                 DTLSMessage::DataChannel(app_msg) => match &app_msg.data_channel_event {
                     DataChannelEvent::Announced

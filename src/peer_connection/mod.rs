@@ -304,6 +304,7 @@ use crate::peer_connection::configuration::{
 use crate::peer_connection::handler::PipelineContext;
 use crate::peer_connection::handler::dtls::DtlsHandlerContext;
 use crate::peer_connection::handler::ice::IceHandlerContext;
+use crate::peer_connection::handler::previous_association_path::PreviousAssociationPath;
 use crate::peer_connection::handler::sctp::SctpHandlerContext;
 use crate::peer_connection::handler::transport_set::TransportId;
 use crate::peer_connection::sdp::MediaDescriptionExt;
@@ -2383,17 +2384,16 @@ impl RTCPeerConnection {
                 // restart.
                 //
                 // RFC 8842 section 5.5: "each endpoint needs to be prepared to receive data on
-                // both the new and old DTLS associations as long as both are alive". The old one
-                // is kept beside the new one when the records of each can be told apart (section
-                // 5.1: "on the basis of the 5-tuple"): the new association comes with an ICE
-                // restart and its local candidates are on new addresses (the previous ones are
-                // refused, `restart_needs_new_local_addresses`), so whatever arrives on the old
-                // association's local addresses is the old association's.
-                let keep_previous_until = (ice_restart
-                    && !self
-                        .setting_engine
-                        .dtls_new_association_on_previous_addresses)
-                    .then(|| now + PREVIOUS_ASSOCIATION_MAX);
+                // both the new and old DTLS associations as long as both are alive". The old one,
+                // if established, is kept beside the new one for at most
+                // `PREVIOUS_ASSOCIATION_MAX`; the ICE handler tells their records apart (section
+                // 5.1) by this side's refused addresses (the default: a new 3-tuple), by order on
+                // the old one's TCP connection, or by the records themselves on a UDP 5-tuple both
+                // may use (the opt-outs), from the path the old one ran on.
+                let keep_previous_until = Some(now + PREVIOUS_ASSOCIATION_MAX);
+                let replaced_path = self.ice_transport().agent.media_path();
+                let replaced_established =
+                    self.dtls_transport().state() == RTCDtlsTransportState::Connected;
                 let association = self.dtls_transport_mut().update_remote(
                     local_ice_role,
                     remote_dtls_parameters.clone(),
@@ -2406,6 +2406,21 @@ impl RTCPeerConnection {
                     },
                 )?;
                 if association == DtlsAssociationUpdate::New {
+                    // The path of the association just kept; none when nothing is kept. A
+                    // replaced association that was not established leaves the kept one, and
+                    // its path, as they were.
+                    let kept = self.dtls_transport().previous_association.is_open();
+                    let ice = &mut self
+                        .pipeline_context
+                        .transports
+                        .active_mut()
+                        .ice_handler_context;
+                    if !kept {
+                        ice.previous_association_path = None;
+                    } else if replaced_established {
+                        ice.previous_association_path =
+                            replaced_path.map(PreviousAssociationPath::new);
+                    }
                     // The peer may complete the new handshake first and protect with its keys
                     // before this side has them: such packets are held, not dropped
                     // (`SrtpHandler::read_protected`, RFC 5764 section 4.3).
@@ -2429,6 +2444,14 @@ impl RTCPeerConnection {
                             .connect_requested = Some(now);
                     }
                     self.update_connection_state(false);
+                } else if ice_restart && !self.dtls_transport().previous_association.is_open() {
+                    // An ICE restart that keeps the association: the path of an association
+                    // replaced before, closed by now, says nothing about the paths to come.
+                    self.pipeline_context
+                        .transports
+                        .active_mut()
+                        .ice_handler_context
+                        .previous_association_path = None;
                 }
             }
 

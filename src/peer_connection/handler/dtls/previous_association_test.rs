@@ -10,6 +10,9 @@
 //! peer is an endpoint of its own (the peer's new association is a new endpoint too).
 
 use super::*;
+use crate::peer_connection::handler::previous_association_path::{
+    PreviousAssociationPath, PreviousPathRoute,
+};
 use crate::peer_connection::transport::dtls::fingerprint::RTCDtlsFingerprint;
 use crate::peer_connection::transport::dtls::parameters::RTCDtlsParameters;
 use crate::peer_connection::transport::dtls::{
@@ -425,6 +428,220 @@ fn the_replaced_association_is_kept_no_longer_than_its_bound() -> Result<()> {
         side.delivered,
         [b"inside the bound".to_vec()],
         "refused past the bound"
+    );
+    Ok(())
+}
+
+/// The replaced association's path as the ICE handler holds it, and its protocol.
+struct OnPath {
+    path: PreviousAssociationPath,
+    protocol: shared::TransportProtocol,
+}
+
+impl OnPath {
+    fn new(protocol: shared::TransportProtocol) -> Self {
+        Self {
+            path: PreviousAssociationPath::new(ice::agent::MediaPath {
+                local_addr: "10.0.0.1:5000".parse().unwrap(),
+                peer_addr: "10.0.0.2:5000".parse().unwrap(),
+                transport_protocol: protocol,
+            }),
+            protocol,
+        }
+    }
+
+    /// What the ICE handler hands the DTLS handler for a datagram that arrived on this path
+    /// (`IceHandler::read`, `PreviousAssociationPath::route_read`).
+    fn routed(&mut self, datagram: BytesMut) -> DTLSMessage {
+        let on_path = TransportContext {
+            local_addr: "10.0.0.1:5000".parse().unwrap(),
+            peer_addr: "10.0.0.2:5000".parse().unwrap(),
+            transport_protocol: self.protocol,
+            ecn: None,
+        };
+        match self.path.route_read(&on_path, &datagram) {
+            Some(PreviousPathRoute::Previous) => DTLSMessage::PreviousAssociation(datagram),
+            Some(PreviousPathRoute::Either) => DTLSMessage::PreviousPath(datagram),
+            Some(PreviousPathRoute::Current) => DTLSMessage::Raw(datagram),
+            None => panic!("the datagram is on the path"),
+        }
+    }
+}
+
+impl Side {
+    /// Hands the handler what `peer` sent on the replaced association's path, routed as the
+    /// ICE handler routes it; what the handler sends on the current association goes to
+    /// `current_peer`. Returns whether the handler sent anything on it.
+    fn read_on_path(
+        &mut self,
+        now: Instant,
+        peer: &mut Endpoint,
+        path: &mut OnPath,
+        current_peer: Option<&mut Endpoint>,
+    ) -> bool {
+        let mut read = false;
+        while let Some(transmit) = peer.poll_transmit() {
+            read = true;
+            let message = path.routed(transmit.message);
+            let _ = self.handler().handle_read(TaggedRTCMessageInternal {
+                now,
+                transport: TransportContext::default(),
+                message: RTCMessageInternal::Dtls(message),
+            });
+        }
+        self.take(now, current_peer) || read
+    }
+
+    /// A handshake with `peer` whose every datagram arrives on the replaced association's path.
+    fn handshake_on_path(&mut self, now: Instant, peer: &mut Endpoint, path: &mut OnPath) -> bool {
+        let before = self.completions();
+        for _ in 0..20 {
+            let mut sent = false;
+            while let Some(transmit) = peer.poll_transmit() {
+                sent = true;
+                let message = path.routed(transmit.message);
+                let _ = self.handler().handle_read(TaggedRTCMessageInternal {
+                    now,
+                    transport: TransportContext::default(),
+                    message: RTCMessageInternal::Dtls(message),
+                });
+            }
+            let answered = self.take(now, Some(peer));
+            if !sent && !answered {
+                break;
+            }
+        }
+        self.completions() > before
+    }
+}
+
+/// A new association on the 5-tuple the replaced one runs on, over UDP (neither side allocated a
+/// new 3-tuple: `with_dtls_new_association_on_previous_addresses(true)` on both sides, or a new
+/// association without an ICE restart). RFC 8842 section 5.1 has no 5-tuple to tell them apart
+/// by; the records do: the new handshake's records in the clear go to the new association, a
+/// protected record is the replaced association's when it authenticates under its keys, else
+/// the new one's. Both deliver while both are alive; once the new one is established the
+/// replaced one is closed and its records are refused.
+#[test]
+fn on_a_shared_udp_five_tuple_each_association_reads_its_own_records() -> Result<()> {
+    let now = Instant::now();
+    let (mut side, mut old) = connected(now)?;
+    side.new_association("01", Some(now + PREVIOUS_ASSOCIATION_MAX));
+    let mut path = OnPath::new(shared::TransportProtocol::UDP);
+
+    old.write(now, handler_addr(), b"old, before the new handshake")?;
+    side.read_on_path(now, &mut old, &mut path, None);
+    assert_eq!(
+        side.delivered,
+        [b"old, before the new handshake".to_vec()],
+        "a protected record of the replaced association, read by it"
+    );
+
+    // The new handshake runs on the same 5-tuple; the old association still delivers during
+    // it.
+    let mut new = peer_client(now)?;
+    let first: Vec<BytesMut> = std::iter::from_fn(|| new.poll_transmit())
+        .map(|t| t.message)
+        .collect();
+    for datagram in first {
+        let message = path.routed(datagram);
+        assert!(
+            matches!(message, DTLSMessage::Raw(_)),
+            "the ClientHello, in the clear, is the new association's"
+        );
+        let _ = side.handler().handle_read(TaggedRTCMessageInternal {
+            now,
+            transport: TransportContext::default(),
+            message: RTCMessageInternal::Dtls(message),
+        });
+    }
+    side.take(now, Some(&mut new));
+    old.write(now, handler_addr(), b"old, during the new handshake")?;
+    side.read_on_path(now, &mut old, &mut path, None);
+    assert_eq!(side.delivered.len(), 2, "both alive: {:?}", side.delivered);
+
+    assert!(
+        side.handshake_on_path(now, &mut new, &mut path),
+        "the new association's handshake completes on the shared 5-tuple"
+    );
+    assert!(matches!(
+        side.ctx.dtls_transport.previous_association,
+        PreviousAssociation::Closed
+    ));
+    old.write(now, handler_addr(), b"old, too late")?;
+    side.read_on_path(now, &mut old, &mut path, None);
+    new.write(now, handler_addr(), b"new")?;
+    side.read_on_path(now, &mut new, &mut path, None);
+    assert_eq!(
+        side.delivered,
+        [
+            b"old, before the new handshake".to_vec(),
+            b"old, during the new handshake".to_vec(),
+            b"new".to_vec()
+        ],
+        "the replaced association's late record is refused, the new one's delivered"
+    );
+    Ok(())
+}
+
+/// The replaced association ran on an ICE-TCP connection, and the new one's handshake comes on
+/// the same connection. RFC 8842 section 5.1, an ordered transport: "sending packets for the new
+/// DTLS association after all packets associated with a previously established DTLS
+/// association have been sent". What comes before the new association's first record is the
+/// replaced association's; from that record on, everything is the new one's, even a record the
+/// replaced association could read.
+#[test]
+fn on_a_tcp_connection_the_records_before_the_new_handshake_are_the_old_associations() -> Result<()>
+{
+    let now = Instant::now();
+    let (mut side, mut old) = connected(now)?;
+    side.new_association("01", Some(now + PREVIOUS_ASSOCIATION_MAX));
+    let mut path = OnPath::new(shared::TransportProtocol::TCP);
+
+    old.write(now, handler_addr(), b"before the new association")?;
+    side.read_on_path(now, &mut old, &mut path, None);
+    assert_eq!(side.delivered, [b"before the new association".to_vec()]);
+
+    // The new association's first record on the connection.
+    let mut new = peer_client(now)?;
+    let first: Vec<BytesMut> = std::iter::from_fn(|| new.poll_transmit())
+        .map(|t| t.message)
+        .collect();
+    assert!(!first.is_empty(), "the new peer's ClientHello");
+    for datagram in first {
+        let message = path.routed(datagram);
+        assert!(
+            matches!(message, DTLSMessage::Raw(_)),
+            "the new association's first record is the current association's"
+        );
+        let _ = side.handler().handle_read(TaggedRTCMessageInternal {
+            now,
+            transport: TransportContext::default(),
+            message: RTCMessageInternal::Dtls(message),
+        });
+    }
+    side.take(now, Some(&mut new));
+    assert!(side.ctx.dtls_transport.previous_association.is_open());
+
+    // Out of order: a record of the replaced association after the new one began on the
+    // connection is not the replaced association's any more.
+    old.write(now, handler_addr(), b"out of order")?;
+    side.read_on_path(now, &mut old, &mut path, None);
+    assert_eq!(
+        side.delivered,
+        [b"before the new association".to_vec()],
+        "not read by the replaced association"
+    );
+
+    assert!(
+        side.handshake_on_path(now, &mut new, &mut path),
+        "the new association's handshake completes on the connection"
+    );
+    new.write(now, handler_addr(), b"new")?;
+    side.read_on_path(now, &mut new, &mut path, None);
+    assert_eq!(
+        side.delivered,
+        [b"before the new association".to_vec(), b"new".to_vec()]
     );
     Ok(())
 }
