@@ -934,8 +934,8 @@ fn the_servers_answers_take_their_sequence_numbers_from_the_client_hello() -> Re
     let hello_verify_request = take_transmits(&mut server);
     assert_eq!(sequence_of(&hello_verify_request[0]), 0x1234);
     assert_eq!(message_sequence_of(&hello_verify_request[0]), 0);
-    // DTLS 1.0, whatever the ServerHello will carry (RFC 6347 4.2.1).
-    assert_eq!(&hello_verify_request[0][25..27], &[0xfe, 0xff]);
+    // The ServerHello's version, DTLS 1.2 (RFC 6347 4.2.1's MUST).
+    assert_eq!(&hello_verify_request[0][25..27], &[0xfe, 0xfd]);
     let cookie = cookie_of(&hello_verify_request[0]);
 
     // A second exchange (message_seq 1) is answered with message_seq 1.
@@ -2015,19 +2015,20 @@ fn hello_verify_request_version(datagram: &[u8]) -> [u8; 2] {
 }
 
 #[test]
-fn hello_verify_request_says_dtls_1_0_unless_configured_to_say_1_2() -> Result<()> {
+fn hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0() -> Result<()>
+{
     use crate::record_layer::record_layer_header::{PROTOCOL_VERSION1_0, PROTOCOL_VERSION1_2};
 
     let now = Instant::now();
     for (builder, expected) in [
-        (ConfigBuilder::default(), [254, 255]),
-        (
-            ConfigBuilder::default().with_hello_verify_request_version(PROTOCOL_VERSION1_0),
-            [254, 255],
-        ),
+        (ConfigBuilder::default(), [254, 253]),
         (
             ConfigBuilder::default().with_hello_verify_request_version(PROTOCOL_VERSION1_2),
             [254, 253],
+        ),
+        (
+            ConfigBuilder::default().with_hello_verify_request_version(PROTOCOL_VERSION1_0),
+            [254, 255],
         ),
     ] {
         let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);

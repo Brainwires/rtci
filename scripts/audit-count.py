@@ -17,6 +17,9 @@ and verdict and fails when:
 
 * a row's verdict is not one of ``tested``, ``setting``, ``conflict``, ``untested``, ``partial``,
   ``missing``, ``violated``, ``n/a`` (``n-a`` and backticks accepted);
+* a ``conflict`` row whose governing specification is the row's own (RULES.md, amended
+  2026-11-29) does not name an existing ``spec-issues.md row N`` that names the row, or gives no
+  ``Evidence:``;
 * a ``conflict`` row's note does not name, in this form, a setting that exists, a test of the
   RFC form and a test of the default (the other specification's form) that exist, and that
   specification (a W3C one, or RFC 9429 for a JSEP endpoint)::
@@ -226,7 +229,65 @@ def check_setting(note: str, where: str, source: Source, errors: list[str]) -> N
             errors.append(f"{where}: a measured `setting` gives the numbers it measured")
 
 
-def check_conflict(note: str, where: str, source: Source, errors: list[str]) -> None:
+SPEC_ISSUES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "conformance", "spec-issues.md")
+
+
+def spec_issue_rows(path: str = SPEC_ISSUES) -> dict[str, str]:
+    """The rows of spec-issues.md by number: the whole table line."""
+    rows: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^\| (\d+) \|", line)
+                if m:
+                    rows[m.group(1)] = line
+    except OSError:
+        pass
+    return rows
+
+
+def own_specification(file_name: str) -> str | None:
+    """``RFC 6347`` for ``rfc6347.md``; None for a file that is not an RFC's."""
+    m = re.fullmatch(r"rfc(\d+)\.md", file_name)
+    return f"RFC {m.group(1)}" if m else None
+
+
+def check_internal_conflict(
+    note: str,
+    governing: str,
+    file_name: str,
+    row_id: str,
+    errors: list[str],
+    where: str,
+    issues: dict[str, str] | None = None,
+) -> None:
+    """RULES.md, amended 2026-11-29: a ``conflict`` between two clauses of one specification
+    (the governing specification is the row's own) names its spec-issues.md row, which must
+    exist and name the row, and gives its evidence after ``Evidence:``."""
+    own = own_specification(file_name)
+    if own is None or not re.match(re.escape(own) + r"\b", governing):
+        return
+    if issues is None:
+        issues = spec_issue_rows()
+    m = re.search(r"spec-issues\.md row (\d+)", note)
+    if not m:
+        errors.append(f"{where}: a `conflict` inside {own} names its 'spec-issues.md row N'")
+    elif m.group(1) not in issues:
+        errors.append(f"{where}: spec-issues.md has no row {m.group(1)}")
+    elif row_id not in issues[m.group(1)]:
+        errors.append(f"{where}: spec-issues.md row {m.group(1)} does not name {row_id}")
+    if not re.search(r"Evidence: \S.{11,}", note):
+        errors.append(f"{where}: a `conflict` inside {own} gives its evidence after 'Evidence:'")
+
+
+def check_conflict(
+    note: str,
+    where: str,
+    source: Source,
+    errors: list[str],
+    file_name: str = "",
+    row_id: str = "",
+) -> None:
     """A ``conflict`` row names an existing setting, an existing test of the RFC form, an
     existing test of the default (the other specification's form), and that specification."""
     m = CONFLICT_NOTE.search(note)
@@ -245,6 +306,8 @@ def check_conflict(note: str, where: str, source: Source, errors: list[str]) -> 
             if not source.has_test(test):
                 label = "RFC test" if kind == "tests" else "default test"
                 errors.append(f"{where}: {label} `{test}` does not exist")
+    if file_name:
+        check_internal_conflict(note, m.group("spec"), file_name, row_id, errors, where)
 
 
 def scan(
@@ -311,7 +374,9 @@ def scan(
             if vd == "conflict":
                 if source is None:
                     source = Source()
-                check_conflict(d.get("Note", ""), f"{name}:{no} ({row[0]})", source, errors)
+                check_conflict(
+                    d.get("Note", ""), f"{name}:{no} ({row[0]})", source, errors, name, row[0]
+                )
     if not saw_table:
         return None
     rows = sum(sum(c.values()) for c in counts.values())
@@ -351,9 +416,9 @@ def render(per_file: dict[str, dict[str, dict[str, int]]]) -> str:
         "REQUIRED; SHOULD includes SHOULD NOT and (NOT) RECOMMENDED; MAY includes OPTIONAL; PROC",
         "is a procedure step without a keyword. `setting`: the RFC behaviour is implemented and",
         "tested, selected by a named setting; the default differs because a named browser cell or",
-        "deployed peer cannot interoperate with it. `conflict`: two specifications conflict; the",
-        "clause's form is implemented and tested as a named setting, the W3C form that governs the",
-        "API is the default and tested too (`RULES.md`).",
+        "deployed peer cannot interoperate with it. `conflict`: two specifications (or, since",
+        "2026-11-29, two clauses of one) conflict; the clause's form is implemented and tested as",
+        "a named setting, the governing form is the default and tested too (`RULES.md`).",
         "",
         "## Total",
         "",

@@ -33,7 +33,7 @@ states something true and checkable.
 |---|---|
 | `tested` | Implemented, and a test that would fail if the behaviour broke exercises production code. |
 | `setting` | The clause's behaviour is implemented and has a test that fails without it; it is selected by the named setting; the default differs because the named browser cell or deployed peer cannot interoperate with it. |
-| `conflict` | Two specifications conflict for this endpoint: the clause's behaviour is implemented and has a test that fails without it, selected by the named setting; the other specification's form, which governs this endpoint (a W3C specification of the JavaScript API the engine is under, or RFC 9429 for a JSEP endpoint), is the default and has a test of its own. |
+| `conflict` | Two specifications conflict for this endpoint: the clause's behaviour is implemented and has a test that fails without it, selected by the named setting; the other specification's form, which governs this endpoint (a W3C specification of the JavaScript API the engine is under, or RFC 9429 for a JSEP endpoint), is the default and has a test of its own. Since 2026-11-29 also two clauses of one specification that contradict each other, under the four conditions below. |
 | `setting` | The clause's behaviour is implemented and has a test that fails without it; it is selected by the named setting; the default differs because the named browser cell or deployed peer cannot interoperate with it, or because a named test of the repository measured it worse ("measured", below). |
 | `untested` | Implemented, no such test (or the test is hollow: it asserts constants or mocks the unit). |
 | `partial` | Some of it is implemented; the note says what is missing. |
@@ -74,7 +74,38 @@ setting is a `fn`, both tests exist):
 (or `Default differs: RFC 9429 <section> requires ...`). It is for a clause whose behaviour a
 W3C specification (webrtc-pc, webrtc-extensions, ...) or, for a JSEP endpoint, RFC 9429
 contradicts for the same observable state; both forms are tested by mutation before the verdict
-is given. A row whose only
+is given.
+
+**Amended 2026-11-29 (coordinator decision and owner ruling of that day, under the owner's rule
+of 2026-11-27 below on contradictions; must-3):** `conflict` also covers two clauses of the same
+specification that contradict each other for the same observable state, so that a
+contradiction settled by the contradiction rule has a verdict to record it. Reason: RFC 6347
+section 4.2.1 says a DTLS 1.2 server SHOULD put DTLS 1.0 in a HelloVerifyRequest and MUST put
+the version of its ServerHello there; no implementation meets both, and before this amendment
+the clause the default did not follow could only stay `partial` whatever the evidence. All
+four conditions hold before the verdict is given:
+
+1. the contradiction is a row of `docs/conformance/spec-issues.md` that quotes both clauses;
+2. both forms are implemented and each has a test that fails without it (mutation evidence);
+3. the governing form, the default, is the one the contradiction rule picks, and the note cites
+   the evidence. A Verified erratum is the text and settles it (there is then no contradiction
+   to record). Absent one, **a MUST outranks a SHOULD (or MAY) of the same section** (owner
+   ruling 2026-11-29): that is the governing form unless current draft work or the working
+   group's tracker says otherwise, and the note cites what was checked. A Reported
+   (unverified) erratum alone is not enough to set that precedence aside: it needs evidence
+   independent of it too (the specification's own text, a successor or bis document, the
+   working group's decision);
+4. the other form is selected by a named setting.
+
+The note names the specification itself as the one that governs and the spec-issues row, and
+gives the evidence after `Evidence:`:
+
+    Setting: `ConfigBuilder::with_x(..)`. RFC test: `x_test.rs::the_other_form`.
+    Default test: `x_test.rs::the_governing_form`. Default differs: RFC 6347 4.2.1 governs by
+    its MUST sentence (spec-issues.md row 26). Evidence: <cited>. <rest>
+
+`audit-count.py --check` requires, for a `conflict` row whose governing specification is the
+row's own, the spec-issues row (it must exist and name the row) and `Evidence:`. A row whose only
 reason is interoperability is `setting`; one where the clause simply does not bind the engine is
 `n/a`. A `conflict` row is listed in `OPEN-MUST.md` with class E.
 

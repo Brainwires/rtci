@@ -5,19 +5,19 @@ hand (CI runs the script with `--check`). Levels: MUST includes MUST NOT, SHALL 
 REQUIRED; SHOULD includes SHOULD NOT and (NOT) RECOMMENDED; MAY includes OPTIONAL; PROC
 is a procedure step without a keyword. `setting`: the RFC behaviour is implemented and
 tested, selected by a named setting; the default differs because a named browser cell or
-deployed peer cannot interoperate with it. `conflict`: two specifications conflict; the
-clause's form is implemented and tested as a named setting, the W3C form that governs the
-API is the default and tested too (`RULES.md`).
+deployed peer cannot interoperate with it. `conflict`: two specifications (or, since
+2026-11-29, two clauses of one) conflict; the clause's form is implemented and tested as
+a named setting, the governing form is the default and tested too (`RULES.md`).
 
 ## Total
 
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
-| MUST | 5069 | 28 | 12 | 0 | 2 | 0 | 0 | 649 | 5760 |
-| SHOULD | 962 | 5 | 2 | 0 | 15 | 2 | 0 | 328 | 1314 |
+| MUST | 5070 | 28 | 12 | 0 | 1 | 0 | 0 | 649 | 5760 |
+| SHOULD | 961 | 5 | 3 | 0 | 15 | 2 | 0 | 328 | 1314 |
 | MAY | 501 | 1 | 1 | 11 | 22 | 69 | 0 | 177 | 782 |
 | PROC | 72 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 78 |
-| all | 6604 | 34 | 15 | 12 | 42 | 72 | 0 | 1155 | 7934 |
+| all | 6604 | 34 | 16 | 12 | 41 | 72 | 0 | 1155 | 7934 |
 
 ## RFC behaviour tested
 
@@ -26,8 +26,8 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
-| MUST | 5111 | 5109 | 100.0 | 5069 | 99.2 |
-| SHOULD | 986 | 969 | 98.3 | 962 | 97.6 |
+| MUST | 5111 | 5110 | 100.0 | 5070 | 99.2 |
+| SHOULD | 986 | 969 | 98.3 | 961 | 97.5 |
 | MAY | 605 | 503 | 83.1 | 501 | 82.8 |
 | PROC | 77 | 72 | 93.5 | 72 | 93.5 |
 
@@ -138,8 +138,8 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc6188.md` | MUST | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 5 |
 | `rfc6188.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
 | `rfc6188.md` | MAY | 12 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 14 |
-| `rfc6347.md` | MUST | 47 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 48 |
-| `rfc6347.md` | SHOULD | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 31 |
+| `rfc6347.md` | MUST | 48 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 48 |
+| `rfc6347.md` | SHOULD | 26 | 0 | 1 | 0 | 0 | 0 | 0 | 4 | 31 |
 | `rfc6347.md` | MAY | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 10 |
 | `rfc6458.md` | PROC | 7 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 10 |
 | `rfc6464.md` | MUST | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 14 |

@@ -151,7 +151,7 @@ def render(rows: list[dict[str, str]], classes: dict[str, dict[str, str]]) -> st
         f"- RFC behaviour tested (`tested` + `setting` + `conflict`):"
         f" {tested + setting + conflict} of {apply} ({pct(tested + setting + conflict, apply)}).",
         f"- Tested as the default (`tested`): {tested} of {apply} ({pct(tested, apply)});"
-        f" `setting`: {setting}; `conflict` (two specifications conflict, the governing one's form is the"
+        f" `setting`: {setting}; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the"
         f" default): {conflict}.",
         f"- Open (not tested in any form): {len(open_rows)}: "
         + ", ".join(f"{by_verdict[v]} {v}" for v in OPEN)

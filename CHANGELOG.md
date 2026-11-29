@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **DTLS 1.2 server: the HelloVerifyRequest carries the ServerHello's version, DTLS 1.2**
+  (`conf/must-3-last-open-rows`; on the wire; RFC 6347 4.2.1: "The server MUST use the same
+  version number in the HelloVerifyRequest that it would use when sending a ServerHello"; owner
+  ruling 2026-11-29, "the MUST governs, the SHOULD gives"). The HelloVerifyRequest's
+  server_version is now fe fd (was fe ff, the same section's SHOULD, "DTLS 1.2 server
+  implementations SHOULD use DTLS version 1.0 regardless of the version of TLS that is expected
+  to be negotiated", which OpenSSL follows), on the endpoint path and on the connection's own
+  flight 2. The engine never negotiates DTLS 1.0, so the SHOULD's reason (no version negotiation
+  with DTLS 1.0 peers) does not arise; clients are required to ignore the field. Who sees it: a
+  DTLS server (in a peer connection, the side that is not `a=setup:active`) answering a
+  ClientHello that does not offer DTLS 1.3 (one that does gets a HelloRetryRequest); the cookie
+  exchange is on by default. `rtci-dtls`
+  `ConfigBuilder::with_hello_verify_request_version(PROTOCOL_VERSION1_0)` restores DTLS 1.0.
+  Audit: RFC6347-4.2.1-8 `partial` -> `tested`, RFC6347-4.2.1-3 (the SHOULD) `tested` ->
+  `conflict`. Tests renamed: `hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0`
+  (endpoint) and `the_connections_hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0` (flight 2).
 - **rtci-video's `VideoSender` encodes at most at the size the peer's `a=imageattr` permits**
   (`conf/media-27-cvo-receive-and-imageattr`; RFC 7742 section 6: "Senders SHOULD interpret and
   honor this attribute by limiting the encoded resolution to the indicated maximum size"; RFC
@@ -490,6 +506,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **Audit rules: `conflict` covers two clauses of one specification** (`conf/must-3-last-open-rows`;
+  RULES.md amended 2026-11-29, coordinator decision and owner ruling under the owner's
+  contradiction rule). Four conditions: the contradiction is a spec-issues.md row quoting both
+  clauses; both forms are implemented and mutation-tested; the governing form is the
+  contradiction rule's, with its evidence cited (absent a Verified erratum, a MUST outranks a
+  SHOULD or MAY of the same section, unless draft work says otherwise; a Reported erratum alone
+  does not set that aside); the other form is a named setting. `scripts/audit-count.py --check`
+  requires the spec-issues row and `Evidence:` for such a row (unit tests in
+  `scripts/test_audit_count.py`). First use: RFC6347-4.2.1-3.
 - Audit only: three SHOULD rows whose notes predated the code they describe are now `tested`
   (`conf/audit-10-should-stale-rows`, no engine change): TWCC-3.1.1-2 (a packet reported not
   received is held for one more feedback, `rtpfb/history.rs`), RFC7587-5-1 (congestion control
@@ -541,13 +566,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while contexts are keyed, frames sealed and opened, a key removed and a ratchet advanced. No
   code change. The audit of every struct holding key material (RFC7714-13.1-3, still `partial`)
   is in docs/key-erasure.md; the ICE password is recorded there as a plain `String`.
-- **HelloVerifyRequest version on the connection path** (`conf/must-3-last-open-rows`; RFC 6347
-  4.2.1, audit row RFC6347-4.2.1-8, still `partial`). The connection's flight 2 is tested in both
-  forms (DTLS 1.0 by default, the ServerHello's DTLS 1.2 with
-  `ConfigBuilder::with_hello_verify_request_version(PROTOCOL_VERSION1_2)`), as the endpoint was.
-  Erratum 4103 (still Reported, 2026-11-29) keeps the DTLS 1.0 form and deletes the MUST: the
-  default is unchanged. The row stays open because RULES.md's `conflict` covers two
-  specifications, not one that contradicts itself.
 - **Five SHOULD rows closed by tests of behaviour that already existed**
   (`conf/media-26-should-tests`; no code change, no default change):
   - AV1RTP-10-2 and RFC8852-5-1: between two peers built with the defaults the Dependency

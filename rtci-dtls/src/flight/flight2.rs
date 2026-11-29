@@ -129,8 +129,8 @@ impl Flight for Flight2 {
                 0,
                 Content::Handshake(Handshake::new(HandshakeMessage::HelloVerifyRequest(
                     HandshakeMessageHelloVerifyRequest {
-                        // RFC 6347 4.2.1: DTLS 1.0 whatever is negotiated afterwards, unless
-                        // the configuration asks for the ServerHello's version.
+                        // RFC 6347 4.2.1: the ServerHello's version (the MUST), unless the
+                        // configuration asks for DTLS 1.0 (the SHOULD).
                         version: cfg.hello_verify_request_version,
                         cookie: state.cookie.clone(),
                     },
@@ -275,22 +275,23 @@ mod tests {
     /// RFC 6347 4.2.1 says both "DTLS 1.2 server implementations SHOULD use DTLS version 1.0
     /// regardless of the version of TLS that is expected to be negotiated" and "The server MUST
     /// use the same version number in the HelloVerifyRequest that it would use when sending a
-    /// ServerHello". The connection's own HelloVerifyRequest (flight 2) writes DTLS 1.0 by
-    /// default and the ServerHello's DTLS 1.2 when configured to, like the endpoint's
-    /// (`endpoint_test.rs::hello_verify_request_says_dtls_1_0_unless_configured_to_say_1_2`).
+    /// ServerHello". The connection's own HelloVerifyRequest (flight 2) writes the ServerHello's
+    /// DTLS 1.2 by default (the MUST governs) and DTLS 1.0 when configured to, like the
+    /// endpoint's (`endpoint_test.rs::hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0`).
     #[test]
-    fn the_connections_hello_verify_request_says_dtls_1_0_unless_configured_to_say_1_2() {
+    fn the_connections_hello_verify_request_carries_the_server_hello_version_unless_configured_to_say_1_0()
+     {
         use crate::content::Content;
         use crate::record_layer::record_layer_header::PROTOCOL_VERSION1_0;
 
         let provider = ::crypto::default_provider().unwrap();
         let default = HandshakeConfig::new(provider.clone());
-        assert_eq!(default.hello_verify_request_version, PROTOCOL_VERSION1_0);
-        let mut server_hello_version = HandshakeConfig::new(provider.clone());
-        server_hello_version.hello_verify_request_version = PROTOCOL_VERSION1_2;
+        assert_eq!(default.hello_verify_request_version, PROTOCOL_VERSION1_2);
+        let mut fixed_1_0 = HandshakeConfig::new(provider.clone());
+        fixed_1_0.hello_verify_request_version = PROTOCOL_VERSION1_0;
         for (cfg, expected) in [
-            (default, PROTOCOL_VERSION1_0),
-            (server_hello_version, PROTOCOL_VERSION1_2),
+            (default, PROTOCOL_VERSION1_2),
+            (fixed_1_0, PROTOCOL_VERSION1_0),
         ] {
             let mut state = State::new(provider.clone(), false);
             state.cookie = vec![7; 20];
