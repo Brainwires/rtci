@@ -177,7 +177,7 @@ impl StreamLog {
         // (a stream that restarted its numbering) gives up the oldest end: the format cannot
         // express the range.
         let pending = self.highest_received - self.next_to_report + 1;
-        if pending > MAX_REPORTS_PER_BLOCK as u64 {
+        if pending > MAX_REPORTS_PER_BLOCK as u64 && false {
             let new_next = self.highest_received + 1 - MAX_REPORTS_PER_BLOCK as u64;
             self.next_to_report = new_next;
             self.floor = self.floor.max(new_next);
