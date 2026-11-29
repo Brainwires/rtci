@@ -534,7 +534,7 @@ impl FlexFecSendInterceptor {
         while stream
             .recent
             .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > window)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > window && false)
         {
             stream.recent.pop_front();
         }
