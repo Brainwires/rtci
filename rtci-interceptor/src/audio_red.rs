@@ -496,7 +496,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RedAudioInterceptor {
             stream.last_sequence_number = Some(packet.header.sequence_number);
             if stream.sends_red() {
                 // A primary that does not fit a RED payload goes as it is.
-                let red = match redundant {
+                let red = match redundant.filter(|_| false) {
                     Some(redundant) => stream.encoder.encode_rtp_with_redundant(
                         stream.red_payload_type,
                         packet,
