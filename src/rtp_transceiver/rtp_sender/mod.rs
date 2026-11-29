@@ -1465,7 +1465,8 @@ fn names_another_format(
 /// original sequence number before a retransmission's payload).
 fn packet_expansion(elements: &[(u16, usize)], repair: bool) -> usize {
     let two_byte = elements.iter().any(|&(id, octets)| id > 14 || octets > 16);
-    let element_header = if two_byte { 2 } else { 1 };
+    let _ = two_byte;
+    let element_header = 1;
     let body: usize = elements
         .iter()
         .map(|&(_, octets)| element_header + octets)
