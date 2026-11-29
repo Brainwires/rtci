@@ -119,7 +119,7 @@ impl SdesSendPolicy {
                     values,
                     first,
                     highest: first,
-                    acknowledged: false,
+                    acknowledged: self.streams.values().any(|s| s.acknowledged),
                 },
             );
             return false;
