@@ -337,7 +337,8 @@ use crate::peer_connection::transport::dtls::role::{
 };
 use crate::peer_connection::transport::dtls::state::RTCDtlsTransportState;
 use crate::peer_connection::transport::dtls::{
-    DtlsAssociationUpdate, DtlsRemoteUpdate, DtlsTransport, RTCDtlsTransportConfig,
+    DtlsAssociationUpdate, DtlsRemoteUpdate, DtlsTransport, PREVIOUS_ASSOCIATION_MAX,
+    RTCDtlsTransportConfig,
 };
 use crate::peer_connection::transport::ice::IceTransport;
 use crate::peer_connection::transport::ice::candidate::RTCIceCandidateInit;
@@ -2380,6 +2381,19 @@ impl RTCPeerConnection {
                 // too, unless the description changes the roles, the fingerprints or the
                 // `tls-id`; then a new association replaces it, with or without an ICE
                 // restart.
+                //
+                // RFC 8842 section 5.5: "each endpoint needs to be prepared to receive data on
+                // both the new and old DTLS associations as long as both are alive". The old one
+                // is kept beside the new one when the records of each can be told apart (section
+                // 5.1: "on the basis of the 5-tuple"): the new association comes with an ICE
+                // restart and its local candidates are on new addresses (the previous ones are
+                // refused, `restart_needs_new_local_addresses`), so whatever arrives on the old
+                // association's local addresses is the old association's.
+                let keep_previous_until = (ice_restart
+                    && !self
+                        .setting_engine
+                        .dtls_new_association_on_previous_addresses)
+                    .then(|| now + PREVIOUS_ASSOCIATION_MAX);
                 let association = self.dtls_transport_mut().update_remote(
                     local_ice_role,
                     remote_dtls_parameters.clone(),
@@ -2388,6 +2402,7 @@ impl RTCPeerConnection {
                         we_offer,
                         ice_restart,
                         transport_closed: false,
+                        keep_previous_until,
                     },
                 )?;
                 if association == DtlsAssociationUpdate::New {
@@ -2559,6 +2574,7 @@ impl RTCPeerConnection {
                 we_offer: false,
                 ice_restart,
                 transport_closed: false,
+                ..Default::default()
             },
             has_rtp_media(parsed),
         );
@@ -2624,6 +2640,7 @@ impl RTCPeerConnection {
                             we_offer: false,
                             ice_restart,
                             transport_closed: false,
+                            ..Default::default()
                         },
                         has_rtp_media(&part),
                     )

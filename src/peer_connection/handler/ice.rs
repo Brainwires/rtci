@@ -1,7 +1,7 @@
 use crate::peer_connection::event::RTCPeerConnectionEvent;
 use crate::peer_connection::event::{RTCEventInternal, TaggedRTCEventInternal};
 use crate::peer_connection::message::internal::{
-    RTCMessageInternal, STUNMessage, TaggedRTCMessageInternal,
+    DTLSMessage, RTCMessageInternal, STUNMessage, TaggedRTCMessageInternal,
 };
 use crate::peer_connection::transport::ice::IceTransport;
 use crate::statistics::accumulator::{
@@ -182,6 +182,20 @@ impl<'a> IceHandler<'a> {
             } else {
                 None
             };
+            // RFC 8842 section 5.5: "each endpoint needs to be prepared to receive data on both
+            // the new and old DTLS associations as long as both are alive", and section 5.1:
+            // "The only way to demultiplex packets associated with a previously established
+            // DTLS association and the new DTLS association is on the basis of the 5-tuple."
+            // A DTLS datagram that arrived on a local UDP transport address of the association
+            // a new one replaced (which the new one cannot use: its candidates are refused,
+            // `IceTransport::previous_association_addresses`) is that association's; the DTLS
+            // handler reads it with the replaced association while it is kept.
+            if self.on_previous_association_address(&msg.transport)
+                && let RTCMessageInternal::Dtls(DTLSMessage::Raw(datagram)) = &mut msg.message
+            {
+                let datagram = std::mem::take(datagram);
+                msg.message = RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(datagram));
+            }
             msg.transport = TransportContext {
                 ecn,
                 ..TransportContext::default()
@@ -229,6 +243,17 @@ impl<'a> IceHandler<'a> {
         }
 
         Ok(())
+    }
+
+    /// Whether a datagram that arrived on `transport` arrived on a local UDP transport address
+    /// of the DTLS association a new one replaced (RFC 8842 sections 5.1 and 6).
+    fn on_previous_association_address(&self, transport: &TransportContext) -> bool {
+        transport.transport_protocol == shared::TransportProtocol::UDP
+            && self
+                .ctx
+                .ice_transport
+                .previous_association_addresses
+                .contains(&transport.local_addr)
     }
 
     /// Hands the held early DTLS datagrams on once ICE has a path, those from a valid pair
@@ -305,6 +330,44 @@ impl<'a>
     }
 
     fn handle_write(&mut self, mut msg: TaggedRTCMessageInternal) -> Result<()> {
+        if let RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(datagram)) =
+            &mut msg.message
+        {
+            // What the replaced association sends (its `close_notify`) goes on its own path:
+            // the path the ICE restart replaced while the agent still takes data on it, or the
+            // path in use while it is still that association's (the restart has selected no
+            // pair yet), whichever leaves from one of that association's local addresses.
+            // Sent on the new path it would reach the peer's new association, which cannot
+            // read it. Without such a path, it is not sent.
+            let agent = &self.ctx.ice_transport.agent;
+            let path = [agent.retired_media_path(), agent.media_path()]
+                .into_iter()
+                .flatten()
+                .find(|path| {
+                    self.on_previous_association_address(&TransportContext {
+                        local_addr: path.local_addr,
+                        peer_addr: path.peer_addr,
+                        transport_protocol: path.transport_protocol,
+                        ecn: None,
+                    })
+                });
+            let Some(path) = path else {
+                trace!("the replaced dtls association's datagram has no path: not sent");
+                return Ok(());
+            };
+            let datagram = std::mem::take(datagram);
+            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
+                now: msg.now,
+                transport: TransportContext {
+                    local_addr: path.local_addr,
+                    peer_addr: path.peer_addr,
+                    transport_protocol: path.transport_protocol,
+                    ecn: None,
+                },
+                message: RTCMessageInternal::Dtls(DTLSMessage::Raw(datagram)),
+            });
+            return Ok(());
+        }
         if let Some(path) = self.ctx.ice_transport.agent.media_path() {
             // use ICE selected candidate pair to replace local/peer addr and
             // transport protocol: DTLS/SCTP endpoints run on placeholder

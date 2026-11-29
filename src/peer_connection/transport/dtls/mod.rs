@@ -34,6 +34,53 @@ pub(crate) const DTLS_SRTP_FLIGHT_INTERVAL: std::time::Duration =
 pub(crate) const MINIMUM_FLIGHT_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(100);
 
+/// The longest the association a new one replaced is kept for the records it still has on
+/// their way (RFC 8842 section 5.5: "each endpoint needs to be prepared to receive data on both
+/// the new and old DTLS associations as long as both are alive"), counted from its
+/// replacement: the new association's handshake completing ends it sooner. It is the time
+/// after which ICE consent on the replaced path has expired at the latest (RFC 7675 section
+/// 5.1: 30 seconds), so the peer sends nothing more on it; a peer that renegotiates again does
+/// not extend it.
+pub(crate) const PREVIOUS_ASSOCIATION_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The association a new one replaced, while the new one's handshake runs (RFC 8842 section
+/// 5.5). At most one is kept, for at most [`PREVIOUS_ASSOCIATION_MAX`].
+#[derive(Default)]
+pub(crate) enum PreviousAssociation {
+    /// No association was kept: records that arrive on a replaced association's addresses
+    /// (DTLS 1.2 or 1.3, read by the ICE handler as `DTLSMessage::PreviousAssociation`) go to
+    /// the current endpoint, as before.
+    #[default]
+    None,
+    /// The replaced association, established, until the instant it is closed at the latest.
+    /// Its endpoint reads what arrives on its addresses and delivers it (the SCTP association
+    /// is not affected by the replacement, RFC 8841 section 10.5); it sends nothing but its
+    /// `close_notify`.
+    Open {
+        endpoint: Box<::dtls::endpoint::Endpoint>,
+        until: std::time::Instant,
+    },
+    /// The replaced association was closed (`close_notify` sent) and its endpoint dropped, with
+    /// its keys (the endpoint erases them when dropped, docs/key-erasure.md): what still comes
+    /// on its addresses is refused.
+    Closed,
+}
+
+impl PreviousAssociation {
+    /// Whether an endpoint is kept.
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(self, Self::Open { .. })
+    }
+
+    /// Until when the kept endpoint is kept, if one is.
+    pub(crate) fn until(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::Open { until, .. } => Some(*until),
+            _ => None,
+        }
+    }
+}
+
 /// The DTLS cipher suites a peer connection offers when the application configures none: the
 /// TLS 1.3 suites, with which DTLS 1.3 (RFC 9147) is negotiated and preferred, and for DTLS
 /// 1.2 the `dtls` crate's defaults without the AES-256-CBC-SHA suites. Browsers negotiate GCM,
@@ -115,6 +162,9 @@ pub(crate) struct DtlsTransport {
     /// The ICE selected pair the association last sent on, to tell a new path (RFC 9147
     /// section 9) from the first selection.
     pub(crate) selected_pair_id: Option<String>,
+    /// The association a new one replaced, kept while the new one's handshake runs (RFC 8842
+    /// section 5.5).
+    pub(crate) previous_association: PreviousAssociation,
 
     // The peer's certificate chain in DER form, retained at handshake completion so
     // `get_remote_certificates()` has something to return. Previously the bytes reached
@@ -252,6 +302,11 @@ pub(crate) struct DtlsRemoteUpdate {
     /// was rejected, RFC 8843 section 7.1.3, RFC 9429 section 5.10): the peer starts a new
     /// association on the new one even with the same certificate and `setup` role.
     pub(crate) transport_closed: bool,
+    /// Keep the association a new one replaces, if it is established, until this instant at
+    /// the latest (RFC 8842 section 5.5; [`PreviousAssociation`]). Set when the new association
+    /// comes with an ICE restart on new local addresses, so that the records of each are told
+    /// apart by the 5-tuple they arrive on (section 5.1).
+    pub(crate) keep_previous_until: Option<std::time::Instant>,
 }
 
 /// A new `tls-id` value (RFC 8842 section 4): 128 bits from the provider's random source as
@@ -341,6 +396,7 @@ impl DtlsTransport {
             alpn: true,
             application_protocol: None,
             selected_pair_id: None,
+            previous_association: PreviousAssociation::None,
             remote_certificates: vec![],
             remote_dtls_parameters: None,
             remote_tls_id: None,
@@ -792,8 +848,11 @@ impl DtlsTransport {
         }
         self.resumption_candidate = false;
         self.resumption_member = false;
+        let replaced_established = self.state == RTCDtlsTransportState::Connected;
         self.state_change(RTCDtlsTransportState::Connecting);
+        let replaced = self.dtls_endpoint.take();
         self.install_endpoint(dtls_handshake_config);
+        self.keep_previous_association(replaced, replaced_established, update.keep_previous_until);
         self.remote_dtls_parameters = Some(remote_dtls_parameters);
         self.remote_tls_id = remote_tls_id;
         self.remote_certificates.clear();
@@ -805,6 +864,30 @@ impl DtlsTransport {
         self.srtp_rekeying = SrtpRekeying::Idle;
         self.srtp_rekeying_deferred_until = None;
         Ok(DtlsAssociationUpdate::New)
+    }
+
+    /// RFC 8842 section 5.5: the endpoint of the association a new one replaced is kept while
+    /// the new one's handshake runs, when the caller asks (`keep_until`) and the replaced one
+    /// was established. A replaced association that was not (the new one before it, its
+    /// handshake not complete) has nothing on its way: the one kept before it, if any, stays
+    /// kept, with its own bound (renegotiating again does not extend it). Otherwise nothing is
+    /// kept and the replaced endpoint is dropped, with its keys.
+    fn keep_previous_association(
+        &mut self,
+        replaced: Option<::dtls::endpoint::Endpoint>,
+        replaced_established: bool,
+        keep_until: Option<std::time::Instant>,
+    ) {
+        self.previous_association = match (replaced, keep_until) {
+            (Some(endpoint), Some(until)) if replaced_established => PreviousAssociation::Open {
+                endpoint: Box::new(endpoint),
+                until,
+            },
+            (_, Some(_)) if self.previous_association.is_open() => {
+                std::mem::take(&mut self.previous_association)
+            }
+            _ => PreviousAssociation::None,
+        };
     }
 
     /// What [`Self::update_remote`] decides for these parameters, without doing it: `None`
@@ -1075,6 +1158,11 @@ impl DtlsTransport {
     }
 
     pub(crate) fn stop(&mut self) -> Result<()> {
+        // A replaced association still kept goes with the transport (its `close_notify` was
+        // queued with the transport's, `DtlsHandler::queue_close_notify`), with its keys.
+        if self.previous_association.is_open() {
+            self.previous_association = PreviousAssociation::Closed;
+        }
         self.state_change(RTCDtlsTransportState::Closed);
         Ok(())
     }
@@ -1722,6 +1810,7 @@ mod tests {
             we_offer,
             ice_restart,
             transport_closed: false,
+            ..Default::default()
         }
     }
 
@@ -1918,6 +2007,7 @@ mod tests {
                     we_offer: true,
                     ice_restart: true,
                     transport_closed: true,
+                    ..Default::default()
                 },
             )
             .unwrap(),

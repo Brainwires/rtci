@@ -38,6 +38,13 @@ pub(crate) enum STUNMessage {
 #[derive(Debug, Clone)]
 pub(crate) enum DTLSMessage {
     Raw(BytesMut),
+    /// A DTLS datagram of the association a new one replaced (RFC 8842 section 5.5: "each
+    /// endpoint needs to be prepared to receive data on both the new and old DTLS associations
+    /// as long as both are alive"). Read: it arrived on a local transport address of the
+    /// replaced association, which the new one cannot use (section 5.1: "the only way to
+    /// demultiplex packets ... is on the basis of the 5-tuple"); written: the replaced
+    /// association's `close_notify`, sent on its path. Only the ICE and DTLS handlers see it.
+    PreviousAssociation(BytesMut),
     Sctp(DataChannelMessage),
     DataChannel(ApplicationMessage),
 }
@@ -68,7 +75,7 @@ impl RTCMessageInternal {
             RTCMessageInternal::Raw(bytes) => bytes.len(),
             RTCMessageInternal::Stun(STUNMessage::Raw(bytes)) => bytes.len(),
             RTCMessageInternal::Dtls(msg) => match msg {
-                DTLSMessage::Raw(bytes) => bytes.len(),
+                DTLSMessage::Raw(bytes) | DTLSMessage::PreviousAssociation(bytes) => bytes.len(),
                 DTLSMessage::Sctp(dcm) => dcm.payload.len(),
                 DTLSMessage::DataChannel(app_msg) => match &app_msg.data_channel_event {
                     DataChannelEvent::Announced

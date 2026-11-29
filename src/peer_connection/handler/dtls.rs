@@ -6,7 +6,9 @@ use crate::peer_connection::message::internal::{
 use crate::peer_connection::transport::dtls::resumption::{StartGate, leader_wait_bound};
 use crate::peer_connection::transport::dtls::role::RTCDtlsRole;
 use crate::peer_connection::transport::dtls::state::RTCDtlsTransportState;
-use crate::peer_connection::transport::dtls::{DTLS_SRTP_FLIGHT_INTERVAL, DtlsTransport};
+use crate::peer_connection::transport::dtls::{
+    DTLS_SRTP_FLIGHT_INTERVAL, DtlsTransport, PreviousAssociation,
+};
 use crate::statistics::accumulator::{
     CertificateStatsAccumulator, RTCStatsAccumulator, base64_encode,
 };
@@ -24,6 +26,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(test)]
+mod previous_association_test;
 #[cfg(test)]
 mod tls_version_test;
 
@@ -103,6 +107,7 @@ impl<'a> DtlsHandler<'a> {
     /// Queues the `close_notify` for every connection and closes the endpoint. A no-op before
     /// DTLS has started or once the transport is closed.
     fn queue_close_notify(&mut self, now: Instant) -> Result<()> {
+        self.close_previous_association(now);
         if self.ctx.dtls_transport.state == RTCDtlsTransportState::Closed {
             return Ok(());
         }
@@ -221,6 +226,124 @@ impl<'a> DtlsHandler<'a> {
 
     pub(crate) fn name(&self) -> &'static str {
         "DtlsHandler"
+    }
+
+    /// Reads a datagram of the association a new one replaced (RFC 8842 section 5.5: "each
+    /// endpoint needs to be prepared to receive data on both the new and old DTLS associations
+    /// as long as both are alive"): with its kept endpoint, whose application data goes up as
+    /// the current association's does (to SCTP, whose association the replacement does not
+    /// affect, RFC 8841 section 10.5). Refused once that association is closed, or past its
+    /// bound. What goes wrong in it is not the current association's concern: it is closed
+    /// and dropped, nothing more.
+    fn read_previous_association(&mut self, now: Instant, datagram: bytes::BytesMut) {
+        let PreviousAssociation::Open { endpoint, until } =
+            &mut self.ctx.dtls_transport.previous_association
+        else {
+            debug!("drop a datagram of the closed previous dtls association");
+            return;
+        };
+        if now >= *until {
+            self.close_previous_association(now);
+            return;
+        }
+        let remote = TransportContext::default().peer_addr;
+        let events = match endpoint.read(now, remote, None, datagram) {
+            Ok(events) => events,
+            Err(err) => {
+                debug!("previous dtls association: {err}");
+                vec![]
+            }
+        };
+        let mut ended = endpoint.is_connection_failed(&remote);
+        for event in events {
+            match event {
+                EndpointEvent::ApplicationData(message) => {
+                    debug!("recv application data on the previous dtls association");
+                    self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
+                        now,
+                        transport: TransportContext::default(),
+                        message: RTCMessageInternal::Dtls(DTLSMessage::Raw(message)),
+                    });
+                }
+                EndpointEvent::PeerClosed => ended = true,
+                _ => {}
+            }
+        }
+        while let Some(transmit) = endpoint.poll_transmit() {
+            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
+                now: transmit.now,
+                transport: transmit.transport,
+                message: RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(
+                    transmit.message,
+                )),
+            });
+        }
+        if ended {
+            // The peer closed it (its reply is queued above) or it failed: dropped.
+            debug!("the previous dtls association ended");
+            self.ctx.dtls_transport.previous_association = PreviousAssociation::Closed;
+        }
+    }
+
+    /// The replaced association's timer and bound: past [`PREVIOUS_ASSOCIATION_MAX`] it is
+    /// closed whatever the new association's handshake has come to.
+    ///
+    /// [`PREVIOUS_ASSOCIATION_MAX`]: crate::peer_connection::transport::dtls::PREVIOUS_ASSOCIATION_MAX
+    fn previous_association_timeout(&mut self, now: Instant) {
+        let PreviousAssociation::Open { endpoint, until } =
+            &mut self.ctx.dtls_transport.previous_association
+        else {
+            return;
+        };
+        if now >= *until {
+            debug!("the previous dtls association reached its bound");
+            self.close_previous_association(now);
+            return;
+        }
+        let remote = TransportContext::default().peer_addr;
+        let failed =
+            endpoint.handle_timeout(remote, now).is_err() && endpoint.is_connection_failed(&remote);
+        while let Some(transmit) = endpoint.poll_transmit() {
+            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
+                now: transmit.now,
+                transport: transmit.transport,
+                message: RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(
+                    transmit.message,
+                )),
+            });
+        }
+        if failed {
+            self.ctx.dtls_transport.previous_association = PreviousAssociation::Closed;
+        }
+    }
+
+    /// Closes the association a new one replaced, if one is kept (RFC 8842 section 5.5): its
+    /// `close_notify` (RFC 5246 section 7.2.1, RFC 8446 section 6.1) goes out on its own path,
+    /// and its endpoint is dropped, which erases its keys (docs/key-erasure.md). What still
+    /// arrives on its addresses is refused from now on.
+    fn close_previous_association(&mut self, now: Instant) {
+        if !self.ctx.dtls_transport.previous_association.is_open() {
+            return;
+        }
+        let PreviousAssociation::Open { mut endpoint, .. } = std::mem::replace(
+            &mut self.ctx.dtls_transport.previous_association,
+            PreviousAssociation::Closed,
+        ) else {
+            return;
+        };
+        debug!("close the previous dtls association");
+        if let Err(err) = endpoint.close(now) {
+            debug!("previous dtls association: close_notify not sent: {err}");
+        }
+        while let Some(transmit) = endpoint.poll_transmit() {
+            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
+                now: transmit.now,
+                transport: transmit.transport,
+                message: RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(
+                    transmit.message,
+                )),
+            });
+        }
     }
 
     /// The selected pair changed. When it is a change of path (not the first selection), an
@@ -417,6 +540,25 @@ impl<'a>
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
+        // A datagram that arrived on an address of the association a new one replaced (RFC
+        // 8842 sections 5.1 and 5.5): read by that association while it is kept, refused once
+        // it is closed, and, when none was kept, read as any other.
+        let msg = match msg.message {
+            RTCMessageInternal::Dtls(DTLSMessage::PreviousAssociation(datagram)) => {
+                if !matches!(
+                    self.ctx.dtls_transport.previous_association,
+                    PreviousAssociation::None
+                ) {
+                    self.read_previous_association(msg.now, datagram);
+                    return Ok(());
+                }
+                TaggedRTCMessageInternal {
+                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(datagram)),
+                    ..msg
+                }
+            }
+            message => TaggedRTCMessageInternal { message, ..msg },
+        };
         if let RTCMessageInternal::Dtls(DTLSMessage::Raw(dtls_message)) = msg.message {
             debug!("recv dtls RAW {:?}", msg.transport.peer_addr);
 
@@ -587,6 +729,9 @@ impl<'a>
                 self.ctx
                     .dtls_transport
                     .state_change(RTCDtlsTransportState::Connected);
+                // RFC 8842 section 5.5: the replaced association was kept "as long as both
+                // are alive"; the new one is established, so the old one is closed now.
+                self.close_previous_association(msg.now);
                 if self.ctx.dtls_transport.dtls_role == RTCDtlsRole::Client
                     && let Some(group) = self.ctx.dtls_transport.session_group()
                 {
@@ -651,6 +796,7 @@ impl<'a>
             // The SCTP association and every data channel run over this transport, so they end
             // with it (rtc#255).
             if peer_closed {
+                self.close_previous_association(msg.now);
                 self.ctx
                     .dtls_transport
                     .state_change(RTCDtlsTransportState::Closed);
@@ -761,6 +907,7 @@ impl<'a>
         }
         // The first flight left in the endpoint goes out below.
         self.ctx.first_flight_due = None;
+        self.previous_association_timeout(now);
         let Some(dtls_endpoint) = self.ctx.dtls_transport.dtls_endpoint.as_mut() else {
             return Ok(());
         };
@@ -811,7 +958,18 @@ impl<'a>
             .session_group()
             .and_then(|group| group.leader_deadline(&self.ctx.dtls_transport.resumption_token));
         let waiter = self.ctx.waiting_for_session.map(|(_, deadline)| deadline);
-        let deadline = [leader, waiter, self.ctx.first_flight_due]
+        // The replaced association's bound, and its own timer.
+        let previous = match &self.ctx.dtls_transport.previous_association {
+            PreviousAssociation::Open { endpoint, until } => [
+                Some(*until),
+                endpoint.poll_timeout(&TransportContext::default().peer_addr),
+            ]
+            .into_iter()
+            .flatten()
+            .min(),
+            _ => None,
+        };
+        let deadline = [leader, waiter, self.ctx.first_flight_due, previous]
             .into_iter()
             .flatten()
             .min();
@@ -866,6 +1024,7 @@ impl<'a> DtlsHandler<'a> {
             return;
         }
         warn!("dtls transport failed");
+        self.close_previous_association(now);
         self.ctx.dtls_transport.failure = Some(self.ctx.dtls_transport.failure_error());
         self.ctx
             .dtls_transport

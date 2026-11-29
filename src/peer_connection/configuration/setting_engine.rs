@@ -2410,7 +2410,11 @@ impl SettingEngineBuilder {
     /// had, with `ErrICECandidateAddressOfPreviousDtlsAssociation`: the application gathers on
     /// new ports. The engine-run TURN clients delete their allocations and allocate again.
     /// The addresses stay refused until the next ICE restart that is not for a new
-    /// association.
+    /// association. While the new association's handshake runs, the previous one is kept for
+    /// what still arrives on those addresses (RFC 8842 section 5.5: "each endpoint needs to be
+    /// prepared to receive data on both the new and old DTLS associations as long as both are
+    /// alive"), and closed once the new one is established, at the latest 30 seconds after
+    /// it was replaced.
     ///
     /// The answerer allocates whether or not the offerer did: with trickle ICE it cannot know
     /// when it answers.
@@ -2418,8 +2422,9 @@ impl SettingEngineBuilder {
     /// `true` keeps the candidates (unless
     /// `with_discard_local_candidates_during_ice_restart` is set) and accepts the previous
     /// addresses, for an application with one fixed socket whose peer allocates the new
-    /// 3-tuple; packets of the previous association that arrive late then reach the new one,
-    /// which drops them as records it cannot decrypt.
+    /// 3-tuple; the previous association is then not kept (the two cannot be told apart by
+    /// this side's address), and its packets that arrive late reach the new one, which drops
+    /// them as records it cannot decrypt.
     ///
     /// A new association without an ICE restart
     /// ([`with_dtls_new_association_without_ice_restart`](Self::with_dtls_new_association_without_ice_restart))

@@ -490,6 +490,14 @@ stack of a thread that has ended is mostly given back to the kernel by glibc. It
 part of the residue in one environment and none in another:
 `investigate_how_the_c_library_treats_thread_stacks` prints the facts.)
 
+The association a new one replaces while the new one's handshake runs (RFC 8842 section 5.5,
+`PreviousAssociation` in `src/peer_connection/transport/dtls/mod.rs`) is the same
+`rtci_dtls::endpoint::Endpoint`, kept in a box beside the current one: closing it drops it
+through the same `Drop` these tests measure, so they cover it. What this adds is a bound on
+how long its keys live: until the new handshake completes, the transport fails or closes, the
+peer closes it, or at the latest `PREVIOUS_ASSOCIATION_MAX` (30 seconds) after it was replaced;
+at most one is kept (`previous_association_test.rs`).
+
 ## Serialized state
 
 `State::marshal_binary` returns the session's master secret in the clear inside its bytes, and
