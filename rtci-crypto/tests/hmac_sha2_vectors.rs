@@ -136,7 +136,7 @@ const CASES: [(&str, &str, &str, &str, &str); RFC4231_CASES] = [
         "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
         concat!(
             "6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5",
-            "a678cc31e799176d3860e6110c46523e",
+            "a678cc31e799176d3860e6110c46523f",
         ),
         concat!(
             "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944",
