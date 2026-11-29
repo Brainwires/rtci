@@ -444,7 +444,7 @@ impl Mdns {
 
         // RFC 6762 section 5.5: a query that came by unicast from off the link is ignored. A
         // legacy reply is unicast too, so it goes only to an on-link asker.
-        if (unicast_arrival || legacy) && !on_link {
+        if legacy && !on_link {
             return;
         }
 
