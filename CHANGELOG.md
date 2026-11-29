@@ -425,6 +425,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SessionDescription::marshal_bytes` writes a description in the character set it names**
+  (`conf/fuzz-3-corpora-oracles-regressions`; RFC 8866 section 6.10; audit rows RFC8866-6.10-1,
+  6.10-2). `unmarshal` decodes the bytes it reads by `a=charset` (ISO-8859-1, US-ASCII, an
+  unsupported set as octets) but `marshal` returns UTF-8 text, so the bytes of `marshal` for a
+  description that names another set were read back with every character above 127 turned into
+  two (found by the `description_roundtrip` fuzz target on train 38). `marshal_bytes` is the
+  inverse of `unmarshal`'s decoding and refuses a character the named set cannot hold.
+  Additive API; `marshal` is unchanged.
+
 - **FlexFEC probe fill no longer under-fills probe clusters** (RFC 8854 section 8: FEC as the
   additional data of a probe; audit row RFC8854-8-3). With an RFC 8627 FlexFEC encoder and its
   probe fill on (`FlexFecSendBuilder::with_probe_fill`, the default; the default chain has no
