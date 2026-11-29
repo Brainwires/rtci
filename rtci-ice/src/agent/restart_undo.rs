@@ -18,7 +18,6 @@ pub(crate) struct RestartUndo {
     selected_pair: Option<usize>,
     previous_media_path: Option<MediaPath>,
     previous_generation: Option<PreviousGeneration>,
-    previous_media_path_type: Option<CandidateType>,
     pending_binding_requests: Vec<BindingRequest>,
     early_requests: Vec<EarlyRequest>,
     triggered_queue: VecDeque<(usize, usize)>,
@@ -60,7 +59,6 @@ impl Agent {
                 selected_pair: self.selected_pair,
                 previous_media_path: self.previous_media_path,
                 previous_generation: self.previous_generation.clone(),
-                previous_media_path_type: self.previous_media_path_type,
                 pending_binding_requests: self.pending_binding_requests.clone(),
                 early_requests: self.early_requests.clone(),
                 triggered_queue: self.triggered_queue.clone(),
@@ -131,7 +129,6 @@ impl Agent {
         self.selected_pair = undo.selected_pair;
         self.previous_media_path = undo.previous_media_path;
         self.previous_generation = undo.previous_generation;
-        self.previous_media_path_type = undo.previous_media_path_type;
         self.pending_binding_requests = undo.pending_binding_requests;
         self.early_requests = undo.early_requests;
         self.triggered_queue = undo.triggered_queue;

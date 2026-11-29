@@ -27,13 +27,13 @@ mod agent_open_rows_test;
 #[cfg(test)]
 mod agent_ported_test;
 #[cfg(test)]
-mod agent_relay_policy_restart_test;
-#[cfg(test)]
 mod agent_rfc6544_mdns_test;
 #[cfg(test)]
 mod agent_rfc7675_test;
 #[cfg(test)]
 mod agent_rfc8445_test;
+#[cfg(test)]
+mod agent_relay_policy_restart_test;
 #[cfg(test)]
 mod agent_stun_rows_test;
 #[cfg(test)]
@@ -512,12 +512,6 @@ pub struct Agent {
     pub(crate) retired_media_path: Option<(MediaPath, Instant)>,
     /// The credentials and consent state that go with `previous_media_path`.
     pub(crate) previous_generation: Option<PreviousGeneration>,
-    /// The type of the local candidate `previous_media_path` leaves from (a learned one's: its
-    /// base's), so that a later restart can tell whether the candidate types then allowed
-    /// still allow it ([`Agent::set_candidate_types`]).
-    pub(crate) previous_media_path_type: Option<CandidateType>,
-    /// The same for `retired_media_path`.
-    pub(crate) retired_media_path_type: Option<CandidateType>,
     /// The session an ICE restart replaced, while that restart can be taken back
     /// ([`Agent::apply_restart_revertible`]).
     pub(crate) restart_undo: Option<Box<restart_undo::RestartUndo>>,
@@ -811,8 +805,6 @@ impl Agent {
             previous_media_path: None,
             retired_media_path: None,
             previous_generation: None,
-            previous_media_path_type: None,
-            retired_media_path_type: None,
             restart_undo: None,
             candidate_pairs: vec![],
 
@@ -2654,14 +2646,8 @@ impl Agent {
     /// Replaces the candidate types the agent accepts as local candidates from now on
     /// (`AgentConfig::candidate_types`; empty means the default set).
     ///
-    /// Candidates already added stay, and so does the pair in use: a new ICE transport policy
-    /// takes effect at the next gathering (RFC 9429, Section 4.1.18; W3C webrtc-pc "set the
-    /// configuration": "no action will be taken until the next gathering phase. If a script
-    /// wants this to happen immediately, it should do an ICE restart"). The next ICE restart
-    /// ([`Agent::apply_restart`]) drops the local candidates of a type no longer allowed, and
-    /// does not keep the path in use when its local candidate is of such a type (the W3C
-    /// "relay" policy: "The ICE Agent uses only media relay candidates"). A lite agent keeps
-    /// host candidates only.
+    /// Candidates already added stay: a new ICE transport policy takes effect at the next
+    /// gathering (RFC 9429, Section 4.1.18). A lite agent keeps host candidates only.
     pub fn set_candidate_types(&mut self, candidate_types: Vec<CandidateType>) {
         if self.lite {
             return;
@@ -2722,11 +2708,10 @@ impl Agent {
 
     /// The path data (DTLS, SRTP) is sent on and accepted from: the selected pair's, and
     /// during an ICE restart, until the restart selects a pair, the one the session had when
-    /// the restart was applied, if the candidate types allowed then still allow its local
-    /// candidate ([`Agent::set_candidate_types`]).
+    /// the restart was applied.
     ///
-    /// RFC 8445 Section 9: "during the restart, data can continue to be sent using existing
-    /// data sessions". Without it every packet between
+    /// RFC 8445 Section 9: "the ICE agent continues to use the previously selected candidate
+    /// pair until a new pair is selected by the restart". Without it every packet between
     /// `apply_restart` and the first nomination of the new generation was dropped, on both
     /// sides, for as long as the offer/answer exchange took.
     ///
@@ -2785,45 +2770,6 @@ impl Agent {
         }
         let pair = &self.candidate_pairs[self.get_best_valid_candidate_pair()?];
         Some(self.path_of(pair.local_index, pair.remote_index))
-    }
-
-    /// The type of the local candidate [`Agent::media_path`] leaves from, found the way
-    /// `media_path` finds the path. A learned (peer-reflexive) local candidate is of its base's
-    /// type: its packets leave from that candidate's base (RFC 8445 Section 7.2.5.3.1).
-    fn media_path_local_type(&self) -> Option<CandidateType> {
-        if let Some(pair_index) = self.get_selected_pair() {
-            return Some(self.path_local_type(self.candidate_pairs[pair_index].local_index));
-        }
-        if self.previous_media_path.is_some() {
-            return self.previous_media_path_type;
-        }
-        if self.nominating_media_path().is_some() {
-            let pair = self.candidate_pairs[self.nominated_pair?];
-            return Some(self.path_local_type(pair.local_index));
-        }
-        if self.valid_media_path().is_some() {
-            let pair = self.candidate_pairs[self.get_best_valid_candidate_pair()?];
-            return Some(self.path_local_type(pair.local_index));
-        }
-        None
-    }
-
-    /// The type of local candidate `local_index`, a learned one's being its base's (see
-    /// `media_path_local_type`); a learned one whose base is gone stays peer-reflexive.
-    fn path_local_type(&self, local_index: usize) -> CandidateType {
-        let local = &self.local_candidates[local_index];
-        if local.candidate_type() != CandidateType::PeerReflexive {
-            return local.candidate_type();
-        }
-        let (base, network_type) = (local.base_addr(), local.network_type());
-        self.local_candidates
-            .iter()
-            .find(|c| {
-                c.candidate_type() != CandidateType::PeerReflexive
-                    && c.network_type() == network_type
-                    && c.base_addr() == base
-            })
-            .map_or(CandidateType::PeerReflexive, |c| c.candidate_type())
     }
 
     fn path_of(&self, local_index: usize, remote_index: usize) -> MediaPath {
@@ -3115,36 +3061,6 @@ impl Agent {
             }
             _ => self.previous_generation.take(),
         };
-        // The candidate types allowed now: a new ICE transport policy takes effect with the
-        // restart (W3C webrtc-pc "set the configuration": "If a script wants this to happen
-        // immediately, it should do an ICE restart"), and the "relay" policy allows the ICE
-        // agent "only media relay candidates". RFC 8445 Section 9 lets data "continue to be
-        // sent using existing data sessions" during a restart, a permission: a path whose local
-        // candidate is of a type no longer allowed is not kept (the peer would go on learning
-        // the address the policy hides, and receiving from it), so the agent checks until the
-        // new generation selects a pair. Nor is a retired one.
-        let previous_media_path_type = previous_media_path.and(self.media_path_local_type());
-        let allowed =
-            |t: Option<CandidateType>| t.is_some_and(|t| self.candidate_types.contains(&t));
-        let (previous_media_path, previous_generation) = if allowed(previous_media_path_type) {
-            (previous_media_path, previous_generation)
-        } else {
-            if let Some(path) = previous_media_path {
-                debug!(
-                    "[{}]: not keeping the path {} -> {} across the ICE restart: its local candidate ({:?}) is not of a type now allowed ({:?})",
-                    self.get_name(),
-                    path.local_addr,
-                    path.peer_addr,
-                    previous_media_path_type,
-                    self.candidate_types
-                );
-            }
-            (None, None)
-        };
-        if self.retired_media_path.is_some() && !allowed(self.retired_media_path_type) {
-            self.retired_media_path = None;
-            self.retired_media_path_type = None;
-        }
 
         if let Some(credentials) = self.ufrag_pwd.pending_local_credentials.take() {
             self.ufrag_pwd.local_credentials = credentials;
@@ -3172,14 +3088,6 @@ impl Agent {
         }
         // A withdrawn candidate is not the new session's.
         self.local_candidates.retain(|c| !c.withdrawn);
-        // Nor is a kept one of a type no longer allowed (`set_candidate_types`): the restart is
-        // the next gathering phase, where a new ICE transport policy takes effect (RFC 9429
-        // Section 4.1.18), and the "relay" policy allows "only media relay candidates" (W3C
-        // webrtc-pc `RTCIceTransportPolicy`). Kept, the new generation would pair it, check it
-        // and select the very path the policy rules out.
-        let candidate_types = self.candidate_types.clone();
-        self.local_candidates
-            .retain(|c| candidate_types.contains(&c.candidate_type()));
         self.delete_all_candidates(true);
         for c in &mut self.local_candidates {
             c.restart_generation = false;
@@ -3187,7 +3095,6 @@ impl Agent {
         }
         self.reevaluate_kept_host_candidates();
         self.previous_media_path = previous_media_path;
-        self.previous_media_path_type = previous_media_path.and(previous_media_path_type);
         self.previous_generation = previous_media_path.and(previous_generation);
         self.start(now);
 
@@ -3438,7 +3345,6 @@ impl Agent {
             if let Some(previous) = self.previous_media_path.take() {
                 let now = now.unwrap_or(self.clock);
                 self.retired_media_path = Some((previous, now + RETIRED_MEDIA_PATH_GRACE));
-                self.retired_media_path_type = self.previous_media_path_type.take();
             }
             self.previous_generation = None;
 
