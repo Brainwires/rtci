@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ChaCha20-Poly1305) and HMAC (SRTP HMAC-SHA1, the DTLS AES-CBC suites' MAC, every HMAC-based
   derivation), the ring provider's ChaCha20-Poly1305, and AES-CCM with either provider in an
   optimised build too. Cost: an overwrite of the measured depth of that path per record (4 KiB
-  optimised, checked by a high-water probe test; 128 KiB unoptimised; a first 32 KiB form cost
+  optimised, 8 KiB for AWS-LC's HMAC, checked by a high-water probe test; about 50 to 60 ns per
+  AEAD record, within the benchmark gate, bench run 46285582566; 128 KiB unoptimised; a first 32 KiB form cost
   about 350 ns per record and failed the benchmark gate, bench run 46281647380); ring's
   AES-GCM and the SRTP AES-CM / HMAC path of the ring provider are untouched. New
   `rtci_crypto::set_record_stack_erasure(bool)` (process-wide, on by default) and

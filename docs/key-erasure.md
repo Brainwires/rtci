@@ -233,12 +233,18 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
 **The record overwrite (must-3).** `crypto::set_record_stack_erasure(bool)`, on by default, makes
 each call of the paths above (AWS-LC's AEAD and HMAC, ring's ChaCha20-Poly1305, AES-CCM) run under
 a frame of its own followed by an overwrite of the stack below, as deep as that path was measured
-to dirty (`record_depth` in rtci-crypto/src/secret.rs: 4 KiB per path in an optimised build, 128
-KiB unoptimised; the high-water probe `each_record_path_dirties_no_more_stack_than_its_overwrite`
+to dirty (`record_depth` in rtci-crypto/src/secret.rs, optimised: 4 KiB for AWS-LC's AEAD, ring's
+ChaCha20-Poly1305 and AES-CCM, 8 KiB for AWS-LC's HMAC; 128 KiB unoptimised; measured optimised
+by the probe, runs 46285590132 / 46285596360, x86-64 Linux / AArch64 macOS: AWS-LC AES-GCM at most
+2,752 / 1,160 bytes, ChaCha20-Poly1305 1,192 / 792, HMAC-SHA1 5,256 / 5,304; the high-water probe `each_record_path_dirties_no_more_stack_than_its_overwrite`
 fails when a path dirties more than its depth less 512 bytes, and prints each depth). The first
 form overwrote 32 KiB per record, which cost about 340 to 370 ns per record (bench run
 46281647380: AWS-LC AES-128-GCM DTLS records x2.1, SRTP AES-GCM packets x1.6 to x1.9, ChaCha20-
-Poly1305 x1.5, AES-CCM x1.2): over the benchmark gate everywhere. Why
+Poly1305 x1.5, AES-CCM x1.2): over the benchmark gate everywhere. At 4 KiB the AEAD paths cost 50 to 60 ns per record and are
+within the gate (bench run 46285582566: AWS-LC AES-128-GCM DTLS records x1.10 to x1.12, SRTP
+AES-GCM x1.09; every row `same`); the 8 KiB HMAC overwrite is expected near 100 to 120 ns per
+message, measured by `rtci-srtp:bench` `Encrypt/RTP/AES-CM-HMAC-SHA1-80/aws-lc-rs` and
+`Decrypt/...` (added for it) and `rtci-dtls:record_protection` AES-256-CBC. Why
 an overwrite and not a zeroizing buffer, per path: in each the copy is made inside code the crate
 does not control (AWS-LC's C frames for HMAC contexts and the GHASH table; ring's ChaCha20 key
 copy; RustCrypto's `aes` round keys under `ccm`), so there is no buffer of the crate's to hold

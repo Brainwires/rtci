@@ -202,7 +202,8 @@ pub fn record_stack_erasure() -> bool {
 /// optimised build, and so how much is overwritten after it. Measured by
 /// `record_stack_depth_tests` (a high-water probe: the stack below is filled with a marker,
 /// the provider call is made, and the lowest byte it changed is found), which fails when a
-/// path dirties more than its depth here less a 512-byte margin; the residue measurements
+/// path dirties more than its depth here less a 512-byte margin (every path is measured and
+/// printed before it fails, naming each that is too shallow); the residue measurements
 /// (`rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`) assert the result. An
 /// unoptimised build overwrites [`SCRUB_STACK_BYTES`] (128 KiB): its frames are many times
 /// larger and nobody benchmarks it. A 32 KiB overwrite per record cost about 350 ns (bench
@@ -215,12 +216,15 @@ pub(crate) mod record_depth {
             bytes
         }
     }
-    /// The AWS-LC provider's AEAD (AES-GCM, ChaCha20-Poly1305) seal and open.
+    /// The AWS-LC provider's AEAD (AES-GCM, ChaCha20-Poly1305) seal and open: measured at most
+    /// 2,752 bytes (AES-GCM seal, x86-64 Linux) and 1,160 (AArch64 macOS).
     #[cfg(feature = "crypto-aws-lc-rs")]
     pub(crate) const AWS_LC_AEAD: usize = optimised(4 * 1024);
-    /// The AWS-LC provider's HMAC (SHA-1, SHA-256, SHA-384, SHA-512).
+    /// The AWS-LC provider's HMAC (SHA-1, SHA-256, SHA-384, SHA-512): measured 5,256 bytes on
+    /// x86-64 Linux and 5,304 on AArch64 macOS for HMAC-SHA1 (probe runs 46285590132,
+    /// 46285596360), so 8 KiB.
     #[cfg(feature = "crypto-aws-lc-rs")]
-    pub(crate) const AWS_LC_HMAC: usize = optimised(4 * 1024);
+    pub(crate) const AWS_LC_HMAC: usize = optimised(8 * 1024);
     /// The ring provider's ChaCha20-Poly1305 seal and open.
     #[cfg(feature = "crypto-ring")]
     pub(crate) const RING_CHACHA20: usize = optimised(4 * 1024);
@@ -325,19 +329,17 @@ mod record_stack_erasure_tests {
         end - lowest
     }
 
-    /// Asserts that `path`'s measured depth fits its overwrite with a 512-byte margin, and
-    /// prints it.
-    fn assert_within(path: &str, depth: usize, overwrite: usize) {
-        println!("RECORD DEPTH {path}: {depth} bytes (overwrite {overwrite})");
-        assert!(
-            depth < PROBE_BYTES,
-            "{path}: the call wrote below the whole probe area ({PROBE_BYTES} bytes)"
+    /// Records `path`'s measured depth against its overwrite and prints it; a path that does
+    /// not fit with a 512-byte margin is added to `short`.
+    fn assert_within(short: &mut Vec<String>, path: &str, depth: usize, overwrite: usize) {
+        let fits = depth < PROBE_BYTES && depth + 512 <= overwrite;
+        println!(
+            "RECORD DEPTH {path}: {depth} bytes (overwrite {overwrite}){}",
+            if fits { "" } else { " TOO SHALLOW" }
         );
-        assert!(
-            depth + 512 <= overwrite,
-            "{path}: one record call writes {depth} bytes of stack below its caller, more than \
-             its overwrite ({overwrite} bytes) less a 512-byte margin: raise `record_depth`"
-        );
+        if !fits {
+            short.push(format!("{path}: {depth} bytes, overwrite {overwrite}"));
+        }
     }
 
     fn aead_key_len(algorithm: crate::AeadAlgorithm) -> usize {
@@ -385,6 +387,7 @@ mod record_stack_erasure_tests {
         let _setting = SETTING.lock().unwrap_or_else(|e| e.into_inner());
         set_record_stack_erasure(false);
         let result = std::panic::catch_unwind(|| {
+            let mut short = Vec::new();
             #[cfg(feature = "crypto-aws-lc-rs")]
             {
                 let provider = crate::providers::AwsLcRsProvider::new();
@@ -395,11 +398,13 @@ mod record_stack_erasure_tests {
                 ] {
                     let (seal, open) = aead_depths(&provider, algorithm);
                     assert_within(
+                        &mut short,
                         &format!("aws-lc-rs {algorithm:?} seal"),
                         seal,
                         record_depth::AWS_LC_AEAD,
                     );
                     assert_within(
+                        &mut short,
                         &format!("aws-lc-rs {algorithm:?} open"),
                         open,
                         record_depth::AWS_LC_AEAD,
@@ -417,6 +422,7 @@ mod record_stack_erasure_tests {
                     let mut out = vec![0u8; algorithm.output_len()];
                     let depth = depth_of(|| mac.sign(&[&data], &mut out).expect("signed"));
                     assert_within(
+                        &mut short,
                         &format!("aws-lc-rs HMAC {algorithm:?}"),
                         depth,
                         record_depth::AWS_LC_HMAC,
@@ -428,11 +434,13 @@ mod record_stack_erasure_tests {
                 ] {
                     let (seal, open) = aead_depths(&provider, algorithm);
                     assert_within(
+                        &mut short,
                         &format!("aws-lc-rs {algorithm:?} seal"),
                         seal,
                         record_depth::CCM,
                     );
                     assert_within(
+                        &mut short,
                         &format!("aws-lc-rs {algorithm:?} open"),
                         open,
                         record_depth::CCM,
@@ -444,11 +452,13 @@ mod record_stack_erasure_tests {
                 let provider = crate::providers::RingProvider::new();
                 let (seal, open) = aead_depths(&provider, crate::AeadAlgorithm::ChaCha20Poly1305);
                 assert_within(
+                    &mut short,
                     "ring ChaCha20Poly1305 seal",
                     seal,
                     record_depth::RING_CHACHA20,
                 );
                 assert_within(
+                    &mut short,
                     "ring ChaCha20Poly1305 open",
                     open,
                     record_depth::RING_CHACHA20,
@@ -458,10 +468,25 @@ mod record_stack_erasure_tests {
                     crate::AeadAlgorithm::Aes128Ccm8,
                 ] {
                     let (seal, open) = aead_depths(&provider, algorithm);
-                    assert_within(&format!("ring {algorithm:?} seal"), seal, record_depth::CCM);
-                    assert_within(&format!("ring {algorithm:?} open"), open, record_depth::CCM);
+                    assert_within(
+                        &mut short,
+                        &format!("ring {algorithm:?} seal"),
+                        seal,
+                        record_depth::CCM,
+                    );
+                    assert_within(
+                        &mut short,
+                        &format!("ring {algorithm:?} open"),
+                        open,
+                        record_depth::CCM,
+                    );
                 }
             }
+            assert!(
+                short.is_empty(),
+                "record paths that write more stack below their caller than their overwrite \
+                 covers less a 512-byte margin (raise `record_depth`): {short:#?}"
+            );
         });
         set_record_stack_erasure(true);
         if let Err(panic) = result {
