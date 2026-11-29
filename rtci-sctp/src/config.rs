@@ -308,7 +308,7 @@ impl TransportConfig {
     /// T3-rtx timer runs throughout (RFC 3758 3.5 C5). The delay holds back the receiver's
     /// delivery of what it keeps for reordering behind the abandoned message (F3's NOTE).
     pub fn with_forward_tsn_delay(mut self, value: Option<Duration>) -> Self {
-        self.forward_tsn_delay = value.map(|delay| delay.min(MAX_FORWARD_TSN_DELAY));
+        self.forward_tsn_delay = value.map(|delay| delay.max(Duration::ZERO));
         self
     }
 
