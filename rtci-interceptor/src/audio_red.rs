@@ -230,7 +230,7 @@ impl SendStream {
         };
         self.loss = Some(loss);
         self.lossy = if self.lossy {
-            loss >= RED_AUDIO_LOSS_ON / 2.0
+            loss >= RED_AUDIO_LOSS_ON
         } else {
             loss >= RED_AUDIO_LOSS_ON
         };
