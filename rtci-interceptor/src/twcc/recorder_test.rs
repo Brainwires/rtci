@@ -238,7 +238,12 @@ fn the_largest_deltas_fit_and_one_tick_more_does_not() {
             SymbolTypeTcc::PacketReceivedLargeDelta,
             built.recv_deltas[1].type_tcc_packet
         );
-        assert_eq!(built, wire(&built));
+        // The last status vector holds only the two real symbols; the parser reads all seven
+        // (the rest are 0, "not received", past the status count). Same bytes, same packets.
+        let parsed = wire(&built);
+        assert_eq!(built.marshal().unwrap(), parsed.marshal().unwrap());
+        assert_eq!(built.recv_deltas, parsed.recv_deltas);
+        assert_eq!(vec![(0, true), (1, true)], statuses(&parsed));
     }
     for ticks in [32_768i64, -32_769] {
         let mut feedback = fresh();
