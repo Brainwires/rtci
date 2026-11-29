@@ -687,10 +687,8 @@ impl RTCPeerConnection {
         if ice.has_pending_restart() {
             return (None, vec![]);
         }
+        // MUTATION: the values used whatever the setting says (the code before jsep-100).
         if !offer
-            && self
-                .setting_engine
-                .answer_destination_from_remote_candidates
             && let Some((address, port)) = self
                 .remote_description()
                 .and_then(|r| r.parsed.as_ref())
