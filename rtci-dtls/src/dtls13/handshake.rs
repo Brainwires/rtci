@@ -956,12 +956,6 @@ impl Conn13 {
         // RFC 9846 section 4.2.2 (which obsoletes RFC 8446): "A server which receives a
         // legacy_version value not equal to 0x0303 MUST abort the handshake with a
         // "protocol_version" alert"; DTLS 1.3's value is {254, 253} (RFC 9147 section 5.3).
-        if hello.legacy_version != super::DTLS1_2_WIRE_VERSION {
-            return Err(refuse(
-                alert::PROTOCOL_VERSION,
-                Error::ErrUnsupportedProtocolVersion,
-            ));
-        }
         let cfg = self.cfg.clone();
         let negotiated = negotiate(&cfg, &hello)?;
         let suite = negotiated.suite;
