@@ -4236,6 +4236,14 @@ impl RTCPeerConnection {
             return Err(Error::InvalidStateError);
         }
         if !candidate_value.is_empty() {
+            // RFC 8305 section 4: a host address not seen before means the network changed,
+            // and the history of server addresses is flushed.
+            if is_host
+                && let Ok(c) = ice::candidate::unmarshal_candidate(candidate_value)
+                && let Ok(ip) = c.address().parse::<std::net::IpAddr>()
+            {
+                self.streams.history.interface(ip);
+            }
             self.add_ice_local_candidate(
                 candidate_value,
                 local_candidate.url.as_deref(),

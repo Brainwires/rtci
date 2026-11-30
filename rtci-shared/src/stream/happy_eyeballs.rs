@@ -8,8 +8,8 @@
 //! Resolution Delay on IPv4 while IPv6 is outstanding, and a late answer joins the addresses
 //! not yet tried.
 
-use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 /// RFC 8305 section 8: the recommended Connection Attempt Delay.
@@ -26,9 +26,49 @@ pub const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 /// Address Family Count" of one), each family keeping its own order. IPv6 is preferred, as
 /// the RFC's default; duplicates are dropped.
 pub fn sort_addresses(addresses: &[SocketAddr], prefer_ipv6: bool) -> Vec<SocketAddr> {
+    sort_addresses_ranked(addresses, prefer_ipv6, |_| AddressRank::default())
+}
+
+/// What the history says of one address, for the order of the attempts
+/// ([`AddressHistory::rank`]): lower first. The default (nothing known) sorts after an
+/// address that answered and before one whose last attempt failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AddressRank {
+    /// The last attempt on the address failed (RFC 6724 rule 1, "Avoid unusable
+    /// destinations").
+    failed: bool,
+    /// The time the last successful attempt took to its first answer; `Duration::MAX` for an
+    /// address never used (RFC 8305 section 4: lower RTTs first, used addresses before unused
+    /// ones).
+    rtt: Duration,
+}
+
+impl Default for AddressRank {
+    fn default() -> Self {
+        Self {
+            failed: false,
+            rtt: Duration::MAX,
+        }
+    }
+}
+
+/// As [`sort_addresses`], each family ordered first by `rank` (lower first; the given order
+/// among equal ranks).
+pub fn sort_addresses_ranked(
+    addresses: &[SocketAddr],
+    prefer_ipv6: bool,
+    rank: impl Fn(&SocketAddr) -> AddressRank,
+) -> Vec<SocketAddr> {
+    let mut ranked: Vec<SocketAddr> = vec![];
+    for a in addresses {
+        if !ranked.contains(a) {
+            ranked.push(*a);
+        }
+    }
+    ranked.sort_by_key(|a| rank(a));
     let mut first: VecDeque<SocketAddr> = VecDeque::new();
     let mut second: VecDeque<SocketAddr> = VecDeque::new();
-    for a in addresses {
+    for a in &ranked {
         if first.contains(a) || second.contains(a) {
             continue;
         }
@@ -51,6 +91,70 @@ pub fn sort_addresses(addresses: &[SocketAddr], prefer_ipv6: bool) -> Vec<Socket
     out
 }
 
+/// What attempts on a server's addresses came to, for the order of later attempts (RFC 8305
+/// section 4): "If the client is stateful and has a history of expected round-trip times
+/// (RTTs) for the routes to access each address, it SHOULD add a Destination Address Selection
+/// rule between rules 8 and 9 that prefers addresses with lower RTTs. If the client keeps
+/// track of which addresses it used in the past, it SHOULD add another Destination Address
+/// Selection rule between the RTT rule and rule 9, which prefers used addresses over unused
+/// ones." An address whose last attempt failed goes last (RFC 6724 rule 1).
+///
+/// "This historical data MUST NOT be used across different network interfaces and SHOULD be
+/// flushed whenever a device changes the network to which it is attached." Every outcome is
+/// kept under the local address it was had from (the interface), and read back only for that
+/// local address; [`interface`](Self::interface) flushes the history when a local address not
+/// seen before appears once any is known.
+#[derive(Debug, Clone, Default)]
+pub struct AddressHistory {
+    entries: HashMap<(IpAddr, SocketAddr), AddressRank>,
+    interfaces: HashSet<IpAddr>,
+}
+
+impl AddressHistory {
+    /// An attempt from `local` to `remote` was answered, `rtt` after it started.
+    pub fn succeeded(&mut self, local: IpAddr, remote: SocketAddr, rtt: Duration) {
+        self.entries.insert(
+            (local, remote),
+            AddressRank {
+                failed: false,
+                rtt: rtt.min(Duration::MAX - Duration::from_nanos(1)),
+            },
+        );
+    }
+
+    /// An attempt from `local` to `remote` failed (went unanswered, or its connection or
+    /// handshake failed). What the address took when it last answered is kept.
+    pub fn failed(&mut self, local: IpAddr, remote: SocketAddr) {
+        self.entries.entry((local, remote)).or_default().failed = true;
+    }
+
+    /// The rank of `remote` for attempts from `local` (nothing known: the default).
+    pub fn rank(&self, local: IpAddr, remote: SocketAddr) -> AddressRank {
+        self.entries
+            .get(&(local, remote))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// A local address of a host interface the application gave: the first ones are noted;
+    /// one not seen before once any is known means the device's network changed, and the
+    /// history is flushed (RFC 8305 section 4).
+    pub fn interface(&mut self, local: IpAddr) {
+        if self.interfaces.contains(&local) {
+            return;
+        }
+        if !self.interfaces.is_empty() {
+            self.entries.clear();
+        }
+        self.interfaces.insert(local);
+    }
+
+    /// Whether nothing is known.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// One Happy Eyeballs race over sorted addresses: [`next_attempt`](Self::next_attempt) says
 /// which address to try when, a failure moves to the next at once, the first success ends it
 /// (the attempts still running are to be cancelled, the rest ignored).
@@ -69,6 +173,10 @@ pub struct HappyEyeballs {
     hold_until: Option<Instant>,
     /// Whether the last address tried was IPv6.
     last_ipv6: Option<bool>,
+    /// The ranks of the addresses that arrived by [`Self::answer_ranked`].
+    ranks: Vec<(SocketAddr, AddressRank)>,
+    /// When each address tried was started.
+    started: Vec<(SocketAddr, Instant)>,
 }
 
 impl HappyEyeballs {
@@ -85,6 +193,8 @@ impl HappyEyeballs {
             awaiting: (false, false),
             hold_until: None,
             last_ipv6: None,
+            ranks: vec![],
+            started: vec![],
         }
     }
 
@@ -109,6 +219,26 @@ impl HappyEyeballs {
         addresses: &[SocketAddr],
         prefer_ipv6: bool,
     ) {
+        self.answer_ranked(now, ipv6, addresses, prefer_ipv6, |_| {
+            AddressRank::default()
+        });
+    }
+
+    /// As [`Self::answer`], each family of the addresses not yet tried ordered by `rank` first
+    /// ([`sort_addresses_ranked`]; the ranks of earlier answers are kept).
+    pub fn answer_ranked(
+        &mut self,
+        now: Instant,
+        ipv6: bool,
+        addresses: &[SocketAddr],
+        prefer_ipv6: bool,
+        rank: impl Fn(&SocketAddr) -> AddressRank,
+    ) {
+        for a in addresses {
+            if !self.ranks.iter().any(|(r, _)| r == a) {
+                self.ranks.push((*a, rank(a)));
+            }
+        }
         if ipv6 {
             self.awaiting.0 = false;
             // The IPv6 answer ends any wait for it.
@@ -131,7 +261,23 @@ impl HappyEyeballs {
         let mut pending: Vec<SocketAddr> = self.remaining.drain(..).collect();
         pending.extend(fresh);
         let first = self.last_ipv6.map_or(prefer_ipv6, |last| !last);
-        self.remaining = sort_addresses(&pending, first).into();
+        let ranks = &self.ranks;
+        self.remaining = sort_addresses_ranked(&pending, first, |a| {
+            ranks
+                .iter()
+                .find(|(r, _)| r == a)
+                .map_or_else(AddressRank::default, |(_, rank)| *rank)
+        })
+        .into();
+    }
+
+    /// When the attempt on `address` was started, if it was.
+    pub fn started_at(&self, address: SocketAddr) -> Option<Instant> {
+        self.started
+            .iter()
+            .rev()
+            .find(|(a, _)| *a == address)
+            .map(|(_, at)| *at)
     }
 
     /// Whether a family has yet to answer.
@@ -159,6 +305,7 @@ impl HappyEyeballs {
         let address = self.remaining.pop_front()?;
         self.last_ipv6 = Some(address.is_ipv6());
         self.last_start = Some(now);
+        self.started.push((address, now));
         self.running += 1;
         Some(address)
     }
@@ -229,6 +376,76 @@ mod tests {
         );
         assert_eq!(sort_addresses(&list, false)[0], a("192.0.2.1:3478"));
         assert_eq!(sort_addresses(&[], true), vec![]);
+    }
+
+    /// RFC 8305 section 4: within each family, an address that answered goes first (the
+    /// faster first), an unknown one next, one whose last attempt failed last; the families
+    /// still alternate, the preferred one first. History is read back only for the local
+    /// address it was had from, and a new interface flushes it.
+    #[test]
+    fn history_orders_each_family_and_stays_with_its_interface() {
+        let base = a("10.0.0.1:0").ip();
+        let other = a("10.0.1.1:0").ip();
+        let list = [
+            a("192.0.2.1:3478"),
+            a("192.0.2.2:3478"),
+            a("192.0.2.3:3478"),
+            a("192.0.2.4:3478"),
+            a("[2001:db8::1]:3478"),
+            a("[2001:db8::2]:3478"),
+        ];
+        let mut h = AddressHistory::default();
+        h.interface(base);
+        h.interface(other);
+        h.failed(base, a("192.0.2.1:3478"));
+        h.succeeded(base, a("192.0.2.3:3478"), Duration::from_millis(80));
+        h.succeeded(base, a("192.0.2.4:3478"), Duration::from_millis(20));
+        h.succeeded(base, a("[2001:db8::2]:3478"), Duration::from_millis(30));
+        assert_eq!(
+            sort_addresses_ranked(&list, true, |r| h.rank(base, *r)),
+            vec![
+                a("[2001:db8::2]:3478"),
+                a("192.0.2.4:3478"),
+                a("[2001:db8::1]:3478"),
+                a("192.0.2.3:3478"),
+                a("192.0.2.2:3478"),
+                a("192.0.2.1:3478"),
+            ]
+        );
+        // Another interface: nothing of `base`'s history.
+        assert_eq!(
+            sort_addresses_ranked(&list, true, |r| h.rank(other, *r)),
+            sort_addresses(&list, true)
+        );
+        // A failure after a success: last again.
+        h.failed(base, a("192.0.2.4:3478"));
+        assert_eq!(
+            sort_addresses_ranked(&list, false, |r| h.rank(base, *r))[..2],
+            [a("192.0.2.3:3478"), a("[2001:db8::2]:3478")]
+        );
+        // A new interface: the network changed, the history is gone.
+        h.interface(a("10.0.2.1:0").ip());
+        assert!(h.is_empty());
+    }
+
+    /// Answers per family keep the ranks: a late IPv4 answer is ranked into the addresses not
+    /// yet tried, and the start of each attempt is remembered.
+    #[test]
+    fn answers_are_ranked_and_starts_remembered() {
+        let t0 = Instant::now();
+        let mut race = HappyEyeballs::awaiting_answers(CONNECTION_ATTEMPT_DELAY);
+        let bad = a("192.0.2.1:1");
+        let good = a("192.0.2.2:1");
+        let rank = |r: &SocketAddr| {
+            let mut h = AddressHistory::default();
+            h.failed(a("10.0.0.1:0").ip(), bad);
+            h.rank(a("10.0.0.1:0").ip(), *r)
+        };
+        race.answer_ranked(t0, true, &[], true, rank);
+        race.answer_ranked(t0, false, &[bad, good], true, rank);
+        assert_eq!(race.next_attempt(t0), Some(good));
+        assert_eq!(race.started_at(good), Some(t0));
+        assert_eq!(race.started_at(bad), None);
     }
 
     #[test]

@@ -6,10 +6,10 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 624; rows that
-  apply: 5136.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5136 of 5136 (100.0 %).
-- Tested as the default (`tested`): 5096 of 5136 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 623; rows that
+  apply: 5137.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5137 of 5137 (100.0 %).
+- Tested as the default (`tested`): 5097 of 5137 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
 - Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |

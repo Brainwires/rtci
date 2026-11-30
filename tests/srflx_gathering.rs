@@ -946,3 +946,185 @@ fn servers_set_by_set_configuration_are_asked_from_the_next_gathering_phase() ->
     );
     Ok(())
 }
+
+/// Answers every name the engine asked the driver for with `addresses`, once each.
+fn resolve_all(
+    h: &mut Harness,
+    answered: &mut std::collections::HashSet<u64>,
+    addresses: &[SocketAddr],
+) -> Result<()> {
+    let queries: Vec<u64> = h
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            StreamCommand::Resolve { query, .. } => Some(*query),
+            _ => None,
+        })
+        .filter(|q| !answered.contains(q))
+        .collect();
+    assert!(!queries.is_empty(), "the engine resolves the name");
+    for query in queries {
+        answered.insert(query);
+        h.pc.handle_stream_event(
+            h.now,
+            StreamEvent::Resolved {
+                query,
+                addresses: addresses.to_vec(),
+            },
+        )?;
+    }
+    h.pump();
+    Ok(())
+}
+
+/// The server of the first Binding request sent from `base` after the first `since` writes.
+fn first_server_from(h: &Harness, since: usize, base: SocketAddr) -> Option<SocketAddr> {
+    h.sent[since..].iter().find_map(|(_, w)| {
+        let mut m = Message::new();
+        (w.transport.local_addr == base
+            && m.unmarshal_binary(&w.message).is_ok()
+            && m.typ == BINDING_REQUEST)
+            .then_some(w.transport.peer_addr)
+    })
+}
+
+/// Answers the last Binding request sent from `base` to `server`.
+fn answer_last(h: &mut Harness, base: SocketAddr, server: SocketAddr, mapped: &str) {
+    let request = h
+        .requests_to(server)
+        .into_iter()
+        .rev()
+        .find(|(_, local, _)| *local == base)
+        .map(|(_, _, m)| m)
+        .expect("a request from the base");
+    h.answer(&request, server, base, mapped);
+}
+
+/// A new ICE generation whose gathering starts from `hosts` again.
+fn restart_with(h: &mut Harness, hosts: &[&str]) -> Result<()> {
+    h.pc.restart_ice();
+    let offer = h.pc.create_offer(None)?;
+    h.pc.set_local_description(h.now, offer)?;
+    h.pump();
+    for host in hosts {
+        h.add_host(host)?;
+    }
+    Ok(())
+}
+
+/// The STUN server's two addresses: the first never answers, the second does.
+const SILENT: &str = "192.0.2.10:3478";
+const ANSWERS: &str = "192.0.2.11:3478";
+
+/// A name that resolves to `SILENT` then `ANSWERS`, asked from `HOST`: `SILENT` first (the
+/// resolver's order), `ANSWERS` 250 ms later (RFC 8305 section 5), which answers.
+fn learn_the_answering_address(
+    extra_hosts: &[&str],
+) -> Result<(Harness, std::collections::HashSet<u64>)> {
+    let mut h = Harness::new(
+        &["stun:stun.rtc.test:3478"],
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .build(),
+    )?;
+    h.serve_streams = true;
+    let mut answered = std::collections::HashSet::new();
+    h.add_host(HOST)?;
+    for host in extra_hosts {
+        h.add_host(host)?;
+    }
+    resolve_all(&mut h, &mut answered, &[a(SILENT), a(ANSWERS)])?;
+    h.advance_to(h.now + Duration::from_millis(50));
+    assert_eq!(
+        first_server_from(&h, 0, a(HOST)),
+        Some(a(SILENT)),
+        "nothing known yet: the resolver's order"
+    );
+    Ok((h, answered))
+}
+
+/// RFC 8305 section 4: "If the client is stateful and has a history of expected round-trip
+/// times (RTTs) for the routes to access each address, it SHOULD add a Destination Address
+/// Selection rule ... that prefers addresses with lower RTTs. If the client keeps track of
+/// which addresses it used in the past, it SHOULD add another Destination Address Selection
+/// rule ..., which prefers used addresses over unused ones." The STUN server's first address
+/// never answered, its second did: the next ICE generation's Binding request goes to the
+/// second first.
+#[test]
+fn an_address_that_answered_is_tried_first_by_the_next_generation() -> Result<()> {
+    let (mut h, mut answered) = learn_the_answering_address(&[])?;
+    h.advance_to(h.now + Duration::from_millis(300));
+    answer_last(&mut h, a(HOST), a(ANSWERS), MAPPED);
+    assert_eq!(h.srflx().len(), 1, "{:?}", h.srflx());
+
+    let mark = h.sent.len();
+    restart_with(&mut h, &[HOST])?;
+    resolve_all(&mut h, &mut answered, &[a(SILENT), a(ANSWERS)])?;
+    h.advance_to(h.now + Duration::from_millis(100));
+    assert_eq!(
+        first_server_from(&h, mark, a(HOST)),
+        Some(a(ANSWERS)),
+        "the address that answered goes first"
+    );
+    Ok(())
+}
+
+/// RFC 8305 section 4: "This historical data MUST NOT be used across different network
+/// interfaces". Two interfaces ask the same two addresses: from `HOST` only the second
+/// answers (the first after the Connection Attempt Delay), from the other interface the first
+/// answers at once. In the next ICE generation each interface goes by its own history: `HOST`
+/// starts with the second address, the other with the first.
+#[test]
+fn the_address_history_of_one_interface_is_not_used_by_another() -> Result<()> {
+    const OTHER: &str = "10.0.1.1:4000";
+    let (mut h, mut answered) = learn_the_answering_address(&[OTHER])?;
+    h.advance_to(h.now + Duration::from_millis(50));
+    assert_eq!(
+        first_server_from(&h, 0, a(OTHER)),
+        Some(a(SILENT)),
+        "the other interface starts with the first address too"
+    );
+    answer_last(&mut h, a(OTHER), a(SILENT), "203.0.113.5:61001");
+    h.advance_to(h.now + Duration::from_millis(300));
+    answer_last(&mut h, a(HOST), a(ANSWERS), MAPPED);
+    assert_eq!(h.srflx().len(), 2, "{:?}", h.srflx());
+
+    let mark = h.sent.len();
+    restart_with(&mut h, &[HOST, OTHER])?;
+    resolve_all(&mut h, &mut answered, &[a(SILENT), a(ANSWERS)])?;
+    h.advance_to(h.now + Duration::from_millis(150));
+    assert_eq!(
+        first_server_from(&h, mark, a(HOST)),
+        Some(a(ANSWERS)),
+        "HOST goes by its own history"
+    );
+    assert_eq!(
+        first_server_from(&h, mark, a(OTHER)),
+        Some(a(SILENT)),
+        "the other interface goes by its own history, not HOST's"
+    );
+    Ok(())
+}
+
+/// RFC 8305 section 4: the history "SHOULD be flushed whenever a device changes the network to
+/// which it is attached". After the second address answered, the application gives a host
+/// candidate of an interface not seen before: the history is gone, and the next generation
+/// starts with the resolver's order again.
+#[test]
+fn a_new_interface_flushes_the_address_history() -> Result<()> {
+    let (mut h, mut answered) = learn_the_answering_address(&[])?;
+    h.advance_to(h.now + Duration::from_millis(300));
+    answer_last(&mut h, a(HOST), a(ANSWERS), MAPPED);
+    h.add_host("10.0.2.1:4000")?;
+
+    let mark = h.sent.len();
+    restart_with(&mut h, &[HOST])?;
+    resolve_all(&mut h, &mut answered, &[a(SILENT), a(ANSWERS)])?;
+    h.advance_to(h.now + Duration::from_millis(100));
+    assert_eq!(
+        first_server_from(&h, mark, a(HOST)),
+        Some(a(SILENT)),
+        "the history was flushed"
+    );
+    Ok(())
+}

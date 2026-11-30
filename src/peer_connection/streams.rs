@@ -152,6 +152,9 @@ pub(crate) struct EngineStreams {
     pub(crate) turn: super::turn_streams::EngineTurn,
     /// The engine's Binding requests to STUN servers.
     pub(crate) srflx: super::srflx::EngineSrflx,
+    /// What attempts on STUN and TURN server addresses came to, per local address: the order
+    /// of later attempts (RFC 8305 section 4).
+    pub(crate) history: shared::stream::happy_eyeballs::AddressHistory,
     /// Per transport, the selected pair (local, remote) and when it was first seen selected:
     /// connections and allocations that did not become the selected pair's are let go
     /// [`CONCLUSION_GRACE`] after that, not at once ([`RTCPeerConnection::ice_settled`]).
@@ -189,6 +192,7 @@ impl EngineStreams {
             end_of_gathering_deferred: HashSet::new(),
             unroutable: 0,
             concluded: Vec::new(),
+            history: shared::stream::happy_eyeballs::AddressHistory::default(),
         }
     }
 

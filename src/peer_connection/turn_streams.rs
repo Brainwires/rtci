@@ -41,7 +41,9 @@ use bytes::BytesMut;
 use ice::url::{ProtoType, SchemeType, Url};
 use log::debug;
 use sansio::Protocol;
-use shared::stream::happy_eyeballs::{CONNECTION_ATTEMPT_DELAY, HappyEyeballs, sort_addresses};
+use shared::stream::happy_eyeballs::{
+    AddressRank, CONNECTION_ATTEMPT_DELAY, HappyEyeballs, sort_addresses_ranked,
+};
 use shared::stream::{Framing, StreamId, StreamLayer};
 use shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use std::collections::{HashMap, HashSet};
@@ -1299,18 +1301,26 @@ impl RTCPeerConnection {
         addresses: &[SocketAddr],
     ) {
         let now = self.pipeline_context.now;
-        if let Some(link) = self.streams.turn.links.iter_mut().find(|l| {
+        if let Some(index) = self.streams.turn.links.iter().position(|l| {
             l.query == Some(query)
                 && (l.state == LinkState::Resolving(query)
                     || (l.state == LinkState::Connecting
                         && l.race.as_ref().is_some_and(HappyEyeballs::awaiting)))
         }) {
+            let ranks = self.turn_address_ranks(index, addresses);
+            let rank = |a: &SocketAddr| {
+                ranks
+                    .iter()
+                    .find(|(r, _)| r == a)
+                    .map_or_else(AddressRank::default, |(_, rank)| *rank)
+            };
+            let link = &mut self.streams.turn.links[index];
             match ipv6 {
                 None => {
                     link.query = None;
                     // No address: an exhausted race, which moves on to the next SRV target
                     // or fails the link (`drive_turn_races`).
-                    let sorted = sort_addresses(addresses, true);
+                    let sorted = sort_addresses_ranked(addresses, true, rank);
                     link.race = Some(HappyEyeballs::new(sorted, CONNECTION_ATTEMPT_DELAY));
                     link.state = LinkState::Connecting;
                 }
@@ -1319,12 +1329,45 @@ impl RTCPeerConnection {
                         .get_or_insert_with(|| {
                             HappyEyeballs::awaiting_answers(CONNECTION_ATTEMPT_DELAY)
                         })
-                        .answer(now, ipv6, addresses, true);
+                        .answer_ranked(now, ipv6, addresses, true, rank);
                     link.state = LinkState::Connecting;
                 }
             }
         }
         self.drive_turn_races(now);
+    }
+
+    /// RFC 8305 section 4: the history's rank of each of `addresses` for link `index`, from
+    /// the UDP base an attempt on that address would leave from. A link over TCP or TLS keeps
+    /// the resolver's order: the interface of its connection is the operating system's choice,
+    /// unknown before it connects, and the history "MUST NOT be used across different network
+    /// interfaces".
+    fn turn_address_ranks(
+        &self,
+        index: usize,
+        addresses: &[SocketAddr],
+    ) -> Vec<(SocketAddr, AddressRank)> {
+        let link = &self.streams.turn.links[index];
+        if !link.on_datagrams() {
+            return vec![];
+        }
+        let transport = link.transport;
+        addresses
+            .iter()
+            .filter_map(|a| {
+                let base = self.turn_udp_base(transport, *a)?;
+                Some((*a, self.streams.history.rank(base.ip(), *a)))
+            })
+            .collect()
+    }
+
+    /// The time from the start of the attempt on `remote` of link `index` to now.
+    fn turn_attempt_rtt(&self, index: usize, remote: SocketAddr, now: Instant) -> Duration {
+        self.streams.turn.links[index]
+            .race
+            .as_ref()
+            .and_then(|r| r.started_at(remote))
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
     }
 
     /// A TURN connection attempt connected: the race is won, the client starts.
@@ -2813,6 +2856,10 @@ impl RTCPeerConnection {
     /// over the association, with UDP's retransmissions (RFC 7350 section 4).
     fn turn_dtls_won(&mut self, now: Instant, index: usize, base: SocketAddr, remote: SocketAddr) {
         let gathering_rto = self.gathering_rto();
+        if self.streams.turn.links[index].state == LinkState::Connecting {
+            let rtt = self.turn_attempt_rtt(index, remote, now);
+            self.streams.history.succeeded(base.ip(), remote, rtt);
+        }
         let options = self
             .streams
             .turn
@@ -2902,6 +2949,8 @@ impl RTCPeerConnection {
             if let Some(race) = link.race.as_mut() {
                 race.failed();
             }
+            // RFC 8305 section 4: the handshake from this base failed.
+            self.streams.history.failed(base.ip(), remote);
             self.drive_turn_races(now);
         }
     }
@@ -3245,6 +3294,7 @@ impl RTCPeerConnection {
     /// failed before any answer) fails its address: the next one starts at once.
     fn pump_udp_attempts(&mut self, now: Instant) {
         let mut failed = vec![];
+        let mut unanswered: Vec<(SocketAddr, SocketAddr)> = vec![];
         for index in 0..self.streams.turn.links.len() {
             let link = &mut self.streams.turn.links[index];
             if link.udp_attempts.is_empty() {
@@ -3260,6 +3310,10 @@ impl RTCPeerConnection {
                     });
                 }
                 while let Some(event) = a.client.poll_event() {
+                    if matches!(event, turn::client::Event::TransactionTimeout(_)) {
+                        // RFC 8305 section 4: unanswered from this base.
+                        unanswered.push((a.base, a.remote));
+                    }
                     if matches!(
                         event,
                         turn::client::Event::TransactionTimeout(_)
@@ -3278,6 +3332,9 @@ impl RTCPeerConnection {
                 }
                 failed.push(index);
             }
+        }
+        for (base, remote) in unanswered {
+            self.streams.history.failed(base.ip(), remote);
         }
         if !failed.is_empty() {
             self.drive_turn_races(now);
@@ -3369,10 +3426,16 @@ impl RTCPeerConnection {
     /// Attempt `position` of UDP link `index` was answered first: its client runs on, the
     /// others lose (kept until their answer: `turn_udp_loser_answered`).
     fn turn_udp_won(&mut self, now: Instant, index: usize, position: usize) {
-        let link = &mut self.streams.turn.links[index];
-        if link.state != LinkState::Connecting {
+        if self.streams.turn.links[index].state != LinkState::Connecting {
             return;
         }
+        let (base, remote) = {
+            let a = &self.streams.turn.links[index].udp_attempts[position];
+            (a.base, a.remote)
+        };
+        let rtt = self.turn_attempt_rtt(index, remote, now);
+        self.streams.history.succeeded(base.ip(), remote, rtt);
+        let link = &mut self.streams.turn.links[index];
         let winner = link.udp_attempts.remove(position);
         self.streams.turn.udp_losers.extend(
             std::mem::take(&mut link.udp_attempts)

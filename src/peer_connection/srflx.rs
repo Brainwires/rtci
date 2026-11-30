@@ -34,7 +34,9 @@ use ice::tcp_type::TcpType;
 use ice::url::{SchemeType, Url};
 use log::debug;
 use sansio::Protocol;
-use shared::stream::happy_eyeballs::{CONNECTION_ATTEMPT_DELAY, HappyEyeballs, sort_addresses};
+use shared::stream::happy_eyeballs::{
+    CONNECTION_ATTEMPT_DELAY, HappyEyeballs, sort_addresses_ranked,
+};
 use shared::stream::{Framing, StreamId, StreamLayer};
 use shared::{TaggedBytesMut, TransportProtocol};
 use std::net::{IpAddr, SocketAddr};
@@ -1064,6 +1066,8 @@ impl RTCPeerConnection {
         if let Some(id) = a.stream {
             self.streams.table.close(id);
         }
+        let base = self.streams.srflx.probes[index].base.ip();
+        self.streams.history.failed(base, a.server);
         if let Some(r) = self.streams.srflx.probes[index].race.as_mut() {
             r.failed();
         }
@@ -1073,6 +1077,14 @@ impl RTCPeerConnection {
     /// The first answer: the race is over, the candidate is announced.
     fn srflx_won(&mut self, now: Instant, index: usize, attempt: usize, mapped: SocketAddr) {
         let probe = &mut self.streams.srflx.probes[index];
+        if let Some(server) = probe.attempts.get(attempt).map(|a| a.server) {
+            let started = probe.race.as_ref().and_then(|r| r.started_at(server));
+            self.streams.history.succeeded(
+                probe.base.ip(),
+                server,
+                started.map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+            );
+        }
         if let Some(r) = probe.race.as_mut() {
             r.succeeded();
         }
@@ -1318,17 +1330,21 @@ impl RTCPeerConnection {
                 continue;
             }
             ours = true;
+            // RFC 8305 section 4: what earlier attempts from this base came to.
+            let history = &self.streams.history;
+            let local = probe.base.ip();
+            let rank = |a: &SocketAddr| history.rank(local, *a);
             match ipv6 {
                 None => {
                     probe.query = None;
-                    let sorted = sort_addresses(addresses, true);
+                    let sorted = sort_addresses_ranked(addresses, true, rank);
                     probe.race = Some(HappyEyeballs::new(sorted, CONNECTION_ATTEMPT_DELAY));
                 }
                 Some(ipv6) => {
                     let race = probe.race.get_or_insert_with(|| {
                         HappyEyeballs::awaiting_answers(CONNECTION_ATTEMPT_DELAY)
                     });
-                    race.answer(now, ipv6, addresses, true);
+                    race.answer_ranked(now, ipv6, addresses, true, rank);
                 }
             }
             probe.state = ProbeState::Racing;

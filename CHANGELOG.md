@@ -93,6 +93,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a 1304-byte IP packet. A refused channel sends it as Send indications. New:
   `rtci_turn::client::Relay::channel_ready`, `Relay::bind_channel`.
 
+- **Server addresses are tried in the order their history earns** (`conf/truth-1-ice-turn`,
+  RFC 8305 section 4). The engine now remembers, per local address, how long each STUN or TURN
+  server address took to answer and whether its last attempt failed. Within each family an
+  address that failed last time goes last and the faster-answering one goes first (a used
+  address before an unused one); the families still alternate. The history covers STUN
+  Binding probes (UDP and TCP) and TURN over UDP and DTLS; TURN over TCP and TLS keeps the
+  resolver's order, because the operating system picks that connection's interface. History
+  is never read across interfaces, and a host candidate on an interface not seen before
+  flushes it (a change of network). New in `rtci-shared`: `AddressHistory`, `AddressRank`,
+  `sort_addresses_ranked`, `HappyEyeballs::answer_ranked`, `HappyEyeballs::started_at`.
+
 - **A host without IPv6 also asks its TURN server for an IPv6 relayed address**
   (`conf/truth-1-ice-turn`, RFC 6544 section 5: "If the local network or host does not support
   IPv6 addressing, then clients SHOULD make use of other techniques, e.g., TURN-IPv6 ... for
