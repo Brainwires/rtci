@@ -1524,6 +1524,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "off: received rid-ids follow RFC 8851 10 as corrected by erratum 7132, 1*255(alpha-numeric). libwebrtc is stricter (modules/rtp_rtcp/include/rtp_rtcp_defines.cc @ a222406d: IsLegalRsidName takes 1 to kMidRsidMaxSize 16 alphanumerics; pc/webrtc_sdp.cc discards a malformed a=rid line), and Firefox refuses '-' and '_' and more than 255 (dom/media/webrtc/sdp/SdpAttribute.cpp, CheckRidValidity, citing eid7132); no browser in the fixtures writes another rid",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_gathering_before_local_description",
+        class: NotGovernedClass::Same,
+        note: "off: the engine sends nothing to a STUN or TURN server before the first local description (RFC 9429 4.1.1: pre-gathering only on request; 3.5.4; it keeps no candidate pool); libwebrtc starts gathering in SetLocalDescription too (pc/sdp_offer_answer.cc SdpOfferAnswerHandler::DoSetLocalDescription calls MaybeStartGathering @ a222406d). On: the STUN probes start when a host candidate is added",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_turn_unauthenticated_allocations",
         class: NotGovernedClass::Same,
         note: "off: with the TURN credential the engine always has, an Allocate success without an integrity attribute is discarded (RFC 8489 9.2.5, RFC 8656 21.1.5); libwebrtc rejects it as well (the test audit's reading of p2p/base/turn_port_unittest.cc TestUnauthenticatedAllocateSuccessRejected, not rechecked at a222406d). On, for a server that asks for no credential (RFC 8656 7.2 step 1, RFC 8155 9)",

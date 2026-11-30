@@ -527,6 +527,7 @@ impl RTCPeerConnection {
                 engine_turn,
                 engine_srflx,
             ),
+            early_candidates: Default::default(),
         })
     }
 
@@ -4614,6 +4615,7 @@ impl RTCPeerConnection {
             }
         };
 
+        let generation = ufrag.clone();
         for mut rtc_candidate in added {
             let announced = self.active_announced_mut();
             announced
@@ -4658,14 +4660,16 @@ impl RTCPeerConnection {
             self.stats_mut()
                 .register_local_candidate(candidate_id, accumulator);
 
-            // Emit OnIceCandidateEvent
-            self.pipeline_context.event_outs.push_back(
-                RTCPeerConnectionEvent::OnIceCandidateEvent(RTCPeerConnectionIceEvent {
-                    candidate: Some(rtc_candidate),
-                    url: url.map(str::to_owned),
-                    ice_transport: Some(self.ice_transport().id),
-                }),
-            );
+            // Emit OnIceCandidateEvent, or hold it until a local description represents its
+            // generation (W3C 5.6, `early_candidates`).
+            let event = RTCPeerConnectionEvent::OnIceCandidateEvent(RTCPeerConnectionIceEvent {
+                candidate: Some(rtc_candidate),
+                url: url.map(str::to_owned),
+                ice_transport: Some(self.ice_transport().id),
+            });
+            if let Some(event) = self.hold_early_candidate(event, &generation) {
+                self.pipeline_context.event_outs.push_back(event);
+            }
         }
 
         Ok(())

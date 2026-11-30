@@ -404,7 +404,9 @@
 //! the transport's first section when sections are not bundled, see
 //! [`RTCPeerConnection::ice_transport_sections`]), signals each candidate the engine surfaces
 //! (`OnIceCandidateEvent`) to the peer, and ends a generation with an empty candidate. From a
-//! host candidate the engine gathers the rest by itself when it is configured to: the
+//! host candidate the engine gathers the rest by itself when it is configured to, from the first
+//! local description on (RFC 9429 section 3.5.4; what it finds for an ICE generation no local
+//! description represents yet waits for one, W3C webrtc-pc 5.6): the
 //! server-reflexive candidates of the STUN servers, the TURN allocations, the ICE-TCP
 //! candidates (through the stream interface).
 //!

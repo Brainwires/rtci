@@ -68,6 +68,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **No STUN or TURN request before the first `set_local_description`, and a candidate the
+  engine gathers waits for a local description of its ICE generation** (`conf/pool-2-for-train38`;
+  RFC 9429 sections 4.1.1 and 3.5.4, W3C webrtc-pc 5.6 and 4.4.1.4; audit rows RFC9429-4.1.1-2,
+  WEBRTC-4.4.1.5-11 (both `tested` on a claim that was false: "the engine never pre-gathers"),
+  WEBRTC-5.6-8, -5.6-10, -4.4.1.4-23, -4.4.1.1-18 (were `n/a`, "application gathers", false for
+  the engine's own candidates)). A host candidate added before the first local description
+  started the engine's STUN requests at once, whatever `iceCandidatePoolSize`, and the
+  server-reflexive candidates found were surfaced then: pre-gathering without the application's
+  request (RFC 9429 4.1.1: "this MUST only occur upon application request"). Now the probes
+  start with the description (TURN already waited for it);
+  `SettingEngineBuilder::with_gathering_before_local_description(true)` lets the STUN requests
+  go earlier. A server-reflexive, relayed or ICE-TCP candidate of the engine's for a generation
+  no local description represents (before the first one, or for an ICE restart whose offer or
+  answer is not set yet) is held and surfaced when such a description is set; one of an
+  abandoned generation is dropped. The application's own candidates are surfaced as it adds
+  them, as before. An application that adds its host candidates before `set_local_description`
+  gets its server-reflexive candidates one STUN round trip after the description instead of
+  before it.
+- **A later TURN allocation to a server the connection has authenticated with starts with the
+  cached realm and nonce** (`conf/pool-2-for-train38`; RFC 8489 section 9.2.3.2 SHOULD; audit
+  row RFC8489-9.2.3.2-1, whose `tested` verdict covered only the requests within one
+  allocation: section 9.2.3 identifies the server by hostname or IP address, so a new
+  allocation to it is a subsequent request). Every allocation started with an unauthenticated
+  Allocate that drew a 401. The credential a server accepts an allocation with is now cached per
+  server address and login, and a later allocation of the connection sends it in its first
+  Allocate: one round trip instead of two with a server whose nonce outlives the allocation;
+  a server that issues a new nonce per allocation (RFC 8656 section 5, SHOULD) answers 438,
+  which is retried with the new nonce. A 401 to the cached credential authenticates anew; the
+  cache is never used across server addresses or credentials. `rtci-turn`:
+  `Client::cached_credential`, `Client::use_cached_credential`, `CachedCredential`.
+
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and

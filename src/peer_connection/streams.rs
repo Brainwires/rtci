@@ -711,10 +711,15 @@ impl RTCPeerConnection {
         {
             return Ok(());
         }
-        // One path for every transport (mt-4): the candidate is the active transport's.
-        self.with_transport(transport, |pc| {
+        // One path for every transport (mt-4): the candidate is the active transport's. It is
+        // the engine's own: held until a description represents its generation
+        // (`early_candidates`).
+        self.early_candidates.engine_candidate = true;
+        let added = self.with_transport(transport, |pc| {
             pc.add_ice_local_candidate(value, url, relay_protocol)
-        })
+        });
+        self.early_candidates.engine_candidate = false;
+        added
     }
 
     fn add_engine_tcp_candidate(

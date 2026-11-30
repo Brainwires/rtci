@@ -248,6 +248,7 @@ pub mod cryptex;
 /// S-NAPTR and SRV discovery of STUN and TURN servers (RFC 5928, RFC 8489 section 8).
 pub(crate) mod dns_discovery;
 mod dtls_sdp;
+pub(crate) mod early_candidates;
 mod early_media;
 pub mod event;
 pub(crate) mod fec_session;
@@ -982,6 +983,9 @@ pub struct RTCPeerConnection {
     pub(crate) data_channel_coupling: priority::DataChannelCoupling,
     /// The engine's stream transports: its ICE-TCP candidates and their connections.
     pub(crate) streams: streams::EngineStreams,
+    /// The engine's candidates waiting for a local description of their ICE generation (W3C
+    /// webrtc-pc 5.6, `early_candidates`).
+    pub(crate) early_candidates: early_candidates::EarlyCandidates,
 }
 
 impl RTCPeerConnection {
@@ -1594,6 +1598,13 @@ impl RTCPeerConnection {
                 self.prepare_offered_receive(&offer);
             }
             self.after_local_description(sdp_type);
+            // W3C 4.4.1.4: release early candidates; RFC 9429 3.5.4: gathering begins with the
+            // description (the server-reflexive probes that waited for it start).
+            self.release_early_candidates();
+            if sdp_type != RTCSdpType::Rollback {
+                self.drive_srflx(now);
+                self.start_turn_links();
+            }
             // The local description lists the candidates gathered so far, and it is the one
             // the application sends: they are conveyed with it (RFC 8838 section 10).
             if sdp_type != RTCSdpType::Rollback {
