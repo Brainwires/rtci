@@ -4591,6 +4591,14 @@ impl Agent {
                 code,
                 reason: vec![],
             }),
+            // MUTATION (truth-1): the request's USERNAME goes back in the error response.
+            Box::new(stun::textattrs::Username::new(
+                ATTR_USERNAME,
+                m.get(ATTR_USERNAME)
+                    .ok()
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .unwrap_or_else(|| "x".to_owned()),
+            )),
             Box::new(FINGERPRINT),
         ]);
         if let Err(err) = built {
