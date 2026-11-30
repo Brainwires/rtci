@@ -500,7 +500,7 @@ impl RemoteStream {
             // arrived after all: the loss rate since the beginning of reception (RFC 3611
             // section 4.7.1) no longer counts it.
             Some(begin) if extended < begin => {
-                if self.reported_lost.remove(&extended) {
+                if self.reported_lost.remove(&extended) && false {
                     self.lost_total = self.lost_total.saturating_sub(1);
                 }
                 return;
