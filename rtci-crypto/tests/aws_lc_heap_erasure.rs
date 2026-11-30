@@ -39,6 +39,14 @@ static RELEASED: AtomicUsize = AtomicUsize::new(0);
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
 static DIRTY_BYTES: AtomicUsize = AtomicUsize::new(0);
 static LAST_DIRTY_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// The control's own block: its address (0: none watched), and what the hook saw of it (its
+/// length and non-zero byte count, once seen). The counters above count every block released
+/// in the process, by any thread: AWS-LC frees thread-local state when a test thread ends, after
+/// that test's lock is released (run 46360657980: the control counted 3 releases, not 1), so the
+/// control identifies its block by address and length instead.
+static WATCHED: AtomicUsize = AtomicUsize::new(0);
+static WATCHED_SIZE: AtomicUsize = AtomicUsize::new(0);
+static WATCHED_NON_ZERO: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" {
     /// The C library's `free`, which AWS-LC calls when no `sdallocx` is linked.
@@ -64,6 +72,10 @@ pub unsafe extern "C" fn sdallocx(ptr: *mut c_void, size: usize, _flags: c_int) 
             DIRTY.fetch_add(1, Ordering::SeqCst);
             DIRTY_BYTES.fetch_add(non_zero, Ordering::SeqCst);
             LAST_DIRTY_SIZE.store(size, Ordering::SeqCst);
+        }
+        if ptr as usize == WATCHED.load(Ordering::SeqCst) {
+            WATCHED_SIZE.store(size, Ordering::SeqCst);
+            WATCHED_NON_ZERO.store(non_zero, Ordering::SeqCst);
         }
     }
     // SAFETY: the block came from `malloc` and is freed once, here.
@@ -190,16 +202,26 @@ fn aws_lc_overwrites_every_block_it_releases() {
 #[test]
 fn the_hook_sees_a_block_released_without_overwriting() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (released_before, dirty_before, _) = counters();
+    WATCHED_SIZE.store(0, Ordering::SeqCst);
+    WATCHED_NON_ZERO.store(0, Ordering::SeqCst);
     // SAFETY: a fresh `malloc` block of 64 bytes, written in full, then handed to `sdallocx`,
     // which frees it once.
     unsafe {
         let block = malloc(64);
         assert!(!block.is_null());
         std::ptr::write_bytes(block.cast::<u8>(), 0x42, 64);
+        WATCHED.store(block as usize, Ordering::SeqCst);
         sdallocx(block, 64, 0);
     }
-    let (released, dirty, _) = counters();
-    assert_eq!(released - released_before, 1);
-    assert_eq!(dirty - dirty_before, 1);
+    WATCHED.store(0, Ordering::SeqCst);
+    assert_eq!(
+        WATCHED_SIZE.load(Ordering::SeqCst),
+        64,
+        "the hook did not see the control's block"
+    );
+    assert_eq!(
+        WATCHED_NON_ZERO.load(Ordering::SeqCst),
+        64,
+        "the hook did not see the control's block as dirty"
+    );
 }

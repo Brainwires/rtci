@@ -425,13 +425,14 @@ mod record_stack_erasure_tests {
         }
     }
 
-    /// The 16-byte blocks of RustCrypto's portable (fixsliced) schedule of `key`, as the cipher
+    /// The 32-byte blocks of RustCrypto's portable (fixsliced) schedule of `key`, as the cipher
     /// object holds it: each block with at least four distinct byte values, not made of 0x00
     /// and 0xff alone (the model of `rtci-srtp/tests/portable_aes`, checked there against live
-    /// objects). Only on the portable path, where that schedule is the object's whole content.
-    fn fixsliced_blocks(key: &[u8]) -> Vec<[u8; 16]> {
+    /// objects; 32 bytes, as a 16-byte block of that schedule carries only 32 bits). Only on the
+    /// portable path, where that schedule is the object's whole content.
+    fn fixsliced_blocks(key: &[u8]) -> Vec<[u8; 32]> {
         use aes::cipher::KeyInit;
-        fn blocks<T>(value: &T) -> Vec<[u8; 16]> {
+        fn blocks<T>(value: &T) -> Vec<[u8; 32]> {
             // SAFETY: only on the portable path (`rustcrypto_aes_hardware()` false): `aes` then
             // holds its fixsliced schedule, written in full (the larger arm of its union, or the
             // whole type under `aes_force_soft`); read as bytes only.
@@ -439,7 +440,7 @@ mod record_stack_erasure_tests {
                 std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>())
             };
             bytes
-                .as_chunks::<16>()
+                .as_chunks::<32>()
                 .0
                 .iter()
                 .filter(|block| {
@@ -511,7 +512,7 @@ mod record_stack_erasure_tests {
                 }
                 needles
                     .iter()
-                    .filter(|n| snapshot.windows(16).any(|w| w == &n[..]))
+                    .filter(|n| snapshot.windows(32).any(|w| w == &n[..]))
                     .count()
             };
             let without = left(false);
