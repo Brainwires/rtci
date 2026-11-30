@@ -777,14 +777,24 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
     } else {
         connected(&[A_HOST, A_HOST_2])?
     };
-    let first_relay = world
+    world.ping_and_wait(Duration::from_secs(10))?;
+    // With both sockets bound from the start A has an allocation from each (RFC 8828 section
+    // 5.2, Mode 1); the session runs through the selected pair's, `first_relay`. The other one
+    // carries nothing: the rotation's offer lets it go when it is applied (its credentials are
+    // the replaced ones), and its 5-tuple then serves the new allocation.
+    let first_relay = world.server.relayed.last().map(|r| r.0).expect("relayed");
+    let first_client = world
         .server
         .allocations
-        .values()
-        .next()
-        .map(|al| al.relayed)
-        .expect("allocated");
-    world.ping_and_wait(Duration::from_secs(10))?;
+        .iter()
+        .find(|(_, al)| al.relayed == first_relay)
+        .map(|(t, _)| t.0)
+        .expect("the allocation carrying the session");
+    let other_client = if first_client == a(A_HOST) {
+        a(A_HOST_2)
+    } else {
+        a(A_HOST)
+    };
     let states_before: Vec<usize> = world.peers.iter().map(|p| p.states.len()).collect();
     world.sent.clear();
     let t0 = world.now;
@@ -830,7 +840,8 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
         world.timeline(t0)
     );
     assert!(
-        world.server.deleted.is_empty() && world.released().is_empty(),
+        !world.server.deleted.iter().any(|d| d.2 == first_relay)
+            && !world.released().iter().any(|r| r.1 == Some(first_relay)),
         "the old allocation carries the session and is not released: deleted {:?}, released {:?}\n{}",
         world.server.deleted,
         world.released(),
@@ -881,15 +892,20 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
         .pc
         .add_remote_candidate(Peer::host(a(B_HOST))?)?;
     let mut waited = Duration::ZERO;
-    while world.released().is_empty() && waited < Duration::from_secs(30) {
+    let released_first = |world: &World| {
+        world
+            .released()
+            .contains(&(first_client, Some(first_relay)))
+    };
+    while !released_first(&world) && waited < Duration::from_secs(30) {
         world.stream(Duration::from_secs(1))?;
         waited += Duration::from_secs(1);
     }
     world.stream(Duration::from_secs(2))?;
-    assert_eq!(
+    assert!(
+        released_first(&world),
+        "the later restart releases the old allocation: released {:?}\n{}",
         world.released(),
-        vec![(a(A_HOST), Some(first_relay))],
-        "the later restart releases the old allocation\n{}",
         world.timeline(t1)
     );
     let through_restart = late(&world);
@@ -905,7 +921,7 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
         .iter()
         .map(|(t, al)| (t.0, al.username.clone()))
         .collect();
-    assert_eq!(live, vec![(a(A_HOST_2), user)]);
+    assert_eq!(live, vec![(other_client, user)]);
     assert!(
         !world
             .server

@@ -1116,6 +1116,9 @@ impl RTCPeerConnection {
                     _ => continue,
                 }
             }
+            // An address skipped before anything was sent to it (address policy, held back,
+            // refused for good) generated no transaction: the next one is still the first.
+            let mut first_skipped = false;
             loop {
                 // RFC 8445 section 5.1.1.2: "the agent SHOULD NOT generate transactions more
                 // frequently than one every Ta milliseconds", shared with the server-reflexive
@@ -1123,7 +1126,9 @@ impl RTCPeerConnection {
                 // the attempts after it within one race are paced by Happy Eyeballs (250 ms), and
                 // one that follows a failed attempt starts at once (RFC 8305 section 5): "first"
                 // is the race's first start, not an empty list of attempts after a failure.
-                let first = {
+                // Only an attempt that sends takes the Ta slot: a server skipped unasked does
+                // not hold back the next transaction.
+                let first = first_skipped || {
                     let l = &self.streams.turn.links[index];
                     !l.race.as_ref().is_some_and(HappyEyeballs::started)
                         && l.client.is_none()
@@ -1139,14 +1144,12 @@ impl RTCPeerConnection {
                 else {
                     break;
                 };
-                if first {
-                    self.streams.srflx.transaction_started(now);
-                }
                 if !self.address_allowed(addr, ice::AddressPurpose::StunTurnServer) {
                     debug!("TURN server {addr}: the address policy refuses it, not used");
                     if let Some(r) = self.streams.turn.links[index].race.as_mut() {
                         r.failed();
                     }
+                    first_skipped = first;
                     continue;
                 }
                 if self.streams.turn.is_held_back(addr, now) {
@@ -1154,6 +1157,7 @@ impl RTCPeerConnection {
                     if let Some(r) = self.streams.turn.links[index].race.as_mut() {
                         r.failed();
                     }
+                    first_skipped = first;
                     continue;
                 }
                 if self
@@ -1165,8 +1169,13 @@ impl RTCPeerConnection {
                     if let Some(r) = self.streams.turn.links[index].race.as_mut() {
                         r.failed();
                     }
+                    first_skipped = first;
                     continue;
                 }
+                if first {
+                    self.streams.srflx.transaction_started(now);
+                }
+                first_skipped = false;
                 if self.streams.turn.links[index].carrier == Carrier::Udp {
                     if !self.start_udp_attempt(now, index, addr)
                         && let Some(r) = self.streams.turn.links[index].race.as_mut()

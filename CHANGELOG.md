@@ -656,6 +656,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`conf/truth-1-ice-turn`, RFC 8305 section 5). The Ta pacing of a server's first attempt
   (RFC 8445 section 5.1.1.2) also held the attempt on the next address after a refused
   connection, which then waited for the gate instead of starting immediately.
+- **A TURN server skipped unasked no longer holds back the next transaction**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.1.1.2). A server the engine does not ask
+  (refused for good, held back after 486 / 508, or refused by the address policy) took the Ta
+  slot of the gathering transactions although nothing was sent to it, so the Allocate of a
+  new ICE generation started within 50 ms of that skip waited for the next timer. Only an
+  attempt that sends now takes the slot. Seen in the whole suite (`turn_resolution` tests);
+  the tests of four other files followed this branch's earlier changes (srflx keepalive,
+  one TURN allocation per UDP base).
 
 - **Engine TURN links: three defects found by the truth-1 mutation runs**
   (`conf/truth-1-ice-turn`). A `turn:` link over UDP or DTLS to a server given by address

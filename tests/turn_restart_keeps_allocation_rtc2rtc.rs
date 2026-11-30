@@ -407,7 +407,21 @@ fn restart_with_new_credentials(second_socket_while_staged: bool) -> Result<()> 
         connected_world()?
     };
     let first = world.last_relay().expect("data relayed");
-    assert_eq!(world.server.allocations.len(), 1);
+    // One allocation per UDP base (RFC 8828 section 5.2, Mode 1); the data runs through the
+    // selected pair's, `first`. With both sockets bound from the start, the other one carries
+    // nothing: the restart with new credentials lets it go at once, and its 5-tuple serves
+    // the new allocation.
+    assert_eq!(
+        world.server.allocations.len(),
+        if second_socket_while_staged { 1 } else { 2 }
+    );
+    let first_client = world
+        .server
+        .allocations
+        .iter()
+        .find(|(_, al)| al.relayed == first)
+        .map(|(t, _)| t.0)
+        .expect("the allocation carrying the data");
     let ufrag = world.peers[0].ufrag();
 
     world.peers[0]
@@ -431,7 +445,7 @@ fn restart_with_new_credentials(second_socket_while_staged: bool) -> Result<()> 
     world.idle(SETTLE);
     world.ping_pong("the offerer applied its restart offer")?;
     assert!(
-        world.server.deleted.is_empty(),
+        !world.server.deleted.iter().any(|d| d.2 == first),
         "the allocation in use is not deleted by the restart offer: {}",
         world.state()
     );
@@ -463,7 +477,7 @@ fn restart_with_new_credentials(second_socket_while_staged: bool) -> Result<()> 
     for round in 0..20 {
         let _ = world.run("the new generation", |_| false);
         world.ping_pong(&format!("round {round} after the restart"))?;
-        if !world.server.deleted.is_empty() {
+        if world.server.deleted.iter().any(|d| d.2 == first) {
             break;
         }
     }
@@ -474,14 +488,14 @@ fn restart_with_new_credentials(second_socket_while_staged: bool) -> Result<()> 
         "data runs through the new allocation: {}",
         world.state()
     );
-    let (client, _, relayed, at) = world
+    let (client, _, _, at) = world
         .server
         .deleted
-        .first()
+        .iter()
+        .find(|d| d.2 == first)
         .copied()
         .expect("the previous allocation is deleted once the restart selected its pair");
-    assert_eq!(relayed, first);
-    assert_eq!(client, a(A_HOST));
+    assert_eq!(client, first_client);
     let first_on_new = world
         .server
         .relayed
@@ -497,7 +511,16 @@ fn restart_with_new_credentials(second_socket_while_staged: bool) -> Result<()> 
         .find(|(_, al)| al.relayed == second)
         .map(|(t, al)| (t.0, al.username.clone()))
         .expect("the new allocation lives");
-    assert_eq!(new_allocation, (a(A_HOST_2), "u2".to_owned()));
+    let other = if first_client == a(A_HOST) {
+        a(A_HOST_2)
+    } else {
+        a(A_HOST)
+    };
+    assert_eq!(
+        new_allocation,
+        (other, "u2".to_owned()),
+        "from the other base: another 5-tuple (RFC 8656 section 2.2)"
+    );
     assert!(
         !world
             .server
@@ -511,14 +534,20 @@ fn restart_with_new_credentials(second_socket_while_staged: bool) -> Result<()> 
 }
 
 /// The fixture itself: A and B connect through the in-memory server, and data keeps flowing
-/// through the one allocation for longer than a permission lasts (refreshed by the engine).
+/// through the allocation of the selected pair for longer than a permission lasts (refreshed
+/// by the engine). A allocates from each of its two UDP bases (RFC 8828 section 5.2, Mode 1:
+/// "WebRTC MUST use all network interfaces to attempt communication with ... TURN servers").
 #[test]
 fn a_relayed_session_runs_through_the_in_memory_server() -> Result<()> {
     let mut world = connected_world()?;
     let first = world.last_relay().expect("data relayed");
-    assert_eq!(world.server.allocations.len(), 1);
-    let (tuple, _) = world.server.allocations.iter().next().expect("one");
-    assert_eq!(tuple.0, a(A_HOST), "allocated from the first UDP base");
+    let mut clients: Vec<SocketAddr> = world.server.allocations.keys().map(|t| t.0).collect();
+    clients.sort();
+    assert_eq!(
+        clients,
+        vec![a(A_HOST), a(A_HOST_2)],
+        "one allocation from each UDP base"
+    );
     for round in 0..120 {
         let _ = world.run("idle", |_| false);
         world.ping_pong(&format!("round {round}"))?;
