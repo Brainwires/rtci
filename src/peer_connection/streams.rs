@@ -729,8 +729,8 @@ impl RTCPeerConnection {
         {
             return Ok(());
         }
-        let unranked = unranked_candidate(value);
-        let value = unranked.as_str();
+        // MUTATION (truth-1): the priority written in the string is kept.
+        let _ = unranked_candidate;
         // One path for every transport (mt-4): the candidate is the active transport's.
         self.with_transport(transport, |pc| {
             pc.add_ice_local_candidate(value, url, relay_protocol)
