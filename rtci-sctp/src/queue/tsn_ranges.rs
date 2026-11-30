@@ -40,6 +40,8 @@ pub(crate) fn steps() -> usize {
 pub(crate) struct TsnRanges {
     runs: BTreeMap<u64, u64>,
     keys: SerialKeys,
+    // MUTATION: the sorted list again, each TSN shifted into place.
+    shadow: std::collections::VecDeque<u32>,
 }
 
 impl TsnRanges {
@@ -65,6 +67,11 @@ impl TsnRanges {
             return false;
         }
         self.keys.note(key);
+        let idx = self
+            .shadow
+            .partition_point(|&x| crate::util::sna32lt(x, tsn));
+        step(idx.min(self.shadow.len() - idx));
+        self.shadow.insert(idx, tsn);
         let joins_before = before.filter(|&(_, end)| end + 1 == key).map(|(s, _)| s);
         let after_end = self.runs.remove(&(key + 1));
         match (joins_before, after_end) {
@@ -90,6 +97,9 @@ impl TsnRanges {
         let Some((start, end)) = self.run_at(key) else {
             return false;
         };
+        if let Some(i) = self.shadow.iter().position(|&x| x == tsn) {
+            self.shadow.remove(i);
+        }
         if start == key {
             self.runs.remove(&start);
         } else if let Some(run_end) = self.runs.get_mut(&start) {
@@ -208,6 +218,7 @@ impl TsnRanges {
 
     /// Empties the set.
     pub(crate) fn clear(&mut self) {
+        self.shadow.clear();
         self.runs.clear();
         self.keys = SerialKeys::default();
     }
