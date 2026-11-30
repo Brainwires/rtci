@@ -561,6 +561,12 @@ impl RTCRtpSender<'_> {
     /// satisfied (below a minimum, non-square pixels only): the encoding "MUST NOT be
     /// transmitted". The engine has no encoder; the application's encoder applies this.
     ///
+    /// `width` x `height` is the unrotated resolution (section 3.6.2: "When considering a
+    /// MediaStreamTrack that is producing rotated video, the unrotated resolution MUST be used
+    /// for the checks"): the frames as the encoder codes them, whatever orientation
+    /// [`write_rtp_with_video_orientation`](Self::write_rtp_with_video_orientation) signals
+    /// for them. Values other than `x`, `y`, `sar` and `q` (`par`) are ignored.
+    ///
     /// Not a W3C method: a fork addition.
     pub fn send_resolution(&mut self, width: u32, height: u32) -> Result<(u32, u32)> {
         let payload_type = self

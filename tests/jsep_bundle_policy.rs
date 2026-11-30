@@ -14,6 +14,9 @@ use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCBundlePolicy, RTCConfigurationBuilder};
 use rtci::peer_connection::sdp::RTCSessionDescription;
+use rtci::peer_connection::transport::{
+    CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
+};
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
 
@@ -336,5 +339,78 @@ a=rtpmap:{format}
         assert_eq!(group(&answer.sdp), ["a=group:BUNDLE 0 1"], "{}", answer.sdp);
         pc.set_local_description(Instant::now(), answer)?;
     }
+    Ok(())
+}
+
+/// A host candidate at 10.0.0.1:`port` for the transport of section `mid` (index `index`).
+fn host(
+    port: u16,
+    mid: &str,
+    index: u16,
+) -> Result<RTCIceCandidateInit, Box<dyn std::error::Error>> {
+    let candidate = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "10.0.0.1".to_owned(),
+            port,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    let mut init = RTCIceCandidate::from(&candidate).to_json()?;
+    init.sdp_mid = Some(mid.to_owned());
+    init.sdp_mline_index = Some(index);
+    Ok(init)
+}
+
+/// RFC 9143 section 7.2: an initial offer assigns "a unique address:port to each bundled "m="
+/// section ... excluding any bundle-only "m=" sections", and section 9.3.1.1: "the
+/// address:port combination for RTCP MUST be unique in each bundled "m=" section for RTP-based
+/// media (excluding a bundle-only "m=" section), similar to RTP". RFC 8858 section 4.2: with
+/// `a=rtcp-mux-only`, "the address and port values of the SDP 'rtcp' attribute MUST match the
+/// corresponding values for RTP".
+/// RFC 8859 puts `rtcp` in the TRANSPORT category, which RFC 9143 section 7.1.3 keeps out of
+/// bundle-only sections. Under `balanced` the audio, first video and data sections of an
+/// initial offer each have a transport of their own; each transport's candidate (a port of its
+/// own) becomes its section's default destination: `m=`, `c=` and `a=rtcp` name it, and no two
+/// RTP sections share it. The bundle-only second video section has no `a=rtcp`.
+#[test]
+fn each_bundled_rtp_section_of_an_initial_offer_has_its_own_rtcp_destination() -> TestResult {
+    let mut pc = offerer(None)?;
+    let offer = pc.create_offer(None)?;
+    assert!(offer.sdp.contains("a=rtcp-mux-only"), "{}", offer.sdp);
+    pc.set_local_description(Instant::now(), offer)?;
+    let sections = pc.ice_transport_sections();
+    assert_eq!(sections.len(), 3, "{sections:?}");
+    for (k, (mid, index)) in sections.into_iter().enumerate() {
+        pc.add_local_candidate(host(5000 + k as u16, &mid, index)?)?;
+    }
+    let local = pc.local_description().expect("the offer").sdp;
+    let mut destinations = vec![];
+    for section in media_sections(&local) {
+        let rtcp: Vec<&str> = section
+            .iter()
+            .filter_map(|l| l.strip_prefix("a=rtcp:"))
+            .collect();
+        if has(&section, "a=bundle-only") {
+            assert!(rtcp.is_empty(), "{local}");
+            continue;
+        }
+        if section[0].starts_with("m=application") {
+            continue;
+        }
+        let port = port_of(&section);
+        let address = section
+            .iter()
+            .find_map(|l| l.strip_prefix("c=IN IP4 "))
+            .expect("a c= line");
+        assert_ne!(port, 9, "a candidate's port: {local}");
+        assert_eq!(rtcp, vec![format!("{port} IN IP4 {address}")], "{local}");
+        destinations.push((address.to_owned(), port));
+    }
+    assert_eq!(destinations.len(), 2, "{local}");
+    assert_ne!(destinations[0], destinations[1], "{local}");
     Ok(())
 }

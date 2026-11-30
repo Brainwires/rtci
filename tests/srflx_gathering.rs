@@ -842,3 +842,93 @@ fn servers_set_by_set_configuration_are_asked_from_the_next_gathering_phase() ->
     );
     Ok(())
 }
+
+/// W3C webrtc-pc 5.6 and RFC 9429 section 5.2.2 with the engine's own gathering: the end of
+/// gathering waits for the STUN server's answer, and then comes as the specification orders
+/// it. Until the answer: no end-of-candidates event, the state not "complete", no
+/// `a=end-of-candidates` in the local description. After it: the server-reflexive candidate,
+/// an icecandidate event "with an empty string" candidate and the generation's ufrag, the
+/// gatherer's and the connection's state "complete", an event with a null candidate, and
+/// `a=end-of-candidates` in the local description: the pending one, and (a second run, the
+/// offer answered) the current one.
+#[test]
+fn the_end_of_gathering_waits_for_the_server_and_is_announced_in_order() -> Result<()> {
+    use rtci::peer_connection::sdp::RTCSessionDescription;
+    let server = a("192.0.2.10:3478");
+    for answered in [false, true] {
+        let mut h = Harness::new(&["stun:192.0.2.10:3478"], SettingEngine::default())?;
+        if answered {
+            let mut peer = RTCPeerConnectionBuilder::new().build(h.now)?;
+            peer.set_remote_description(h.now, h.pc.local_description().expect("the offer"))?;
+            let answer = peer.create_answer(None)?;
+            peer.set_local_description(h.now, answer.clone())?;
+            h.pc.set_remote_description(h.now, RTCSessionDescription::answer(answer.sdp)?)?;
+            assert!(h.pc.pending_local_description().is_none());
+        }
+        let local = |h: &Harness| -> String {
+            if answered {
+                h.pc.current_local_description().expect("current").sdp
+            } else {
+                h.pc.pending_local_description().expect("pending").sdp
+            }
+        };
+        let ufrag = local(&h)
+            .lines()
+            .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
+            .map(str::to_owned)
+            .expect("a ufrag");
+        h.add_host(HOST)?;
+        h.end_of_candidates()?;
+        let label = |e: &RTCPeerConnectionEvent| -> Option<String> {
+            Some(match e {
+                RTCPeerConnectionEvent::OnIceCandidateEvent(e) => match &e.candidate {
+                    Some(c) if c.end_of_candidates => format!(
+                        "end:{}:{}",
+                        c.to_json().ok()?.candidate.is_empty(),
+                        c.username_fragment.as_deref() == Some(ufrag.as_str())
+                    ),
+                    Some(c) if c.to_json().ok()?.candidate.contains("typ srflx") => {
+                        "srflx".to_owned()
+                    }
+                    Some(_) => "candidate".to_owned(),
+                    None => "null".to_owned(),
+                },
+                RTCPeerConnectionEvent::OnIceGathererStateChange(s) => format!("gatherer:{s}"),
+                RTCPeerConnectionEvent::OnIceGatheringStateChangeEvent(s) => {
+                    format!("gathering:{s}")
+                }
+                _ => return None,
+            })
+        };
+        let before: Vec<String> = h.events.iter().filter_map(&label).collect();
+        assert!(
+            before
+                .iter()
+                .all(|l| !l.starts_with("end") && !l.ends_with("complete") && l != "null"),
+            "answered {answered}: {before:?}"
+        );
+        assert_ne!(h.pc.ice_gathering_state(), RTCIceGatheringState::Complete);
+        assert!(!local(&h).contains("a=end-of-candidates"), "{}", local(&h));
+
+        let seen = h.events.len();
+        let request = h.requests_to(server)[0].2.clone();
+        h.answer(&request, server, a(HOST), MAPPED);
+        let after: Vec<String> = h.events[seen..].iter().filter_map(&label).collect();
+        assert_eq!(
+            after,
+            [
+                "srflx",
+                "end:true:true",
+                "gatherer:complete",
+                "gathering:complete",
+                "null"
+            ],
+            "answered {answered}"
+        );
+        assert_eq!(h.pc.ice_gathering_state(), RTCIceGatheringState::Complete);
+        let sdp = local(&h);
+        assert!(sdp.contains("a=end-of-candidates"), "{sdp}");
+        assert!(sdp.contains("typ srflx"), "{sdp}");
+    }
+    Ok(())
+}
