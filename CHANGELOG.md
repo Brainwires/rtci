@@ -646,6 +646,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
+  for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
+  `iceCandidatePoolSize`) said "application gathers; no pool"; the engine gathers server-reflexive and
+  relayed candidates itself. The row is now `tested` for what the step requires (the size is set and
+  read back) and its note says that the engine keeps no pool and pre-gathers nothing, which no
+  requirement keyword of W3C webrtc-pc 4.4.1.5 or RFC 9429 3.5.4 / 4.1.1 / 4.1.18 asks for. The notes of
+  `WEBRTC-4.2.1-10`, `RFC9429-3.5.4-1`, `RFC9429-3.5.4-2` and `RFC9429-4.1.1-2` say the same. Six MAY
+  rows whose option is simply not implemented (`RFC6679-7.1-5`, `RFC8446-4.2-2`, `RFC8656-12-7`,
+  `RFC8859-14-1`, `RFC9147-5.1-9`, `RFC9260-6.1-1`) are `missing`, as the rules require, no longer `n/a`.
+
 - **`AgentConfig::insecure_skip_verify` is deprecated; the `pem` and rtci-turn `metrics`
   features are documented as the no-ops they are** (`conf/audit-14-cited-code-is-tested`). The
   ICE agent stored `insecure_skip_verify` and never read it (it opens no TURN connection); its
