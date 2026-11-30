@@ -193,6 +193,30 @@ fn record_work<R>(work: impl FnOnce() -> R) -> R {
     }
 }
 
+/// One record's work with RustCrypto's AES-CCM. In an unoptimised build it is [`record_work`].
+/// In an optimised build it also runs in a frame of its own and the stack below the caller is
+/// overwritten afterwards ([`crate::secret::scrub_ccm_record_stack`]): the `ccm` crate's AES-NI
+/// code leaves round keys of the record key in stack temporaries with some compilers and
+/// inlining (measured with rustc 1.100.0, run 46343497438: round keys 6 and 10 of a DTLS 1.3
+/// AES-128-CCM record key, after a change elsewhere in `rtci-dtls` moved the inlining).
+#[inline(always)]
+fn ccm_record_work<R>(work: impl FnOnce() -> R) -> R {
+    #[cfg(debug_assertions)]
+    {
+        record_work(work)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        #[inline(never)]
+        fn own_frame<R>(work: impl FnOnce() -> R) -> R {
+            work()
+        }
+        let value = own_frame(work);
+        crate::secret::scrub_ccm_record_stack();
+        value
+    }
+}
+
 /// AES counter mode over a key schedule expanded once.
 ///
 /// Delegates to the `ctr` crate rather than driving `encrypt_block` once per 16-byte block, which
@@ -332,7 +356,7 @@ impl AeadCipher for CommonCcm {
         plaintext_and_ciphertext: &mut [u8],
         tag_out: &mut [u8],
     ) -> Result<(), CryptoError> {
-        record_work(|| {
+        ccm_record_work(|| {
             check_nonce_len(CCM_NONCE_LEN, nonce.len())?;
             check_tag_len(self.tag_len(), tag_out.len())?;
             match self {
@@ -368,7 +392,7 @@ impl AeadCipher for CommonCcm {
         ciphertext_and_plaintext: &mut [u8],
         tag: &[u8],
     ) -> Result<(), CryptoError> {
-        record_work(|| {
+        ccm_record_work(|| {
             check_nonce_len(CCM_NONCE_LEN, nonce.len())?;
             check_tag_len(self.tag_len(), tag.len())?;
             match self {

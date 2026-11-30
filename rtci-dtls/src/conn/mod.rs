@@ -18,6 +18,8 @@ mod conn_transport_test;
 #[cfg(test)]
 mod connection_id_test;
 #[cfg(test)]
+mod forged_change_cipher_spec_test;
+#[cfg(test)]
 mod mbedtls_cid_kat_test;
 #[cfg(test)]
 mod openssl_kat_test;
@@ -1787,12 +1789,13 @@ impl DTLSConn {
         // RFC 9146 section 4: a `tls12_cid` record is always protected; one in epoch 0 is
         // not the peer's. Section 3: once this side has asked for a non-empty connection id,
         // every protected record the peer sends carries it, so a protected record without
-        // one is not this association's. Neither is authenticated: both are discarded
-        // without an alert [RFC6347 Section-4.1.2.7].
+        // one is not this association's, whatever its content type: a ChangeCipherSpec that
+        // claims a protected epoch is no exception (the handshake's one is an epoch-0 record,
+        // RFC 5246 section 7.1). Neither is authenticated: both are discarded without an
+        // alert [RFC6347 Section-4.1.2.7].
         if (connection_id.is_some() && h.epoch == 0)
             || (connection_id.is_none()
                 && h.epoch != 0
-                && h.content_type != ContentType::ChangeCipherSpec
                 && self.state.receive_connection_id().is_some())
         {
             debug!(
@@ -2342,11 +2345,14 @@ impl DTLSConn {
                     return (false, None, None);
                 }
 
-                // A ChangeCipherSpec is not authenticated: every cipher hands it back
-                // unchecked, so its epoch is only the sender's claim, and anyone spoofing the
-                // peer's address can send one. It is acted on only for the handshake's one
-                // transition, before the handshake completes. Afterwards a spoofed one would
-                // move `remote_epoch` past the peer's and make every genuine record look old.
+                // The handshake's ChangeCipherSpec is an epoch-0 record, sent under the cipher
+                // state it changes from (RFC 5246 section 7.1), so it is not authenticated and
+                // anyone spoofing the peer's address can send one. (One of a later epoch got
+                // here only by authenticating under that epoch's keys, like any other record:
+                // the ciphers exempt no content type.) It is acted on only for the handshake's
+                // one transition, before the handshake completes. Afterwards a spoofed one
+                // would move `remote_epoch` past the peer's and make every genuine record look
+                // old.
                 if self.is_handshake_completed() || epoch >= MAX_REMOTE_EPOCH {
                     debug!(
                         "{}: discarded ChangeCipherSpec (epoch: {}, remote epoch: {})",

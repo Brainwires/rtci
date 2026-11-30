@@ -29,3 +29,9 @@ bench = "SRTP/Setup/AEAD-AES-128-GCM/*"
 max_ratio = 1.9
 ledger = "zeroize-3"
 note = "crypto::scrub_stack() after building an SRTP cipher and before its header-extension AES-CM cipher object; x1.63-1.70 per round (run 45886861450)"
+
+[[accepted]]
+bench = "DTLS/*/AES-128-CCM*"
+max_ratio = 6.0
+ledger = "ccm-1"
+note = "crypto::scrub_ccm_record_stack(): 24 KiB of stack overwritten after every AES-CCM record in an optimised build (0.4.1; run 46343497438 shows the residue it removes)"

@@ -421,3 +421,79 @@ fn a_tls12_cid_record_opens_only_under_its_connection_id() -> Result<()> {
     }
     Ok(())
 }
+
+/// sec-9. RFC 6347 4.1.2.1, RFC 5246 7.1: every record cipher family opens and authenticates
+/// every record it is handed, whatever its content type. The ciphers used to hand a
+/// ChangeCipherSpec back unopened, so a forged one counted as an authenticated record of a
+/// protected epoch. For each content type a DTLS 1.2 record can name (and some it cannot), a
+/// record of each length from 0 to 80 bytes that was not sealed under the keys fails, in the
+/// ordinary format and as a `tls12_cid` record (RFC 9146), while one sealed as a
+/// ChangeCipherSpec under the keys opens: the refusal is authentication, not the type.
+#[test]
+fn every_content_type_is_authenticated_by_every_record_cipher() -> Result<()> {
+    use crate::cipher_suite::{CipherSuiteId, cipher_suite_for_id};
+    let master_secret = [0x5au8; 48];
+    let (client_random, server_random) = ([0x01u8; 32], [0x02u8; 32]);
+    let cid = [0xaa, 0xbb, 0xcc, 0xdd];
+    for id in [
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm,
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm_8,
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256,
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Cbc_Sha,
+        CipherSuiteId::Tls_Psk_With_Aes_128_Gcm_Sha256,
+        CipherSuiteId::Tls_Psk_With_Aes_128_Ccm,
+        CipherSuiteId::Tls_Psk_With_Aes_128_Ccm_8,
+    ] {
+        let mut sender = cipher_suite_for_id(id)?;
+        let mut receiver = cipher_suite_for_id(id)?;
+        sender.init(
+            provider(),
+            &master_secret,
+            &client_random,
+            &server_random,
+            true,
+        )?;
+        receiver.init(
+            provider(),
+            &master_secret,
+            &client_random,
+            &server_random,
+            false,
+        )?;
+
+        for content_type in [20u8, 21, 22, 23, 24, 25, 0, 99, 255] {
+            for length in 0..=80usize {
+                let body: Vec<u8> = (0..length).map(|i| (i as u8) ^ 0x02).collect();
+                let mut forged = vec![content_type, 0xfe, 0xfd, 0x00, 0x01];
+                forged.extend_from_slice(&(1_000 + length as u64).to_be_bytes()[2..]);
+                forged.extend_from_slice(&(length as u16).to_be_bytes());
+                forged.extend_from_slice(&body);
+                assert!(
+                    receiver.decrypt(&forged).is_err(),
+                    "{id}: an unsealed record of content type {content_type}, {length} bytes, \
+                     was handed back as authentic"
+                );
+                assert!(
+                    receiver.decrypt_with_connection_id(&forged, &cid).is_err(),
+                    "{id}: an unsealed tls12_cid record of content type {content_type}, \
+                     {length} bytes, was handed back as authentic"
+                );
+            }
+        }
+
+        // A ChangeCipherSpec sealed under the keys opens, to its one byte.
+        let (mut header, mut raw) = record(1, 7, &[0x01]);
+        header.content_type = ContentType::ChangeCipherSpec;
+        raw[0] = ContentType::ChangeCipherSpec as u8;
+        let sealed = sender.encrypt(&header, &raw)?;
+        let opened = receiver.decrypt(&sealed)?;
+        assert_eq!(&opened[RECORD_LAYER_HEADER_SIZE..], &[0x01], "{id}");
+        assert_eq!(
+            opened[0],
+            ContentType::ChangeCipherSpec as u8,
+            "{id}: the opened record keeps its content type"
+        );
+    }
+    Ok(())
+}
