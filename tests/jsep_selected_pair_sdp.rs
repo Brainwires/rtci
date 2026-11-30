@@ -625,7 +625,8 @@ fn a_lite_agent_offered_remote_candidates_becomes_controlled() -> Result<()> {
 /// W3C webrtc-pc 4.4.2: "The UA MUST prohibit connections to addresses on the [Fetch] block
 /// bad port list", on every path a remote candidate takes. Two lite agents: an updated offer
 /// naming `a=remote-candidates` replaces the controlled agent's remote candidates (RFC 8839
-/// section 4.4.2.2), and its candidate on a bad port (5060) is not paired or checked.
+/// section 4.4.2.2) once the answer is applied, and its candidate on a bad port (5060) is not
+/// paired or checked.
 ///
 /// The same update with the candidate on a port off the list (5070) is the control: there
 /// the replacement forms a pair with it, so an empty pair list cannot pass for a refusal.
@@ -658,6 +659,10 @@ fn a_lite_update_does_not_pair_a_candidate_on_a_bad_port() -> Result<()> {
         world.peers[0]
             .pc
             .set_remote_description(now, RTCSessionDescription::offer(named)?)?;
+        // A remote offer's transport parameters, the lite update's candidates among them,
+        // reach the agent with the local answer (`defer_remote_transport`).
+        let answer = world.peers[0].pc.create_answer(None)?;
+        world.peers[0].pc.set_local_description(now, answer)?;
         let pairs = world.peers[0]
             .pc
             .sctp()
