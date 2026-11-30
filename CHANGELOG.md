@@ -520,6 +520,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A mid-session `iceTransportPolicy` change reaches every transport** (`conf/truth-3-rtp-sdp-jsep`).
+  `set_configuration` gave the new candidate types to the first transport's ICE agent only, while
+  the new servers went to every transport: a section outside the BUNDLE group kept `all` under a
+  new `relay` policy and could still expose host candidates (RFC 9429 section 3.5.3, W3C
+  webrtc-pc 4.4.1.5). Rows RFC9429-3.5.3-1, -3.5.3-2, -8-2, WEBRTC-4.4.1.5-10.
+
 - **Under `balanced`, an answer rejects a section outside its media type's first group**
   (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section 5.3.1 rejects a section when "The bundle
   policy is 'balanced', and this is not the first 'm=' section for this media type or in the
