@@ -719,6 +719,45 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8445 section 7.2.1: "Once established, the agent MUST keep the permission active until ICE
+/// concludes" (RFC 8656 section 9: a permission lasts 300 s). A remote candidate the
+/// peer never answers: the engine's checks from the relayed candidate create a permission for
+/// the peer's address, and while ICE has not concluded (the peer signals no end of
+/// candidates, so the checklist cannot fail) the permission is refreshed with
+/// further CreatePermission requests for that address before 300 s have passed.
+#[test]
+fn the_permission_for_a_peer_is_refreshed_while_ice_runs() -> Result<()> {
+    let mut h = Harness::new(&format!("turn:{SERVER}"))?;
+    h.add_host(HOST)?;
+    h.run(h.now + Duration::from_secs(1))?;
+    assert_eq!(h.relayed().len(), 1, "the relayed candidate");
+    h.pc.add_remote_candidate(RTCIceCandidateInit {
+        candidate: "candidate:7 1 udp 2130706431 10.0.0.2 5000 typ host".to_owned(),
+        ..Default::default()
+    })?;
+    let start = h.now;
+    let for_peer = |h: &Harness| {
+        h.server
+            .requests_of(METHOD_CREATE_PERMISSION)
+            .iter()
+            .filter(|(_, m)| {
+                let mut p = PeerAddress::default();
+                p.get_from(m).is_ok() && p.ip == a("10.0.0.2:5000").ip()
+            })
+            .count()
+    };
+    h.run(start + Duration::from_secs(10))?;
+    let first = for_peer(&h);
+    assert!(first >= 1, "a permission for the peer's checks");
+    h.run(start + Duration::from_secs(290))?;
+    assert!(
+        for_peer(&h) > first,
+        "refreshed before its 300 s ran out: {} CreatePermission",
+        for_peer(&h)
+    );
+    Ok(())
+}
+
 /// RFC 8656 section 7.3 (and 8): the engine refreshes its allocation before the lifetime the
 /// server granted runs out, with the long-term credential.
 #[test]

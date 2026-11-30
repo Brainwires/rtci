@@ -717,7 +717,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks go out unmarked while media is marked; a TURN channel is bound at the first check; an
   alternate server's certificate is checked against the original host), others `missing`,
   `partial` or `untested` until a mutation-checked test exists. The header of `rfc8828.md` no
-  longer says the engine sends no STUN or TURN request.
+  longer says the engine sends no STUN or TURN request. Rows whose behaviour was already there
+  (TURN permissions and their refresh, SRV and dual-stack resolution, the TURN (D)TLS
+  ClientHello, the magic-cookie check on the DTLS path, rejected and added sections' own
+  transports, the default candidate) are `tested` with mutation branches `mut/truth-1-*`.
 
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
