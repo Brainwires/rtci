@@ -170,9 +170,6 @@ impl RTCPeerConnection {
         {
             return Err(Error::ErrRTPSenderNewTrackHasIncorrectKind);
         }
-        if transceiver.stopped() {
-            return Err(Error::InvalidStateError);
-        }
         // "If sending is true, and withTrack is not null, determine if withTrack can be sent
         // immediately by the sender without violating the sender's already-negotiated
         // envelope, and if it cannot ... InvalidModificationError" (W3C replaceTrack).
