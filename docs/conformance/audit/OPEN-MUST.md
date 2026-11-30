@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 627; rows that
   apply: 5133.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5116 of 5133 (99.7 %).
-- Tested as the default (`tested`): 5076 of 5133 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 17: 15 untested, 2 partial, 0 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5117 of 5133 (99.7 %).
+- Tested as the default (`tested`): 5077 of 5133 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 16: 15 untested, 1 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 15 | 0 |
-| C | partly implemented | 2 | 0 |
+| C | partly implemented | 1 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 57 | 26 |
+| all | | 56 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 17 rows, 16 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 16 rows, 15 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-3 | 15 | 2 | 0 | 0 | 0 | 17 | 16 | 1 | 0 |
+| truth-3 | 15 | 1 | 0 | 0 | 0 | 16 | 15 | 1 | 0 |
 
 ## Rows
 
@@ -87,7 +87,6 @@ Sorted by class, then owner, size and ID.
 | WEBRTC-5.6-5 | `w3c-webrtc-pc.md` | Gathering finished: an icecandidate event with an empty candidate ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
-| RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | partial | C | Write side keeps only what a direction uses (tested); receive side to check (truth-3) | S | truth-3 |
 | RFC6184-8.2.2-11 | `rfc6184.md` | Out-of-band parameter sets (sprop-*) are used or ignored per the ... | partial | C | Peer's sprop sets decoded for the application, never written; level rules for using or ignoring them not applied (truth-3) | M | truth-3 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -104,7 +103,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-81 rows: 20 of class B, 38 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+82 rows: 20 of class B, 39 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -141,6 +140,7 @@ Sorted by class, then owner, size and ID.
 | RFC7742-6.2-10 | `rfc7742.md` | Parameter sets are signalled in-band; sprop-parameter-sets MUST NOT ... | C | tested |
 | RFC7742-6.2-6 | `rfc7742.md` | profile-level-id is included in the SDP generated | C | tested |
 | RFC7742-6.2-7 | `rfc7742.md` | profile-level-id is interpreted when received | C | tested |
+| RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | C | tested |
 | RFC7941-4.2.6-1 | `rfc7941.md` | An item from an RTP packet with the same or a lower extended sequence ... | C | tested |
 | RFC8083-3-6 | `rfc8083.md` | Tdr is the sender's estimate of the receiver's deterministic ... | C | tested |
 | RFC8122-6.2-5 | `rfc8122.md` | Server ends with bad_certificate when the client sends none or a ... | C | tested |

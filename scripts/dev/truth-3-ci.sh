@@ -8,6 +8,10 @@
 #          peer-reflexive bad port
 #   mut-b  mutation pairs: server bad port, refuse-all policy, certificate origin, simulcast,
 #          jitter-buffer ramp, mDNS network change
+#   mut-c  mutation pairs: freed-pair removal (cancel kept, proposed), RED copy size, RED
+#          level, digital silence, silence gap
+#   mut-d  mutation pairs: VP8 max-fr / max-fs, reduced-size ECN CE, circuit-breaker DSCP
+#          groups, codec parameters read by direction
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -35,6 +39,20 @@ mut-b)
     run 'cargo test -p rtci-interceptor --lib a_new_target_is_reached_gradually' c08e0e56a0ff59a451e0a89aa96d09c16392ebd5
     run 'cargo test -p rtci --test mdns_network_changed' eef95113f78d5a6ae49db4217ae56eee8b8a1223
     ;;
+mut-c)
+    run 'cargo test -p rtci --test ice_tcp_streams_rtc2rtc freeing_an_unused_tcp_connection_proposes_its_pairs_removal_first' 4095400ddd91420585a17978d36c82278f84d635
+    run 'cargo test -p rtci --test ice_tcp_streams_rtc2rtc freeing_an_unused_tcp_connection_proposes_its_pairs_removal_first' 36759ea1bec5a11faa02bf847adcdb398b78c6a3
+    run 'cargo test -p rtci-interceptor --lib a_lower_bitrate_encoding_supplied_with_a_packet_is_the_copy_the_next_packet_carries' 32ccde7b63723c6ad69bcadd52d3510582a1d339
+    run 'cargo test -p rtci-interceptor --lib a_rebuilt_packet_takes_the_audio_levels_of_the_red_packet_that_carried_it' 446f0ff7d4a2db667e8eb3d80a5717dcbe42bf28
+    run 'cargo test -p rtci --lib digital_silence_is_written_as_127' d2f456aaf072e57bfad39b190bf2dbfea843748d
+    run 'cargo test -p rtci-interceptor --lib a_silence_gap_is_not_taken_as_jitter_or_loss' 4ec94b06f63764447142809b63ae7665cef1215d
+    ;;
+mut-d)
+    run 'cargo test -p rtci --test encoded_frame_metadata_rtc2rtc frames_' 965fbeb28df8e9c60287bb807142f91f70e9dee8
+    run 'cargo test -p rtci-interceptor --test circuit_breaker ce_marks_in_reduced_size_ecn_feedback_do_not_trip_the_congestion_breaker' 73ea8302581a3cf6e62d6a694e8368b0398d5aed
+    run 'cargo test -p rtci-interceptor --test circuit_breaker grouped_flows_of_different_codepoints_cease_apart' afa9430df976b6dbf991df78935c1a72becb2b5f
+    run 'cargo test -p rtci --lib parameters_a_sections_direction_cannot_use_are_not_read' 1a0c603fea92f587f567d12b49fa3540ac354d9c
+    ;;
 tests)
     status=0
     one() {
@@ -45,7 +63,8 @@ tests)
     }
     for t in jsep_bundle_policy fec_session_rtc2rtc multi_transport_rtc2rtc set_configuration_needs_ice_restart \
         ice_mdns_candidate_order mdns_network_changed ice_address_policy jsep_selected_pair_sdp \
-        jsep_voice_activity_detection jsep_codec_parameters bandwidth_allocation_rtc2rtc; do
+        jsep_voice_activity_detection jsep_codec_parameters bandwidth_allocation_rtc2rtc \
+        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc; do
         one cargo test -p rtci --test "$t"
     done
     one cargo test -p rtci --lib

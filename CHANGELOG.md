@@ -570,6 +570,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Codec parameters a section's direction cannot use are not read; a rid's max-fps, max-pps and
+  max-br bound what is sent; grouped circuit-breaker flows form one group per DSCP**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 6184 Table 6 / RFC 7798 Table 1 ("not usable (when
+  present, SHOULD be ignored)"): the peer's `sprop-*` of a `recvonly` section, its receiver
+  limits of a `sendonly` one, are left out of the remote format. RFC 8851 section 5: the rid's
+  restrictions now drop frames as `maxFramerate` / `maxBitrate` do (max-pps converted with the
+  stream's frame size). RFC 8083 section 8: streams with different DSCP are not grouped. Rows
+  RFC6184-8.2.2-14, RFC7798-7.2.2-18, RFC8851-5-2, RFC8083-8-3.
+
 - **A STUN or TURN server on a Fetch bad port is not contacted** (`conf/truth-3-rtp-sdp-jsep`).
   W3C webrtc-pc 4.4.1.4 / 4.4.2: a server is a remote gathering source, and connections to the
   bad-port list are prohibited; the list applied to remote candidates only. Row
