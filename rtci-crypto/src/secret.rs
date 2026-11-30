@@ -234,6 +234,11 @@ pub(crate) mod record_depth {
     /// The ring provider's ChaCha20-Poly1305 seal and open.
     #[cfg(feature = "crypto-ring")]
     pub(crate) const RING_CHACHA20: usize = optimised(4 * 1024);
+    /// The ring provider's AES-GCM seal and open on its portable path (vpaes or no-hardware
+    /// AES, fallback GHASH; `providers::ring::ring_aes_gcm_hardware`). The same code in AWS-LC
+    /// was measured at 4,112 bytes (AES-GCM seal, qemu64); the probe below measures ring's.
+    #[cfg(feature = "crypto-ring")]
+    pub(crate) const RING_AES_GCM_PORTABLE: usize = optimised(6 * 1024);
     /// RustCrypto's AES record operations (AES-CTR for SRTP AES-CM, AES-CBC) on a CPU without
     /// AES hardware, where `aes` runs its portable fixsliced code
     /// ([`super::rustcrypto_aes_hardware`]).
@@ -741,6 +746,24 @@ mod record_stack_erasure_tests {
                     open,
                     record_depth::RING_CHACHA20,
                 );
+                for algorithm in [
+                    crate::AeadAlgorithm::Aes128Gcm,
+                    crate::AeadAlgorithm::Aes256Gcm,
+                ] {
+                    let (seal, open) = aead_depths(&provider, algorithm);
+                    assert_within(
+                        &mut short,
+                        &format!("ring {algorithm:?} seal"),
+                        seal,
+                        record_depth::RING_AES_GCM_PORTABLE,
+                    );
+                    assert_within(
+                        &mut short,
+                        &format!("ring {algorithm:?} open"),
+                        open,
+                        record_depth::RING_AES_GCM_PORTABLE,
+                    );
+                }
                 for algorithm in [
                     crate::AeadAlgorithm::Aes128Ccm,
                     crate::AeadAlgorithm::Aes128Ccm8,

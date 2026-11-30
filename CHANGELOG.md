@@ -793,7 +793,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that path in a frame of its own followed by an overwrite of its measured depth
   (`record_depth::RUSTCRYPTO_AES_KEY_SETUP`, in every build, whatever the record setting),
   tested by `key_derivation_leaves_no_key_schedule_in_dead_stack_frames`, also on ordinary
-  runners with `--cfg aes_force_soft` (CI). Every key-holding object inside the providers is shown to be
+  runners with `--cfg aes_force_soft` (CI). Also found there: ring's AES-GCM on its portable path
+  (vpaes / no-hardware AES, fallback GHASH) left the GHASH key `H*x` in dead stack frames after
+  a record; its records now run under the overwrite there (`RING_AES_GCM_PORTABLE`, 6 KiB, in
+  the depth probe). Every key-holding object inside the providers is shown to be
   overwritten before release (docs/key-erasure.md, "Inside the providers": AWS-LC's
   `OPENSSL_free` cleanses every allocation, observed by the new
   `rtci-crypto/tests/aws_lc_heap_erasure.rs` through AWS-LC's weak `sdallocx`; aws-lc-rs,

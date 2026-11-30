@@ -157,7 +157,10 @@ keys are mostly hidden under the SRTCP ones in this table.
   stack frame: with everything else of this change in place that alone left 42 key forms in an
   optimised build on x86-64 Linux and 36 on AArch64 macOS.
 - ring's AES-GCM `seal` / `open` were measured to leave no form of the key in a stack frame
-  (x86-64 with AES-NI, AArch64 with the ARMv8 extensions): nothing to do there.
+  (x86-64 with AES-NI, AArch64 with the ARMv8 extensions): nothing to do there. On its portable
+  path (no AES-NI / CLMUL: vpaes or no-hardware AES, fallback GHASH) they leave the GHASH key
+  `H*x` (runs 46346020725 / 46346025637), so there each record runs under the overwrite
+  (`record_depth::RING_AES_GCM_PORTABLE`, `providers::ring::ring_aes_gcm_hardware`).
 
 **What is guaranteed, by which test**
 
@@ -273,7 +276,8 @@ an overwrite and not a zeroizing buffer, per path: in each the copy is made insi
 does not control (AWS-LC's C frames for HMAC contexts and the GHASH table; ring's ChaCha20 key
 copy; RustCrypto's `aes` round keys under `ccm`), so there is no buffer of the crate's to hold
 it. ring's AES-GCM, RustCrypto's AES-CTR and AES-CBC, and the ring provider's HMAC were measured
-to leave nothing and are untouched. The cost is measured by `scripts/bench-compare.sh` on
+to leave nothing on their hardware paths and are untouched there; on their portable paths
+(without AES or SHA instructions) each runs under the overwrite of its measured depth. The cost is measured by `scripts/bench-compare.sh` on
 `rtci-srtp:bench` and `rtci-dtls:record_protection` (with `BENCH_FEATURES=crypto-aws-lc-rs` for the
 AWS-LC benchmarks); if a path costs more than the benchmark gate allows, its overwrite becomes
 an opt-in and that is recorded here and in docs/performance.md.
