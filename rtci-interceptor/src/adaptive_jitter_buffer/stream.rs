@@ -92,7 +92,7 @@ impl JitterBufferStream {
         if target != self.application_target {
             self.application_target = target;
             // From the delay in use, gradually (none yet: the target applies at once).
-            self.ramping = self.applied.is_some();
+            self.ramping = false;
         }
     }
 
