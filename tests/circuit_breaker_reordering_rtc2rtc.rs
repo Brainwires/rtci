@@ -39,10 +39,14 @@ thread_local! {
 /// The packets a peer's interceptor chain handed to SRTP, marshalled, in order.
 type Wire = Arc<Mutex<Vec<Vec<u8>>>>;
 
-/// The media and RTX SSRCs of the sender of a recorded run: drawn by the engine from `rand`
-/// otherwise, which no seed reaches.
+/// The media, RTX and FEC SSRCs of the sender of a recorded run: drawn by the engine from
+/// `rand` otherwise, which no seed reaches. (The FEC flow is the RFC 8627 FlexFEC stream the
+/// default offers since fec-19: between two engines it is what section 1.1.7 leaves. Like the
+/// RTX stream's, its first sequence number and timestamp are drawn from `rand`, so its packets
+/// are left out of the record as the RTX stream's are.)
 const RECORDED_SSRC: u32 = 0x1234_5678;
 const RECORDED_RTX_SSRC: u32 = 0x1234_5679;
+const RECORDED_FEC_SSRC: u32 = 0x1234_567a;
 
 /// At the wire end of the chain (below the RTCP session): records every RTCP compound packet
 /// and every RTP packet of the media stream as it goes to SRTP. SRTP itself is keyed from the
@@ -50,7 +54,8 @@ const RECORDED_RTX_SSRC: u32 = 0x1234_5679;
 /// run to run whatever the chain wrote; this is what the chain wrote. Retransmissions and
 /// probe padding on the RTX stream are left out: the NACK responder draws the RTX stream's
 /// first sequence number from `rand` (`normalised` masks what of it the receiver reports, and
-/// the CNAME, which the peer connection draws from `rand` too).
+/// the CNAME, which the peer connection draws from `rand` too). So are the packets of the
+/// FlexFEC stream, whose encoder draws its first sequence number and timestamp from `rand`.
 struct WireTap {
     wire: Wire,
     read_queue: VecDeque<TaggedPacket>,
@@ -75,7 +80,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireTap {
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let bytes = match &msg.message.packet {
-            Packet::Rtp(packet) if packet.header.ssrc != RECORDED_RTX_SSRC => {
+            Packet::Rtp(packet) if !drawn_unseeded(packet.header.ssrc) => {
                 Some(rtci::shared::marshal::Marshal::marshal(packet)?.to_vec())
             }
             Packet::Rtcp(packets) if !packets.is_empty() => {
@@ -97,6 +102,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireTap {
     fn poll_write(&mut self) -> Option<TaggedPacket> {
         self.write_queue.pop_front()
     }
+}
+
+/// Whether `ssrc` is one of the recorded sender's streams whose sequence numbers (and
+/// timestamps) start at a `rand` draw: the RTX stream and the FlexFEC stream.
+fn drawn_unseeded(ssrc: u32) -> bool {
+    ssrc == RECORDED_RTX_SSRC || ssrc == RECORDED_FEC_SSRC
 }
 
 /// `packet` without what the peer connection draws from `rand`, which no seed reaches: the
@@ -123,7 +134,7 @@ fn normalised(packet: &dyn rtci::rtcp::Packet) -> Box<dyn rtci::rtcp::Packet> {
     } else if let Some(rr) = any.downcast_ref::<ReceiverReport>() {
         let mut rr = rr.clone();
         for block in rr.reports.iter_mut() {
-            if block.ssrc == RECORDED_RTX_SSRC {
+            if drawn_unseeded(block.ssrc) {
                 block.last_sequence_number = 0;
             }
         }
@@ -132,8 +143,12 @@ fn normalised(packet: &dyn rtci::rtcp::Packet) -> Box<dyn rtci::rtcp::Packet> {
         // The sender's own SSRCs report on each other (RFC 8108 section 5.1), the RTX
         // stream's sequence numbers too.
         let mut sr = sr.clone();
+        // The FlexFEC stream's own report: its RTP time follows its drawn first timestamp.
+        if sr.ssrc == RECORDED_FEC_SSRC {
+            sr.rtp_time = 0;
+        }
         for block in sr.reports.iter_mut() {
-            if block.ssrc == RECORDED_RTX_SSRC {
+            if drawn_unseeded(block.ssrc) {
                 block.last_sequence_number = 0;
             }
         }
@@ -141,7 +156,7 @@ fn normalised(packet: &dyn rtci::rtcp::Packet) -> Box<dyn rtci::rtcp::Packet> {
     } else if let Some(ccfb) = any.downcast_ref::<CcFeedbackReport>() {
         let mut ccfb = ccfb.clone();
         for block in ccfb.report_blocks.iter_mut() {
-            if block.media_ssrc == RECORDED_RTX_SSRC {
+            if drawn_unseeded(block.media_ssrc) {
                 block.begin_sequence = 0;
             }
         }
@@ -174,7 +189,8 @@ use rtci::peer_connection::transport::{
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtp::header::Header;
 use rtci::rtp_transceiver::rtp_sender::{
-    RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpRtxParameters, RtpCodecKind,
+    RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpFecParameters, RTCRtpRtxParameters,
+    RtpCodecKind,
 };
 use rtci::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtci::sansio::Protocol;
@@ -601,6 +617,9 @@ impl World {
                             ssrc: Some(RECORDED_SSRC),
                             rtx: Some(RTCRtpRtxParameters {
                                 ssrc: RECORDED_RTX_SSRC,
+                            }),
+                            fec: Some(RTCRtpFecParameters {
+                                ssrc: RECORDED_FEC_SSRC,
                             }),
                             ..Default::default()
                         }

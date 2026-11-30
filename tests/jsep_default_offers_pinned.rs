@@ -12,6 +12,13 @@
 //! shows the default form is the one before that setting. To write them again after a change
 //! meant to alter a default offer, run the test with `RTC_UPDATE_OFFER_FIXTURES=1` (it prints
 //! each file too) and review the difference.
+//!
+//! `flexfec-setting-default-policy-offer.sdp` is the default-policy offer with
+//! `DefaultInterceptorOptions::video_flexfec` on (RFC 8854 section 5.2's form, which the
+//! `StrictRfc` profile selects), written on `conf/fec-19-flexfec-offered-by-default` (agent-test
+//! run 46312635348): beside the default offer each video section has payload type 49,
+//! `a=rtpmap:49 flexfec/90000`, `a=fmtp:49 repair-window=10000000`, an `a=ssrc-group:FEC-FR` and
+//! the FEC SSRC's `a=ssrc` lines, and nothing else.
 
 mod jsep_common;
 
@@ -21,7 +28,10 @@ use std::time::Instant;
 use jsep_common::video_track;
 use rtci::interceptor::Registry;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
-use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtci::peer_connection::configuration::interceptor_registry::{
+    DefaultInterceptorOptions, register_default_interceptors,
+    register_default_interceptors_with_options,
+};
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::{RTCBundlePolicy, RTCConfigurationBuilder};
 use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
@@ -86,13 +96,28 @@ const SHAPES: [(&str, Option<RTCBundlePolicy>); 4] = [
 
 /// The engine's initial offer for a shape, normalized, one line each.
 fn offer(policy: Option<RTCBundlePolicy>) -> String {
+    offer_with(policy, None)
+}
+
+/// [`offer`] with the default interceptors built from `options` when given.
+fn offer_with(
+    policy: Option<RTCBundlePolicy>,
+    options: Option<&DefaultInterceptorOptions>,
+) -> String {
     let now = Instant::now();
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_default_codecs()
         .expect("default codecs");
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)
-        .expect("default interceptors");
+    let registry = match options {
+        Some(options) => {
+            register_default_interceptors_with_options(Registry::new(), &mut media_engine, options)
+                .expect("default interceptors")
+                .0
+        }
+        None => register_default_interceptors(Registry::new(), &mut media_engine)
+            .expect("default interceptors"),
+    };
     let mut builder = RTCPeerConnectionBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry);
@@ -174,4 +199,31 @@ fn the_default_initial_offers_are_the_pinned_ones() {
         "the default offers changed (RTC_UPDATE_OFFER_FIXTURES=1 rewrites the pinned files):\n{}",
         differing.join("\n\n")
     );
+}
+
+/// RFC 8854 section 5.2's form, selected by `DefaultInterceptorOptions::video_flexfec` (the
+/// `StrictRfc` profile's value): the default-policy offer with `video/flexfec` in each video
+/// section and its FEC SSRC group, pinned. The default (`Rfc`) does not offer it (audit rows
+/// RFC8854-5.1-1, -5.2-1, `setting`, measured): `the_default_initial_offers_are_the_pinned_ones`.
+#[test]
+fn with_video_flexfec_the_initial_offer_is_the_pinned_one() {
+    let mut options = DefaultInterceptorOptions::default();
+    assert!(!options.video_flexfec, "the default offers no FlexFEC");
+    options.video_flexfec = true;
+    let text = offer_with(None, Some(&options));
+    assert_eq!(
+        text,
+        offer_with(None, Some(&options)),
+        "two offers differ after normalization"
+    );
+    let path = fixtures().join("flexfec-setting-default-policy-offer.sdp");
+    if std::env::var_os("RTC_UPDATE_OFFER_FIXTURES").is_some() {
+        std::fs::write(&path, &text).expect("a written fixture");
+        println!("==== {}\n{text}==== end", path.display());
+        return;
+    }
+    let pinned = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n");
+    assert_eq!(pinned, text, "the offer with video_flexfec on changed");
 }

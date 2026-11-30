@@ -36,12 +36,18 @@ struct StartUp {
     reached_max: [Option<Duration>; 2],
     /// The estimate at the end.
     last: [Option<u32>; 2],
-    /// Probe padding each peer's uplink carried (padding-only RTX packets), in the measured
-    /// stretch.
-    padding: [u64; 2],
+    /// What filled the probe clusters on each peer's uplink in the measured stretch:
+    /// padding-only RTX packets, and packets of the RFC 8627 FlexFEC stream. Since fec-19 the
+    /// default offers FlexFEC, two engines answer it alone (RFC 8627 section 1.1.7), and the
+    /// FlexFEC encoder fills the clusters with repair packets (RFC 8854 section 8: "FEC data
+    /// SHOULD be used as the additional data"); with no RTX stream there is nothing to pad. On
+    /// this open link nothing else goes on that stream: no FEC before the first receiver
+    /// report, none after it within the latency budget, no retransmission of a packet never
+    /// lost.
+    probe_filler: [u64; 2],
 }
 
-fn start_up(world: &World, from: Duration, padding_before: [u64; 2]) -> StartUp {
+fn start_up(world: &World, from: Duration, filler_before: [u64; 2]) -> StartUp {
     let reached = |i: usize, level: u32| {
         world.peers[i]
             .estimates
@@ -53,8 +59,13 @@ fn start_up(world: &World, from: Duration, padding_before: [u64; 2]) -> StartUp 
         reached_1m: [0, 1].map(|i| reached(i, 1_000_000)),
         reached_max: [0, 1].map(|i| reached(i, MAX_BPS)),
         last: [0, 1].map(|i| world.peers[i].estimates.last().map(|(_, bps)| *bps)),
-        padding: [0, 1].map(|i| world.uplinks[i].padding_sent - padding_before[i]),
+        probe_filler: [0, 1].map(|i| filler(world, i) - filler_before[i]),
     }
+}
+
+/// The probe filler peer `i`'s uplink carried so far (see [`StartUp::probe_filler`]).
+fn filler(world: &World, i: usize) -> u64 {
+    world.uplinks[i].padding_sent + world.uplinks[i].flexfec_sent
 }
 
 /// A call of five seconds whose sources start in `order`.
@@ -71,8 +82,8 @@ fn open_link_run(setup: &Setup) -> Result<StartUp> {
 }
 
 /// Whether a peer found the open link: 1 Mbit/s within `to_1m`, the maximum within
-/// `to_max`, the maximum at the end, and (without a pacer, where the responder's padding is
-/// the probe) padding on its uplink. Every failure, for every peer.
+/// `to_max`, the maximum at the end, and (without a pacer, where the responder's padding or the
+/// FlexFEC encoder's repair packets are the probe) probe filler on its uplink. Every failure, for every peer.
 fn misses(setup: &Setup, outcome: &StartUp, to_1m: Duration, to_max: Duration) -> Vec<String> {
     let mut misses = Vec::new();
     for (i, who) in ["caller", "callee"].into_iter().enumerate() {
@@ -92,8 +103,8 @@ fn misses(setup: &Setup, outcome: &StartUp, to_1m: Duration, to_max: Duration) -
         if outcome.last[i] != Some(MAX_BPS) {
             miss(format!("{:?} at the end, not the maximum", outcome.last[i]));
         }
-        if setup.chain != Chain::Default && outcome.padding[i] == 0 {
-            miss("no probe padding left".to_owned());
+        if setup.chain != Chain::Default && outcome.probe_filler[i] == 0 {
+            miss("no probe filler left".to_owned());
         }
     }
     misses
@@ -216,14 +227,14 @@ fn video_added_run(setup: &Setup) -> Result<StartUp> {
     world.sampling = true;
     let t = world.now + Duration::from_secs(3);
     world.advance(t)?;
-    let padding_before = [0, 1].map(|i| world.uplinks[i].padding_sent);
+    let filler_before = [0, 1].map(|i| filler(&world, i));
     let on = world.elapsed();
     world.set_video(0, true)?;
     world.set_video(1, true)?;
     let t = world.now + Duration::from_secs(6);
     world.advance(t)?;
     world.print_trace("video added", setup);
-    Ok(start_up(&world, on, padding_before))
+    Ok(start_up(&world, on, filler_before))
 }
 
 /// A call that starts with audio alone and gains video by renegotiation, on seeds 1 and 2 of

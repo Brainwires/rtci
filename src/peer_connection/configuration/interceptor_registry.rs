@@ -2730,6 +2730,13 @@ pub fn configure_video_flexfec(
 /// [`configure_video_flexfec`], the encoder with `latency_budget`
 /// (`DefaultInterceptorOptions::fec_latency_budget`) and `probe_fill`
 /// (`DefaultInterceptorOptions::fec_probe_fill`).
+///
+/// The repair stream's first sequence number and RTP timestamp are the encoder's own draw from
+/// `rand`, as the NACK responder's RTX stream's first sequence number is: not from
+/// `DefaultInterceptorOptions::rtcp_random`, whose seeded draws are the RTCP report times. Two
+/// draws taken from it for the FlexFEC stream moved every report time after them, and with
+/// them the measurements seeded runs pin (an audio-only call's RTCP share, the feedback
+/// timing of a camera call; workspace run 46323736817, diagnostic run 46329367731).
 fn video_flexfec(
     registry: Registry,
     media_engine: &mut MediaEngine,

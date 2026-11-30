@@ -502,6 +502,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audio gap over 1 s in 29 % -> 64 / 69 % of calls), so it stays off: new audit row
   RFC8836-2-8cm `setting` (measured), on in `StrictRfc`. RFC8836-2-8c ("Backchannel data should
   be minimized") is `tested` on the default cadence (5 % of the media received, 50 to 250 ms).
+- **RFC 8627 FlexFEC with FlexFEC retransmission, behind `DefaultInterceptorOptions::video_flexfec`**
+  (`conf/fec-19-flexfec-offered-by-default`; RFC 8854 sections 5.1, 5.2 and 8, RFC 8627 sections
+  1.1.7 and 4.2.2.3; audit rows RFC8854-5.1-1 and -5.2-1 `partial` -> `setting`, measured). With
+  the setting (on in `StrictRfc`; off by default and in `Chrome`) video offers `video/flexfec` (49,
+  `repair-window=10000000`) beside RTX with an `a=ssrc-group:FEC-FR`; two engines with it answer
+  each other FlexFEC alone (RFC 8627 1.1.7), and a stream so negotiated is now repaired by FlexFEC
+  retransmissions (R=1) on the repair stream: the NACK responder sends them with everything it
+  does for RTX (rate limit, give-up at a collapse, pacer accounting, duplicate suppression), the
+  pacer and the transport-wide numbering key them by the source packet they carry, and the repair
+  stream's sequence numbers are one space with the encoder's repair packets. Before, such a stream
+  was retransmitted under the media SSRC, which kept the original's transport-wide number, so the
+  congestion controller read each repaired loss as a late arrival. Not the default: libwebrtc
+  offers no FlexFEC (field trial only), and with it as the default the capacity instrument broke
+  the merge-point rule (run 46361759550; docs/performance.md row `flexfec-default`;
+  docs/conformance.md, "Standing departures from a SHOULD"). No change for a default peer.
 
 ### Fixed
 
@@ -593,6 +608,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`conf/must-4-key-erasure-scope`): the PKCS#8 bytes it takes from the `rcgen::KeyPair` to
   import the key are held in `Zeroizing` and overwritten before they are freed. (rcgen's own copy
   inside the `KeyPair` is rcgen's, freed unerased when the pair is dropped: docs/key-erasure.md.)
+- **The FEC encoders' target reservation no longer pauses the application for FEC that will not
+  be sent, and gives the room back** (`conf/fec-19-flexfec-offered-by-default`; RFC 8627
+  section 8 with RFC 8854 section 8). Since fec-18 the target reaching the application was
+  lowered by the FEC the loss asked for, computed on the protected source of the last second.
+  At a capacity collapse that was the old, high rate: the target went to zero and the source
+  paused (1.7 s in the capacity instrument's pacer-less 100 ms-queue cell with FlexFEC, 11.7 s
+  with FlexFEC and RTX both, where the controller's estimate then stayed flat and nothing
+  announced the target again; timeline run 46322346624). Now: nothing is reserved while every
+  protected stream is left to retransmission within the latency budget (RTX, or FlexFEC
+  retransmissions; the encoder says so); the FEC asked for is that of a source at most the
+  target; and a reservation that goes is announced on the next inbound packet, as a lowering
+  is. Chains whose FEC is sent (the round trip above the budget, or a stream without
+  retransmission) keep the RFC 8627 section 8 rule. Two more from the same timeline (the
+  default chain's open-link climb): before the first receiver report the encoder sent its
+  configured amount (two FlexFEC repair packets, 2472 octets) on a stream retransmission can
+  repair, and the application's target was the start rate less 19.8 kbit/s; now such a stream
+  gets no FEC before a report tells the loss (section 8: "only the amount of FEC needed to
+  protect against the observed packet loss"; a stream without retransmission, or no latency
+  budget, keeps the configured amount). And a reservation smaller than the re-announcement
+  step (1 % of the target) was never given back while the controller's target stood still:
+  the open link ended at 2480 kbit/s, not the 2500 maximum; a reservation that falls to
+  nothing now always announces the whole target.
+- **A FlexFEC retransmission leaves with the packet as it was sent** (`conf/fec-19-flexfec-offered-by-default`;
+  RFC 8627 section 4.2.2.3). The NACK responder makes a FlexFEC retransmission (R=1) from its
+  buffer, above the TWCC sender that writes the transport-wide sequence number into each
+  departing packet, so the retransmission carried an image without that header extension,
+  while the repair packets protect the packet that left. A receiver XORs repair packets with a
+  retransmitted packet as with any source packet it holds: with probe clusters filled with
+  FlexFEC repair packets, a lost packet rebuilt beside a retransmitted one came out corrupt and
+  reached the application (an SFrame-protected call failed authentication on it; diagnostic
+  run 46341015789: the call passed with probe fill off, or with R=1 off). The FlexFEC wire
+  image tap, below every extension writer, now keeps the wire images of the streams repaired
+  by FlexFEC retransmission and puts the image into each retransmission that passes it
+  (`WireImages::retransmit_on`); a retransmission is again usable for rebuilding at any
+  conformant receiver.
 
 ### Documentation
 
