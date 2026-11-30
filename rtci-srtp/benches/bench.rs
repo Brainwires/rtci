@@ -215,27 +215,48 @@ fn benchmark_context_setup(g: &mut BenchmarkGroup<WallTime>) {
     }
 }
 
-/// AEAD-AES-128-GCM packet path, per provider.
+/// AEAD-AES-128-GCM packet path, per provider: 1200-byte payloads (`Encrypt/RTP/...`) and
+/// 160-byte ones (`Encrypt/RTP-160B/...`, an audio packet's size).
 fn benchmark_aead_aes_128_gcm(g: &mut BenchmarkGroup<WallTime>) {
-    benchmark_packet_path(g, ProtectionProfile::AeadAes128Gcm, "AEAD-AES-128-GCM");
+    for (kind, payload_len) in PAYLOADS {
+        benchmark_packet_path(
+            g,
+            ProtectionProfile::AeadAes128Gcm,
+            "AEAD-AES-128-GCM",
+            kind,
+            payload_len,
+        );
+    }
 }
 
-/// AES-CM with HMAC-SHA1-80 packet path, per provider: the HMAC is the provider's (AWS-LC's
-/// `HMAC_CTX`, or RustCrypto's `hmac` with the ring provider), so this is where the record
-/// overwrite after each AWS-LC HMAC shows (`crypto::set_record_stack_erasure`).
+/// AES-CM with HMAC-SHA1-80 packet path, per provider, at both payload sizes: the HMAC is the
+/// provider's, so this is where a per-packet cost of either provider's HMAC-SHA1 shows (and the
+/// AES-CTR of RustCrypto's `aes`, which both use).
 fn benchmark_aes_128_cm_hmac_sha1_per_provider(g: &mut BenchmarkGroup<WallTime>) {
-    benchmark_packet_path(
-        g,
-        ProtectionProfile::Aes128CmHmacSha1_80,
-        "AES-CM-HMAC-SHA1-80",
-    );
+    for (kind, payload_len) in PAYLOADS {
+        benchmark_packet_path(
+            g,
+            ProtectionProfile::Aes128CmHmacSha1_80,
+            "AES-CM-HMAC-SHA1-80",
+            kind,
+            payload_len,
+        );
+    }
 }
 
-/// Protecting and unprotecting 1200-byte RTP packets with `profile`, per provider.
+/// The payload sizes of the per-provider packet benchmarks: the name segment and the length.
+/// `RTP` (1200 bytes) keeps the names these benchmarks have always had; `RTP-160B` is an audio
+/// packet, where a fixed per-packet cost weighs most.
+const PAYLOADS: [(&str, usize); 2] = [("RTP", 1200), ("RTP-160B", 160)];
+
+/// Protecting and unprotecting RTP packets of `payload_len` bytes with `profile`, per provider,
+/// named `Encrypt/{kind}/{label}/{provider}` and `Decrypt/...`.
 fn benchmark_packet_path(
     g: &mut BenchmarkGroup<WallTime>,
     profile: ProtectionProfile,
     label: &str,
+    kind: &str,
+    payload_len: usize,
 ) {
     for (name, provider) in providers() {
         let salt = master_salt_for(profile);
@@ -259,13 +280,13 @@ fn benchmark_packet_path(
         .unwrap();
 
         let mut pld = BytesMut::new();
-        for i in 0..1200 {
+        for i in 0..payload_len {
             pld.extend_from_slice(&[i as u8]);
         }
 
         // One counter for every sample: the context refuses to reuse an SRTP index.
         let mut seq: u16 = 1;
-        g.bench_function(format!("Encrypt/RTP/{label}/{name}"), |b| {
+        g.bench_function(format!("Encrypt/{kind}/{label}/{name}"), |b| {
             b.iter_batched(
                 || {
                     let pkt = rtp::packet::Packet {
@@ -313,7 +334,7 @@ fn benchmark_packet_path(
         }
 
         let mut index = 0usize;
-        g.bench_function(format!("Decrypt/RTP/{label}/{name}"), |b| {
+        g.bench_function(format!("Decrypt/{kind}/{label}/{name}"), |b| {
             b.iter(|| {
                 let packet = &encrypted[index % encrypted.len()];
                 index += 1;
