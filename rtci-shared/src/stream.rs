@@ -1228,6 +1228,7 @@ impl StreamTable {
 }
 
 pub mod happy_eyeballs;
+pub mod nat64;
 
 #[cfg(test)]
 mod stream_test;

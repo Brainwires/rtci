@@ -930,15 +930,23 @@ impl RTCPeerConnection {
             // the other family would fail for good, and the application may add its host
             // candidates in any order).
             // A UDP link for a server the application gathers from itself never starts.
+            // An IPv4 address on an IPv6-only host waits for the NAT64 prefix, and with one
+            // is reached from an IPv6 base (RFC 8305 section 7.1).
             let literal = link.url.host.parse::<IpAddr>().ok();
+            let nat64 = &self.streams.nat64;
+            let v4_literal = literal.is_some_and(|ip| ip.is_ipv4());
             if link.state != LinkState::Pending
                 || self.streams.turn.left_to_application(link)
                 || (!link.on_datagrams() && !driver)
+                || (v4_literal && nat64.waiting())
                 || (link.on_datagrams()
                     && !self.streams.turn.udp_bases.iter().any(|(t, b)| {
                         *t == link.transport
                             && self.turn_base_usable(*t, *b)
-                            && literal.is_none_or(|ip| ip.is_ipv6() == b.is_ipv6())
+                            && literal.is_none_or(|ip| {
+                                ip.is_ipv6() == b.is_ipv6()
+                                    || (ip.is_ipv4() && b.is_ipv6() && nat64.synthesizes())
+                            })
                     }))
             {
                 continue;
@@ -963,8 +971,17 @@ impl RTCPeerConnection {
             }
             match link.url.host.parse::<IpAddr>() {
                 Ok(ip) => {
-                    let addr = SocketAddr::new(ip, link.url.port);
-                    link.race = Some(HappyEyeballs::new(vec![addr], CONNECTION_ATTEMPT_DELAY));
+                    // With a NAT64 prefix, the synthesized IPv6 addresses first (RFC 8305
+                    // section 7.1).
+                    let addresses = self
+                        .streams
+                        .nat64
+                        .addresses_for(SocketAddr::new(ip, link.url.port));
+                    let link = &mut self.streams.turn.links[index];
+                    link.race = Some(HappyEyeballs::new(
+                        sort_addresses_ranked(&addresses, true, |_| AddressRank::default()),
+                        CONNECTION_ATTEMPT_DELAY,
+                    ));
                     link.state = LinkState::Connecting;
                 }
                 // RFC 5928 section 3: without a port, S-NAPTR and SRV find the server.

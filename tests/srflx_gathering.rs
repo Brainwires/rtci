@@ -1128,3 +1128,98 @@ fn a_new_interface_flushes_the_address_history() -> Result<()> {
     );
     Ok(())
 }
+
+/// The query the engine sent for the NAT64 prefix (RFC 7050: `ipv4only.arpa`), if any.
+fn nat64_query(h: &Harness) -> Option<u64> {
+    h.commands.iter().find_map(|c| match c {
+        StreamCommand::Resolve { query, host, .. } if host == "ipv4only.arpa" => Some(*query),
+        _ => None,
+    })
+}
+
+const HOST6: &str = "[2001:db8::1]:4000";
+/// 192.0.2.10 under the well-known prefix 64:ff9b::/96 (RFC 6052).
+const SYNTHESIZED: &str = "[64:ff9b::c000:20a]:3478";
+
+fn nat64_harness() -> Result<Harness> {
+    let mut h = Harness::new(
+        &["stun:192.0.2.10:3478"],
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .build(),
+    )?;
+    h.serve_streams = true;
+    Ok(h)
+}
+
+/// RFC 8445 section 5.1.1.2: "IPv6-only agents SHOULD also utilize IPv6 prefix discovery
+/// [RFC7050] to discover the IPv6 prefix used by NAT64 (if any) and generate server-reflexive
+/// candidates for each IPv6-only interface, accordingly. The NAT64 server-reflexive candidates
+/// are prioritized like IPv4 server-reflexive candidates." RFC 8305 section 7.1: for an IPv4
+/// address literal "the device queries the network for the NAT64 prefix ... and then
+/// synthesizes an appropriate IPv6 address". An IPv6-only host and a STUN server given by
+/// IPv4 address: the engine asks for the AAAA records of ipv4only.arpa (gathering waits), takes
+/// the prefix from the synthesized well-known address, sends the Binding request from the IPv6
+/// base to the synthesized address, and announces the IPv4 mapped address as a
+/// server-reflexive candidate of that base.
+#[test]
+fn an_ipv6_only_host_reaches_an_ipv4_stun_server_through_nat64() -> Result<()> {
+    let mut h = nat64_harness()?;
+    h.add_host(HOST6)?;
+    let query = nat64_query(&h).expect("the NAT64 prefix is asked for");
+    h.end_of_candidates()?;
+    assert!(!h.gathering_complete(), "gathering waits for the prefix");
+    assert!(h.requests_to(a("192.0.2.10:3478")).is_empty());
+    h.pc.handle_stream_event(
+        h.now,
+        StreamEvent::Resolved {
+            query,
+            addresses: vec![a("[64:ff9b::c000:aa]:0"), a("[64:ff9b::c000:ab]:0")],
+        },
+    )?;
+    h.pump();
+    h.advance_to(h.now + Duration::from_millis(50));
+    let requests = h.requests_to(a(SYNTHESIZED));
+    assert_eq!(
+        requests.len(),
+        1,
+        "a Binding request to the synthesized address"
+    );
+    assert_eq!(requests[0].1, a(HOST6), "from the IPv6 base");
+    let request = requests[0].2.clone();
+    h.answer(&request, a(SYNTHESIZED), a(HOST6), MAPPED);
+    let srflx = h.srflx();
+    assert!(
+        srflx.iter().any(|c| c
+            .candidate
+            .contains("203.0.113.5 61000 typ srflx raddr 2001:db8::1 rport 4000")),
+        "{srflx:?}"
+    );
+    assert!(h.gathering_complete());
+    Ok(())
+}
+
+/// RFC 8305 section 7: the NAT64 features "SHOULD only be enabled when the host detects one of
+/// these networks": with an IPv4 host candidate the prefix is not asked for, and the server
+/// is reached over IPv4. And an unanswered prefix query is given up (2 s): the probe goes on
+/// with the IPv4 address alone, which an IPv6 base cannot reach, and gathering ends.
+#[test]
+fn nat64_is_used_on_an_ipv6_only_host_only_and_an_unanswered_query_is_given_up() -> Result<()> {
+    let mut h = nat64_harness()?;
+    h.add_host(HOST)?;
+    h.add_host(HOST6)?;
+    assert!(nat64_query(&h).is_none(), "a host with IPv4 asks nothing");
+    h.advance_to(h.now + Duration::from_millis(100));
+    assert_eq!(h.requests_to(a("192.0.2.10:3478")).len(), 1, "over IPv4");
+
+    let mut h = nat64_harness()?;
+    h.add_host(HOST6)?;
+    assert!(nat64_query(&h).is_some());
+    h.end_of_candidates()?;
+    h.advance_to(h.now + Duration::from_millis(1_900));
+    assert!(!h.gathering_complete(), "still waiting");
+    h.advance_to(h.now + Duration::from_millis(300));
+    assert!(h.requests_to(a(SYNTHESIZED)).is_empty());
+    assert!(h.gathering_complete(), "given up; gathering ends");
+    Ok(())
+}

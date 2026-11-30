@@ -698,6 +698,62 @@ fn a_host_with_ipv6_asks_the_turn_server_for_one_relayed_address() -> Result<()>
     Ok(())
 }
 
+/// RFC 8305 section 7.1 and RFC 8445 section 5.1.1.2 for a `turn:` server given by IPv4
+/// address on an IPv6-only host: the engine asks for the NAT64 prefix (the AAAA records of
+/// ipv4only.arpa, RFC 7050), allocates from the IPv6 base on the synthesized address (RFC 6052),
+/// and announces the IPv4 relayed address.
+#[test]
+fn a_turn_server_by_ipv4_address_is_allocated_on_through_nat64() -> Result<()> {
+    // 192.0.2.20 under 64:ff9b::/96.
+    let synthesized = a("[64:ff9b::c000:214]:3478");
+    let mut h = Harness::with(
+        &format!("turn:{SERVER}"),
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .build(),
+        vec![synthesized],
+    )?;
+    h.add_host(HOST6)?;
+    let mut query = None;
+    while let Some(c) = h.pc.poll_stream_command() {
+        if let StreamCommand::Resolve { query: q, host, .. } = c
+            && host == "ipv4only.arpa"
+        {
+            query = Some(q);
+        }
+    }
+    h.pc.handle_stream_event(
+        h.now,
+        StreamEvent::Resolved {
+            query: query.expect("the NAT64 prefix is asked for"),
+            addresses: vec![a("[64:ff9b::c000:aa]:0")],
+        },
+    )?;
+    h.run(h.now + Duration::from_secs(5))?;
+    let signed: Vec<SocketAddr> = h
+        .server
+        .requests
+        .iter()
+        .zip(&h.server.sources)
+        .filter(|((to, m), _)| {
+            *to == synthesized
+                && m.typ.method == METHOD_ALLOCATE
+                && m.contains(ATTR_MESSAGE_INTEGRITY)
+        })
+        .map(|(_, from)| *from)
+        .collect();
+    assert_eq!(signed, vec![a(HOST6)], "allocated from the IPv6 base");
+    let relayed = h.relayed();
+    assert_eq!(relayed.len(), 1, "{relayed:?}");
+    assert!(
+        relayed[0]
+            .0
+            .contains("192.0.2.20 50000 typ relay raddr 2001:db8::1 rport 4000"),
+        "{relayed:?}"
+    );
+    Ok(())
+}
+
 /// What [`run_relayed`] saw.
 struct RelayedRun {
     server: Server,

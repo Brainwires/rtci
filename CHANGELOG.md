@@ -93,6 +93,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a 1304-byte IP packet. A refused channel sends it as Send indications. New:
   `rtci_turn::client::Relay::channel_ready`, `Relay::bind_channel`.
 
+- **NAT64: STUN and TURN servers given by IPv4 address are reached from an IPv6-only host**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.1.1.2, RFC 8305 section 7.1). When every host
+  candidate is IPv6 and a configured server is an IPv4 literal, the engine asks the driver's
+  resolver for the AAAA records of `ipv4only.arpa` (RFC 7050; given up after 2 s, gathering
+  waiting meanwhile), and reaches the server at the IPv6 addresses synthesized with each prefix
+  found (RFC 6052), put before the IPv4 one. The server-reflexive candidate so gathered is IPv4
+  with the IPv6 base; a TURN allocation gives its IPv4 relayed address. A host with an IPv4
+  address asks nothing. Not done: IPv4 remote candidates are not reached through NAT64 (ICE pairs
+  one family). New in `rtci-shared`: `stream::nat64` (`discover_prefixes`, `Nat64Prefix`,
+  `synthesize_all`, `IPV4ONLY_ARPA`).
+
 - **Server addresses are tried in the order their history earns** (`conf/truth-1-ice-turn`,
   RFC 8305 section 4). The engine now remembers, per local address, how long each STUN or TURN
   server address took to answer and whether its last attempt failed. Within each family an

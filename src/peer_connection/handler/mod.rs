@@ -1412,6 +1412,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         self.run_dtmf(now)?;
         // The engine's TURN-over-stream clients and connection races, and its Binding
         // requests to STUN servers.
+        self.nat64_handle_timeout(now);
         self.turn_handle_timeout(now);
         self.srflx_handle_timeout(now);
         self.end_srtp_rekeying_waits(now);
@@ -1461,6 +1462,9 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         }
         if let Some(srflx) = self.srflx_poll_timeout() {
             eto = Some(eto.map_or(srflx, |curr| curr.min(srflx)));
+        }
+        if let Some(nat64) = self.nat64_poll_timeout() {
+            eto = Some(eto.map_or(nat64, |curr| curr.min(nat64)));
         }
         if let Some(grace) = self.conclusion_timeout() {
             eto = Some(eto.map_or(grace, |curr| curr.min(grace)));

@@ -14,10 +14,10 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
 | MUST | 5098 | 28 | 12 | 0 | 0 | 0 | 0 | 622 | 5760 |
-| SHOULD | 994 | 10 | 3 | 0 | 1 | 1 | 0 | 304 | 1313 |
+| SHOULD | 996 | 10 | 3 | 0 | 0 | 0 | 0 | 304 | 1313 |
 | MAY | 507 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 782 |
 | PROC | 75 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 81 |
-| all | 6674 | 40 | 16 | 12 | 26 | 70 | 0 | 1098 | 7936 |
+| all | 6676 | 40 | 16 | 12 | 25 | 69 | 0 | 1098 | 7936 |
 
 ## RFC behaviour tested
 
@@ -27,7 +27,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
 | MUST | 5138 | 5138 | 100.0 | 5098 | 99.2 |
-| SHOULD | 1009 | 1007 | 99.8 | 994 | 98.5 |
+| SHOULD | 1009 | 1009 | 100.0 | 996 | 98.7 |
 | MAY | 611 | 510 | 83.5 | 507 | 83.0 |
 | PROC | 80 | 75 | 93.8 | 75 | 93.8 |
 
@@ -227,12 +227,12 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc8285.md` | SHOULD | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 8 |
 | `rfc8285.md` | MAY | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 11 |
 | `rfc8305.md` | MUST | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| `rfc8305.md` | SHOULD | 11 | 0 | 0 | 0 | 1 | 0 | 0 | 1 | 13 |
+| `rfc8305.md` | SHOULD | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 13 |
 | `rfc8305.md` | MAY | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 3 |
 | `rfc8421.md` | MUST | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | `rfc8421.md` | SHOULD | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 7 |
 | `rfc8445.md` | MUST | 140 | 0 | 1 | 0 | 0 | 0 | 0 | 15 | 156 |
-| `rfc8445.md` | SHOULD | 33 | 0 | 0 | 0 | 0 | 1 | 0 | 15 | 49 |
+| `rfc8445.md` | SHOULD | 34 | 0 | 0 | 0 | 0 | 0 | 0 | 15 | 49 |
 | `rfc8445.md` | MAY | 9 | 0 | 0 | 0 | 0 | 2 | 0 | 5 | 16 |
 | `rfc8446.md` | MUST | 230 | 0 | 0 | 0 | 0 | 0 | 0 | 83 | 313 |
 | `rfc8446.md` | SHOULD | 39 | 0 | 0 | 0 | 0 | 0 | 0 | 34 | 73 |

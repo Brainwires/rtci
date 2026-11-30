@@ -645,9 +645,18 @@ impl RTCPeerConnection {
                 continue;
             }
             match probe.url.host.parse::<IpAddr>() {
+                // An IPv4 address on an IPv6-only host waits for the NAT64 prefix (RFC 8305
+                // section 7.1, RFC 8445 section 5.1.1.2).
+                Ok(IpAddr::V4(_)) if self.streams.nat64.waiting() => {}
                 Ok(ip) => {
+                    // With a NAT64 prefix, the synthesized IPv6 addresses first (RFC 8305
+                    // section 7.1): from an IPv6 base the IPv4 one cannot be reached.
+                    let addresses = self
+                        .streams
+                        .nat64
+                        .addresses_for(SocketAddr::new(ip, probe.url.port));
                     probe.race = Some(HappyEyeballs::new(
-                        vec![SocketAddr::new(ip, probe.url.port)],
+                        sort_addresses_ranked(&addresses, true, |_| Default::default()),
                         CONNECTION_ATTEMPT_DELAY,
                     ));
                     probe.state = ProbeState::Racing;

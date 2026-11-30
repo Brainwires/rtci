@@ -4243,6 +4243,7 @@ impl RTCPeerConnection {
                 && let Ok(ip) = c.address().parse::<std::net::IpAddr>()
             {
                 self.streams.history.interface(ip);
+                self.nat64_note_host(ip);
             }
             self.add_ice_local_candidate(
                 candidate_value,

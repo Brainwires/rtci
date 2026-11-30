@@ -155,10 +155,76 @@ pub(crate) struct EngineStreams {
     /// What attempts on STUN and TURN server addresses came to, per local address: the order
     /// of later attempts (RFC 8305 section 4).
     pub(crate) history: shared::stream::happy_eyeballs::AddressHistory,
+    /// NAT64 on an IPv6-only host (RFC 8305 section 7, RFC 8445 section 5.1.1.2).
+    pub(crate) nat64: Nat64,
     /// Per transport, the selected pair (local, remote) and when it was first seen selected:
     /// connections and allocations that did not become the selected pair's are let go
     /// [`CONCLUSION_GRACE`] after that, not at once ([`RTCPeerConnection::ice_settled`]).
     concluded: Vec<(TransportId, (SocketAddr, SocketAddr), Instant)>,
+}
+
+/// Where the NAT64 prefix discovery (RFC 7050) stands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Nat64State {
+    /// Not asked: the host is not IPv6-only, or no server is given by an IPv4 address.
+    #[default]
+    Idle,
+    /// The AAAA query for `ipv4only.arpa` is out (`query`), answered by `until` or given up.
+    Asking { query: u64, until: Instant },
+    /// The prefixes found.
+    Known(Vec<shared::stream::nat64::Nat64Prefix>),
+    /// No NAT64 (no synthesized answer, or none in time).
+    Absent,
+}
+
+/// NAT64 for the engine's STUN and TURN servers on an IPv6-only host (RFC 8305 section 7, RFC
+/// 8445 section 5.1.1.2). RFC 8305 section 7: "The features described in this section SHOULD
+/// only be enabled when the host detects one of these networks. A simple heuristic to achieve
+/// that is to check if the network offers routable IPv6 addressing, does not offer routable
+/// IPv4 addressing, and offers a DNS resolver address." The host's addresses are those of the
+/// host candidates the application gives: IPv6-only when they are all IPv6 and one of them is
+/// routable (not link-local, not loopback); the resolver is the driver's.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Nat64 {
+    pub(crate) state: Nat64State,
+    host_ips: HashSet<IpAddr>,
+}
+
+impl Nat64 {
+    /// Whether the host is IPv6-only by the heuristic above.
+    pub(crate) fn ipv6_only(&self) -> bool {
+        let routable = |ip: &IpAddr| match ip {
+            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),
+            IpAddr::V4(_) => false,
+        };
+        !self.host_ips.is_empty()
+            && self.host_ips.iter().all(IpAddr::is_ipv6)
+            && self.host_ips.iter().any(routable)
+    }
+
+    /// Whether servers given by an IPv4 address wait for the discovery.
+    pub(crate) fn waiting(&self) -> bool {
+        matches!(self.state, Nat64State::Asking { .. }) && self.ipv6_only()
+    }
+
+    /// The addresses to try for a server given by the address `literal`: on an IPv6-only host
+    /// with a NAT64 prefix, the IPv6 addresses synthesized for an IPv4 one (RFC 6052), inserted
+    /// "as if they were results from DNS queries" (RFC 8305 section 7.1) before it.
+    pub(crate) fn addresses_for(&self, literal: SocketAddr) -> Vec<SocketAddr> {
+        let mut out = match &self.state {
+            Nat64State::Known(prefixes) if self.ipv6_only() => {
+                shared::stream::nat64::synthesize_all(&[literal], prefixes)
+            }
+            _ => vec![],
+        };
+        out.push(literal);
+        out
+    }
+
+    /// Whether an IPv4 server can be reached from an IPv6 base through a known prefix.
+    pub(crate) fn synthesizes(&self) -> bool {
+        matches!(&self.state, Nat64State::Known(p) if !p.is_empty()) && self.ipv6_only()
+    }
 }
 
 /// RFC 8445 section 8.3.1: "Once a checklist has reached the Completed state, the agent SHOULD
@@ -193,6 +259,7 @@ impl EngineStreams {
             unroutable: 0,
             concluded: Vec::new(),
             history: shared::stream::happy_eyeballs::AddressHistory::default(),
+            nat64: Nat64::default(),
         }
     }
 
@@ -210,6 +277,7 @@ impl EngineStreams {
         (driver && self.pending_listeners(transport))
             || self.turn.pending(transport, driver)
             || self.srflx.pending(transport, driver)
+            || self.nat64.waiting()
     }
 
     /// Whether a listener of `transport` is still being bound.
@@ -976,8 +1044,86 @@ impl RTCPeerConnection {
 
     /// A name the engine asked the driver for: a server-reflexive probe's or a TURN link's.
     fn name_resolved(&mut self, query: u64, ipv6: Option<bool>, addresses: &[SocketAddr]) {
+        if self.nat64_resolved(query, ipv6, addresses) {
+            return;
+        }
         if !self.srflx_resolved(query, ipv6, addresses) {
             self.turn_resolved(query, ipv6, addresses);
+        }
+    }
+
+    /// A host candidate's address (RFC 8305 section 7's detection, `Nat64::ipv6_only`): on an
+    /// IPv6-only host with a STUN or TURN server given by an IPv4 address, the NAT64 prefix is
+    /// asked for (RFC 7050 section 3: the AAAA records of `ipv4only.arpa`, through the driver's
+    /// resolver), once. Servers given by name need nothing: DNS64 synthesizes their AAAA
+    /// records.
+    pub(crate) fn nat64_note_host(&mut self, ip: IpAddr) {
+        self.streams.nat64.host_ips.insert(ip);
+        if self.streams.nat64.state != Nat64State::Idle || !self.streams.nat64.ipv6_only() {
+            return;
+        }
+        let ipv4_server = self.configuration.ice_servers.iter().any(|server| {
+            server.urls.iter().any(|u| {
+                ice::url::Url::parse_url(u)
+                    .is_ok_and(|url| url.host.parse::<std::net::Ipv4Addr>().is_ok())
+            })
+        });
+        if !ipv4_server {
+            return;
+        }
+        let query = self
+            .streams
+            .table
+            .resolve(shared::stream::nat64::IPV4ONLY_ARPA.to_owned(), 0);
+        let until = self.pipeline_context.now + shared::stream::RECORDS_TIMEOUT;
+        debug!("IPv6-only host: asking for the NAT64 prefix (RFC 7050)");
+        self.streams.nat64.state = Nat64State::Asking { query, until };
+    }
+
+    /// The answer to the NAT64 prefix query: the AAAA records (all addresses at once, or the
+    /// IPv6 family's; an A answer alone changes nothing). Returns whether `query` was it.
+    fn nat64_resolved(&mut self, query: u64, ipv6: Option<bool>, addresses: &[SocketAddr]) -> bool {
+        if !matches!(self.streams.nat64.state, Nat64State::Asking { query: q, .. } if q == query) {
+            return false;
+        }
+        if ipv6 == Some(false) {
+            return true;
+        }
+        let ips: Vec<IpAddr> = addresses.iter().map(SocketAddr::ip).collect();
+        let prefixes = shared::stream::nat64::discover_prefixes(&ips);
+        debug!("NAT64 prefixes: {prefixes:?}");
+        self.streams.nat64.state = if prefixes.is_empty() {
+            Nat64State::Absent
+        } else {
+            Nat64State::Known(prefixes)
+        };
+        self.nat64_settled();
+        true
+    }
+
+    /// The discovery has ended: the servers that waited for it start.
+    fn nat64_settled(&mut self) {
+        let now = self.pipeline_context.now;
+        self.drive_srflx(now);
+        self.start_turn_links();
+        self.drive_turn_races(now);
+        self.finish_deferred_gathering();
+    }
+
+    /// When an unanswered prefix query is given up.
+    pub(crate) fn nat64_poll_timeout(&self) -> Option<Instant> {
+        match self.streams.nat64.state {
+            Nat64State::Asking { until, .. } => Some(until),
+            _ => None,
+        }
+    }
+
+    /// An unanswered prefix query is given up at its deadline: no NAT64.
+    pub(crate) fn nat64_handle_timeout(&mut self, now: Instant) {
+        if matches!(self.streams.nat64.state, Nat64State::Asking { until, .. } if now >= until) {
+            debug!("no answer to the NAT64 prefix query: no NAT64");
+            self.streams.nat64.state = Nat64State::Absent;
+            self.nat64_settled();
         }
     }
 
