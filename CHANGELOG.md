@@ -779,7 +779,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and released its allocation at once, which a rollback could not bring back and which could
   be the one carrying the data. It now prefers the base of a retiring allocation that carries
   no data and, until the offer is answered, waits for that 5-tuple to be let go (at the
-  answer); afterwards it releases the holder as before.
+  answer); afterwards it releases the holder as before. A socket the application binds
+  meanwhile (for the restart) is used at once: the waiting Allocate moves to its free 5-tuple.
 - **A rolled-back ICE restart keeps the server-reflexive keepalive**
   (`conf/merge-truth-1`, RFC 8445 section 5.1.1.4). A probe taken by the restart stopped its
   Binding keepalive; the rollback restored the probe and its address but not the keepalive.

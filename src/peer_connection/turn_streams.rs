@@ -2898,23 +2898,7 @@ impl RTCPeerConnection {
         server: SocketAddr,
         wait: bool,
     ) -> Option<SocketAddr> {
-        let taken = |links: &[TurnLink], base: SocketAddr| {
-            links.iter().any(|l| {
-                l.on_datagrams()
-                    && ((l.client.is_some()
-                        && l.link_local == Some(base)
-                        && l.server == Some(server))
-                        || l.udp_attempts
-                            .iter()
-                            .any(|a| a.base == base && a.remote == server))
-            })
-        };
-        let now = self.pipeline_context.now;
-        if let Some(base) = self.streams.turn.udp_base(transport, server, |base| {
-            self.turn_base_usable(transport, base)
-                && !taken(&self.streams.turn.links, base)
-                && !self.streams.turn.is_mismatched(base, server, now)
-        }) {
+        if let Some(base) = self.turn_unused_udp_base(transport, server) {
             return Some(base);
         }
         let holder = |l: &TurnLink, base: SocketAddr| {
@@ -2944,6 +2928,32 @@ impl RTCPeerConnection {
         }
         self.release_retiring_holder(base, server);
         Some(base)
+    }
+
+    /// A UDP base of `transport` from which no link holds an allocation, or tries one, to
+    /// `server` (and no 437 was answered on that 5-tuple lately).
+    fn turn_unused_udp_base(
+        &self,
+        transport: TransportId,
+        server: SocketAddr,
+    ) -> Option<SocketAddr> {
+        let taken = |links: &[TurnLink], base: SocketAddr| {
+            links.iter().any(|l| {
+                l.on_datagrams()
+                    && ((l.client.is_some()
+                        && l.link_local == Some(base)
+                        && l.server == Some(server))
+                        || l.udp_attempts
+                            .iter()
+                            .any(|a| a.base == base && a.remote == server))
+            })
+        };
+        let now = self.pipeline_context.now;
+        self.streams.turn.udp_base(transport, server, |base| {
+            self.turn_base_usable(transport, base)
+                && !taken(&self.streams.turn.links, base)
+                && !self.streams.turn.is_mismatched(base, server, now)
+        })
     }
 
     /// Releases the retiring link holding the 5-tuple (`base`, `server`): a new allocation
@@ -3013,6 +3023,9 @@ impl RTCPeerConnection {
         if self.streams.turn.links.len() > before {
             self.start_turn_links();
         }
+        // An Allocate held for a 5-tuple can leave from the new base.
+        let now = self.pipeline_context.now;
+        self.start_waiting_udp_attempts(now);
     }
 
     /// The DTLS client configuration of a link to `host` (RFC 7350 section 4, RFC 8656
@@ -3604,11 +3617,24 @@ impl RTCPeerConnection {
                 // Held for a rollback while the restart was not answered: once it is, the
                 // holder is let go as `turn_free_udp_base` would have done.
                 let transport = self.streams.turn.links[index].transport;
-                if !sent
-                    && self.streams.turn.five_tuple_held(base, remote)
-                    && !self.restart_uncommitted(transport)
-                {
-                    self.release_retiring_holder(base, remote);
+                if !sent && self.streams.turn.five_tuple_held(base, remote) {
+                    if !self.restart_uncommitted(transport) {
+                        self.release_retiring_holder(base, remote);
+                    } else if self.turn_unused_udp_base(transport, remote).is_some() {
+                        // A socket the application bound since (for the restart, say) is free:
+                        // the Allocate leaves from it now rather than wait for the held one.
+                        debug!(
+                            "TURN over UDP to {remote}: a free 5-tuple appeared; the Allocate moves to it"
+                        );
+                        self.streams.turn.links[index].udp_attempts.remove(i);
+                        if !self.start_udp_attempt(now, index, remote)
+                            && let Some(r) = self.streams.turn.links[index].race.as_mut()
+                        {
+                            r.failed();
+                            failed = true;
+                        }
+                        continue;
+                    }
                 }
                 let a = &self.streams.turn.links[index].udp_attempts[i];
                 if a.sent

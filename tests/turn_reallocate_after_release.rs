@@ -513,21 +513,25 @@ fn users(s: &TurnServer) -> Vec<String> {
     users
 }
 
-/// Part 1: an ICE restart offer with new TURN credentials (two sockets: the new allocation
-/// comes from the second) is rolled back. The allocation made for it is released (a Refresh
-/// of LIFETIME 0), the session's own allocation is kept, and no relayed candidate is
-/// announced for the restored generation.
+/// Part 1: an ICE restart offer with new TURN credentials is rolled back. The session runs
+/// on one socket; the application binds a second one for the restart (an allocation per
+/// socket, RFC 8828 section 5.2: with both bound from the start each would hold one of the
+/// session's, and the new Allocate would wait for the answer), and the new allocation comes
+/// from it. The allocation made for the offer is released (a Refresh of LIFETIME 0), the
+/// session's own allocation is kept, and no relayed candidate is announced for the restored
+/// generation.
 #[test]
 fn a_rolled_back_rotation_releases_the_allocation_it_made() -> Result<()> {
     let mut run = Run::new(Instant::now());
     let mut s = server(run.now, None);
-    let mut p = Peer::new(run.now, &[HOST, HOST_2], None)?;
+    let mut p = Peer::new(run.now, &[HOST], None)?;
     run.for_(&mut p.pc, &mut s, Duration::from_secs(5))?;
     assert_eq!(users(&s), ["u1"], "precondition: the session's allocation");
 
     p.pc.set_configuration(config("u2", "p2"))?;
     p.pc.restart_ice();
     offer_only(&mut p.pc, run.now)?;
+    p.pc.add_local_candidate(host(a(HOST_2))?)?;
     run.for_(&mut p.pc, &mut s, Duration::from_secs(5))?;
     assert_eq!(
         users(&s),
