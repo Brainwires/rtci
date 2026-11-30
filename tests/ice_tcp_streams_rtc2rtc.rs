@@ -597,6 +597,11 @@ fn no_stream_command_when_tcp_gathering_is_off_or_the_policy_is_relay() -> Resul
 #[test]
 fn end_of_gathering_waits_for_the_listeners_of_a_driver_that_serves_them() -> Result<()> {
     let mut p = Peer::new(pc(SettingEngine::default(), Instant::now()), 0);
+    // The engine's TCP candidates are surfaced once a local description represents their ICE
+    // generation (W3C webrtc-pc 5.6, `[[EarlyCandidates]]`): the description first.
+    p.pc.create_data_channel("tcp", None)?;
+    let offer = p.pc.create_offer(None)?;
+    p.pc.set_local_description(Instant::now(), offer)?;
     let c = udp_host(&p);
     p.pc.add_local_candidate(c)?;
     let mut listens = vec![];
@@ -744,6 +749,11 @@ fn nat_1to1_addresses_apply_to_the_engines_tcp_candidates() -> Result<()> {
             .with_nat_1to1_ips(vec!["203.0.113.7".to_owned()], kind)
             .build();
         let mut p = Peer::new(pc(settings, Instant::now()), 0);
+        // The engine's TCP candidates are surfaced once a local description represents their ICE
+        // generation (W3C webrtc-pc 5.6, `[[EarlyCandidates]]`): the description first.
+        p.pc.create_data_channel("tcp", None)?;
+        let offer = p.pc.create_offer(None)?;
+        p.pc.set_local_description(Instant::now(), offer)?;
         let c = udp_host(&p);
         p.pc.add_local_candidate(c)?;
         let now = Instant::now();
