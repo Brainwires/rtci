@@ -144,7 +144,7 @@ tests)
     for t in jsep_bundle_policy fec_session_rtc2rtc multi_transport_rtc2rtc set_configuration_needs_ice_restart \
         ice_mdns_candidate_order mdns_network_changed ice_address_policy jsep_selected_pair_sdp \
         jsep_voice_activity_detection jsep_codec_parameters bandwidth_allocation_rtc2rtc \
-        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering jsep_default_candidate mdns_goodbye_on_transport_close jsep_sweep_rows turn_credential_rotation_rtc2rtc turn_reallocate_after_release states_events_rtc2rtc jsep_rollback_transports perfect_negotiation_rollback srtp_rekeying_glare_rtc2rtc turn_restart_keeps_allocation_rtc2rtc; do
+        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering jsep_default_candidate mdns_goodbye_on_transport_close jsep_sweep_rows turn_credential_rotation_rtc2rtc turn_reallocate_after_release states_events_rtc2rtc jsep_rollback_transports perfect_negotiation_rollback srtp_rekeying_glare_rtc2rtc turn_restart_keeps_allocation_rtc2rtc turn_udp; do
         one cargo test -p rtci --test "$t"
     done
     one cargo test -p rtci --lib
