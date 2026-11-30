@@ -143,7 +143,7 @@ RFC9846-4.2.3-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth
 RFC9846-4.3-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-trailing-byte
 RFC9846-4.3-2	B	S	truth-2	RFC 9846 delta, fixed (EncryptedExtensions server_name); needs the CI run of mut/truth-2-9846-ee-server-name
 RFC9846-4.3.7-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-duplicate-group
-RFC9846-4.3.8-1	B	M	truth-2	RFC 9846 delta, met by construction and tested; a mutation needs a key-share cache added to the code
+RFC9846-4.3.8-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-key-share-reuse
 RFC9846-4.4.2-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-external-psk-pha
 RFC9846-4.7.3-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-key-update-gate
 RFC9846-6.1-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-close-notify-level

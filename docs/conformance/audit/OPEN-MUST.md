@@ -24,7 +24,7 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 11 rows, 10 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 11 rows, 11 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-2 | 11 | 0 | 0 | 0 | 0 | 11 | 10 | 1 | 0 |
+| truth-2 | 11 | 0 | 0 | 0 | 0 | 11 | 11 | 0 | 0 |
 
 ## Rows
 
@@ -79,10 +79,10 @@ Sorted by class, then owner, size and ID.
 | RFC9846-4.3-1 | `rfc8446.md` | That is, senders MUST NOT include data after the structure in the ... | untested | B | RFC 9846 delta; needs the CI run of mut/truth-2-9846-trailing-byte | S | truth-2 |
 | RFC9846-4.3-2 | `rfc8446.md` | When processing an extension, receivers MUST abort the handshake with ... | untested | B | RFC 9846 delta, fixed (EncryptedExtensions server_name); needs the CI run of mut/truth-2-9846-ee-server-name | S | truth-2 |
 | RFC9846-4.3.7-1 | `rfc8446.md` | The "named_group_list" MUST NOT contain any duplicate entries. | untested | B | RFC 9846 delta; needs the CI run of mut/truth-2-9846-duplicate-group | S | truth-2 |
+| RFC9846-4.3.8-1 | `rfc8446.md` | Clients and Servers MUST NOT reuse a key share for multiple ... | untested | B | RFC 9846 delta; needs the CI run of mut/truth-2-9846-key-share-reuse | S | truth-2 |
 | RFC9846-4.4.2-1 | `rfc8446.md` | In the absence of some other specification to the contrary, servers ... | untested | B | RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-external-psk-pha | S | truth-2 |
 | RFC9846-4.7.3-1 | `rfc8446.md` | Until receiving a subsequent KeyUpdate from the peer, the sender MUST ... | untested | B | RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-key-update-gate | S | truth-2 |
 | RFC9846-6.1-1 | `rfc8446.md` | close_notify: This alert MUST be sent with AlertLevel=warning. | untested | B | RFC 9846 delta; needs the CI run of mut/truth-2-9846-close-notify-level | S | truth-2 |
-| RFC9846-4.3.8-1 | `rfc8446.md` | Clients and Servers MUST NOT reuse a key share for multiple ... | untested | B | RFC 9846 delta, met by construction and tested; a mutation needs a key-share cache added to the code | M | truth-2 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |

@@ -5,7 +5,8 @@
 # failing test names of each commit.
 #
 #   scripts/dev/truth-2-ci.sh <group>      groups: dtls, sctp, df, d23 (the RFC8446-D.2-3 pairs alone), ecdsa (RFC8446-C.3-1:
-#   the ecdsa-rfc6979 feature's checks, then its mutation pair), rfc9846 (the RFC 9846 delta), all
+#   the ecdsa-rfc6979 feature's checks, then its mutation pair), rfc9846 (the RFC 9846 delta), keyshare
+#   (RFC9846-4.3.8-1), all
 set -uo pipefail
 group=${1:-all}
 root=$(git rev-parse --show-toplevel) || exit 2
@@ -50,6 +51,9 @@ pairs_rfc9846=(
   "rtci-dtls|a_close_notify_is_sent_at_level_warning|9846-close-notify-level"
   "rtci-dtls|data_after_a_user_canceled_is_read_until_the_close_notify|9846-user-canceled"
 )
+pairs_keyshare=(
+  "rtci-dtls|groups_are_listed_once_and_key_shares_are_fresh_per_connection|9846-key-share-reuse"
+)
 pairs_ecdsa=(
   "rtci|deterministic_ecdsa_signs_the_certificate_key_by_rfc_6979|rfc6979-hedged"
 )
@@ -67,6 +71,7 @@ if [ "$group" = ecdsa ]; then
 fi
 case $group in
   rfc9846) pairs=("${pairs_rfc9846[@]}") ;;
+  keyshare) pairs=("${pairs_keyshare[@]}") ;;
   ecdsa) pairs=("${pairs_ecdsa[@]}") ;;
   d23) pairs=("${pairs_d23[@]}") ;;
   dtls) pairs=("${pairs_dtls[@]}") ;;
