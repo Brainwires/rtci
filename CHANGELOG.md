@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
+  of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
+  RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the
+  same class as upstream webrtc-rs GHSA-wgcr-c3r4-mr53; audit rows RFC6347-4.1.2.1-3,
+  -4.1.2.1-5, -4.1.2.7-1, -4.1.2.7-3, RFC9146-3-6, -6-1, -6-2). rtci 0.4.0 and earlier are affected. The
+  four DTLS 1.2 record ciphers (AES-GCM, AES-CCM and CCM-8, ChaCha20-Poly1305, AES-CBC; the
+  ECDHE and the PSK suites) handed a record of content type ChangeCipherSpec back unopened,
+  and the connection-id check let one without the connection id through. So anyone who can
+  send a UDP datagram with the peer's source address, without any key, could end an
+  established association, in either role: a 14-byte ChangeCipherSpec record at the current
+  epoch with any body but `01` (for example `14 fe fd 00 01 00 00 00 00 00 64 00 01 02`) was
+  taken as an authenticated record that did not decode, answered with a fatal decode_error
+  alert, and the association failed. With the body `01` it was ignored but still counted as
+  the newest authenticated record, and with the largest sequence number that stopped an
+  association with connection ids and `with_connection_id_migration(true)` from ever following
+  its peer to a new address. The same forged record held back during a handshake failed it
+  once the keys existed. Now every record of a protected epoch is opened and authenticated,
+  whatever its content type, and one that fails is discarded without an alert, without moving
+  the replay window or the newest authenticated record; a protected record without the
+  negotiated connection id is discarded whatever its type. The handshake's ChangeCipherSpec
+  is an epoch-0 record and is handled as before (a malformed one was, and is, discarded
+  silently). DTLS 1.3 was not affected. No API change. Tests:
+  `rtci-dtls/src/conn/forged_change_cipher_spec_test.rs`,
+  `crypto_record_test.rs::every_content_type_is_authenticated_by_every_record_cipher`.
+- **A FORWARD TSN that names one stream many times costs one pass over that stream's queue**
+  (`conf/sec-9-ccs-after-handshake`; RFC 3758 sections 3.5 and 3.6, RFC 8260 section 2.3.1;
+  the hardening upstream webrtc-rs made under GHSA-j6m5-333x-jhm5; audit rows RFC3758-3.6-7,
+  RFC8260-2.3.1-5). rtci 0.4.0 and earlier are affected. A connected SCTP peer (one that
+  completed the association, so a data channel peer) could list the same stream thousands of
+  times in one FORWARD TSN or I-FORWARD-TSN chunk, and each entry cost a pass over the whole
+  ordered reassembly queue of the stream, which the peer can fill with incomplete messages
+  first: CPU time of entries times queue length per chunk. Now the entries are reduced first
+  to the largest sequence number for each stream (for each stream and U flag of an
+  I-FORWARD-TSN), in serial-number order, and each stream is visited once. A well-formed chunk
+  lists each stream once and is handled as before. No API change. Tests:
+  `rtci-sctp/src/association/forward_tsn_duplicate_entries_test.rs`.
 - **An ICE restart into the "relay" policy no longer keeps using a host or server-reflexive
   pair** (`conf/ice-38-restart-drops-filtered-pair`; W3C webrtc-pc `RTCIceTransportPolicy`
   "relay": "The ICE Agent uses only media relay candidates", "set the configuration": "If a
