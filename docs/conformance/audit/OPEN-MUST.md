@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 627; rows that
   apply: 5133.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5110 of 5133 (99.6 %).
-- Tested as the default (`tested`): 5070 of 5133 (98.8 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 23: 21 untested, 2 partial, 0 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5116 of 5133 (99.7 %).
+- Tested as the default (`tested`): 5076 of 5133 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 17: 15 untested, 2 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 21 | 0 |
+| B | implemented, lacking a test that fails without it | 15 | 0 |
 | C | partly implemented | 2 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 63 | 26 |
+| all | | 57 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 23 rows, 22 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 17 rows, 16 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-3 | 21 | 2 | 0 | 0 | 0 | 23 | 22 | 1 | 0 |
+| truth-3 | 15 | 2 | 0 | 0 | 0 | 17 | 16 | 1 | 0 |
 
 ## Rows
 
@@ -72,12 +72,6 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| RFC2198-3-9 | `rfc2198.md` | Redundant encoding MUST NOT use more bandwidth than the primary | untested | B | Implemented (audio RED replaces a copy larger than the primary); mutation of the cited test to record (truth-3 re-mark, 2026-11-30) | S | truth-3 |
-| RFC3551-4.1-1 | `rfc3551.md` | Receivers assume senders may suppress silence (gaps in timestamps ... | untested | B | Jitter-buffer interceptors order by sequence number; a test with a silence gap (timestamp jump, consecutive sequence numbers) that is not loss (truth-3) | S | truth-3 |
-| RFC6464-3-4 | `rfc6464.md` | Digital silence (a muted source) is sent as 127 | untested | B | Level 0 / NaN maps to 127; a test that writes level 0 and reads 127 on the wire (truth-3) | S | truth-3 |
-| RFC6464-3-7 | `rfc6464.md` | With RFC 2198 redundancy the level describes the primary encoding | untested | B | Implemented (RED carries the primary's extensions); mutation of the cited test to record (truth-3) | S | truth-3 |
-| RFC7742-6.1-2 | `rfc7742.md` | VP8 encoders respect the receiver's max-fr and max-fs | untested | B | max-fs / max-fr drops implemented and tested; mutation to record (truth-3) | S | truth-3 |
-| RFC8083-5-4 | `rfc8083.md` | ECN-CE counts from reduced-size ECN feedback without SR/RR are ignored | untested | B | Circuit breaker reads only SR/RR; a test that reduced-size ECN feedback with CE counts does not trip it (truth-3) | S | truth-3 |
 | RFC8858-4.2-3 | `rfc8858.md` | With rtcp-mux-only, an a=rtcp attribute carries the RTP port's ... | untested | B | a=rtcp carries the m= port and address; mutation to record (truth-3) | S | truth-3 |
 | RFC8859-A-12 | `rfc8859.md` | rtcp (port attribute): TRANSPORT | untested | B | a=rtcp is a TRANSPORT attribute; test and mutation (truth-3) | S | truth-3 |
 | RFC9143-7.1.2-1 | `rfc9143.md` | b= lines in bundled sections follow RFC 8859 | untested | B | b= written and read; a bundled-section test per RFC 8859 and its mutation (truth-3) | S | truth-3 |
@@ -110,16 +104,22 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-75 rows: 14 of class B, 38 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+81 rows: 20 of class B, 38 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
+| RFC2198-3-9 | `rfc2198.md` | Redundant encoding MUST NOT use more bandwidth than the primary | B | tested |
+| RFC3551-4.1-1 | `rfc3551.md` | Receivers assume senders may suppress silence (gaps in timestamps ... | B | tested |
 | RFC5124-2-1 | `rfc5124.md` | The RFC 3550 RTCP encryption prefix is not used with SAVPF | B | tested |
 | RFC5583-5.2.1-4 | `rfc5583.md` | With several codecs the media streams have the same dependency ... | B | tested |
+| RFC6464-3-4 | `rfc6464.md` | Digital silence (a muted source) is sent as 127 | B | tested |
+| RFC6464-3-7 | `rfc6464.md` | With RFC 2198 redundancy the level describes the primary encoding | B | tested |
 | RFC6544-4.1-9 | `rfc6544.md` | TCP STUN transactions are paced one per Ta | B | tested |
 | RFC6544-7-1 | `rfc6544.md` | TCP and UDP pairs share one checklist, checked in priority order | B | tested |
+| RFC7742-6.1-2 | `rfc7742.md` | VP8 encoders respect the receiver's max-fr and max-fs | B | tested |
 | RFC7874-3-12 | `rfc7874.md` | Received tones/events are at least dropped gracefully | B | tested |
 | RFC7941-6-2 | `rfc7941.md` | The protection of the header extension is of commensurate strength ... | B | tested |
+| RFC8083-5-4 | `rfc8083.md` | ECN-CE counts from reduced-size ECN feedback without SR/RR are ignored | B | tested |
 | RFC8108-5.3.2-5 | `rfc8108.md` | T_rr_interval suppression is not used in the step b calculation | B | tested |
 | RFC8852-5-2 | `rfc8852.md` | The identifiers have integrity and source authentication | B | tested |
 | RFC9335-4-5 | `rfc9335.md` | Subsequent offers / answers use the same procedure for including the ... | B | tested |
