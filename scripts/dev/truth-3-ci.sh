@@ -26,6 +26,10 @@
 #          every candidate per section, whole re-offer order, rollback ends srflx probes
 #   mut-k  mutation pairs: rollback releases the TURN allocations of the abandoned offer
 #          (servers, relaunched link), new association keeps the old ones, first offer
+#   mut-l  mutation pairs re-cut on de021e8b7 (the heads of mut-j's re-offer pair and mut-k's
+#          first pair failed): whole re-offer order (RTX in the answer's places), rollback
+#          releases the TURN allocation of the abandoned offer
+#   two    the two tests fixed on de021e8b7, with their output
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -117,6 +121,18 @@ mut-k)
     run "$k a_rolled_back_new_association_offer_keeps_the_sessions_allocation" 3f420a9cfe62466f313a1521a19522346b1a7f6c
     run "$k a_rolled_back_first_offer_releases_its_allocation_and_the_next_gathers_anew" 6129e75c380bc5f1b10d587cf0db25623956c203
     ;;
+mut-l)
+    run 'cargo test -p rtci --test jsep_sweep_rows a_later_offer_keeps_the_whole_order_of_the_last_answer_and_adds_the_rest_after' 6295ca755d46bdf5f8d17d76e49a3e30247e51e9
+    run 'cargo test -p rtci --test turn_reallocate_after_release a_rolled_back_rotation_releases_the_allocation_it_made' 88b1299c4061c42df245c63f89d2eb4515f3d8c4
+    ;;
+two)
+    cargo test -p rtci --test jsep_sweep_rows a_later_offer_keeps_the_whole_order -- --nocapture 2>&1 | tail -30
+    a=${PIPESTATUS[0]}
+    cargo test -p rtci --test turn_reallocate_after_release a_rolled_back_rotation_releases -- --nocapture 2>&1 | tail -30
+    b=${PIPESTATUS[0]}
+    echo "sweep=$a turn=$b"
+    [ "$a" -eq 0 ] && [ "$b" -eq 0 ]
+    ;;
 tests)
     status=0
     one() {
@@ -144,7 +160,7 @@ ws)
     exit $w
     ;;
 *)
-    sed -n '2,28p' "$0" >&2
+    sed -n '2,32p' "$0" >&2
     exit 2
     ;;
 esac
