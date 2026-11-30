@@ -235,7 +235,8 @@ pub(crate) fn allocate_target_bitrate_on(
     if let Some((weight, demand)) = data {
         flows.push((weight, Some(demand.max(0.0))));
     }
-    let shares = allocate_bandwidth(total, &flows);
+    let mut shares = allocate_bandwidth(total, &flows);
+    keep_simulcast_streams_usable(&mut shares, &flows, &owners);
     let mut by_ssrc = std::collections::HashMap::new();
     for transceiver in transceivers.iter_mut() {
         if let Some(sender) = transceiver.sender_mut() {
@@ -252,6 +253,68 @@ pub(crate) fn allocate_target_bitrate_on(
         }
     }
     by_ssrc
+}
+
+/// The least an encoding of a simulcast sender is given while it is sent: 30 kbps, the minimum
+/// libwebrtc sets for any simulcast layer (`video/config/simulcast.cc` @ a222406d,
+/// `kSimulcastFormatsVP8`: "The min bitrate is still limited at 30 kbps"), or the encoding's
+/// `maxBitrate` when that is lower.
+pub const MIN_SIMULCAST_STREAM_BITRATE: f64 = 30_000.0;
+
+/// Within each sender with more than one encoding (simulcast), the shares
+/// [`allocate_bandwidth`] gave are made usable stream by stream. RFC 8853 section 7.1: "What
+/// simulcast streams to prioritize when allocating available bitrate among the simulcast
+/// streams in such adaptation SHOULD be taken from the simulcast stream order on the
+/// 'a=simulcast' line"; W3C webrtc-pc 5.4.1: "allocate bandwidth between encodings in such a
+/// way that all simulcast streams are usable on their own ... If bandwidth does not permit all
+/// simulcast streams to be sent in an usable form, the user agent is expected to stop sending
+/// some of the simulcast streams." The sender's total is divided again among the first
+/// encodings in the order of its encodings (the order of the `a=simulcast` line), as many as
+/// can each have at least [`MIN_SIMULCAST_STREAM_BITRATE`] (or their `maxBitrate`, when lower);
+/// the others get nothing. With enough for every one, nothing changes.
+fn keep_simulcast_streams_usable(
+    shares: &mut [f64],
+    flows: &[(f64, Option<f64>)],
+    owners: &[(usize, u32)],
+) {
+    let mut senders: Vec<usize> = owners.iter().map(|&(index, _)| index).collect();
+    senders.dedup();
+    for sender in senders {
+        // The sender's encodings, in its encodings' order (`media_flows_on`).
+        let members: Vec<usize> = (0..owners.len())
+            .filter(|&i| owners[i].0 == sender)
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let total: f64 = members.iter().map(|&i| shares[i]).sum();
+        let floor = |i: usize| {
+            flows[i].1.map_or(MIN_SIMULCAST_STREAM_BITRATE, |cap| {
+                cap.min(MIN_SIMULCAST_STREAM_BITRATE)
+            })
+        };
+        if members.iter().all(|&i| shares[i] + 1e-6 >= floor(i)) {
+            continue;
+        }
+        // The fewest streams dropped, from the end of the order; the first is always kept
+        // (with all there is, when that is under its floor too).
+        let mut kept = members.len() - 1;
+        let divided = loop {
+            let sub: Vec<(f64, Option<f64>)> = members[..kept].iter().map(|&i| flows[i]).collect();
+            let divided = allocate_bandwidth(total, &sub);
+            let usable = members[..kept]
+                .iter()
+                .zip(&divided)
+                .all(|(&i, &share)| share + 1e-6 >= floor(i));
+            if usable || kept == 1 {
+                break divided;
+            }
+            kept -= 1;
+        };
+        for (n, &i) in members.iter().enumerate() {
+            shares[i] = divided.get(n).copied().unwrap_or(0.0);
+        }
+    }
 }
 
 /// The flows of [`allocate_target_bitrate_on`]'s division: each active, not ceased encoding
@@ -999,6 +1062,89 @@ mod tests {
         sender.set_parameters(parameters, None).unwrap();
         assert_eq!(shares(&mut pc, high), vec![300_000.0]);
         assert_eq!(shares(&mut pc, low), vec![100_000.0]);
+    }
+
+    /// RFC 8853 section 7.1 (the a=simulcast order says which streams come first when the
+    /// rate is short) and W3C webrtc-pc 5.4.1 (every simulcast stream usable on its own; when
+    /// the rate does not allow it, some stop): three encodings h, m, l of one sender share the
+    /// target equally while each gets at least 30 kbps; below that the last ones in the order
+    /// get nothing and the first ones share the rate; the first is always sent.
+    #[test]
+    fn simulcast_streams_are_kept_usable_in_the_order_of_the_simulcast_line() {
+        use crate::peer_connection::RTCPeerConnectionBuilder;
+        use crate::peer_connection::configuration::media_engine::MediaEngine;
+        use crate::rtp_transceiver::rtp_sender::{
+            RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+        };
+        use crate::rtp_transceiver::{
+            RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
+        };
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs().unwrap();
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .build(std::time::Instant::now())
+            .unwrap();
+        let encoding = |rid: &str| RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                rid: rid.to_owned(),
+                ..Default::default()
+            },
+            active: true,
+            ..Default::default()
+        };
+        let sender = RTCRtpSenderId::from(
+            pc.add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    streams: vec![],
+                    send_encodings: vec![encoding("h"), encoding("m"), encoding("l")],
+                }),
+            )
+            .unwrap(),
+        );
+        let shares = |pc: &mut crate::peer_connection::RTCPeerConnection, target: f64| {
+            pc.pipeline_context
+                .interceptor_handler_context
+                .transport_targets
+                .insert(0, target);
+            pc.reallocate_target_bitrate();
+            let mut sender = pc.rtp_sender(sender).unwrap();
+            let ssrcs: Vec<u32> = sender
+                .get_parameters()
+                .encodings
+                .iter()
+                .map(|e| e.rtp_coding_parameters.ssrc.expect("an SSRC"))
+                .collect();
+            let targets = sender.target_bitrates().to_vec();
+            ssrcs
+                .iter()
+                .map(|ssrc| {
+                    targets
+                        .iter()
+                        .find(|(s, _)| s == ssrc)
+                        .map_or(0.0, |&(_, bps)| bps.round())
+                })
+                .collect::<Vec<f64>>()
+        };
+        assert_eq!(
+            shares(&mut pc, 900_000.0),
+            vec![300_000.0; 3],
+            "enough for all"
+        );
+        assert_eq!(shares(&mut pc, 90_000.0), vec![30_000.0; 3], "just enough");
+        assert_eq!(
+            shares(&mut pc, 60_000.0),
+            vec![30_000.0, 30_000.0, 0.0],
+            "l, last on the line, stops"
+        );
+        assert_eq!(
+            shares(&mut pc, 50_000.0),
+            vec![50_000.0, 0.0, 0.0],
+            "only h, first on the line"
+        );
+        assert_eq!(shares(&mut pc, 20_000.0), vec![20_000.0, 0.0, 0.0]);
     }
 
     /// RFC 8836 section 2, requirement 6a, and RFC 8835 section 4.1 ("configure each codec and

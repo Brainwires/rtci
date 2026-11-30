@@ -2040,6 +2040,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "an injected wall-clock anchor for the NTP times the interceptors write (sender reports, XR receiver reference times, RFC 8888 report timestamps, the RFC 6051 header extension), for virtual-time runs that repeat within one process; `None` (the process-wide SystemInstant::shared) in every profile",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_document_origin",
+        class: NotGovernedClass::Input,
+        note: "the embedder's document origin (W3C webrtc-pc 4.4.1.1 [[DocumentOrigin]]), against which the constructor checks each certificate's [[Origin]]; `None` (no origin, any certificate) in every profile",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_wall_clock",
         class: NotGovernedClass::Input,
         note: "an injected wall-clock time for the instant the peer connection is built at, for the wall-clock values it writes itself (the o= session version, RFC 8866 5.2; the receivers' source timestamps; the NTP times of the RTCP session it installs), for virtual-time runs that repeat; `None` (the system clock, read once) in every profile",

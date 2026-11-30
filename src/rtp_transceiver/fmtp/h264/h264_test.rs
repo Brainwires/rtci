@@ -310,3 +310,41 @@ fn an_h264_line_keeps_what_the_direction_uses() {
         "max-fs=1"
     );
 }
+
+/// RFC 6184 section 8.1: Level 1b is "a level higher than Level 1.0 but lower than Level
+/// 1.1", signalled for Baseline, Main and Extended by level_idc 11 with constraint_set3_flag
+/// (bit 4 of profile-iop) and for other profiles by level_idc 9; `max-recv-level` the same
+/// way. Levels order with 1b in its place, and a level is written back as the profile signals
+/// it (the flag set for 1b and cleared for 1.1, level_idc 9 for High).
+#[test]
+fn level_1b_is_read_and_written_as_each_profile_signals_it() {
+    let level = |id: &str| H264Level::of_profile_level_id(id).unwrap();
+    assert_eq!(level("42f00b"), H264Level::LEVEL_1B);
+    assert_eq!(level("4d100b"), H264Level::LEVEL_1B);
+    assert_eq!(level("640009"), H264Level::LEVEL_1B);
+    assert_ne!(level("42e00b"), H264Level::LEVEL_1B, "1.1: no flag");
+    assert_ne!(
+        level("64100b"),
+        H264Level::LEVEL_1B,
+        "High: the flag is not 1b"
+    );
+    assert!(level("42e00a") < level("42f00b"));
+    assert!(level("42f00b") < level("42e00b"));
+    assert!(
+        level("64000a") < level("640009"),
+        "1.0 is below 1b, whose level_idc is 9"
+    );
+    assert!(level("640009") < level("64000b"));
+    assert_eq!(level("42e01f"), level("64001f"));
+
+    let recv = |v: &str| H264Level::of_max_recv_level(v).unwrap();
+    assert_eq!(recv("100b"), H264Level::LEVEL_1B);
+    assert_eq!(recv("0009"), H264Level::LEVEL_1B);
+    assert_eq!(recv("e028"), level("42e028"));
+
+    let write = |l: H264Level, id: &str| l.in_profile_level_id(id).unwrap();
+    assert_eq!(write(H264Level::LEVEL_1B, "42e01f"), "42f00b");
+    assert_eq!(write(level("42e00b"), "42f00b"), "42e00b");
+    assert_eq!(write(H264Level::LEVEL_1B, "640028"), "640009");
+    assert_eq!(write(level("42e01f"), "42E028"), "42E01f");
+}

@@ -6,10 +6,10 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 629; rows that
-  apply: 5131.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5131 of 5131 (100.0 %).
-- Tested as the default (`tested`): 5091 of 5131 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 607; rows that
+  apply: 5153.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5153 of 5153 (100.0 %).
+- Tested as the default (`tested`): 5113 of 5153 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
 - Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
@@ -86,55 +86,98 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-69 rows: 20 of class B, 25 of class C, 8 of class D, 7 of class E, 9 of class F. The note of each row says how it was closed.
+113 rows: 41 of class B, 47 of class C, 9 of class D, 7 of class E, 9 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
+| RFC2198-3-9 | `rfc2198.md` | Redundant encoding MUST NOT use more bandwidth than the primary | B | tested |
+| RFC3551-4.1-1 | `rfc3551.md` | Receivers assume senders may suppress silence (gaps in timestamps ... | B | tested |
 | RFC4588-4-5 | `rfc4588.md` | No BYE for the associated stream when only the other collided | B | tested |
 | RFC5124-2-1 | `rfc5124.md` | The RFC 3550 RTCP encryption prefix is not used with SAVPF | B | tested |
 | RFC5583-5.2.1-4 | `rfc5583.md` | With several codecs the media streams have the same dependency ... | B | tested |
+| RFC6464-3-4 | `rfc6464.md` | Digital silence (a muted source) is sent as 127 | B | tested |
+| RFC6464-3-7 | `rfc6464.md` | With RFC 2198 redundancy the level describes the primary encoding | B | tested |
 | RFC6544-4.1-9 | `rfc6544.md` | TCP STUN transactions are paced one per Ta | B | tested |
 | RFC6544-7-1 | `rfc6544.md` | TCP and UDP pairs share one checklist, checked in priority order | B | tested |
 | RFC6904-4.1-3 | `rfc6904.md` | Offer best-effort only when lack of confidentiality is acceptable | B | tested |
 | RFC6904-5-2 | `rfc6904.md` | Strong authentication where forged guessable header bits could matter | B | tested |
+| RFC7742-6.1-2 | `rfc7742.md` | VP8 encoders respect the receiver's max-fr and max-fs | B | tested |
 | RFC7874-3-12 | `rfc7874.md` | Received tones/events are at least dropped gracefully | B | tested |
 | RFC7941-6-2 | `rfc7941.md` | The protection of the header extension is of commensurate strength ... | B | tested |
+| RFC8083-5-4 | `rfc8083.md` | ECN-CE counts from reduced-size ECN feedback without SR/RR are ignored | B | tested |
 | RFC8108-5.3.2-5 | `rfc8108.md` | T_rr_interval suppression is not used in the step b calculation | B | tested |
 | RFC8108-5.4.2-3 | `rfc8108.md` | It is not decided by connection type or by the number of SSRCs | B | tested |
 | RFC8285-7-13 | `rfc8285.md` | Differently configured instances of one extension in a BUNDLE group ... | B | tested |
 | RFC8852-5-2 | `rfc8852.md` | The identifiers have integrity and source authentication | B | tested |
+| RFC8858-4.2-3 | `rfc8858.md` | With rtcp-mux-only, an a=rtcp attribute carries the RTP port's ... | B | tested |
+| RFC8859-A-12 | `rfc8859.md` | rtcp (port attribute): TRANSPORT | B | tested |
+| RFC9143-7.1.2-1 | `rfc9143.md` | b= lines in bundled sections follow RFC 8859 | B | tested |
+| RFC9143-7.2.1-1 | `rfc9143.md` | A bundle-only section is not suggested as the offerer-tagged one | B | tested |
+| RFC9143-9.3.1.1-3 | `rfc9143.md` | Initial offer: the RTCP address:port is unique per bundled RTP section | B | tested |
 | RFC9335-4-5 | `rfc9335.md` | Subsequent offers / answers use the same procedure for including the ... | B | tested |
 | RFC9335-5-2 | `rfc9335.md` | With two-byte extensions, the id carried in "appbits" (value 256) is ... | B | tested |
+| RFC9429-3.6.2-3 | `rfc9429.md` | Values other than the x / y limits (e.g. par) are ignored; unrotated ... | B | tested |
+| RFC9429-3.6.2-4 | `rfc9429.md` | An attribute with sar other than 1.0 is not used | B | tested |
+| RFC9429-3.6.2-6 | `rfc9429.md` | No upscaling to satisfy a minimum; such an attribute is not used | B | tested |
+| RFC9429-5.2.2-13 | `rfc9429.md` | a=end-of-candidates once gathering for the section is complete | B | tested |
 | RFC9429-5.5-1 | `rfc9429.md` | setLocal(offer) only in stable or have-local-offer | B | tested |
 | RFC9429-5.5-2 | `rfc9429.md` | setLocal(pranswer or answer) only in have-remote-offer or ... | B | tested |
 | RFC9429-5.5-3 | `rfc9429.md` | Wrong type for the state: stop with an error | B | tested |
+| RFC9429-5.9-3 | `rfc9429.md` | New local ICE credentials start gathering (or an ICE restart) | B | tested |
 | RFC9605-X-4 | `rfc9605.md` | Per-packet SFrame: an application can encrypt each RTP payload and ... | B | tested |
+| WEBRTC-4.4.1.5-12 | `w3c-webrtc-pc.md` | The ICE agent's server list becomes iceServers | B | tested |
 | WEBRTC-5.2-35 | `w3c-webrtc-pc.md` | replaceTrack: runs on the operations chain; no-op once the connection ... | B | tested |
+| WEBRTC-5.6-4 | `w3c-webrtc-pc.md` | Gathering finished: add a=end-of-candidates to the pending and ... | B | tested |
+| WEBRTC-5.6-5 | `w3c-webrtc-pc.md` | Gathering finished: an icecandidate event with an empty candidate ... | B | tested |
+| WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | B | tested |
+| WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | B | tested |
+| RFC3264-5.1-13 | `rfc3264.md` | A ptime attribute is greater than zero | C | tested |
+| RFC3611-4.7.1-1 | `rfc3611.md` | Loss rate and discard rate are populated; zero if no packets were ... | C | tested |
 | RFC4585-3.5.4-2 | `rfc4585.md` | avg_rtcp_size is updated for every RTCP packet sent or received, ... | C | tested |
 | RFC5104-4.2.1.2-8 | `rfc5104.md` | Media sender computes the bounding set with an algorithm at least as ... | C | tested |
 | RFC5104-4.2.2.2-3 | `rfc5104.md` | TMMBN carries the bounding set current at transmission time | C | tested |
+| RFC6184-8.2.2-11 | `rfc6184.md` | Out-of-band parameter sets (sprop-*) are used or ignored per the ... | C | tested |
 | RFC6544-9.2-1 | `rfc6544.md` | Close the selected pair's connection after an ICE restart | C | tested |
 | RFC6679-7.1-1 | `rfc6679.md` | An SDP-using ECN implementation implements the attribute (6.1), nack ... | C | tested |
 | RFC6679-7.1-3 | `rfc6679.md` | a=rtcp-xr:ecn-sum is also used | C | tested |
 | RFC6679-7.1-4 | `rfc6679.md` | nack ecn is used when the initiation or congestion control needs ... | C | tested |
 | RFC6679-7.2.1-11 | `rfc6679.md` | Group membership is stable after three reporting intervals with ECT ... | C | tested |
+| RFC6762-10.2-1 | `rfc6762.md` | Announcements after (re)connection, with the cache-flush bit on ... | C | tested |
+| RFC6762-10.3 | `rfc6762.md` | Cache flush on topology change, reconfirmation queries, passive ... | C | tested |
+| RFC6762-8-1 | `rfc6762.md` | Probe and announce at start-up, wake and link change | C | tested |
 | RFC7675-1-1 | `rfc7675.md` | Consent to send applies to a single 5-tuple: it is kept, renewed and ... | C | tested |
 | RFC7742-6.2-10 | `rfc7742.md` | Parameter sets are signalled in-band; sprop-parameter-sets MUST NOT ... | C | tested |
 | RFC7742-6.2-6 | `rfc7742.md` | profile-level-id is included in the SDP generated | C | tested |
 | RFC7742-6.2-7 | `rfc7742.md` | profile-level-id is interpreted when received | C | tested |
+| RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | C | tested |
 | RFC7941-4.2.6-1 | `rfc7941.md` | An item from an RTP packet with the same or a lower extended sequence ... | C | tested |
 | RFC8083-3-6 | `rfc8083.md` | Tdr is the sender's estimate of the receiver's deterministic ... | C | tested |
 | RFC8108-5.4.1-2 | `rfc8108.md` | Notifications about RTP data an endpoint processed (TMMBN, and so on) ... | C | tested |
 | RFC8108-5.4.1-4 | `rfc8108.md` | Feedback that needs a consistent SSRC (TMMBR set and remove) uses the ... | C | tested |
 | RFC8122-6.2-5 | `rfc8122.md` | Server ends with bad_certificate when the client sends none or a ... | C | tested |
 | RFC8122-6.2-6 | `rfc8122.md` | An offerer with passive or actpass listens as soon as it sends the ... | C | tested |
+| RFC8838-13-10 | `rfc8838.md` | Trickle new candidates after a pair has been nominated | C | tested |
+| RFC8838-13-6 | `rfc8838.md` | Convey more candidates after end-of-candidates | C | tested |
+| RFC8838-13-8 | `rfc8838.md` | Trickle new candidates in this session once end-of-candidates was ... | C | tested |
 | RFC8842-5.1-1 | `rfc8842.md` | New association over UDP: at least one endpoint allocates a new ... | C | tested |
 | RFC8842-5.1-2 | `rfc8842.md` | Offerer needing a new association allocates a new 3-tuple for the ... | C | tested |
 | RFC8842-5.1-3 | `rfc8842.md` | Answerer needing a new association allocates one if the offerer did ... | C | tested |
 | RFC8842-5.2-4 | `rfc8842.md` | Offerer is ready for a ClientHello before the answer arrives | C | tested |
 | RFC9335-9.1-1 | `rfc9335.md` | a=cryptex: property attribute, no value, mux category TRANSPORT | C | tested |
+| RFC9429-3.5.3-1 | `rfc9429.md` | The ICE candidate policy can be changed mid-session | C | tested |
+| RFC9429-3.5.3-2 | `rfc9429.md` | Candidates the policy disallows are not exposed, used for checks, or ... | C | tested |
+| RFC9429-4.1.18-3 | `rfc9429.md` | New STUN/TURN servers or a new ICE candidate policy once a gathering ... | C | tested |
+| RFC9429-5.2.3.2-1 | `rfc9429.md` | VoiceActivityDetection true: CN codecs offered for each audio codec ... | C | tested |
+| RFC9429-5.3.1-9 | `rfc9429.md` | Reject under balanced when not the first of its media type and not ... | C | tested |
+| RFC9429-8-2 | `rfc9429.md` | Hiding the public IP address is done by configuring relay-only ... | C | tested |
 | RFC9605-X-6 | `rfc9605.md` | A forwarder can route frames without reading the payload (dependency ... | C | tested |
+| WEBRTC-4.4.1.4-3 | `w3c-webrtc-pc.md` | Local description: never gather from administratively prohibited ... | C | tested |
+| WEBRTC-4.4.1.5-10 | `w3c-webrtc-pc.md` | The ICE agent's transports setting follows iceTransportPolicy, from ... | C | tested |
+| WEBRTC-4.4.2-64 | `w3c-webrtc-pc.md` | Connections to ports on the Fetch bad-port list are prohibited | C | tested |
+| WEBRTC-4.4.2-67 | `w3c-webrtc-pc.md` | With every candidate prohibited, connect to none and gather from no ... | C | tested |
+| WEBRTC-4.9-16 | `w3c-webrtc-pc.md` | [[Origin]] is recorded and the certificate is unusable from another ... | C | tested |
 | WEBRTC-5.2-6 | `w3c-webrtc-pc.md` | An ended, disabled or muted track: black frames (video), nothing ... | C | tested |
+| WEBRTC-EXT-7-4 | `w3c-webrtc-extensions.md` | Before removing a pair, icecandidatepairremove fires, cancelable when ... | C | tested |
 | FLEXFEC03-4.2-17 | `draft-ietf-payload-flexible-fec-scheme-03.md` | Mask bit j set means the packet SN base + j + 1 is protected (literal ... | D | n/a |
 | RFC5109-14.1-2 | `rfc5109.md` | SSRC of a separate FEC stream equals the protected stream's SSRC | D | tested |
 | RFC5109-14.1-5 | `rfc5109.md` | Separate-stream SDP: own m= line, a=rtpmap:<pt> ulpfec/<rate>, ... | D | tested |
@@ -143,6 +186,7 @@ Sorted by class, then owner, size and ID.
 | RFC6544-6.1-3 | `rfc6544.md` | Keep a connection made in parallel if it matches the new offer; else ... | D | tested |
 | RFC8835-3.5-3 | `rfc8835.md` | SCTP I-DATA (RFC 8260) | D | tested |
 | RFC8835-3.5-6 | `rfc8835.md` | Protocol identification in the DTLS handshake (ALPN webrtc / ... | D | tested |
+| WEBRTC-EXT-7-5 | `w3c-webrtc-extensions.md` | A cancelled removal keeps the pair and its connectivity checks | D | tested |
 | FLEXFEC03-5.1-5 | `draft-ietf-payload-flexible-fec-scheme-03.md` | Media subtype name is flexfec | E | n/a |
 | RFC2198-5-4 | `rfc2198.md` | A receiver that lists RED is prepared to receive the listed encodings ... | E | tested |
 | RFC5124-3.3.1-6 | `rfc5124.md` | A media section offered with another profile is rejected by an ... | E | n/a |

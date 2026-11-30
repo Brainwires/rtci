@@ -269,7 +269,16 @@ impl RTCPeerConnection {
             closed
         };
         if let Some(mut bundle) = closed {
-            let _ = sansio::Protocol::close(&mut bundle.ice_handler_context.ice_transport.agent);
+            let agent = &mut bundle.ice_handler_context.ice_transport.agent;
+            let _ = sansio::Protocol::close(agent);
+            // RFC 6762 section 10.1: the names the closed agent published stop being answered
+            // for, so their records are about to become invalid, and the host "SHOULD send an
+            // unsolicited Multicast DNS response packet ... with the TTL set to zero". Its
+            // close queued those goodbyes: they go out with the connection's next writes,
+            // not with the dropped transport.
+            while let Some(datagram) = sansio::Protocol::poll_write(agent) {
+                self.pipeline_context.write_outs.push_back(datagram);
+            }
         }
         Ok(())
     }
@@ -1002,6 +1011,22 @@ impl RTCPeerConnection {
                 .ice_transport
                 .agent
                 .set_multicast_dns_publishing(publishing);
+        }
+    }
+
+    /// Tells the connection that the host's network may have changed (it woke from sleep, a
+    /// link came up or changed, an address changed): every transport's mDNS responder and
+    /// resolver start over (RFC 6762 sections 8, 10.2 and 10.3), as
+    /// [`Agent::multicast_dns_network_changed`](ice::agent::Agent::multicast_dns_network_changed)
+    /// says. Only the application sees such an event, so only it can tell; without mDNS this
+    /// does nothing.
+    pub fn network_changed(&mut self) {
+        for bundle in self.pipeline_context.transports.iter_mut() {
+            bundle
+                .ice_handler_context
+                .ice_transport
+                .agent
+                .multicast_dns_network_changed();
         }
     }
 

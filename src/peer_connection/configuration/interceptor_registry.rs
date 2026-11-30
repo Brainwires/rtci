@@ -1744,11 +1744,30 @@ pub fn configure_rtcp_reports_with(registry: Registry, session: RtcpSessionBuild
 /// remote streams that negotiated them with `a=rtcp-xr` (section 5.1). A stream that did not
 /// gets none. Part of [`register_default_interceptors`].
 ///
+/// The engine builds no jitter buffer, so the VoIP Metrics block's discard rate is 0 and its
+/// burst and gap metrics count lost packets only (RFC 3611 sections 4.7.1 and 4.7.2: nothing
+/// in this chain discards). An application that adds one of the engine's jitter buffers
+/// ([`Slot::JitterBuffer`]) MUST give it and the XR generator the same
+/// [`JitterBufferDiscards`](crate::interceptor::JitterBufferDiscards), replacing this slot's
+/// generator, or the block reports no discards while the buffer drops packets:
+///
 /// ```
-/// use rtci::interceptor::Registry;
+/// use rtci::interceptor::{
+///     JitterBufferBuilder, JitterBufferDiscards, Registry, Slot, XrReportBuilder,
+/// };
 /// use rtci::peer_connection::configuration::interceptor_registry::configure_extended_reports;
 ///
-/// let registry = configure_extended_reports(Registry::new());
+/// let discards = JitterBufferDiscards::new();
+/// let registry = configure_extended_reports(Registry::new())
+///     // Replaces the generator above (a slot holds one interceptor).
+///     .with(
+///         Slot::ExtendedReports,
+///         XrReportBuilder::new().with_jitter_buffer_discards(&discards).build(),
+///     )
+///     .with(
+///         Slot::JitterBuffer,
+///         JitterBufferBuilder::new().with_discard_count(&discards).build(),
+///     );
 /// # let _ = registry;
 /// ```
 pub fn configure_extended_reports(registry: Registry) -> Registry {

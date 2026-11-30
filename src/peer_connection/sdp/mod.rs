@@ -1823,11 +1823,13 @@ impl RTCPeerConnection {
         // RFC 8866 sections 6.4, 6.5 (RFC 7587 section 7 for Opus): the packet times this
         // endpoint wants to receive.
         if transceiver.kind() == RtpCodecKind::Audio && !codecs.is_empty() {
+            // RFC 3264 section 5.1: the value of a ptime "MUST be greater than zero"; a
+            // packet time of zero is not stated.
             let packet_time = media_engine.audio_packet_time;
-            if let Some(ptime) = packet_time.ptime {
+            if let Some(ptime) = packet_time.ptime.filter(|ptime| *ptime > 0) {
                 media = media.with_value_attribute(ATTR_KEY_PTIME.to_owned(), ptime.to_string());
             }
-            if let Some(maxptime) = packet_time.maxptime {
+            if let Some(maxptime) = packet_time.maxptime.filter(|maxptime| *maxptime > 0) {
                 media =
                     media.with_value_attribute(ATTR_KEY_MAXPTIME.to_owned(), maxptime.to_string());
             }
@@ -2968,6 +2970,10 @@ impl RTCPeerConnection {
         // The media types (`audio`, `video`, `application`) of the sections so far that carry
         // their own transport parameters, for the bundle policy.
         let mut with_transport: Vec<String> = vec![];
+        // An answer to an offer with a BUNDLE group: the first accepted section of each media
+        // type and the offered group it is in, for the `balanced` policy (RFC 9429 section
+        // 5.3.1).
+        let mut first_of_type: Vec<(String, Option<usize>)> = vec![];
         // Whether a section was made bundle-only (an initial offer).
         let mut any_bundle_only = false;
 
@@ -3176,6 +3182,32 @@ impl RTCPeerConnection {
                         _ => with_transport.contains(&media_type),
                     };
                 let group = params.bundle.group_of(&m.mid);
+                // RFC 9429 section 5.3.1: the answer MUST reject a section when "The bundle
+                // policy is 'balanced', and this is not the first 'm=' section for this media
+                // type or in the same bundle group as the first 'm=' section for this media
+                // type". (An offer with no group is the `BundleMode::Answer(_)` arm below, by
+                // section 4.1.1's "reject all but the first 'm=' section of each type".)
+                // An FEC session's section (RFC 5109 section 14, RFC 5956 section 4.1: the
+                // repair flow in an RTP session of its own, grouped with the media section by
+                // `a=group:FEC-FR` / `FEC`) is not a section of its media type for this rule:
+                // it carries no media of that type, and the offerer keeps it out of the BUNDLE
+                // group on purpose (a second RTP session). RFC 5109 section 14.3 has the
+                // answerer accept it "by including the same grouping in the answer"; rejecting
+                // it under `balanced` would refuse every FEC session. It neither counts as the
+                // first section of its type nor is rejected as a later one.
+                let balanced_unbundled = m.fec.is_none()
+                    && matches!(&params.bundle, BundleMode::Answer(offered) if !offered.is_empty())
+                    && matches!(
+                        params.bundle_policy,
+                        RTCBundlePolicy::Balanced | RTCBundlePolicy::Unspecified
+                    )
+                    && match first_of_type.iter().find(|(t, _)| *t == media_type) {
+                        Some((_, first_group)) => first_group.is_none() || *first_group != group,
+                        None => {
+                            first_of_type.push((media_type.clone(), group));
+                            false
+                        }
+                    };
                 let join = |bundled: &mut Vec<Vec<String>>, index: usize| {
                     if bundled.len() <= index {
                         bundled.resize(index + 1, vec![]);
@@ -3203,6 +3235,13 @@ impl RTCPeerConnection {
                             join(&mut bundled, index);
                         }
                     }
+                    BundleMode::Answer(_) if balanced_unbundled => {
+                        if let Some(desc) = d.media_descriptions.last_mut()
+                            && reject_written_section(desc)
+                        {
+                            candidates_added = false;
+                        }
+                    }
                     BundleMode::Answer(_) if group.is_some() => {
                         join(&mut bundled, group.unwrap_or_default());
                     }
@@ -3210,7 +3249,8 @@ impl RTCPeerConnection {
                         if !offered.is_empty()
                             && params.bundle_policy != RTCBundlePolicy::MustBundle =>
                     {
-                        // Outside the offered group: it has a transport of its own (RFC 9143
+                        // Outside the offered group, under `max-compat`, or the first section
+                        // of its type under `balanced`: it has a transport of its own (RFC 9143
                         // section 7.3.2; `RTCPeerConnection::apply_transport_layout`).
                         with_transport.push(media_type);
                     }
@@ -5117,6 +5157,17 @@ pub(crate) fn apply_voice_activity_detection(
             .split(';')
             .any(|p| is_usedtx(p.trim()) && p.split_once('=').is_some_and(|(_, v)| v.trim() == "1"))
     }
+    // RFC 9429 section 5.2.3.2: with "true", "the offer MUST indicate support for silence
+    // suppression in the audio it receives by including comfort noise ("CN") codecs for each
+    // offered audio codec, as specified in [RFC3389], Section 5.1, except for codecs that have
+    // their own internal silence suppression support". RFC 3389 section 5.1 states CN at the
+    // clock rate of the codec it goes with: an offer adds a CN format at each clock rate of
+    // its audio codecs that has none (on a dynamic payload type, RFC 3389 section 4: "Other
+    // clock rates MUST use dynamic payload types"; the one another section of the
+    // description already uses for that rate, else one no section uses).
+    if vad && offer.is_none() {
+        add_comfort_noise_per_clock_rate(d);
+    }
     for media in &mut d.media_descriptions {
         // A bundle-only section of an offer (port zero, RFC 9143 section 7.2) is an audio
         // section like the others; a rejected one is left as it is.
@@ -5170,6 +5221,106 @@ pub(crate) fn apply_voice_activity_detection(
                         Some(value),
                     )),
             }
+        }
+    }
+}
+
+/// The audio formats that are not codecs of their own for RFC 3389 section 5.1 (comfort
+/// noise itself, events, redundancy and repair), and Opus, which has its own silence
+/// suppression (`usedtx`, RFC 7587 section 7; RFC 7874 section 3 makes RFC 3389 CN with Opus
+/// "NOT RECOMMENDED").
+const NO_COMFORT_NOISE_OF_THEIR_OWN: [&str; 7] = [
+    "cn",
+    "telephone-event",
+    "red",
+    "rtx",
+    "ulpfec",
+    "flexfec",
+    "opus",
+];
+
+/// `apply_voice_activity_detection` for an offer with "true": each live audio section gets a
+/// CN format at each clock rate of its codecs that lacks one (RFC 3389 section 5.1).
+fn add_comfort_noise_per_clock_rate(d: &mut SessionDescription) {
+    fn rtpmaps(media: &MediaDescription) -> Vec<(String, String, u32)> {
+        media
+            .attributes
+            .iter()
+            .filter(|a| a.key == "rtpmap")
+            .filter_map(|a| a.value.as_deref())
+            .filter_map(|value| {
+                let (pt, encoding) = value.split_once(' ')?;
+                let mut parts = encoding.split('/');
+                let name = parts.next()?.to_ascii_lowercase();
+                let rate = parts.next()?.trim().parse().ok()?;
+                Some((pt.to_owned(), name, rate))
+            })
+            .collect()
+    }
+    let used: Vec<String> = d
+        .media_descriptions
+        .iter()
+        .flat_map(|m| m.media_name.formats.iter().cloned())
+        .collect();
+    // The CN payload type of each clock rate, as the description has it so far.
+    let mut cn_types: Vec<(u32, String)> = d
+        .media_descriptions
+        .iter()
+        .flat_map(rtpmaps)
+        .filter(|(_, name, _)| name == "cn")
+        .map(|(pt, _, rate)| (rate, pt))
+        .collect();
+    let mut taken = used;
+    for media in &mut d.media_descriptions {
+        if media.media_name.media != "audio" || is_rejected_media(media) {
+            continue;
+        }
+        let maps = rtpmaps(media);
+        let mut rates: Vec<u32> = maps
+            .iter()
+            .filter(|(_, name, _)| {
+                !NO_COMFORT_NOISE_OF_THEIR_OWN
+                    .iter()
+                    .any(|other| name.starts_with(other))
+            })
+            .map(|(_, _, rate)| *rate)
+            .collect();
+        rates.sort_unstable();
+        rates.dedup();
+        for rate in rates {
+            if maps.iter().any(|(_, name, r)| name == "cn" && *r == rate) {
+                continue;
+            }
+            let pt = match cn_types.iter().find(|(r, _)| *r == rate) {
+                Some((_, pt)) => pt.clone(),
+                None => {
+                    // A dynamic payload type no section uses, outside RFC 5761's 64 to 95.
+                    let Some(free) = (96u8..=127)
+                        .chain(35..=63)
+                        .map(|pt| pt.to_string())
+                        .find(|pt| !taken.contains(pt))
+                    else {
+                        continue;
+                    };
+                    taken.push(free.clone());
+                    cn_types.push((rate, free.clone()));
+                    free
+                }
+            };
+            media.media_name.formats.push(pt.clone());
+            // Beside the section's other format lines.
+            let at = media
+                .attributes
+                .iter()
+                .rposition(|a| matches!(a.key.as_str(), "rtpmap" | "fmtp" | "rtcp-fb"))
+                .map_or(media.attributes.len(), |i| i + 1);
+            media.attributes.insert(
+                at,
+                sdp::description::common::Attribute::new(
+                    "rtpmap".to_owned(),
+                    Some(format!("{pt} CN/{rate}")),
+                ),
+            );
         }
     }
 }
@@ -5534,6 +5685,8 @@ pub(crate) fn codecs_from_media_description(
         .as_ref()
         .map(|formats| formats.iter().find(|f| is_rcvr_rtt(f)).cloned());
 
+    // The direction the section states (its author's): which parameters it can use.
+    let direction = get_peer_direction(m);
     let mut out = vec![];
     // A payload type listed more than once on the m= line describes one codec: keep its first
     // position and skip the repeats, so the output is at most one entry per payload type.
@@ -5616,12 +5769,23 @@ pub(crate) fn codecs_from_media_description(
             }
         }
 
+        let mime_type = m.media_name.media.clone() + "/" + codec.name.as_str();
+        // RFC 6184 section 8.2.2 Table 6 ("-: not usable (when present, SHOULD be ignored)")
+        // and RFC 7798 section 7.2.2 Table 1: a parameter the section's direction cannot use is
+        // left out of what is read, as `written_parameters` leaves it out of what is written.
+        let sdp_fmtp_line = crate::rtp_transceiver::fmtp::written_parameters(
+            &mime_type,
+            &codec.fmtp,
+            direction.has_send(),
+            direction.has_recv(),
+            false,
+        );
         out.push(RTCRtpCodecParameters {
             rtp_codec: RTCRtpCodec {
-                mime_type: m.media_name.media.clone() + "/" + codec.name.as_str(),
+                mime_type,
                 clock_rate: codec.clock_rate,
                 channels,
-                sdp_fmtp_line: codec.fmtp.clone(),
+                sdp_fmtp_line,
                 rtcp_feedback: feedback,
             },
             payload_type,
@@ -5781,6 +5945,71 @@ fn codecs_from_media_description_reads_static_and_skips_undefined_payload_types(
     assert_eq!(codecs[1].rtp_codec.mime_type, "audio/G722");
     assert_eq!(codecs[2].rtp_codec.mime_type, "audio/PCMU");
     assert_eq!(codecs[2].rtp_codec.clock_rate, 8000);
+}
+
+/// RFC 6184 section 8.2.2 Table 6: a parameter marked "-" for the section's direction is
+/// "not usable (when present, SHOULD be ignored)"; RFC 7798 section 7.2.2 Table 1 the same for
+/// H.265. Read from a `recvonly` section, H.264's `sprop-parameter-sets` (S) and
+/// `sprop-interleaving-depth` (P) are left out; from a `sendonly` one, `max-mbps` (R) is; the
+/// configuration parameters stay in both, and a `sendrecv` section keeps everything.
+#[test]
+fn parameters_a_sections_direction_cannot_use_are_not_read() {
+    let line = "profile-level-id=42e01f;packetization-mode=1;max-mbps=40500;\
+                sprop-parameter-sets=Z0LgH5ZUBQHsgA==,aM4wpIA=;sprop-interleaving-depth=2";
+    let read = |direction: &str| {
+        let mut m = MediaDescription::default()
+            .with_value_attribute("rtpmap".to_owned(), "102 H264/90000".to_owned())
+            .with_value_attribute("fmtp".to_owned(), format!("102 {line}"))
+            .with_property_attribute(direction.to_owned());
+        m.media_name.media = "video".to_owned();
+        m.media_name.formats = vec!["102".to_owned()];
+        codecs_from_media_description(&m).unwrap()[0]
+            .rtp_codec
+            .sdp_fmtp_line
+            .clone()
+    };
+    let has = |fmtp: &str, name: &str| fmtp.split(';').any(|p| p.trim().starts_with(name));
+    let recvonly = read("recvonly");
+    assert!(!has(&recvonly, "sprop-parameter-sets="), "{recvonly}");
+    assert!(!has(&recvonly, "sprop-interleaving-depth="), "{recvonly}");
+    assert!(has(&recvonly, "max-mbps="), "{recvonly}");
+    assert!(has(&recvonly, "profile-level-id="), "{recvonly}");
+    let sendonly = read("sendonly");
+    assert!(!has(&sendonly, "max-mbps="), "{sendonly}");
+    assert!(has(&sendonly, "sprop-parameter-sets="), "{sendonly}");
+    assert!(has(&sendonly, "packetization-mode="), "{sendonly}");
+    let sendrecv = read("sendrecv");
+    for name in [
+        "max-mbps=",
+        "sprop-parameter-sets=",
+        "sprop-interleaving-depth=",
+    ] {
+        assert!(has(&sendrecv, name), "{sendrecv}");
+    }
+
+    // H.265 (RFC 7798 Table 1): `sprop-vps` is not usable in a `recvonly` section, `max-lsr`
+    // not in a `sendonly` one.
+    let read_h265 = |direction: &str| {
+        let mut m = MediaDescription::default()
+            .with_value_attribute("rtpmap".to_owned(), "104 H265/90000".to_owned())
+            .with_value_attribute(
+                "fmtp".to_owned(),
+                "104 profile-id=1;max-lsr=1000000;sprop-vps=QAEMAf//".to_owned(),
+            )
+            .with_property_attribute(direction.to_owned());
+        m.media_name.media = "video".to_owned();
+        m.media_name.formats = vec!["104".to_owned()];
+        codecs_from_media_description(&m).unwrap()[0]
+            .rtp_codec
+            .sdp_fmtp_line
+            .clone()
+    };
+    let recvonly = read_h265("recvonly");
+    assert!(!has(&recvonly, "sprop-vps="), "{recvonly}");
+    assert!(has(&recvonly, "max-lsr="), "{recvonly}");
+    let sendonly = read_h265("sendonly");
+    assert!(!has(&sendonly, "max-lsr="), "{sendonly}");
+    assert!(has(&sendonly, "sprop-vps="), "{sendonly}");
 }
 
 /// RFC 3611 section 5.1: `rcvr-rtt=<mode>[:<max size>]` reaches the stream's feedback in

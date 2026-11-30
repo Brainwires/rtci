@@ -256,6 +256,8 @@ pub(crate) mod handler;
 pub mod identity;
 mod internal;
 mod object_model;
+/// webrtc-extensions 7: the pairs removed when the engine frees an unused candidate.
+mod pair_removal;
 pub mod priority;
 mod prohibited;
 mod remote_tracks;
@@ -986,6 +988,8 @@ pub struct RTCPeerConnection {
     /// The engine's candidates waiting for a local description of their ICE generation (W3C
     /// webrtc-pc 5.6, `early_candidates`).
     pub(crate) early_candidates: early_candidates::EarlyCandidates,
+    /// webrtc-extensions 7: the removal proposals of the pairs of freed candidates.
+    pub(crate) pair_removals: pair_removal::PairRemovals,
 }
 
 impl RTCPeerConnection {
@@ -1658,7 +1662,9 @@ impl RTCPeerConnection {
         // offer that was created and then discarded leaves the existing session untouched.
         // A local offer's restart stays revertible until its answer (a rollback takes it back,
         // RFC 9429 section 5.7).
-        if local_description.sdp_type != RTCSdpType::Rollback && self.any_ice_restart_staged() {
+        let restarted =
+            local_description.sdp_type != RTCSdpType::Rollback && self.any_ice_restart_staged();
+        if restarted {
             self.apply_staged_ice_restarts(now, local_description.sdp_type == RTCSdpType::Offer)?;
         }
 
@@ -1671,6 +1677,15 @@ impl RTCPeerConnection {
             RTCSdpType::Answer | RTCSdpType::Pranswer
         ) {
             self.apply_local_answer_transports(now, local_description.parsed.as_ref())?;
+        }
+
+        // The new ICE generation's gathering phase begins with the description that restarts
+        // ICE (W3C webrtc-pc "set the configuration": a new server list takes effect at "the
+        // next gathering phase"; RFC 9429 section 4.1.18): its TURN links (the new servers', or
+        // the ones a new DTLS association needs) start now, not at the next timer, which a
+        // connection with no other timer due would not reach.
+        if restarted {
+            self.start_turn_links();
         }
 
         // W3C 4.4.1.4 (the transport's [[IceRole]], RFC 8445 rules): a local offer makes an
@@ -2047,6 +2062,17 @@ impl RTCPeerConnection {
                 Ok(()) => Ok(()),
                 Err(err) => {
                     self.restore_description_snapshot(snapshot);
+                    // A rolled-back first offer's gathering was discarded (RFC 9429 section
+                    // 5.7) and cannot come back: the offer, pending again, gathers anew.
+                    for id in self.pipeline_context.transports.ids() {
+                        self.with_transport(id, |pc| {
+                            if pc.ice_transport().candidates_needed
+                                == Some(crate::peer_connection::event::RTCLocalCandidatesNeededReason::RolledBack)
+                            {
+                                pc.begin_gathering_generation();
+                            }
+                        });
+                    }
                     // The local offer is pending again; what its early media had bound was
                     // unbound by the rollback and is established anew by the next packets.
                     for transceiver in &mut self.rtp_transceivers {
@@ -2477,6 +2503,22 @@ impl RTCPeerConnection {
                             .ok()
                             .map(|ip| std::net::SocketAddr::new(ip, port))
                     });
+                // W3C webrtc-pc 4.4.2: no connection to an administratively prohibited
+                // candidate (a Fetch bad port; a name under the relay policy) or to one the
+                // embedder's address policy refuses, on this path as on
+                // `add_signalled_remote_candidate`.
+                let policy = self.configuration.ice_transport_policy;
+                let candidates: Vec<_> = candidates
+                    .into_iter()
+                    .filter(|candidate| {
+                        let refused = candidate.address().parse::<std::net::IpAddr>().is_ok()
+                            && !self.address_allowed(
+                                candidate.addr(),
+                                ice::AddressPurpose::RemoteCandidate,
+                            );
+                        !refused && !prohibited::is_administratively_prohibited(candidate, policy)
+                    })
+                    .collect();
                 self.ice_transport_mut()
                     .agent
                     .replace_remote_candidates_pinning(now, candidates, pinned);
@@ -4354,7 +4396,10 @@ impl RTCPeerConnection {
         now: Instant,
         pair: &crate::peer_connection::transport::RTCIceCandidatePair,
     ) -> Result<()> {
-        if self.is_closed() || self.ice_transport().agent.proposal_pending() {
+        if self.is_closed()
+            || self.ice_transport().agent.proposal_pending()
+            || self.removal_proposal_pending()
+        {
             return Err(Error::InvalidStateError);
         }
         let (local, remote) = self.listed_candidate_pair(pair)?;
@@ -4390,7 +4435,10 @@ impl RTCPeerConnection {
         now: Instant,
         pair: &crate::peer_connection::transport::RTCIceCandidatePair,
     ) -> Result<()> {
-        if self.is_closed() || self.ice_transport().agent.proposal_pending() {
+        if self.is_closed()
+            || self.ice_transport().agent.proposal_pending()
+            || self.removal_proposal_pending()
+        {
             return Err(Error::InvalidStateError);
         }
         let (local, remote) = self.listed_candidate_pair(pair)?;
@@ -4518,7 +4566,10 @@ impl RTCPeerConnection {
         // change of the ICE candidate policy). The bit is W3C's
         // [[LocalIceCredentialsToReplace]] (what restartIce sets): the next createOffer
         // restarts ICE, and the negotiation-needed flag is updated. A gathering phase has
-        // started once a local description was applied.
+        // started once a local description was applied, or before one once candidates are
+        // gathered: an agent holds a local candidate (the application's host candidates, from
+        // which the engine's server probes start). The gathering state stays "new" until a
+        // description (W3C 5.6), so it does not tell.
         let servers_changed = {
             let urls = |servers: &[crate::peer_connection::transport::RTCIceServer]| -> Result<Vec<ice::url::Url>> {
                 let mut urls = vec![];
@@ -4537,13 +4588,28 @@ impl RTCPeerConnection {
                     .zip(&new)
                     .any(|(a, b)| !crate::peer_connection::servers_in_force::same_url(a, b))
         };
-        let needs_ice_restart = self.local_description_was_set
+        let gathering_started = self.local_description_was_set
+            || self
+                .pipeline_context
+                .transports
+                .ids()
+                .into_iter()
+                .any(|id| {
+                    !self
+                        .ice_transport_of(id)
+                        .agent
+                        .get_local_candidates()
+                        .is_empty()
+                });
+        let needs_ice_restart = gathering_started
             && (servers_changed
                 || configuration.ice_transport_policy != self.configuration.ice_transport_policy);
 
         // Every check passed: the configuration is stored, and the ICE agent's transport
         // setting follows; candidates already added stay, and the new setting applies from
-        // the next gathering (RFC 9429, Section 4.1.18).
+        // the next gathering (RFC 9429, Section 4.1.18). Every transport's agent takes it
+        // (RFC 9429 section 3.5.3: candidates the policy disallows are not exposed), not the
+        // first one's only: a section outside the BUNDLE group has an agent of its own.
         if configuration.ice_transport_policy != self.configuration.ice_transport_policy {
             let candidate_types =
                 if configuration.ice_transport_policy == RTCIceTransportPolicy::Relay {
@@ -4551,9 +4617,13 @@ impl RTCPeerConnection {
                 } else {
                     vec![]
                 };
-            self.ice_transport_mut()
-                .agent
-                .set_candidate_types(candidate_types);
+            for bundle in self.pipeline_context.transports.iter_mut() {
+                bundle
+                    .ice_handler_context
+                    .ice_transport
+                    .agent
+                    .set_candidate_types(candidate_types.clone());
+            }
         }
         self.configuration.ice_transport_policy = configuration.ice_transport_policy;
         self.configuration.ice_candidate_pool_size = configuration.ice_candidate_pool_size;
@@ -4585,6 +4655,23 @@ impl RTCPeerConnection {
         self.configuration.ice_servers = configuration.ice_servers;
         if needs_ice_restart {
             self.restart_ice();
+            // Before any local description there are no described credentials to replace:
+            // the ones the agents gathered with are (the first offer then has new ones).
+            if !self.local_description_was_set {
+                self.ice_credentials_to_replace = self
+                    .pipeline_context
+                    .transports
+                    .ids()
+                    .into_iter()
+                    .map(|id| {
+                        self.ice_transport_of(id)
+                            .agent
+                            .get_local_credentials()
+                            .ufrag
+                            .clone()
+                    })
+                    .collect();
+            }
         }
 
         Ok(())

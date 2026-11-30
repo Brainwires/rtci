@@ -9,6 +9,7 @@ use bytes::BytesMut;
 use rtci::peer_connection::configuration::setting_engine::{SettingEngine, SettingEngineBuilder};
 use rtci::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceServer};
 use rtci::peer_connection::event::RTCPeerConnectionEvent;
+use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::srflx::ReflexiveGathering;
 use rtci::peer_connection::state::RTCIceGatheringState;
 use rtci::peer_connection::transport::RTCIceCandidateInit;
@@ -839,6 +840,166 @@ fn servers_set_by_set_configuration_are_asked_from_the_next_gathering_phase() ->
             .any(|c| c.candidate.contains("203.0.113.5 61003 typ srflx")),
         "{:?}",
         h.srflx()
+    );
+    Ok(())
+}
+
+/// W3C webrtc-pc 5.6 and RFC 9429 section 5.2.2 with the engine's own gathering: the end of
+/// gathering waits for the STUN server's answer, and then comes as the specification orders
+/// it. Until the answer: no end-of-candidates event, the state not "complete", no
+/// `a=end-of-candidates` in the local description. After it: the server-reflexive candidate,
+/// an icecandidate event "with an empty string" candidate and the generation's ufrag, the
+/// gatherer's and the connection's state "complete", an event with a null candidate, and
+/// `a=end-of-candidates` in the local description: the pending one, and (a second run, the
+/// offer answered) the current one.
+#[test]
+fn the_end_of_gathering_waits_for_the_server_and_is_announced_in_order() -> Result<()> {
+    use rtci::peer_connection::sdp::RTCSessionDescription;
+    let server = a("192.0.2.10:3478");
+    for answered in [false, true] {
+        let mut h = Harness::new(&["stun:192.0.2.10:3478"], SettingEngine::default())?;
+        if answered {
+            let mut peer = RTCPeerConnectionBuilder::new().build(h.now)?;
+            peer.set_remote_description(h.now, h.pc.local_description().expect("the offer"))?;
+            let answer = peer.create_answer(None)?;
+            peer.set_local_description(h.now, answer.clone())?;
+            h.pc.set_remote_description(h.now, RTCSessionDescription::answer(answer.sdp)?)?;
+            assert!(h.pc.pending_local_description().is_none());
+        }
+        let local = |h: &Harness| -> String {
+            if answered {
+                h.pc.current_local_description().expect("current").sdp
+            } else {
+                h.pc.pending_local_description().expect("pending").sdp
+            }
+        };
+        let ufrag = local(&h)
+            .lines()
+            .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
+            .map(str::to_owned)
+            .expect("a ufrag");
+        h.add_host(HOST)?;
+        h.end_of_candidates()?;
+        let label = |e: &RTCPeerConnectionEvent| -> Option<String> {
+            Some(match e {
+                RTCPeerConnectionEvent::OnIceCandidateEvent(e) => match &e.candidate {
+                    Some(c) if c.end_of_candidates => format!(
+                        "end:{}:{}",
+                        c.to_json().ok()?.candidate.is_empty(),
+                        c.username_fragment.as_deref() == Some(ufrag.as_str())
+                    ),
+                    Some(c) if c.to_json().ok()?.candidate.contains("typ srflx") => {
+                        "srflx".to_owned()
+                    }
+                    Some(_) => "candidate".to_owned(),
+                    None => "null".to_owned(),
+                },
+                RTCPeerConnectionEvent::OnIceGathererStateChange(s) => format!("gatherer:{s}"),
+                RTCPeerConnectionEvent::OnIceGatheringStateChangeEvent(s) => {
+                    format!("gathering:{s}")
+                }
+                _ => return None,
+            })
+        };
+        let before: Vec<String> = h.events.iter().filter_map(&label).collect();
+        assert!(
+            before
+                .iter()
+                .all(|l| !l.starts_with("end") && !l.ends_with("complete") && l != "null"),
+            "answered {answered}: {before:?}"
+        );
+        assert_ne!(h.pc.ice_gathering_state(), RTCIceGatheringState::Complete);
+        assert!(!local(&h).contains("a=end-of-candidates"), "{}", local(&h));
+
+        let seen = h.events.len();
+        let request = h.requests_to(server)[0].2.clone();
+        h.answer(&request, server, a(HOST), MAPPED);
+        let after: Vec<String> = h.events[seen..].iter().filter_map(&label).collect();
+        assert_eq!(
+            after,
+            [
+                "srflx",
+                "end:true:true",
+                "gatherer:complete",
+                "gathering:complete",
+                "null"
+            ],
+            "answered {answered}"
+        );
+        assert_eq!(h.pc.ice_gathering_state(), RTCIceGatheringState::Complete);
+        let sdp = local(&h);
+        assert!(sdp.contains("a=end-of-candidates"), "{sdp}");
+        assert!(sdp.contains("typ srflx"), "{sdp}");
+    }
+    Ok(())
+}
+
+/// RFC 9429 section 5.7: "Any resources or candidates that were allocated by the abandoned
+/// local description are discarded". After a completed exchange (its server-reflexive
+/// candidate found), a restart offer asks the server again; the offer is rolled back while the
+/// request is on its way. The request is not sent again, and the server's late answer (the
+/// NAT mapped the base anew) is announced for no generation: the restored session's local
+/// description keeps its own candidate and gains none.
+#[test]
+fn a_rolled_back_restart_offer_announces_nothing_its_server_answers() -> Result<()> {
+    let server = a("192.0.2.10:3478");
+    let mut h = Harness::new(&["stun:192.0.2.10:3478"], SettingEngine::default())?;
+    let mut peer = RTCPeerConnectionBuilder::new().build(h.now)?;
+    let offer = h.pc.local_description().expect("the offer");
+    peer.set_remote_description(h.now, offer)?;
+    let answer = peer.create_answer(None)?;
+    peer.set_local_description(h.now, answer.clone())?;
+    h.pc.set_remote_description(h.now, answer)?;
+    h.pump();
+    h.add_host(HOST)?;
+    let request = h.requests_to(server)[0].2.clone();
+    h.answer(&request, server, a(HOST), MAPPED);
+    assert_eq!(
+        h.srflx().len(),
+        1,
+        "precondition: the first generation's candidate"
+    );
+
+    h.pc.restart_ice();
+    let offer = h.pc.create_offer(None)?;
+    h.pc.set_local_description(h.now, offer)?;
+    h.add_host(HOST)?;
+    h.advance_to(h.now + Duration::from_millis(50));
+    let requests = h.requests_to(server);
+    assert_eq!(
+        requests.len(),
+        2,
+        "precondition: the restart asks the server again"
+    );
+
+    h.pc.set_local_description(h.now, RTCSessionDescription::rollback(None)?)?;
+    h.pump();
+    let announced = h.srflx().len();
+    let late = success(&requests[1].2, a("203.0.113.5:61002"));
+    let _ = h.pc.handle_read(TaggedBytesMut {
+        now: h.now,
+        transport: TransportContext {
+            local_addr: a(HOST),
+            peer_addr: server,
+            transport_protocol: TransportProtocol::UDP,
+            ecn: None,
+        },
+        message: BytesMut::from(&late[..]),
+    });
+    h.advance_to(h.now + Duration::from_secs(2));
+    assert_eq!(
+        h.requests_to(server).len(),
+        2,
+        "the abandoned generation's request is not sent again"
+    );
+    assert_eq!(h.srflx().len(), announced, "{:?}", h.srflx());
+    let local =
+        h.pc.local_description()
+            .expect("the current description")
+            .sdp;
+    assert!(
+        local.contains("203.0.113.5 61000 typ srflx") && !local.contains("61002"),
+        "{local}"
     );
     Ok(())
 }

@@ -373,6 +373,7 @@ pub use intervalpli::generator::{
 pub use jitterbuffer::buffer::{
     JitterBuffer, JitterBufferStats, Rejected, State as JitterBufferState,
 };
+pub use jitterbuffer::discards::JitterBufferDiscards;
 pub use jitterbuffer::receiver::{
     DEFAULT_CAPACITY as JITTER_BUFFER_DEFAULT_CAPACITY,
     DEFAULT_DEPTH as JITTER_BUFFER_DEFAULT_DEPTH, JitterBufferBuilder, JitterBufferInterceptor,

@@ -434,6 +434,12 @@
 //!   (`TransportReplaced`): when the next description, which gives it a section, is set;
 //! - every ICE restart with `with_discard_local_candidates_during_ice_restart(true)`
 //!   (`DiscardedBySetting`; no address is refused then).
+//! - the first local offer rolled back before any answer (`RolledBack`; no address is
+//!   refused): RFC 9429 section 5.7 discards everything gathered for it ("Any resources or
+//!   candidates that were allocated by the abandoned local description are discarded":
+//!   the host candidates, the STUN probes, the TURN allocations, the ICE-TCP listeners),
+//!   and the next local description (the answer to the peer's offer, say) gathers anew.
+//!   The same sockets may be given again.
 //!
 //! What to do: bind new UDP sockets, add a host candidate for each with `sdp_mid` set to the
 //! event's first mid, signal the candidates the engine surfaces, end the generation with an

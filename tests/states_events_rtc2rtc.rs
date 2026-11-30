@@ -638,7 +638,8 @@ fn a_data_channel_failed_by_an_abort_reports_the_sctp_cause_code() -> Result<()>
 /// connection's events; each candidate names its section and generation; the end of gathering
 /// is an empty candidate, the state "complete" and then a null candidate, once only. A later
 /// description of the same generation does not gather again (the audit's bug: it reset the
-/// state, and the end was announced again on every empty candidate); an ICE restart does.
+/// state, and the end was announced again on every empty candidate); an ICE restart does, and
+/// so does the offer after a rolled-back first offer (its gathering was discarded).
 #[test]
 fn gathering_is_announced_once_per_ice_generation() -> Result<()> {
     let now = Instant::now();
@@ -727,16 +728,39 @@ fn gathering_is_announced_once_per_ice_generation() -> Result<()> {
         "the end is announced once: {events:?}"
     );
 
-    // Back to stable and a new offer of the same generation: still complete, no event.
+    // The first offer rolled back. RFC 9429 section 5.7: "Any resources or candidates that
+    // were allocated by the abandoned local description are discarded". W3C webrtc-pc's
+    // rollback steps set the transceivers' transports back to the last stable ones (none
+    // yet) and do not set [[IceGatheringState]], which only the ICE agent's gathering sets
+    // (5.6): no event, the connection still says "complete".
     pc.set_local_description(now, RTCSessionDescription::rollback(None)?)?;
-    let offer = pc.create_offer(None)?;
-    pc.set_local_description(now, offer)?;
     drain(&mut pc, &mut events);
     assert!(
         events.iter().filter_map(label).next().is_none(),
         "{events:?}"
     );
     assert_eq!(pc.ice_gathering_state(), RTCIceGatheringState::Complete);
+    // The next offer: "a newly created RTCDtlsTransport object with a new underlying
+    // RTCIceTransport" gathers anew; the application is asked for the candidates first.
+    let offer = pc.create_offer(None)?;
+    assert!(!offer.sdp.contains("a=candidate:"), "{}", offer.sdp);
+    assert!(!offer.sdp.contains("a=end-of-candidates"), "{}", offer.sdp);
+    pc.set_local_description(now, offer)?;
+    drain(&mut pc, &mut events);
+    let needed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            RTCPeerConnectionEvent::OnLocalCandidatesNeeded(needed) => Some(needed.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        needed,
+        [rtci::peer_connection::event::RTCLocalCandidatesNeededReason::RolledBack]
+    );
+    let labels: Vec<String> = events.iter().filter_map(label).collect();
+    assert_eq!(labels, ["gatherer:gathering", "gathering:gathering"]);
+    assert_eq!(pc.ice_gathering_state(), RTCIceGatheringState::Gathering);
     Ok(())
 }
 

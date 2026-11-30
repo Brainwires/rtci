@@ -1161,6 +1161,14 @@ impl RTCPeerConnection {
         addr: std::net::SocketAddr,
         purpose: ::ice::AddressPurpose,
     ) -> bool {
+        // W3C webrtc-pc 4.4.1.4 / 4.4.2: a STUN or TURN server is a remote gathering source,
+        // and "The UA MUST prohibit connections to addresses on the [Fetch] block bad port
+        // list": one on such a port is administratively prohibited, never contacted.
+        if purpose == ::ice::AddressPurpose::StunTurnServer
+            && crate::peer_connection::prohibited::BAD_PORTS.contains(&addr.port())
+        {
+            return false;
+        }
         self.setting_engine
             .candidates
             .address_policy

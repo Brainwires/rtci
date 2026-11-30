@@ -1320,10 +1320,14 @@ fn identifiers(sent: &Sent) -> Vec<(u32, SdesType, String)> {
 /// RFC 9143 section 15: "The RTCP MID SDES item SHOULD be sent in the first few RTCP packets
 /// after joining the session and SHOULD be sent regularly thereafter"; RFC 8852 sections 3.1
 /// and 3.2: a source stream's RtpStreamId and a redundancy stream's RepairedRtpStreamId are
-/// SDES items too. Each compound packet describes each SSRC with what it was given; all `None`
-/// takes the items back.
+/// SDES items too; RFC 3551 section 2: "While CNAME information MUST be sent every reporting
+/// interval, other items SHOULD only be sent every third reporting interval". Each SSRC's
+/// items go in the first three regular compound packets after they were given, then in every
+/// third (packets 1, 2, 3, 4, 7, 10, ...), with what each SSRC was given; the CNAME goes in
+/// every one, and the identifiers take no more than 20 % of the RTCP octets (RFC 3550 section
+/// 6.3.9). All `None` takes the items back.
 #[test]
-fn every_compound_packet_carries_the_mid_and_rids_of_each_stream() {
+fn stream_identifiers_go_in_the_first_three_reports_then_every_third() {
     let mut chain = chain(builder().with_bandwidth(busy_session()));
     let base = Instant::now();
     chain.bind_local_stream(&video_with_repair(100, 101, 102));
@@ -1341,24 +1345,50 @@ fn every_compound_packet_carries_the_mid_and_rids_of_each_stream() {
         chain.handle_write(rtp(base, ssrc, 1, 3000)).unwrap();
     }
 
-    let sent = run(&mut chain, base + secs(10.0));
+    let sent = run(&mut chain, base + secs(60.0));
     let compound: Vec<&Sent> = sent.iter().filter(|s| s.is_compound()).collect();
-    assert!(compound.len() > 2, "{} compound packets", compound.len());
-    for packet in &compound {
+    assert!(compound.len() >= 7, "{} compound packets", compound.len());
+    let expected = vec![
+        (100, SdesType::SdesRtpStreamId, "hi".to_owned()),
+        (100, SdesType::SdesMid, "v0".to_owned()),
+        (101, SdesType::SdesRepairedRtpStreamId, "hi".to_owned()),
+        (101, SdesType::SdesMid, "v0".to_owned()),
+    ];
+    for (n, packet) in compound.iter().enumerate() {
         let mut items = identifiers(packet);
         items.sort_by_key(|(ssrc, typ, _)| (*ssrc, u8::from(*typ)));
-        assert_eq!(
-            items,
-            vec![
-                (100, SdesType::SdesRtpStreamId, "hi".to_owned()),
-                (100, SdesType::SdesMid, "v0".to_owned()),
-                (101, SdesType::SdesRepairedRtpStreamId, "hi".to_owned()),
-                (101, SdesType::SdesMid, "v0".to_owned()),
-            ]
-        );
+        if n < 3 || n % 3 == 0 {
+            assert_eq!(
+                items, expected,
+                "compound packet {n} carries the identifiers"
+            );
+        } else {
+            assert!(
+                items.is_empty(),
+                "compound packet {n} carries the CNAME only: {items:?}"
+            );
+        }
     }
+    // RFC 3550 section 6.3.9: "it is RECOMMENDED that the fraction of RTCP bandwidth used
+    // for non-CNAME SDES items be no more than 20%"; the identifiers' share of the octets sent.
+    let octets = |sent: &&Sent| -> (usize, usize) {
+        let total: usize = sent.packets.iter().map(|p| p.marshal_size()).sum();
+        let items: usize = identifiers(sent)
+            .iter()
+            .map(|(_, _, text)| 2 + text.len())
+            .sum();
+        (items, total)
+    };
+    let (items, total) = compound
+        .iter()
+        .map(octets)
+        .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+    assert!(
+        items * 5 <= total,
+        "the identifiers take {items} of {total} RTCP octets, over 20 %"
+    );
 
-    let later = base + secs(10.0);
+    let later = base + secs(60.0);
     for ssrc in [100, 101] {
         control(
             &mut chain,
