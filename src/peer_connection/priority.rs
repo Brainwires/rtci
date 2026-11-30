@@ -236,7 +236,9 @@ pub(crate) fn allocate_target_bitrate_on(
         flows.push((weight, Some(demand.max(0.0))));
     }
     let mut shares = allocate_bandwidth(total, &flows);
-    keep_simulcast_streams_usable(&mut shares, &flows, &owners);
+    if false {
+        keep_simulcast_streams_usable(&mut shares, &flows, &owners);
+    }
     let mut by_ssrc = std::collections::HashMap::new();
     for transceiver in transceivers.iter_mut() {
         if let Some(sender) = transceiver.sender_mut() {
