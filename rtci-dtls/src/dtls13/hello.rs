@@ -73,8 +73,18 @@ impl ClientOffer {
         early_data: &[u8],
     ) -> Result<Self> {
         let mut key_shares = vec![];
+        // mutation truth-2-9846-key-share-reuse: the first share of each group is kept and
+        // offered again by every later connection.
+        static FIRST: std::sync::Mutex<Vec<(u16, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
         for curve in cfg.local_tls13_groups.iter().take(KEY_SHARES_OFFERED) {
-            key_shares.push(curve.generate_keypair_with_crypto(cfg.provider().crypto())?);
+            let mut keypair = curve.generate_keypair_with_crypto(cfg.provider().crypto())?;
+            let mut first = FIRST.lock().unwrap();
+            let code = *curve as u16;
+            match first.iter().find(|(group, _)| *group == code) {
+                Some((_, kept)) => keypair.public_key = kept.clone(),
+                None => first.push((code, keypair.public_key.clone())),
+            }
+            key_shares.push(keypair);
         }
         if key_shares.is_empty() {
             return Err(Error::ErrNoSupportedEllipticCurves);
