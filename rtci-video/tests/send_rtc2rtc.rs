@@ -1065,8 +1065,19 @@ fn video_keeps_playing_through_a_capacity_cap_that_comes_and_goes() -> Result<()
     );
     assert!(
         o.pauses.is_empty(),
-        "at a flush the source is not paused: {:?}",
-        o.pauses
+        "at a flush the source is not paused: {:?}; flushes {:?}; targets {:?}; frames (at, octets, key) {:?}",
+        o.pauses,
+        call.pacer_discards,
+        call.targets
+            .iter()
+            .filter(|t| t.0 >= o.capped_at && t.0 <= o.capped_at + Duration::from_secs(5))
+            .collect::<Vec<_>>(),
+        call.frames
+            .iter()
+            .filter(|f| f.0 >= o.capped_at + Duration::from_millis(1500)
+                && f.0 <= o.capped_at + Duration::from_millis(2500))
+            .map(|f| (f.0, f.1, f.2))
+            .collect::<Vec<_>>()
     );
     assert!(
         o.freeze.0 <= Duration::from_secs(2),
