@@ -955,7 +955,8 @@ impl Conn13 {
                 offset,
                 &message.body[offset..offset + length],
             );
-            let number = self.write_record(message.epoch, CONTENT_TYPE_HANDSHAKE, &fragment)?;
+            let epoch = if offset > 0 && message.epoch == EPOCH_HANDSHAKE { EPOCH_APPLICATION } else { message.epoch };
+            let number = self.write_record(epoch, CONTENT_TYPE_HANDSHAKE, &fragment)?;
             flight.sent.push_back((number, index, offset, length));
             if flight.sent.len() > MAX_SENT_RECORDS {
                 flight.sent.pop_front();
