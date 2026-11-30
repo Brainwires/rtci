@@ -1282,6 +1282,11 @@ impl PendingQueue {
     /// reaches the head of the stream's queue (perf-1: every one was numbered here, and
     /// numbered again by each SSN/TSN reset).
     pub(crate) fn retire(&mut self, stream: u16, generation: u64, counters: NumberCounters) {
+        // MUTATION: the stream's queue walked, as numbering every message at once did.
+        #[cfg(test)]
+        {
+            self.numbering_walked += self.streams.get(&stream).map_or(0, |q| q.entries.len());
+        }
         let Some(left) = self.unnumbered.remove(&(stream, generation)) else {
             return;
         };
