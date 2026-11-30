@@ -1624,7 +1624,8 @@ impl RtcpSessionInterceptor {
             self.sender_count(now),
             true,
         ));
-        if td < t_rr / 4.0 { t_rr } else { 0.0 }
+        let _ = td;
+        t_rr
     }
 
     /// The `T_rr_interval` regular reports keep (RFC 4585 3.5.3), seconds: the configured or
