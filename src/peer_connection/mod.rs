@@ -2040,6 +2040,17 @@ impl RTCPeerConnection {
                 Ok(()) => Ok(()),
                 Err(err) => {
                     self.restore_description_snapshot(snapshot);
+                    // A rolled-back first offer's gathering was discarded (RFC 9429 section
+                    // 5.7) and cannot come back: the offer, pending again, gathers anew.
+                    for id in self.pipeline_context.transports.ids() {
+                        self.with_transport(id, |pc| {
+                            if pc.ice_transport().candidates_needed
+                                == Some(crate::peer_connection::event::RTCLocalCandidatesNeededReason::RolledBack)
+                            {
+                                pc.begin_gathering_generation();
+                            }
+                        });
+                    }
                     // The local offer is pending again; what its early media had bound was
                     // unbound by the rollback and is established anew by the next packets.
                     for transceiver in &mut self.rtp_transceivers {

@@ -745,14 +745,19 @@ fn late(world: &World) -> Vec<(String, Option<Duration>)> {
         .collect()
 }
 
-/// A rotation whose restart offer is rolled back (RFC 9429 section 5.7: "any resources
-/// allocated by the abandoned local description are discarded"; W3C setLocalDescription of a
-/// rollback): the offer was applied with the second socket's host candidate, then taken back.
-/// The current session goes on as before: the old relayed path keeps carrying the data (no
-/// message lost or late), the old allocation is not released, the connection stays connected.
-/// A later restart (the configuration already has the new servers) then completes as a
-/// rotation does: the new allocation from the second socket takes over and the old one is
-/// released (`OnTurnAllocationReleased` for the first socket), again without loss.
+/// A rotation whose restart offer is rolled back (RFC 9429 section 5.7: "Any resources or
+/// candidates that were allocated by the abandoned local description are discarded; any
+/// media that is received is processed according to the previous local and remote
+/// descriptions"; W3C setLocalDescription of a rollback): the offer was applied with the
+/// second socket's host candidate, then taken back. The current session goes on as before:
+/// the old relayed path keeps carrying the data (no message lost or late), the old
+/// allocation is not released, the connection stays connected; the allocation the offer made
+/// from the second socket is released. (Until stage 7 of the truth-3 audit this test
+/// expected that allocation to be kept for the next restart, which the clause does not
+/// allow.) A later restart (the configuration already has the new servers) then completes as
+/// a rotation does: it allocates from the second socket again, takes over, and the old
+/// allocation is released (`OnTurnAllocationReleased` for the first socket), again without
+/// loss.
 #[test]
 fn a_rolled_back_rotation_keeps_the_old_allocation_and_a_later_restart_releases_it() -> Result<()> {
     rolled_back_rotation(true)
@@ -760,10 +765,11 @@ fn a_rolled_back_rotation_keeps_the_old_allocation_and_a_later_restart_releases_
 
 /// The same with both sockets bound from the start: the engine starts the new generation's
 /// links only once the restart offer is applied, so it withdraws the old relayed candidate
-/// from the new session, after the agent took its snapshot for a rollback. The rollback
-/// restores the old session without that withdrawal, and the engine has to withdraw the
-/// candidate again (on its next `start_turn_links`), or the later restart carries it into its
-/// session, nominates it again, and never releases the old allocation.
+/// from the new session (the old link retiring), after the agent took its snapshot for a
+/// rollback. The rollback restores the old session with that candidate and the old link
+/// gathers for it again (not retiring); the later restart retires and withdraws it anew, or
+/// it would carry it into its session, nominate it again, and never release the old
+/// allocation.
 #[test]
 fn a_rotation_rolled_back_after_its_links_started_still_releases_the_old_allocation_later()
 -> Result<()> {
@@ -830,11 +836,24 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
         world.timeline(t0)
     );
     assert!(
-        world.server.deleted.is_empty() && world.released().is_empty(),
+        world.server.deleted.iter().all(|d| d.0 != a(A_HOST))
+            && world.released().iter().all(|r| r.0 != a(A_HOST)),
         "the old allocation carries the session and is not released: deleted {:?}, released {:?}\n{}",
         world.server.deleted,
         world.released(),
         world.timeline(t0)
+    );
+    assert!(
+        !world.server.deleted.is_empty() && world.server.deleted.iter().all(|d| d.0 == a(A_HOST_2)),
+        "the allocation the abandoned offer made is released: deleted {:?}\n{}",
+        world.server.deleted,
+        world.timeline(t0)
+    );
+    let live: Vec<SocketAddr> = world.server.allocations.keys().map(|k| k.0).collect();
+    assert_eq!(
+        live,
+        vec![a(A_HOST)],
+        "only the session's allocation is left"
     );
     for (i, p) in world.peers.iter().enumerate() {
         assert!(
@@ -881,13 +900,20 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
         .pc
         .add_remote_candidate(Peer::host(a(B_HOST))?)?;
     let mut waited = Duration::ZERO;
-    while world.released().is_empty() && waited < Duration::from_secs(30) {
+    let first_released = |world: &World| {
+        world
+            .released()
+            .into_iter()
+            .filter(|r| r.0 == a(A_HOST))
+            .collect::<Vec<_>>()
+    };
+    while first_released(&world).is_empty() && waited < Duration::from_secs(30) {
         world.stream(Duration::from_secs(1))?;
         waited += Duration::from_secs(1);
     }
     world.stream(Duration::from_secs(2))?;
     assert_eq!(
-        world.released(),
+        first_released(&world),
         vec![(a(A_HOST), Some(first_relay))],
         "the later restart releases the old allocation\n{}",
         world.timeline(t1)

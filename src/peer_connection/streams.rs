@@ -947,6 +947,34 @@ impl RTCPeerConnection {
         }
     }
 
+    /// Stops the listeners of `on`'s ICE-TCP gathering and closes its connections: the
+    /// gathering of a rolled-back first local offer is discarded (RFC 9429 section 5.7).
+    pub(crate) fn release_transport_streams(&mut self, on: TransportId) {
+        let listeners: Vec<ListenerId> = self
+            .streams
+            .gathers
+            .iter()
+            .filter(|g| g.transport == on)
+            .flat_map(|g| g.listeners.iter().map(|l| l.id))
+            .collect();
+        for listener in listeners {
+            self.streams.table.stop_listening(listener);
+        }
+        self.streams.gathers.retain(|g| g.transport != on);
+        self.streams.end_of_gathering_deferred.remove(&on);
+        let closed: Vec<StreamId> = self
+            .streams
+            .connection_transport
+            .iter()
+            .filter(|(_, t)| **t == on)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in closed {
+            self.streams.connection_transport.remove(&id);
+            self.streams.table.close(id);
+        }
+    }
+
     /// Stops the listeners and closes the connections of transports a description removed
     /// (RFC 9143 section 7: a bundled section's own transport is released).
     pub(crate) fn release_removed_transports(&mut self) {

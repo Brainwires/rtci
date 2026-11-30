@@ -77,6 +77,11 @@ pub enum RTCLocalCandidatesNeededReason {
     /// webrtc-pc 4.4.1.4, RFC 9429 section 5.11): a new ICE agent, whose DTLS association
     /// runs on a new 3-tuple (RFC 8842 section 5.1).
     TransportReplaced,
+    /// The connection's first local offer was rolled back before any answer: the gathering it
+    /// began was discarded (RFC 9429 section 5.7: "Any resources or candidates that were
+    /// allocated by the abandoned local description are discarded"), and the next local
+    /// description gathers anew. No address is refused.
+    RolledBack,
     /// An ICE restart dropped the candidates because
     /// `SettingEngineBuilder::with_discard_local_candidates_during_ice_restart(true)`; no
     /// address is refused.
@@ -87,7 +92,7 @@ impl RTCLocalCandidatesNeededReason {
     /// Whether the candidates must be on transport addresses the transport did not use
     /// before: every reason but [`Self::DiscardedBySetting`].
     pub fn needs_new_addresses(self) -> bool {
-        self != Self::DiscardedBySetting
+        !matches!(self, Self::DiscardedBySetting | Self::RolledBack)
     }
 }
 

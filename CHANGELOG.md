@@ -68,6 +68,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A rolled-back local offer releases what it allocated; a rolled-back first offer
+  discards its gathering** (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7: "Any
+  resources or candidates that were allocated by the abandoned local description are
+  discarded"; audit row RFC9429-5.7-7). TURN allocations made for a rolled-back ICE restart
+  offer (a rotation's new allocation, a link that allocated for the abandoned generation)
+  are released with a Refresh of LIFETIME 0 instead of being kept for a later restart, and
+  the restored generation takes back the server list it had. While a local restart offer is
+  unanswered, the allocations it would replace are kept (retiring) and released only once the
+  answer commits the restart; a restart for a new DTLS association no longer deletes the old
+  allocations when its offer is applied (make before break from the new sockets). A rolled-
+  back FIRST local offer discards everything gathered for it (host candidates, STUN probes,
+  TURN allocations, ICE-TCP listeners); the next local description gathers anew and fires
+  `OnLocalCandidatesNeeded` with the new reason `RTCLocalCandidatesNeededReason::RolledBack`
+  (no address refused: the same sockets may be given again; `rtci-stream-driver`'s
+  `PeerDriver` does so). The connection's `iceGatheringState` is not changed by the rollback
+  (W3C: only the ICE agent's gathering sets it). `turn_credential_rotation_rtc2rtc.rs`'s
+  rolled-back rotation test expected the abandoned offer's allocation to be kept; it now
+  expects it released.
+
 - **Freed candidates' pairs are removed and announced** (`conf/truth-3-rtp-sdp-jsep`). The pairs of
   an ICE-TCP connection or a TURN link the engine closes after ICE completes used to stay on the
   list; they now leave it, each with `OnIceCandidatePairRemove` (webrtc-extensions 7).
@@ -571,12 +590,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A rolled-back ICE restart offer no longer announces what its STUN requests find**
-  (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7; audit row RFC9429-5.7-7, still
-  partial). The engine's server-reflexive probes taken for the abandoned generation kept
+  (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7; audit row RFC9429-5.7-7). The engine's server-reflexive probes taken for the abandoned generation kept
   running; a late answer was announced as a candidate of the restored session. The rollback
   now brings each probe back to what it was for the restored generation and ends the rest
-  with their transactions and connections. TURN allocations made by a rolled-back offer are
-  not yet released (the row says what remains).
+  with their transactions and connections (the TURN side: Behaviour changes).
 - **AV1 rid restrictions take the AV1 meanings** (AV1 RTP specification section 7.2.2;
   audit row AV1RTP-7.2.2-1). The engine converted a rid's `max-pps` into a frame rate with
   one frame's size per RTP timestamp, which lets a layered AV1 stream decode more samples
@@ -818,8 +835,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (the webrtc-pc dictionary has no read-only member besides `rid`; the engine's
   `ssrc` / `rtx` / `fec` are its own API); RFC9429-5.2.2-12 and -5.2.2-19 keep `tested` with
   tests as wide as the clauses (every candidate of each section's transport; the whole
-  format order of the last answer, new formats after); RFC9429-5.7-7 `tested` -> `partial`
-  (the engine's TURN gathering of a rolled-back offer is not discarded yet).
+  format order of the last answer, new formats after); RFC9429-5.7-7 re-judged from the
+  texts and closed with the fixes above (rollback of a local offer discards its STUN and
+  TURN gathering).
 
 - **Audit: undecided rows of the RTP / SDP / mDNS area decided** (`conf/truth-3-rtp-sdp-jsep`):
   RFC9429-5.2.2-7 (relay-first default tested), MDNSICE-3.1.2.4-4 (a CI test of the local

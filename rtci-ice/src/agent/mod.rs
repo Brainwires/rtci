@@ -2234,6 +2234,18 @@ impl Agent {
         self.request_connectivity_check();
     }
 
+    /// RFC 9429 Section 5.7: the local description that began this agent's gathering was
+    /// rolled back before any answer ("Any resources or candidates that were allocated by the
+    /// abandoned local description are discarded"). Its local candidates go, with the pairs
+    /// and what the checks taught; the credentials stay; local gathering starts again with
+    /// the candidates added next.
+    pub fn discard_gathering(&mut self) {
+        self.delete_all_candidates(false);
+        self.local_gathering_complete = false;
+        self.remote_end_of_candidates = false;
+        self.request_connectivity_check();
+    }
+
     /// Local gathering is complete for this generation (RFC 8838 Section 13): no local
     /// candidate is accepted after it. An ICE restart starts a new generation.
     pub fn set_local_gathering_complete(&mut self) {

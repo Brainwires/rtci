@@ -943,6 +943,11 @@ impl RTCPeerConnection {
         abandoned: &str,
         restored: &str,
     ) {
+        // The servers the restored generation took, not the abandoned one's.
+        self.streams
+            .srflx
+            .servers
+            .revert(transport, abandoned, restored);
         let mut ended = vec![];
         for p in self
             .streams
@@ -968,6 +973,29 @@ impl RTCPeerConnection {
             p.discovery = None;
             ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
         }
+        for id in ended {
+            self.streams.table.close(id);
+        }
+    }
+
+    /// Ends every probe of `on`, with its transactions and connections, and forgets what it
+    /// announced and the servers its generation took: the gathering of a rolled-back first
+    /// local offer is discarded (RFC 9429 section 5.7).
+    pub(crate) fn end_srflx_of(&mut self, on: TransportId) {
+        let mut ended = vec![];
+        for p in self
+            .streams
+            .srflx
+            .probes
+            .iter_mut()
+            .filter(|p| p.transport == on)
+        {
+            ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
+            ended.extend(p.kept.take().map(|(id, _)| id));
+        }
+        self.streams.srflx.probes.retain(|p| p.transport != on);
+        self.streams.srflx.announced.retain(|(t, _, _, _)| *t != on);
+        self.streams.srflx.servers.forget(on);
         for id in ended {
             self.streams.table.close(id);
         }

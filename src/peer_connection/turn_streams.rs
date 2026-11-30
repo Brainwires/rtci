@@ -239,9 +239,47 @@ pub(crate) struct TurnLink {
     /// agent no longer uses that path (RFC 8445 section 9: "during the restart, data can
     /// continue to be sent using existing data sessions"; section 5.1.1.4), then released.
     retiring: bool,
+    /// The ICE generation (local ufrag) whose start retired the link: a rollback of that
+    /// generation's local offer brings the link back (RFC 9429 section 5.7).
+    retired_for: Option<String>,
+    /// The ICE generation a link was made for when it replaced a link kept retiring (a new
+    /// DTLS association): a rollback of that generation's local offer drops it.
+    created_for: Option<String>,
 }
 
 impl TurnLink {
+    /// A link not started yet, to `url` over `carrier` for `transport`.
+    fn pending(transport: TransportId, url: Url, carrier: Carrier, relay_tcp: bool) -> Self {
+        TurnLink {
+            transport,
+            url,
+            carrier,
+            dtls_attempts: vec![],
+            dtls: None,
+            udp_attempts: vec![],
+            relay_tcp,
+            data: vec![],
+            permitted: HashSet::new(),
+            state: LinkState::Pending,
+            race: None,
+            attempts: vec![],
+            client: None,
+            server: None,
+            link_local: None,
+            relay: None,
+            announced_ufrag: None,
+            query: None,
+            discovery: None,
+            held: HashMap::new(),
+            generation: None,
+            redirects: 0,
+            redirect_guard: stun::alternate::RedirectGuard::new(),
+            retiring: false,
+            retired_for: None,
+            created_for: None,
+        }
+    }
+
     fn settled(&self) -> bool {
         matches!(self.state, LinkState::Failed | LinkState::Released) || self.relay.is_some()
     }
@@ -490,32 +528,12 @@ impl EngineTurn {
                 &[false]
             };
             for &relay_tcp in kinds {
-                self.links.push(TurnLink {
+                self.links.push(TurnLink::pending(
                     transport,
-                    url: url.clone(),
+                    url.clone(),
                     carrier,
-                    dtls_attempts: vec![],
-                    dtls: None,
-                    udp_attempts: vec![],
                     relay_tcp,
-                    data: vec![],
-                    permitted: HashSet::new(),
-                    state: LinkState::Pending,
-                    race: None,
-                    attempts: vec![],
-                    client: None,
-                    server: None,
-                    link_local: None,
-                    relay: None,
-                    announced_ufrag: None,
-                    query: None,
-                    discovery: None,
-                    held: HashMap::new(),
-                    generation: None,
-                    redirects: 0,
-                    redirect_guard: stun::alternate::RedirectGuard::new(),
-                    retiring: false,
-                });
+                ));
             }
         }
         dropped
@@ -732,12 +750,16 @@ impl RTCPeerConnection {
             dropped.extend(self.streams.turn.make_links(transport, &ufrag));
         }
         // A dropped link whose relayed candidate carries the data stays until the restart has
-        // its own path (RFC 8445 section 9); the others close.
+        // its own path (RFC 8445 section 9); so does every dropped link while the local offer
+        // that restarted ICE is not answered: a rollback of the offer brings its session back,
+        // allocations included (RFC 9429 section 5.7, `revert_turn_generation`). The others
+        // close.
         let mut closed = vec![];
         for mut link in dropped {
-            if self.turn_relay_carries_data(&link) {
+            let uncommitted = self.restart_uncommitted(link.transport);
+            if self.turn_relay_carries_data(&link) || (uncommitted && link.client.is_some()) {
                 debug!(
-                    "{}: kept while its relayed candidate carries the data",
+                    "{}: kept while its relayed candidate carries the data or the restart is not answered",
                     link.url
                 );
                 // Its relayed candidate is the previous path's only: a restart that keeps the
@@ -748,6 +770,13 @@ impl RTCPeerConnection {
                     self.withdraw_relay_candidate(link.transport, relay, link.relay_tcp);
                 }
                 link.retiring = true;
+                link.retired_for = Some(
+                    self.ice_transport_of(link.transport)
+                        .agent
+                        .get_local_credentials()
+                        .ufrag
+                        .clone(),
+                );
                 self.streams.turn.links.push(link);
             } else {
                 closed.push(link);
@@ -1759,6 +1788,42 @@ impl RTCPeerConnection {
     /// candidate of a new allocation.
     pub(crate) fn reallocate_turn_links_of_active_transport(&mut self, now: Instant) {
         let transport = self.pipeline_context.transports.active_id();
+        // A local offer not answered yet may be rolled back, and "Any resources or candidates
+        // that were allocated by the abandoned local description are discarded" (RFC 9429
+        // section 5.7) while the session before it goes on: its allocations are kept,
+        // retiring, and new links allocate for the new generation (make before break, from
+        // the new bases the new association needs). The answer commits the restart and the
+        // retiring links are released once the data has left them
+        // (`release_retired_turn_links`); a rollback drops the new links and brings the old
+        // ones back (`revert_turn_generation`).
+        if self.restart_uncommitted(transport) {
+            let ufrag = self
+                .ice_transport_of(transport)
+                .agent
+                .get_local_credentials()
+                .ufrag
+                .clone();
+            let mut fresh = vec![];
+            for l in self
+                .streams
+                .turn
+                .links
+                .iter_mut()
+                .filter(|l| l.transport == transport && l.relay.is_some() && !l.retiring)
+            {
+                debug!(
+                    "{}: a new DTLS association: kept retiring, allocating anew",
+                    l.url
+                );
+                l.retiring = true;
+                l.retired_for = Some(ufrag.clone());
+                let mut link = TurnLink::pending(transport, l.url.clone(), l.carrier, l.relay_tcp);
+                link.created_for = Some(ufrag.clone());
+                fresh.push(link);
+            }
+            self.streams.turn.links.extend(fresh);
+            return;
+        }
         let mut ended = vec![];
         let out = &mut self.pipeline_context.write_outs;
         let releases = &mut self.streams.turn.releases;
@@ -1820,6 +1885,26 @@ impl RTCPeerConnection {
         for id in ended {
             self.streams.table.close(id);
         }
+    }
+
+    /// Releases every link of `on` (a Refresh of LIFETIME 0 over UDP, RFC 8656 section 7;
+    /// the connection's end otherwise) and forgets the servers its generation took: the
+    /// gathering of a rolled-back first local offer is discarded (RFC 9429 section 5.7), and
+    /// the next local description makes its links anew.
+    pub(crate) fn release_turn_links_of(&mut self, on: TransportId) {
+        let mut gone = vec![];
+        let mut i = 0;
+        while i < self.streams.turn.links.len() {
+            if self.streams.turn.links[i].transport == on {
+                gone.push(self.streams.turn.links.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        self.close_turn_links(gone);
+        self.streams.turn.made_for.remove(&on);
+        self.streams.turn.udp_bases.retain(|(t, _)| *t != on);
+        self.streams.turn.servers.forget(on);
     }
 
     /// Drops the links of transports a description removed, and their connections.
@@ -2002,6 +2087,92 @@ impl RTCPeerConnection {
     /// Whether the relayed candidate of `link` is the local end of the path the agent of its
     /// transport sends data on, or still takes data on (the path an ICE restart replaced, for
     /// `RETIRED_MEDIA_PATH_GRACE` after the restart selected its pair).
+    /// Whether `transport` has an ICE restart a local offer applied and no answer has
+    /// committed yet: a rollback of the offer would take it back (RFC 9429 section 5.7).
+    fn restart_uncommitted(&self, transport: TransportId) -> bool {
+        self.ice_transport_of(transport)
+            .gathering_before_local_restart
+            .is_some()
+    }
+
+    /// RFC 9429 section 5.7: "Any resources or candidates that were allocated by the abandoned
+    /// local description are discarded". The local offer that began generation `abandoned` of
+    /// `transport` was rolled back and `restored` is its generation again. Its servers are the
+    /// ones `restored` took; the links that generation retired gather again for it as before;
+    /// the allocations made for the abandoned generation are released (a Refresh of LIFETIME
+    /// 0 over UDP, RFC 8656 section 7; the connection's end over TCP / TLS; close_notify over
+    /// DTLS): the links made for it, the links of a server the restored list does not take,
+    /// and a link that allocated again for it (one released once ICE had completed). Their
+    /// relayed candidates are not announced for the restored generation.
+    pub(crate) fn revert_turn_generation(
+        &mut self,
+        transport: TransportId,
+        abandoned: &str,
+        restored: &str,
+    ) {
+        self.streams
+            .turn
+            .servers
+            .revert(transport, abandoned, restored);
+        let servers: Vec<Url> = self
+            .streams
+            .turn
+            .servers
+            .taken_by(transport)
+            .map(<[Url]>::to_vec)
+            .unwrap_or_default();
+        let mut dropped = vec![];
+        let mut again = vec![];
+        let mut i = 0;
+        while i < self.streams.turn.links.len() {
+            let l = &mut self.streams.turn.links[i];
+            if l.transport != transport {
+                i += 1;
+                continue;
+            }
+            if l.retiring {
+                if l.retired_for.as_deref() == Some(abandoned) {
+                    l.retiring = false;
+                    l.retired_for = None;
+                }
+                i += 1;
+                continue;
+            }
+            let made_for_abandoned = l.created_for.as_deref() == Some(abandoned);
+            let listed = servers.iter().any(|u| same_url(u, &l.url));
+            if made_for_abandoned || !listed {
+                dropped.push(self.streams.turn.links.remove(i));
+                continue;
+            }
+            if l.generation.as_deref() == Some(abandoned) {
+                again.push(i);
+            } else if l.announced_ufrag.as_deref() == Some(abandoned) {
+                // Announced again for the abandoned generation: the restored session holds
+                // the candidate already (`Agent::revert_restart`).
+                l.announced_ufrag = Some(restored.to_owned());
+            }
+            i += 1;
+        }
+        if !dropped.is_empty() {
+            debug!(
+                "{} TURN link(s) of a rolled-back ICE generation released",
+                dropped.len()
+            );
+        }
+        self.close_turn_links(dropped);
+        for i in again {
+            debug!(
+                "{}: allocated for a rolled-back ICE generation: released",
+                self.streams.turn.links[i].url
+            );
+            self.release_turn_link_in_place(i);
+            let l = &mut self.streams.turn.links[i];
+            // Released as it was for the restored generation; a later one allocates again.
+            l.announced_ufrag = Some(restored.to_owned());
+            l.generation = Some(restored.to_owned());
+        }
+    }
+
     fn turn_relay_carries_data(&self, link: &TurnLink) -> bool {
         let Some(relay) = link.relay else {
             return false;
@@ -2050,6 +2221,7 @@ impl RTCPeerConnection {
                 && link.client.is_some()
                 && link.state != LinkState::Failed
                 && !self.turn_relay_carries_data(link)
+                && !self.restart_uncommitted(link.transport)
             {
                 debug!(
                     "{}: the data left its relayed candidate: released",

@@ -1691,6 +1691,13 @@ impl RTCPeerConnection {
             for id in self.pipeline_context.transports.ids() {
                 self.with_transport(id, |pc| pc.revert_local_ice_restart(now));
             }
+            // The first local offer: no exchange completed, so everything the transports
+            // gathered was for it (RFC 9429 section 5.7).
+            if self.current_local_description.is_none() {
+                for id in self.pipeline_context.transports.ids() {
+                    self.with_transport(id, |pc| pc.discard_rolled_back_first_gathering());
+                }
+            }
         }
 
         // A remote offer applied in the stable state: what the last completed exchange
@@ -4281,7 +4288,6 @@ impl RTCPeerConnection {
             self.candidates_needed_reason(new_association, keep_local_candidates);
         if new_association {
             self.forget_srflx_of_refused_bases();
-            self.reallocate_turn_links_of_active_transport(now);
         }
         if self
             .ice_transport()
@@ -4291,9 +4297,16 @@ impl RTCPeerConnection {
             let announced = self.announced_gathering();
             self.ice_transport_mut().gathering_before_local_restart = Some(announced);
         }
-        self.ice_transport_mut()
+        let applied = self
+            .ice_transport_mut()
             .agent
-            .apply_restart_revertible(now, keep_local_candidates)
+            .apply_restart_revertible(now, keep_local_candidates);
+        // After the restart, so that the links the new generation needs are made for it; the
+        // restart is not answered yet, so the old allocations are kept (RFC 9429 section 5.7).
+        if new_association {
+            self.reallocate_turn_links_of_active_transport(now);
+        }
+        applied
     }
 
     /// The answer to the local offer arrived: its ICE restart is kept.
@@ -4389,9 +4402,36 @@ impl RTCPeerConnection {
             .clone();
         let transport = self.pipeline_context.transports.active_id();
         self.revert_srflx_generation(transport, &abandoned, &restored);
+        // And what its TURN gathering allocated.
+        self.revert_turn_generation(transport, &abandoned, &restored);
         if let Some(gathering) = gathering {
             self.restore_announced_gathering(gathering);
         }
+    }
+
+    /// RFC 9429 section 5.7: the connection's first local offer was rolled back. "Any
+    /// resources or candidates that were allocated by the abandoned local description are
+    /// discarded": the active transport's local candidates (the application's and the
+    /// engine's), its STUN probes, TURN allocations and ICE-TCP listeners. W3C webrtc-pc's
+    /// rollback sets the transceivers' transports back to the last stable ones (none before a
+    /// first exchange), and the next local offer gets "a newly created RTCDtlsTransport
+    /// object with a new underlying RTCIceTransport", which gathers anew: the transport's
+    /// gatherer is "new" again and the next local description begins its gathering, with
+    /// `OnLocalCandidatesNeeded` (`RolledBack`) first. The connection's `iceGatheringState`
+    /// is left as it is: the rollback steps do not set it, the ICE agent's next gathering
+    /// does (W3C 5.6).
+    pub(super) fn discard_rolled_back_first_gathering(&mut self) {
+        let on = self.pipeline_context.transports.active_id();
+        self.ice_transport_mut().agent.discard_gathering();
+        self.end_srflx_of(on);
+        self.release_turn_links_of(on);
+        self.release_transport_streams(on);
+        self.ice_transport_mut().ice_gathering_state = RTCIceGatheringState::New;
+        self.ice_transport_mut().candidates_needed =
+            Some(crate::peer_connection::event::RTCLocalCandidatesNeededReason::RolledBack);
+        let announced = self.active_announced_mut();
+        announced.gathering_ufrag = None;
+        announced.announced_candidates.clear();
     }
 
     /// Applies a staged ICE restart, restarting the agent's timers at `now`.
