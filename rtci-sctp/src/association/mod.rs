@@ -5056,8 +5056,15 @@ impl Association {
         let reneged: Vec<u32> = if self.acknowledging_by_shutdown {
             vec![]
         } else {
-            self.inflight_queue
-                .gap_acknowledged_outside(d.cumulative_tsn_ack, &coverage)
+            // MUTATION: every gap-acknowledged TSN checked.
+            let all = self.inflight_queue.gap_acknowledged();
+            self.gap_block_work += all.len();
+            all.into_iter()
+                .filter(|tsn| {
+                    sna32gt(*tsn, d.cumulative_tsn_ack)
+                        && !gap_covers(&coverage, tsn.wrapping_sub(d.cumulative_tsn_ack))
+                })
+                .collect()
         };
         self.gap_block_work += reneged.len() + coverage.len() + 1;
         for tsn in &reneged {
