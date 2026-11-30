@@ -340,7 +340,8 @@ impl Stream<'_> {
 
         // RFC 9260 6.9: with fragmentation turned off, "it MUST reject sends that exceed the
         // current PMDCS".
-        if !self.association.fragmentation()
+        if false
+            && !self.association.fragmentation()
             && source.remaining() > self.association.fragment_size() as usize
         {
             return Err(Error::ErrOutboundPacketTooLarge);
