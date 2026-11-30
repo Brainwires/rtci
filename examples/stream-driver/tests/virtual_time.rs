@@ -479,3 +479,42 @@ fn aaaa_and_a_are_asked_together_aaaa_first_and_answered_apart() {
         ]
     );
 }
+
+/// RFC 8834 section 4.7 (symmetric RTP and RTCP, RFC 4961): an endpoint sends from the transport
+/// address it receives on. The driver sends each datagram the engine writes from the socket of
+/// the datagram's local address: with host candidates on two addresses, each of a's sockets
+/// sends (its connectivity checks at least) from its own address and port, and b's datagrams
+/// to a arrive at addresses a sends from.
+#[test]
+fn the_driver_sends_each_datagram_from_the_socket_of_its_local_address() -> Result<()> {
+    const A2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+    let runtime = MockRuntime::new();
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let mut a = Peer::with_config(
+        shared.clone(),
+        SettingEngineBuilder::new(),
+        PeerDriverConfig::on(vec![A, A2]),
+    )?;
+    let mut b = Peer::new(shared, B)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    let log = runtime.net().log();
+    let sent_from: std::collections::HashSet<SocketAddr> = log
+        .iter()
+        .filter(|d| d.to.ip() == B && d.from.ip() != B)
+        .map(|d| d.from)
+        .collect();
+    for local in a.driver.local_addresses() {
+        assert!(
+            sent_from.contains(&local),
+            "{local} sent from itself: {sent_from:?}"
+        );
+    }
+    for d in log.iter().filter(|d| d.from.ip() == B && d.to.ip() != B) {
+        assert!(
+            sent_from.contains(&d.to),
+            "b sent to {} that a never sent from",
+            d.to
+        );
+    }
+    Ok(())
+}
