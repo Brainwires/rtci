@@ -128,6 +128,23 @@ pub(super) struct DescriptionSnapshot {
     ),
 }
 
+/// The embedder's address policy with W3C webrtc-pc 4.4.2's bad ports added for the agent's
+/// peer-reflexive learning: "The UA MUST prohibit connections to addresses on the [Fetch]
+/// block bad port list". A signalled candidate on such a port is never handed to the agent
+/// (`prohibited`); a check arriving from one would otherwise make it a peer-reflexive remote
+/// candidate the agent answers and checks (RFC 8445 section 7.3.1.3). It is not learned, so
+/// nothing is sent to it.
+fn without_bad_port_sources(policy: ice::IceAddressPolicy) -> ice::IceAddressPolicy {
+    ice::IceAddressPolicy::new(move |addr, _direction, purpose| {
+        if purpose == ice::AddressPurpose::PeerReflexiveSource
+            && super::prohibited::BAD_PORTS.contains(&addr.port())
+        {
+            return false;
+        }
+        policy.allows(addr, purpose)
+    })
+}
+
 /// The ICE agent configuration the connection's settings make, for each of its transports.
 pub(crate) fn ice_agent_config(
     configuration: &RTCConfiguration,
@@ -205,7 +222,7 @@ pub(crate) fn ice_agent_config(
             .candidates
             .allow_link_local_remote_candidates,
         remote_address_filter: setting_engine.candidates.remote_address_filter.clone(),
-        address_policy: setting_engine.candidates.address_policy.clone(),
+        address_policy: without_bad_port_sources(setting_engine.candidates.address_policy.clone()),
         tie_breaker: setting_engine.ice.tie_breaker,
         new_tie_breaker_on_restart: setting_engine.ice.new_tie_breaker_on_restart,
         nomination_acceptance: setting_engine.ice.nomination_acceptance,
