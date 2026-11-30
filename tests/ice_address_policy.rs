@@ -659,6 +659,33 @@ fn a_denied_stun_server_address_is_not_contacted_after_resolution() -> Result<()
     Ok(())
 }
 
+/// W3C webrtc-pc 4.4.1.4: "never gather from administratively prohibited sources", and 4.4.2:
+/// "The UA MUST prohibit connections to addresses on the [Fetch] block bad port list". A STUN
+/// or TURN server on a bad port (5060, 6000) is sent nothing, with the default address policy;
+/// the same server on 3478 is asked.
+#[test]
+fn a_stun_or_turn_server_on_a_bad_port_is_not_contacted() -> Result<()> {
+    for (scheme, bad, good) in [
+        ("stun", "192.0.2.66:5060", "192.0.2.66:3478"),
+        ("turn", "192.0.2.67:6000", "192.0.2.67:3478"),
+    ] {
+        for (server, contacted) in [(bad, false), (good, true)] {
+            let mut g = Gatherer::new(
+                RTCIceServer {
+                    urls: vec![format!("{scheme}:{server}")],
+                    username: if scheme == "turn" { "user" } else { "" }.to_owned(),
+                    credential: if scheme == "turn" { "pass" } else { "" }.to_owned(),
+                },
+                IceAddressPolicy::allow_all(),
+            )?;
+            g.pc.add_local_candidate(host(a("10.0.0.1:4000")))?;
+            g.run_for(Duration::from_secs(5));
+            assert_eq!(g.touched(a(server)), contacted, "{scheme}:{server}");
+        }
+    }
+    Ok(())
+}
+
 /// A TURN server's addresses after its name resolves: the Allocate never goes to one the
 /// policy refuses, it goes to the other.
 #[test]
