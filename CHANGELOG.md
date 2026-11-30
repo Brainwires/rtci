@@ -109,6 +109,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Regular RTCP reports go about once a second by default: `T_rr_interval` is one second**
+  (`conf/perf-3-steady-state`; RFC 4585 section 3.4 (m), "an OPTIONAL minimal interval to be
+  used between Regular RTCP packets", which "does not affect transmission scheduling of Early
+  RTCP packets"; behaviour row `rtcp.t-rr-interval`). It was zero, RFC 4585 section 4.2's value
+  when `trr-int` is not signalled, and regular reports took the whole RTCP bandwidth: a dozen a
+  second each way beside 1 Mbit/s of media, 4.20 % of the media against 1.45 % with one
+  second (`tests/rtcp_rate_trace_rtc2rtc.rs`). libwebrtc spaces a video stream's reports by
+  the same second (`media/base/media_config.h`, `rtcp_report_interval_ms`). NACK, PLI and
+  congestion control feedback leave as before, early or at the next timer expiry
+  (`t_rr_interval_holds_no_feedback`); report blocks reach the sender about once a second, so
+  RTT samples, receiver-report loss and the RTP circuit breaker's report counts come about a
+  second apart instead of every few tens of milliseconds. `StrictRfc` keeps zero, and
+  `DefaultInterceptorOptions::rtcp_t_rr_interval` (or a negotiated `trr-int`) sets any other
+  value; `configure_rtcp_reports` installs the same one second. The `Performance` profile
+  had this value already; it no longer differs here. The capacity instrument's default cells
+  move with it (ledger row: to be measured before it is accepted).
+  Performance: rtcp-trr-default
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and

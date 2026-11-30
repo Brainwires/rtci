@@ -15,7 +15,7 @@ use rtcp::source_description::{
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
 use rtcp_session_common::*;
 use sansio::Protocol;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn pli(media_ssrc: u32) -> Vec<Box<dyn rtcp::Packet>> {
     vec![Box::new(PictureLossIndication {
@@ -253,6 +253,107 @@ fn a_second_feedback_waits_for_the_regular_packet_and_is_merged() {
     assert!(sent[0].is_compound());
     assert_eq!(1, sent[0].get::<TransportLayerNack>().len());
     assert!(sent[0].reported().is_empty());
+}
+
+/// Runs the chain's timers up to `until` on a clock that never goes back, as a driver does:
+/// a timer that `poll_timeout` gives in the past is handled at the present instant.
+fn run_monotonic(chain: &mut impl Interceptor, clock: &mut Instant, until: Instant) -> Vec<Sent> {
+    let mut sent = written(chain);
+    for _ in 0..100_000 {
+        match chain.poll_timeout() {
+            Some(at) if at <= until => {
+                *clock = at.max(*clock);
+                chain.handle_timeout(*clock).unwrap();
+                sent.extend(written(chain));
+            }
+            _ => break,
+        }
+    }
+    *clock = until.max(*clock);
+    chain.handle_timeout(*clock).unwrap();
+    sent.extend(written(chain));
+    sent
+}
+
+/// How long each of a series of NACKs and PLIs, written 137 ms apart for 6 s into a
+/// point-to-point session of 1 Mbit/s with `T_rr_interval` `t_rr`, waited before a datagram
+/// carried it; and how many regular (full compound, no feedback) packets went meanwhile.
+fn feedback_delays(t_rr: Duration) -> (Vec<f64>, usize) {
+    let mut chain = chain(
+        builder()
+            .with_t_rr_interval(t_rr)
+            .with_bandwidth(RtcpBandwidth {
+                session: Some(1_000_000),
+                ..Default::default()
+            }),
+    );
+    let base = Instant::now();
+    let mut clock = base;
+    chain.bind_remote_stream(&video(200));
+    control(&mut chain, base, RtcpSessionControl::Start);
+    let mut sent = run_monotonic(&mut chain, &mut clock, base + secs(0.3));
+    let mut written_at = vec![];
+    for k in 0..44u16 {
+        let at = base + secs(0.3 + 0.137 * f64::from(k));
+        sent.extend(run_monotonic(&mut chain, &mut clock, at));
+        let feedback = if k % 2 == 0 { nack(200, k) } else { pli(200) };
+        chain.handle_write(rtcp(at, feedback)).unwrap();
+        sent.extend(written(&mut chain));
+        written_at.push((k, at));
+    }
+    let end = written_at.last().unwrap().1 + secs(2.0);
+    sent.extend(run_monotonic(&mut chain, &mut clock, end));
+    let delays = written_at
+        .iter()
+        .map(|&(k, at)| {
+            let carrier = sent
+                .iter()
+                .filter(|datagram| datagram.at >= at)
+                .find(|datagram| {
+                    if k % 2 == 0 {
+                        nacked(std::slice::from_ref(*datagram), 200).contains(&k)
+                    } else {
+                        datagram.has::<PictureLossIndication>()
+                    }
+                })
+                .unwrap_or_else(|| panic!("feedback {k} was never sent"));
+            carrier.at.duration_since(at).as_secs_f64()
+        })
+        .collect();
+    let regular = sent
+        .iter()
+        .filter(|datagram| {
+            datagram.at > base + secs(0.3)
+                && !datagram.has::<TransportLayerNack>()
+                && !datagram.has::<PictureLossIndication>()
+        })
+        .count();
+    (delays, regular)
+}
+
+/// RFC 4585 3.4 (m): T_rr_interval "does not affect transmission scheduling of Early RTCP
+/// packets", and 3.5.3 case 2b sends stored feedback at `tn` even inside it. With the
+/// default one second (`RTCP_SESSION_DEFAULT_T_RR_INTERVAL`, the peer connection's since
+/// perf-3) NACKs and PLIs leave as soon as they do with zero, early or with the next timer
+/// expiry (here every few tens of milliseconds), while regular reports are held to about one a
+/// second. A session that held feedback until the next regular report would keep some of it
+/// half a second or more.
+#[test]
+fn t_rr_interval_holds_no_feedback() {
+    assert_eq!(
+        Duration::from_secs(1),
+        rtci_interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL
+    );
+    let (zero, zero_regular) = feedback_delays(Duration::ZERO);
+    let (default, default_regular) =
+        feedback_delays(rtci_interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL);
+    // The interval is in force: about one regular packet a second over the 8 s, against
+    // dozens a second with zero.
+    assert!((3..=10).contains(&default_regular), "{default_regular}");
+    assert!(zero_regular > 40, "{zero_regular}");
+    let longest = |delays: &[f64]| delays.iter().copied().fold(0.0, f64::max);
+    assert!(longest(&zero) < 0.2, "{zero:?}");
+    assert!(longest(&default) < 0.2, "{default:?}");
 }
 
 /// RFC 5506 4.2.2: a large feedback packet goes out compound even when reduced-size RTCP was

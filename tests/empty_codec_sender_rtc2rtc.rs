@@ -573,10 +573,9 @@ fn the_receiver_measures_a_round_trip_time_over_rtcp_xr() -> Result<()> {
         "the DLRR blocks gave round trip times: {rtt:?} {total} {measurements}; {seen:?}"
     );
     // `roundTripTime` exists only while the latest sender report came with a DLRR block
-    // (webrtc-stats). With the RTCP session's default timing (RFC 4585 section 4.2: no minimum
-    // interval between regular reports unless `trr-int` says so) the sender reports more
-    // often than the receiver sends reference times, so the latest report may have none: the
-    // measurements are then in the total.
+    // (webrtc-stats). The two ends report on their own timers (a regular report about once a
+    // second with the default `T_rr_interval`), so the latest sender report may carry no DLRR
+    // block: the measurements are then in the total.
     let mean = total / measurements as f64;
     assert!(
         (0.0..1.0).contains(&mean),

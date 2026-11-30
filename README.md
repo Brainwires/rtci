@@ -59,7 +59,7 @@ WebRTC uses); every row names the code and the test that proves it. From
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
 | MUST | 5112 | 5112 (100.0 %) | 5072 (99.2 %) |
-| SHOULD | 984 | 984 (100.0 %) | 971 (98.7 %) |
+| SHOULD | 985 | 984 (99.9 %) | 971 (98.6 %) |
 | MAY | 605 | 510 (84.3 %) | 507 (83.8 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
@@ -613,8 +613,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `StrictRfc`: the RFC form even where the default is the interoperable one or a standing departure; for conformance
   testing, it **does not interoperate with browsers**.
 - `Performance`: the defaults, with each behaviour where an RFC permits a cheaper form that does the same thing set to
-  it (RTCP `T_rr_interval` 1 s, congestion control feedback and reports inside RFC 3550's 5%), each value with its
-  measured saving and cost. It never turns a capability off or leaves what the RFCs permit.
+  it (congestion control feedback and reports inside RFC 3550's 5%; RTCP `T_rr_interval` 1 s is the default's own
+  value), each value with its measured saving and cost. It never turns a capability off or leaves what the RFCs permit.
 
 **Known limit of the default profile: bundle-only sections and browsers.** An initial offer's bundle-only m= sections
 are written in the RFC 9143 / RFC 9429 form (RFC 9143 7.1.3 and 9.3.1.1, RFC 9429 5.2.1: no `a=rtcp-mux`, no ICE

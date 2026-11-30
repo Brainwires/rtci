@@ -24,10 +24,12 @@ audit is `docs/conformance/audit/rfc8083.md`; the code is
   behaviour profile, row `cb.enabled`, since libwebrtc has none),
   `circuit_breaker_automatic_restart` (`false`: every restart is the application's),
   `circuit_breaker_packet_size` (`cb.packet-size`).
-- `T_rr_interval` is 0 by default (RFC 4585 section 4.2), so beside video the peer reports every
-  few tens of milliseconds, and the breaker's counts of reports (five without a new packet for
-  the media timeout) pass in a quarter of a second or less. The `Performance` profile's 1 s
-  interval makes them a matter of seconds.
+- `T_rr_interval` is 1 s by default (RFC 4585 section 3.4; behaviour row `rtcp.t-rr-interval`,
+  0 before perf-3), so the peer's regular reports come about once a second and the breaker's
+  counts of reports (five without a new packet for the media timeout) are a matter of seconds.
+  With 0 (RFC 4585 section 4.2's value when `trr-int` is not signalled, the `StrictRfc`
+  profile's) the peer reports every few tens of milliseconds beside video and those counts
+  pass in a quarter of a second or less.
 
 ## Known limits
 

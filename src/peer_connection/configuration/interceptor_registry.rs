@@ -426,8 +426,15 @@ pub struct DefaultInterceptorOptions {
     /// offer has whatever this says (RFC 6904 section 4.1).
     pub audio_level_encryption: RTCRtpHeaderExtensionEncryption,
     /// `T_rr_interval` of the RTCP session (RFC 4585 section 3.4): the least time between two
-    /// regular reports. Zero by default, RFC 4585 section 4.2's value when `trr-int` is not
-    /// negotiated; a negotiated `trr-int` replaces it. See
+    /// regular reports. One second by default: RFC 4585 section 3.4 makes it "an OPTIONAL
+    /// minimal interval to be used between Regular RTCP packets" that "does not affect
+    /// transmission scheduling of Early RTCP packets", so feedback (NACK, PLI, congestion
+    /// control feedback) leaves as it would with zero; libwebrtc spaces a video stream's
+    /// reports by the same second (`media/base/media_config.h`, `rtcp_report_interval_ms`).
+    /// Zero, the `StrictRfc` profile's value, is RFC 4585 section 4.2's when `trr-int` is not
+    /// signalled ("a default value of 0 is assumed"): regular reports then use the whole RTCP
+    /// bandwidth, a dozen a second beside 1 Mbit/s of media. A negotiated `trr-int` replaces
+    /// either. See
     /// [`RtcpSessionBuilder::with_t_rr_interval`](interceptor::RtcpSessionBuilder::with_t_rr_interval).
     pub rtcp_t_rr_interval: Duration,
     /// Whether congestion control feedback leaves as soon as it is built (`true`, the default)
@@ -781,7 +788,7 @@ impl DefaultInterceptorOptions {
             recovery_probing: false,
             rapid_synchronisation: true,
             audio_level_encryption: RTCRtpHeaderExtensionEncryption::BestEffort,
-            rtcp_t_rr_interval: Duration::ZERO,
+            rtcp_t_rr_interval: interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL,
             rtcp_immediate_congestion_feedback: true,
             rtcp_report_from_every_ssrc: false,
             rtcp_report_aggregation_limit: None,
@@ -1657,10 +1664,7 @@ fn configure_nack_with(
 /// - [RFC 4585 Section 3](https://datatracker.ietf.org/doc/html/rfc4585#section-3) - RTP/AVPF timing
 /// - [RFC 8108](https://datatracker.ietf.org/doc/html/rfc8108) - several SSRCs in one session
 pub fn configure_rtcp_reports(registry: Registry) -> Registry {
-    configure_rtcp_reports_with(
-        registry,
-        RtcpSessionBuilder::new().with_t_rr_interval(Duration::ZERO),
-    )
+    configure_rtcp_reports_with(registry, RtcpSessionBuilder::new())
 }
 
 /// [`configure_rtcp_reports`] for a peer connection whose registry brings no RTCP session:
@@ -1698,20 +1702,24 @@ impl interceptor::RtcpRandom for ProviderRtcpRandom {
 /// [`configure_rtcp_reports`] with the RTCP session built from `session`, for the settings a
 /// session description does not carry.
 ///
-/// The one [`configure_rtcp_reports`] itself sets is `T_rr_interval`, the minimum interval
-/// between regular RTCP packets under RTP/AVPF: zero, as RFC 4585 section 4.2 has it when
-/// `trr-int` is not signalled ("If trr-int is not specified, a default of 0 is assumed"), so
-/// regular reports are spaced by the RTCP bandwidth alone (RFC 3550 section 6.2: 5% of the
-/// session bandwidth). Browsers space them about a second apart whatever the bandwidth; that
-/// is `RtcpSessionBuilder::new()` as it comes
-/// ([`RTCP_SESSION_DEFAULT_T_RR_INTERVAL`](interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL)):
+/// [`configure_rtcp_reports`] installs `RtcpSessionBuilder::new()` as it comes: `T_rr_interval`,
+/// the minimum interval between regular RTCP packets under RTP/AVPF, is one second
+/// ([`RTCP_SESSION_DEFAULT_T_RR_INTERVAL`](interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL);
+/// RFC 4585 section 3.4, "an OPTIONAL minimal interval", which holds no feedback). Zero is RFC
+/// 4585 section 4.2's value when `trr-int` is not signalled ("If "trr-int" is not specified, a
+/// default value of 0 is assumed"): regular reports are then spaced by the RTCP bandwidth
+/// alone (RFC 3550 section 6.2: 5% of the session bandwidth):
 ///
 /// ```
 /// use rtci::interceptor::{Registry, RtcpSessionBuilder};
 /// use rtci::peer_connection::configuration::interceptor_registry::configure_rtcp_reports_with;
+/// use std::time::Duration;
 ///
-/// // Regular reports at most once a second, as browsers send them.
-/// let registry = configure_rtcp_reports_with(Registry::new(), RtcpSessionBuilder::new());
+/// // Regular reports as often as the RTCP bandwidth allows (the `StrictRfc` profile's value).
+/// let registry = configure_rtcp_reports_with(
+///     Registry::new(),
+///     RtcpSessionBuilder::new().with_t_rr_interval(Duration::ZERO),
+/// );
 /// ```
 ///
 /// A `trr-int` this endpoint announces in its description replaces either value when the

@@ -9,7 +9,11 @@
 //! shares are SRTCP bytes over SRTP bytes on the wire (IP and UDP not counted), both ways.
 //!
 //! `trace_rtcp_of_a_call` (ignored; run with `-- --ignored --nocapture`) prints the table
-//! below. Measured in the container (`rust:1.92`), 30 s of media each, 20 ms each way:
+//! below, and since perf-3 a third row per scenario, `rfc trr0` (`T_rr_interval` zero). Measured
+//! in the container (`rust:1.92`), 30 s of media each, 20 ms each way, before perf-3, when the
+//! default (`rfc`) had `T_rr_interval` zero: the `rfc` rows below are what `rfc trr0` measures
+//! now. Of the `performance` rows, `T_rr_interval` one second is the default's value since
+//! perf-3; the profile's other values are those of section 1a of `docs/behaviour-profiles.md`:
 //!
 //! ```text
 //! scenario                          profile     |  s reg   s SR |  r reg   r cc cc gap   blk/s blk gap |  kbit/s  rtcp%  nack
@@ -41,8 +45,8 @@
 //! 11). With it the "24 kbit/s audio, rsize" call carries 64.5 kbit/s on the wire, and its RTCP
 //! is 7.46% of the media under `Rfc` and 3.57% under `Performance` (hosted run 45240105038).
 //!
-//! The other tests pin what the `Performance` profile saves and that `Rfc` is unchanged, on
-//! shorter runs.
+//! The other tests pin what the default's one second `T_rr_interval` and the `Performance`
+//! profile save, on shorter runs.
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
@@ -192,7 +196,13 @@ impl Peer {
     /// `seed`: the peer's random source; `start`: the instant the run starts at, which the
     /// peer's clock and NTP times are anchored to, so that two runs of one seed in one process
     /// (or on two machines) are the same run.
-    fn new(addr: &str, profile: BehaviourProfile, seed: u64, start: Instant) -> Result<Self> {
+    fn new(
+        addr: &str,
+        profile: BehaviourProfile,
+        t_rr: Option<Duration>,
+        seed: u64,
+        start: Instant,
+    ) -> Result<Self> {
         let provider: Arc<dyn RTCCryptoProvider> = Arc::new(SeededProvider {
             inner: default_provider()?,
             rng: Mutex::new(Rng(seed)),
@@ -201,6 +211,9 @@ impl Peer {
         media_engine.register_default_codecs()?;
         let tap = Tap::default();
         let mut options = DefaultInterceptorOptions::for_profile(profile);
+        if let Some(t_rr) = t_rr {
+            options.rtcp_t_rr_interval = t_rr;
+        }
         options.rtcp_random = Some(provider.clone());
         options.wall_clock = Some(SystemInstant::at(start, Duration::from_secs(1_700_000_000)));
         let (registry, _handles) = register_default_interceptors_with_options(
@@ -490,21 +503,23 @@ struct Measured {
 }
 
 fn measure(sc: Scenario, profile: BehaviourProfile, drop_at: Option<u64>) -> Result<Measured> {
-    measure_seeded(sc, profile, drop_at, SEEDS)
+    measure_seeded(sc, profile, None, drop_at, SEEDS)
 }
 
-/// [`measure`] with the peers' random sources seeded with `seeds`.
+/// [`measure`] with `T_rr_interval` set to `t_rr` in both peers (the profile's value when
+/// `None`) and the peers' random sources seeded with `seeds`.
 fn measure_seeded(
     sc: Scenario,
     profile: BehaviourProfile,
+    t_rr: Option<Duration>,
     drop_at: Option<u64>,
     seeds: [u64; 2],
 ) -> Result<Measured> {
     let start = Instant::now();
     let mut world = World {
         peers: [
-            Peer::new("10.0.0.1:5000", profile, seeds[0], start)?,
-            Peer::new("10.0.0.2:5000", profile, seeds[1], start)?,
+            Peer::new("10.0.0.1:5000", profile, t_rr, seeds[0], start)?,
+            Peer::new("10.0.0.2:5000", profile, t_rr, seeds[1], start)?,
         ],
         now: start,
         delay: Duration::from_millis(20),
@@ -725,13 +740,18 @@ fn print_header() {
 }
 
 fn print_row(sc: &Scenario, profile: BehaviourProfile, m: &Measured) {
+    print_row_as(sc, profile.name(), m);
+}
+
+/// [`print_row`] with `label` in the profile column.
+fn print_row_as(sc: &Scenario, label: &str, m: &Measured) {
     let [s, r] = m.sides;
     let media_kbps = (s.media_octets + r.media_octets) * 8.0 / 1000.0;
     // Report blocks the sender receives come from the receiver (index 1).
     println!(
         "{:<44} {:<11} | {:>6.2} {:>6.2} | {:>6.2} {:>6.2} {:>6.0} {:>7.2} {:>7.0} | {:>7.1} {:>6.2} {:>6}",
         sc.name,
-        profile.name(),
+        label,
         s.regular,
         s.srs,
         r.regular,
@@ -744,7 +764,7 @@ fn print_row(sc: &Scenario, profile: BehaviourProfile, m: &Measured) {
         m.nack_ms.map_or("-".to_owned(), |ms| format!("{ms:.0}"))
     );
     // The share in full: seeded, every run on every platform prints the same value.
-    println!("RTCP-SHARE {} {}: {:?}", sc.name, profile.name(), m.share);
+    println!("RTCP-SHARE {} {}: {:?}", sc.name, label, m.share);
 }
 
 fn scenarios() -> Vec<Scenario> {
@@ -797,6 +817,14 @@ fn scenarios() -> Vec<Scenario> {
 fn trace_rtcp_of_a_call() -> Result<()> {
     print_header();
     for sc in scenarios() {
+        let measured = measure_seeded(
+            sc,
+            BehaviourProfile::Rfc,
+            Some(Duration::ZERO),
+            Some(15),
+            SEEDS,
+        )?;
+        print_row_as(&sc, "rfc trr0", &measured);
         for profile in [BehaviourProfile::Rfc, BehaviourProfile::Performance] {
             let measured = measure(sc, profile, Some(15))?;
             print_row(&sc, profile, &measured);
@@ -821,37 +849,51 @@ const AUDIO_24K: Scenario = Scenario {
     ..BASE
 };
 
-/// `rtcp.t-rr-interval`: the default (`Rfc`) sends the regular reports RFC 3550's 5% allows
-/// with `T_rr_interval` zero, a dozen a second from each side at 1 Mbit/s; `Performance`
-/// (`T_rr_interval` one second, RFC 4585 3.4 / 3.5.3) sends about one a second. RTCP falls
-/// from about 4% of the media to under 2%. Early feedback is untouched: the receiver's NACK
-/// for a lost packet leaves as fast, and its congestion control feedback as often.
+/// `rtcp.t-rr-interval`: with `T_rr_interval` zero (RFC 4585 section 4.2's value when `trr-int`
+/// is not signalled, `StrictRfc`'s) each side sends the regular reports RFC 3550's 5% allows, a
+/// dozen a second at 1 Mbit/s; by default (`T_rr_interval` one second, RFC 4585 3.4 / 3.5.3)
+/// about one a second. RTCP falls from about 4% of the media to under 2%. Early feedback is
+/// untouched (RFC 4585 3.4: T_rr_interval "does not affect transmission scheduling of Early
+/// RTCP packets"): the receiver's NACK for a lost packet leaves as fast, and its congestion
+/// control feedback as often.
 #[test]
-fn the_performance_profile_sends_regular_reports_about_once_a_second() -> Result<()> {
-    let rfc = measure(ONE_MBIT, BehaviourProfile::Rfc, Some(8))?;
+fn by_default_regular_reports_go_about_once_a_second_and_feedback_is_not_held() -> Result<()> {
+    let zero = measure_seeded(
+        ONE_MBIT,
+        BehaviourProfile::Rfc,
+        Some(Duration::ZERO),
+        Some(8),
+        SEEDS,
+    )?;
+    let default = measure(ONE_MBIT, BehaviourProfile::Rfc, Some(8))?;
+    print_row_as(&ONE_MBIT, "rfc trr0", &zero);
+    print_row(&ONE_MBIT, BehaviourProfile::Rfc, &default);
+    // RFC 3550 6.2 timing with T_rr_interval zero.
+    assert!(zero.sides[0].regular >= 8.0, "{zero:?}");
+    assert!(zero.sides[1].regular >= 8.0, "{zero:?}");
+    assert!(zero.share >= 0.03, "{zero:?}");
+    // By default about once a second, dithered over [0.5, 1.5] s.
+    for side in default.sides {
+        assert!((0.6..=2.0).contains(&side.regular), "{default:?}");
+    }
+    assert!(default.share <= 0.02, "{default:?}");
+    // Feedback is not held: as many congestion control reports, the NACK as fast.
+    assert!(
+        (default.sides[1].cc - zero.sides[1].cc).abs() <= 1.0,
+        "{zero:?} / {default:?}"
+    );
+    let (Some(a), Some(b)) = (zero.nack_ms, default.nack_ms) else {
+        bail!("no NACK: {zero:?} / {default:?}");
+    };
+    // Not held by T_rr_interval: no later than with zero. (The NACK generator's own reorder
+    // hold, learned from the path, sets the time: 100 to 120 ms here.)
+    assert!(b <= a + 20.0, "NACK after {a} ms / {b} ms");
+    // The `Performance` profile keeps the default's interval.
     let performance = measure(ONE_MBIT, BehaviourProfile::Performance, Some(8))?;
-    print_row(&ONE_MBIT, BehaviourProfile::Rfc, &rfc);
     print_row(&ONE_MBIT, BehaviourProfile::Performance, &performance);
-    // The default pinned: RFC 3550 6.2 timing with T_rr_interval zero.
-    assert!(rfc.sides[0].regular >= 8.0, "{rfc:?}");
-    assert!(rfc.sides[1].regular >= 8.0, "{rfc:?}");
-    assert!(rfc.share >= 0.03, "{rfc:?}");
-    // About once a second, dithered over [0.5, 1.5] s.
     for side in performance.sides {
         assert!((0.6..=2.0).contains(&side.regular), "{performance:?}");
     }
-    assert!(performance.share <= 0.02, "{performance:?}");
-    // Feedback is not held: as many congestion control reports, the NACK as fast.
-    assert!(
-        (performance.sides[1].cc - rfc.sides[1].cc).abs() <= 1.0,
-        "{rfc:?} / {performance:?}"
-    );
-    let (Some(a), Some(b)) = (rfc.nack_ms, performance.nack_ms) else {
-        bail!("no NACK: {rfc:?} / {performance:?}");
-    };
-    // Not held by T_rr_interval: no later than under the default. (The NACK generator's own
-    // reorder hold, learned from the path, sets the time: 100 to 120 ms here.)
-    assert!(b <= a + 20.0, "NACK after {a} ms / {b} ms");
     Ok(())
 }
 
@@ -887,17 +929,30 @@ fn seed_pair(i: u64) -> [u64; 2] {
 fn the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average() -> Result<()> {
     const PAIRS_15S: u64 = 16;
     const PAIRS_30S: u64 = 4;
-    let rfc = measure(AUDIO_24K, BehaviourProfile::Rfc, None)?;
-    print_row(&AUDIO_24K, BehaviourProfile::Rfc, &rfc);
-    // Over RFC 3550's 5% by default. (10% and more before RED, RFC 2198, became the default for
-    // audio in train 11: the redundant copy doubles the media on the wire, 38.5 to 64.5
+    let rfc = measure_seeded(
+        AUDIO_24K,
+        BehaviourProfile::Rfc,
+        Some(Duration::ZERO),
+        None,
+        SEEDS,
+    )?;
+    print_row_as(&AUDIO_24K, "rfc trr0", &rfc);
+    // Over RFC 3550's 5% with RFC 3550's timing alone (T_rr_interval zero, `StrictRfc`'s value
+    // and the default's before perf-3). (10% and more before RED, RFC 2198, became the default
+    // for audio in train 11: the redundant copy doubles the media on the wire, 38.5 to 64.5
     // kbit/s, and the RTCP share halves with it.)
     assert!(rfc.share >= 0.06, "{rfc:?}");
 
     // (1) RFC 3550 6.2's 5%, as the mean of 6.3.1's randomised intervals.
     let mut runs = vec![];
     for i in 0..PAIRS_15S {
-        let m = measure_seeded(AUDIO_24K, BehaviourProfile::Performance, None, seed_pair(i))?;
+        let m = measure_seeded(
+            AUDIO_24K,
+            BehaviourProfile::Performance,
+            None,
+            None,
+            seed_pair(i),
+        )?;
         print_row(&AUDIO_24K, BehaviourProfile::Performance, &m);
         runs.push(m);
     }
@@ -925,7 +980,13 @@ fn the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average() 
     };
     let mut long_runs = vec![];
     for i in 0..PAIRS_30S {
-        let m = measure_seeded(long, BehaviourProfile::Performance, None, seed_pair(i))?;
+        let m = measure_seeded(
+            long,
+            BehaviourProfile::Performance,
+            None,
+            None,
+            seed_pair(i),
+        )?;
         print_row(&long, BehaviourProfile::Performance, &m);
         assert!(m.share <= 0.0525, "30 s call, seed pair {i}: {m:?}");
         long_runs.push(m);
@@ -973,7 +1034,7 @@ fn rtcp_share_over_seed_pairs() -> Result<()> {
         let mut shares = vec![];
         for i in 0..pairs {
             let seeds = seed_pair(i);
-            let m = measure_seeded(sc, BehaviourProfile::Performance, None, seeds)?;
+            let m = measure_seeded(sc, BehaviourProfile::Performance, None, None, seeds)?;
             println!(
                 "SEED-SHARE {seconds}s pair {i} seeds {:#x}/{:#x}: {:?}",
                 seeds[0], seeds[1], m.share
