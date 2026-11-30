@@ -121,7 +121,7 @@ RFC8841-10.2-3	B	S	truth-2	Fixed (a=connection:new in an initial TCP/DTLS/SCTP o
 RFC9260-6.1-11	B	S	truth-2	The first mutation (58bdc53d, in pending_data_for_cookie_echo) survived; it was not the path the test drives. New mutation mut/truth-2-rule-b-2 on the send_window gate; needs its CI run
 RFC9260-6.2-13	B	S	truth-2	Test added (reads_that_leave_the_window_open_send_no_window_update); needs the CI run of mutation mut/truth-2-window-update-burst
 RFC9260-6.9-4	F	S	truth-2	Needs the CI run of mutation mut/truth-2-no-fragmentation-check
-RFC9260-6.9-7	B	S	truth-2	Fixed (dont_fragment false for pre-reduction fragments); needs the CI run of mutation mut/truth-2-pre-reduction-df-3
+RFC9260-6.9-7	B	S	truth-2	Fixed (dont_fragment false for pre-reduction fragments); needs the CI run of mutation mut/truth-2-pre-reduction-df-4
 RFC9260-6.9-9	F	S	truth-2	Needs the CI run of mutation mut/truth-2-sack-room
 RFC9260-7.2.5.1-2	F	S	truth-2	Needs the CI run of mutation mut/truth-2-dscp-restart
 RFC8446-4.1.2-4	B	S	truth-2	needs the CI run of mutation mut/truth-2-renegotiation

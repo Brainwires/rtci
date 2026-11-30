@@ -32,7 +32,7 @@ pairs_sctp=(
   "rtci-sctp|the_last_chunk_sent_may_cross_the_window_by_less_than_a_packet|rule-b-2"
 )
 pairs_df=(
-  "rtci|fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it|pre-reduction-df-3|sctp_rfc_defaults_rtc2rtc"
+  "rtci|fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it|pre-reduction-df-4|sctp_rfc_defaults_rtc2rtc"
 )
 pairs_d23=(
   "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-2"

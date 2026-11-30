@@ -765,7 +765,17 @@ fn fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it() -> 
                 .handle_datagram_too_big(now, transport, Some(1278), Some(&quote)),
             "{dtls}: the report is taken"
         );
-        let from = pair.offerer.written_sizes.len();
+        // Where each of the offerer's records of written datagrams stands now. They are not
+        // the same length: `largest_datagram_of_a_large_message` clears `written_sizes` alone,
+        // so one index into all three would pair a datagram's size with another's DF bit.
+        let mark = |pair: &Pair| {
+            (
+                pair.offerer.written_sizes.len(),
+                pair.offerer.written_dont_fragment.len(),
+                pair.offerer.written_first_bytes.len(),
+            )
+        };
+        let from = mark(&pair);
         assert!(
             pair.run_until(|p| p.answerer.received.len() > before)?,
             "{dtls}: the message cut before the reduction did not arrive"
@@ -775,14 +785,14 @@ fn fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it() -> 
             Some(message.len()),
             "{dtls}"
         );
-        let written = |pair: &Pair, from: usize| -> Vec<(usize, bool, u8)> {
-            pair.offerer.written_sizes[from..]
+        let written = |pair: &Pair, (sizes, df, first): (usize, usize, usize)| {
+            pair.offerer.written_sizes[sizes..]
                 .iter()
-                .zip(&pair.offerer.written_dont_fragment[from..])
-                .zip(&pair.offerer.written_first_bytes[from..])
+                .zip(&pair.offerer.written_dont_fragment[df..])
+                .zip(&pair.offerer.written_first_bytes[first..])
                 .map(|((size, df), first)| (*size, *df, *first))
                 .filter(|(_, _, first)| (20..=63).contains(first))
-                .collect()
+                .collect::<Vec<(usize, bool, u8)>>()
         };
         let after_report = written(&pair, from);
         let larger: Vec<_> = after_report
@@ -822,7 +832,7 @@ fn fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it() -> 
         );
 
         // A message written after the report: cut to the new size, DF set.
-        let from = pair.offerer.written_sizes.len();
+        let from = mark(&pair);
         assert!(pair.deliver(false, local, &vec![3u8; 65536])?, "{dtls}");
         let new = written(&pair, from);
         assert!(new.iter().all(|(_, df, _)| *df), "{dtls}: {new:?}");
