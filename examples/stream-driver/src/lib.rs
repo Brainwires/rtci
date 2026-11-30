@@ -729,7 +729,7 @@ mod dns {
     /// names (STUN / TURN), never single-label `.local` hosts.
     pub(crate) fn without_local_search(config: ResolverConfig) -> ResolverConfig {
         let (domain, search, name_servers) = config.into_parts();
-        let keep = |name: &Name| !is_local_name(&name.to_ascii());
+        let keep = |name: &Name| !name.to_ascii().is_empty();
         ResolverConfig::from_parts(
             domain.filter(keep),
             search.into_iter().filter(keep).collect(),
