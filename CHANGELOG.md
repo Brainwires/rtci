@@ -528,6 +528,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two lite agents' updated offer no longer pairs a candidate on a Fetch bad port**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.4.2 prohibits connections to the bad-port list;
+  the `a=remote-candidates` update (RFC 8839 4.4.2.2) replaced the remote candidates without
+  the check the other paths make. Row WEBRTC-4.4.2-64.
+
 - **An offer with `voice_activity_detection: true` has comfort noise at each codec's clock
   rate** (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section 5.2.3.2 asks CN "for each offered audio
   codec, as specified in [RFC3389], Section 5.1"; only the registered CN formats (CN/8000 by
