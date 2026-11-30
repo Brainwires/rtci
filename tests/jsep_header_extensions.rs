@@ -378,7 +378,9 @@ fn an_extension_that_must_be_encrypted_is_offered_encrypted_only() -> TestResult
     );
     let mut both = offered(None)?;
     both.sort();
-    assert_eq!(vec![AUDIO_LEVEL.to_owned(), encrypted], both);
+    let mut expected = vec![AUDIO_LEVEL.to_owned(), encrypted];
+    expected.sort();
+    assert_eq!(expected, both);
     Ok(())
 }
 

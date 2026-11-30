@@ -1106,6 +1106,18 @@ fn codec_preferences_do_not_renumber_the_formats_a_sender_sends() -> Result<()> 
 #[test]
 fn a_disabled_muted_or_ended_audio_track_sends_nothing() -> Result<()> {
     let (mut world, sender) = World::connected(RtpCodecKind::Audio, |sdp| sdp)?;
+    // The transceiver was added by kind: give its sender a track (it keeps its encodings).
+    world.peers[0]
+        .pc
+        .rtp_sender(sender)
+        .expect("sender")
+        .replace_track(Some(rtci::media_stream::MediaStreamTrack::new(
+            "stream".to_owned(),
+            "audio".to_owned(),
+            "audio".to_owned(),
+            RtpCodecKind::Audio,
+            vec![],
+        )))?;
     let track = |world: &mut World, change: &dyn Fn(&mut rtci::media_stream::MediaStreamTrack)| {
         let mut handle = world.peers[0].pc.rtp_sender(sender).expect("sender");
         change(handle.track_mut().expect("a track"));
