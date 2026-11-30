@@ -5685,6 +5685,8 @@ pub(crate) fn codecs_from_media_description(
         .as_ref()
         .map(|formats| formats.iter().find(|f| is_rcvr_rtt(f)).cloned());
 
+    // The direction the section states (its author's): which parameters it can use.
+    let direction = get_peer_direction(m);
     let mut out = vec![];
     // A payload type listed more than once on the m= line describes one codec: keep its first
     // position and skip the repeats, so the output is at most one entry per payload type.
@@ -5767,12 +5769,23 @@ pub(crate) fn codecs_from_media_description(
             }
         }
 
+        let mime_type = m.media_name.media.clone() + "/" + codec.name.as_str();
+        // RFC 6184 section 8.2.2 Table 6 ("-: not usable (when present, SHOULD be ignored)")
+        // and RFC 7798 section 7.2.2 Table 1: a parameter the section's direction cannot use is
+        // left out of what is read, as `written_parameters` leaves it out of what is written.
+        let sdp_fmtp_line = crate::rtp_transceiver::fmtp::written_parameters(
+            &mime_type,
+            &codec.fmtp,
+            direction.has_send(),
+            direction.has_recv(),
+            false,
+        );
         out.push(RTCRtpCodecParameters {
             rtp_codec: RTCRtpCodec {
-                mime_type: m.media_name.media.clone() + "/" + codec.name.as_str(),
+                mime_type,
                 clock_rate: codec.clock_rate,
                 channels,
-                sdp_fmtp_line: codec.fmtp.clone(),
+                sdp_fmtp_line,
                 rtcp_feedback: feedback,
             },
             payload_type,
@@ -5932,6 +5945,47 @@ fn codecs_from_media_description_reads_static_and_skips_undefined_payload_types(
     assert_eq!(codecs[1].rtp_codec.mime_type, "audio/G722");
     assert_eq!(codecs[2].rtp_codec.mime_type, "audio/PCMU");
     assert_eq!(codecs[2].rtp_codec.clock_rate, 8000);
+}
+
+/// RFC 6184 section 8.2.2 Table 6: a parameter marked "-" for the section's direction is
+/// "not usable (when present, SHOULD be ignored)"; RFC 7798 section 7.2.2 Table 1 the same for
+/// H.265. Read from a `recvonly` section, H.264's `sprop-parameter-sets` (S) and
+/// `sprop-interleaving-depth` (P) are left out; from a `sendonly` one, `max-mbps` (R) is; the
+/// configuration parameters stay in both, and a `sendrecv` section keeps everything.
+#[test]
+fn parameters_a_sections_direction_cannot_use_are_not_read() {
+    let line = "profile-level-id=42e01f;packetization-mode=1;max-mbps=40500;\
+                sprop-parameter-sets=Z0LgH5ZUBQHsgA==,aM4wpIA=;sprop-interleaving-depth=2";
+    let read = |direction: &str| {
+        let mut m = MediaDescription::default()
+            .with_value_attribute("rtpmap".to_owned(), "102 H264/90000".to_owned())
+            .with_value_attribute("fmtp".to_owned(), format!("102 {line}"))
+            .with_property_attribute(direction.to_owned());
+        m.media_name.media = "video".to_owned();
+        m.media_name.formats = vec!["102".to_owned()];
+        codecs_from_media_description(&m).unwrap()[0]
+            .rtp_codec
+            .sdp_fmtp_line
+            .clone()
+    };
+    let has = |fmtp: &str, name: &str| fmtp.split(';').any(|p| p.trim().starts_with(name));
+    let recvonly = read("recvonly");
+    assert!(!has(&recvonly, "sprop-parameter-sets="), "{recvonly}");
+    assert!(!has(&recvonly, "sprop-interleaving-depth="), "{recvonly}");
+    assert!(has(&recvonly, "max-mbps="), "{recvonly}");
+    assert!(has(&recvonly, "profile-level-id="), "{recvonly}");
+    let sendonly = read("sendonly");
+    assert!(!has(&sendonly, "max-mbps="), "{sendonly}");
+    assert!(has(&sendonly, "sprop-parameter-sets="), "{sendonly}");
+    assert!(has(&sendonly, "packetization-mode="), "{sendonly}");
+    let sendrecv = read("sendrecv");
+    for name in [
+        "max-mbps=",
+        "sprop-parameter-sets=",
+        "sprop-interleaving-depth=",
+    ] {
+        assert!(has(&sendrecv, name), "{sendrecv}");
+    }
 }
 
 /// RFC 3611 section 5.1: `rcvr-rtt=<mode>[:<max size>]` reaches the stream's feedback in
