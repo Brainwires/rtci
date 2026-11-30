@@ -601,7 +601,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effect at the next gathering phase; audit row RFC9429-5.7-7). The links of the new
   generation (new servers' allocations, or a new DTLS association's) were made only at the
   next `handle_timeout`, so a connection with no other timer due did not allocate at all
-  until something else happened. `set_local_description` now starts them.
+  until something else happened. `set_local_description` now starts them. Likewise the
+  links a local restart kept retiring while its offer was unanswered are released when the
+  answer commits the restart (those whose relayed candidate carries no data), not at the
+  next timer. `tests/turn_udp.rs`: the new-DTLS-association and set_configuration tests
+  expected the previous allocation deleted as soon as the offer was applied; they now expect
+  it kept until the answer (RFC 9429 section 5.7) and deleted then.
 - **A rolled-back ICE restart offer no longer announces what its STUN requests find**
   (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7; audit row RFC9429-5.7-7). The engine's server-reflexive probes taken for the abandoned generation kept
   running; a late answer was announced as a candidate of the restored session. The rollback
