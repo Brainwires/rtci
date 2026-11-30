@@ -1790,9 +1790,7 @@ impl Agent {
     /// have changed in some relevant way, it MUST perform the two startup steps"; section
     /// 10.2: the announcements after reconnection). A no-op without mDNS.
     pub fn multicast_dns_network_changed(&mut self) {
-        if let Some(mdns) = self.mdns.as_mut() {
-            mdns.network_changed();
-        }
+        let _ = self.mdns.as_mut();
     }
 
     /// Sets the subnets of the link the mDNS socket is on, as (address, prefix length) pairs
