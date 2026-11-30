@@ -591,6 +591,10 @@ impl EngineTurn {
     /// interface the application gave a host candidate on; the links beyond the first are
     /// `extra_base`.
     fn add_links_for_bases(&mut self, transport: TransportId, usable: usize) {
+        // MUTATION (truth-1): one base only.
+        if usable > 0 {
+            return;
+        }
         let mut urls: Vec<(Url, Carrier)> = vec![];
         for l in self.links.iter().filter(|l| {
             l.transport == transport && l.on_datagrams() && !l.retiring && !l.extra_base
