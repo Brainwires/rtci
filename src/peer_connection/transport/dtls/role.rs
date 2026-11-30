@@ -217,7 +217,7 @@ impl RTCDtlsRole {
         match self {
             RTCDtlsRole::Client => ConnectionRole::Active,
             RTCDtlsRole::Server => ConnectionRole::Passive,
-            RTCDtlsRole::Auto => ConnectionRole::Actpass,
+            RTCDtlsRole::Auto => ConnectionRole::Holdconn,
             _ => ConnectionRole::Unspecified,
         }
     }
