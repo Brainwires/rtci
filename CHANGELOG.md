@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **RTCP: a stream's MID / RtpStreamId / RepairedRtpStreamId SDES items go in the first three
+  regular reports after they are given, then in every third** (`conf/truth-3-rtp-sdp-jsep`).
+  They went in every compound packet. RFC 3551 section 2: "other items SHOULD only be sent every
+  third reporting interval"; RFC 9143 section 15 asks the MID item in "the first few RTCP
+  packets after joining the session" and "regularly thereafter". The CNAME still goes in every
+  packet; RFC 4585 minimal packets, NACK follow-ups and BYE carry only the CNAME. Row
+  RFC3551-2-7.
+
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
