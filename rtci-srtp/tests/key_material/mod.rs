@@ -512,7 +512,10 @@ fn provider_schedule_needles(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u
 /// shares no 16 bytes with the FIPS-197 round keys: without these needles the search could not
 /// see it (the liveness check of `key_residue.rs` failed on the portable pass, run 46318613275).
 /// The schedule is taken from the crate itself, built on this CPU: each 16-byte block of the
-/// object with at least ten distinct byte values is a needle.
+/// object with at least four distinct byte values, not made of 0x00 and 0xff alone, is a
+/// needle. (The 64-bit fixslice schedule loads the key as four identical blocks before
+/// bitslicing, so its bytes take few distinct values: a filter of ten distinct values, as for
+/// the other schedules, dropped every block, runs 46326618661 / 46326623673.)
 #[cfg(target_arch = "x86_64")]
 fn portable_schedule_needles(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
     use aes::cipher::KeyInit;
@@ -530,7 +533,8 @@ fn portable_schedule_needles(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u
             for &b in block {
                 seen[usize::from(b)] = true;
             }
-            if seen.iter().filter(|&&s| s).count() < 10 {
+            let distinct = seen.iter().filter(|&&s| s).count();
+            if distinct < 4 || block.iter().all(|&b| b == 0 || b == 0xff) {
                 continue;
             }
             let form: &'static str = Box::leak(
@@ -967,4 +971,16 @@ pub fn rtp_with_extension(sequence_number: u16) -> Vec<u8> {
 /// An RTCP receiver report without report blocks (RFC 3550 section 6.4.2).
 pub fn rtcp() -> Vec<u8> {
     vec![0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44]
+}
+
+/// The portable-code forms of `key` (RustCrypto's fixsliced schedule and, on x86-64 Linux, ring's
+/// / AWS-LC's vpaes or no-hardware one), as the residue measurement uses them: empty on a CPU
+/// with AES-NI. For the self-test that checks the model against live cipher objects.
+pub fn portable_aes_needles(key: &[u8]) -> Vec<Needle> {
+    let mut out = Vec::new();
+    portable_forms(
+        &mut |form, bytes| out.push(Needle::new("model", form, false, bytes)),
+        key,
+    );
+    out
 }

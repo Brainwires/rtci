@@ -36,6 +36,78 @@ mod owned_stack;
 #[cfg(target_os = "linux")]
 mod process_scan;
 
+/// The model of RustCrypto's portable AES schedule (`key_material::portable_aes_needles`) is the
+/// cipher's live form: on a CPU without AES-NI (the portable pass), the fixsliced needles exist
+/// and are found inside a live `aes::Aes128` / `aes::Aes256` held in a box, the way the crate's
+/// AES-CM cipher holds it. Checked apart from the residue search, so that a crate update that
+/// changes the layout, or a filter that drops every block, fails here by name. On a CPU with
+/// AES-NI there is nothing to model and the test says so.
+#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+#[test]
+fn the_portable_aes_model_is_found_in_live_cipher_objects() {
+    use aes::cipher::KeyInit;
+    if std::arch::is_x86_feature_detected!("aes") {
+        println!("PORTABLE MODEL: this CPU has AES-NI: no portable schedule to model");
+        return;
+    }
+    // Varied keys (a constant key's schedule could be legitimately low in variety).
+    for key in [
+        (0u8..16)
+            .map(|b| b.wrapping_mul(29) ^ 0x6d)
+            .collect::<Vec<u8>>(),
+        (0u8..32).map(|b| b.wrapping_mul(37) ^ 0xc3).collect(),
+    ] {
+        let needles: Vec<key_material::Needle> = key_material::portable_aes_needles(&key)
+            .into_iter()
+            .filter(|n| n.form.contains("RustCrypto"))
+            .collect();
+        assert!(
+            needles.len() >= 8,
+            "{}-bit key: only {} fixsliced needles: the model yields (almost) nothing",
+            key.len() * 8,
+            needles.len()
+        );
+        let found = |bytes: &[u8]| {
+            needles
+                .iter()
+                .filter(|n| (0..bytes.len()).any(|at| n.starts(&bytes[at..])))
+                .count()
+        };
+        let seen = if key.len() == 16 {
+            let live = Box::new(aes::Aes128::new_from_slice(&key).expect("a key"));
+            // SAFETY: on this CPU `aes` keeps its portable schedule, the larger arm of its union,
+            // written in full (see key_material::portable_schedule_needles); read as bytes only.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&*live as *const aes::Aes128).cast::<u8>(),
+                    std::mem::size_of_val(&*live),
+                )
+            };
+            found(bytes)
+        } else {
+            let live = Box::new(aes::Aes256::new_from_slice(&key).expect("a key"));
+            // SAFETY: as above.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&*live as *const aes::Aes256).cast::<u8>(),
+                    std::mem::size_of_val(&*live),
+                )
+            };
+            found(bytes)
+        };
+        println!(
+            "PORTABLE MODEL: {}-bit key: {seen} of {} fixsliced needles found in the live cipher",
+            key.len() * 8,
+            needles.len()
+        );
+        assert_eq!(
+            seen,
+            needles.len(),
+            "fixsliced needles not found in the live cipher object: the model is not its form"
+        );
+    }
+}
+
 /// Unix (a thread on a stack of the test's own, `pthread_attr_setstack`) and Windows (a thread
 /// whose stack area the test fills and reads while it is parked: `owned_stack_windows`).
 #[cfg(any(unix, windows))]
