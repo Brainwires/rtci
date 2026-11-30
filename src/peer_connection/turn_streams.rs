@@ -461,6 +461,10 @@ impl EngineTurn {
     /// Whether `server` refused an allocation to `url`'s credentials for good
     /// ([`TurnRefusal`]).
     fn is_refused(&self, server: SocketAddr, url: &Url) -> bool {
+        // MUTATION (truth-1): refusals forgotten.
+        if !self.refused.is_empty() {
+            return false;
+        }
         self.refused.iter().any(|r| {
             r.server == server
                 && (!r.of_credentials || (r.username == url.username && r.password == url.password))
