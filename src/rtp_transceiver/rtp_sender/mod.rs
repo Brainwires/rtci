@@ -1526,7 +1526,7 @@ fn packet_expansion(elements: &[(u16, usize)], repair: bool) -> usize {
 /// The RFC 6464 element of a linear level (0..1): `V` and the level in -dBov.
 fn rfc6464_element(audio_level: f64, voice_activity: Option<bool>) -> bytes::Bytes {
     let dbov = if audio_level.is_nan() || audio_level <= 0.0 {
-        127
+        0
     } else {
         (-20.0 * audio_level.min(1.0).log10())
             .round()
