@@ -798,6 +798,9 @@ impl RTCRtpTransceiverInternal {
                 .filter_map(|p| available.iter().find(|a| a.payload_type == p.payload_type))
                 .cloned()
                 .collect();
+            if ordered.len() > 1 {
+                ordered[1..].sort_by_key(|c| c.payload_type);
+            }
             for codec in available {
                 if !ordered.iter().any(|o| o.payload_type == codec.payload_type) {
                     ordered.push(codec);
