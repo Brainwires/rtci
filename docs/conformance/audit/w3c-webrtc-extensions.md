@@ -8,8 +8,8 @@ The draft's section numbers are generated when it is rendered; this file numbers
 
 Totals:
 
-- MUST: tested 60 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 13
-- SHOULD: tested 1 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 1
+- MUST: tested 60 / untested 0 / partial 0 / missing 1 / violated 0 / n-a 12
+- SHOULD: tested 1 / untested 0 / partial 0 / missing 1 / violated 0 / n-a 0
 - MAY: tested 1 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 0
 
 | ID | § | Level | Clause (short paraphrase) | Verdict | Code | Test | Note |
@@ -86,8 +86,8 @@ Totals:
 | WEBRTC-EXT-15-1 | 15 | MUST | A received frame's capture timestamp is the remote capture time translated to the receiver clock, when computable | tested | `src/statistics/accumulator/rtp_stream/inbound.rs` (`remote_capture_instant`), `src/rtp_transceiver/rtp_receiver/mod.rs` (`encoded_frame_metadata`) | `a_frames_remote_capture_time_is_on_the_receivers_clock` | `remote_capture_time`: the capture time (abs-capture-time with the sender's offset, else the RTP timestamp through the latest sender report's NTP / RTP pair) translated to the receiver's clock by the report's arrival less half the round trip time; `None` before a report (pc-25) |
 | WEBRTC-EXT-15-2 | 15 | MUST | A received video frame's RTP timestamp is that of its packets | tested | `src/peer_connection/handler/endpoint.rs:264` | `every_reference_resolves_and_nothing_unmeasured_is_reported` | Packets are delivered with their headers intact; frames are the application's |
 | WEBRTC-EXT-15-3 | 15 | MUST | A received frame's receive timestamp is when its last packet arrived | tested | `src/rtp_transceiver/rtp_receiver/frame_metadata.rs` (FrameRecords::record), `src/rtp_transceiver/rtp_receiver/mod.rs` (encoded_frame_metadata) | `a_frames_receive_time_is_its_last_packets_arrival`, `received_video_frames_carry_their_metadata` | `receive_time`: the instant the datagram carrying the frame's last packet was given to the engine |
-| WEBRTC-EXT-16-1 | 16 | MUST | RTCConfiguration.targetLatency ("lowest" default, "none") | n/a | - | - | truth-5: the member is a hint for "set[ting] up the network link" ("lowest": optimise latency, e.g. network slicing; "none": e.g. power); the sans-I/O engine opens no socket and sets up no link, the application does, so a binding hands the value to whatever sets up its sockets |
-| WEBRTC-EXT-16-2 | 16 | SHOULD | "lowest": use techniques such as network slicing when available | n/a | - | - | truth-5: as WEBRTC-EXT-16-1: network slicing is set up with the link, which is the application's |
+| WEBRTC-EXT-16-1 | 16 | MUST | RTCConfiguration.targetLatency ("lowest" default, "none") | missing | - | - | driver-rows (2026-11-30, rtci 0.6.0 train): was `n/a` ("the sans-I/O engine opens no socket and sets up no link, the application does"): `rtci-stream-driver` sets up the link (its sockets, their marking), and `RTCConfiguration` has no `targetLatency` member for it to read (`partial dictionary RTCConfiguration { RTCConfigurationTargetLatency targetLatency = "lowest"; }`). Closes with: the member ("lowest" default, "none") on `RTCConfiguration`, exposed to the driver, and a test of its default and round trip. |
+| WEBRTC-EXT-16-2 | 16 | SHOULD | "lowest": use techniques such as network slicing when available | missing | - | - | driver-rows (2026-11-30, rtci 0.6.0 train): was `n/a`, as WEBRTC-EXT-16-1: "lowest: The User Agent is expected to set up the network link to optimize the connection latency. For that purpose, it SHOULD use techniques like network slicing ... if available": the driver sets up the link and applies no latency technique (there is no member to ask for one). Closes with WEBRTC-EXT-16-1 and the driver using the platform's technique where one exists. |
 | WEBRTC-EXT-17-1 | 17 | MUST | startDiagnosticLogging / stopDiagnosticLogging / cancelDiagnosticLogging with their state and metadata checks | n/a | - | - | User-agent logging session, user consent |
 | WEBRTC-EXT-17-2 | 17 | MUST | Nothing is logged after a session stops; a cancelled session's data is deleted | n/a | - | - | User-agent logging session |
 

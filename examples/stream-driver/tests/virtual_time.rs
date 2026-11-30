@@ -5,7 +5,10 @@
 mod common;
 
 use common::{Peer, Result, connect_and_exchange, run_until};
+use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::state::{RTCIceConnectionState, RTCPeerConnectionState};
+use rtci::peer_connection::transport::RTCIceCandidateType;
+use rtci_stream_driver::peer::PeerDriverConfig;
 use rtci_stream_driver::runtime::mock::{Fate, LinkConfig, MockDatagram};
 use rtci_stream_driver::runtime::{MockRuntime, Runtime};
 use std::net::{IpAddr, Ipv4Addr};
@@ -174,5 +177,59 @@ fn a_lost_client_hello_is_retransmitted_on_virtual_time_and_the_peers_connect() 
         .filter(|d| d.fate == Fate::Filtered)
         .count();
     assert_eq!(filtered, 1, "exactly one datagram was lost");
+    Ok(())
+}
+
+/// RFC 8445 section 19.1: ICE implementations "are RECOMMENDED to provide a programmatic or user
+/// interface that provides control over which network interfaces are used to generate
+/// candidates". The driver's is `PeerDriverConfig::addresses`: it binds, gathers host candidates
+/// and sends on the addresses it is given and on no other, here one address of a host that has
+/// two, then both.
+#[test]
+fn the_driver_gathers_only_on_the_addresses_it_is_given() -> Result<()> {
+    const A2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+    for addresses in [vec![A], vec![A, A2]] {
+        let runtime = MockRuntime::new();
+        let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+        let mut a = Peer::with_config(
+            shared.clone(),
+            SettingEngineBuilder::new(),
+            PeerDriverConfig::on(addresses.clone()),
+        )?;
+        let mut b = Peer::new(shared, B)?;
+        runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+        let mut bound: Vec<IpAddr> = a
+            .driver
+            .local_addresses()
+            .iter()
+            .map(|local| local.ip())
+            .collect();
+        bound.sort();
+        bound.dedup();
+        assert_eq!(bound, addresses, "sockets only on the addresses given");
+        let hosts: Vec<String> = a
+            .driver
+            .pc()
+            .dtls_transports()
+            .iter()
+            .flat_map(|t| t.ice_transport().get_local_candidates())
+            .filter(|c| c.typ == RTCIceCandidateType::Host)
+            .map(|c| c.address)
+            .collect();
+        assert!(!hosts.is_empty(), "host candidates were gathered");
+        assert!(
+            hosts
+                .iter()
+                .all(|h| addresses.iter().any(|ip| ip.to_string() == *h)),
+            "host candidates only on {addresses:?}: {hosts:?}"
+        );
+        let log = runtime.net().log();
+        assert!(
+            log.iter()
+                .filter(|d| d.from.ip() != B)
+                .all(|d| addresses.contains(&d.from.ip())),
+            "a sent only from {addresses:?}: {log:?}"
+        );
+    }
     Ok(())
 }

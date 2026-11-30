@@ -266,3 +266,19 @@ fn a_udp_socket_reports_the_traffic_class_it_was_given() {
         }
     }
 }
+
+/// RFC 6762 section 11: mDNS responses are sent with IP TTL 255. The driver's mDNS sockets
+/// (`PeerDriver` binds them with `MulticastConfig::mdns` through `runtime::std_multicast`) carry
+/// hop limit 255 for both multicast and unicast sends, as the operating system reports it
+/// back. Joined on loopback and bound to a free port, so that no host responder is disturbed.
+#[test]
+fn the_mdns_socket_sends_with_hop_limit_255() {
+    use rtci_stream_driver::runtime::{MulticastConfig, std_multicast};
+    let group: IpAddr = std::net::Ipv4Addr::new(224, 0, 0, 251).into();
+    let mut config = MulticastConfig::mdns(group, vec![std::net::Ipv4Addr::LOCALHOST.into()]);
+    config.port = 0;
+    config.reuse_address = false;
+    let socket = std_multicast(&config).expect("an mDNS socket joined on loopback");
+    assert_eq!(socket.multicast_ttl_v4().expect("IP_MULTICAST_TTL"), 255);
+    assert_eq!(socket.ttl().expect("IP_TTL"), 255);
+}

@@ -1255,6 +1255,22 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
 
 ### Documentation
 
+- **Audit: rows that bind `rtci-stream-driver` re-opened** (`conf/driver-rows`, rtci 0.6.0
+  train). Many MUST and SHOULD rows were `n/a` (or `tested`) on the ground that "the application
+  owns the socket", but `rtci-stream-driver` owns them: `PeerDriver` has the UDP host sockets,
+  the mDNS sockets, DSCP marking and the timers, and `StreamDriver` has TCP and DNS. These rows
+  now state the truth. Rows the published driver already meets are recorded as such:
+  RFC6762-6.2-1 (pending its mutation run), RFC6762-14-1, RFC6762-11-1 (a driver test was
+  added), RFC8305-3-1 and RFC8445-19.1-1 (a driver test was added). Rows the published driver
+  does not meet are open: RFC6762-21-1 and RFC6762-22.1-1 (the hickory resolver path and
+  `.local`), RFC8888-3-3 (arrival is stamped at `step()`), the discard statistics (never fed),
+  RFC6679-7.2.1-7 (no received ECN is read) and WEBRTC-EXT-16-1/-2 (no `targetLatency`). The
+  rows that bind whoever chooses the host's interfaces stay open until the 0.6.0 unified driver
+  lands: RFC 8445 5.1.1.1 address exclusions, interface monitoring, RFC 8835 3.3, RFC 8828
+  modes 1 and 2, and RFC 6762 5.4. Five `n/a` notes now give the true reason. The open MUST count
+  rises from 0 to 15, as intended. The list and what closes each row are in the handoff
+  `driver-rows.md`.
+
 - **Audit: two stale `n/a` notes re-judged** (`conf/truth-1-ice-turn`). RFC8656-7.1-2 (pick
   UDP to the TURN server unless there is a reason) is `tested`: the engine runs the TURN client
   and reaches a `turn:` server over UDP unless the configured URL names another transport.

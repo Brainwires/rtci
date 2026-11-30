@@ -8,7 +8,7 @@ How members were judged. The Note column of every member row starts with one of:
 
 Totals (all rows):
 
-- MUST: tested 257 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 1
+- MUST: tested 255 / untested 0 / partial 2 / missing 0 / violated 0 / n-a 1
 - SHOULD: tested 4 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 1
 - MAY: tested 0 / untested 0 / partial 0 / missing 0 / violated 0 / n-a 0
 
@@ -271,8 +271,8 @@ Members by source:
 | STATS-8.20-responsesReceived | 8.20 | MUST | responsesReceived | tested | `src/statistics/accumulator/mod.rs:1003` | `a_candidate_pairs_counters_are_the_checks_and_the_payload_on_the_wire` | measured in rtci-ice |
 | STATS-8.20-responsesSent | 8.20 | MUST | responsesSent | tested | `src/statistics/accumulator/mod.rs:1002` | `a_candidate_pairs_counters_are_the_checks_and_the_payload_on_the_wire` | measured in rtci-ice |
 | STATS-8.20-consentRequestsSent | 8.20 | MUST | consentRequestsSent | tested | `src/statistics/accumulator/mod.rs:1004`, `rtci-ice/src/agent/mod.rs:1288` | `a_candidate_pairs_counters_are_the_checks_and_the_payload_on_the_wire` | measured in rtci-ice |
-| STATS-8.20-packetsDiscardedOnSend | 8.20 | MUST | packetsDiscardedOnSend: packets dropped by socket errors | tested | `src/statistics/feed.rs:125` | `every_supplied_member_reaches_the_report_of_the_kind_it_applies_to`, `audio_without_rtx_has_no_video_or_rtx_members_and_no_send_discards` | app feed: the socket is the application's; left out until it reports a discard |
-| STATS-8.20-bytesDiscardedOnSend | 8.20 | MUST | bytesDiscardedOnSend: bytes dropped by socket errors | tested | `src/statistics/feed.rs:125` | `every_supplied_member_reaches_the_report_of_the_kind_it_applies_to`, `test_on_packet_discarded` | app feed; 64-bit |
+| STATS-8.20-packetsDiscardedOnSend | 8.20 | MUST | packetsDiscardedOnSend: packets dropped by socket errors | partial | `src/statistics/feed.rs:125` | `every_supplied_member_reaches_the_report_of_the_kind_it_applies_to`, `audio_without_rtx_has_no_video_or_rtx_members_and_no_send_discards` | driver-rows (2026-11-30, rtci 0.6.0 train): was `tested` on "app feed: the socket is the application's"; the socket owner is `rtci-stream-driver`, which counts the sends the socket refuses (`PeerDriver::unsent_datagrams`) but feeds none to the connection's statistics, so a driven connection never reports the member. The engine side (a supplied value reaches the report) is what the cited tests cover. Closes with: the driver feeding each refused send (its pair and bytes) to the statistics feed, and a MockRuntime test with `MockNet::set_send_error`. |
+| STATS-8.20-bytesDiscardedOnSend | 8.20 | MUST | bytesDiscardedOnSend: bytes dropped by socket errors | partial | `src/statistics/feed.rs:125` | `every_supplied_member_reaches_the_report_of_the_kind_it_applies_to`, `test_on_packet_discarded` | driver-rows (2026-11-30, rtci 0.6.0 train): as STATS-8.20-packetsDiscardedOnSend: the driver feeds no discarded bytes (and the accumulator field is a `u32`, item 10 below). Was `tested` on "app feed; 64-bit". |
 | STATS-8.21-frozen | 8.21 | MUST | RTCStatsIceCandidatePairState "frozen" | tested | `src/statistics/stats/ice_candidate_pair.rs:20` | `every_agent_pair_state_is_reported_by_its_stats_value` | the agent's frozen state is reported "frozen"; an rtc-to-rtc call does not reach it (pc-25) |
 | STATS-8.21-waiting | 8.21 | MUST | "waiting" | tested | `src/statistics/stats/ice_candidate_pair.rs:20` | `test_ice_candidate_pair_state_transitions` | - |
 | STATS-8.21-in-progress | 8.21 | MUST | "in-progress" | tested | `src/statistics/stats/ice_candidate_pair.rs:20` | `test_ice_candidate_pair_state_transitions` | - |
