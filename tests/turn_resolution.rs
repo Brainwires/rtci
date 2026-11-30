@@ -52,6 +52,8 @@ struct Harness {
     remotes: HashMap<StreamId, SocketAddr>,
     /// Every Connect, in order.
     connects: Vec<SocketAddr>,
+    /// The local address each Connect asked for.
+    connect_locals: Vec<SocketAddr>,
     /// How a server answers a signed Allocate: an error code and an ALTERNATE-SERVER.
     refuse: HashMap<SocketAddr, (u16, Option<SocketAddr>)>,
     /// Answer the first (unsigned) Allocate with an unsigned 400 instead of the 401.
@@ -114,6 +116,7 @@ impl Harness {
             next_port: 60000,
             remotes: HashMap::new(),
             connects: vec![],
+            connect_locals: vec![],
             refuse: refuse.iter().map(|(s, c, alt)| (*s, (*c, *alt))).collect(),
             unsigned_400,
             closed: vec![],
@@ -255,7 +258,11 @@ impl Harness {
                 if let StreamCommand::Close { id } | StreamCommand::Reset { id } = c {
                     self.closed.push(id);
                 }
-                if let StreamCommand::Connect { id, remote, .. } = c {
+                if let StreamCommand::Connect {
+                    id, remote, local, ..
+                } = c
+                {
+                    self.connect_locals.push(local);
                     self.remotes.insert(id, remote);
                     self.connects.push(remote);
                     let local = SocketAddr::new(a("10.0.0.1:0").ip(), self.next_port);
@@ -563,6 +570,24 @@ fn a_server_that_answered_another_family_is_not_asked_again() -> Result<()> {
         h.connects_to(SERVER),
         2,
         "asked again once configured again"
+    );
+    Ok(())
+}
+
+/// RFC 8656 section 7.1: "It is RECOMMENDED that the client pick a currently unused transport
+/// address, typically by allowing the underlying OS to pick a currently unused port." Over TCP
+/// the engine's connection to the server asks for no port (port 0, the unspecified address):
+/// the operating system picks an unused one.
+#[test]
+fn a_tcp_connection_to_the_turn_server_leaves_the_port_to_the_os() -> Result<()> {
+    let h = Harness::new(&[])?;
+    assert!(!h.connect_locals.is_empty());
+    assert!(
+        h.connect_locals
+            .iter()
+            .all(|l| l.port() == 0 && l.ip().is_unspecified()),
+        "{:?}",
+        h.connect_locals
     );
     Ok(())
 }
