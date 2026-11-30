@@ -121,7 +121,7 @@ impl AddressSelection {
             self.route_via
                 .iter()
                 .filter(|ip| ip.is_ipv6() == ipv6)
-                .find_map(|ip| runtime.route_source(*ip))
+                .find_map(|_| None)
                 .or_else(|| runtime.preferred_source(ipv6))
         };
         [route(true), route(false)]
