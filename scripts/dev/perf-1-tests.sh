@@ -40,6 +40,9 @@ py() {
 # --nocapture: each prints its measured count against its bound, on every commit.
 t -p rtci-sctp --lib reassembly_cost_test:: -- --nocapture
 t -p rtci-sctp --lib sack_gap_cost_test:: -- --nocapture
+t -p rtci-sctp --lib part_candidate_cost_test:: -- --nocapture
+t -p rtci-sctp --lib queue::aug_tree::
+t -p rtci-sctp --lib queue::recent_tsns::
 if [ "${1:-}" = sctp-cost ]; then
     exit "$status"
 fi
