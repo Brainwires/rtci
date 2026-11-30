@@ -417,6 +417,13 @@ impl Assembly {
     /// further than the last fragment. Their count, their bytes, and whether the last of them
     /// ends the message. `None` when the first of them is missing.
     pub(crate) fn leading_run(&self) -> Option<(usize, usize, bool)> {
+        self.leading_run_within(usize::MAX)
+    }
+
+    /// As [`leading_run`](Self::leading_run), stopping once the fragments counted come to
+    /// `limit` bytes (`ends` is then `false`): what deciding whether a message can start
+    /// delivering in parts needs, without walking the rest of a long run.
+    fn leading_run_within(&self, limit: usize) -> Option<(usize, usize, bool)> {
         let first = self.first()?;
         let starts = match self.next_part {
             Some(next) => self.key(first) == next,
@@ -435,6 +442,9 @@ impl Assembly {
             bytes += c.user_data.len();
             if c.ending_fragment {
                 return Some((count, bytes, true));
+            }
+            if bytes >= limit {
+                break;
             }
         }
         Some((count, bytes, false))
@@ -759,6 +769,9 @@ pub(crate) struct ReassemblyQueue {
     /// insertion into a tree (a sorted vector moved every entry after the insertion point).
     /// What a peer sending fragments out of order costs.
     pub(crate) placement_work: usize,
+    /// Fragments walked to find a message that can start delivering in parts
+    /// ([`part_candidate`](Self::part_candidate)), which runs after every DATA chunk.
+    pub(crate) fragment_scans: std::cell::Cell<usize>,
 }
 
 impl ReassemblyQueue {
@@ -786,6 +799,7 @@ impl ReassemblyQueue {
             orphans_dropped: 0,
             forward_passes: 0,
             placement_work: 0,
+            fragment_scans: std::cell::Cell::new(0),
         }
     }
 
@@ -1555,23 +1569,37 @@ impl ReassemblyQueue {
     /// on, without a gap, come to `threshold` bytes or more. Ordered, only the one that is
     /// due (the next Stream Sequence Number or Message Identifier); unordered, the first such.
     fn part_candidate(&self, threshold: usize) -> Option<PartCandidate> {
+        // A candidate's leading fragments come to `threshold` bytes, all of them held: with
+        // fewer bytes held there is none, and nothing is walked. This runs after every DATA
+        // chunk (`Association::reindex_stream`): walking a run of fragments that only grows
+        // (a first fragment, then middle fragments in order, never the last) cost each chunk a
+        // pass over the run (perf-1).
+        if self.n_bytes < threshold {
+            return None;
+        }
+        // A message's run is walked whole (whether it reaches a last fragment decides); the
+        // unordered DATA runs stop at their last fragment anyway, and once they have
+        // `threshold` bytes.
+        let walked = |run: Option<(usize, usize, bool)>| {
+            self.fragment_scans
+                .set(self.fragment_scans.get() + run.map_or(1, |(count, _, _)| count));
+            run
+        };
         if let Some(set) = self.ordered.values().next()
             && self.is_due(set)
-            && set
-                .leading_run()
-                .is_some_and(|(_, bytes, ends)| !ends && bytes >= threshold)
+            && walked(set.leading_run()).is_some_and(|(_, bytes, ends)| !ends && bytes >= threshold)
         {
             return Some(PartCandidate::Ordered);
         }
         if let Some((&key, _)) = self.unordered_partial.iter().find(|(_, set)| {
-            set.leading_run()
-                .is_some_and(|(_, bytes, ends)| !ends && bytes >= threshold)
+            walked(set.leading_run()).is_some_and(|(_, bytes, ends)| !ends && bytes >= threshold)
         }) {
             return Some(PartCandidate::UnorderedInterleaved(key));
         }
         for begin in self.unordered_chunks.begin_tsns() {
             let mut bytes = 0;
             for (i, c) in self.unordered_chunks.iter_from(begin).enumerate() {
+                self.fragment_scans.set(self.fragment_scans.get() + 1);
                 if c.tsn != begin.wrapping_add(i as u32)
                     || (i > 0 && c.beginning_fragment)
                     || c.ending_fragment
@@ -1579,6 +1607,9 @@ impl ReassemblyQueue {
                     break;
                 }
                 bytes += c.user_data.len();
+                if bytes >= threshold {
+                    break;
+                }
             }
             if bytes >= threshold && bytes > 0 {
                 return Some(PartCandidate::UnorderedData(begin));
@@ -1590,7 +1621,8 @@ impl ReassemblyQueue {
     /// Whether [`read_part`](Self::read_part) with this `threshold` has something to return.
     pub(crate) fn part_readable(&self, threshold: usize) -> bool {
         match &self.partial {
-            Some(p) => p.set.leading_run().is_some(),
+            // Whether the next fragment to read is held: its run, not how long it is.
+            Some(p) => p.set.leading_run_within(1).is_some(),
             None => self.is_readable() || self.part_candidate(threshold.max(1)).is_some(),
         }
     }

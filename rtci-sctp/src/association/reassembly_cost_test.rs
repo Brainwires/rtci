@@ -73,6 +73,14 @@ fn held(a: &Association) -> usize {
         .map_or(0, |s| s.get_num_bytes_in_reassembly_queue())
 }
 
+/// Fragments walked so far looking for a message that can start delivering in parts (after
+/// every DATA chunk); 0 before the stream exists.
+fn scans(a: &Association) -> usize {
+    a.streams
+        .get(&STREAM)
+        .map_or(0, |s| s.reassembly_queue.fragment_scans.get())
+}
+
 /// Prints what the case cost, then bounds it: the log shows the measured count against the
 /// bound and against what shifting a sorted vector costs (`quadratic`).
 fn bound(case: &str, work: usize, quadratic: usize) {
@@ -293,6 +301,60 @@ fn interleaved_messages_in_middle_first_order_cost_no_shifting() -> Result<()> {
         };
         bound(case, work, MIDDLE);
         assert_eq!(held(&a), N as usize, "unordered: {unordered}");
+    }
+    Ok(())
+}
+
+/// After every DATA chunk the receiver looks for a message that can start delivering in parts
+/// (`Association::reindex_stream`, RFC 9260 6.9). A message whose first fragment came and whose
+/// middle fragments follow in order, never its last, has a run that only grows: walked whole
+/// for each chunk, `N` chunks cost about N^2 / 2 fragments walked. Below the partial delivery
+/// point (half the receive buffer by default) no message can start delivering in parts, and
+/// nothing is walked. Ordered and unordered DATA; the runs are held, not delivered.
+#[test]
+fn a_run_growing_below_the_partial_delivery_point_is_not_walked_for_each_chunk() -> Result<()> {
+    for unordered in [false, true] {
+        let mut a = receiver(false);
+        let base = a.peer_last_tsn;
+        a.handle_data(&fragment(
+            base.wrapping_add(1),
+            0,
+            0,
+            unordered,
+            true,
+            false,
+            false,
+        ))?;
+        let before = scans(&a);
+        for position in 1..=N {
+            a.handle_data(&fragment(
+                base.wrapping_add(1 + position),
+                0,
+                position,
+                unordered,
+                false,
+                false,
+                false,
+            ))?;
+        }
+        let walked = scans(&a) - before;
+        let case = if unordered {
+            "unordered DATA run growing in order"
+        } else {
+            "ordered DATA run growing in order"
+        };
+        eprintln!(
+            "{case}: {walked} fragments walked for {N} chunks (bound {BOUND}; walking the run each time is about {REVERSE})"
+        );
+        assert!(
+            walked <= BOUND,
+            "{case}: {walked} fragments walked for {N} chunks, bound {BOUND} (walking the run each time is about {REVERSE})"
+        );
+        assert_eq!(held(&a), N as usize + 1, "{case}: the run is held");
+        assert!(
+            read_all(&mut a, STREAM).is_empty(),
+            "{case}: nothing is whole"
+        );
     }
     Ok(())
 }

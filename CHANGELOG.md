@@ -66,7 +66,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the queue builds messages with. Tests: `rtci-sctp/src/association/reassembly_cost_test.rs`
   (4,096 fragments in reverse order, or messages landing in the middle, for unordered and
   ordered DATA and I-DATA; on the old code each moves millions of entries against a bound of
-  8,192).
+  8,192). And after every DATA chunk the receiver looked for a message that could start
+  delivering in parts (RFC 9260 6.9) by walking the leading run of the ordered message due and of
+  every unordered message: a first fragment followed by middle fragments in order, never the
+  last, cost each chunk a pass over the run (about N^2 / 2 fragments walked for N chunks). Below
+  the partial delivery point (half the receive buffer by default) no message can start, and
+  nothing is walked now (`a_run_growing_below_the_partial_delivery_point_is_not_walked_for_each_chunk`).
   Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
