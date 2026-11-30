@@ -21,15 +21,19 @@ fn engine(role: RTCDtlsRole) -> SettingEngineBuilder {
     SettingEngineBuilder::new().with_answering_dtls_role(role)
 }
 
-/// An in-band channel created once the association is up is dialed at once. Its DCEP
-/// handshake has the same deadline as one dialed when the association came up (the bug: it
-/// had none, and a lost ACK left it connecting for ever). At the deadline it fails with
-/// `data-channel-failure`, then closes (W3C 6.2.7); a closed channel refuses `send()`.
+/// An in-band channel created once the association is up is dialed at once. When it waits
+/// for its DATA_CHANNEL_ACK to open (`with_data_channel_send_before_ack(false)`; by default it
+/// opens once its OPEN is sent), its DCEP handshake has the same deadline as one dialed when
+/// the association came up (the bug: it had none, and a lost ACK left it connecting for
+/// ever). At the deadline it fails with `data-channel-failure`, then closes (W3C 6.2.7); a
+/// closed channel refuses `send()`.
 #[test]
 fn a_channel_dialed_on_a_live_association_fails_when_its_ack_never_comes() -> Result<()> {
     let mut pair = Pair::with_setting_engines(
         "127.0.0.1:52010",
-        engine(RTCDtlsRole::Client).with_dcep_handshake_timeout(Some(Duration::from_secs(5))),
+        engine(RTCDtlsRole::Client)
+            .with_dcep_handshake_timeout(Some(Duration::from_secs(5)))
+            .with_data_channel_send_before_ack(false),
         "127.0.0.1:52011",
         engine(RTCDtlsRole::Server),
     )?;
@@ -68,9 +72,11 @@ fn a_channel_dialed_on_a_live_association_fails_when_its_ack_never_comes() -> Re
 }
 
 /// W3C webrtc-pc 6.2 `send()`: "If channel.[[ReadyState]] is not "open", throw an
-/// InvalidStateError". An in-band channel dialed on a live association is "connecting" until
-/// its DATA_CHANNEL_ACK, and refuses data until then (RFC 8832's early send is a setting);
-/// once open it sends.
+/// InvalidStateError". An in-band channel dialed on a live association is "connecting" when
+/// `create_data_channel` returns (W3C: "MUST initially be in the "connecting" state"), and
+/// refuses data until it is announced open (once its DATA_CHANNEL_OPEN is sent by default,
+/// at the DATA_CHANNEL_ACK with `with_data_channel_send_before_ack(false)`); once open it
+/// sends.
 #[test]
 fn send_on_a_connecting_channel_is_an_invalid_state_error() -> Result<()> {
     let (mut pair, _first) = Pair::connected(RTCDtlsRole::Client, "first")?;

@@ -531,4 +531,83 @@ impl Pair {
         }
         Ok(())
     }
+
+    /// [`Pair::run_until`] over `path` instead of an instant one: each turn's datagrams
+    /// arrive `path.delay` after they were written (a flight the path holds back later
+    /// still), and the clock moves to the next arrival or timer whenever nothing is due.
+    /// Returns whether `done` came to hold before the deadline; `self.now` is then the instant
+    /// it did.
+    pub fn run_over(&mut self, path: &mut Path, done: impl Fn(&Pair) -> bool) -> Result<bool> {
+        let deadline = self.now + DEADLINE;
+        let mut turns = 0;
+        while !done(self) {
+            if self.now >= deadline || turns >= MAX_TURNS {
+                return Ok(false);
+            }
+            turns += 1;
+            path.in_flight.sort_by_key(|flight| flight.0);
+            while path
+                .in_flight
+                .first()
+                .is_some_and(|flight| flight.0 <= self.now)
+            {
+                let (at, to_answerer, datagrams) = path.in_flight.remove(0);
+                if to_answerer {
+                    self.answerer.deliver(self.offerer.addr, datagrams, at);
+                } else {
+                    self.offerer.deliver(self.answerer.addr, datagrams, at);
+                }
+            }
+            let written = self.offerer.turn()?;
+            if !written.is_empty() {
+                let hold = path.hold_offerer.take().unwrap_or_default();
+                path.in_flight
+                    .push((self.now + path.delay + hold, true, written));
+            }
+            let written = self.answerer.turn()?;
+            if !written.is_empty() {
+                path.in_flight.push((self.now + path.delay, false, written));
+            }
+            if self.offerer.inbox.is_empty() && self.answerer.inbox.is_empty() && !done(self) {
+                let next = [
+                    self.offerer.pc.poll_timeout(),
+                    self.answerer.pc.poll_timeout(),
+                    path.in_flight.iter().map(|flight| flight.0).min(),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                let Some(next) = next else {
+                    return Ok(done(self));
+                };
+                self.now = self.now.max(next);
+                self.offerer.pc.handle_timeout(self.now)?;
+                self.answerer.pc.handle_timeout(self.now)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// A path between the two peers of a [`Pair`] for [`Pair::run_over`]: a one-way delay, and a
+/// flight of the offerer's that it holds back so that later ones overtake it.
+#[derive(Default)]
+pub struct Path {
+    /// The one-way delay of every datagram.
+    pub delay: Duration,
+    /// When set, the next datagrams the offerer writes (one turn's worth) are delayed by this
+    /// much more; it is cleared once used.
+    pub hold_offerer: Option<Duration>,
+    /// Flights on the way: arrival, whether to the answerer, the datagrams.
+    in_flight: Vec<(Instant, bool, Vec<TaggedBytesMut>)>,
+}
+
+impl Path {
+    /// A path with a one-way delay of `delay`.
+    pub fn with_delay(delay: Duration) -> Self {
+        Self {
+            delay,
+            ..Default::default()
+        }
+    }
 }

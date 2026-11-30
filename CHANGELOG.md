@@ -109,6 +109,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **An in-band data channel opens once its DATA_CHANNEL_OPEN is sent, a round trip before
+  the DATA_CHANNEL_ACK** (`conf/perf-3-steady-state`; RFC 8832 section 6: "After the
+  DATA_CHANNEL_OPEN message has been sent, the sender of that message MAY start sending
+  messages containing user data without waiting for the reception of the corresponding
+  DATA_CHANNEL_ACK message"; behaviour row `datachannel.send-before-ack`; audit rows
+  RFC8832-6-14, -6-15, WEBRTC-6.2-1, -6.2-20). A channel this side created stayed
+  "connecting", and `send()` refused, until the peer's ACK came back. Now it is announced open
+  (`OnOpen`, `ready_state()` "open") once its OPEN is queued: `create_data_channel` still
+  returns it "connecting" (W3C), and the open event follows on the next `poll_event`. W3C
+  webrtc-pc opens a channel when "the underlying data transport is ready" ("established and
+  communication is possible") and never mentions the ACK; libwebrtc opens it when the OPEN is
+  sent (`pc/sctp_data_channel.cc`, `SctpDataChannel::UpdateState`). Until the peer is heard on
+  the channel its messages go ordered whatever the channel's ordering (RFC 8832 section 6's
+  MUST, as before), so they arrive behind the OPEN even over a path that reorders
+  (`data_sent_before_the_ack_arrives_on_an_unordered_channel`). The first message on such a
+  channel reaches the peer one one-way delay after `create_data_channel` instead of three
+  (`the_first_message_arrives_a_round_trip_sooner_without_waiting_for_the_ack`). The
+  `with_data_channel_send_before_ack` setting now chooses when the channel opens (it used to
+  let `send()` through on a "connecting" channel); `false`, the `StrictRfc` profile's value,
+  keeps the ACK-wait form, and `with_dcep_handshake_timeout` acts only there: by default a
+  peer that never acknowledges leaves the channel open, as with libwebrtc.
+  Performance: dc-open-before-ack
 - **Regular RTCP reports go about once a second by default: `T_rr_interval` is one second**
   (`conf/perf-3-steady-state`; RFC 4585 section 3.4 (m), "an OPTIONAL minimal interval to be
   used between Regular RTCP packets", which "does not affect transmission scheduling of Early

@@ -790,7 +790,7 @@ impl SettingEngine {
             ice_failed_without_end_of_candidates: false,
             sctp_message_size_limit_without_interleaving: Default::default(),
             data_channel_max_buffer_size: Default::default(),
-            data_channel_send_before_ack: Default::default(),
+            data_channel_send_before_ack: true,
             non_interactive_video: Default::default(),
             dscp_marking: Default::default(),
             data_channel_congestion_coupling: true,
@@ -1245,6 +1245,10 @@ impl SettingEngineBuilder {
     ///
     /// Off by default (RFC 8832 has no such timeout; see [`DataChannel::dcep_handshake_timeout`]).
     /// A channel whose `DATA_CHANNEL_ACK` has not arrived in time gets an error and is closed.
+    /// It applies only to a channel still "connecting": by default an in-band channel opens
+    /// once its DATA_CHANNEL_OPEN is sent
+    /// ([`Self::with_data_channel_send_before_ack`]), so the timeout acts only with that
+    /// setting off.
     ///
     /// # Parameters
     ///
@@ -3468,15 +3472,27 @@ impl SettingEngineBuilder {
         self
     }
 
-    /// Whether `send()` accepts data on an in-band data channel that is still "connecting",
-    /// waiting for the DATA_CHANNEL_ACK of the DATA_CHANNEL_OPEN this side sent. Off by
-    /// default: W3C webrtc-pc 6.2 `send()` says "If channel.\[\[ReadyState\]\] is not "open",
-    /// throw an InvalidStateError", and refuses with [`Error::ErrDataChannelNotOpen`].
+    /// Whether an in-band data channel this side creates is announced open (its open event,
+    /// `readyState` "open", `send()` accepted) once its DATA_CHANNEL_OPEN has been sent
+    /// (`true`, the default), or only when the peer's DATA_CHANNEL_ACK arrives (`false`).
     ///
-    /// `true` is RFC 8832 section 6: "the peer that sent the DATA_CHANNEL_OPEN message MAY
-    /// start sending messages containing user data without waiting for the reception of the
-    /// corresponding DATA_CHANNEL_ACK message". The data goes out ordered behind the OPEN, and
-    /// a peer that implements RFC 8832 (any browser, this engine) takes it as the ACK would.
+    /// `true` is RFC 8832 section 6: "After the DATA_CHANNEL_OPEN message has been sent, the
+    /// sender of that message MAY start sending messages containing user data without waiting
+    /// for the reception of the corresponding DATA_CHANNEL_ACK message". Until the peer is
+    /// heard on the channel its messages go ordered, whatever the channel's ordering ("all
+    /// other messages containing user data and belonging to this data channel MUST be sent
+    /// ordered"), so they arrive behind the OPEN. W3C webrtc-pc (RTCDataChannel) announces a
+    /// channel open "When the RTCDataChannel object's underlying data transport is ready",
+    /// "open" being "The underlying data transport is established and communication is
+    /// possible", and never waits for the ACK; libwebrtc opens the channel when the OPEN is
+    /// sent (`pc/sctp_data_channel.cc`, `SctpDataChannel::UpdateState`). The first message
+    /// on such a channel arrives one round trip sooner than with `false`.
+    ///
+    /// With `false` (the `StrictRfc` profile) the channel stays "connecting" until the ACK,
+    /// and `send()` refuses with [`Error::ErrDataChannelNotOpen`] meanwhile (W3C `send()`: "If
+    /// channel.\[\[ReadyState\]\] is not "open", throw an InvalidStateError"). A DCEP
+    /// handshake timeout ([`Self::with_dcep_handshake_timeout`]) applies to a channel only
+    /// while it is connecting.
     ///
     /// [`Error::ErrDataChannelNotOpen`]: shared::error::Error::ErrDataChannelNotOpen
     pub fn with_data_channel_send_before_ack(mut self, enabled: bool) -> Self {

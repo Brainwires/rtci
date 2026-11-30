@@ -1,22 +1,28 @@
 //! RFC 8832 section 6 and RFC 8831 section 6.7 between two engines, in memory on a virtual
-//! clock: data sent before the DATA_CHANNEL_ACK, and a stream used again after its reset.
+//! clock: a channel open once its DATA_CHANNEL_OPEN is sent, data sent before the
+//! DATA_CHANNEL_ACK, and a stream used again after its reset.
 
 mod dc_common;
 
 use anyhow::Result;
 use bytes::BytesMut;
-use dc_common::Pair;
+use dc_common::{Pair, Path};
 use rtci::data_channel::{RTCDataChannelInit, RTCDataChannelState};
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::RTCDataChannelEvent;
 use rtci::peer_connection::transport::RTCDtlsRole;
+use std::time::Duration;
 
-/// RFC 8832 section 6: "the peer that sent the DATA_CHANNEL_OPEN message MAY start sending
-/// messages containing user data without waiting for the reception of the corresponding
-/// DATA_CHANNEL_ACK message." On an unordered channel that data used to leave unordered and
-/// could overtake the OPEN; sent ordered, it arrives behind it, complete and in order. The
-/// early send is the `with_data_channel_send_before_ack` setting (W3C `send()` refuses a
-/// "connecting" channel by default).
+/// RFC 8832 section 6: "After the DATA_CHANNEL_OPEN message has been sent, the sender of that
+/// message MAY start sending messages containing user data without waiting for the reception
+/// of the corresponding DATA_CHANNEL_ACK message. However, before the DATA_CHANNEL_ACK message
+/// or any other message has been received on a data channel, all other messages containing
+/// user data and belonging to this data channel MUST be sent ordered". By default a channel
+/// this side creates is announced open once its OPEN is written; data sent at once on an
+/// unordered channel goes ordered, so over a path that holds the OPEN back and lets the data
+/// overtake it, the peer still gets the OPEN first and every message, in order. (Sent
+/// unordered, the data would reach a stream the peer has no channel for, and it would reset
+/// the stream.)
 #[test]
 fn data_sent_before_the_ack_arrives_on_an_unordered_channel() -> Result<()> {
     for answerer_role in [RTCDtlsRole::Client, RTCDtlsRole::Server] {
@@ -26,9 +32,7 @@ fn data_sent_before_the_ack_arrives_on_an_unordered_channel() -> Result<()> {
         };
         let mut pair = Pair::with_setting_engines(
             "127.0.0.1:50010",
-            SettingEngineBuilder::new()
-                .with_answering_dtls_role(offerer_role)
-                .with_data_channel_send_before_ack(true),
+            SettingEngineBuilder::new().with_answering_dtls_role(offerer_role),
             "127.0.0.1:50011",
             SettingEngineBuilder::new().with_answering_dtls_role(answerer_role),
         )?;
@@ -39,25 +43,45 @@ fn data_sent_before_the_ack_arrives_on_an_unordered_channel() -> Result<()> {
             "the first channel never opened"
         );
 
-        // The association is up, so the channel is dialed at once and `send` is allowed
-        // although no ACK can have arrived.
-        let mut early = pair.offerer.pc.create_data_channel(
-            "early",
-            Some(RTCDataChannelInit {
-                ordered: false,
-                max_retransmits: Some(0),
-                ..Default::default()
-            }),
-        )?;
-        assert_eq!(early.ready_state(), RTCDataChannelState::Connecting);
+        // 20 ms each way; the flight with the OPEN is held back 30 ms more.
+        let mut path = Path::with_delay(Duration::from_millis(20));
+        path.hold_offerer = Some(Duration::from_millis(30));
+        let early = pair
+            .offerer
+            .pc
+            .create_data_channel(
+                "early",
+                Some(RTCDataChannelInit {
+                    ordered: false,
+                    max_retransmits: Some(0),
+                    ..Default::default()
+                }),
+            )?
+            .id();
+        assert_eq!(
+            pair.offerer.pc.data_channel(early).unwrap().ready_state(),
+            RTCDataChannelState::Connecting,
+            "W3C createDataChannel: \"connecting\" when it returns"
+        );
+        let created = pair.now;
+        assert!(pair.run_over(&mut path, |p| p.offerer.opened().contains(&early))?);
+        assert_eq!(
+            pair.now, created,
+            "{answerer_role}: open once the OPEN is written"
+        );
+        assert!(
+            pair.answerer.opened().len() == 1,
+            "{answerer_role}: no ACK can have come back"
+        );
         let now = pair.now;
+        let mut channel = pair.offerer.pc.data_channel(early).expect("early");
+        assert_eq!(channel.ready_state(), RTCDataChannelState::Open);
         for i in 0..8u8 {
-            early.send(now, BytesMut::from(&[i; 2000][..]))?;
+            channel.send(now, BytesMut::from(&[i; 2000][..]))?;
         }
-        let early = early.id();
 
         assert!(
-            pair.run_until(|p| p.answerer.received.len() == 8)?,
+            pair.run_over(&mut path, |p| p.answerer.received.len() == 8)?,
             "{answerer_role}: {} of 8 early messages arrived",
             pair.answerer.received.len()
         );
@@ -70,8 +94,65 @@ fn data_sent_before_the_ack_arrives_on_an_unordered_channel() -> Result<()> {
             assert!(!is_string);
             assert_eq!(data, &vec![i as u8; 2000], "{answerer_role}: message {i}");
         }
-        assert!(pair.run_until(|p| p.offerer.opened().contains(&early))?);
+        assert_eq!(
+            pair.offerer.events_of(early),
+            vec![RTCDataChannelEvent::OnOpen(early)],
+            "{answerer_role}: opened once, the ACK changing nothing"
+        );
     }
+    Ok(())
+}
+
+/// The time from `create_data_channel` on a live association to the first message, sent when
+/// the channel opens, reaching the peer over a path of 50 ms each way: (open, arrival).
+fn first_message_times(send_before_ack: bool) -> Result<(Duration, Duration)> {
+    let mut pair = Pair::with_setting_engines(
+        "127.0.0.1:50012",
+        SettingEngineBuilder::new()
+            .with_answering_dtls_role(RTCDtlsRole::Server)
+            .with_data_channel_send_before_ack(send_before_ack),
+        "127.0.0.1:50013",
+        SettingEngineBuilder::new().with_answering_dtls_role(RTCDtlsRole::Client),
+    )?;
+    pair.offerer.pc.create_data_channel("first", None)?;
+    pair.negotiate()?;
+    assert!(pair.run_until(|p| !p.offerer.opened().is_empty() && !p.answerer.opened().is_empty())?);
+    let mut path = Path::with_delay(Duration::from_millis(50));
+    let created = pair.now;
+    let channel = pair.offerer.pc.create_data_channel("second", None)?.id();
+    assert!(pair.run_over(&mut path, |p| p.offerer.opened().contains(&channel))?);
+    let opened = pair.now - created;
+    let now = pair.now;
+    pair.offerer
+        .pc
+        .data_channel(channel)
+        .expect("open")
+        .send_text(now, "first")?;
+    assert!(pair.run_over(&mut path, |p| !p.answerer.received.is_empty())?);
+    Ok((opened, pair.now - created))
+}
+
+/// RFC 8832 section 6's early send saves the first message on each in-band channel a round
+/// trip: with the channel open once its OPEN is sent (the default), the message sent at the
+/// open event arrives one one-way delay after `create_data_channel`; waiting for the ACK
+/// (`with_data_channel_send_before_ack(false)`, `StrictRfc`) it opens a round trip later and
+/// the message arrives three one-way delays after.
+#[test]
+fn the_first_message_arrives_a_round_trip_sooner_without_waiting_for_the_ack() -> Result<()> {
+    let (open_early, first_early) = first_message_times(true)?;
+    let (open_ack, first_ack) = first_message_times(false)?;
+    println!(
+        "FIRST-MESSAGE open-before-ack: open {open_early:?}, arrival {first_early:?}; \
+         open-on-ack: open {open_ack:?}, arrival {first_ack:?}"
+    );
+    let ms = Duration::from_millis;
+    assert!(open_early < ms(5), "{open_early:?}");
+    assert!(
+        first_early >= ms(50) && first_early < ms(60),
+        "{first_early:?}"
+    );
+    assert!(open_ack >= ms(100) && open_ack < ms(110), "{open_ack:?}");
+    assert!(first_ack >= ms(150) && first_ack < ms(160), "{first_ack:?}");
     Ok(())
 }
 

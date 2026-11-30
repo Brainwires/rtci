@@ -339,6 +339,7 @@ impl RTCPeerConnection {
             dtls_role,
             max_channels,
         )
+        .with_open_on_open_sent(self.setting_engine.data_channel_send_before_ack)
     }
 
     pub(crate) fn get_srtp_handler(&mut self) -> SrtpHandler<'_> {
@@ -1339,6 +1340,18 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         // A description or a timeout may have moved a transport's state (DTLS to "connecting"
         // when its handshake starts, say): announce it behind what is queued.
         self.announce_transport_states();
+        // An in-band data channel `create_data_channel` dialed on a live association opens
+        // now that it has returned "connecting" (RFC 8832 section 6, W3C "announce the
+        // RTCDataChannel as open"): its open goes up the pipeline as a read.
+        let now = self.pipeline_context.now;
+        match self
+            .get_datachannel_handler()
+            .open_channels_whose_open_was_sent(now)
+        {
+            Ok(true) => self.pump_reads(None),
+            Ok(false) => {}
+            Err(err) => log::warn!("announcing data channels open: {err}"),
+        }
         self.announce_lite_candidate_update();
         // RFC 8108 6.2: a waiting sender leaves a reporting SSRC that said BYE.
         self.redraw_retired_reporting_ssrcs();

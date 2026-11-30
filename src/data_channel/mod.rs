@@ -361,17 +361,13 @@ impl RTCDataChannel<'_> {
 
         // W3C `send()`: "If channel.[[ReadyState]] is not "open", throw an
         // InvalidStateError". A closing channel still has its stream, and refuses. An in-band
-        // channel waiting for its DATA_CHANNEL_ACK is "connecting" and refuses too, unless
-        // the application asked for RFC 8832 section 6's early send ("MAY start sending
-        // messages containing user data without waiting for the reception of the
-        // corresponding DATA_CHANNEL_ACK"; `with_data_channel_send_before_ack`).
-        let early_send = self
-            .peer_connection
-            .setting_engine
-            .data_channel_send_before_ack;
+        // channel this side opened is "open" once its DATA_CHANNEL_OPEN is written (RFC 8832
+        // section 6: the opener "MAY start sending messages containing user data without
+        // waiting for the reception of the corresponding DATA_CHANNEL_ACK"); with
+        // `with_data_channel_send_before_ack(false)` it is "connecting", and refuses, until
+        // the ACK arrives.
         match dc.ready_state {
             RTCDataChannelState::Open if dc.data_channel.is_some() => {}
-            RTCDataChannelState::Connecting if early_send && dc.data_channel.is_some() => {}
             RTCDataChannelState::Closed => return Err(Error::ErrDataChannelClosed),
             _ => return Err(Error::ErrDataChannelNotOpen),
         }
@@ -402,9 +398,10 @@ impl RTCDataChannel<'_> {
     /// # Errors
     ///
     /// - [`Error::ErrDataChannelNotOpen`] if the channel is not "open" yet (W3C
-    ///   InvalidStateError) — wait for the channel's open event before sending; an in-band
-    ///   channel awaiting its DATA_CHANNEL_ACK accepts data only with
-    ///   `SettingEngineBuilder::with_data_channel_send_before_ack`.
+    ///   InvalidStateError) — wait for the channel's open event before sending. An in-band
+    ///   channel this side created opens once its DATA_CHANNEL_OPEN is sent, before the
+    ///   peer's DATA_CHANNEL_ACK (`SettingEngineBuilder::with_data_channel_send_before_ack`,
+    ///   on by default).
     /// - [`Error::ErrDataChannelClosed`] once the channel is gone.
     /// - [`Error::ErrOutboundPacketTooLarge`] if `data` is larger than the negotiated
     ///   [`max_message_size`](crate::peer_connection::transport::RTCSctpTransport::max_message_size).
