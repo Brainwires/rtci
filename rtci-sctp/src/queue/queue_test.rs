@@ -1024,14 +1024,14 @@ fn test_reassembly_queue_forward_tsn_for_unordered_framents() -> Result<()> {
 
 #[test]
 fn test_chunk_set_empty_chunk_set() -> Result<()> {
-    let cset = Chunks::new(0, 0, PayloadProtocolIdentifier::default(), vec![]);
+    let cset = Assembly::new(0, 0, PayloadProtocolIdentifier::default());
     assert!(!cset.is_complete(), "empty chunkSet cannot be complete");
     Ok(())
 }
 
 #[test]
 fn test_chunk_set_push_dup_chunks_to_chunk_set() -> Result<()> {
-    let mut cset = Chunks::new(0, 0, PayloadProtocolIdentifier::default(), vec![]);
+    let mut cset = Assembly::new(0, 0, PayloadProtocolIdentifier::default());
     cset.push(ChunkPayloadData {
         tsn: 100,
         beginning_fragment: true,
@@ -1043,13 +1043,17 @@ fn test_chunk_set_push_dup_chunks_to_chunk_set() -> Result<()> {
         ..Default::default()
     });
     assert!(!complete, "chunk with dup TSN is not complete");
-    assert_eq!(1, cset.chunks.len(), "chunk with dup TSN should be ignored");
+    assert_eq!(
+        1,
+        cset.fragment_count(),
+        "chunk with dup TSN should be ignored"
+    );
     Ok(())
 }
 
 #[test]
 fn test_chunk_set_incomplete_chunk_set_no_beginning() -> Result<()> {
-    let cset = Chunks::new(0, 0, PayloadProtocolIdentifier::default(), vec![]);
+    let cset = Assembly::new(0, 0, PayloadProtocolIdentifier::default());
     assert!(
         !cset.is_complete(),
         "chunkSet not starting with B=1 cannot be complete"
@@ -1059,27 +1063,25 @@ fn test_chunk_set_incomplete_chunk_set_no_beginning() -> Result<()> {
 
 #[test]
 fn test_chunk_set_incomplete_chunk_set_no_contiguous_tsn() -> Result<()> {
-    let cset = Chunks::new(
-        0,
-        0,
-        PayloadProtocolIdentifier::default(),
-        vec![
-            ChunkPayloadData {
-                tsn: 100,
-                beginning_fragment: true,
-                ..Default::default()
-            },
-            ChunkPayloadData {
-                tsn: 101,
-                ..Default::default()
-            },
-            ChunkPayloadData {
-                tsn: 103,
-                ending_fragment: true,
-                ..Default::default()
-            },
-        ],
-    );
+    let mut cset = Assembly::new(0, 0, PayloadProtocolIdentifier::default());
+    for chunk in [
+        ChunkPayloadData {
+            tsn: 100,
+            beginning_fragment: true,
+            ..Default::default()
+        },
+        ChunkPayloadData {
+            tsn: 101,
+            ..Default::default()
+        },
+        ChunkPayloadData {
+            tsn: 103,
+            ending_fragment: true,
+            ..Default::default()
+        },
+    ] {
+        cset.push(chunk);
+    }
     assert!(
         !cset.is_complete(),
         "chunkSet not starting with incontiguous tsn cannot be complete"

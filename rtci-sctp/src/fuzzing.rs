@@ -575,6 +575,61 @@ pub fn bench_recovery_flushes(
     crate::association::recovery_bench::recovery_flushes(association, count, fast, now)
 }
 
+/// Benchmarks (perf-1, review item S1): `n` one-byte middle fragments of one DATA message (neither
+/// B nor E), unordered or ordered, put in a fresh reassembly queue in descending TSN order, as a
+/// peer may send them. Returns the bytes held.
+pub fn reassembly_reverse_fragments(n: u32, unordered: bool) -> usize {
+    let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
+    for i in (1..=n).rev() {
+        queue.push(ChunkPayloadData {
+            tsn: 1000u32.wrapping_add(i),
+            stream_identifier: 0,
+            unordered,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        });
+    }
+    queue.get_num_bytes()
+}
+
+/// Benchmarks (perf-1, review item S2): an established association with TSNs in flight and a
+/// SACK whose Gap Ack Blocks each cover every one of them, handled again and again (the same
+/// SACK changes nothing the second time).
+pub struct SackGapBlocks {
+    association: crate::Association,
+    sack: ChunkSelectiveAck,
+    now: std::time::Instant,
+}
+
+impl SackGapBlocks {
+    /// `in_flight` one-byte messages sent at `now`, and a SACK of `blocks` blocks over all of
+    /// them.
+    pub fn new(in_flight: u32, blocks: usize, now: std::time::Instant) -> Result<Self> {
+        use crate::chunk::chunk_selective_ack::GapAckBlock;
+        let (association, first) = crate::Association::bench_with_in_flight(in_flight, now)?;
+        let every = GapAckBlock {
+            start: 1,
+            end: in_flight.min(u32::from(u16::MAX)) as u16,
+        };
+        let sack = ChunkSelectiveAck {
+            cumulative_tsn_ack: first.wrapping_sub(1),
+            advertised_receiver_window_credit: 1 << 24,
+            gap_ack_blocks: vec![every; blocks],
+            duplicate_tsn: vec![],
+        };
+        Ok(SackGapBlocks {
+            association,
+            sack,
+            now,
+        })
+    }
+
+    /// Handles the SACK once.
+    pub fn handle(&mut self) -> Result<()> {
+        self.association.bench_handle_sack(&self.sack, self.now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

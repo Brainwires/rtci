@@ -4,7 +4,7 @@ use crate::util::*;
 use shared::error::{Error, Result};
 
 use bytes::{Bytes, BytesMut};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A chunk of data from the stream
 #[derive(Debug, PartialEq)]
@@ -34,13 +34,6 @@ pub struct Chunks {
     /// Arrival order, used only to decide which of two ready messages came first.
     /// A counter rather than an instant: this is sequencing, not time.
     arrival: u64,
-    /// The fragments are I-DATA chunks: ordered and checked by their Fragment Sequence
-    /// Number, not by their TSN (RFC 8260 2.2.3).
-    by_fsn: bool,
-    /// The message is in partial delivery (RFC 9260 6.9): its fragments up to this one were
-    /// handed to the application, and `chunks` holds those received after them. The Fragment
-    /// Sequence Number with I-DATA, the TSN otherwise.
-    next_part: Option<u32>,
 }
 
 impl Chunks {
@@ -146,58 +139,237 @@ impl Chunks {
             offset: 0,
             index: 0,
             arrival,
+        }
+    }
+}
+
+/// Extends serial numbers (RFC 1982) to 64 bits, so that a sorted map orders them as serial
+/// number arithmetic does: each value is taken as the one nearest to the last value extended.
+/// What a reassembly queue holds together lies within half the number space (the TSN window,
+/// the sequence numbers it accepts), which serial order needs as well. A map empty again starts
+/// afresh ([`SerialKeys::reset`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct SerialKeys {
+    last: Option<u64>,
+}
+
+/// Where the first value extended goes: far from either end of the 64-bit space, at a multiple
+/// of 2^32.
+const SERIAL_KEY_ORIGIN: u64 = 1 << 62;
+
+impl SerialKeys {
+    fn last_or(&self, origin: u64) -> u64 {
+        self.last.unwrap_or(origin)
+    }
+
+    /// The 32-bit `value` extended (not remembered: see [`SerialKeys::note`]).
+    fn key32(&self, value: u32) -> u64 {
+        let last = self.last_or(SERIAL_KEY_ORIGIN + u64::from(value));
+        let delta = i64::from(value.wrapping_sub(last as u32) as i32);
+        last.wrapping_add_signed(delta)
+    }
+
+    /// The 16-bit `value` extended.
+    fn key16(&self, value: u16) -> u64 {
+        let last = self.last_or(SERIAL_KEY_ORIGIN + u64::from(value));
+        let delta = i64::from(value.wrapping_sub(last as u16) as i16);
+        last.wrapping_add_signed(delta)
+    }
+
+    /// `key` was inserted: the next values are extended near it.
+    fn note(&mut self, key: u64) {
+        self.last = Some(key);
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+/// A message being put together in a [`ReassemblyQueue`]: its fragments in a map ordered by
+/// Fragment Sequence Number (I-DATA) or TSN, so that one arriving anywhere costs no shifting of
+/// the others (perf-1, review item S1: a sorted vector moved every fragment held for one sent
+/// ahead of them). Handed to the application as [`Chunks`], whole or in parts.
+#[derive(Debug, Clone)]
+pub(crate) struct Assembly {
+    pub(crate) ssn: u16,
+    pub(crate) mid: u32,
+    ppi: PayloadProtocolIdentifier,
+    ppid: u32,
+    keys: SerialKeys,
+    frags: BTreeMap<u64, ChunkPayloadData>,
+    /// Arrival order, used only to decide which of two ready messages came first.
+    arrival: u64,
+    /// The fragments are I-DATA chunks: ordered and checked by their Fragment Sequence
+    /// Number, not by their TSN (RFC 8260 2.2.3).
+    by_fsn: bool,
+    /// The message is in partial delivery (RFC 9260 6.9): its fragments up to this one were
+    /// handed to the application, and `frags` holds those received after them. The Fragment
+    /// Sequence Number with I-DATA, the TSN otherwise.
+    next_part: Option<u32>,
+}
+
+impl Assembly {
+    /// An empty set for the DATA fragments of a message, put together by TSN.
+    pub(crate) fn new(arrival: u64, ssn: u16, ppi: PayloadProtocolIdentifier) -> Self {
+        Assembly {
+            ssn,
+            mid: 0,
+            ppi,
+            ppid: ppi.number(),
+            keys: SerialKeys::default(),
+            frags: BTreeMap::new(),
+            arrival,
             by_fsn: false,
             next_part: None,
         }
     }
 
+    /// A set of the DATA fragments `run`, consecutive by TSN.
+    fn from_run(arrival: u64, run: Vec<ChunkPayloadData>) -> Self {
+        let first = run.first();
+        let ppi = first.map(|c| c.payload_type).unwrap_or_default();
+        let mut set = Assembly::new(arrival, 0, ppi);
+        set.ppid = first.map_or(ppi.number(), ChunkPayloadData::ppid);
+        for chunk in run {
+            set.append(chunk);
+        }
+        set
+    }
+
     /// An empty set for the I-DATA fragments of message `mid`.
     fn new_interleaved(arrival: u64, mid: u32) -> Self {
-        Chunks {
+        Assembly {
             ssn: mid as u16,
             mid,
             ppi: PayloadProtocolIdentifier::default(),
             ppid: 0,
-            chunks: vec![],
-            offset: 0,
-            index: 0,
+            keys: SerialKeys::default(),
+            frags: BTreeMap::new(),
             arrival,
             by_fsn: true,
             next_part: None,
         }
     }
 
+    /// The map key of the fragment numbered `value` (FSN or TSN).
+    fn map_key(&self, value: u32) -> u64 {
+        self.keys.key32(value)
+    }
+
+    /// The key a new fragment numbered `value` goes under; `None` when one is held there.
+    fn place(&mut self, value: u32) -> Option<u64> {
+        if self.frags.is_empty() {
+            self.keys.reset();
+        }
+        let key = self.map_key(value);
+        (!self.frags.contains_key(&key)).then_some(key)
+    }
+
     /// Adds an I-DATA fragment at its place by Fragment Sequence Number. `false` for a
     /// fragment already held.
     fn insert_fragment(&mut self, chunk: ChunkPayloadData) -> bool {
-        let idx = self.chunks.partition_point(|c| sna32lt(c.fsn, chunk.fsn));
-        if idx < self.chunks.len() && self.chunks[idx].fsn == chunk.fsn {
+        let Some(key) = self.place(chunk.fsn) else {
             return false;
-        }
+        };
         if chunk.beginning_fragment {
             // Only the first fragment carries the Payload Protocol Identifier.
             self.ppi = chunk.payload_type;
             self.ppid = chunk.ppid();
         }
-        self.chunks.insert(idx, chunk);
+        self.keys.note(key);
+        self.frags.insert(key, chunk);
         true
     }
 
+    /// Adds a DATA fragment at its place by TSN; whether the message is complete with it
+    /// (`false` for a fragment already held).
     pub(crate) fn push(&mut self, chunk: ChunkPayloadData) -> bool {
-        // Binary-search the insertion point (fragments are kept in TSN order),
-        // which also detects duplicates -- instead of an O(n) dup scan plus a
-        // full re-sort of every fragment on each push.
-        let idx = self.chunks.partition_point(|c| sna32lt(c.tsn, chunk.tsn));
-        if idx < self.chunks.len() && self.chunks[idx].tsn == chunk.tsn {
+        let Some(key) = self.place(chunk.tsn) else {
             return false;
-        }
-        if self.chunks.is_empty() && self.next_part.is_none() {
+        };
+        if self.frags.is_empty() && self.next_part.is_none() {
             self.ppid = chunk.ppid();
         }
-        self.chunks.insert(idx, chunk);
-
-        // Check if we now have a complete set
+        self.keys.note(key);
+        self.frags.insert(key, chunk);
         self.is_complete()
+    }
+
+    /// Adds a DATA fragment the caller knows is not held, by TSN.
+    fn append(&mut self, chunk: ChunkPayloadData) {
+        if let Some(key) = self.place(chunk.tsn) {
+            self.keys.note(key);
+            self.frags.insert(key, chunk);
+        }
+    }
+
+    /// How many fragments are held.
+    pub(crate) fn fragment_count(&self) -> usize {
+        self.frags.len()
+    }
+
+    fn has_no_fragment(&self) -> bool {
+        self.frags.is_empty()
+    }
+
+    fn first(&self) -> Option<&ChunkPayloadData> {
+        self.frags.first_key_value().map(|(_, c)| c)
+    }
+
+    /// The bytes held.
+    fn len(&self) -> usize {
+        self.frags.values().map(|c| c.user_data.len()).sum()
+    }
+
+    /// The message whole, as the application reads it.
+    fn into_chunks(self) -> Chunks {
+        let chunks = self.frags.into_values().collect();
+        Chunks {
+            ssn: self.ssn,
+            mid: self.mid,
+            ppi: self.ppi,
+            ppid: self.ppid,
+            chunks,
+            offset: 0,
+            index: 0,
+            arrival: self.arrival,
+        }
+    }
+
+    /// Whether the fragment with `tsn` is held. With I-DATA the fragments are keyed by FSN,
+    /// so they are looked through.
+    fn holds_tsn(&self, tsn: u32) -> bool {
+        if self.by_fsn {
+            self.frags.values().any(|c| c.tsn == tsn)
+        } else {
+            self.frags
+                .get(&self.map_key(tsn))
+                .is_some_and(|c| c.tsn == tsn)
+        }
+    }
+
+    /// Takes out the fragment with `tsn`.
+    fn remove_tsn(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
+        let key = if self.by_fsn {
+            *self.frags.iter().find(|(_, c)| c.tsn == tsn)?.0
+        } else {
+            self.map_key(tsn)
+        };
+        self.frags.remove(&key)
+    }
+
+    /// Takes out the leading fragments up to the first that begins a message (all of them if
+    /// none does).
+    fn take_until_beginning(&mut self) -> Vec<ChunkPayloadData> {
+        let n = self
+            .frags
+            .values()
+            .position(|c| c.beginning_fragment)
+            .unwrap_or(self.frags.len());
+        (0..n)
+            .filter_map(|_| self.frags.pop_first().map(|(_, c)| c))
+            .collect()
     }
 
     pub(crate) fn is_complete(&self) -> bool {
@@ -205,31 +377,22 @@ impl Chunks {
         if self.next_part.is_some() {
             return false;
         }
-        // Condition for complete set
-        //   0. Has at least one chunk.
-        //   1. Begins with beginningFragment set to true
-        //   2. Ends with endingFragment set to true
-        //   3. TSN monotinically increase by 1 from beginning to end
-
-        // 0.
-        let n_chunks = self.chunks.len();
-        if n_chunks == 0 {
+        // Complete: it begins with the B bit, ends with the E bit, and every number between
+        // is held (the map holds each once, so the span of the first and last numbers is one
+        // less than their count). Constant work, so a message of many fragments costs no
+        // rescan on every arrival.
+        let (Some((_, first)), Some((_, last))) =
+            (self.frags.first_key_value(), self.frags.last_key_value())
+        else {
+            return false;
+        };
+        if !first.beginning_fragment || !last.ending_fragment {
             return false;
         }
-
-        // 1.
-        if !self.chunks[0].beginning_fragment {
-            return false;
-        }
-
-        // 2.
-        if !self.chunks[n_chunks - 1].ending_fragment {
-            return false;
-        }
-
+        let n_chunks = self.frags.len();
         if self.by_fsn {
             // RFC 8260 2.2.3: by the Fragment Sequence Numbers, whatever the TSNs are.
-            return contiguous_span(self.chunks[0].fsn, self.chunks[n_chunks - 1].fsn, n_chunks);
+            return contiguous_span(first.fsn, last.fsn, n_chunks);
         }
 
         // 3. Fragments must have contiguous TSN
@@ -238,15 +401,11 @@ impl Chunks {
         //   used by the receiver to reassemble the message.  This means that the
         //   TSNs for each fragment of a fragmented user message MUST be strictly
         //   sequential.
-        // The fragments are kept sorted by TSN with no duplicates (`push`), so they are
-        // contiguous exactly when the first and last TSNs span one less than their count.
-        // Checking that in constant time keeps a message of many fragments from costing a
-        // full rescan on every arrival.
-        contiguous_span(self.chunks[0].tsn, self.chunks[n_chunks - 1].tsn, n_chunks)
+        contiguous_span(first.tsn, last.tsn, n_chunks)
     }
 }
 
-impl Chunks {
+impl Assembly {
     /// The number that orders this message's fragments: the FSN with I-DATA, the TSN
     /// otherwise.
     fn key(&self, c: &ChunkPayloadData) -> u32 {
@@ -258,7 +417,7 @@ impl Chunks {
     /// further than the last fragment. Their count, their bytes, and whether the last of them
     /// ends the message. `None` when the first of them is missing.
     pub(crate) fn leading_run(&self) -> Option<(usize, usize, bool)> {
-        let first = self.chunks.first()?;
+        let first = self.first()?;
         let starts = match self.next_part {
             Some(next) => self.key(first) == next,
             None => first.beginning_fragment,
@@ -268,7 +427,7 @@ impl Chunks {
         }
         let start = self.key(first);
         let (mut count, mut bytes) = (0usize, 0usize);
-        for (i, c) in self.chunks.iter().enumerate() {
+        for (i, c) in self.frags.values().enumerate() {
             if self.key(c) != start.wrapping_add(i as u32) || (i > 0 && c.beginning_fragment) {
                 break;
             }
@@ -291,7 +450,9 @@ impl Chunks {
     /// in partial delivery from the next one on. Returns them and whether they end it.
     fn take_leading(&mut self) -> Option<(Vec<ChunkPayloadData>, bool)> {
         let (count, _, ends) = self.leading_run()?;
-        let taken: Vec<ChunkPayloadData> = self.chunks.drain(..count).collect();
+        let taken: Vec<ChunkPayloadData> = (0..count)
+            .filter_map(|_| self.frags.pop_first().map(|(_, c)| c))
+            .collect();
         let last = taken.last().map(|c| self.key(c)).unwrap_or_default();
         self.next_part = Some(last.wrapping_add(1));
         Some((taken, ends))
@@ -319,8 +480,6 @@ impl Chunks {
             offset: 0,
             index: 0,
             arrival: self.arrival,
-            by_fsn: self.by_fsn,
-            next_part: None,
         }
     }
 }
@@ -354,7 +513,7 @@ pub struct MessagePart {
 /// The message of a stream that is in partial delivery.
 #[derive(Debug)]
 struct Partial {
-    set: Chunks,
+    set: Assembly,
     unordered: bool,
 }
 
@@ -372,10 +531,10 @@ pub(crate) struct PartialAbort {
 enum PartCandidate {
     /// The ordered message that is due, at the front of `ordered`.
     Ordered,
-    /// An unordered I-DATA message, at this index of `unordered_partial`.
-    UnorderedInterleaved(usize),
-    /// An unordered DATA message whose first fragment is at this index of `unordered_chunks`.
-    UnorderedData(usize),
+    /// An unordered I-DATA message, under this key of `unordered_partial`.
+    UnorderedInterleaved(u64),
+    /// An unordered DATA message whose first fragment has this TSN in `unordered_chunks`.
+    UnorderedData(u32),
 }
 
 /// Whether `n` distinct TSNs, sorted, running from `first` to `last` are contiguous.
@@ -383,12 +542,177 @@ fn contiguous_span(first: u32, last: u32, n: usize) -> bool {
     n > 0 && last.wrapping_sub(first) as usize == n - 1
 }
 
-/// Where a chunk held for reordering is in a [`ReassemblyQueue`]: the index of its message
-/// (where it has one) and its own index in it.
+/// Where a chunk held for reordering is in a [`ReassemblyQueue`]: the key of its message, where
+/// it has one.
 enum HeldAt {
-    Ordered { set: usize, chunk: usize },
-    Unordered { chunk: usize },
-    UnorderedInterleaved { set: usize, chunk: usize },
+    Ordered { set: u64 },
+    Unordered,
+    UnorderedInterleaved { set: u64 },
+}
+
+/// The fragments of unordered DATA messages not complete yet, by TSN, with the TSNs of the
+/// beginning and ending fragments among them and the runs of consecutive TSNs held: a fragment
+/// is put in its place, and the message it may complete found and checked, without shifting or
+/// rescanning what is held (perf-1, review item S1).
+#[derive(Debug, Default)]
+pub(crate) struct UnorderedData {
+    keys: SerialKeys,
+    chunks: BTreeMap<u64, ChunkPayloadData>,
+    begins: BTreeSet<u64>,
+    ends: BTreeSet<u64>,
+    /// The runs of consecutive TSNs held: first key -> last key.
+    runs: BTreeMap<u64, u64>,
+}
+
+impl UnorderedData {
+    pub(crate) fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn key(&self, tsn: u32) -> u64 {
+        self.keys.key32(tsn)
+    }
+
+    fn get(&self, tsn: u32) -> Option<&ChunkPayloadData> {
+        self.chunks.get(&self.key(tsn)).filter(|c| c.tsn == tsn)
+    }
+
+    fn contains(&self, tsn: u32) -> bool {
+        self.get(tsn).is_some()
+    }
+
+    /// Holds `chunk`; `false` when its TSN is held already.
+    fn insert(&mut self, chunk: ChunkPayloadData) -> bool {
+        if self.chunks.is_empty() {
+            self.keys.reset();
+        }
+        let key = self.key(chunk.tsn);
+        if self.chunks.contains_key(&key) {
+            return false;
+        }
+        self.keys.note(key);
+        if chunk.beginning_fragment {
+            self.begins.insert(key);
+        }
+        if chunk.ending_fragment {
+            self.ends.insert(key);
+        }
+        self.chunks.insert(key, chunk);
+        let mut first = key;
+        let mut last = key;
+        if let Some((&start, &end)) = self.runs.range(..key).next_back()
+            && end.wrapping_add(1) == key
+        {
+            first = start;
+        }
+        if let Some(end) = self.runs.remove(&key.wrapping_add(1)) {
+            last = end;
+        }
+        self.runs.insert(first, last);
+        true
+    }
+
+    fn remove_key(&mut self, key: u64) -> Option<ChunkPayloadData> {
+        let chunk = self.chunks.remove(&key)?;
+        self.begins.remove(&key);
+        self.ends.remove(&key);
+        if let Some((&start, &end)) = self.runs.range(..=key).next_back() {
+            self.runs.remove(&start);
+            if start < key {
+                self.runs.insert(start, key - 1);
+            }
+            if key < end {
+                self.runs.insert(key + 1, end);
+            }
+        }
+        Some(chunk)
+    }
+
+    /// Takes out the fragment with `tsn`.
+    fn remove(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
+        self.get(tsn)?;
+        self.remove_key(self.key(tsn))
+    }
+
+    /// Takes out the fragments with keys `first..=last`, which are one run.
+    fn take_run(&mut self, first: u64, last: u64) -> Vec<ChunkPayloadData> {
+        let mut taken = self.chunks.split_off(&first);
+        let mut after = taken.split_off(&last.wrapping_add(1));
+        self.chunks.append(&mut after);
+        for key in taken.keys() {
+            self.begins.remove(key);
+            self.ends.remove(key);
+        }
+        if let Some((&start, &end)) = self.runs.range(..=first).next_back() {
+            self.runs.remove(&start);
+            if start < first {
+                self.runs.insert(start, first - 1);
+            }
+            if last < end {
+                self.runs.insert(last + 1, end);
+            }
+        }
+        taken.into_values().collect()
+    }
+
+    /// Takes out every fragment whose TSN is at or before `tsn` in serial order.
+    fn take_through(&mut self, tsn: u32) -> Vec<ChunkPayloadData> {
+        if self.chunks.is_empty() {
+            return vec![];
+        }
+        let key = self.key(tsn).wrapping_add(1);
+        let kept = self.chunks.split_off(&key);
+        let taken = std::mem::replace(&mut self.chunks, kept);
+        let begins = self.begins.split_off(&key);
+        self.begins = begins;
+        let ends = self.ends.split_off(&key);
+        self.ends = ends;
+        let mut runs = self.runs.split_off(&key);
+        if let Some((_, &end)) = self.runs.last_key_value()
+            && end >= key
+        {
+            runs.insert(key, end);
+        }
+        self.runs = runs;
+        taken.into_values().collect()
+    }
+
+    fn clear(&mut self) -> Vec<ChunkPayloadData> {
+        let taken = std::mem::take(self);
+        taken.chunks.into_values().collect()
+    }
+
+    /// The fragments, by TSN.
+    fn iter(&self) -> impl Iterator<Item = &ChunkPayloadData> {
+        self.chunks.values()
+    }
+
+    /// The fragments from the one with `tsn` on, by TSN.
+    fn iter_from(&self, tsn: u32) -> impl Iterator<Item = &ChunkPayloadData> {
+        self.chunks.range(self.key(tsn)..).map(|(_, c)| c)
+    }
+
+    /// The TSNs of the beginning fragments, in order.
+    fn begin_tsns(&self) -> impl Iterator<Item = u32> + '_ {
+        self.begins
+            .iter()
+            .filter_map(|key| self.chunks.get(key).map(|c| c.tsn))
+    }
+
+    /// The message the fragment with `tsn` may complete, if every fragment of it is held: the
+    /// keys of its first and last fragments, the nearest beginning fragment at or before `tsn`
+    /// and the nearest ending fragment at or after it, in one run.
+    fn complete_around(&self, tsn: u32) -> Option<(u64, u64)> {
+        let key = self.key(tsn);
+        let &begin = self.begins.range(..=key).next_back()?;
+        let &end = self.ends.range(key..).next()?;
+        let (&start, &run_end) = self.runs.range(..=begin).next_back()?;
+        (start <= begin && end <= run_end).then_some((begin, end))
+    }
 }
 
 #[derive(Default, Debug)]
@@ -397,16 +721,14 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) next_ssn: u16,
     /// expected SSN for next ordered chunk
     ///
-    /// `ordered`/`unordered` are consumed strictly from the front by `read`;
-    /// `VecDeque` makes that O(1) instead of `Vec::remove(0)`'s full shift.
-    pub(crate) ordered: VecDeque<Chunks>,
+    /// The ordered messages by Stream Sequence Number (Message Identifier with I-DATA), keyed
+    /// by [`SerialKeys`] (`ordered_keys`): one arriving anywhere among them costs no shifting.
+    pub(crate) ordered: BTreeMap<u64, Assembly>,
+    ordered_keys: SerialKeys,
+    /// Complete unordered messages, consumed strictly from the front by `read`.
     pub(crate) unordered: VecDeque<Chunks>,
-    pub(crate) unordered_chunks: Vec<ChunkPayloadData>,
-    /// TSNs of the beginning fragments in `unordered_chunks`, sorted, so the message a new
-    /// fragment may complete is found without rescanning every fragment held.
-    unordered_begins: Vec<u32>,
-    /// TSNs of the ending fragments in `unordered_chunks`, sorted.
-    unordered_ends: Vec<u32>,
+    /// The fragments of unordered DATA messages not complete yet.
+    pub(crate) unordered_chunks: UnorderedData,
     pub(crate) n_bytes: usize,
     /// Monotonic counter stamped onto each reassembled message so `read` can tell which of a
     /// ready ordered and a ready unordered message arrived first.
@@ -417,8 +739,10 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) interleaved: bool,
     /// The Message Identifier of the next ordered message to deliver.
     pub(crate) next_mid: u32,
-    /// The unordered I-DATA messages still incomplete, in Message Identifier order.
-    unordered_partial: Vec<Chunks>,
+    /// The unordered I-DATA messages still incomplete, in Message Identifier order (keyed by
+    /// `partial_keys`).
+    unordered_partial: BTreeMap<u64, Assembly>,
+    partial_keys: SerialKeys,
     /// The message of this stream in partial delivery, if one is (RFC 9260 6.9): at most one
     /// per stream, and no other message of the stream is read until it ends (RFC 6458 3.1.4).
     partial: Option<Partial>,
@@ -431,6 +755,10 @@ pub(crate) struct ReassemblyQueue {
     /// ([`forward_tsn_for_ordered`](Self::forward_tsn_for_ordered),
     /// [`forward_mid`](Self::forward_mid)): the work a chunk costs, one pass per stream.
     pub(crate) forward_passes: usize,
+    /// The work of putting received fragments and messages in their place: one for each
+    /// insertion into a tree (a sorted vector moved every entry after the insertion point).
+    /// What a peer sending fragments out of order costs.
+    pub(crate) placement_work: usize,
 }
 
 impl ReassemblyQueue {
@@ -443,20 +771,21 @@ impl ReassemblyQueue {
         ReassemblyQueue {
             si,
             next_ssn: 0, // From RFC 4960 Sec 6.5:
-            ordered: VecDeque::new(),
+            ordered: BTreeMap::new(),
+            ordered_keys: SerialKeys::default(),
             unordered: VecDeque::new(),
-            unordered_chunks: vec![],
-            unordered_begins: vec![],
-            unordered_ends: vec![],
+            unordered_chunks: UnorderedData::default(),
             n_bytes: 0,
             next_arrival: 0,
             interleaved: false,
             next_mid: 0,
-            unordered_partial: vec![],
+            unordered_partial: BTreeMap::new(),
+            partial_keys: SerialKeys::default(),
             partial: None,
             partial_aborted: None,
             orphans_dropped: 0,
             forward_passes: 0,
+            placement_work: 0,
         }
     }
 
@@ -466,14 +795,20 @@ impl ReassemblyQueue {
     fn push_interleaved(&mut self, chunk: ChunkPayloadData) -> bool {
         let (mid, len) = (chunk.mid, chunk.user_data.len());
         if chunk.unordered {
-            let idx = self
-                .unordered_partial
-                .partition_point(|s| sna32lt(s.mid, mid));
-            if self.unordered_partial.get(idx).is_none_or(|s| s.mid != mid) {
-                self.unordered_partial
-                    .insert(idx, Chunks::new_interleaved(0, mid));
+            if self.unordered_partial.is_empty() {
+                self.partial_keys.reset();
             }
-            let set = &mut self.unordered_partial[idx];
+            let key = self.partial_keys.key32(mid);
+            if !self.unordered_partial.contains_key(&key) {
+                self.placement_work += 1;
+                self.partial_keys.note(key);
+                self.unordered_partial
+                    .insert(key, Assembly::new_interleaved(0, mid));
+            }
+            let Some(set) = self.unordered_partial.get_mut(&key) else {
+                return false;
+            };
+            self.placement_work += 1;
             if !set.insert_fragment(chunk) {
                 return false;
             }
@@ -481,10 +816,12 @@ impl ReassemblyQueue {
             if !set.is_complete() {
                 return false;
             }
-            let mut set = self.unordered_partial.remove(idx);
+            let Some(mut set) = self.unordered_partial.remove(&key) else {
+                return false;
+            };
             set.arrival = self.next_arrival;
             self.next_arrival += 1;
-            self.unordered.push_back(set);
+            self.unordered.push_back(set.into_chunks());
             return true;
         }
 
@@ -502,18 +839,42 @@ impl ReassemblyQueue {
                 }
             });
         }
-        let idx = self.ordered.partition_point(|s| sna32lt(s.mid, mid));
-        if self.ordered.get(idx).is_none_or(|s| s.mid != mid) {
+        let key = self.ordered_place(0, mid);
+        if !self.ordered.contains_key(&key) {
+            self.placement_work += 1;
+            self.ordered_keys.note(key);
             self.ordered
-                .insert(idx, Chunks::new_interleaved(self.next_arrival, mid));
+                .insert(key, Assembly::new_interleaved(self.next_arrival, mid));
             self.next_arrival += 1;
         }
-        let set = &mut self.ordered[idx];
+        let Some(set) = self.ordered.get_mut(&key) else {
+            return false;
+        };
+        self.placement_work += 1;
         if !set.insert_fragment(chunk) {
             return false;
         }
         self.n_bytes += len;
         set.is_complete()
+    }
+
+    /// The key of the ordered message with Stream Sequence Number `ssn` (Message Identifier
+    /// `mid` with I-DATA) in `ordered`.
+    fn ordered_key(&self, ssn: u16, mid: u32) -> u64 {
+        if self.interleaved {
+            self.ordered_keys.key32(mid)
+        } else {
+            self.ordered_keys.key16(ssn)
+        }
+    }
+
+    /// As [`ordered_key`](Self::ordered_key), for a message about to be put in (an empty map
+    /// starts its keys afresh).
+    fn ordered_place(&mut self, ssn: u16, mid: u32) -> u64 {
+        if self.ordered.is_empty() {
+            self.ordered_keys.reset();
+        }
+        self.ordered_key(ssn, mid)
     }
 
     /// The first fragment of an ordered message has arrived, with TSN `tsn`: drops what is held
@@ -526,26 +887,26 @@ impl ReassemblyQueue {
     /// a message of it would be delivered in place of the next use's message with the same
     /// number, or be put together with it and never complete. `place` says where a set's
     /// number is against this message's: `Equal` for its own, `Greater` after it.
-    fn drop_superseded(&mut self, tsn: u32, place: impl Fn(&Chunks) -> std::cmp::Ordering) {
+    fn drop_superseded(&mut self, tsn: u32, place: impl Fn(&Assembly) -> std::cmp::Ordering) {
         use std::cmp::Ordering::{Equal, Greater};
-        let lowest = |set: &Chunks| {
-            set.chunks
-                .iter()
+        let lowest = |set: &Assembly| {
+            set.frags
+                .values()
                 .map(|c| c.tsn)
                 .reduce(|a, b| if sna32lt(b, a) { b } else { a })
         };
         let (mut dropped, mut dropped_bytes) = (0, 0);
-        for set in self.ordered.iter_mut() {
+        for set in self.ordered.values_mut() {
             if set.next_part.is_some() {
                 continue;
             }
             match place(set) {
                 Greater if lowest(set).is_some_and(|t| sna32lt(t, tsn)) => {
-                    dropped += set.chunks.len();
+                    dropped += set.frags.len();
                     dropped_bytes += set.len();
-                    set.chunks.clear();
+                    set.frags.clear();
                 }
-                Equal => set.chunks.retain(|c| {
+                Equal => set.frags.retain(|_, c| {
                     let stale = sna32lt(c.tsn, tsn);
                     if stale {
                         dropped += 1;
@@ -557,7 +918,7 @@ impl ReassemblyQueue {
             }
         }
         if dropped > 0 {
-            self.ordered.retain(|s| !s.chunks.is_empty());
+            self.ordered.retain(|_, s| !s.has_no_fragment());
             self.subtract_num_bytes(dropped_bytes);
             self.orphans_dropped += dropped;
         }
@@ -577,33 +938,29 @@ impl ReassemblyQueue {
             // first included, have TSNs below its own, all received, and none is here.
             let mid = chunk.mid;
             return if chunk.unordered {
-                !self.unordered_partial.iter().any(|s| s.mid == mid)
+                !self
+                    .unordered_partial
+                    .get(&self.partial_keys.key32(mid))
+                    .is_some_and(|s| s.mid == mid)
             } else {
-                !self.ordered.iter().any(|s| s.mid == mid)
+                !self
+                    .ordered
+                    .get(&self.ordered_key(0, mid))
+                    .is_some_and(|s| s.mid == mid)
             };
         }
         if chunk.unordered {
-            let idx = self
-                .unordered_chunks
-                .partition_point(|c| sna32lt(c.tsn, before));
-            return self
-                .unordered_chunks
-                .get(idx)
-                .is_none_or(|c| c.tsn != before);
+            return !self.unordered_chunks.contains(before);
         }
         let ssn = chunk.stream_sequence_number;
-        let idx = self.ordered.partition_point(|s| sna16lt(s.ssn, ssn));
-        match self.ordered.get(idx) {
-            Some(s) if s.ssn == ssn => {
-                let i = s.chunks.partition_point(|c| sna32lt(c.tsn, before));
-                s.chunks.get(i).is_none_or(|c| c.tsn != before)
-            }
+        match self.ordered.get(&self.ordered_key(ssn, 0)) {
+            Some(s) if s.ssn == ssn => !s.holds_tsn(before),
             _ => true,
         }
     }
 
     /// Whether an ordered message is the next one to deliver, or one before it.
-    fn is_due(&self, set: &Chunks) -> bool {
+    fn is_due(&self, set: &Assembly) -> bool {
         if self.interleaved {
             sna32lte(set.mid, self.next_mid)
         } else {
@@ -634,7 +991,7 @@ impl ReassemblyQueue {
         }
         let mut dropped = 0;
         if unordered {
-            self.unordered_partial.retain(|s| {
+            self.unordered_partial.retain(|_, s| {
                 let keep = sna32gt(s.mid, mid);
                 if !keep {
                     dropped += s.len();
@@ -642,7 +999,7 @@ impl ReassemblyQueue {
                 keep
             });
         } else {
-            self.ordered.retain(|s| {
+            self.ordered.retain(|_, s| {
                 let keep = sna32gt(s.mid, mid) || s.is_complete();
                 if !keep {
                     dropped += s.len();
@@ -685,24 +1042,13 @@ impl ReassemblyQueue {
         }
 
         if chunk.unordered {
-            // First, insert into unordered_chunks array
             let tsn = chunk.tsn;
-            let idx = self
-                .unordered_chunks
-                .partition_point(|c| sna32lt(c.tsn, tsn));
-            if idx < self.unordered_chunks.len() && self.unordered_chunks[idx].tsn == tsn {
+            if self.unordered_chunks.contains(tsn) {
                 return false;
             }
             self.n_bytes += chunk.user_data.len();
-            if chunk.beginning_fragment {
-                let i = self.unordered_begins.partition_point(|&t| sna32lt(t, tsn));
-                self.unordered_begins.insert(i, tsn);
-            }
-            if chunk.ending_fragment {
-                let i = self.unordered_ends.partition_point(|&t| sna32lt(t, tsn));
-                self.unordered_ends.insert(i, tsn);
-            }
-            self.unordered_chunks.insert(idx, chunk);
+            self.placement_work += 1;
+            self.unordered_chunks.insert(chunk);
 
             // Find the message this chunk completes, if any, and append it to the
             // unordered array.
@@ -733,12 +1079,12 @@ impl ReassemblyQueue {
 
             self.n_bytes += chunk.user_data.len();
 
-            // `ordered` is kept sorted by SSN, so binary-search for the chunk
-            // set instead of scanning linearly (O(N) per arriving chunk when
-            // the application drains slower than data arrives).
+            // `ordered` is a map by SSN: the message's set is found, or put in, without
+            // scanning or shifting the others.
             let ssn = chunk.stream_sequence_number;
-            let idx = self.ordered.partition_point(|s| sna16lt(s.ssn, ssn));
-            if let Some(s) = self.ordered.get_mut(idx)
+            let key = self.ordered_place(ssn, 0);
+            self.placement_work += 1;
+            if let Some(s) = self.ordered.get_mut(&key)
                 && s.ssn == ssn
             {
                 return s.push(chunk);
@@ -746,10 +1092,12 @@ impl ReassemblyQueue {
 
             // If not found, create a new chunkSet and insert it in SSN order
             // (this branch is only reached for ordered chunks).
-            let mut cset = Chunks::new(self.next_arrival, ssn, chunk.payload_type, vec![]);
+            let mut cset = Assembly::new(self.next_arrival, ssn, chunk.payload_type);
             self.next_arrival += 1;
             let ok = cset.push(chunk);
-            self.ordered.insert(idx, cset);
+            self.placement_work += 1;
+            self.ordered_keys.note(key);
+            self.ordered.insert(key, cset);
 
             ok
         }
@@ -781,11 +1129,11 @@ impl ReassemblyQueue {
             if chunk.unordered || chunk.stream_sequence_number != p.set.ssn {
                 return Some(chunk);
             }
-            let before = p.set.chunks.len();
+            let before = p.set.fragment_count();
             if sna32gte(chunk.tsn, next) {
                 p.set.push(chunk);
             }
-            if p.set.chunks.len() > before {
+            if p.set.fragment_count() > before {
                 self.n_bytes += len;
             }
             return None;
@@ -794,28 +1142,21 @@ impl ReassemblyQueue {
         {
             return Some(chunk);
         }
-        p.set.chunks.push(chunk);
+        p.set.append(chunk);
         self.n_bytes += len;
         // The fragments after it may have come first.
         while let Some(tsn) = p.set.expected_tail() {
-            let idx = self
-                .unordered_chunks
-                .partition_point(|c| sna32lt(c.tsn, tsn));
             if self
                 .unordered_chunks
-                .get(idx)
-                .is_none_or(|c| c.tsn != tsn || c.beginning_fragment)
+                .get(tsn)
+                .is_none_or(|c| c.beginning_fragment)
             {
                 break;
             }
-            let c = self.unordered_chunks.remove(idx);
-            if c.ending_fragment {
-                let i = self.unordered_ends.partition_point(|&t| sna32lt(t, tsn));
-                if self.unordered_ends.get(i) == Some(&tsn) {
-                    self.unordered_ends.remove(i);
-                }
-            }
-            p.set.chunks.push(c);
+            let Some(c) = self.unordered_chunks.remove(tsn) else {
+                break;
+            };
+            p.set.append(c);
         }
         None
     }
@@ -828,36 +1169,8 @@ impl ReassemblyQueue {
     /// the TSNs between them are all held. Each step is a binary search, so a peer sending
     /// many fragments that never complete costs no rescan of what is already held.
     pub(crate) fn find_complete_unordered_chunk_set(&mut self, tsn: u32) -> Option<Chunks> {
-        let bi = self.unordered_begins.partition_point(|&t| sna32lte(t, tsn));
-        if bi == 0 {
-            return None;
-        }
-        let begin_tsn = self.unordered_begins[bi - 1];
-        let ei = self.unordered_ends.partition_point(|&t| sna32lt(t, tsn));
-        if ei == self.unordered_ends.len() {
-            return None;
-        }
-        let end_tsn = self.unordered_ends[ei];
-
-        let start_idx = self
-            .unordered_chunks
-            .partition_point(|c| sna32lt(c.tsn, begin_tsn));
-        let end_idx = self
-            .unordered_chunks
-            .partition_point(|c| sna32lt(c.tsn, end_tsn));
-        if end_idx >= self.unordered_chunks.len()
-            || self.unordered_chunks[start_idx].tsn != begin_tsn
-            || self.unordered_chunks[end_idx].tsn != end_tsn
-            || !contiguous_span(begin_tsn, end_tsn, end_idx - start_idx + 1)
-        {
-            return None;
-        }
-
-        // Extract the range of chunks
-        self.unordered_begins.remove(bi - 1);
-        self.unordered_ends.remove(ei);
-        let chunks: Vec<ChunkPayloadData> =
-            self.unordered_chunks.drain(start_idx..=end_idx).collect();
+        let (begin, end) = self.unordered_chunks.complete_around(tsn)?;
+        let chunks = self.unordered_chunks.take_run(begin, end);
         let arrival = self.next_arrival;
         self.next_arrival += 1;
         Some(Chunks::new(arrival, 0, chunks[0].payload_type, chunks))
@@ -876,11 +1189,11 @@ impl ReassemblyQueue {
         }
 
         // Check ordered sets
-        if !self.ordered.is_empty() {
-            let cset = &self.ordered[0];
-            if cset.is_complete() && self.is_due(cset) {
-                return true;
-            }
+        if let Some(cset) = self.ordered.values().next()
+            && cset.is_complete()
+            && self.is_due(cset)
+        {
+            return true;
         }
         false
     }
@@ -889,8 +1202,8 @@ impl ReassemblyQueue {
         self.unordered.front()
     }
 
-    fn readable_ordered_chunks(&self) -> Option<&Chunks> {
-        let ordered = self.ordered.front();
+    fn readable_ordered_chunks(&self) -> Option<&Assembly> {
+        let ordered = self.ordered.values().next();
         if let Some(chunks) = ordered {
             if !chunks.is_complete() {
                 return None;
@@ -913,19 +1226,19 @@ impl ReassemblyQueue {
             self.readable_ordered_chunks(),
         ) {
             if unordered_chunks.arrival < ordered_chunks.arrival {
-                self.unordered.pop_front().unwrap()
+                self.unordered.pop_front()?
             } else {
                 let (ssn, mid) = (ordered_chunks.ssn, ordered_chunks.mid);
                 self.delivered(ssn, mid);
-                self.ordered.pop_front().unwrap()
+                self.ordered.pop_first()?.1.into_chunks()
             }
         } else {
             // Check unordered first
             if !self.unordered.is_empty() {
-                self.unordered.pop_front().unwrap()
-            } else if !self.ordered.is_empty() {
+                self.unordered.pop_front()?
+            } else {
                 // Now, check ordered
-                let chunks = &self.ordered[0];
+                let chunks = self.ordered.values().next()?;
                 if !chunks.is_complete() {
                     return None;
                 }
@@ -934,9 +1247,7 @@ impl ReassemblyQueue {
                 }
                 let (ssn, mid) = (chunks.ssn, chunks.mid);
                 self.delivered(ssn, mid);
-                self.ordered.pop_front().unwrap()
-            } else {
-                return None;
+                self.ordered.pop_first()?.1.into_chunks()
             }
         };
 
@@ -956,15 +1267,13 @@ impl ReassemblyQueue {
         }
         let num_bytes = self
             .ordered
-            .iter()
+            .values()
             .filter(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete())
-            .fold(0, |n, s| {
-                n + s.chunks.iter().fold(0, |acc, c| acc + c.user_data.len())
-            });
+            .fold(0, |n, s| n + s.len());
         self.subtract_num_bytes(num_bytes);
 
         self.ordered
-            .retain(|s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
+            .retain(|_, s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
 
         // Finally, forward next_ssn
         if sna16lte(self.next_ssn, last_ssn) {
@@ -990,27 +1299,9 @@ impl ReassemblyQueue {
         }) {
             self.abort_partial();
         }
-        let mut last_idx: isize = -1;
-        for (i, c) in self.unordered_chunks.iter().enumerate() {
-            if sna32gt(c.tsn, new_cumulative_tsn) {
-                break;
-            }
-            last_idx = i as isize;
+        for c in self.unordered_chunks.take_through(new_cumulative_tsn) {
+            self.subtract_num_bytes(c.user_data.len());
         }
-        if last_idx >= 0 {
-            for i in 0..(last_idx + 1) as usize {
-                self.subtract_num_bytes(self.unordered_chunks[i].user_data.len());
-            }
-            self.unordered_chunks.drain(..(last_idx + 1) as usize);
-        }
-        let n = self
-            .unordered_begins
-            .partition_point(|&t| sna32lte(t, new_cumulative_tsn));
-        self.unordered_begins.drain(..n);
-        let n = self
-            .unordered_ends
-            .partition_point(|&t| sna32lte(t, new_cumulative_tsn));
-        self.unordered_ends.drain(..n);
     }
 
     /// RFC 6525 5.2.4 G4, G5 and 5.2.7 H5: the TSNs and Stream Sequence Numbers start over.
@@ -1026,26 +1317,24 @@ impl ReassemblyQueue {
             self.abort_partial();
         }
         let mut dropped = 0;
-        for set in std::mem::take(&mut self.ordered) {
+        for set in std::mem::take(&mut self.ordered).into_values() {
             if set.is_complete() {
                 // Readable whatever its number: the numbers before it will not come.
-                self.unordered.push_back(set);
+                self.unordered.push_back(set.into_chunks());
             } else {
                 dropped += set.len();
             }
         }
         dropped += self
             .unordered_chunks
-            .drain(..)
+            .clear()
+            .iter()
             .map(|c| c.user_data.len())
             .sum::<usize>();
-        dropped += self
-            .unordered_partial
-            .drain(..)
+        dropped += std::mem::take(&mut self.unordered_partial)
+            .values()
             .map(|s| s.len())
             .sum::<usize>();
-        self.unordered_begins.clear();
-        self.unordered_ends.clear();
         self.subtract_num_bytes(dropped);
         self.next_ssn = 0;
         self.next_mid = 0;
@@ -1079,24 +1368,23 @@ impl ReassemblyQueue {
             // One set is one message (one Message Identifier): its fragment with the lowest
             // FSN is the earliest sent of those held. Without the B bit, and with every TSN
             // below it received, the first fragment went elsewhere.
-            let orphaned = |s: &Chunks| {
+            let orphaned = |s: &Assembly| {
                 s.next_part.is_none()
-                    && s.chunks
-                        .first()
+                    && s.first()
                         .is_some_and(|c| !c.beginning_fragment && below_received(c.tsn))
             };
-            self.unordered_partial.retain(|s| {
+            self.unordered_partial.retain(|_, s| {
                 let keep = !orphaned(s);
                 if !keep {
-                    dropped += s.chunks.len();
+                    dropped += s.fragment_count();
                     dropped_bytes += s.len();
                 }
                 keep
             });
-            self.ordered.retain(|s| {
+            self.ordered.retain(|_, s| {
                 let keep = !orphaned(s);
                 if !keep {
-                    dropped += s.chunks.len();
+                    dropped += s.fragment_count();
                     dropped_bytes += s.len();
                 }
                 keep
@@ -1106,32 +1394,28 @@ impl ReassemblyQueue {
             // the orphaned rest of an earlier message that had the same number in front of a
             // later message's fragments. Its leading fragments up to the first B bit go when
             // the TSN before the first of them has been received: it is not in the set.
-            for set in self.ordered.iter_mut() {
+            for set in self.ordered.values_mut() {
                 if set.next_part.is_some() {
                     continue;
                 }
-                let Some(first) = set.chunks.first() else {
+                let Some(first) = set.first() else {
                     continue;
                 };
                 if first.beginning_fragment || !below_received(first.tsn) {
                     continue;
                 }
-                let n = set
-                    .chunks
-                    .iter()
-                    .position(|c| c.beginning_fragment)
-                    .unwrap_or(set.chunks.len());
-                for c in set.chunks.drain(..n) {
+                for c in set.take_until_beginning() {
                     dropped += 1;
                     dropped_bytes += c.user_data.len();
                 }
-                if let Some(c) = set.chunks.first() {
+                if let Some(c) = set.first() {
                     // What is left is another message: its own protocol identifier.
-                    set.ppi = c.payload_type;
-                    set.ppid = c.ppid();
+                    let (ppi, ppid) = (c.payload_type, c.ppid());
+                    set.ppi = ppi;
+                    set.ppid = ppid;
                 }
             }
-            self.ordered.retain(|s| !s.chunks.is_empty());
+            self.ordered.retain(|_, s| !s.has_no_fragment());
 
             // Unordered: a fragment without the B bit whose TSN before it was received and is
             // not held here, or was itself dropped as an orphan, and the fragments that follow
@@ -1139,7 +1423,7 @@ impl ReassemblyQueue {
             let mut prev_kept: Option<u32> = None;
             let mut prev_dropped: Option<u32> = None;
             let mut drop_tsns = vec![];
-            for c in &self.unordered_chunks {
+            for c in self.unordered_chunks.iter() {
                 let before = c.tsn.wrapping_sub(1);
                 let orphan = !c.beginning_fragment
                     && (prev_dropped == Some(before)
@@ -1151,19 +1435,11 @@ impl ReassemblyQueue {
                     prev_kept = Some(c.tsn);
                 }
             }
-            if !drop_tsns.is_empty() {
-                let mut i = 0;
-                self.unordered_chunks.retain(|c| {
-                    if drop_tsns.get(i) == Some(&c.tsn) {
-                        i += 1;
-                        dropped += 1;
-                        dropped_bytes += c.user_data.len();
-                        false
-                    } else {
-                        true
-                    }
-                });
-                self.unordered_ends.retain(|t| !drop_tsns.contains(t));
+            for tsn in drop_tsns {
+                if let Some(c) = self.unordered_chunks.remove(tsn) {
+                    dropped += 1;
+                    dropped_bytes += c.user_data.len();
+                }
             }
         }
         self.subtract_num_bytes(dropped_bytes);
@@ -1176,25 +1452,20 @@ impl ReassemblyQueue {
     /// partial delivery (RFC 9260 6.9). A chunk of a message the application can read now,
     /// or has read part of, is not.
     fn held_for_reordering(&self, tsn: u32) -> Option<HeldAt> {
-        let at = |chunks: &[ChunkPayloadData]| {
-            let i = chunks.partition_point(|c| sna32lt(c.tsn, tsn));
-            (chunks.get(i).is_some_and(|c| c.tsn == tsn)).then_some(i)
-        };
-        for (set, s) in self.ordered.iter().enumerate() {
+        for (i, (&set, s)) in self.ordered.iter().enumerate() {
             // With I-DATA the fragments are in FSN order, which is their TSN order too: the
             // sender numbers a message's fragments in sequence (RFC 8260 2.1).
-            if let Some(chunk) = at(&s.chunks) {
-                let readable = set == 0 && s.is_complete() && self.is_due(s);
-                return (!readable && s.next_part.is_none())
-                    .then_some(HeldAt::Ordered { set, chunk });
+            if s.holds_tsn(tsn) {
+                let readable = i == 0 && s.is_complete() && self.is_due(s);
+                return (!readable && s.next_part.is_none()).then_some(HeldAt::Ordered { set });
             }
         }
-        if let Some(chunk) = at(&self.unordered_chunks) {
-            return Some(HeldAt::Unordered { chunk });
+        if self.unordered_chunks.contains(tsn) {
+            return Some(HeldAt::Unordered);
         }
-        for (set, s) in self.unordered_partial.iter().enumerate() {
-            if let Some(chunk) = at(&s.chunks) {
-                return Some(HeldAt::UnorderedInterleaved { set, chunk });
+        for (&set, s) in &self.unordered_partial {
+            if s.holds_tsn(tsn) {
+                return Some(HeldAt::UnorderedInterleaved { set });
             }
         }
         None
@@ -1210,31 +1481,20 @@ impl ReassemblyQueue {
     /// reordering" to take a chunk that fills a gap. Returns its user data's length.
     pub(crate) fn remove_held(&mut self, tsn: u32) -> Option<usize> {
         let chunk = match self.held_for_reordering(tsn)? {
-            HeldAt::Ordered { set, chunk } => {
-                let c = self.ordered[set].chunks.remove(chunk);
-                if self.ordered[set].chunks.is_empty() {
-                    self.ordered.remove(set);
+            HeldAt::Ordered { set } => {
+                let s = self.ordered.get_mut(&set)?;
+                let c = s.remove_tsn(tsn)?;
+                if s.has_no_fragment() {
+                    self.ordered.remove(&set);
                 }
                 c
             }
-            HeldAt::Unordered { chunk } => {
-                let c = self.unordered_chunks.remove(chunk);
-                if c.beginning_fragment
-                    && let Some(i) = self.unordered_begins.iter().position(|&t| t == tsn)
-                {
-                    self.unordered_begins.remove(i);
-                }
-                if c.ending_fragment
-                    && let Some(i) = self.unordered_ends.iter().position(|&t| t == tsn)
-                {
-                    self.unordered_ends.remove(i);
-                }
-                c
-            }
-            HeldAt::UnorderedInterleaved { set, chunk } => {
-                let c = self.unordered_partial[set].chunks.remove(chunk);
-                if self.unordered_partial[set].chunks.is_empty() {
-                    self.unordered_partial.remove(set);
+            HeldAt::Unordered => self.unordered_chunks.remove(tsn)?,
+            HeldAt::UnorderedInterleaved { set } => {
+                let s = self.unordered_partial.get_mut(&set)?;
+                let c = s.remove_tsn(tsn)?;
+                if s.has_no_fragment() {
+                    self.unordered_partial.remove(&set);
                 }
                 c
             }
@@ -1295,7 +1555,7 @@ impl ReassemblyQueue {
     /// on, without a gap, come to `threshold` bytes or more. Ordered, only the one that is
     /// due (the next Stream Sequence Number or Message Identifier); unordered, the first such.
     fn part_candidate(&self, threshold: usize) -> Option<PartCandidate> {
-        if let Some(set) = self.ordered.front()
+        if let Some(set) = self.ordered.values().next()
             && self.is_due(set)
             && set
                 .leading_run()
@@ -1303,18 +1563,15 @@ impl ReassemblyQueue {
         {
             return Some(PartCandidate::Ordered);
         }
-        if let Some(i) = self.unordered_partial.iter().position(|set| {
+        if let Some((&key, _)) = self.unordered_partial.iter().find(|(_, set)| {
             set.leading_run()
                 .is_some_and(|(_, bytes, ends)| !ends && bytes >= threshold)
         }) {
-            return Some(PartCandidate::UnorderedInterleaved(i));
+            return Some(PartCandidate::UnorderedInterleaved(key));
         }
-        for &begin in &self.unordered_begins {
-            let start = self
-                .unordered_chunks
-                .partition_point(|c| sna32lt(c.tsn, begin));
+        for begin in self.unordered_chunks.begin_tsns() {
             let mut bytes = 0;
-            for (i, c) in self.unordered_chunks[start..].iter().enumerate() {
+            for (i, c) in self.unordered_chunks.iter_from(begin).enumerate() {
                 if c.tsn != begin.wrapping_add(i as u32)
                     || (i > 0 && c.beginning_fragment)
                     || c.ending_fragment
@@ -1324,7 +1581,7 @@ impl ReassemblyQueue {
                 bytes += c.user_data.len();
             }
             if bytes >= threshold && bytes > 0 {
-                return Some(PartCandidate::UnorderedData(start));
+                return Some(PartCandidate::UnorderedData(begin));
             }
         }
         None
@@ -1372,32 +1629,32 @@ impl ReassemblyQueue {
         }
         let (mut set, unordered) = match self.part_candidate(threshold.max(1))? {
             PartCandidate::Ordered => {
-                let set = self.ordered.pop_front()?;
+                let (_, set) = self.ordered.pop_first()?;
                 // The messages after it are due once it ends.
                 self.delivered(set.ssn, set.mid);
                 (set, false)
             }
-            PartCandidate::UnorderedInterleaved(i) => (self.unordered_partial.remove(i), true),
-            PartCandidate::UnorderedData(start) => {
-                let begin = self.unordered_chunks[start].tsn;
-                let mut end = start;
-                while self.unordered_chunks.get(end + 1).is_some_and(|c| {
-                    c.tsn == begin.wrapping_add((end + 1 - start) as u32)
-                        && !c.beginning_fragment
-                        && !c.ending_fragment
-                }) {
-                    end += 1;
-                }
-                let run: Vec<ChunkPayloadData> = self.unordered_chunks.drain(start..=end).collect();
-                let bi = self
-                    .unordered_begins
-                    .partition_point(|&t| sna32lt(t, begin));
-                if self.unordered_begins.get(bi) == Some(&begin) {
-                    self.unordered_begins.remove(bi);
-                }
+            PartCandidate::UnorderedInterleaved(key) => {
+                (self.unordered_partial.remove(&key)?, true)
+            }
+            PartCandidate::UnorderedData(begin) => {
+                // The first fragment and those after it without a gap, a B bit or an E bit.
+                let count = self
+                    .unordered_chunks
+                    .iter_from(begin)
+                    .enumerate()
+                    .take_while(|(i, c)| {
+                        c.tsn == begin.wrapping_add(*i as u32)
+                            && (*i == 0 || (!c.beginning_fragment && !c.ending_fragment))
+                    })
+                    .count();
+                let first = self.unordered_chunks.key(begin);
+                let run = self
+                    .unordered_chunks
+                    .take_run(first, first + count.saturating_sub(1) as u64);
                 let arrival = self.next_arrival;
                 self.next_arrival += 1;
-                (Chunks::new(arrival, 0, run[0].payload_type, run), true)
+                (Assembly::from_run(arrival, run), true)
             }
         };
         let (taken, ends) = set.take_leading()?;

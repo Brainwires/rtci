@@ -248,7 +248,7 @@ impl<'a> fmt::Display for MessageIntegrity<'a> {
 impl<'a> Setter for MessageIntegrity<'a> {
     // add_to adds MESSAGE-INTEGRITY attribute to message.
     //
-    // CPU costly, see BenchmarkMessageIntegrity_AddTo.
+    // CPU costly, see the `STUN/BenchmarkMessageIntegrity_AddTo` bench.
     fn add_to(&self, m: &mut Message) -> Result<()> {
         add_integrity(
             m,
@@ -330,7 +330,7 @@ impl<'a> MessageIntegrity<'a> {
     /// [`Validator`](crate::validated::Validator) instead, which runs this check and then
     /// exposes only the attributes it covers (RFC 8489 section 9).
     ///
-    /// CPU costly, see BenchmarkMessageIntegrity_Check.
+    /// CPU costly, see the `STUN/BenchmarkMessageIntegrity_Check` bench.
     pub fn check(m: &mut Message, key: &[u8], crypto: &dyn RTCCrypto) -> Result<()> {
         check_integrity(
             m,

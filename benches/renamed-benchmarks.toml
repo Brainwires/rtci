@@ -1,0 +1,375 @@
+# Benchmarks renamed, so that a comparison with a base from before the rename still compares them.
+#
+# Every benchmark name starts with its crate's name without `rtci-` (`RTP/`, `SDP/`, `SRTP/`, ...;
+# scripts/check-bench-names.py). Before that `rtci-rtp` and `rtci-sdp` both had a
+# "Benchmark Marshal" and a "Benchmark Unmarshal ", and the comparison kept only the last of each
+# (the RTP figures were never compared). scripts/bench-compare.sh marks which bench target each
+# line of a round came from, and scripts/bench-compare.py renames the BASE tree's lines with this
+# table (a line is renamed only when it came from the crate named here), so the first comparison
+# against a base from before the rename compares old against new names. Once no base in use is
+# that old (the release after the one that renamed them), the table can be emptied.
+#
+#   [[renamed]]
+#   crate = "rtci-rtp"            # the bench target's package
+#   old = "Benchmark Marshal"     # the name the base prints
+#   new = "RTP/Marshal"           # the name the head prints
+
+[[renamed]]
+crate = "rtci-rtp"
+old = "Benchmark MarshalTo"
+new = "RTP/MarshalTo"
+
+[[renamed]]
+crate = "rtci-rtp"
+old = "Benchmark Marshal"
+new = "RTP/Marshal"
+
+[[renamed]]
+crate = "rtci-rtp"
+old = "Benchmark Unmarshal "
+new = "RTP/Unmarshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "SenderReport MarshalTo"
+new = "RTCP/SenderReport MarshalTo"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "SenderReport Marshal"
+new = "RTCP/SenderReport Marshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "SenderReport Unmarshal"
+new = "RTCP/SenderReport Unmarshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "ReceiverReport MarshalTo"
+new = "RTCP/ReceiverReport MarshalTo"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "ReceiverReport Marshal"
+new = "RTCP/ReceiverReport Marshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "ReceiverReport Unmarshal"
+new = "RTCP/ReceiverReport Unmarshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "PictureLossIndication MarshalTo"
+new = "RTCP/PictureLossIndication MarshalTo"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "PictureLossIndication Marshal"
+new = "RTCP/PictureLossIndication Marshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "PictureLossIndication Unmarshal"
+new = "RTCP/PictureLossIndication Unmarshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "TransportLayerNack MarshalTo"
+new = "RTCP/TransportLayerNack MarshalTo"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "TransportLayerNack Marshal"
+new = "RTCP/TransportLayerNack Marshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "TransportLayerNack Unmarshal"
+new = "RTCP/TransportLayerNack Unmarshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "Goodbye MarshalTo"
+new = "RTCP/Goodbye MarshalTo"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "Goodbye Marshal"
+new = "RTCP/Goodbye Marshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "Goodbye Unmarshal"
+new = "RTCP/Goodbye Unmarshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "SourceDescription MarshalTo"
+new = "RTCP/SourceDescription MarshalTo"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "SourceDescription Marshal"
+new = "RTCP/SourceDescription Marshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "SourceDescription Unmarshal"
+new = "RTCP/SourceDescription Unmarshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "Compound Unmarshal"
+new = "RTCP/Compound Unmarshal"
+
+[[renamed]]
+crate = "rtci-rtcp"
+old = "Compound Marshal"
+new = "RTCP/Compound Marshal"
+
+[[renamed]]
+crate = "rtci-sdp"
+old = "Benchmark Marshal"
+new = "SDP/Marshal"
+
+[[renamed]]
+crate = "rtci-sdp"
+old = "Benchmark Unmarshal "
+new = "SDP/Unmarshal"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMappedAddress_AddTo"
+new = "STUN/BenchmarkMappedAddress_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkAlternateServer_AddTo"
+new = "STUN/BenchmarkAlternateServer_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkAgent_GC"
+new = "STUN/BenchmarkAgent_GC"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkAgent_Process"
+new = "STUN/BenchmarkAgent_Process"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_GetNotFound"
+new = "STUN/BenchmarkMessage_GetNotFound"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_Get"
+new = "STUN/BenchmarkMessage_Get"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkErrorCode_AddTo"
+new = "STUN/BenchmarkErrorCode_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkErrorCodeAttribute_AddTo"
+new = "STUN/BenchmarkErrorCodeAttribute_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkErrorCodeAttribute_GetFrom"
+new = "STUN/BenchmarkErrorCodeAttribute_GetFrom"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkFingerprint_AddTo"
+new = "STUN/BenchmarkFingerprint_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkFingerprint_Check"
+new = "STUN/BenchmarkFingerprint_Check"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkBuildOverhead/Build"
+new = "STUN/BenchmarkBuildOverhead/Build"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkBuildOverhead/Raw"
+new = "STUN/BenchmarkBuildOverhead/Raw"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessageIntegrity_AddTo"
+new = "STUN/BenchmarkMessageIntegrity_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessageIntegrity_Check"
+new = "STUN/BenchmarkMessageIntegrity_Check"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_Write"
+new = "STUN/BenchmarkMessage_Write"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessageType_Value"
+new = "STUN/BenchmarkMessageType_Value"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_WriteTo"
+new = "STUN/BenchmarkMessage_WriteTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_ReadFrom"
+new = "STUN/BenchmarkMessage_ReadFrom"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_ReadBytes"
+new = "STUN/BenchmarkMessage_ReadBytes"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkIsMessage"
+new = "STUN/BenchmarkIsMessage"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_NewTransactionID"
+new = "STUN/BenchmarkMessage_NewTransactionID"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessageFull"
+new = "STUN/BenchmarkMessageFull"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessageFullHardcore"
+new = "STUN/BenchmarkMessageFullHardcore"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_WriteHeader"
+new = "STUN/BenchmarkMessage_WriteHeader"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_CloneTo"
+new = "STUN/BenchmarkMessage_CloneTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkMessage_AddTo"
+new = "STUN/BenchmarkMessage_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkDecode"
+new = "STUN/BenchmarkDecode"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkUsername_AddTo"
+new = "STUN/BenchmarkUsername_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkUsername_GetFrom"
+new = "STUN/BenchmarkUsername_GetFrom"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkNonce_AddTo"
+new = "STUN/BenchmarkNonce_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkNonce_AddTo_BadLength"
+new = "STUN/BenchmarkNonce_AddTo_BadLength"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkNonce_GetFrom"
+new = "STUN/BenchmarkNonce_GetFrom"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkUnknownAttributes/AddTo"
+new = "STUN/BenchmarkUnknownAttributes/AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkUnknownAttributes/GetFrom"
+new = "STUN/BenchmarkUnknownAttributes/GetFrom"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkXOR"
+new = "STUN/BenchmarkXOR"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkXORMappedAddress_AddTo"
+new = "STUN/BenchmarkXORMappedAddress_AddTo"
+
+[[renamed]]
+crate = "rtci-stun"
+old = "BenchmarkXORMappedAddress_GetFrom"
+new = "STUN/BenchmarkXORMappedAddress_GetFrom"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkIsChannelData"
+new = "TURN/BenchmarkIsChannelData"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkChannelData_Encode"
+new = "TURN/BenchmarkChannelData_Encode"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkChannelData_Decode"
+new = "TURN/BenchmarkChannelData_Decode"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkChannelNumber/AddTo"
+new = "TURN/BenchmarkChannelNumber/AddTo"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkChannelNumber/GetFrom"
+new = "TURN/BenchmarkChannelNumber/GetFrom"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkData/AddTo"
+new = "TURN/BenchmarkData/AddTo"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkData/AddToRaw"
+new = "TURN/BenchmarkData/AddToRaw"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkLifetime/AddTo"
+new = "TURN/BenchmarkLifetime/AddTo"
+
+[[renamed]]
+crate = "rtci-turn"
+old = "BenchmarkLifetime/GetFrom"
+new = "TURN/BenchmarkLifetime/GetFrom"

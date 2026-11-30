@@ -45,6 +45,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   I-FORWARD-TSN), in serial-number order, and each stream is visited once. A well-formed chunk
   lists each stream once and is handled as before. No API change. Tests:
   `rtci-sctp/src/association/forward_tsn_duplicate_entries_test.rs`.
+- **Fragments sent out of order no longer cost the SCTP receiver time quadratic in the
+  fragments held** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 6.5 and 6.9, RFC 8260
+  section 2.2.3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that completed
+  the association, so a data channel peer) may send up to 65,535 DATA chunks past the cumulative
+  TSN, each with one byte of user data (65 KB of the receive window), and choose their order.
+  The reassembly queue kept every set of fragments in a sorted vector: middle fragments of a
+  message (neither B nor E, so it never completes) sent in descending TSN order each went to the
+  front and moved every fragment held, unordered (`unordered_chunks`) or ordered (the fragments
+  of one Stream Sequence Number) alike, and with I-DATA by Fragment Sequence Number; and
+  messages of distinct numbers sent so that each lands in the middle moved half of the messages
+  held (`ordered`, by SSN or MID; the unordered I-DATA messages by MID). For 65,535 fragments of
+  about 100 bytes that is on the order of 10^11 bytes moved, for one association, at no cost to
+  the peer. Now the fragments of each message, the unordered DATA fragments (with their
+  beginning and ending fragments and the runs of consecutive TSNs held, which find and check the
+  message a fragment completes) and the messages by number are kept in ordered maps keyed by
+  the sequence number extended to 64 bits: a fragment or a message is put in its place without
+  shifting anything. What is delivered, and when, is unchanged. `Chunks` (the message handed to
+  the application) is unchanged; its crate-internal `push` and `is_complete` moved to the type
+  the queue builds messages with. Tests: `rtci-sctp/src/association/reassembly_cost_test.rs`
+  (4,096 fragments in reverse order, or messages landing in the middle, for unordered and
+  ordered DATA and I-DATA; on the old code each moves millions of entries against a bound of
+  8,192).
+  Performance: sctp-peer-cost
+- **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
+  RFC9260-3.3.4-3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that
+  completed the association, so a data channel peer) could make each SACK it sends cost the
+  number of Gap Ack Blocks the chunk holds (about 280 in a 1200-byte datagram, about 4,000 in a
+  16 KB one) times the TSNs in flight: every block was walked TSN by TSN with hash lookups,
+  whatever earlier blocks of the same SACK covered (300 identical blocks over 1,000 TSNs in
+  flight were 300,000 steps), and every TSN an earlier SACK gap-acknowledged was checked against
+  every block for a renege (300 reversed blocks against 1,000 such TSNs: 300,000 more). RFC
+  9260 says nothing of blocks that overlap or repeat beyond "SHOULD be isolated" for the sender,
+  and this crate takes them as before (sctp-33: each TSN a block covers is acknowledged once, a
+  reversed block covers nothing, a block reaching past the last TSN sent aborts): now each block,
+  in the order received, walks only the TSNs no block before it covered, and the renege check
+  looks the TSN up in the blocks merged and sorted. What a SACK does is unchanged; it costs one
+  step per TSN covered and per block. Tests:
+  `rtci-sctp/src/association/sack_gap_cost_test.rs` (fails on the old code: 300,000 steps against
+  a bound of 2,600).
+  Performance: sctp-peer-cost
 - **An ICE restart into the "relay" policy no longer keeps using a host or server-reflexive
   pair** (`conf/ice-38-restart-drops-filtered-pair`; W3C webrtc-pc `RTCIceTransportPolicy`
   "relay": "The ICE Agent uses only media relay candidates", "set the configuration": "If a
@@ -644,6 +685,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`WireImages::retransmit_on`); a retransmission is again usable for rebuilding at any
   conformant receiver.
 
+### Performance
+
+- **Protecting an SRTP packet no longer computes a digest of its whole plaintext**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 3711 sections 3.3.1 and 9.1, RFC 7714 section 8.1;
+  audit row RFC3711-4.1.1-5). Since `srtp: protect each packet index once` (2fc315f22) and
+  `protect a retransmitted packet again under its index` (75d8aeed2), every packet sent was
+  hashed whole with SipHash to tell a retransmission of the same packet (protected again) from
+  a different packet under a used index (refused: one keystream for two packets). The benchmark
+  history shows `SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring` about 1.5x slower since, with decrypt
+  flat. Now the packet's own authentication tag tells them apart: its first 64 bits are
+  recorded, which costs nothing for a new packet, and a packet under a used index is protected
+  again and its tag compared (the same key, index and bytes give the same tag; two different
+  packets the same 64 bits about once in 2^64, as with the digest). The 32-bit tag profiles
+  (`*_HMAC_SHA1_32`) keep the digest. A packet first protected under another sending key or
+  other Cryptex / RFC 6904 settings is compared under those, so a retransmission across an MKI
+  switch or a renegotiation is still protected again. **One case changes**: once the master key a
+  packet was first protected with is removed (`remove_master_key`), or after more than 16
+  changes of the sending key and those settings, a packet sent again under its index can no
+  longer be recognised and is refused (`SrtpIndexReused`), where the digest accepted it; the
+  engine (DTLS-SRTP, no MKI) never removes a key. A retransmission costs one more protection
+  than before. New benchmarks: `SRTP/{Encrypt,Decrypt}/RTP/AEAD-AES-256-GCM/*`,
+  `SRTP/{Encrypt,Decrypt}/RTP-160B/*` (160-byte payloads, three profiles) and
+  `SRTP/Encrypt/RTP-again/*` (the same packet protected again). Tests:
+  `rtci-srtp/src/context/send_index_test.rs`.
+  Performance: srtp-send-digest
+
+- **A NACK no longer costs a pass over everything the NACK responder remembers of earlier
+  repairs** (`conf/perf-1-gate-and-hot-paths`; `rtci-interceptor` `NackResponderInterceptor`).
+  Every NACK, every timeout, every pacer notice and every retransmission report ran
+  `expire_repairs`, a pass over what is remembered of each retransmission (up to the send
+  buffer's 1024 places, and the memory stays near full: without a round trip an entry ends only
+  when its packet's place is written again or after 4 s). The bench
+  `Interceptor/NackResponder/buffer+answer` measured 22 us per answer, and a connected peer can
+  put about 75 NACKs in one 1200-byte RTCP datagram: about 75 x 1024 entry visits per datagram
+  per video stream. What is remembered is now kept in a queue per state ordered by the instant
+  the state counts from, plus a note of the entries whose packet's place was written again, so
+  expiry visits an entry only when it ends or changes state; what it leaves is exactly what the
+  pass left (tested against a full pass over a copy). Every limit and behaviour is unchanged.
+  New bench: `Interceptor/NackResponder/nack-75-full-memory` (one datagram of 75 NACKs against
+  a full memory). Tests: `responder.rs`
+  `expiry_visits_an_entry_only_when_it_ends_or_changes_state_however_many_nacks_come`,
+  `expiry_leaves_what_a_pass_over_every_entry_leaves`.
+  Performance: nack-expiry-queue
+
 ### Documentation
 
 - **`AgentConfig::insecure_skip_verify` is deprecated; the `pem` and rtci-turn `metrics`
@@ -727,6 +812,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **Every criterion benchmark has a name of its own, and the bench gate refuses a name printed
+  twice** (`conf/perf-1-gate-and-hot-paths`; CI and bench names only, no engine change).
+  `rtci-rtp` and `rtci-sdp` both named benchmarks "Benchmark Marshal" and "Benchmark
+  Unmarshal ", which run in the same shard, and `scripts/bench-compare.py` kept the last figure
+  per name: RTP packet marshal and unmarshal were never compared (train 38's job 141531462616
+  printed RTP's 36 / 129 ns and compared SDP's 1,608 / 4,087 ns under those names), and the
+  benchmark history mixed the two series. Every benchmark name now starts with its crate's name
+  without `rtci-` (`RTP/Marshal`, `SDP/Marshal`, `RTCP/SenderReport Marshal`,
+  `STUN/BenchmarkMessageIntegrity_AddTo`, `TURN/BenchmarkIsChannelData`; the SRTP, DTLS,
+  interceptor and media names already did and are unchanged). `scripts/check-bench-names.py`
+  (the `Test inventory` job of `cargo.yml`) reads the bench sources and fails on a name without
+  its crate's prefix or given twice; `scripts/bench-compare.py` fails a comparison (exit 2) in
+  which a round prints a name twice, naming both bench targets (`scripts/bench-compare.sh` now
+  writes which target each line came from), and the master history job checks its file the same
+  way. A comparison with a base from before the rename renames the base's lines by
+  `benches/renamed-benchmarks.toml`, so the renamed benchmarks are compared, not reported as
+  new and gone.
+  Performance: bench-4-unique-names
+- **The bench gate compares the AWS-LC provider too** (`conf/perf-1-gate-and-hot-paths`; CI
+  only). `bench.yml` set no `BENCH_FEATURES`, so the SRTP and DTLS benchmarks of the
+  `crypto-aws-lc-rs` provider were never built by the pull-request job: its record overwrites
+  (must-3) were accepted from hand runs, and their allowlist entries were reported stale on every
+  run. A shard of its own, `srtp-dtls-aws-lc`, builds both trees with the feature and runs the
+  benchmarks named `.../aws-lc-rs` (`BENCH_FILTER` of `scripts/bench-compare.sh`, new); the
+  confirmation rounds' relinked builds now use the shard's features too (they built without
+  them). The allowlist's stale entries (zeroize-3, must-3) are removed.
+  Performance: bench-5-aws-lc-shard
 - **Audit rows whose cited code no test called** (`conf/audit-14-cited-code-is-tested`).
   RFC8834-7.1-1 cited `configure_circuit_breaker` as the way the default chain installs the RTP
   circuit breaker; the default chain builds its own (one breaker per transport in

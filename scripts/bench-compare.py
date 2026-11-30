@@ -20,6 +20,14 @@ and decides, per benchmark:
 * ``faster`` symmetrically; ``same`` otherwise; ``new`` when only the head has it and ``gone``
   when only the base does.
 
+Every benchmark name must be unique within a comparison: a name a round prints twice (two bench
+targets that name a benchmark alike) is bad input, exit status 2, since one of the two figures
+would be silently dropped (`rtci-rtp` and `rtci-sdp` both printed "Benchmark Marshal" and only
+the last was compared). `scripts/bench-compare.sh` writes a line ``bench-compare target
+<crate>:<bench>`` before each bench target's lines, which the error names, and which lets the
+base tree's lines be renamed by `benches/renamed-benchmarks.toml` (a benchmark renamed by the
+head is compared with its old name in the base).
+
 A ``slower`` benchmark fails the job unless `benches/accepted-regressions.toml` has an entry for
 it whose ``max_ratio`` covers the measured ratio and whose ``ledger`` id is a row of
 `docs/performance.md`: an accepted regression is a ledger decision, never a silent one. An entry
@@ -30,9 +38,11 @@ measure"). Usage::
 
     python3 scripts/bench-compare.py --base base-1.txt base-2.txt --head head-1.txt head-2.txt \\
         [--allowlist benches/accepted-regressions.toml] [--ledger docs/performance.md] \\
+        [--renamed benches/renamed-benchmarks.toml] \\
         [--threshold 0.25] [--floor-ns 25] [--summary "$GITHUB_STEP_SUMMARY"]
 
-Exit status 1 when a benchmark is slower and not accepted, 2 on bad input, else 0.
+Exit status 1 when a benchmark is slower and not accepted, 2 on bad input (a benchmark name
+printed twice in a round included), else 0.
 """
 
 from __future__ import annotations
@@ -69,29 +79,94 @@ def ratio_of(head: float, base: float) -> float:
 
 START = re.compile(r"^test (?P<name>\S.*?) \.\.\. ")
 RESULT = re.compile(r"bench:\s+(?P<ns>[\d,]+(?:\.\d+)?) ns/iter")
+# Written by scripts/bench-compare.sh before the lines of each bench target.
+TARGET = re.compile(r"^bench-compare target (?P<crate>[A-Za-z0-9_.-]+):(?P<bench>\S+)$")
 
 
-def parse_bencher(text: str) -> dict[str, float]:
-    """Benchmark name -> nanoseconds per iteration, from criterion's bencher lines.
+class DuplicateBenchmark(ValueError):
+    """A round printed one benchmark name twice: one of the figures would be dropped."""
+
+
+def bencher_entries(text: str) -> list[tuple[str | None, str, float]]:
+    """``(crate, name, nanoseconds per iteration)`` for each criterion bencher line, in order;
+    the crate is the one the last ``bench-compare target`` line named (``None`` before any).
 
     Criterion prints the integer with thousands separators (``1,234``). A message criterion
     prints while a bench runs can split its line (``test X ... Criterion.rs ERROR: ...`` and
     ``bench: 297 ns/iter`` on the next line), so a result belongs to the last ``test X ...``
-    seen. Other lines are ignored; a name seen twice keeps its last value.
+    seen. Other lines are ignored.
     """
-    out: dict[str, float] = {}
+    out: list[tuple[str | None, str, float]] = []
+    crate: str | None = None
     pending: str | None = None
     for line in text.splitlines():
         line = line.strip()
+        target = TARGET.match(line)
+        if target:
+            crate, pending = target["crate"], None
+            continue
         start = START.match(line)
         if start:
             pending = start["name"]
             line = line[start.end():]
         result = RESULT.search(line)
         if result and pending is not None:
-            out[pending] = float(result["ns"].replace(",", ""))
+            out.append((crate, pending, float(result["ns"].replace(",", ""))))
             pending = None
     return out
+
+
+def parse_bencher(text: str, renamed: dict[tuple[str, str], str] | None = None) -> dict[str, float]:
+    """Benchmark name -> nanoseconds per iteration, from criterion's bencher lines (see
+    `bencher_entries`). With `renamed`, a line from crate ``c`` named ``n`` is named
+    ``renamed[(c, n)]`` when there is one. A name seen twice raises `DuplicateBenchmark`."""
+    out: dict[str, float] = {}
+    origin: dict[str, str | None] = {}
+    for crate, name, ns in bencher_entries(text):
+        if renamed and crate is not None:
+            name = renamed.get((crate, name), name)
+        if name in out:
+            first, second = origin[name] or "an unmarked target", crate or "an unmarked target"
+            raise DuplicateBenchmark(
+                f"benchmark name {name!r} printed twice in one round (by {first} and by {second}): "
+                "every benchmark needs a name of its own (scripts/check-bench-names.py)"
+            )
+        out[name] = ns
+        origin[name] = crate
+    return out
+
+
+def load_renamed(text: str) -> dict[tuple[str, str], str]:
+    """`benches/renamed-benchmarks.toml`: ``[[renamed]]`` tables with ``crate``, ``old`` and
+    ``new``, as ``(crate, old) -> new``."""
+    data = tomllib.loads(text)
+    out: dict[tuple[str, str], str] = {}
+    for index, entry in enumerate(data.get("renamed", [])):
+        missing = [key for key in ("crate", "old", "new") if key not in entry]
+        if missing:
+            raise ValueError(f"renamed entry {index + 1} lacks {', '.join(missing)}")
+        key = (str(entry["crate"]), str(entry["old"]))
+        if key in out:
+            raise ValueError(f"renamed entry {index + 1}: {key[1]!r} of {key[0]} is renamed twice")
+        out[key] = str(entry["new"])
+    return out
+
+
+# The characters the `regex` crate (criterion's filter) gives a meaning; Python's `re.escape`
+# also escapes a space, which that crate refuses as an unknown escape.
+REGEX_META = set("\\.+*?()|[]{}^$#&-~")
+
+
+def regex_escape(name: str) -> str:
+    return "".join("\\" + c if c in REGEX_META else c for c in name)
+
+
+def criterion_filter(names: list[str], renamed: dict[tuple[str, str], str]) -> str:
+    """One criterion regular expression for `names` and the old names they were renamed from,
+    so that a base from before a rename runs them too."""
+    wanted = set(names)
+    wanted |= {old for (_, old), new in renamed.items() if new in set(names)}
+    return "^(" + "|".join(regex_escape(n) for n in sorted(wanted)) + ")$"
 
 
 @dataclass
@@ -343,8 +418,9 @@ def machine_lines(results: list[Result]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--base", nargs="+", required=True, type=Path, help="bencher output per round, base tree")
-    parser.add_argument("--head", nargs="+", required=True, type=Path, help="bencher output per round, head tree")
+    # Required, except by the helper modes --criterion-filter and --check-unique.
+    parser.add_argument("--base", nargs="+", type=Path, help="bencher output per round, base tree")
+    parser.add_argument("--head", nargs="+", type=Path, help="bencher output per round, head tree")
     parser.add_argument("--allowlist", type=Path, default=ROOT / "benches" / "accepted-regressions.toml")
     parser.add_argument("--ledger", type=Path, default=ROOT / "docs" / "performance.md")
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
@@ -358,10 +434,40 @@ def main(argv: list[str] | None = None) -> int:
         help="print only the benchmarks to measure again (separated, too few rounds), one per line",
     )
     parser.add_argument("--summary", type=Path, help="append the markdown summary here")
+    parser.add_argument(
+        "--renamed",
+        type=Path,
+        default=ROOT / "benches" / "renamed-benchmarks.toml",
+        help="old -> new benchmark names, applied to the base's lines",
+    )
+    parser.add_argument(
+        "--criterion-filter",
+        nargs="+",
+        metavar="NAME",
+        help="print only the criterion filter that selects these benchmarks (and their old names)",
+    )
+    parser.add_argument(
+        "--check-unique",
+        nargs="+",
+        type=Path,
+        metavar="FILE",
+        help="only check that no benchmark name is printed twice in each of these files",
+    )
     args = parser.parse_args(argv)
 
     try:
-        base_rounds = [parse_bencher(p.read_text()) for p in args.base]
+        renamed = load_renamed(args.renamed.read_text()) if args.renamed.exists() else {}
+        if args.criterion_filter:
+            print(criterion_filter(args.criterion_filter, renamed))
+            return 0
+        if args.check_unique:
+            for path in args.check_unique:
+                names = parse_bencher(path.read_text())
+                print(f"{path}: {len(names)} benchmarks, every name once")
+            return 0
+        if not args.base or not args.head:
+            parser.error("--base and --head are required")
+        base_rounds = [parse_bencher(p.read_text(), renamed) for p in args.base]
         head_rounds = [parse_bencher(p.read_text()) for p in args.head]
         allowlist = load_allowlist(args.allowlist.read_text()) if args.allowlist.exists() else []
         known = ledger_ids(args.ledger.read_text()) if args.ledger.exists() else set()
