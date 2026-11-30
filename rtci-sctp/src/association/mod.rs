@@ -5068,6 +5068,8 @@ impl Association {
                 self.gap_block_work += 1;
                 let missing = self.inflight_queue.first_missing(first, len);
                 let present = missing.map_or(len, |m| u64::from(m.wrapping_sub(first)));
+                // MUTATION: every TSN the piece covers walked, acknowledged or not.
+                self.gap_block_work += present as usize;
                 for tsn in self.inflight_queue.unacknowledged_in(first, present) {
                     self.gap_block_work += 1;
                     let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
