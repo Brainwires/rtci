@@ -247,6 +247,11 @@ impl CircuitBreakerBuilder {
         self
     }
 
+    /// The `T_rr_interval` [`Self::with_t_rr_interval`] gave (held to 4 s), if any.
+    pub fn t_rr_interval(&self) -> Option<Duration> {
+        self.config.t_rr_interval
+    }
+
     /// k, the number of reports without progress that gives assurance the forward path failed
     /// (section 4.2). 5 is recommended.
     pub fn with_non_reporting_threshold(mut self, k: u32) -> Self {

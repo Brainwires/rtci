@@ -379,6 +379,7 @@ pub struct RtcpSessionBuilder {
     report_aggregation_limit: Option<usize>,
     immediate_congestion_feedback: bool,
     congestion_feedback_in_budget: bool,
+    t_rr_interval_under_a_quarter: bool,
     minimum_session_bandwidth: u64,
     share_follows_send_rate: bool,
     joins_on_start: bool,
@@ -403,6 +404,7 @@ impl Default for RtcpSessionBuilder {
             report_aggregation_limit: None,
             immediate_congestion_feedback: true,
             congestion_feedback_in_budget: false,
+            t_rr_interval_under_a_quarter: false,
             minimum_session_bandwidth: RTCP_SESSION_MIN_BANDWIDTH,
             share_follows_send_rate: false,
             joins_on_start: false,
@@ -564,6 +566,25 @@ impl RtcpSessionBuilder {
         self
     }
 
+    /// Whether the configured `T_rr_interval` ([`Self::with_t_rr_interval`]) suppresses
+    /// regular reports only while the deterministic RTCP interval Td is under a quarter of it
+    /// (`true`), or whatever Td is (`false`, the default here; the peer connection's session
+    /// has `true`).
+    ///
+    /// RFC 8108 7.2.2: "If the RTCP bandwidth chosen is such that the Td value is smaller
+    /// than, but close to, T_rr_interval, then the actual regular RTCP packet transmission
+    /// interval can become very large [...] Therefore, for configuration where one intends to
+    /// have Td smaller than T_rr_interval, then Td is RECOMMENDED to be targeted at values less
+    /// than 1/4th of T_rr_interval". With `true` the configured interval is in force only
+    /// where that holds; where Td is a quarter of it or more (low bandwidth: an audio call of
+    /// tens of kbit/s) regular reports follow Td alone, as with a `T_rr_interval` of zero,
+    /// which the same section says "has utility". A `trr-int` the session description
+    /// negotiates ([`RtcpSessionControl::TrrInt`]) is always in force (RFC 4585 4.2).
+    pub fn with_t_rr_interval_under_a_quarter(mut self, under_a_quarter: bool) -> Self {
+        self.t_rr_interval_under_a_quarter = under_a_quarter;
+        self
+    }
+
     /// The least session bandwidth the RTCP bandwidth is computed from when no `b=` line gives
     /// one and the media is measured, bits per second. Default
     /// [`RTCP_SESSION_MIN_BANDWIDTH`] (64 kbit/s). Below it the measured media rate is not
@@ -676,6 +697,7 @@ impl RtcpSessionBuilder {
             report_aggregation_limit: template.report_aggregation_limit,
             immediate_congestion_feedback: template.immediate_congestion_feedback,
             congestion_feedback_in_budget: template.congestion_feedback_in_budget,
+            t_rr_interval_under_a_quarter: template.t_rr_interval_under_a_quarter,
             minimum_session_bandwidth: template.minimum_session_bandwidth,
             share_follows_send_rate: template.share_follows_send_rate,
             joins_on_start: template.joins_on_start,
@@ -697,6 +719,8 @@ impl RtcpSessionBuilder {
             profile: self.profile,
             t_rr_interval: self.t_rr_interval.as_secs_f64(),
             configured_t_rr_interval: self.t_rr_interval.as_secs_f64(),
+            t_rr_interval_under_a_quarter: self.t_rr_interval_under_a_quarter,
+            t_rr_negotiated: false,
             bandwidth: self.bandwidth,
             rtcp_fraction: self.rtcp_fraction,
             reduced_minimum: self.reduced_minimum,
@@ -962,6 +986,10 @@ pub struct RtcpSessionInterceptor {
     t_rr_interval: f64,
     /// Seconds: the builder's, which [`RtcpSessionControl::TrrIntCleared`] goes back to.
     configured_t_rr_interval: f64,
+    /// [`RtcpSessionBuilder::with_t_rr_interval_under_a_quarter`].
+    t_rr_interval_under_a_quarter: bool,
+    /// Whether `t_rr_interval` is a negotiated `trr-int` ([`RtcpSessionControl::TrrInt`]).
+    t_rr_negotiated: bool,
     bandwidth: RtcpBandwidth,
     rtcp_fraction: f64,
     reduced_minimum: bool,
@@ -1579,13 +1607,33 @@ impl RtcpSessionInterceptor {
         }
     }
 
+    /// The `T_rr_interval` in force for the local SSRC `index` at `now`, seconds: the
+    /// negotiated `trr-int`, or the configured value, which with
+    /// [`RtcpSessionBuilder::with_t_rr_interval_under_a_quarter`] holds only while Td (RFC 3550
+    /// 6.3.1, as the SSRC's next regular report computes it) is under a quarter of it (RFC 8108
+    /// 7.2.2); zero otherwise.
+    fn t_rr_in_force(&self, index: usize, now: Instant) -> f64 {
+        let t_rr = self.t_rr_interval;
+        if t_rr <= 0.0 || self.t_rr_negotiated || !self.t_rr_interval_under_a_quarter {
+            return t_rr;
+        }
+        let td = deterministic_interval(&self.interval_input(
+            now,
+            self.we_sent(index, now),
+            false,
+            self.sender_count(now),
+            true,
+        ));
+        if td < t_rr / 4.0 { t_rr } else { 0.0 }
+    }
+
     /// The `T_rr_interval` regular reports keep (RFC 4585 3.5.3), seconds: the configured or
     /// negotiated one, or with [`RtcpSessionBuilder::with_congestion_feedback_in_budget`] the
     /// regular interval in what the RTCP bandwidth leaves after the congestion control
     /// feedback, whichever is longer (at most [`MAX_BUDGET_T_RR_INTERVAL`]).
     fn effective_t_rr_interval(&self, index: usize, now: Instant) -> f64 {
         if !self.congestion_feedback_in_budget {
-            return self.t_rr_interval;
+            return self.t_rr_in_force(index, now);
         }
         let (rtcp_bw, sender_fraction) = self.own_rtcp_bandwidth(now);
         let feedback = self.congestion_feedback_rate.bits_per_second(now) / 8.0;
@@ -1610,7 +1658,7 @@ impl RtcpSessionInterceptor {
             };
             deterministic_interval(&input).min(MAX_BUDGET_T_RR_INTERVAL)
         };
-        self.t_rr_interval.max(budget)
+        self.t_rr_in_force(index, now).max(budget)
     }
 
     // ---- joining ---------------------------------------------------------------------
@@ -3225,14 +3273,17 @@ impl RtcpSessionInterceptor {
             return None;
         }
         let feedback_waits = !self.pending.is_empty();
-        let regular = self.locals.iter().filter_map(|local| {
+        let regular = self.locals.iter().enumerate().filter_map(|(index, local)| {
             let timing = local.timing?;
             // Until T_rr_interval has passed since the last regular packet, an expiring
             // timer only suppresses it; there is nothing to wake up for before half of it
-            // (the least its dither allows) unless feedback is waiting.
+            // (the least its dither allows) unless feedback is waiting, or the interval is
+            // not in force when the timer expires (`t_rr_in_force`).
             match (self.profile, timing.t_rr_last) {
                 (RtcpProfile::Avpf, Some(t_rr_last))
-                    if self.t_rr_interval > 0.0 && !feedback_waits =>
+                    if self.t_rr_interval > 0.0
+                        && !feedback_waits
+                        && self.t_rr_in_force(index, timing.tn) > 0.0 =>
                 {
                     Some(timing.tn.max(after(t_rr_last, 0.5 * self.t_rr_interval)))
                 }
@@ -3270,9 +3321,11 @@ impl RtcpSessionInterceptor {
             }
             RtcpSessionControl::TrrInt(t_rr_interval) => {
                 self.t_rr_interval = t_rr_interval.as_secs_f64();
+                self.t_rr_negotiated = true;
             }
             RtcpSessionControl::TrrIntCleared => {
                 self.t_rr_interval = self.configured_t_rr_interval;
+                self.t_rr_negotiated = false;
             }
             RtcpSessionControl::StreamIdentifiers {
                 ssrc,

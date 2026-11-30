@@ -172,7 +172,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RTT samples, receiver-report loss and the RTP circuit breaker's report counts come about a
   second apart instead of every few tens of milliseconds. `StrictRfc` keeps zero, and
   `DefaultInterceptorOptions::rtcp_t_rr_interval` (or a negotiated `trr-int`) sets any other
-  value; `configure_rtcp_reports` installs the same one second. The `Performance` profile
+  value; `configure_rtcp_reports` installs the same one second. The interval is in force
+  only while the deterministic RTCP interval Td is under a quarter of it (RFC 8108 section
+  7.2.2: "Td is RECOMMENDED to be targeted at values less than 1/4th of T_rr_interval";
+  `RtcpSessionBuilder::with_t_rr_interval_under_a_quarter`, on in the peer connection's
+  session, off by default in a hand-built one): at low rates (a 24 kbit/s audio call, Td about
+  half a second) regular reports follow Td as before (`at_low_rates_the_default_interval_gives_way_to_td`);
+  a negotiated `trr-int` is always in force. The default chain's RTP circuit breaker is given
+  the interval (RFC 8083 section 4.3: Tdr in CB_INTERVAL is max(T_rr_interval, Tdr);
+  `CircuitBreakerBuilder::t_rr_interval` reads it). The `Performance` profile
   had this value already; it no longer differs here. The capacity instrument's default cells
   move with it (ledger row: to be measured before it is accepted).
   Performance: rtcp-trr-default

@@ -893,6 +893,9 @@ impl DefaultInterceptorOptions {
     fn rtcp_session(&self) -> RtcpSessionBuilder {
         let session = RtcpSessionBuilder::new()
             .with_t_rr_interval(self.rtcp_t_rr_interval)
+            // RFC 8108 7.2.2: the interval suppresses regular reports only while Td is under a
+            // quarter of it.
+            .with_t_rr_interval_under_a_quarter(true)
             .with_immediate_congestion_feedback(self.rtcp_immediate_congestion_feedback)
             .with_report_from_every_ssrc(self.rtcp_report_from_every_ssrc)
             .with_report_aggregation_limit(self.rtcp_report_aggregation_limit)
@@ -996,11 +999,9 @@ pub fn register_default_interceptors_with_options(
         let transports = transports.clone();
         let packet_size = options.circuit_breaker_packet_size;
         let automatic_restart = options.circuit_breaker_automatic_restart;
-        let breaker = move || {
-            CircuitBreakerBuilder::new()
-                .with_packet_size(packet_size)
-                .with_automatic_restart(automatic_restart)
-        };
+        let t_rr_interval = options.rtcp_t_rr_interval;
+        let breaker =
+            move || circuit_breaker_builder(packet_size, automatic_restart, t_rr_interval);
         registry.with_per_rtp_session(
             Slot::CircuitBreaker,
             PerRtpSession::with_first_for_sessions(
@@ -1468,6 +1469,26 @@ fn with_congestion_feedback_recorders(
     }
 }
 
+/// The circuit breaker of the default chain. RFC 8083 4.3: "If the RTP/AVPF profile [RFC4585]
+/// or the RTP/SAVPF [RFC5124] is used, [...] then the value of Tdr in the above expression for
+/// the CB_INTERVAL parameter MUST be replaced by max(T_rr_interval, Tdr)": the breaker is given
+/// the RTCP session's `T_rr_interval` when it is not zero
+/// ([`DefaultInterceptorOptions::rtcp_t_rr_interval`]).
+pub(crate) fn circuit_breaker_builder(
+    packet_size: interceptor::CircuitBreakerPacketSize,
+    automatic_restart: bool,
+    t_rr_interval: Duration,
+) -> CircuitBreakerBuilder {
+    let builder = CircuitBreakerBuilder::new()
+        .with_packet_size(packet_size)
+        .with_automatic_restart(automatic_restart);
+    if t_rr_interval.is_zero() {
+        builder
+    } else {
+        builder.with_t_rr_interval(t_rr_interval)
+    }
+}
+
 /// Installs the RTP circuit breaker (RFC 8083) at [`Slot::CircuitBreaker`] with the RFC's
 /// recommended parameters, and returns the handle that reports what it stopped.
 ///
@@ -1664,7 +1685,10 @@ fn configure_nack_with(
 /// - [RFC 4585 Section 3](https://datatracker.ietf.org/doc/html/rfc4585#section-3) - RTP/AVPF timing
 /// - [RFC 8108](https://datatracker.ietf.org/doc/html/rfc8108) - several SSRCs in one session
 pub fn configure_rtcp_reports(registry: Registry) -> Registry {
-    configure_rtcp_reports_with(registry, RtcpSessionBuilder::new())
+    configure_rtcp_reports_with(
+        registry,
+        RtcpSessionBuilder::new().with_t_rr_interval_under_a_quarter(true),
+    )
 }
 
 /// [`configure_rtcp_reports`] for a peer connection whose registry brings no RTCP session:
@@ -3002,6 +3026,36 @@ mod ulpfec_tests {
         assert_eq!(
             vec![pair("ack", "ccfb"), pair("transport-cc", "")],
             negotiated(&red)
+        );
+    }
+}
+
+#[cfg(test)]
+mod circuit_breaker_t_rr_tests {
+    use super::*;
+
+    /// RFC 8083 4.3: with RTP/AVPF and a `T_rr_interval`, Tdr in CB_INTERVAL is
+    /// max(T_rr_interval, Tdr). The default chain's breaker is given the RTCP session's
+    /// interval (one second by default); with zero (`StrictRfc`) none.
+    #[test]
+    fn the_default_chains_breaker_is_given_the_sessions_t_rr_interval() {
+        let breaker = |options: &DefaultInterceptorOptions| {
+            circuit_breaker_builder(
+                options.circuit_breaker_packet_size,
+                options.circuit_breaker_automatic_restart,
+                options.rtcp_t_rr_interval,
+            )
+            .t_rr_interval()
+        };
+        assert_eq!(
+            Some(Duration::from_secs(1)),
+            breaker(&DefaultInterceptorOptions::rfc_base())
+        );
+        assert_eq!(
+            None,
+            breaker(&DefaultInterceptorOptions::for_profile(
+                BehaviourProfile::StrictRfc
+            ))
         );
     }
 }

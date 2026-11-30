@@ -897,6 +897,32 @@ fn by_default_regular_reports_go_about_once_a_second_and_feedback_is_not_held() 
     Ok(())
 }
 
+/// RFC 8108 7.2.2: the default one second `T_rr_interval` is in force only while Td is under
+/// a quarter of it. A 24 kbit/s audio call's RTCP bandwidth gives a Td of about half a second,
+/// so its regular reports follow Td as with an interval of zero (about two a second each way
+/// in the module table), not one a second.
+#[test]
+fn at_low_rates_the_default_interval_gives_way_to_td() -> Result<()> {
+    let default = measure(AUDIO_24K, BehaviourProfile::Rfc, None)?;
+    let zero = measure_seeded(
+        AUDIO_24K,
+        BehaviourProfile::Rfc,
+        Some(Duration::ZERO),
+        None,
+        SEEDS,
+    )?;
+    print_row(&AUDIO_24K, BehaviourProfile::Rfc, &default);
+    print_row_as(&AUDIO_24K, "rfc trr0", &zero);
+    for (d, z) in default.sides.iter().zip(zero.sides.iter()) {
+        assert!(d.regular >= 1.5, "{default:?}");
+        assert!(
+            (d.regular - z.regular).abs() <= 0.3,
+            "{default:?} / {zero:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The seed pairs the averaged checks use: pair `i` is `0x5eed_0001 + 2i` / `0x5eed_0002 + 2i`
 /// (pair 0 is [`SEEDS`]), as in [`rtcp_share_over_seed_pairs`].
 fn seed_pair(i: u64) -> [u64; 2] {
