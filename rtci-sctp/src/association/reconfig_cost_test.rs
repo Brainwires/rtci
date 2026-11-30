@@ -14,7 +14,7 @@ use super::reconfig::reset_work;
 use super::*;
 use crate::param::param_incoming_reset_request::ParamIncomingResetRequest;
 
-fn receiver() -> Association {
+pub(super) fn receiver() -> Association {
     let mut a = create_association(TransportConfig::default());
     a.control_queue.clear();
     a.timers.stop(Timer::T1Init);
@@ -34,7 +34,7 @@ fn chunk_of(param: impl Param + 'static) -> ChunkReconfig {
 }
 
 /// The peer's Outgoing SSN Reset Request `rsn` for `streams`, its last TSN `slt`.
-fn outgoing(rsn: u32, slt: u32, streams: Vec<u16>) -> ChunkReconfig {
+pub(super) fn outgoing(rsn: u32, slt: u32, streams: Vec<u16>) -> ChunkReconfig {
     chunk_of(ParamOutgoingResetRequest {
         reconfig_request_sequence_number: rsn,
         reconfig_response_sequence_number: 0,
@@ -44,7 +44,7 @@ fn outgoing(rsn: u32, slt: u32, streams: Vec<u16>) -> ChunkReconfig {
 }
 
 /// A one-chunk unordered message of one byte.
-fn message(tsn: u32, stream: u16, byte: u8) -> ChunkPayloadData {
+pub(super) fn message(tsn: u32, stream: u16, byte: u8) -> ChunkPayloadData {
     ChunkPayloadData {
         tsn,
         stream_identifier: stream,
@@ -101,15 +101,17 @@ fn a_data_chunk_looks_each_stored_request_up_once() -> Result<()> {
 }
 
 /// DATA held back on stream 1 for a request whose TSN is not reached, then 1,024 requests for
-/// stream 1 performed at once: none releases anything, and none looks at what is held. Then
-/// the TSN is reached: everything held is delivered, in TSN order, each chunk looked at once.
+/// stream 1, each stored and performed when the next DATA chunk reaches its TSN: none releases
+/// anything, and none looks at what is held. Then the TSN of the first is reached: everything
+/// held is delivered, in TSN order, each chunk looked at once.
 #[test]
 fn a_request_performed_looks_only_at_the_streams_it_names() -> Result<()> {
     const HELD: u32 = 4096;
     const PERFORMED: u32 = 1024;
+    const GAP: u32 = 2000;
     let mut a = receiver();
     let base = a.peer_last_tsn;
-    let slt = base.wrapping_add(10);
+    let slt = base.wrapping_add(GAP);
     a.handle_reconfig(&outgoing(base.wrapping_add(1), slt, vec![1]))?;
     for i in 0..HELD {
         a.handle_data(&message(slt.wrapping_add(1 + i), 1, (i % 251) as u8))?;
@@ -118,20 +120,25 @@ fn a_request_performed_looks_only_at_the_streams_it_names() -> Result<()> {
 
     let before = reset_work();
     for i in 0..PERFORMED {
-        a.handle_reconfig(&outgoing(base.wrapping_add(2 + i), base, vec![1]))?;
+        // Stored (its TSN is not reached), then performed by the DATA chunk that reaches it.
+        let tsn = base.wrapping_add(1 + i);
+        a.handle_reconfig(&outgoing(base.wrapping_add(2 + i), tsn, vec![1]))?;
+        a.handle_data(&message(tsn, 2, 0))?;
+        assert_eq!(tsn, a.peer_last_tsn, "precondition: request {i} reached");
     }
     let work = reset_work() - before;
+    assert_eq!(1, a.reconfig_requests.len(), "precondition: each performed");
     assert_eq!(HELD as usize, a.held_reset_data.len(), "nothing released");
     bound(
-        "requests performed at once with DATA held for another",
+        "requests performed later with DATA held for another",
         work,
-        PERFORMED as usize * 16,
+        PERFORMED as usize * 24,
         PERFORMED as usize * HELD as usize,
     );
 
     // The gap filled up to the stored request's TSN: it is performed and releases all.
     let before = reset_work();
-    for i in 0..10 {
+    for i in PERFORMED..GAP {
         a.handle_data(&message(base.wrapping_add(1 + i), 2, 0))?;
     }
     let release = reset_work() - before;
@@ -148,8 +155,130 @@ fn a_request_performed_looks_only_at_the_streams_it_names() -> Result<()> {
     bound(
         "the request reached: everything held released",
         release,
-        2 * HELD as usize + 64,
+        2 * HELD as usize + (GAP - PERFORMED) as usize + 64,
         HELD as usize,
+    );
+    Ok(())
+}
+
+/// DATA held on 1,000 streams for an every-stream request whose TSN is not reached, then 500
+/// every-stream requests performed at once: a request stored and performed by one chunk
+/// releases nothing held before it, and looks at none of it.
+#[test]
+fn an_every_stream_request_performed_at_once_looks_at_nothing_held() -> Result<()> {
+    const STREAMS: u16 = 1000;
+    const PERFORMED: u32 = 500;
+    let mut a = receiver();
+    let base = a.peer_last_tsn;
+    let slt = base.wrapping_add(10);
+    a.handle_reconfig(&outgoing(base.wrapping_add(1), slt, vec![]))?;
+    for i in 0..STREAMS {
+        a.handle_data(&message(slt.wrapping_add(1 + u32::from(i)), i, 1))?;
+    }
+    assert_eq!(
+        usize::from(STREAMS),
+        a.held_reset_data.len(),
+        "precondition: held"
+    );
+    let before = reset_work();
+    for i in 0..PERFORMED {
+        a.handle_reconfig(&outgoing(base.wrapping_add(2 + i), base, vec![]))?;
+    }
+    let work = reset_work() - before;
+    assert_eq!(1, a.reconfig_requests.len(), "precondition: each performed");
+    assert_eq!(
+        usize::from(STREAMS),
+        a.held_reset_data.len(),
+        "nothing released"
+    );
+    bound(
+        "every-stream requests performed at once with DATA held on 1000 streams",
+        work,
+        usize::from(STREAMS) + 8 * PERFORMED as usize,
+        usize::from(STREAMS) * PERFORMED as usize,
+    );
+    Ok(())
+}
+
+/// 50 requests for 200 streams each (streams this side holds no state for), performed at
+/// once: each is answered by resetting this side's direction too, and with a request in
+/// flight the echoes join one waiting request of up to 10,000 streams. Each stream joining
+/// is looked up in a set, not searched for in the list.
+#[test]
+fn echoed_streams_join_the_waiting_request_by_set() -> Result<()> {
+    const REQUESTS: u16 = 50;
+    const L: u16 = 200;
+    let mut a = receiver();
+    a.peer_supports_reconfig = true;
+    let base = a.peer_last_tsn;
+    let before = reset_work();
+    for k in 0..REQUESTS {
+        a.handle_reconfig(&outgoing(
+            base.wrapping_add(1 + u32::from(k)),
+            base,
+            (10_000 + k * L..10_000 + (k + 1) * L).collect(),
+        ))?;
+    }
+    let work = reset_work() - before;
+    let waiting: usize = a
+        .reconfig_queue
+        .iter()
+        .map(|r| match r {
+            OwnRequest::OutgoingReset { streams, .. } => streams.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        waiting >= usize::from((REQUESTS - 2) * L),
+        "precondition: the echoes wait in one request ({waiting} streams)"
+    );
+    let n = usize::from(REQUESTS) * usize::from(L);
+    bound(
+        "50 echoed resets of 200 streams joining one waiting request",
+        work,
+        5 * n,
+        n * n / 2 / usize::from(L),
+    );
+    Ok(())
+}
+
+/// 2,000 streams that received a message, then 500 SSN/TSN Reset Requests of the peer, each
+/// performed: the first resets the 2,000 streams' numbers, the others find no stream whose
+/// numbers changed since, and visit none.
+#[test]
+fn an_ssn_tsn_reset_visits_only_the_streams_whose_numbers_changed() -> Result<()> {
+    const STREAMS: u16 = 2000;
+    const RESETS: u32 = 500;
+    let mut a = receiver();
+    let base = a.peer_last_tsn;
+    for i in 0..STREAMS {
+        a.handle_data(&message(base.wrapping_add(1 + u32::from(i)), i, 1))?;
+    }
+    while a.poll().is_some() {}
+    let before = reset_work();
+    let mut resets = 0;
+    for k in 0..RESETS {
+        a.handle_reconfig(&chunk_of(
+            crate::param::param_ssn_tsn_reset_request::ParamSsnTsnResetRequest {
+                reconfig_request_sequence_number: base.wrapping_add(1 + k),
+            },
+        ))?;
+        while let Some(event) = a.poll() {
+            if matches!(
+                event,
+                Event::Reconfig(super::reconfig::ReconfigEvent::AssociationReset { .. })
+            ) {
+                resets += 1;
+            }
+        }
+    }
+    let work = reset_work() - before;
+    assert_eq!(RESETS, resets, "precondition: each performed");
+    bound(
+        "500 SSN/TSN resets over 2000 streams",
+        work,
+        usize::from(STREAMS) + 8 * RESETS as usize,
+        usize::from(STREAMS) * RESETS as usize,
     );
     Ok(())
 }

@@ -1742,6 +1742,19 @@ impl ReassemblyQueue {
         }
     }
 
+    /// Whether `reset_sequence_numbers` changes what the queue holds or delivers (it always
+    /// sets the next sequence numbers to 0): messages by number, unordered fragments, or a
+    /// message read in parts that cannot be completed.
+    pub(crate) fn reset_changes_held_data(&self) -> bool {
+        !self.ordered.is_empty()
+            || !self.unordered_chunks.is_empty()
+            || !self.unordered_partial.is_empty()
+            || self
+                .partial
+                .as_ref()
+                .is_some_and(|p| !p.set.remaining_complete())
+    }
+
     /// RFC 6525 5.2.4 G4, G5 and 5.2.7 H5: the TSNs and Stream Sequence Numbers start over.
     /// As after a FORWARD TSN past everything received, the messages that are complete are
     /// delivered, in their order, and the fragments of the others are dropped; the next

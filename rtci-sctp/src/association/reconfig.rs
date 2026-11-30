@@ -355,8 +355,14 @@ impl Association {
             && !waiting.is_empty()
             && !streams.is_empty()
         {
+            // Looked up in the set of the waiting request's streams (perf-1: each stream was
+            // searched for in its list, per stream of each peer reset echoed into it).
+            let known = self
+                .queued_back_streams
+                .get_or_insert_with(|| waiting.iter().copied().collect());
             for stream in streams {
-                if !waiting.contains(stream) {
+                work(1);
+                if known.insert(*stream) {
                     waiting.push(*stream);
                 }
             }
@@ -367,9 +373,21 @@ impl Association {
                 "too many re-configuration requests are waiting".into(),
             ));
         }
-        self.reconfig_queue.push_back(request);
+        self.push_back_own_request(request);
         self.awake_write_loop();
         Ok(())
+    }
+
+    /// Queues `request` last; `queued_back_streams` follows the request at the back.
+    fn push_back_own_request(&mut self, request: OwnRequest) {
+        self.queued_back_streams = match &request {
+            OwnRequest::OutgoingReset {
+                streams,
+                response_to: None,
+            } => Some(streams.iter().copied().collect()),
+            _ => None,
+        };
+        self.reconfig_queue.push_back(request);
     }
 
     /// A stream reset reached the head of the send queue: the data written before it has
@@ -421,7 +439,7 @@ impl Association {
                 (*id, generations.get(id).copied().flatten())
             })
             .collect();
-        self.reconfig_queue.push_back(OwnRequest::OutgoingReset {
+        self.push_back_own_request(OwnRequest::OutgoingReset {
             streams,
             response_to: Some(rsn),
         });
@@ -451,6 +469,13 @@ impl Association {
             return None;
         }
         let mut request = self.reconfig_queue.pop_front()?;
+        // The request taken was the one at the back: its set goes with it, and what is left
+        // of it, put back, is at the back.
+        let back_set = if self.reconfig_queue.is_empty() {
+            self.queued_back_streams.take()
+        } else {
+            None
+        };
         let limit = self.max_streams_per_request();
         match &mut request {
             OwnRequest::OutgoingReset {
@@ -458,6 +483,13 @@ impl Association {
                 response_to: None,
             } if streams.len() > limit => {
                 let rest = streams.split_off(limit);
+                if let Some(mut set) = back_set {
+                    // The streams sent now leave the set, one by one (not a rebuild).
+                    for stream in streams.iter() {
+                        set.remove(stream);
+                    }
+                    self.queued_back_streams = Some(set);
+                }
                 self.reconfig_queue.push_front(OwnRequest::OutgoingReset {
                     streams: rest,
                     response_to: None,
@@ -669,7 +701,7 @@ impl Association {
                 return Ok(true);
             }
             self.store_reset_request(rsn, p.clone());
-            let (result, mut echo) = self.perform_peer_outgoing_reset(p);
+            let (result, mut echo) = self.perform_peer_outgoing_reset(p, true);
             answer.respond(rsn, result);
             answer.echo.append(&mut echo);
         } else if let Some(p) = any.downcast_ref::<ParamIncomingResetRequest>() {
@@ -835,12 +867,18 @@ impl Association {
     /// RFC 6525 5.2.2: performs the peer's Outgoing SSN Reset Request `p` as far as it can
     /// be performed now. Returns the result to answer with and the streams whose outgoing
     /// direction this side resets in turn.
+    ///
+    /// `fresh`: `p` was stored by the chunk being handled, just before. Storing it only
+    /// holds more, so performing it (dropping it, or keeping the streams still to drain)
+    /// releases nothing that was held before the chunk: no release is looked for.
     fn perform_peer_outgoing_reset(
         &mut self,
         p: &ParamOutgoingResetRequest,
+        fresh: bool,
     ) -> (ReconfigResult, Vec<u16>) {
         // RFC 6525 5.2.2: a request without stream numbers is for every stream.
         let every_stream = p.stream_identifiers.is_empty();
+        let every_arc_before = self.every_stream_arc();
         let all_streams;
         let p = if every_stream {
             let mut stream_identifiers: Vec<u16> = self.streams.keys().copied().collect();
@@ -953,11 +991,17 @@ impl Association {
             }
             // 5.2.2 E4: the DATA that was held for the streams now reset is processed. Only
             // the streams of this request can have any released: no other request changed.
-            self.release_held_reset_data(if every_stream {
-                ReleaseCandidates::All
+            // An every-stream request releases something only if the TSNs the every-stream
+            // requests leave released moved (perf-1: every stream holding held DATA was
+            // looked at for each).
+            if fresh {
+            } else if every_stream {
+                if self.every_stream_arc() != every_arc_before {
+                    self.release_held_reset_data(ReleaseCandidates::All);
+                }
             } else {
-                ReleaseCandidates::Streams(&p.stream_identifiers)
-            });
+                self.release_held_reset_data(ReleaseCandidates::Streams(&p.stream_identifiers));
+            }
         } else {
             debug!(
                 "[{}] resetStream(): senderLastTSN={} > peer_last_tsn={}",
@@ -1003,6 +1047,17 @@ impl Association {
     fn drop_reset_request(&mut self, rsn: u32) {
         self.reconfig_requests.remove(&rsn);
         self.reconfig_request_streams.remove(&rsn);
+    }
+
+    /// The TSNs no stored every-stream request holds.
+    fn every_stream_arc(&self) -> TsnArc {
+        self.reconfig_requests
+            .values()
+            .filter(|p| p.stream_identifiers.is_empty())
+            .fold(TsnArc::ALL, |arc, p| {
+                work(1);
+                arc.intersect(TsnArc::released_by(p.sender_last_tsn))
+            })
     }
 
     /// The TSNs of stream `id` that no stored request holds (see `holds_for_reset`).
@@ -1086,7 +1141,7 @@ impl Association {
             // unregistered) once, so none is answered twice; a stream still to drain is
             // answered by `retry_deferred_resets`.
             let mut answer = ReconfigAnswer::default();
-            let (result, mut echo) = self.perform_peer_outgoing_reset(&request);
+            let (result, mut echo) = self.perform_peer_outgoing_reset(&request, false);
             answer.respond(request.reconfig_request_sequence_number, result);
             answer.echo.append(&mut echo);
             reply.append(&mut self.reconfig_answer_packets(answer));
@@ -1118,7 +1173,7 @@ impl Association {
 
         for p in pending {
             let mut answer = ReconfigAnswer::default();
-            let (result, mut echo) = self.perform_peer_outgoing_reset(&p);
+            let (result, mut echo) = self.perform_peer_outgoing_reset(&p, false);
             answer.respond(p.reconfig_request_sequence_number, result);
             answer.echo.append(&mut echo);
             for packet in self.reconfig_answer_packets(answer) {
@@ -1325,20 +1380,36 @@ impl Association {
 
     /// RFC 6525 5.2.4 G5, 5.2.7 H5: the next expected and the outgoing Stream Sequence
     /// Numbers of every stream are 0. The ordered messages still queued are numbered again.
+    ///
+    /// Only the streams whose numbers or queue changed since the last time are visited
+    /// (`numbering_dirty`: every other stream's numbers are 0 already and its queue holds no
+    /// numbered state); of those, a stream is announced Readable, and reindexed, only when
+    /// the reset changed what its queue holds (perf-1: every stream was visited, announced
+    /// again when readable and checked again for parts, per SSN/TSN reset). If the
+    /// threshold for parts moved, the streams readable in parts are checked again.
     fn reset_all_sequence_numbers(&mut self) {
-        self.skipped_on_absent_streams.clear();
-        let ids: Vec<StreamId> = self.streams.keys().copied().collect();
+        // A new map, not `clear` (which costs the capacity a peer once filled).
+        self.skipped_on_absent_streams = FxHashMap::default();
+        let threshold_before = self.partial_delivery_threshold();
+        let ids: Vec<StreamId> = self.numbering_dirty.drain().collect();
         for id in &ids {
+            work(1);
             if let Some(s) = self.streams.get_mut(id) {
+                let changes = s.reassembly_queue.reset_changes_held_data();
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
                 s.reassembly_queue.reset_sequence_numbers();
                 s.reset_outgoing_numbers();
-                if s.reassembly_queue.is_readable() {
-                    self.events
-                        .push_back(Event::Stream(StreamEvent::Readable { id: *id }));
+                if changes {
+                    if s.reassembly_queue.is_readable() {
+                        self.events
+                            .push_back(Event::Stream(StreamEvent::Readable { id: *id }));
+                    }
+                    self.reindex_stream(*id, bytes_before);
                 }
-                self.reindex_stream(*id, bytes_before);
             }
+        }
+        if self.partial_delivery_threshold() != threshold_before {
+            self.recheck_part_readable();
         }
         // The messages still queued take the first numbers of their streams, and the streams
         // go on from there.
@@ -1358,6 +1429,7 @@ impl Association {
         });
         for (id, (ssn, ordered_mid, unordered_mid)) in next {
             if let Some(s) = self.streams.get_mut(&id) {
+                self.numbering_dirty.insert(id);
                 s.sequence_number = ssn;
                 s.ordered_mid = ordered_mid;
                 s.unordered_mid = unordered_mid;

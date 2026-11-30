@@ -143,6 +143,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fast Retransmit and T3 gathers, the renege), the range queries of `queue/tsn_ranges.rs`
   against the sorted list; bench `SCTP/sack-pattern/*`.
   Performance: sctp-peer-cost
+- **Five more SCTP paths a peer could make the association repeat no longer cost a pass over
+  every stream or every queued message** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 section
+  6.9, RFC 6525 sections 5.1.2, 5.2.2 and 5.2.4). rtci 0.5.0 and earlier are affected. With the
+  receive window closed and nothing readable, every DATA chunk checked every stream holding
+  data for parts to deliver; now the streams are checked once per stretch of the one-byte
+  threshold (a stream that changes is checked as it changes). Each stream a peer's reset
+  request names that this side echoes into a waiting reset request of its own was searched for
+  in that request's list; now in a set. An SSN/TSN Reset Request visited every stream, raising
+  `StreamEvent::Readable` again for each readable one; now it visits the streams whose numbers
+  or queue changed since the last one, and raises `Readable` for a stream whose queue it
+  changed (behaviour change, as for FORWARD TSN above: no repeat for an untouched stream). A
+  reset request stored and performed by the same chunk no longer looks through the DATA held
+  for other resets (it releases none of it), and an every-stream request looks only when the
+  TSNs the every-stream requests hold moved. A stream reset walked every message queued on the
+  stream to number those still without numbers; now only when one of the stream's generation
+  is queued. Tests: `rtci-sctp/src/association/further_cost_test.rs`,
+  `reconfig_cost_test.rs::{an_every_stream_request_performed_at_once_looks_at_nothing_held,
+  echoed_streams_join_the_waiting_request_by_set,
+  an_ssn_tsn_reset_visits_only_the_streams_whose_numbers_changed}`.
+  Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
   RFC9260-3.3.4-3). rtci 0.5.0 and earlier are affected. A connected SCTP peer (one that

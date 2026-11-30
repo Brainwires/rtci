@@ -484,6 +484,13 @@ pub struct Association {
     reconfig_in_progress: bool,
     /// Requests waiting for the one in flight to be answered.
     reconfig_queue: VecDeque<OwnRequest>,
+    /// The streams of the request at the back of `reconfig_queue` as a set, when it is an
+    /// Outgoing SSN Reset Request other streams may be added to (`None`: not built, or none).
+    queued_back_streams: Option<FxHashSet<(u16, Option<u64>)>>,
+    /// The streams whose sequence numbers (either way) or reassembly queue may have changed
+    /// since the last SSN/TSN reset: every other stream's numbers are 0 (a superset; see
+    /// `reset_all_sequence_numbers`).
+    numbering_dirty: FxHashSet<StreamId>,
     /// The peer's Outgoing SSN Reset Requests not performed yet: its TSN is not reached, or
     /// the application has not read what the streams hold.
     reconfig_requests: HashMap<u32, ParamOutgoingResetRequest>,
@@ -703,6 +710,11 @@ pub struct Association {
     pub(crate) miss_scan_work: usize,
     /// Entries looked at for the zero window renege's candidate (perf-1).
     pub(crate) renege_lookups: usize,
+    /// Every stream holding data was checked for parts at the one-byte threshold
+    /// (`offer_partial_delivery`), and nothing was checked at another threshold since.
+    parts_offered_at_one: bool,
+    /// Streams `offer_partial_delivery` checked (tests bound it).
+    pub(crate) offer_visits: usize,
     /// Streams a FORWARD TSN visited for its unordered data, and part-readable streams
     /// checked again when it moved the partial delivery threshold (perf-1: every stream
     /// holding data was visited).
@@ -824,6 +836,8 @@ impl Default for Association {
             reconfig_in_flight: None,
             reconfig_in_progress: false,
             reconfig_queue: VecDeque::new(),
+            queued_back_streams: None,
+            numbering_dirty: FxHashSet::default(),
             reconfig_requests: HashMap::default(),
             reconfig_request_streams: FxHashMap::default(),
             completed_reconfig_requests: VecDeque::new(),
@@ -925,6 +939,8 @@ impl Default for Association {
             discard_visits: 0,
             miss_scan_work: 0,
             renege_lookups: 0,
+            parts_offered_at_one: false,
+            offer_visits: 0,
             forward_visits: 0,
             held_noted: FxHashMap::default(),
             orphan_index: Default::default(),
@@ -5560,6 +5576,7 @@ impl Association {
     /// Every change to a reassembly queue goes through here, so the receive window and
     /// "is anything readable" cost the same however many streams the peer opened.
     pub(crate) fn reindex_stream(&mut self, id: StreamId, bytes_before: usize) {
+        self.numbering_dirty.insert(id);
         let (bytes_after, readable, holds_data, aborted) = match self.streams.get_mut(&id) {
             Some(s) => (
                 s.get_num_bytes_in_reassembly_queue(),
@@ -5602,7 +5619,7 @@ impl Association {
     }
 
     /// Checks each stream readable in parts again at the current partial delivery threshold.
-    fn recheck_part_readable(&mut self) {
+    pub(crate) fn recheck_part_readable(&mut self) {
         let parts: Vec<StreamId> = self.part_readable_streams.iter().copied().collect();
         for id in parts {
             self.forward_visits += 1;
@@ -5616,6 +5633,9 @@ impl Association {
     /// which `StreamEvent::Readable` is raised for where the message completes).
     fn reindex_parts(&mut self, id: StreamId, readable: bool) {
         let threshold = self.partial_delivery_threshold();
+        if threshold != 1 {
+            self.parts_offered_at_one = false;
+        }
         let parts = !readable
             && self
                 .streams
@@ -5648,10 +5668,21 @@ impl Association {
 
     /// The receive buffer may have run out of space: every stream that holds the first
     /// fragments of a message is announced, so the application can take them in parts.
+    ///
+    /// Each stream is checked once per stretch of the one-byte threshold: a stream that
+    /// changes after that is checked again by `reindex_stream` (`reindex_parts`), at the
+    /// threshold of that moment, and any check at another threshold ends the stretch
+    /// (perf-1: every stream holding data was checked again after every DATA chunk while
+    /// the window stayed closed).
     pub(crate) fn offer_partial_delivery(&mut self) {
         if self.partial_delivery_threshold() > 1 || self.partial_delivery_point <= 1 {
+            self.parts_offered_at_one = false;
             return;
         }
+        if self.parts_offered_at_one {
+            return;
+        }
+        self.parts_offered_at_one = true;
         let candidates: Vec<StreamId> = self
             .streams_with_data
             .iter()
@@ -5661,6 +5692,7 @@ impl Association {
             })
             .collect();
         for id in candidates {
+            self.offer_visits += 1;
             self.reindex_parts(id, false);
         }
     }
@@ -7177,6 +7209,7 @@ impl Association {
             return;
         };
         if s.generation == generation {
+            self.numbering_dirty.insert(id);
             self.pending_queue
                 .number_messages(id, generation, true, |unordered| {
                     s.next_message_numbers(unordered)

@@ -99,6 +99,16 @@ impl QueuedMessage {
         }
     }
 
+    /// Whether the message waits for its Stream Sequence Number and Message Identifier.
+    fn numbers_pending(&self) -> bool {
+        match self {
+            Self::Whole(c) => c.numbers_pending,
+            Self::Fragmented { fragments, .. } => {
+                fragments.front().is_some_and(|c| c.numbers_pending)
+            }
+        }
+    }
+
     fn snapshot(&self) -> MessageSnapshot {
         match self {
             Self::Whole(c) => MessageSnapshot::from_chunk(c),
@@ -294,6 +304,14 @@ pub(crate) struct PendingQueue {
     packet_stream: Option<u16>,
     queue_len: usize,
     n_bytes: usize,
+    /// The (stream, generation) pairs that may have a queued message waiting for its
+    /// numbers: a superset (added when such a message is queued, taken out when every one of
+    /// them was numbered). `number_messages` of a pair not in it has nothing to do (perf-1:
+    /// each stream reset walked every message queued on the stream, numbered or not).
+    unnumbered: FxHashSet<(u16, u64)>,
+    /// Messages walked by `number_messages` on this thread's queues (tests bound it).
+    #[cfg(test)]
+    pub(crate) numbering_walked: usize,
 }
 
 impl PendingQueue {
@@ -462,7 +480,11 @@ impl PendingQueue {
         };
         self.n_bytes += message.bytes();
         self.queue_len += message.len();
-        let stream = message.snapshot().stream_identifier;
+        let snapshot = message.snapshot();
+        let stream = snapshot.stream_identifier;
+        if message.numbers_pending() {
+            self.unnumbered.insert((stream, snapshot.stream_generation));
+        }
         self.push(stream, PendingEntry::Message(message));
     }
 
@@ -757,11 +779,22 @@ impl PendingQueue {
         head_only: bool,
         mut number: impl FnMut(bool) -> (u16, u32),
     ) -> usize {
+        if !self.unnumbered.contains(&(stream, generation)) {
+            return 0;
+        }
+        if !head_only {
+            // Every message of the generation is numbered below.
+            self.unnumbered.remove(&(stream, generation));
+        }
         let Some(q) = self.streams.get_mut(&stream) else {
             return 0;
         };
         let mut numbered = 0;
         for (_, entry) in q.entries.iter_mut() {
+            #[cfg(test)]
+            {
+                self.numbering_walked += 1;
+            }
             let PendingEntry::Message(message) = entry else {
                 if head_only {
                     break;

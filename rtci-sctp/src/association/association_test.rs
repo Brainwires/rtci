@@ -2464,6 +2464,9 @@ mod forward_tsn_cost_test;
 #[path = "send_cost_test.rs"]
 mod send_cost_test;
 
+#[path = "further_cost_test.rs"]
+mod further_cost_test;
+
 #[path = "sack_validation_test.rs"]
 mod sack_validation_test;
 

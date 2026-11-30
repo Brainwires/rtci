@@ -210,8 +210,12 @@ fn a_retransmission_finds_the_marked_tsns_without_a_walk() -> Result<()> {
 fn the_renege_finds_the_largest_tsn_held_without_a_walk() -> Result<()> {
     const BUFFER: u32 = 16 * 1024;
     const SIZE: usize = 8;
-    const HELD: u32 = 256;
+    // Each filler moves the cumulative TSN up by two (itself and the held TSN after it) and
+    // each renege takes the largest held TSN down by two: they meet after HELD / 2 fillers,
+    // past which nothing is held above the cumulative TSN to renege.
+    const HELD: u32 = 512;
     const FILLERS: u32 = 200;
+    const _: () = assert!(FILLERS < HELD / 2, "a held TSN above the cumulative TSN");
     let mut a = create_association(
         TransportConfig::default()
             .with_max_receive_buffer_size(BUFFER)
