@@ -1348,7 +1348,7 @@ impl RtcpSessionInterceptor {
         }
         let mut cnames = self.members.values().filter_map(|m| m.cname.as_deref());
         match cnames.next() {
-            Some(first) => cnames.all(|cname| cname == first),
+            Some(first) => self.members.len() <= 1 && cnames.all(|cname| cname == first),
             None => true,
         }
     }
