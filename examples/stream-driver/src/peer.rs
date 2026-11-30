@@ -1709,7 +1709,7 @@ async fn read_loop(
                     peer: meta.addr,
                     data: buf[..meta.len].to_vec(),
                     at: runtime.now(),
-                    ecn: meta.ecn,
+                    ecn: None,
                 };
                 if !deliver(received) {
                     return;
