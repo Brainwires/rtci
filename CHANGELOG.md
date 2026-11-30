@@ -156,6 +156,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci-sctp/src/association/forward_tsn_cost_test.rs` (2,000 FORWARD TSNs over 2,001 streams:
   about 4 million visits before, bound 2,002); bench `SCTP/forward-tsn-streams/*`.
   Performance: sctp-peer-cost
+- **An SCTP peer's SACKs no longer cost the data sender a pass over everything in flight**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 6.2.1, 6.3.2, 7.2.4). rtci 0.4.1 and
+  earlier are affected. With N TSNs in flight each SACK looked for the earliest outstanding TSN
+  from the lowest in flight (over every TSN a Gap Ack Block acknowledged before it), checked
+  every gap-acknowledged TSN for a renege, walked every TSN its blocks cover whether acknowledged
+  already or not, and walked every TSN up to the highest it newly acknowledged for miss
+  indications (acknowledged or already at three as they were); and each Fast Retransmit, and
+  each retransmission after T3-rtx while the window held chunks back, walked from the
+  Cumulative TSN Ack Point over every TSN that was not one to send. A peer repeating its blocks,
+  or acknowledging one more TSN at the top each time, made every SACK cost O(N). Now the
+  in-flight queue indexes its chunks by state (outstanding, gap-acknowledged, abandoned and not
+  acknowledged, outstanding with fewer than three miss indications, fast retransmit candidate,
+  marked for retransmission, with the bytes marked), kept up to date on every change of a chunk:
+  a SACK costs its blocks and what it newly acknowledges, reneges on or marks, each with an
+  O(log n) lookup, and a retransmission finds the next chunk to send by lookup. What is sent,
+  and when, is unchanged. The pass per T3-rtx expiry (every outstanding chunk is marked, RFC
+  9260 6.3.3 E3, and the abandonment check before it) stays: its work is the chunks it marks.
+  Also the association-level count for the zero window renege's search (the largest TSN held
+  for reordering, from an index since the earlier entry). Tests:
+  `rtci-sctp/src/association/send_cost_test.rs` (repeated blocks, miss indications from the top,
+  Fast Retransmit and T3 gathers, the renege), the range queries of `queue/tsn_ranges.rs`
+  against the sorted list; bench `SCTP/sack-pattern/*`.
+  Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
   RFC9260-3.3.4-3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that

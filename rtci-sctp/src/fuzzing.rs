@@ -625,6 +625,13 @@ pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usiz
     queue.get_num_bytes()
 }
 
+/// Benchmarks (perf-1, Batch C): `in_flight` one-byte messages in flight, then `sacks` SACKs:
+/// `"repeat"` repeats a Gap Ack Block over the first half; `"top-down"` acknowledges one TSN
+/// more each time from the top. Returns the TSNs still outstanding.
+pub fn sack_pattern(kind: &str, in_flight: u32, sacks: u32) -> Result<usize> {
+    crate::Association::bench_sack_pattern(kind, in_flight, sacks, std::time::Instant::now())
+}
+
 /// Benchmarks (perf-1, item 3): `streams` streams each holding an ordered message waiting for
 /// its predecessor, then `forwards` FORWARD TSNs moving the cumulative TSN by one each. Returns
 /// the stream visits of the FORWARD TSNs (0: none changes a stream).

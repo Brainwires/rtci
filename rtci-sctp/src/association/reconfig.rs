@@ -1559,7 +1559,7 @@ impl Association {
 
         // "new data MUST be sent from the Receiver's Next TSN, beginning with SSN 0 for all
         // outgoing streams".
-        self.inflight_queue = PayloadQueue::new();
+        self.inflight_queue = PayloadQueue::for_sending();
         self.my_next_tsn = receiver_next_tsn;
         self.cumulative_tsn_ack_point = receiver_next_tsn.wrapping_sub(1);
         self.advanced_peer_tsn_ack_point = self.cumulative_tsn_ack_point;

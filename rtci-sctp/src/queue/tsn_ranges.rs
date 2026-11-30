@@ -134,6 +134,78 @@ impl TsnRanges {
         })
     }
 
+    /// The keys `first ..= first + len - 1` (`len` > 0) of the TSNs from `first` on.
+    fn key_span(&self, first: u32, len: u64) -> (u64, u64) {
+        let low = self.keys.key32(first);
+        (low, low + len - 1)
+    }
+
+    /// The TSNs held among the `len` TSNs from `first` on, lowest first: O(log n) and one step
+    /// per run touched and per TSN listed.
+    pub(crate) fn in_range(&self, first: u32, len: u64) -> Vec<u32> {
+        let mut out = vec![];
+        if len == 0 || self.runs.is_empty() {
+            return out;
+        }
+        let (low, high) = self.key_span(first, len);
+        let before = self
+            .runs
+            .range(..low)
+            .next_back()
+            .filter(|&(_, &end)| end >= low)
+            .map(|(&start, &end)| (start, end));
+        for (start, end) in before
+            .into_iter()
+            .chain(self.runs.range(low..=high).map(|(&s, &e)| (s, e)))
+        {
+            step(1);
+            for key in start.max(low)..=end.min(high) {
+                step(1);
+                out.push(key as u32);
+            }
+        }
+        out
+    }
+
+    /// The lowest TSN held at or after `tsn` (in serial order, within 2^31 after it).
+    pub(crate) fn next_from(&self, tsn: u32) -> Option<u32> {
+        if self.runs.is_empty() {
+            return None;
+        }
+        step(1);
+        let key = self.keys.key32(tsn);
+        if self.run_at(key).is_some() {
+            return Some(tsn);
+        }
+        self.runs
+            .range(key..key + (1 << 31))
+            .next()
+            .map(|(&start, _)| start as u32)
+    }
+
+    /// The first of the `len` TSNs from `first` on that is not held, if any.
+    pub(crate) fn first_missing(&self, first: u32, len: u64) -> Option<u32> {
+        if len == 0 {
+            return None;
+        }
+        step(1);
+        let (low, high) = if self.runs.is_empty() {
+            return Some(first);
+        } else {
+            self.key_span(first, len)
+        };
+        match self.run_at(low) {
+            None => Some(first),
+            Some((_, end)) if end < high => Some((end + 1) as u32),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether `tsn` is held.
+    pub(crate) fn contains(&self, tsn: u32) -> bool {
+        !self.runs.is_empty() && self.run_at(self.keys.key32(tsn)).is_some()
+    }
+
     /// Empties the set.
     pub(crate) fn clear(&mut self) {
         self.runs.clear();
@@ -237,6 +309,32 @@ mod tests {
                     "case {case} op {op}"
                 );
                 assert_eq!(model.0.is_empty(), set.is_empty());
+                // Range queries against the sorted list.
+                let first = base.wrapping_add(next(span + 4)).wrapping_sub(2);
+                let len = u64::from(next(span + 4));
+                let want: Vec<u32> = model
+                    .0
+                    .iter()
+                    .copied()
+                    .filter(|t| u64::from(t.wrapping_sub(first)) < len)
+                    .collect();
+                assert_eq!(want, set.in_range(first, len), "case {case} op {op}");
+                let missing = (0..len)
+                    .map(|i| first.wrapping_add(i as u32))
+                    .find(|t| !model.0.contains(t));
+                assert_eq!(
+                    missing,
+                    set.first_missing(first, len),
+                    "case {case} op {op}"
+                );
+                let after = model
+                    .0
+                    .iter()
+                    .copied()
+                    .filter(|t| t.wrapping_sub(first) < 1 << 31)
+                    .min_by_key(|t| t.wrapping_sub(first));
+                assert_eq!(after, set.next_from(first), "case {case} op {op}");
+                assert_eq!(model.0.contains(&first), set.contains(first));
             }
         }
     }

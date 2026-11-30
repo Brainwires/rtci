@@ -79,6 +79,115 @@ impl MessageTsns {
     }
 }
 
+/// What the indexes of a queue of sent chunks ([`SendIndex`]) say of one chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkState {
+    outstanding: bool,
+    gap_acked: bool,
+    abandoned_unacked: bool,
+    miss_open: bool,
+    fast_candidate: bool,
+    retransmit: bool,
+    retransmit_bytes: usize,
+}
+
+impl ChunkState {
+    fn of(c: &ChunkPayloadData) -> Self {
+        ChunkState {
+            outstanding: c.is_outstanding(),
+            gap_acked: c.acknowledged && !c.abandoned(),
+            abandoned_unacked: !c.acknowledged && c.abandoned(),
+            miss_open: c.is_outstanding() && c.miss_indicator < 3,
+            fast_candidate: c.is_fast_retransmit_candidate(),
+            retransmit: c.retransmit,
+            retransmit_bytes: if c.retransmit { c.user_data.len() } else { 0 },
+        }
+    }
+}
+
+/// The TSNs of a queue of sent chunks by the state of their chunk, so that a SACK and a
+/// retransmission find the chunks they act on without a pass over everything in flight
+/// (perf-1, Batch C): each a set of runs of TSNs, kept up to date on every change of a chunk
+/// (through [`ChunkMut`]).
+#[derive(Default, Debug)]
+pub(crate) struct SendIndex {
+    /// Neither acknowledged nor abandoned.
+    outstanding: TsnRanges,
+    /// Acknowledged by a Gap Ack Block (above the Cumulative TSN Ack) and not abandoned: what
+    /// a SACK may renege on.
+    gap_acked: TsnRanges,
+    /// Abandoned and not acknowledged.
+    abandoned_unacked: TsnRanges,
+    /// Outstanding with fewer than three miss indications.
+    miss_open: TsnRanges,
+    /// [`ChunkPayloadData::is_fast_retransmit_candidate`].
+    fast_candidate: TsnRanges,
+    /// Marked for retransmission.
+    retransmit: TsnRanges,
+    retransmit_bytes: usize,
+}
+
+/// Whether a chunk in a [`ChunkState`] belongs to one set of a [`SendIndex`].
+type Membership = fn(&ChunkState) -> bool;
+
+impl SendIndex {
+    fn apply(&mut self, tsn: u32, before: Option<ChunkState>, after: Option<ChunkState>) {
+        if before == after {
+            return;
+        }
+        let sets: [(&mut TsnRanges, Membership); 6] = [
+            (&mut self.outstanding, |s| s.outstanding),
+            (&mut self.gap_acked, |s| s.gap_acked),
+            (&mut self.abandoned_unacked, |s| s.abandoned_unacked),
+            (&mut self.miss_open, |s| s.miss_open),
+            (&mut self.fast_candidate, |s| s.fast_candidate),
+            (&mut self.retransmit, |s| s.retransmit),
+        ];
+        for (set, member) in sets {
+            let was = before.as_ref().is_some_and(member);
+            let is = after.as_ref().is_some_and(member);
+            if was && !is {
+                set.remove(tsn);
+            } else if is && !was {
+                set.insert(tsn);
+            }
+        }
+        self.retransmit_bytes = self.retransmit_bytes - before.map_or(0, |s| s.retransmit_bytes)
+            + after.map_or(0, |s| s.retransmit_bytes);
+    }
+}
+
+/// A chunk of the queue to change; the queue's indexes follow the change when this goes.
+pub(crate) struct ChunkMut<'a> {
+    chunk: &'a mut ChunkPayloadData,
+    index: Option<(&'a mut SendIndex, ChunkState)>,
+}
+
+impl std::ops::Deref for ChunkMut<'_> {
+    type Target = ChunkPayloadData;
+    fn deref(&self) -> &ChunkPayloadData {
+        self.chunk
+    }
+}
+
+impl std::ops::DerefMut for ChunkMut<'_> {
+    fn deref_mut(&mut self) -> &mut ChunkPayloadData {
+        self.chunk
+    }
+}
+
+impl Drop for ChunkMut<'_> {
+    fn drop(&mut self) {
+        if let Some((index, before)) = self.index.as_mut() {
+            index.apply(
+                self.chunk.tsn,
+                Some(*before),
+                Some(ChunkState::of(self.chunk)),
+            );
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct PayloadQueue {
     // length: usize,
@@ -100,6 +209,8 @@ pub(crate) struct PayloadQueue {
     /// Sent fragments of messages eligible for abandonment. A whole message
     /// uses its candidate TSN directly; only fragmented messages need a group.
     message_tsns: FxHashMap<MessageId, MessageTsns>,
+    /// The chunks by state, for a queue of sent chunks ([`PayloadQueue::for_sending`]).
+    send_index: Option<SendIndex>,
     #[cfg(test)]
     pub(crate) track_lookups: bool,
     #[cfg(test)]
@@ -109,6 +220,30 @@ pub(crate) struct PayloadQueue {
 impl PayloadQueue {
     pub(crate) fn new() -> Self {
         PayloadQueue::default()
+    }
+
+    /// A queue of sent chunks (the in-flight queue), with its chunks indexed by state.
+    pub(crate) fn for_sending() -> Self {
+        PayloadQueue {
+            send_index: Some(SendIndex::default()),
+            ..PayloadQueue::default()
+        }
+    }
+
+    fn note(&mut self, tsn: u32, before: Option<ChunkState>, after: Option<ChunkState>) {
+        if let Some(index) = self.send_index.as_mut() {
+            index.apply(tsn, before, after);
+        }
+    }
+
+    /// The chunk with `tsn`, to change (the indexes follow).
+    fn chunk_mut(&mut self, tsn: u32) -> Option<ChunkMut<'_>> {
+        let chunk = self.chunk_map.get_mut(&tsn)?;
+        let index = self.send_index.as_mut().map(|index| {
+            let before = ChunkState::of(chunk);
+            (index, before)
+        });
+        Some(ChunkMut { chunk, index })
     }
 
     pub(crate) fn can_push(&self, p: &ChunkPayloadData, cumulative_tsn: u32) -> bool {
@@ -139,6 +274,9 @@ impl PayloadQueue {
         self.n_bytes += p.user_data.len();
         self.n_wire_bytes += counted_wire_size(&p);
         self.tsns.insert(p.tsn);
+        if self.send_index.is_some() {
+            self.note(p.tsn, None, Some(ChunkState::of(&p)));
+        }
         self.chunk_map.insert(p.tsn, p);
         //self.length += 1;
     }
@@ -175,6 +313,9 @@ impl PayloadQueue {
         }
         let c = entry.remove();
         self.tsns.remove(tsn);
+        if self.send_index.is_some() {
+            self.note(tsn, Some(ChunkState::of(&c)), None);
+        }
         if !c.payload_held {
             self.n_bytes -= c.user_data.len();
             self.n_wire_bytes -= counted_wire_size(&c);
@@ -190,6 +331,9 @@ impl PayloadQueue {
             return None;
         }
         let c = self.chunk_map.remove(&tsn)?;
+        if self.send_index.is_some() {
+            self.note(tsn, Some(ChunkState::of(&c)), None);
+        }
         if let Some(id) = Self::abandonment_id(&c)
             && let Some(tsns) = self.message_tsns.get_mut(&id)
             && tsns.remove(tsn)
@@ -217,12 +361,12 @@ impl PayloadQueue {
         }
         self.chunk_map.get(&tsn)
     }
-    pub(crate) fn get_mut(&mut self, tsn: u32) -> Option<&mut ChunkPayloadData> {
+    pub(crate) fn get_mut(&mut self, tsn: u32) -> Option<ChunkMut<'_>> {
         #[cfg(test)]
         if self.track_lookups {
             self.lookups.set(self.lookups.get() + 1);
         }
-        self.chunk_map.get_mut(&tsn)
+        self.chunk_mut(tsn)
     }
 
     /// Lists a TSN received again for the next SACK, once per repeat (RFC 9260 section 3.3.4).
@@ -279,26 +423,35 @@ impl PayloadQueue {
     }
 
     pub(crate) fn acknowledge(&mut self, tsn: u32) -> bool {
-        self.chunk_map
-            .get_mut(&tsn)
-            .is_some_and(ChunkPayloadData::acknowledge)
+        self.chunk_mut(tsn).is_some_and(|mut c| c.acknowledge())
     }
 
     /// Release each payload byte once, preserving its acknowledgment state. A held payload
     /// ([`Self::hold_acknowledged`]) is dropped now; its bytes were counted out already.
     pub(crate) fn release_payload(&mut self, tsn: u32) -> usize {
-        if let Some(c) = self.chunk_map.get_mut(&tsn) {
+        let (mut n_bytes, mut n_wire_bytes) = (self.n_bytes, self.n_wire_bytes);
+        let released = if let Some(mut c) = self.chunk_mut(tsn) {
             let n = c.user_data.len();
             if c.payload_held {
                 c.user_data.clear();
-                return 0;
+                0
+            } else {
+                n_bytes -= n;
+                n_wire_bytes -= counted_wire_size(&c);
+                c.user_data.clear();
+                n
             }
-            self.n_bytes -= n;
-            self.n_wire_bytes -= counted_wire_size(c);
-            c.user_data.clear();
-            n
         } else {
             0
+        };
+        (self.n_bytes, self.n_wire_bytes) = (n_bytes, n_wire_bytes);
+        released
+    }
+
+    /// Marks the chunk with `tsn` abandoned (RFC 3758 A2/A3).
+    pub(crate) fn mark_abandoned(&mut self, tsn: u32) {
+        if let Some(mut c) = self.chunk_mut(tsn) {
+            c.mark_abandoned();
         }
     }
 
@@ -306,6 +459,7 @@ impl PayloadQueue {
     /// its payload stays until the Cumulative TSN Ack covers the chunk, so that it can be
     /// sent again if the receiver reneges (RFC 9260 6.2.1). Returns the bytes counted out.
     pub(crate) fn hold_acknowledged(&mut self, tsn: u32) -> usize {
+        // `payload_held` is in no index.
         match self.chunk_map.get_mut(&tsn) {
             Some(c) if !c.payload_held => {
                 let n = c.user_data.len();
@@ -321,23 +475,29 @@ impl PayloadQueue {
     /// The receiver reneged on `tsn` (RFC 9260 6.2.1 D iii): it is outstanding again, its
     /// bytes with it. Returns whether it was a gap-acknowledged chunk.
     pub(crate) fn renege(&mut self, tsn: u32) -> bool {
-        match self.chunk_map.get_mut(&tsn) {
-            Some(c) if c.acknowledged && !c.abandoned() => {
+        let (mut n_bytes, mut n_wire_bytes) = (self.n_bytes, self.n_wire_bytes);
+        let reneged = match self.chunk_mut(tsn) {
+            Some(mut c) if c.acknowledged && !c.abandoned() => {
                 c.renege();
                 if c.payload_held {
                     c.payload_held = false;
-                    self.n_bytes += c.user_data.len();
-                    self.n_wire_bytes += counted_wire_size(c);
+                    n_bytes += c.user_data.len();
+                    n_wire_bytes += counted_wire_size(&c);
                 }
                 true
             }
             _ => false,
-        }
+        };
+        (self.n_bytes, self.n_wire_bytes) = (n_bytes, n_wire_bytes);
+        reneged
     }
 
     /// The TSNs a Gap Ack Block acknowledged and that are still here (above the Cumulative
     /// TSN Ack).
     pub(crate) fn gap_acknowledged(&self) -> Vec<u32> {
+        if let Some(index) = &self.send_index {
+            return index.gap_acked.iter().collect();
+        }
         self.tsns
             .iter()
             .filter(|tsn| {
@@ -348,11 +508,128 @@ impl PayloadQueue {
             .collect()
     }
 
+    /// The TSNs a Gap Ack Block acknowledged (and not abandoned) that are after
+    /// `cumulative_tsn` (`sna32gt`) at an offset from it that `coverage` (sorted, disjoint
+    /// ranges of offsets) does not hold: what a SACK with that coverage reneges on, lowest
+    /// first. Looks only at the offsets between the ranges: O((ranges + 1) log n) and one step
+    /// per TSN found.
+    pub(crate) fn gap_acknowledged_outside(
+        &self,
+        cumulative_tsn: u32,
+        coverage: &[(u16, u16)],
+    ) -> Vec<u32> {
+        let Some(index) = &self.send_index else {
+            return vec![];
+        };
+        if index.gap_acked.is_empty() {
+            return vec![];
+        }
+        // `sna32gt(t, cum)`: offsets 1 ..= 2^31.
+        const LAST: u64 = 1 << 31;
+        let mut out = vec![];
+        let mut next: u64 = 1;
+        for &(start, end) in coverage {
+            let (start, end) = (u64::from(start), u64::from(end));
+            if start > next {
+                out.extend(
+                    index
+                        .gap_acked
+                        .in_range(cumulative_tsn.wrapping_add(next as u32), start - next),
+                );
+            }
+            next = next.max(end + 1);
+        }
+        if next <= LAST {
+            out.extend(
+                index
+                    .gap_acked
+                    .in_range(cumulative_tsn.wrapping_add(next as u32), LAST - next + 1),
+            );
+        }
+        out
+    }
+
+    /// The lowest outstanding TSN (neither acknowledged nor abandoned).
+    pub(crate) fn first_outstanding(&self) -> Option<u32> {
+        match &self.send_index {
+            Some(index) => index.outstanding.first(),
+            None => self
+                .tsns
+                .iter()
+                .find(|tsn| self.chunk_map.get(tsn).is_some_and(|c| c.is_outstanding())),
+        }
+    }
+
+    /// The TSNs not acknowledged among the `len` TSNs from `first` on, lowest first.
+    pub(crate) fn unacknowledged_in(&self, first: u32, len: u64) -> Vec<u32> {
+        let Some(index) = &self.send_index else {
+            return (0..len)
+                .map(|i| first.wrapping_add(i as u32))
+                .filter(|tsn| self.chunk_map.get(tsn).is_some_and(|c| !c.acknowledged))
+                .collect();
+        };
+        let mut out = index.outstanding.in_range(first, len);
+        let abandoned = index.abandoned_unacked.in_range(first, len);
+        if !abandoned.is_empty() {
+            out.extend(abandoned);
+            out.sort_unstable_by_key(|tsn| tsn.wrapping_sub(first));
+        }
+        out
+    }
+
+    /// The outstanding TSNs with fewer than three miss indications among the `len` TSNs
+    /// from `first` on, lowest first.
+    pub(crate) fn miss_open_in(&self, first: u32, len: u64) -> Vec<u32> {
+        match &self.send_index {
+            Some(index) => index.miss_open.in_range(first, len),
+            None => (0..len)
+                .map(|i| first.wrapping_add(i as u32))
+                .filter(|tsn| {
+                    self.chunk_map
+                        .get(tsn)
+                        .is_some_and(|c| c.is_outstanding() && c.miss_indicator < 3)
+                })
+                .collect(),
+        }
+    }
+
+    /// The first of the `len` TSNs from `first` on that is not held.
+    pub(crate) fn first_missing(&self, first: u32, len: u64) -> Option<u32> {
+        self.tsns.first_missing(first, len)
+    }
+
+    /// The lowest fast retransmit candidate at or after `tsn`.
+    pub(crate) fn next_fast_candidate(&self, tsn: u32) -> Option<u32> {
+        match &self.send_index {
+            Some(index) => index.fast_candidate.next_from(tsn),
+            None => self.next_with(tsn, ChunkPayloadData::is_fast_retransmit_candidate),
+        }
+    }
+
+    /// The lowest TSN marked for retransmission at or after `tsn`.
+    pub(crate) fn next_marked_for_retransmission(&self, tsn: u32) -> Option<u32> {
+        match &self.send_index {
+            Some(index) => index.retransmit.next_from(tsn),
+            None => self.next_with(tsn, |c| c.retransmit),
+        }
+    }
+
+    fn next_with(&self, tsn: u32, f: impl Fn(&ChunkPayloadData) -> bool) -> Option<u32> {
+        self.tsns
+            .iter()
+            .filter(|t| t.wrapping_sub(tsn) < 1 << 31)
+            .filter(|t| self.chunk_map.get(t).is_some_and(&f))
+            .min_by_key(|t| t.wrapping_sub(tsn))
+    }
+
     /// Takes every chunk, in TSN order, leaving the queue empty: the sent chunks of an
     /// association that ended, which were not cumulatively acknowledged.
     pub(crate) fn take_all(&mut self) -> Vec<ChunkPayloadData> {
         let sorted: Vec<u32> = self.tsns.iter().collect();
         self.tsns.clear();
+        if self.send_index.is_some() {
+            self.send_index = Some(SendIndex::default());
+        }
         let mut chunks = std::mem::take(&mut self.chunk_map);
         self.message_tsns.clear();
         self.n_bytes = 0;
@@ -366,18 +643,28 @@ impl PayloadQueue {
         self.tsns.last()
     }
 
+    /// A pass over every chunk (per T3-rtx expiry, RFC 9260 6.3.3 E3: every outstanding chunk
+    /// is marked).
     pub(crate) fn mark_all_to_retrasmit(&mut self) {
-        for c in self.chunk_map.values_mut() {
+        let index = &mut self.send_index;
+        for (tsn, c) in self.chunk_map.iter_mut() {
             if !c.is_outstanding() {
                 continue;
             }
+            let before = ChunkState::of(c);
             c.retransmit = true;
+            if let Some(index) = index.as_mut() {
+                index.apply(*tsn, Some(before), Some(ChunkState::of(c)));
+            }
         }
     }
 
     /// The bytes of the chunks marked for retransmission: taken as lost, they are outstanding
     /// but not in flight (RFC 9260 6.1, 7.2.3).
     pub(crate) fn marked_for_retransmission_bytes(&self) -> usize {
+        if let Some(index) = &self.send_index {
+            return index.retransmit_bytes;
+        }
         self.chunk_map
             .values()
             .filter(|c| c.retransmit)
@@ -399,12 +686,17 @@ impl PayloadQueue {
     /// bytes of user data newly marked, which go back to the peer's rwnd (6.2.1 C).
     pub(crate) fn mark_all_for_retransmission(&mut self) -> usize {
         let mut newly = 0;
-        for c in self.chunk_map.values_mut() {
+        let index = &mut self.send_index;
+        for (tsn, c) in self.chunk_map.iter_mut() {
             if !c.is_outstanding() || c.retransmit {
                 continue;
             }
+            let before = ChunkState::of(c);
             c.retransmit = true;
             newly += c.user_data.len();
+            if let Some(index) = index.as_mut() {
+                index.apply(*tsn, Some(before), Some(ChunkState::of(c)));
+            }
         }
         newly
     }

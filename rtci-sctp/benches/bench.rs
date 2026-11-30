@@ -22,6 +22,10 @@
 //!   at every chunk held (sorted them and checked each against every request).
 //! * `SCTP/reconfig-data-past-requests/64x4000-N`: 64 stored requests naming 4,000 streams
 //!   each, then N DATA chunks past them on another stream. Each chunk searched every list.
+//! * `SCTP/sack-pattern/{repeat,top-down}-N-x1000`: N TSNs in flight, then 1,000 SACKs that
+//!   repeat one block over half of them, or acknowledge one TSN more at the top each time.
+//!   Each SACK walked what was in flight (earliest outstanding, renege check, the block's
+//!   TSNs, the miss indications up to the highest TSN newly acknowledged).
 //! * `SCTP/forward-tsn-streams/N-x1000`: N streams holding data (ordered messages waiting for
 //!   their predecessor), then 1,000 FORWARD TSNs. Each visited every stream holding data.
 //! * `SCTP/recv-gap-blocks/{middle,alternate}-N`: N received TSNs above a gap, each followed by
@@ -33,7 +37,7 @@ use criterion::{Criterion, criterion_main};
 use rtci_sctp::fuzzing::{
     SackGapBlocks, forward_tsns_over_streams, payload_queue_gap_blocks, reassembly_orphan_looks,
     reassembly_part_candidate, reassembly_renege_largest, reassembly_reverse_fragments,
-    reconfig_data_past_stored_requests, reconfig_performed_with_held,
+    reconfig_data_past_stored_requests, reconfig_performed_with_held, sack_pattern,
 };
 
 fn benches() {
@@ -67,6 +71,23 @@ fn benches() {
         g.bench_function(format!("renege-largest/{n}"), |b| {
             b.iter(|| assert_eq!(n as usize, reassembly_renege_largest(n)));
         });
+    }
+    for kind in ["repeat", "top-down"] {
+        for n in [2000u32, 8000] {
+            let outstanding = if kind == "repeat" {
+                (n - n / 2) as usize
+            } else {
+                (n - 1000) as usize
+            };
+            g.bench_function(format!("sack-pattern/{kind}-{n}-x1000"), |b| {
+                b.iter(|| {
+                    assert_eq!(
+                        outstanding,
+                        sack_pattern(kind, n, 1000).expect("SACKs taken")
+                    )
+                });
+            });
+        }
     }
     for streams in [1000u16, 4000] {
         g.bench_function(format!("forward-tsn-streams/{streams}-x1000"), |b| {
