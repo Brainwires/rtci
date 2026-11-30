@@ -1245,7 +1245,7 @@ impl PeerDriver {
             let config = if ipv6 {
                 mdns_v6(addresses.clone())
             } else {
-                mdns_v4(addresses.clone())
+                mdns_v4(vec![])
             };
             let bound = self
                 .runtime
