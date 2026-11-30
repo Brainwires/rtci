@@ -528,6 +528,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A connectivity check from a Fetch bad port no longer makes a peer-reflexive candidate**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.4.2: "The UA MUST prohibit connections to
+  addresses on the [Fetch] block bad port list". A check arriving from such a port taught the
+  agent a peer-reflexive remote that it answered and checked; it is now refused, on top of the
+  embedder's address policy. Row WEBRTC-4.4.2-64.
+
 - **Two lite agents' updated offer no longer pairs a candidate on a Fetch bad port**
   (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.4.2 prohibits connections to the bad-port list;
   the `a=remote-candidates` update (RFC 8839 4.4.2.2) replaced the remote candidates without
