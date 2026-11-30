@@ -43,10 +43,14 @@ pub fn portable_forms(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
 /// search could not see it (the liveness check of `key_residue.rs` failed on the portable pass,
 /// run 46318613275; for AES-192 too while only AES-128 and AES-256 were modelled, runs
 /// 46327650639 / 46327656694). The schedule is taken from the crate itself, built on this CPU:
-/// each 16-byte block of the object with at least four distinct byte values, not made of 0x00
+/// each 32-byte block of the object with at least four distinct byte values, not made of 0x00
 /// and 0xff alone, is a needle. (The 64-bit fixslice schedule loads the key as four identical
 /// blocks before bitslicing, so its bytes take few distinct values: a filter of ten distinct
-/// values, as for the other schedules, dropped every block, runs 46326618661 / 46326623673.)
+/// values, as for the other schedules, dropped every block, runs 46326618661 / 46326623673.
+/// For the same reason each 64-bit word carries only 16 bits of the schedule, so a 16-byte
+/// block is a 32-bit value: such needles matched by chance, at unaligned offsets inside the
+/// other live fixsliced schedules of a process searched whole (run 46360657980: single blocks
+/// at odd addresses). A 32-byte block carries 64 bits.)
 #[cfg(target_arch = "x86_64")]
 fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
     use aes::cipher::KeyInit;
@@ -61,7 +65,7 @@ fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
             std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
         };
         let mut pushed = 0;
-        for (i, block) in bytes.as_chunks::<16>().0.iter().enumerate() {
+        for (i, block) in bytes.as_chunks::<32>().0.iter().enumerate() {
             let mut seen = [false; 256];
             for &b in block {
                 seen[usize::from(b)] = true;
@@ -71,7 +75,7 @@ fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
                 continue;
             }
             let form: &'static str = Box::leak(
-                format!("portable AES schedule (RustCrypto, fixsliced), block {i}")
+                format!("portable AES schedule (RustCrypto, fixsliced), 32-byte block {i}")
                     .into_boxed_str(),
             );
             push(form, block);
