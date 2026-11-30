@@ -286,7 +286,7 @@ impl EngineSrflx {
                     // One still on its way answers for the new generation; one that is done
                     // starts over, from the name (RFC 8445 section 9: the new generation's
                     // candidates are gathered anew).
-                    if p.state == ProbeState::Done {
+                    if p.state == ProbeState::Done && p.mapped.is_none() {
                         p.state = ProbeState::Pending;
                         p.mapped = None;
                         p.race = None;
