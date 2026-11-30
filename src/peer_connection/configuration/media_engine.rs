@@ -2651,7 +2651,14 @@ impl MediaEngine {
                         .iter()
                         .find(|(_, n)| n.uri == ext.uri && n.encrypted == encrypted)
                         .map(|(id, _)| *id);
-                    let id = negotiated_id.or_else(|| {
+                    let id = negotiated_id
+                        .or_else(|| {
+                            assigned
+                                .iter()
+                                .find(|(_, e, _)| e.uri == ext.uri)
+                                .map(|(i, _, _)| *i)
+                        })
+                        .or_else(|| {
                         local_extension_ids().find(|id| {
                             !assigned.iter().any(|(taken, _, _)| taken == id)
                                 && !self.negotiated_header_extensions.contains_key(id)
