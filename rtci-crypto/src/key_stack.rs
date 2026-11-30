@@ -637,12 +637,9 @@ mod native {
         pub(super) fn leave(&self, wipe: bool) {
             // The exchange expects the word without REQUEST: a request set at any instant
             // before the release makes it fail, and the stack is wiped before it is released.
-            if !wipe
-                && self
-                    .state
-                    .compare_exchange(OWNER | DIRTY, DIRTY, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok()
-            {
+            // MUTATION: a key retired while the stack was in use is not noticed on the way out.
+            if !wipe {
+                self.state.store(DIRTY, Ordering::SeqCst);
                 return;
             }
             self.wipe_all();
