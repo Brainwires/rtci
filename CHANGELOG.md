@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Testing
+
+- **The test environment's CI run is parallel** (`conf/ci-speed-1`). `test-env.yml` ran the
+  `unit`, `env` and `interop` stages one after another in one job (43 minutes of work on train
+  38's run 46437938741: unit 26, env 5, interop 11). They are now parallel jobs of one run, each
+  with its own environment container (coturn included): `unit` in four parts
+  (`RTC_TESTENV_UNIT_SHARD=k/n` in `scripts/test-env/entry.sh`: every part builds what `cargo test
+  --workspace` builds, part 1 runs the library, binary and doc tests and the layer crate, parts
+  2-4 share the integration test targets, the three slowest one to a part), `env`, and `interop`
+  in four parts (`RTC_INTEROP_SHARD` in `scripts/test-env/interop/run.sh`: chromium, firefox,
+  webkit, peers; unset, the whole matrix as before). A new `interop gate` job merges the parts'
+  Playwright reports (`interop/merge.mjs`, which `interop/run.sh` uses too) and gates the whole
+  matrix with the same "interop gate: ... failing" line; `gate.mjs` takes an empty
+  `RTC_INTEROP_BROWSERS` as "no browser" (a peers-only part). The `stages` input still picks
+  what runs, and a dispatch now cancels only an earlier dispatch of the same stages on its ref, so
+  dispatches of different stages run side by side. A fork's pull request keeps the single job.
+  Expected wall time: the slowest job, about 15 minutes, once the runners are free
+  (`scripts/test-env/README.md`, "CI").
+- **`scripts/dev/video-gate.sh`**: `cargo test -p rtci-video --all-features` with the libvpx,
+  libdav1d and OpenH264 the cargo workflow's "rtci-video, every feature" job installs, for an
+  `agent-test` dispatch on a branch. That job was the only place every rtci-video feature was
+  tested, and no branch gate ran it, which let a regression into train 38.
+
 ## [0.5.0] - 2026-11-30
 
 The first release of the 0.5 line: train 38 of the clause-by-clause conformance work, which closes

@@ -9,11 +9,30 @@
 # Then the non-browser peers (scripts/test-env/peers/<name>/): each is built offline from what
 # the image holds and runs peers.spec.mjs as a Playwright project of its own, in "open-a" like
 # the browsers (its mDNS cell in "lan-a").
+# RTC_INTEROP_SHARD (default "chromium,firefox,webkit,peers") runs only those parts of the
+# matrix, for CI's parallel jobs (test-env.yml): a browser with its "-mdns" project, "peers"
+# every non-browser peer. The gate then asks only those parts to have run; CI's interop-gate job
+# merges the shards' interop-results.json (merge.mjs) and gates the whole matrix.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 A=${RTC_TESTENV_ARTIFACTS_DIR:-/artifacts}
 export RTC_INTEROP_PEERS_DIR=$(cd "$HERE/../peers" && pwd)
 export RTC_INTEROP_PEER_BIN=/run/rtc-env/peers
+
+BROWSERS=()
+RUN_PEERS=0
+IFS=, read -r -a SHARD_PARTS <<< "${RTC_INTEROP_SHARD:-chromium,firefox,webkit,peers}"
+for part in "${SHARD_PARTS[@]}"; do
+  case "$part" in
+    chromium|firefox|webkit) BROWSERS+=("$part") ;;
+    peers) RUN_PEERS=1 ;;
+    *) echo "unknown RTC_INTEROP_SHARD part: $part (expected chromium, firefox, webkit or peers)"; exit 1 ;;
+  esac
+done
+if [ ${#BROWSERS[@]} -eq 0 ] && [ $RUN_PEERS = 0 ]; then echo "RTC_INTEROP_SHARD names nothing to run"; exit 1; fi
+echo "interop parts: ${BROWSERS[*]}$([ $RUN_PEERS = 1 ] && echo ' peers')"
+# A part this run leaves out must not bring an earlier run's results into the report.
+rm -f "$A/interop-results-wan.json" "$A/interop-results-mdns.json" "$A/interop-results-peers.json"
 
 # examples/interop-peer built by the rtci-video-interop package with its `pipeline` feature: the
 # same peer plus the video pipeline scenario (the browser's video through rtci-video and its
@@ -52,25 +71,30 @@ done
 # The runner and its node_modules live in the image; the specs come from the checkout.
 cp "$HERE"/*.mjs "$HERE"/peer.js /opt/interop/
 cd /opt/interop
-RTC_INTEROP_WS=ws://203.0.113.51:8080 RTC_INTEROP_JSON="$A/interop-results-wan.json" \
-  RTC_INTEROP_SDP_DIR="$A/browser-sdp" \
-  ip netns exec open-a npx playwright test --config playwright.config.mjs \
-  --project chromium --project firefox --project webkit "$@"
-rc=$?
-# Every mDNS packet on the LAN while the mDNS projects run, seen from the Rust peer's host.
-ip netns exec lan-b tcpdump -i eth0 -n -vvv -l udp port 5353 > "$A/mdns-lan-b.txt" 2>&1 &
-TCPDUMP_PID=$!
-RTC_INTEROP_WS=ws://10.99.0.51:8080 RTC_INTEROP_BROWSER_IP=10.99.0.50 \
-  RTC_INTEROP_JSON="$A/interop-results-mdns.json" \
-  RTC_INTEROP_SDP_DIR="$A/browser-sdp" \
-  ip netns exec lan-a npx playwright test --config playwright.config.mjs \
-  --project chromium-mdns --project firefox-mdns --project webkit-mdns "$@" || rc=1
-kill "$TCPDUMP_PID" 2>/dev/null; wait "$TCPDUMP_PID" 2>/dev/null
+rc=0
+if [ ${#BROWSERS[@]} -gt 0 ]; then
+  WAN_PROJECTS=() MDNS_PROJECTS=()
+  for b in "${BROWSERS[@]}"; do WAN_PROJECTS+=(--project "$b"); MDNS_PROJECTS+=(--project "$b-mdns"); done
+  RTC_INTEROP_WS=ws://203.0.113.51:8080 RTC_INTEROP_JSON="$A/interop-results-wan.json" \
+    RTC_INTEROP_SDP_DIR="$A/browser-sdp" \
+    ip netns exec open-a npx playwright test --config playwright.config.mjs \
+    "${WAN_PROJECTS[@]}" "$@" || rc=1
+  # Every mDNS packet on the LAN while the mDNS projects run, seen from the Rust peer's host.
+  ip netns exec lan-b tcpdump -i eth0 -n -vvv -l udp port 5353 > "$A/mdns-lan-b.txt" 2>&1 &
+  TCPDUMP_PID=$!
+  RTC_INTEROP_WS=ws://10.99.0.51:8080 RTC_INTEROP_BROWSER_IP=10.99.0.50 \
+    RTC_INTEROP_JSON="$A/interop-results-mdns.json" \
+    RTC_INTEROP_SDP_DIR="$A/browser-sdp" \
+    ip netns exec lan-a npx playwright test --config playwright.config.mjs \
+    "${MDNS_PROJECTS[@]}" "$@" || rc=1
+  kill "$TCPDUMP_PID" 2>/dev/null; wait "$TCPDUMP_PID" 2>/dev/null
+fi
 # The non-browser peers. A peer whose build fails still runs its project: every cell then fails
 # (its program is missing), so the gate reports it rather than leaving the column out.
 PEERS=()
 mkdir -p "$RTC_INTEROP_PEER_BIN"
 for d in "$RTC_INTEROP_PEERS_DIR"/*/; do
+  [ $RUN_PEERS = 1 ] || break
   [ -f "$d/peer.json" ] || continue
   name=$(basename "$d")
   PEERS+=("$name")
@@ -89,19 +113,14 @@ if [ ${#PEERS[@]} -gt 0 ]; then
     ip netns exec open-a npx playwright test --config playwright.config.mjs "${PROJECTS[@]}" "$@" || rc=1
 fi
 # One report for the matrix: both runs' suites.
-node -e '
-  const fs = require("fs");
-  const [out, ...ins] = process.argv.slice(1);
-  const reports = ins.filter((f) => fs.existsSync(f)).map((f) => JSON.parse(fs.readFileSync(f, "utf8")));
-  const merged = { ...(reports[0] || {}), suites: reports.flatMap((r) => r.suites || []) };
-  merged.errors = reports.flatMap((r) => r.errors || []);
-  fs.writeFileSync(out, JSON.stringify(merged));
-' "$A/interop-results.json" "$A/interop-results-wan.json" "$A/interop-results-mdns.json" \
+node /opt/interop/merge.mjs "$A/interop-results.json" "$A/interop-results-wan.json" "$A/interop-results-mdns.json" \
   "$A/interop-results-peers.json" || rc=1
 node /opt/interop/matrix.mjs "$A/interop-results.json" "$A/interop-summary.json" > "$A/interop-matrix.md" || rc=1
 cat "$A/interop-matrix.md"
 # C3: every cell a pass or a cited n/a (na-browser / na-env / na-peer), every browser and
-# peer present.
+# peer this run's parts name present.
+RTC_INTEROP_BROWSERS=$(IFS=,; echo "${BROWSERS[*]}")
+export RTC_INTEROP_BROWSERS
 node /opt/interop/gate.mjs "$A/interop-summary.json" > "$A/interop-gate.txt" 2>&1 || rc=1
 cat "$A/interop-gate.txt"
 exit $rc

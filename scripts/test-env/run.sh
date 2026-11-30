@@ -18,6 +18,9 @@
 #                          default when DOCKER_HOST is tcp://, a daemon that cannot see this
 #                          filesystem, such as the CI docker pool's sidecar); artifacts come back
 #                          with `docker cp`
+#   RTC_TESTENV_UNIT_SHARD k/n: the unit stage runs its k-th of n parts (entry.sh)
+#   RTC_INTEROP_SHARD      the interop stage runs only these comma-separated parts of its matrix:
+#                          chromium, firefox, webkit, peers (interop/run.sh; default all four)
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -72,6 +75,7 @@ run_copy() {
   docker run --name "$NAME" --cpus "${RTC_TESTENV_CPUS:-4}" "${CAPS[@]}" \
     -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL=0 \
     -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
+    -e RTC_TESTENV_UNIT_SHARD -e RTC_INTEROP_SHARD \
     -e CARGO_BUILD_JOBS="${RTC_TESTENV_CPUS:-4}" \
     -w /src "$RUN_IMAGE" bash /src/scripts/test-env/entry.sh "$@" || rc=$?
   # The artifacts come back even when a stage failed; a container that never started has none.
@@ -91,6 +95,7 @@ run() {
     -v "$ROOT:/src" -v "$TARGET:/target" -v "$ARTIFACTS:/artifacts" \
     -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL=0 \
     -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
+    -e RTC_TESTENV_UNIT_SHARD -e RTC_INTEROP_SHARD \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -w /src "$IMAGE" bash /src/scripts/test-env/entry.sh "$@"
 }
