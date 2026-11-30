@@ -373,6 +373,15 @@ impl DTLSConn {
     }
 
     /// Copies what the DTLS 1.3 association has reached into the state callers read.
+    /// DTLS 1.3: erases the exporter secret, in the association's state and in the DTLS 1.3
+    /// handshake that made it ([`crate::endpoint::Endpoint::forget_exporter_secret`]).
+    pub(crate) fn forget_exporter_secret(&mut self) {
+        self.state.forget_exporter_secret();
+        if let Some(v13) = &mut self.v13 {
+            v13.exporter_secret = None;
+        }
+    }
+
     pub(crate) fn sync_dtls13(&mut self) {
         let Some(v13) = &mut self.v13 else {
             return;

@@ -696,6 +696,11 @@ impl<'a>
                                 msg.transport.peer_addr
                             );
                         }
+                        // RFC 8446 appendix E.1.4: the exporter secret "SHOULD be erased as
+                        // soon as possible". The DTLS-SRTP keys, above, are the one export
+                        // this engine makes of an association (RFC 5764 section 4.2; a
+                        // re-keying is a new association), so it goes now.
+                        dtls_endpoint.forget_exporter_secret(msg.transport.peer_addr);
                     }
                     EndpointEvent::ApplicationData(message) => {
                         debug!("recv dtls application RAW {:?}", msg.transport.peer_addr);

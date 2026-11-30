@@ -638,6 +638,15 @@ impl crate::peer_connection::RTCPeerConnection {
     /// the packet size then stays within the safe initial path MTU (RFC 8261 section 5,
     /// RFC 8831 section 5), and the operating system's default applies.
     ///
+    /// `false` also for the DTLS datagram of an SCTP packet with DATA that is larger than its
+    /// association's path MTU now allows: a fragment of a message cut before the path MTU was
+    /// reduced. RFC 9260 section 6.9: "Once a user message is fragmented, it cannot be
+    /// re-fragmented. Instead, if the PMTU has been reduced, then IP fragmentation MUST be
+    /// used." Over IPv4 the routers on the path or the sender's stack fragment it; over IPv6
+    /// only the sender's stack can (RFC 8200 section 4.5), so the socket layer is to allow
+    /// source fragmentation for it (`IPV6_DONTFRAG` off). New fragments are cut to the new
+    /// size and go with DF.
+    ///
     /// [`SettingEngineBuilder::with_sctp_path_mtu_discovery`]: crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_sctp_path_mtu_discovery
     /// [`SettingEngineBuilder::with_sctp_mtu`]: crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_sctp_mtu
     pub fn dont_fragment(&self, datagram: &shared::TaggedBytesMut) -> bool {
@@ -647,12 +656,18 @@ impl crate::peer_connection::RTCPeerConnection {
             return false;
         }
         let mut bytes: &[u8] = &datagram.message;
-        // TURN ChannelData (RFC 8656 section 12.4): the payload follows a four-byte header.
+        // TURN ChannelData (RFC 8656 section 12.4): the payload, of the length the four-byte
+        // header gives, follows it.
         if bytes.first().is_some_and(|b| (64..=79).contains(b)) && bytes.len() > 4 {
-            bytes = &bytes[4..];
+            let length = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+            bytes = &bytes[4..(4 + length).min(bytes.len())];
         }
         // DTLS (RFC 7983): content types 20 to 63.
         matches!(bytes.first(), Some(20..=63))
+            && !self
+                .pipeline_context
+                .fragmentable_datagrams
+                .contains(&crate::peer_connection::handler::PipelineContext::datagram_hash(bytes))
     }
 
     fn video_flow(&self) -> RTCFlowType {

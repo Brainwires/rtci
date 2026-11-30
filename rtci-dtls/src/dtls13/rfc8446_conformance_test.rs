@@ -1444,6 +1444,75 @@ fn a_certificate_signed_with_sha1_is_refused_where_the_chain_is_validated() -> R
     Ok(())
 }
 
+/// RFC 8446 appendix D.5: "Implementations negotiating the use of older versions of TLS
+/// SHOULD prefer forward secret and AEAD cipher suites, when available." With no suites
+/// configured, a DTLS 1.2 client offers, and a server prefers, every ECDHE AEAD suite
+/// (AES-GCM, ChaCha20-Poly1305) ahead of every CBC one; all are ECDHE (forward secret).
+#[test]
+fn the_default_dtls_1_2_suites_put_forward_secret_aead_first() -> Result<()> {
+    use crate::config::DtlsVersion::Dtls1_2;
+    let aead = |id: &CipherSuiteId| {
+        matches!(
+            id,
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256
+                | CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256
+                | CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256
+        )
+    };
+    let client = client_builder()
+        .with_protocol_versions(Dtls1_2, Dtls1_2)
+        .build(true, None)?;
+    let offered = client.local_cipher_suites.clone();
+    let first_cbc = offered
+        .iter()
+        .position(|id| !aead(id))
+        .expect("CBC suites are offered too");
+    assert!(first_cbc >= 3, "{offered:?}");
+    assert!(
+        offered[..first_cbc].iter().all(aead),
+        "an AEAD suite after a CBC one: {offered:?}"
+    );
+    assert!(
+        offered[first_cbc..].iter().all(|id| !aead(id)),
+        "{offered:?}"
+    );
+    assert!(
+        offered
+            .iter()
+            .all(|id| format!("{id:?}").starts_with("Tls_Ecdhe_")),
+        "every default suite is forward secret: {offered:?}"
+    );
+    Ok(())
+}
+
+/// RFC 8446 appendix E.1.4: "because these secrets can be used to compute any exporter
+/// value, they SHOULD be erased as soon as possible". `Endpoint::forget_exporter_secret`
+/// erases the association's exporter secret, in its state and in the DTLS 1.3 handshake that
+/// made it: an export that worked before fails afterwards.
+#[test]
+fn the_exporter_secret_can_be_erased_once_no_more_exports_are_needed() -> Result<()> {
+    let mut pair = Pair::new(client_builder(), server_builder())?.complete();
+    let export = |pair: &Pair| {
+        pair.client
+            .get_connection_state(server_addr())
+            .expect("an association")
+            .export_keying_material("EXTRACTOR-dtls_srtp", &[], 60)
+    };
+    assert!(export(&pair).is_ok());
+    assert!(pair.client_conn().exporter_secret.is_some());
+    assert!(pair.client.forget_exporter_secret(server_addr()));
+    assert!(matches!(
+        export(&pair),
+        Err(shared::error::Error::ExporterSecretForgotten)
+    ));
+    assert!(pair.client_conn().exporter_secret.is_none());
+    assert!(
+        !pair.client.forget_exporter_secret(client_addr()),
+        "no such association"
+    );
+    Ok(())
+}
+
 /// An RSA leaf for "localhost" issued by an "authority" under sha256WithRSAEncryption, or,
 /// with `sha1`, the same with the signature algorithm made sha1WithRSAEncryption (in the
 /// TBSCertificate and outside it). The signatures are not checked by the clients below.

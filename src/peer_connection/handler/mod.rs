@@ -126,11 +126,67 @@ pub(crate) struct PipelineContext {
     /// `close()` takes no time of its own, and this crate reads no clock, so the `close_notify`
     /// it sends is stamped with this.
     pub(crate) now: Instant,
+
+    /// The DTLS datagrams written lately that carry an SCTP packet larger than its
+    /// association's path MTU with DATA in it: a fragment made before the path MTU was
+    /// reduced, which SCTP does not cut again, so the IP layer has to (RFC 9260 section 6.9).
+    /// Kept as a hash of the datagram, the newest [`FRAGMENTABLE_KEPT`] of them, for
+    /// [`RTCPeerConnection::dont_fragment`](crate::peer_connection::RTCPeerConnection::dont_fragment).
+    pub(crate) fragmentable_datagrams: VecDeque<u64>,
 }
+
+/// How many [`PipelineContext::fragmentable_datagrams`] are remembered: more than one flush
+/// of an association writes.
+pub(crate) const FRAGMENTABLE_KEPT: usize = 1024;
 
 impl PipelineContext {
     pub(crate) fn observe(&mut self, now: Instant) {
         self.now = self.now.max(now);
+    }
+
+    /// The hash [`Self::fragmentable_datagrams`] keeps of a DTLS datagram.
+    pub(crate) fn datagram_hash(dtls_datagram: &[u8]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        dtls_datagram.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Whether `packet`, an SCTP packet about to be protected by DTLS, is one SCTP sends
+    /// larger than its association's path MTU allows, with a DATA or I-DATA chunk in it: a
+    /// fragment made before a path MTU reduction (RFC 9260 section 6.9: "Once a user message
+    /// is fragmented, it cannot be re-fragmented. Instead, if the PMTU has been reduced, then
+    /// IP fragmentation MUST be used"). A probe of path MTU discovery (HEARTBEAT and PAD) is
+    /// larger too, and is not one.
+    pub(crate) fn is_pre_reduction_fragment(&self, packet: &[u8]) -> bool {
+        let Some(path_mtu) = self
+            .sctp_handler_context
+            .sctp_transport
+            .sctp_associations
+            .values()
+            .map(|association| association.path_mtu() as usize)
+            .max()
+        else {
+            return false;
+        };
+        if packet.len() <= path_mtu {
+            return false;
+        }
+        // The chunks after the 12-byte common header (RFC 9260 section 3): type, flags,
+        // length, each padded to four bytes. DATA is 0, I-DATA 64 (RFC 8260).
+        let mut at = 12;
+        while at + 4 <= packet.len() {
+            let kind = packet[at];
+            let length = u16::from_be_bytes([packet[at + 2], packet[at + 3]]) as usize;
+            if kind == 0 || kind == 64 {
+                return true;
+            }
+            if length < 4 {
+                return false;
+            }
+            at += length.div_ceil(4) * 4;
+        }
+        false
     }
 }
 
@@ -505,16 +561,64 @@ impl RTCPeerConnection {
                     }
                 }), [get_datachannel_handler, get_sctp_handler]);
             }
-            process_handler_list!(call_macro: process_handler!(self, handler, {
+            if id == data {
+                // One SCTP packet at a time through DTLS, so that the datagram carrying a
+                // fragment made before a path MTU reduction is known: it goes without DF
+                // (`RTCPeerConnection::dont_fragment`).
+                let mut protected = VecDeque::new();
                 while let Some(msg) = wouts.pop_front() {
+                    let fragment = match &msg.message {
+                        RTCMessageInternal::Dtls(DTLSMessage::Raw(packet)) => self
+                            .pipeline_context
+                            .is_pre_reduction_fragment(packet)
+                            .then_some(packet.len()),
+                        _ => None,
+                    };
+                    let mut handler = self.get_dtls_handler();
                     if let Err(err) = handler.handle_write(msg) {
                         warn!("{}.handle_write got error: {}", handler.name(), err);
                     }
+                    let mut written = vec![];
+                    while let Some(out) = handler.poll_write() {
+                        written.push(out);
+                    }
+                    for out in written {
+                        if let (Some(size), RTCMessageInternal::Dtls(DTLSMessage::Raw(datagram))) =
+                            (fragment, &out.message)
+                            && datagram.len() > size
+                        {
+                            let kept = &mut self.pipeline_context.fragmentable_datagrams;
+                            if kept.len() >= FRAGMENTABLE_KEPT {
+                                kept.pop_front();
+                            }
+                            kept.push_back(PipelineContext::datagram_hash(datagram));
+                        }
+                        protected.push_back(out);
+                    }
                 }
-                while let Some(msg) = handler.poll_write() {
-                    wouts.push_back(msg);
-                }
-            }), [get_dtls_handler, get_ice_handler, get_demuxer_handler]);
+                wouts = protected;
+                process_handler_list!(call_macro: process_handler!(self, handler, {
+                    while let Some(msg) = wouts.pop_front() {
+                        if let Err(err) = handler.handle_write(msg) {
+                            warn!("{}.handle_write got error: {}", handler.name(), err);
+                        }
+                    }
+                    while let Some(msg) = handler.poll_write() {
+                        wouts.push_back(msg);
+                    }
+                }), [get_ice_handler, get_demuxer_handler]);
+            } else {
+                process_handler_list!(call_macro: process_handler!(self, handler, {
+                    while let Some(msg) = wouts.pop_front() {
+                        if let Err(err) = handler.handle_write(msg) {
+                            warn!("{}.handle_write got error: {}", handler.name(), err);
+                        }
+                    }
+                    while let Some(msg) = handler.poll_write() {
+                        wouts.push_back(msg);
+                    }
+                }), [get_dtls_handler, get_ice_handler, get_demuxer_handler]);
+            }
             self.pipeline_context.activate_transport(previous);
 
             // Final poll write out to pipeline's write out; what leaves from one of the

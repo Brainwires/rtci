@@ -10,13 +10,13 @@ Verdicts and classes are defined in `RULES.md`.
   apply: 5129.
 - RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5129 (99.7 %).
 - Tested as the default (`tested`): 5073 of 5129 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 16: 15 untested, 1 partial, 0 missing, 0 violated.
+- Open (not tested in any form): 16: 16 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 7 | 0 |
-| C | partly implemented | 1 | 0 |
+| B | implemented, lacking a test that fails without it | 8 | 0 |
+| C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 8 | 0 |
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-2 | 7 | 1 | 0 | 0 | 8 | 16 | 16 | 0 | 0 |
+| truth-2 | 8 | 0 | 0 | 0 | 8 | 16 | 16 | 0 | 0 |
 
 ## Rows
 
@@ -79,7 +79,7 @@ Sorted by class, then owner, size and ID.
 | RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | untested | B | Fixed (a=connection:new in an initial TCP/DTLS/SCTP offer); needs the CI run of mutation mut/truth-2-connection-new | S | truth-2 |
 | RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | untested | B | Test added; needs the CI run of mutation mut/truth-2-holdconn | S | truth-2 |
 | RFC9260-6.2-13 | `rfc9260.md` | Window updates are not sent in large numbers | untested | B | Test added (reads_that_leave_the_window_open_send_no_window_update); needs the CI run of mutation mut/truth-2-window-update-burst | S | truth-2 |
-| RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | partial | C | SCTP never re-fragments (tested); "IP fragmentation MUST be used" fails while dont_fragment asks DF for every DTLS datagram under PLPMTUD (RFC 8261 5): clear DF for pre-reduction fragments, or record the conflict | S | truth-2 |
+| RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | untested | B | Fixed (dont_fragment false for pre-reduction fragments); needs the CI run of mutation mut/truth-2-pre-reduction-df | S | truth-2 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |

@@ -72,6 +72,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- `RTCPeerConnection::dont_fragment` is false for the DTLS datagram of an SCTP fragment made
+  before a path MTU reduction (larger than the association's path MTU now allows): SCTP does
+  not cut it again, so the IP layer has to fragment it (RFC 9260 section 6.9, a MUST). Over IPv6
+  that is the sender's stack (`IPV6_DONTFRAG` off for that datagram).
+- The peer connection erases a DTLS 1.3 association's exporter secret right after it exports
+  the DTLS-SRTP keys (RFC 8446 appendix E.1.4); nothing more is exported from it.
+- rtci-dtls: the default DTLS 1.2 cipher suite order puts every ECDHE AEAD suite (AES-128-GCM,
+  ChaCha20-Poly1305) ahead of the ECDHE AES-256-CBC-SHA suites (RFC 8446 appendix D.5; BoringSSL's
+  order). Before, ECDHE-ECDSA AES-256-CBC-SHA came second.
+
 - rtci-dtls, DTLS 1.3 server: among several configured certificate chains, one with no SHA-1
   signature is sent before a SHA-1-signed one, and a chain with an issued SHA-1-signed
   certificate is no longer sent as the fallback to a client that lists no SHA-1 algorithm: the
@@ -410,6 +420,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instructions are unaffected (the check is the crates' own feature test, cached).
 
 ### Added
+
+- rtci-dtls: `Endpoint::forget_exporter_secret(remote)` erases a DTLS 1.3 association's
+  exporter secret once the application has exported what it needs (RFC 8446 appendix E.1.4);
+  later exports fail with the new `Error::ExporterSecretForgotten`.
 
 - `RTCPeerConnection::dont_fragment(&datagram)`: whether the socket layer is to send a datagram
   `poll_write` returned with DF set (IPv4) or local fragmentation prohibited (IPv6): true for the

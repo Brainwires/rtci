@@ -444,6 +444,7 @@ impl RTCPeerConnection {
             .with_ecn_marking(setting_engine.ecn_marking),
             announced_ice_connection_state: RTCIceConnectionState::New,
             now,
+            fragmentable_datagrams: VecDeque::new(),
         };
 
         // One CNAME for the connection (RFC 7022, RFC 8834 section 4.9): what RTCP says, what

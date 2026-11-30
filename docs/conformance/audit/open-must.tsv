@@ -121,6 +121,6 @@ RFC8841-10.2-3	B	S	truth-2	Fixed (a=connection:new in an initial TCP/DTLS/SCTP o
 RFC9260-6.1-11	F	S	truth-2	Needs the CI run of mutation mut/truth-2-rule-b
 RFC9260-6.2-13	B	S	truth-2	Test added (reads_that_leave_the_window_open_send_no_window_update); needs the CI run of mutation mut/truth-2-window-update-burst
 RFC9260-6.9-4	F	S	truth-2	Needs the CI run of mutation mut/truth-2-no-fragmentation-check
-RFC9260-6.9-7	C	S	truth-2	SCTP never re-fragments (tested); "IP fragmentation MUST be used" fails while dont_fragment asks DF for every DTLS datagram under PLPMTUD (RFC 8261 5): clear DF for pre-reduction fragments, or record the conflict
+RFC9260-6.9-7	B	S	truth-2	Fixed (dont_fragment false for pre-reduction fragments); needs the CI run of mutation mut/truth-2-pre-reduction-df
 RFC9260-6.9-9	F	S	truth-2	Needs the CI run of mutation mut/truth-2-sack-room
 RFC9260-7.2.5.1-2	F	S	truth-2	Needs the CI run of mutation mut/truth-2-dscp-restart

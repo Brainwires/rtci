@@ -461,6 +461,17 @@ impl State {
         Ok(())
     }
 
+    /// DTLS 1.3: erases the exporter secret (RFC 8446 appendix E.1.4: "because these secrets
+    /// can be used to compute any exporter value, they SHOULD be erased as soon as
+    /// possible"). Exports fail afterwards with [`Error::ExporterSecretForgotten`]. Nothing
+    /// for DTLS 1.2, whose exports come from the master secret.
+    pub(crate) fn forget_exporter_secret(&mut self) {
+        if let Some((_, exporter_secret)) = &mut self.tls13 {
+            // Replacing a `SecretVec` zeroizes the one replaced.
+            *exporter_secret = SecretVec::new(vec![]);
+        }
+    }
+
     /// Forgets the session's secrets: the master secret and the premaster secret are
     /// overwritten and dropped (RFC 5246 7.2.2 for a failed connection, 8.1 for the premaster
     /// secret once the master secret exists). Nothing can be exported or resumed afterwards.
@@ -557,8 +568,11 @@ impl State {
         length: usize,
     ) -> Result<SecretVec> {
         if let Some((suite, exporter_secret)) = &self.tls13 {
-            if self.secrets_forgotten || exporter_secret.is_empty() {
+            if self.secrets_forgotten {
                 return Err(Error::ErrConnClosed);
+            }
+            if exporter_secret.is_empty() {
+                return Err(Error::ExporterSecretForgotten);
             }
             if INVALID_KEYING_LABELS.contains(&label) {
                 return Err(Error::ReservedExportKeyingMaterial);

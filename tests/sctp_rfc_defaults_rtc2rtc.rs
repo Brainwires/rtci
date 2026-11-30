@@ -17,6 +17,7 @@ use dtls::record_layer::record_layer_header::RECORD_LAYER_HEADER_SIZE;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::RTCPeerConnectionEvent;
 use rtci::peer_connection::transport::RTCSctpTransportState;
+use rtci::sansio::Protocol;
 use rtci::shared::error::Error;
 use rtci::statistics::StatsSelector;
 
@@ -692,5 +693,120 @@ fn path_mtu_discovery_can_be_turned_off() -> Result<()> {
     pair.run_for(std::time::Duration::from_secs(200))?;
     let largest = largest_datagram_of_a_large_message(&mut pair, local, remote)?;
     assert_eq!(largest, full_datagram(1200 - 20 - 8, overhead));
+    Ok(())
+}
+
+/// RFC 9260 section 6.9: "Once a user message is fragmented, it cannot be re-fragmented.
+/// Instead, if the PMTU has been reduced, then IP fragmentation MUST be used." Path MTU
+/// discovery has grown the packets to a 1400-byte path; a 100 000-byte message is cut into
+/// fragments of that size and its first datagrams are lost; then the path shrinks to 1250
+/// bytes and the driver reports it. The path fragments a datagram sent with DF clear and
+/// drops one sent with DF set, as IPv4 routers do. The older fragments, which SCTP sends as
+/// they are, leave with DF clear (`dont_fragment` false), reach the peer by IP fragmentation,
+/// and the message arrives whole (with DF set they would be lost on every retransmission);
+/// every DTLS datagram within the new size goes with DF set (so do the probes above it), and a
+/// message written after the report is cut to the new size.
+#[test]
+fn fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it() -> Result<()> {
+    for (dtls, settings) in with_discovery() {
+        let mut pair = Pair::with_setting_engines(OFFERER, settings(), ANSWERER, settings())?;
+        for peer in [&mut pair.offerer, &mut pair.answerer] {
+            peer.max_datagram = Some(1400);
+            peer.ip_fragmentation = true;
+        }
+        let local = pair.open_channel("data")?;
+        let remote = *pair
+            .answerer
+            .opened()
+            .last()
+            .expect("the answerer's channel");
+        pair.run_for(std::time::Duration::from_secs(200))?;
+        let largest = largest_datagram_of_a_large_message(&mut pair, local, remote)?;
+        assert!(largest > 1300, "{dtls}: precondition: {largest}");
+        pair.offerer.keep_written = true;
+        assert!(pair.deliver(false, local, &vec![1u8; 65536])?, "{dtls}");
+        pair.offerer.keep_written = false;
+        let (transport, quote) = pair
+            .offerer
+            .kept
+            .iter()
+            .rev()
+            .find(|datagram| datagram.message.len() > 1250)
+            .map(|datagram| (datagram.transport, datagram.message[..48].to_vec()))
+            .expect("a datagram larger than 1250");
+
+        // The message is cut at the large size; what leaves of it at once is lost.
+        let now = pair.now;
+        let before = pair.answerer.received.len();
+        let message = vec![2u8; 100_000];
+        pair.offerer
+            .pc
+            .data_channel(local)
+            .expect("the channel")
+            .send(now, bytes::BytesMut::from(&message[..]))?;
+        let mut lost = 0;
+        while pair.offerer.pc.poll_write().is_some() {
+            lost += 1;
+        }
+        assert!(lost > 0, "{dtls}: some of it left");
+
+        // The path shrinks, and the driver says so.
+        pair.answerer.max_datagram = Some(1250);
+        assert!(
+            pair.offerer
+                .pc
+                .handle_datagram_too_big(now, transport, Some(1278), Some(&quote)),
+            "{dtls}: the report is taken"
+        );
+        let from = pair.offerer.written_sizes.len();
+        assert!(
+            pair.run_until(|p| p.answerer.received.len() > before)?,
+            "{dtls}: the message cut before the reduction did not arrive"
+        );
+        assert_eq!(
+            pair.answerer.received.last().map(|(_, _, data)| data.len()),
+            Some(message.len()),
+            "{dtls}"
+        );
+        let written = |pair: &Pair, from: usize| -> Vec<(usize, bool, u8)> {
+            pair.offerer.written_sizes[from..]
+                .iter()
+                .zip(&pair.offerer.written_dont_fragment[from..])
+                .zip(&pair.offerer.written_first_bytes[from..])
+                .map(|((size, df), first)| (*size, *df, *first))
+                .filter(|(_, _, first)| (20..=63).contains(first))
+                .collect()
+        };
+        let after_report = written(&pair, from);
+        let larger: Vec<_> = after_report
+            .iter()
+            .filter(|(size, ..)| *size > 1250)
+            .collect();
+        assert!(
+            !larger.is_empty(),
+            "{dtls}: the older fragments are sent as they are"
+        );
+        assert!(
+            larger.iter().any(|(_, df, _)| !df),
+            "{dtls}: no older fragment left with DF clear: {larger:?}"
+        );
+        assert!(
+            after_report
+                .iter()
+                .filter(|(size, ..)| *size <= 1250)
+                .all(|(_, df, _)| *df),
+            "{dtls}: a datagram within the new size left without DF"
+        );
+
+        // A message written after the report: cut to the new size, DF set.
+        let from = pair.offerer.written_sizes.len();
+        assert!(pair.deliver(false, local, &vec![3u8; 65536])?, "{dtls}");
+        let new = written(&pair, from);
+        assert!(new.iter().all(|(_, df, _)| *df), "{dtls}: {new:?}");
+        assert!(
+            new.iter().filter(|(size, ..)| *size > 1250).count() <= 1,
+            "{dtls}: at most the one probe is larger than the path: {new:?}"
+        );
+    }
     Ok(())
 }
