@@ -183,6 +183,7 @@ impl Discovery {
     /// The next target to resolve, once the previous one's addresses all failed (RFC 5928
     /// section 3: the next in the list).
     pub(crate) fn next_target(&mut self) -> Next {
+        self.targets.clear(); // MUTATION (truth-1)
         match self.targets.pop_front() {
             Some((host, port)) => Next::Address { host, port },
             None => Next::Exhausted,
