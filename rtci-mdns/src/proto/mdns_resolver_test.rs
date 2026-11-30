@@ -206,6 +206,48 @@ fn test_unicast_response_bit_is_set_on_the_first_query_only() {
     }
 }
 
+// RFC6762-5.4-1: "When a host that is reconnecting to a network ... it SHOULD set the
+// unicast-response bit" on the first questions after the change (wake, interface activation):
+// a query under way asks QM, then, after `network_changed`, its next questions ask QU, and the
+// retry after them QM again. Off with the setting.
+#[test]
+fn test_rfc6762_5_4_1_the_first_questions_after_a_network_change_ask_for_unicast() {
+    let base = Instant::now();
+    let unicast_of = |out: &[Sent]| -> Vec<bool> {
+        out.iter()
+            .flat_map(|p| p.msg.questions.iter().map(|q| q.unicast))
+            .collect()
+    };
+    let mut conn = Mdns::new(base, config());
+    conn.query_now(base, UUID_1);
+    let before = run(&mut conn, base, ms(0), ms(500));
+    assert_eq!(
+        unicast_of(&before),
+        vec![false, false],
+        "QM before the change"
+    );
+    conn.network_changed();
+    let after = run(&mut conn, base, ms(500), ms(3500));
+    assert_eq!(
+        unicast_of(&after),
+        vec![true, true, false, false],
+        "the next round asks QU, the retry after it QM"
+    );
+
+    let mut off = Mdns::new(
+        base,
+        config().with_unicast_response_after_network_change(false),
+    );
+    off.query_now(base, UUID_1);
+    let _ = run(&mut off, base, ms(0), ms(500));
+    off.network_changed();
+    let after = run(&mut off, base, ms(500), ms(3500));
+    assert!(
+        unicast_of(&after).iter().all(|u| !u),
+        "the setting turns it off"
+    );
+}
+
 // RFC 6762 section 6: a unicast response is taken only for a question that asked for one
 // within the last two seconds.
 #[test]

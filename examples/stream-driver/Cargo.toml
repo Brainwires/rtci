@@ -124,3 +124,7 @@ required-features = ["peer", "runtime-mock"]
 [[test]]
 name = "impaired_network"
 required-features = ["peer", "runtime-mock"]
+
+[[test]]
+name = "task"
+required-features = ["peer", "runtime-mock"]

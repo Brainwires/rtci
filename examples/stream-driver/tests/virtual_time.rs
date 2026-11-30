@@ -37,10 +37,7 @@ fn two_drivers_connect_and_exchange_a_data_channel_message_on_virtual_time() -> 
     runtime.net().set_links(
         A,
         B,
-        LinkConfig {
-            delay: Duration::from_millis(20),
-            ..Default::default()
-        },
+        LinkConfig::new().with_delay(Duration::from_millis(20)),
     );
     let (mut a, mut b) = peers(&runtime)?;
     runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
@@ -83,14 +80,9 @@ fn consent_expiry_after_30_seconds_elapses_on_virtual_time_and_the_driver_report
     // "failed" also waits for the PAC timer, 39.5 s after the checks began (W3C webrtc-pc
     // 5.6.4, RFC 8863): consent that expires before that fails the connection then.
     let pac = (begun + Duration::from_millis(39_500)).saturating_duration_since(dark);
-    runtime.net().set_links(
-        A,
-        B,
-        LinkConfig {
-            blocked: true,
-            ..Default::default()
-        },
-    );
+    runtime
+        .net()
+        .set_links(A, B, LinkConfig::new().with_blocked(true));
     let wall = Instant::now();
     let failed = |p: &Peer| {
         p.ice_states

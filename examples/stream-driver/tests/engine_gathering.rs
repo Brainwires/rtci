@@ -18,7 +18,8 @@ use rtci::stun::message::{
     BINDING_REQUEST, BINDING_SUCCESS, METHOD_ALLOCATE, METHOD_REFRESH, Message, Setter,
 };
 use rtci::stun::xoraddr::XorMappedAddress;
-use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
+use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig, PeerDriverEvent};
+use rtci_stream_driver::runtime::mock::LinkConfig;
 use rtci_stream_driver::runtime::{LocalInterface, MockRuntime, Runtime};
 use rtci_stream_driver::sockets::AddressSelection;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -45,17 +46,23 @@ fn peer_with(
     servers: Vec<RTCIceServer>,
     config: PeerDriverConfig,
 ) -> Result<Peer> {
+    peer_with_settings(runtime, servers, config, SettingEngineBuilder::new())
+}
+
+/// As [`peer_with`], with `settings` (TCP candidates off).
+fn peer_with_settings(
+    runtime: Arc<dyn Runtime>,
+    servers: Vec<RTCIceServer>,
+    config: PeerDriverConfig,
+    settings: SettingEngineBuilder,
+) -> Result<Peer> {
     let pc = RTCPeerConnectionBuilder::new()
         .with_configuration(
             RTCConfigurationBuilder::new()
                 .with_ice_servers(servers)
                 .build(),
         )
-        .with_setting_engine(
-            SettingEngineBuilder::new()
-                .with_tcp_candidate_gathering(false)
-                .build(),
-        )
+        .with_setting_engine(settings.with_tcp_candidate_gathering(false).build())
         .build(runtime.now())?;
     Ok(Peer {
         driver: PeerDriver::with_runtime(runtime, pc, config),
@@ -153,10 +160,7 @@ fn the_engine_gathers_a_server_reflexive_candidate_through_the_drivers_socket() 
     let runtime = MockRuntime::new();
     runtime
         .net()
-        .set_default_link(rtci_stream_driver::runtime::mock::LinkConfig {
-            delay: Duration::from_millis(15),
-            ..Default::default()
-        });
+        .set_default_link(LinkConfig::new().with_delay(Duration::from_millis(15)));
     let answered = stun_server(&runtime, addr(STUN));
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     let servers = vec![RTCIceServer {
@@ -208,10 +212,7 @@ fn shutdown_waits_for_the_turn_release_to_be_answered() -> Result<()> {
     let runtime = MockRuntime::new();
     runtime
         .net()
-        .set_default_link(rtci_stream_driver::runtime::mock::LinkConfig {
-            delay: Duration::from_millis(25),
-            ..Default::default()
-        });
+        .set_default_link(LinkConfig::new().with_delay(Duration::from_millis(25)));
     let server = turn_server(&runtime);
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     let servers = vec![RTCIceServer {
@@ -309,6 +310,13 @@ fn the_driver_selects_its_addresses_from_the_runtimes_interfaces_at_every_gather
         .net()
         .set_interfaces(vec![LocalInterface::new("wlan0", moved)]);
     runtime.net().set_preferred_source(moved);
+    // What the first generation produced was never carried across (the test only looked at
+    // the sockets): those candidates belong to the ICE credentials the restart replaces, and
+    // handing them to the peer afterwards is refused. Drop them.
+    a.collect();
+    b.collect();
+    a.outgoing.clear();
+    b.outgoing.clear();
     runtime.run(async {
         a.driver.pc_mut().restart_ice();
         negotiate(&mut a, &mut b)?;
@@ -322,6 +330,142 @@ fn the_driver_selects_its_addresses_from_the_runtimes_interfaces_at_every_gather
         a.driver.local_addresses().iter().any(|l| l.ip() == moved),
         "{:?}",
         a.driver.local_addresses()
+    );
+    Ok(())
+}
+
+fn driver_events(peer: &mut Peer) -> Vec<PeerDriverEvent> {
+    std::iter::from_fn(|| peer.driver.poll_driver_event()).collect()
+}
+
+fn local_ips(peer: &Peer) -> Vec<IpAddr> {
+    peer.driver
+        .local_addresses()
+        .iter()
+        .map(|l| l.ip())
+        .collect()
+}
+
+/// RFC8445-5.1.1.4-3: "ICE agents SHOULD monitor the interfaces ... invalidate candidates
+/// whose base has gone away ... gather new candidates": with no application action the
+/// driver sees the host move to another address, closes the socket of the address that went,
+/// restarts ICE (the offer the application then sends gathers on the new address) and reports
+/// it; and the application's own word that the network changed with the same addresses is
+/// told to the connection (`NetworkChanged`, the mDNS restart with QU questions, RFC6762-5.4-1).
+#[test]
+fn the_interface_monitor_follows_a_host_that_moves_and_restarts_ice() -> Result<()> {
+    let runtime = MockRuntime::new();
+    runtime
+        .net()
+        .set_interfaces(vec![LocalInterface::new("eth0", A)]);
+    runtime.net().set_preferred_source(A);
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let mut a = peer_with(
+        shared.clone(),
+        vec![],
+        PeerDriverConfig::on_interfaces(AddressSelection::new())
+            .with_interface_check_interval(Some(Duration::from_millis(500))),
+    )?;
+    let mut b = Peer::new(shared, B)?;
+    runtime.run(common::connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    assert_eq!(local_ips(&a), vec![A]);
+    assert!(driver_events(&mut a).is_empty());
+
+    // The same addresses, the application's word: the connection is told, nothing restarts.
+    a.driver.network_changed();
+    assert_eq!(driver_events(&mut a), vec![PeerDriverEvent::NetworkChanged]);
+
+    let moved = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 7));
+    runtime
+        .net()
+        .set_interfaces(vec![LocalInterface::new("wlan0", moved)]);
+    runtime.net().set_preferred_source(moved);
+    let mut seen = Vec::new();
+    runtime.run(async {
+        for _ in 0..200 {
+            a.driver.step(STEP).await?;
+            seen.extend(driver_events(&mut a));
+            if !seen.is_empty() {
+                break;
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    assert_eq!(
+        seen,
+        vec![PeerDriverEvent::AddressesChanged {
+            added: vec![moved],
+            removed: vec![A],
+        }]
+    );
+    assert!(
+        !local_ips(&a).contains(&A),
+        "the gone address's socket is closed"
+    );
+    // The restart's offer gathers on the new address.
+    runtime.run(async {
+        negotiate(&mut a, &mut b)?;
+        run_until(&mut a, &mut b, STEP, 100, |a, _| {
+            local_ips(a).contains(&moved)
+        })
+        .await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    assert!(local_ips(&a).contains(&moved), "{:?}", local_ips(&a));
+    Ok(())
+}
+
+/// RFC8445-5.2-2: a lite connection's driver gathers on one address of each family; RFC
+/// 8828-5.2-3: with a `turn:` server given by IP address, Mode 2 takes the interface of the
+/// route to it.
+#[test]
+fn a_lite_connection_gets_one_address_per_family_and_mode_2_follows_the_turn_route() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let corp = IpAddr::V4(Ipv4Addr::new(10, 20, 0, 7));
+    let second = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+    runtime.net().set_interfaces(vec![
+        LocalInterface::new("eth0", A),
+        LocalInterface::new("eth0", second),
+        LocalInterface::new("corp0", corp),
+    ]);
+    runtime.net().set_preferred_source(A);
+    runtime.net().set_route(addr(TURN).ip(), corp);
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+
+    let mut lite = peer_with_settings(
+        shared.clone(),
+        vec![],
+        PeerDriverConfig::on_interfaces(AddressSelection::new()),
+        SettingEngineBuilder::new().with_lite(true),
+    )?;
+    let mut b = Peer::new(shared.clone(), B)?;
+    runtime.run(async {
+        negotiate(&mut b, &mut lite)?;
+        lite.driver.step(STEP).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    assert_eq!(local_ips(&lite), vec![A], "one IPv4 address of eth0's two");
+
+    let servers = vec![RTCIceServer {
+        urls: vec![format!("turn:{TURN}")],
+        username: "u1".to_owned(),
+        credential: "p1".to_owned(),
+    }];
+    let mut routed = peer_with(
+        shared.clone(),
+        servers,
+        PeerDriverConfig::on_interfaces(AddressSelection::new()),
+    )?;
+    let mut c = Peer::new(shared, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)))?;
+    runtime.run(async {
+        negotiate(&mut routed, &mut c)?;
+        routed.driver.step(STEP).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    assert_eq!(
+        local_ips(&routed),
+        vec![corp],
+        "the route to the TURN server's interface"
     );
     Ok(())
 }

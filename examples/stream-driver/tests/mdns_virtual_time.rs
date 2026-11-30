@@ -90,14 +90,9 @@ fn two_publishing_drivers_resolve_each_other_and_connect_on_virtual_time() -> Re
 
 /// Both ways blocked between `a` and `b`.
 fn cut(runtime: &MockRuntime, a: IpAddr, b: IpAddr) {
-    runtime.net().set_links(
-        a,
-        b,
-        LinkConfig {
-            blocked: true,
-            ..Default::default()
-        },
-    );
+    runtime
+        .net()
+        .set_links(a, b, LinkConfig::new().with_blocked(true));
 }
 
 /// Runs `a` and `b` (negotiated) until both are connected and each selected pair's remote
@@ -255,10 +250,7 @@ fn two_drivers_send_their_mdns_within_one_shared_budget_on_virtual_time() -> Res
     let runtime = MockRuntime::new();
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     let limit = MdnsRateLimit::new(BURST, PER_SECOND);
-    let config = |ip: IpAddr| PeerDriverConfig {
-        mdns_rate_limit: Some(limit.clone()),
-        ..PeerDriverConfig::on(vec![ip])
-    };
+    let config = |ip: IpAddr| PeerDriverConfig::on(vec![ip]).with_mdns_rate_limit(limit.clone());
     let mut a = Peer::with_config(shared.clone(), publishing(), config(A))?;
     let mut b = Peer::with_config(shared, publishing(), config(B))?;
     let start = runtime.now();
@@ -342,9 +334,8 @@ fn drivers_on_loopback(config: impl Fn() -> PeerDriverConfig) -> Result<OnLoopba
 /// varies only the setting.
 #[test]
 fn drivers_asked_for_mdns_on_loopback_send_it_there_and_connect() -> Result<()> {
-    let run = drivers_on_loopback(|| PeerDriverConfig {
-        mdns_on_loopback_on_windows: true,
-        ..PeerDriverConfig::on(vec![LOOPBACK])
+    let run = drivers_on_loopback(|| {
+        PeerDriverConfig::on(vec![LOOPBACK]).with_mdns_on_loopback_on_windows(true)
     })?;
     assert!(
         run.group_from_loopback > 0,

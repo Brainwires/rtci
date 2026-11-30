@@ -58,13 +58,13 @@ WebRTC uses); every row names the code and the test that proves it. From
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5229 | 5211 (99.7 %) | 5171 (98.9 %) |
-| SHOULD | 1072 | 1060 (98.9 %) | 1044 (97.4 %) |
+| MUST | 5229 | 5219 (99.8 %) | 5179 (99.0 %) |
+| SHOULD | 1072 | 1068 (99.6 %) | 1052 (98.1 %) |
 | MAY | 612 | 511 (83.5 %) | 508 (83.0 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
-browser or a deployed peer cannot interoperate with it by default. 18 MUST rows are open (10 untested,
-2 partial, 6 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
+browser or a deployed peer cannot interoperate with it by default. 10 MUST rows are open (10 untested,
+0 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
 is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST
 although a peer could take the RFC form; docs/conformance.md ("Standing departures from a MUST") gives each one's
 ground (the standards bodies' work, then libwebrtc, then a measurement in this repository) and the setting that

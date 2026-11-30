@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5771; `n/a` (the clause does not bind this engine): 542; rows that
   apply: 5229.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5211 of 5229 (99.7 %).
-- Tested as the default (`tested`): 5171 of 5229 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 18: 10 untested, 2 partial, 6 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5219 of 5229 (99.8 %).
+- Tested as the default (`tested`): 5179 of 5229 (99.0 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 10: 10 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs on a cited ground (standards work, libwebrtc, a cell or peer, a measurement) | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 10 | 0 |
-| C | partly implemented | 2 | 0 |
-| D | not implemented | 6 | 0 |
+| C | partly implemented | 0 | 0 |
+| D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 58 | 26 |
+| all | | 50 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 18 rows, 12 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 10 rows, 9 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -37,7 +37,7 @@ become `setting` only if such a cell is named, or close when the default changes
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
 | stream-driver (driver-2) | 9 | 0 | 0 | 0 | 0 | 9 | 8 | 1 | 0 |
-| stream-driver (driver-rows) | 1 | 2 | 6 | 0 | 0 | 9 | 4 | 5 | 0 |
+| stream-driver (driver-rows) | 1 | 0 | 0 | 0 | 0 | 1 | 1 | 0 | 0 |
 
 ## Rows
 
@@ -83,14 +83,6 @@ Sorted by class, then owner, size and ID.
 | WEBRTC-EXT-16-1 | `w3c-webrtc-extensions.md` | RTCConfiguration.targetLatency ("lowest" default, "none") | untested | B | Fixed (RTCConfiguration.targetLatency, read by PeerDriver); needs the CI run of mut/drows-target-latency (0eab46d0a): drows-ci.sh latency | S | stream-driver (driver-2) |
 | RFC6679-7.2.1-7 | `rfc6679.md` | With ECN negotiated, receivers listen for ECT/CE and generate ECN ... | untested | B | Fixed (IP_RECVTOS / IPV6_RECVTCLASS, recvmsg, carried to handle_read; unix); needs the CI runs of mut/drows-ecn-reader (4fd357ac2) and mut/drows-ecn-tokio (f87395acd): drows-ci.sh ecn | M | stream-driver (driver-2) |
 | RFC6762-6.2-1 | `rfc6762.md` | An address response carries all addresses valid on the sending ... | untested | B | Class A, met by the driver (`MdnsSockets::routes`); needs the CI run of mut/drows-mdns-route (02378d920) against 8aa0045f2: scripts/dev/drows-ci.sh mdns-route | S | stream-driver (driver-rows) |
-| RFC8445-5.1.1.1-4 | `rfc8445.md` | Loopback addresses are not candidate addresses | partial | C | Class B, open until the 0.6.0 unified driver lands: its own address selection refuses loopback (AddressFilter does by default; PeerDriver takes what it is given), with a test | S | stream-driver (driver-rows) |
-| RFC8445-5.1.1.1-8 | `rfc8445.md` | With privacy addresses, do not gather IPv6 link-local host candidates | partial | C | Class B, open until the 0.6.0 unified driver lands: with privacy addresses, no IPv6 link-local candidates in its own selection (AddressFilter excludes them by default) | S | stream-driver (driver-rows) |
-| RFC8445-5.1.1.1-5 | `rfc8445.md` | No IPv4-compatible IPv6 or IPv6 site-local candidates | missing | D | Class B, open until the 0.6.0 unified driver lands: filter IPv4-compatible IPv6 and site-local (fec0::/10) addresses, with a test | S | stream-driver (driver-rows) |
-| RFC8445-5.1.1.1-7 | `rfc8445.md` | With an RFC 7721 privacy address, do not gather trackable addresses ... | missing | D | Class B, open until the 0.6.0 unified driver lands: with an RFC 7721 address on an interface, drop trackable addresses of the same prefix there, with a test on a mocked interface list | M | stream-driver (driver-rows) |
-| RFC8828-5.2-2 | `rfc8828.md` | Mode 2: follow the kernel routing table | missing | D | Class B, open until the 0.6.0 unified driver lands: a Mode 2 selection that follows the kernel routing table | M | stream-driver (driver-rows) |
-| RFC8828-5.2-3 | `rfc8828.md` | Mode 2: with an enterprise TURN server, the preferred route is ... | missing | D | Class B, open until the 0.6.0 unified driver lands: Mode 2 routes by an enterprise TURN server when one is present | M | stream-driver (driver-rows) |
-| RFC8828-5.2-4 | `rfc8828.md` | Mode 2: the chosen interface's private IPv4 and IPv6 addresses are ... | missing | D | Class B, open until the 0.6.0 unified driver lands: Mode 2 offers the chosen interface's private IPv4 and IPv6 addresses as host candidates | M | stream-driver (driver-rows) |
-| RFC8828-5.2-7 | `rfc8828.md` | Mode 1 is not used without user consent | missing | D | Class B, open until the 0.6.0 unified driver lands: Mode 2 by default, Mode 1 (every interface) only behind a switch the application sets on user consent | M | stream-driver (driver-rows) |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -106,7 +98,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-185 rows: 79 of class B, 60 of class C, 13 of class D, 8 of class E, 25 of class F. The note of each row says how it was closed.
+193 rows: 79 of class B, 62 of class C, 19 of class D, 8 of class E, 25 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -214,6 +206,8 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.4.1-4 | `rfc8108.md` | Feedback that needs a consistent SSRC (TMMBR set and remove) uses the ... | C | tested |
 | RFC8122-6.2-5 | `rfc8122.md` | Server ends with bad_certificate when the client sends none or a ... | C | tested |
 | RFC8122-6.2-6 | `rfc8122.md` | An offerer with passive or actpass listens as soon as it sends the ... | C | tested |
+| RFC8445-5.1.1.1-4 | `rfc8445.md` | Loopback addresses are not candidate addresses | C | tested |
+| RFC8445-5.1.1.1-8 | `rfc8445.md` | With privacy addresses, do not gather IPv6 link-local host candidates | C | tested |
 | RFC8445-5.1.1.4-1 | `rfc8445.md` | Keep srflx / relayed candidates alive until ICE completes | C | tested |
 | RFC8445-5.1.2-1 | `rfc8445.md` | Each candidate of a stream has a unique priority in 1..2^31-1 | C | tested |
 | RFC8445-5.1.2.1-5 | `rfc8445.md` | Several candidates of one type: each has a unique local preference | C | tested |
@@ -257,7 +251,13 @@ Sorted by class, then owner, size and ID.
 | RFC6544-4.5-4 | `rfc6544.md` | TCP default candidate: include a=setup and a=connection (RFC 4145) | D | tested |
 | RFC6544-6.1-3 | `rfc6544.md` | Keep a connection made in parallel if it matches the new offer; else ... | D | tested |
 | RFC6544-9.1-1 | `rfc6544.md` | Updated offer uses RFC 4145 attributes to say the existing connection ... | D | tested |
+| RFC8445-5.1.1.1-5 | `rfc8445.md` | No IPv4-compatible IPv6 or IPv6 site-local candidates | D | tested |
+| RFC8445-5.1.1.1-7 | `rfc8445.md` | With an RFC 7721 privacy address, do not gather trackable addresses ... | D | tested |
 | RFC8445-5.1.1.4-2 | `rfc8445.md` | Keep srflx bindings alive with Binding requests to the server | D | tested |
+| RFC8828-5.2-2 | `rfc8828.md` | Mode 2: follow the kernel routing table | D | tested |
+| RFC8828-5.2-3 | `rfc8828.md` | Mode 2: with an enterprise TURN server, the preferred route is ... | D | tested |
+| RFC8828-5.2-4 | `rfc8828.md` | Mode 2: the chosen interface's private IPv4 and IPv6 addresses are ... | D | tested |
+| RFC8828-5.2-7 | `rfc8828.md` | Mode 1 is not used without user consent | D | tested |
 | RFC8835-3.5-3 | `rfc8835.md` | SCTP I-DATA (RFC 8260) | D | tested |
 | RFC8835-3.5-6 | `rfc8835.md` | Protocol identification in the DTLS handshake (ALPN webrtc / ... | D | tested |
 | RFC8839-4.3.4-3 | `rfc8839.md` | Failed checklist: controlling agent offers the stream with port zero | D | n/a |

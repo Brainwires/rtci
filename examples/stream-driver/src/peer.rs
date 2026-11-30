@@ -173,6 +173,7 @@ struct Received {
 
 /// What a [`PeerDriver`] binds.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PeerDriverConfig {
     /// The local addresses that get a host candidate: one UDP socket per address for each
     /// transport.
@@ -215,9 +216,72 @@ pub struct PeerDriverConfig {
     /// cannot be read, keeps the previous addresses. `None` (the default of [`Self::on`]): the
     /// addresses given.
     pub address_selection: Option<AddressSelection>,
+    /// With an [`address_selection`](Self::address_selection): how often the driver reads the
+    /// host's interfaces between gatherings (RFC 8445 section 5.1.1.4: "ICE agents SHOULD
+    /// monitor the interfaces", RFC8445-5.1.1.4-3). When the selected addresses change it
+    /// closes the sockets of the addresses that went, restarts ICE
+    /// (`RTCPeerConnection::restart_ice`: negotiation is needed, and the new generation
+    /// gathers on the addresses the host has then) and tells the connection the network
+    /// changed (`RTCPeerConnection::network_changed`: mDNS starts over, RFC 6762 sections 8,
+    /// 10.2, and its first questions ask for a unicast response, section 5.4), and reports
+    /// [`PeerDriverEvent::AddressesChanged`]. A wake from sleep seen meanwhile (the wall clock
+    /// moved further than the monotonic one, which stops in suspend on Linux and macOS) is
+    /// told to the connection too ([`PeerDriverEvent::NetworkChanged`]). `None` (the default of
+    /// [`Self::on`]): no monitoring; [`Self::on_interfaces`]: every 2 seconds.
+    /// [`PeerDriver::network_changed`] is the same check on the application's word (an
+    /// operating system notification).
+    pub interface_check_interval: Option<Duration>,
 }
 
 impl PeerDriverConfig {
+    /// With [`addresses`](Self::addresses).
+    #[must_use]
+    pub fn with_addresses(mut self, addresses: Vec<IpAddr>) -> Self {
+        self.addresses = addresses;
+        self
+    }
+    /// With a [`udp_port_range`](Self::udp_port_range).
+    #[must_use]
+    pub fn with_udp_port_range(mut self, udp_port_range: PortRange) -> Self {
+        self.udp_port_range = Some(udp_port_range);
+        self
+    }
+    /// With the TCP side's settings ([`streams`](Self::streams)).
+    #[must_use]
+    pub fn with_streams(mut self, streams: DriverConfig) -> Self {
+        self.streams = streams;
+        self
+    }
+    /// With a [`retired_socket_linger`](Self::retired_socket_linger).
+    #[must_use]
+    pub fn with_retired_socket_linger(mut self, retired_socket_linger: Duration) -> Self {
+        self.retired_socket_linger = retired_socket_linger;
+        self
+    }
+    /// With a budget of its own ([`mdns_rate_limit`](Self::mdns_rate_limit)).
+    #[must_use]
+    pub fn with_mdns_rate_limit(mut self, mdns_rate_limit: MdnsRateLimit) -> Self {
+        self.mdns_rate_limit = Some(mdns_rate_limit);
+        self
+    }
+    /// Whether the mDNS sockets are bound ([`mdns_sockets`](Self::mdns_sockets)).
+    #[must_use]
+    pub fn with_mdns_sockets(mut self, mdns_sockets: bool) -> Self {
+        self.mdns_sockets = mdns_sockets;
+        self
+    }
+    /// See [`mdns_on_loopback_on_windows`](Self::mdns_on_loopback_on_windows).
+    #[must_use]
+    pub fn with_mdns_on_loopback_on_windows(mut self, mdns_on_loopback_on_windows: bool) -> Self {
+        self.mdns_on_loopback_on_windows = mdns_on_loopback_on_windows;
+        self
+    }
+    /// With an [`address_selection`](Self::address_selection).
+    #[must_use]
+    pub fn with_address_selection(mut self, address_selection: AddressSelection) -> Self {
+        self.address_selection = Some(address_selection);
+        self
+    }
     /// Host candidates on `addresses`, any free port. With a loopback address and mDNS on
     /// Windows, see the module documentation: mDNS sent on loopback leaves a stale
     /// destination-cache route for the group after the process, so by default the driver sends
@@ -232,6 +296,7 @@ impl PeerDriverConfig {
             mdns_sockets: true,
             mdns_on_loopback_on_windows: false,
             address_selection: None,
+            interface_check_interval: None,
         }
     }
 
@@ -241,8 +306,17 @@ impl PeerDriverConfig {
     pub fn on_interfaces(selection: AddressSelection) -> Self {
         Self {
             address_selection: Some(selection),
+            interface_check_interval: Some(Duration::from_secs(2)),
             ..Self::on(Vec::new())
         }
+    }
+
+    /// With an [`interface_check_interval`](Self::interface_check_interval) (`None`: no
+    /// monitoring).
+    #[must_use]
+    pub fn with_interface_check_interval(mut self, interval: Option<Duration>) -> Self {
+        self.interface_check_interval = interval;
+        self
     }
 
     /// Whether this configuration keeps IPv4 mDNS off loopback addresses on this system: on
@@ -300,6 +374,7 @@ pub enum MdnsStage {
 /// Something the driver itself reports to the application ([`PeerDriver::poll_driver_event`]),
 /// beside the connection's own events.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerDriverEvent {
     /// The driver cannot send mDNS for a family: the socket could not be bound, or the system
     /// refused its sends. Told once until it works again. Its names are no longer published
@@ -313,6 +388,20 @@ pub enum PeerDriverEvent {
         /// The family: IPv6 (`true`) or IPv4.
         ipv6: bool,
     },
+    /// The host's selected addresses changed ([`PeerDriverConfig::interface_check_interval`]):
+    /// the sockets of `removed` are closed, ICE is restarted (answer the negotiation-needed
+    /// event with an offer), and the connection was told the network changed.
+    AddressesChanged {
+        /// Addresses the host has now that it had not.
+        added: Vec<IpAddr>,
+        /// Addresses the host no longer has.
+        removed: Vec<IpAddr>,
+    },
+    /// The host woke from sleep, or the application said the network changed
+    /// ([`PeerDriver::network_changed`]), with the same addresses: the connection was told
+    /// (`RTCPeerConnection::network_changed`: mDNS starts over, its first questions asking for
+    /// a unicast response, RFC 6762 section 5.4).
+    NetworkChanged,
 }
 
 /// The first wait before the driver tries an mDNS socket again after a failure.
@@ -544,6 +633,12 @@ pub struct PeerDriver {
     /// The latest time given to the engine with a datagram or a timeout: a received datagram's
     /// time is never earlier ([`Self::feed`]).
     engine_time: Instant,
+    /// The selected addresses the interface monitor last saw (`None`: not yet).
+    monitored: Option<Vec<IpAddr>>,
+    /// When the monitor reads the interfaces next.
+    next_interface_check: Option<Instant>,
+    /// The monotonic and wall clocks at the monitor's last look, for wake detection.
+    wall_mark: Option<(Instant, std::time::SystemTime)>,
 }
 
 impl PeerDriver {
@@ -603,6 +698,9 @@ impl PeerDriver {
             unmarked_sockets: 0,
             sent_by_traffic_class: std::collections::BTreeMap::new(),
             engine_time: runtime_now,
+            monitored: None,
+            next_interface_check: None,
+            wall_mark: None,
         }
     }
 
@@ -820,6 +918,7 @@ impl PeerDriver {
             .poll_timeout()
             .into_iter()
             .chain(self.mdns_egress.next_ready(now))
+            .chain(self.next_interface_check)
             .fold(now + wait, Instant::min)
             .max(now);
         let woke = {
@@ -864,6 +963,7 @@ impl PeerDriver {
         self.engine_time = self.engine_time.max(now);
         let _ = self.pc.handle_timeout(now);
         self.close_due_sockets(now);
+        self.check_interfaces(now, false);
         self.flush()
     }
 
@@ -1482,10 +1582,10 @@ impl PeerDriver {
     /// changed, the mDNS sockets (joined on the previous addresses' interfaces) are bound again
     /// at their next use. No address found, or no list: the previous addresses stay.
     fn reselect_addresses(&mut self) {
-        let Some(selection) = self.config.address_selection.as_ref() else {
+        let Some(selection) = self.effective_selection() else {
             return;
         };
-        match selection.select(self.runtime.as_ref()) {
+        match selection.select(self.runtime.as_ref(), &self.config.addresses) {
             Ok(addresses) if !addresses.is_empty() => {
                 if addresses != self.config.addresses {
                     log::debug!("addresses now {addresses:?}");
@@ -1496,6 +1596,131 @@ impl PeerDriver {
             Ok(_) => log::debug!("address selection found no address; keeping the previous ones"),
             Err(e) => log::debug!("interfaces not listed ({e}); keeping the previous addresses"),
         }
+        self.monitored = Some(self.config.addresses.clone());
+    }
+
+    /// [`PeerDriverConfig::address_selection`] with what the connection itself says: the IP
+    /// addresses of its `turn:` / `turns:` servers as routes for Mode 2 (RFC 8828 section 5.2:
+    /// "the preferred route MUST be through this TURN server"), and one address per family
+    /// for a lite connection (RFC 8445 section 5.2).
+    fn effective_selection(&self) -> Option<AddressSelection> {
+        let mut selection = self.config.address_selection.clone()?;
+        for server in self.pc.get_configuration().ice_servers() {
+            for ip in server.urls.iter().filter_map(|url| turn_server_ip(url)) {
+                if !selection.route_via.contains(&ip) {
+                    selection.route_via.push(ip);
+                }
+            }
+        }
+        if self.pc.is_ice_lite() {
+            selection.one_per_family = true;
+        }
+        Some(selection)
+    }
+
+    /// Gives the user's consent to Mode 1 (every interface, RFC 8828 section 5.2), or takes it
+    /// back ([`AddressSelection::user_consent`]): from the next gathering on (an ICE restart's;
+    /// the interface monitor does not restart ICE for it). Without an address selection it
+    /// changes nothing.
+    pub fn set_user_consent(&mut self, consent: bool) {
+        if let Some(selection) = self.config.address_selection.as_mut() {
+            selection.user_consent = consent;
+            // The monitor takes the new mode's addresses as the base line.
+            self.monitored = None;
+        }
+    }
+
+    /// The application learnt that the network may have changed (an operating system
+    /// notification: wake, link up, address change): the driver reads the interfaces now, as
+    /// the monitor does ([`PeerDriverConfig::interface_check_interval`]), and tells the
+    /// connection (`RTCPeerConnection::network_changed`) even when the addresses are the same.
+    pub fn network_changed(&mut self) {
+        let now = self.runtime.now();
+        self.check_interfaces(now, true);
+    }
+
+    /// The interface monitor ([`PeerDriverConfig::interface_check_interval`]): `forced`, a
+    /// check on the application's word.
+    fn check_interfaces(&mut self, now: Instant, forced: bool) {
+        let interval = self.config.interface_check_interval;
+        if !forced {
+            let Some(interval) = interval else {
+                return;
+            };
+            if self.next_interface_check.is_some_and(|at| now < at) {
+                return;
+            }
+            self.next_interface_check = Some(now + interval);
+        }
+        let woke = self.woke_from_sleep(now);
+        let changed = match (self.effective_selection(), self.monitored.clone()) {
+            // Before the first gathering there is nothing to change.
+            (Some(selection), Some(previous)) if !self.sockets.is_empty() => {
+                match selection.select(self.runtime.as_ref(), &self.config.addresses) {
+                    Ok(current) if !current.is_empty() && current != previous => {
+                        Some((previous, current))
+                    }
+                    _ => None,
+                }
+            }
+            (Some(selection), None) => {
+                if let Ok(current) = selection.select(self.runtime.as_ref(), &self.config.addresses)
+                {
+                    self.monitored = Some(current);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some((previous, current)) = changed {
+            let added: Vec<IpAddr> = current
+                .iter()
+                .copied()
+                .filter(|ip| !previous.contains(ip))
+                .collect();
+            let removed: Vec<IpAddr> = previous
+                .iter()
+                .copied()
+                .filter(|ip| !current.contains(ip))
+                .collect();
+            self.monitored = Some(current);
+            // RFC 8445 section 5.1.1.4: candidates whose base went are invalid; their sockets
+            // close (once the engine's TURN client is done with them).
+            for host in self
+                .sockets
+                .iter_mut()
+                .filter(|s| removed.contains(&s.local.ip()) && s.close_at.is_none())
+            {
+                host.close_at = Some(now);
+            }
+            self.close_due_sockets(now);
+            // A new generation gathers on the addresses the host has now.
+            self.pc.restart_ice();
+            self.pc.network_changed();
+            self.driver_events
+                .push_back(PeerDriverEvent::AddressesChanged { added, removed });
+        } else if woke || forced {
+            self.pc.network_changed();
+            self.driver_events
+                .push_back(PeerDriverEvent::NetworkChanged);
+        }
+    }
+
+    /// Whether the host slept since the monitor's last look: the wall clock moved at least 5
+    /// seconds further than the runtime's monotonic one (which stops in suspend on Linux and
+    /// macOS). Never on a virtual clock.
+    fn woke_from_sleep(&mut self, now: Instant) -> bool {
+        if self.runtime.virtual_clock() {
+            return false;
+        }
+        let wall = std::time::SystemTime::now();
+        let woke = self.wall_mark.is_some_and(|(then, wall_then)| {
+            let monotonic = now.saturating_duration_since(then);
+            let walked = wall.duration_since(wall_then).unwrap_or_default();
+            walked.saturating_sub(monotonic) >= Duration::from_secs(5)
+        });
+        self.wall_mark = Some((now, wall));
+        woke
     }
 
     /// A UDP socket on `ip`; with `QueryAndGather`, one whose port no other socket of the
@@ -1643,6 +1868,19 @@ fn host_candidate(local: SocketAddr, mid: &str, index: Option<u16>) -> Result<RT
     init.sdp_mid = Some(mid.to_owned());
     init.sdp_mline_index = index;
     Ok(init)
+}
+
+/// The IP address of a `turn:` / `turns:` URL's host, when the host is one (RFC 7065:
+/// `turn:host[:port][?transport=...]`, an IPv6 address in brackets).
+fn turn_server_ip(url: &str) -> Option<IpAddr> {
+    let rest = url
+        .strip_prefix("turn:")
+        .or_else(|| url.strip_prefix("turns:"))?;
+    let authority = rest.split('?').next()?;
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next()?.parse().ok();
+    }
+    authority.split(':').next()?.parse().ok()
 }
 
 /// What woke a [`PeerDriver::step`].
