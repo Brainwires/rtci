@@ -61,6 +61,14 @@ const LOSER_GRACE: Duration = Duration::from_secs(40);
 /// Datagrams held per peer address while their permission is being created.
 const MAX_HELD_PER_PEER: usize = 32;
 
+/// RFC 8656 section 3.7: "the application MUST assume a Path MTU (PMTU) of 1280 bytes". A Send
+/// indication to an IPv6 peer adds 56 bytes (header, XOR-PEER-ADDRESS, DATA, FINGERPRINT) and
+/// UDP / IPv6 48 more: 1176 bytes of payload fit, fewer than the engine's DTLS records (1200)
+/// and SRTP packets (1216) take; as ChannelData (4 bytes) they fit. So once the relayed pair is
+/// selected, data waits for the channel (at most this many datagrams per link) instead of
+/// going as Send indications; checks still go at once.
+const MAX_HELD_FOR_CHANNEL: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkState {
     /// Not started.
@@ -234,6 +242,10 @@ pub(crate) struct TurnLink {
     /// The servers this resolution's Allocate went to, against a redirection back to one of
     /// them (RFC 8489 section 10).
     redirect_guard: stun::alternate::RedirectGuard,
+    /// Data (not checks) for a peer whose channel is being bound, after ICE selected the pair
+    /// through this relay: it goes as ChannelData once the channel is bound, so that it fits a
+    /// 1280-byte path MTU (RFC 8656 section 3.7, [`MAX_HELD_FOR_CHANNEL`]).
+    channel_held: Vec<(SocketAddr, Vec<u8>)>,
     /// A `turn:` link over UDP made for one more UDP base of its transport (RFC 8828 section
     /// 5.2, Mode 1: every interface reaches the TURN server): it allocates only from a base no
     /// other link to the server uses, and fails when there is none.
@@ -276,6 +288,7 @@ impl TurnLink {
             redirects: 0,
             redirect_guard: stun::alternate::RedirectGuard::new(),
             extra_base: false,
+            channel_held: vec![],
             alternate_domain: None,
             retiring: false,
         }
@@ -1768,6 +1781,7 @@ impl RTCPeerConnection {
                 continue;
             };
             let mut granted = vec![];
+            let mut bind_failed: Vec<SocketAddr> = vec![];
             while let Some(event) = client.poll_event() {
                 match event {
                     turn::client::Event::AllocateResponse(_, relayed) => {
@@ -1809,8 +1823,9 @@ impl RTCPeerConnection {
                             err.code(),
                         ));
                     }
-                    turn::client::Event::ChannelBindError(relay, _, err) => {
+                    turn::client::Event::ChannelBindError(relay, peer, err) => {
                         rejected.push((link_url.clone(), Some(relay), "ChannelBind", err.code()));
+                        bind_failed.push(peer);
                     }
                     turn::client::Event::CreatePermissionResponse(_, peer) => {
                         granted.push(peer.ip());
@@ -1840,6 +1855,25 @@ impl RTCPeerConnection {
                         failed_peers.push((index, peer));
                     }
                     _ => {}
+                }
+            }
+            // Data held for its channel: as ChannelData once the channel is bound; as Send
+            // indications when the server refused the channel (RFC 8656 section 12: a channel
+            // is optional).
+            if let (Some(relay), Some(client)) = (link.relay, link.client.as_mut())
+                && !link.channel_held.is_empty()
+            {
+                for (peer, data) in std::mem::take(&mut link.channel_held) {
+                    let Ok(mut r) = client.relay(relay) else {
+                        continue;
+                    };
+                    if r.channel_ready(now, peer) {
+                        let _ = r.send_to(now, &data, peer);
+                    } else if bind_failed.contains(&peer) {
+                        let _ = r.send_indication_to(now, &data, peer);
+                    } else {
+                        link.channel_held.push((peer, data));
+                    }
                 }
             }
             if let (Some(relay), Some(client)) = (link.relay, link.client.as_mut()) {
@@ -2018,11 +2052,19 @@ impl RTCPeerConnection {
         let Ok(mut r) = client.relay(relay) else {
             return;
         };
-        let sent = if channel {
+        // Data, not a STUN check (RFC 7983: 0 to 3), for a peer whose channel is not bound yet.
+        let wait_for_channel =
+            channel && msg.message.first().is_some_and(|b| *b > 3) && !r.channel_ready(now, peer);
+        let sent = if wait_for_channel {
+            r.bind_channel(now, peer)
+        } else if channel {
             r.send_to(now, &msg.message, peer)
         } else {
             r.send_indication_to(now, &msg.message, peer)
         };
+        if wait_for_channel && sent.is_ok() && link.channel_held.len() < MAX_HELD_FOR_CHANNEL {
+            link.channel_held.push((peer, msg.message.to_vec()));
+        }
         match sent {
             Ok(()) => {}
             Err(shared::error::Error::ErrNoPermission) => {

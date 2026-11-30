@@ -86,6 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Relayed data waits for its TURN channel** (`conf/truth-1-ice-turn`, RFC 8656 section 3.7:
+  "the application MUST assume a Path MTU (PMTU) of 1280 bytes"). Once ICE selects a pair
+  through the engine's allocation, data (DTLS, SRTP) to the peer is held until the channel is
+  bound and goes as ChannelData; a 1200-byte DTLS record as an IPv6 Send indication would make
+  a 1304-byte IP packet. A refused channel sends it as Send indications. New:
+  `rtci_turn::client::Relay::channel_ready`, `Relay::bind_channel`.
+
 - **A lost TURN allocation that carries the session is replaced** (`conf/truth-1-ice-turn`, RFC
   8656 section 12.3). An allocation the server deleted (a 400 to a ChannelBind, a failed
   Refresh) left its link failed; now, when its relayed candidate is the selected pair's, the

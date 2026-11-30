@@ -600,6 +600,8 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
     let mut relayed_checks = 0usize;
     // Datagrams of B's that reached A as ChannelData.
     let mut inbound_channel_data = 0usize;
+    // Send indications A sent that carry data (DTLS), not a check.
+    let mut data_indications = 0usize;
     let mut around = 0usize;
     let mut now = world.now;
     let end = now + Duration::from_secs(30);
@@ -645,6 +647,8 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
                 let to = SocketAddr::new(peer.ip, peer.port);
                 if payload.0.first().is_some_and(|b| *b < 4) {
                     relayed_checks += 1;
+                } else {
+                    data_indications += 1;
                 }
                 if server
                     .requests_of(METHOD_CREATE_PERMISSION)
@@ -732,6 +736,9 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
     assert_eq!(around, 0, "nothing of A's went around the server");
     assert!(relayed_checks > 0, "the checks went as Send indications");
     assert_eq!(early_binds, 0, "no channel before ICE selected the pair");
+    // RFC 8656 section 3.7: data waits for the channel and goes as ChannelData, which fits a
+    // 1280-byte path MTU where a Send indication of a 1200-byte DTLS record would not.
+    assert_eq!(data_indications, 0, "data went as Send indications");
     assert!(
         inbound_channel_data > 0,
         "B's datagrams reached A as ChannelData too"
