@@ -40,9 +40,15 @@ rustc-hash.workspace = true
 crypto = { workspace = true, features = ["crypto-ring"] }
 assert_matches.workspace = true
 lazy_static.workspace = true
+criterion.workspace = true
 
 [[example]]
 name = "sctp_micro"
+required-features = ["bench"]
+
+[[bench]]
+name = "bench"
+harness = false
 required-features = ["bench"]
 
 [lints.rust]

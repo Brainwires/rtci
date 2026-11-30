@@ -7423,6 +7423,54 @@ impl Association {
     }
 }
 
+/// What the SCTP benchmarks drive (`benches/bench.rs`, through [`crate::fuzzing`]).
+#[cfg(any(fuzzing, test, feature = "bench"))]
+impl Association {
+    /// An established association with `in_flight` one-byte messages sent and none
+    /// acknowledged, and the TSN of the first.
+    pub(crate) fn bench_with_in_flight(in_flight: u32, now: Instant) -> Result<(Association, u32)> {
+        let mut a = Association::new(
+            None,
+            Arc::new(TransportConfig::default()),
+            1400,
+            0,
+            SocketAddr::from_str("0.0.0.0:0").map_err(|e| Error::Other(e.to_string()))?,
+            SocketAddr::from_str("0.0.0.0:0").map_err(|e| Error::Other(e.to_string()))?,
+            TransportProtocol::UDP,
+            now,
+            crate::util::RandomSource::default(),
+        );
+        a.control_queue.clear();
+        a.timers.stop(Timer::T1Init);
+        a.set_state(AssociationState::Established);
+        a.cwnd = 1 << 24;
+        a.rwnd = 1 << 24;
+        let first = a.my_next_tsn;
+        let ppi = PayloadProtocolIdentifier::Binary;
+        a.open_stream(1, ppi)?;
+        for _ in 0..in_flight {
+            a.stream(1)?
+                .write_sctp(now, &Bytes::from_static(b"x"), ppi)?;
+        }
+        while a.my_next_tsn.wrapping_sub(first) < in_flight {
+            let before = a.my_next_tsn;
+            a.gather_outbound(now);
+            if a.my_next_tsn == before {
+                return Err(Error::Other("not everything could be sent".to_owned()));
+            }
+        }
+        Ok((a, first))
+    }
+
+    pub(crate) fn bench_handle_sack(
+        &mut self,
+        sack: &ChunkSelectiveAck,
+        now: Instant,
+    ) -> Result<()> {
+        self.handle_sack(sack, now).map(|_| ())
+    }
+}
+
 /// The Gap Ack Block offsets `blocks` cover, as sorted, disjoint, non-adjacent ranges. A block
 /// whose Start is past its End covers nothing (RFC 9260 3.3.4: the TSNs from Start to End).
 fn gap_coverage(blocks: &[crate::chunk::chunk_selective_ack::GapAckBlock]) -> Vec<(u16, u16)> {
