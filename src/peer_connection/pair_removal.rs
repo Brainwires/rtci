@@ -68,7 +68,7 @@ impl RTCPeerConnection {
         if pairs.is_empty() {
             return true;
         }
-        if !self.setting_engine.candidates.candidate_pair_proposals {
+        if true || !self.setting_engine.candidates.candidate_pair_proposals {
             self.with_transport(transport, |pc| {
                 for (local, remote) in &pairs {
                     let _ = pc
