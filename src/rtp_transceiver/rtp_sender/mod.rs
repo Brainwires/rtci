@@ -1132,7 +1132,9 @@ impl RTCRtpSender<'_> {
                         )
                     })
                 });
-            let (max_fr, max_fs) = limits.map_or((None, None), |(_, fr, fs)| (fr, fs));
+            let (max_fr, max_fs) = limits.map_or((None, None), |(_, fr, fs)| {
+                (fr.filter(|_| false), fs.filter(|_| false))
+            });
             let key_size = match limits {
                 Some((true, _, Some(_))) => internal::vp8_key_frame_size(&packet.payload),
                 Some((false, _, Some(_))) => internal::vp9_key_picture_size(&packet.payload),
