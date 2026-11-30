@@ -427,6 +427,10 @@ pub(crate) struct ReassemblyQueue {
     /// Fragments dropped because they could never be part of a complete message
     /// ([`discard_orphans`](Self::discard_orphans)).
     pub(crate) orphans_dropped: usize,
+    /// Passes over the queue for a FORWARD TSN or I-FORWARD-TSN entry
+    /// ([`forward_tsn_for_ordered`](Self::forward_tsn_for_ordered),
+    /// [`forward_mid`](Self::forward_mid)): the work a chunk costs, one pass per stream.
+    pub(crate) forward_passes: usize,
 }
 
 impl ReassemblyQueue {
@@ -452,6 +456,7 @@ impl ReassemblyQueue {
             partial: None,
             partial_aborted: None,
             orphans_dropped: 0,
+            forward_passes: 0,
         }
     }
 
@@ -621,6 +626,7 @@ impl ReassemblyQueue {
     /// ordered or unordered as the entry says, will not be completed: their fragments are
     /// dropped, and the ordered messages after them are no longer held back.
     pub(crate) fn forward_mid(&mut self, unordered: bool, mid: u32) {
+        self.forward_passes += 1;
         if self.partial.as_ref().is_some_and(|p| {
             p.unordered == unordered && sna32lte(p.set.mid, mid) && !p.set.remaining_complete()
         }) {
@@ -942,6 +948,7 @@ impl ReassemblyQueue {
     /// Use last_ssn to locate a chunkSet then remove it if the set has
     /// not been complete
     pub(crate) fn forward_tsn_for_ordered(&mut self, last_ssn: u16) {
+        self.forward_passes += 1;
         if self.partial.as_ref().is_some_and(|p| {
             !p.unordered && sna16lte(p.set.ssn, last_ssn) && !p.set.remaining_complete()
         }) {
