@@ -259,9 +259,9 @@ pub(crate) fn erase_ice_server_credentials(servers: &mut [RTCIceServer]) {
 #[serde(rename_all = "lowercase")]
 pub enum RTCConfigurationTargetLatency {
     /// "lowest" (the default): set up the link to optimise latency.
-    #[default]
     Lowest,
     /// "none": set up the link without trying to optimise latency.
+    #[default]
     None,
 }
 
