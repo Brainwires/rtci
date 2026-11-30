@@ -327,3 +327,27 @@ async fn a_received_datagram_reports_the_ecn_field_it_was_sent_with() {
         }
     }
 }
+
+/// RFC 8261 section 5 / RFC 9260 section 6.9: the socket layer sets, per datagram, the Don't
+/// Fragment state the engine asks. `runtime::set_dont_fragment` sets it and the operating system
+/// reports it back (`IP_MTU_DISCOVER` on Linux, `IP_DONTFRAG` / `IPV6_DONTFRAG` on Apple systems
+/// and FreeBSD), both ways, for IPv4 and IPv6.
+#[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+#[test]
+fn a_udp_socket_reports_the_dont_fragment_state_it_was_given() {
+    use rtci_stream_driver::runtime::{dont_fragment, set_dont_fragment};
+    for (address, ipv6) in [("127.0.0.1:0", false), ("[::1]:0", true)] {
+        let Ok(socket) = std::net::UdpSocket::bind(address) else {
+            println!("{address}: no socket of this family here");
+            continue;
+        };
+        for on in [true, false, true] {
+            set_dont_fragment(socket2::SockRef::from(&socket), ipv6, on).expect("set");
+            assert_eq!(
+                dont_fragment(socket2::SockRef::from(&socket), ipv6).expect("read"),
+                on,
+                "{address}"
+            );
+        }
+    }
+}

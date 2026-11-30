@@ -373,6 +373,21 @@ pub trait AsyncUdpSocket: Send + Sync + Debug {
     fn unmarked(&self) -> bool {
         false
     }
+
+    /// Sets whether the socket's next datagrams go with the IPv4 Don't Fragment bit set and,
+    /// over IPv6, without local fragmentation (`true`), or may be fragmented (`false`): what
+    /// `RTCPeerConnection::dont_fragment` asks per datagram (RFC 8261 section 5, RFC 6347
+    /// section 4.1.1.1, RFC 9147 section 4.4; RFC 9260 section 6.9: a fragment made before a
+    /// path MTU reduction "MUST" be IP-fragmented). `Unsupported` by default, and where the
+    /// platform has no such option: its datagrams keep the system's default.
+    ///
+    /// # Errors
+    ///
+    /// The platform refused the option, or has none.
+    fn set_dont_fragment(&self, on: bool) -> io::Result<()> {
+        let _ = on;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// A TCP connection of a runtime. `&self` methods: the driver's reader and writer tasks share
@@ -1084,5 +1099,143 @@ fn socket_addr_of(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
             )))
         }
         _ => None,
+    }
+}
+
+/// Sets the Don't Fragment state of `socket` (IPv6 when `ipv6`): `true` sets the IPv4 DF bit and
+/// forbids local fragmentation over IPv6, `false` lets the datagram be fragmented. Linux and
+/// Android: `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER` to `PMTUDISC_DO` or `PMTUDISC_DONT`; Apple
+/// systems and FreeBSD: `IP_DONTFRAG` / `IPV6_DONTFRAG`. Elsewhere `Unsupported`.
+///
+/// # Errors
+///
+/// The platform refused the option, or has none.
+pub fn set_dont_fragment(socket: SockRef<'_>, ipv6: bool, on: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (level, name, value) = match (ipv6, on) {
+        (false, true) => (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DO,
+        ),
+        (false, false) => (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DONT,
+        ),
+        (true, true) => (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_DO,
+        ),
+        (true, false) => (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_DONT,
+        ),
+    };
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    let (level, name, value) = if ipv6 {
+        (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_DONTFRAG,
+            libc::c_int::from(on),
+        )
+    } else {
+        (libc::IPPROTO_IP, libc::IP_DONTFRAG, libc::c_int::from(on))
+    };
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid descriptor, a c_int option value of the size given.
+        let r = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&value as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (socket, ipv6, on);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// The Don't Fragment state [`set_dont_fragment`] set, as the operating system reports it
+/// (`getsockopt`): `true` for DF / no local fragmentation.
+///
+/// # Errors
+///
+/// The platform refused the query, or has no such option.
+pub fn dont_fragment(socket: SockRef<'_>, ipv6: bool) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (level, name) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
+    };
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    let (level, name) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_DONTFRAG)
+    };
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: a valid descriptor, a c_int buffer of the size given.
+        let r = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let on = value == libc::IP_PMTUDISC_DO;
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+        let on = value != 0;
+        Ok(on)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (socket, ipv6);
+        Err(io::ErrorKind::Unsupported.into())
     }
 }

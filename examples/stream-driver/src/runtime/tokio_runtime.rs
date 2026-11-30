@@ -261,6 +261,10 @@ impl AsyncUdpSocket for TokioUdp {
     fn unmarked(&self) -> bool {
         self.marker.refused()
     }
+
+    fn set_dont_fragment(&self, on: bool) -> io::Result<()> {
+        super::set_dont_fragment(SockRef::from(&self.socket), self.ipv6, on)
+    }
 }
 
 #[derive(Debug)]

@@ -311,3 +311,48 @@ fn a_datagram_is_stamped_when_its_socket_hands_it_over_not_when_the_driver_is_st
     );
     Ok(())
 }
+
+/// RFC 8261 section 5 and RFC 9260 section 6.9, the driver's part: each datagram leaves with the
+/// Don't Fragment state the engine gives it (`RTCPeerConnection::dont_fragment`). While SCTP
+/// discovers the path MTU (on by default) a's DTLS datagrams go with DF; its STUN (consent
+/// checks) after them goes without it again.
+#[test]
+fn each_datagram_leaves_with_the_dont_fragment_state_the_engine_gives_it() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let first_bytes = Arc::new(Mutex::new(Vec::new()));
+    let seen = first_bytes.clone();
+    runtime
+        .net()
+        .set_filter(Box::new(move |d: &MockDatagram<'_>| {
+            seen.lock().unwrap().push(d.data.first().copied());
+            true
+        }));
+    let (mut a, mut b) = peers(&runtime)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    // Let consent checks follow the DTLS traffic.
+    runtime.run(run_until(&mut a, &mut b, STEP, 2_000, |a, _| {
+        a.now() > Instant::now() + Duration::from_secs(1_000_000)
+    }))?;
+    let log = runtime.net().log();
+    let first_bytes = first_bytes.lock().unwrap();
+    let from_a: Vec<(u8, bool)> = log
+        .iter()
+        .filter(|d| !matches!(d.fate, Fate::SendError))
+        .zip(first_bytes.iter())
+        .filter(|(d, _)| d.from.ip() == A)
+        .filter_map(|(d, first)| Some(((*first)?, d.dont_fragment)))
+        .collect();
+    let first_df = from_a
+        .iter()
+        .position(|(byte, df)| (20..=63).contains(byte) && *df)
+        .unwrap_or_else(|| {
+            panic!("a DTLS datagram with DF (SCTP discovers the path MTU): {from_a:?}")
+        });
+    assert!(
+        from_a[first_df..]
+            .iter()
+            .any(|(byte, df)| *byte <= 3 && !*df),
+        "STUN after DTLS goes without DF: {from_a:?}"
+    );
+    Ok(())
+}

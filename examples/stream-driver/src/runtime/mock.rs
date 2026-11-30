@@ -636,6 +636,9 @@ pub struct DatagramRecord {
     pub len: usize,
     /// The TOS / Traffic Class byte it was sent with.
     pub traffic_class: u8,
+    /// Whether its socket had Don't Fragment set
+    /// ([`AsyncUdpSocket::set_dont_fragment`](crate::runtime::AsyncUdpSocket::set_dont_fragment)).
+    pub dont_fragment: bool,
     /// What became of it.
     pub fate: Fate,
 }
@@ -945,6 +948,7 @@ struct UdpEndpoint {
     joined: Vec<IpAddr>,
     inbox: Mutex<(VecDeque<Received>, Option<Waker>)>,
     traffic_class: AtomicU8,
+    dont_fragment: AtomicBool,
 }
 
 impl UdpEndpoint {
@@ -954,6 +958,7 @@ impl UdpEndpoint {
             joined: Vec::new(),
             inbox: Mutex::new((VecDeque::new(), None)),
             traffic_class: AtomicU8::new(0),
+            dont_fragment: AtomicBool::new(false),
         }
     }
 
@@ -1017,6 +1022,7 @@ impl AsyncUdpSocket for MockUdp {
                     to,
                     len: transmit.contents.len(),
                     traffic_class: transmit.traffic_class,
+                    dont_fragment: self.endpoint.dont_fragment.load(Ordering::Relaxed),
                     fate: Fate::SendError,
                 });
                 return Poll::Ready(Err(kind.into()));
@@ -1053,6 +1059,7 @@ impl AsyncUdpSocket for MockUdp {
                 to,
                 len: transmit.contents.len(),
                 traffic_class: transmit.traffic_class,
+                dont_fragment: self.endpoint.dont_fragment.load(Ordering::Relaxed),
                 fate,
             });
             if let Fate::Delivered(_) = fate {
@@ -1123,6 +1130,11 @@ impl AsyncUdpSocket for MockUdp {
         Ok(u32::from(
             self.endpoint.traffic_class.load(Ordering::Relaxed),
         ))
+    }
+
+    fn set_dont_fragment(&self, on: bool) -> io::Result<()> {
+        self.endpoint.dont_fragment.store(on, Ordering::Relaxed);
+        Ok(())
     }
 }
 

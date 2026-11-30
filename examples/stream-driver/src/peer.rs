@@ -475,6 +475,11 @@ struct HostSocket {
     /// Counted in [`PeerDriver::unmarked_sockets`] (the platform refused to mark it: its
     /// datagrams leave unmarked).
     counted_unmarked: bool,
+    /// The Don't Fragment state set on it: `None` while it has the system's default (no
+    /// datagram asked for DF yet), or once the platform refused the option.
+    dont_fragment: Option<bool>,
+    /// The platform refused to set Don't Fragment: its datagrams keep the system's default.
+    dont_fragment_refused: bool,
     reader: Box<dyn JoinHandle>,
 }
 
@@ -918,6 +923,23 @@ impl PeerDriver {
             self.unsent += 1;
             return;
         };
+        // The engine's Don't Fragment for this datagram (RFC 8261 section 5; RFC 9260 section
+        // 6.9: a fragment made before a path MTU reduction is sent fragmentable), set on the
+        // socket when it differs from the socket's state. A socket keeps the system's default
+        // until a datagram first asks for DF.
+        let dont_fragment = self.pc.dont_fragment(&datagram);
+        if !host.dont_fragment_refused
+            && host.dont_fragment != Some(dont_fragment)
+            && (dont_fragment || host.dont_fragment.is_some())
+        {
+            match host.socket.set_dont_fragment(dont_fragment) {
+                Ok(()) => host.dont_fragment = Some(dont_fragment),
+                Err(_) => {
+                    host.dont_fragment_refused = true;
+                    host.dont_fragment = None;
+                }
+            }
+        }
         // UDP: a datagram the socket cannot take now is lost, as on the wire.
         let result = host.socket.try_send(&Transmit {
             destination: datagram.transport.peer_addr,
@@ -928,10 +950,10 @@ impl PeerDriver {
         });
         let sent = result.is_ok();
         // A send refused for its size is the one transport indication of RFC 6347 4.1.1.1 /
-        // RFC 9147 section 4.4 these sockets observe: they leave DF to the system's default
-        // and do not read the ICMP error queue (no IP_RECVERR), so an ICMP Packet Too Big
-        // never reaches the driver, and the system fragments locally what exceeds the path
-        // MTU it knows. A refusal names no MTU.
+        // RFC 9147 section 4.4 these sockets observe: they do not read the ICMP error queue
+        // (no IP_RECVERR), so an ICMP Packet Too Big never reaches the driver; a datagram
+        // with DF that exceeds the path MTU the system knows is refused (EMSGSIZE), one
+        // without it is fragmented by the system. A refusal names no MTU.
         let too_big = result.as_ref().is_err_and(refused_for_size);
         // The platform does not mark (RFC 8835 4.2: "appropriate to depart ... on platforms
         // where QoS marking is not implemented"): counted once per socket.
@@ -1448,6 +1470,8 @@ impl PeerDriver {
             retired_for: None,
             close_at: None,
             counted_unmarked: false,
+            dont_fragment: None,
+            dont_fragment_refused: false,
             reader,
         });
         self.pc
