@@ -368,7 +368,7 @@ impl Context {
         let Some(then) = self
             .send_epochs
             .iter()
-            .find(|known| known.id == slot.epoch)
+            .find(|known| known.id == epoch)
             .map(|known| known.settings)
         else {
             return (false, None);
