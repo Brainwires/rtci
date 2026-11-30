@@ -431,6 +431,20 @@ pub(crate) struct ReassemblyQueue {
     /// ([`forward_tsn_for_ordered`](Self::forward_tsn_for_ordered),
     /// [`forward_mid`](Self::forward_mid)): the work a chunk costs, one pass per stream.
     pub(crate) forward_passes: usize,
+    /// The work of putting received fragments and messages in their place: for each one, the
+    /// entries moved to make room for it in a sorted vector (a `VecDeque` moves the shorter
+    /// side), or one for a tree. What a peer sending fragments out of order costs.
+    pub(crate) placement_work: usize,
+}
+
+/// The entries `Vec::insert(idx, _)` moves in a vector of `len`.
+fn vec_shift(len: usize, idx: usize) -> usize {
+    len - idx
+}
+
+/// The entries `VecDeque::insert(idx, _)` moves in a deque of `len`: the shorter side.
+fn deque_shift(len: usize, idx: usize) -> usize {
+    idx.min(len - idx)
 }
 
 impl ReassemblyQueue {
@@ -457,6 +471,7 @@ impl ReassemblyQueue {
             partial_aborted: None,
             orphans_dropped: 0,
             forward_passes: 0,
+            placement_work: 0,
         }
     }
 
@@ -470,10 +485,15 @@ impl ReassemblyQueue {
                 .unordered_partial
                 .partition_point(|s| sna32lt(s.mid, mid));
             if self.unordered_partial.get(idx).is_none_or(|s| s.mid != mid) {
+                self.placement_work += vec_shift(self.unordered_partial.len(), idx);
                 self.unordered_partial
                     .insert(idx, Chunks::new_interleaved(0, mid));
             }
             let set = &mut self.unordered_partial[idx];
+            self.placement_work += vec_shift(
+                set.chunks.len(),
+                set.chunks.partition_point(|c| sna32lt(c.fsn, chunk.fsn)),
+            );
             if !set.insert_fragment(chunk) {
                 return false;
             }
@@ -504,11 +524,16 @@ impl ReassemblyQueue {
         }
         let idx = self.ordered.partition_point(|s| sna32lt(s.mid, mid));
         if self.ordered.get(idx).is_none_or(|s| s.mid != mid) {
+            self.placement_work += deque_shift(self.ordered.len(), idx);
             self.ordered
                 .insert(idx, Chunks::new_interleaved(self.next_arrival, mid));
             self.next_arrival += 1;
         }
         let set = &mut self.ordered[idx];
+        self.placement_work += vec_shift(
+            set.chunks.len(),
+            set.chunks.partition_point(|c| sna32lt(c.fsn, chunk.fsn)),
+        );
         if !set.insert_fragment(chunk) {
             return false;
         }
@@ -696,12 +721,15 @@ impl ReassemblyQueue {
             self.n_bytes += chunk.user_data.len();
             if chunk.beginning_fragment {
                 let i = self.unordered_begins.partition_point(|&t| sna32lt(t, tsn));
+                self.placement_work += vec_shift(self.unordered_begins.len(), i);
                 self.unordered_begins.insert(i, tsn);
             }
             if chunk.ending_fragment {
                 let i = self.unordered_ends.partition_point(|&t| sna32lt(t, tsn));
+                self.placement_work += vec_shift(self.unordered_ends.len(), i);
                 self.unordered_ends.insert(i, tsn);
             }
+            self.placement_work += vec_shift(self.unordered_chunks.len(), idx);
             self.unordered_chunks.insert(idx, chunk);
 
             // Find the message this chunk completes, if any, and append it to the
@@ -741,6 +769,10 @@ impl ReassemblyQueue {
             if let Some(s) = self.ordered.get_mut(idx)
                 && s.ssn == ssn
             {
+                self.placement_work += vec_shift(
+                    s.chunks.len(),
+                    s.chunks.partition_point(|c| sna32lt(c.tsn, chunk.tsn)),
+                );
                 return s.push(chunk);
             }
 
@@ -749,6 +781,7 @@ impl ReassemblyQueue {
             let mut cset = Chunks::new(self.next_arrival, ssn, chunk.payload_type, vec![]);
             self.next_arrival += 1;
             let ok = cset.push(chunk);
+            self.placement_work += deque_shift(self.ordered.len(), idx);
             self.ordered.insert(idx, cset);
 
             ok

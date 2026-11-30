@@ -2443,6 +2443,12 @@ mod forward_tsn_unseen_stream_test;
 #[path = "forward_tsn_duplicate_entries_test.rs"]
 mod forward_tsn_duplicate_entries_test;
 
+#[path = "reassembly_cost_test.rs"]
+mod reassembly_cost_test;
+
+#[path = "sack_gap_cost_test.rs"]
+mod sack_gap_cost_test;
+
 #[path = "sack_validation_test.rs"]
 mod sack_validation_test;
 
