@@ -1924,6 +1924,18 @@ impl DTLSConn {
                     Ok(pkt) => pkt,
                     Err(err) => {
                         debug!("{}: decrypt failed: {}", srv_cli_str(self.is_client), err);
+                        // MUTATION (sec-9): a ChangeCipherSpec that fails authentication is
+                        // answered with a fatal decode_error.
+                        if h.content_type == ContentType::ChangeCipherSpec {
+                            return (
+                                false,
+                                Some(Alert {
+                                    alert_level: AlertLevel::Fatal,
+                                    alert_description: AlertDescription::DecodeError,
+                                }),
+                                Some(err),
+                            );
+                        }
 
                         // During a PSK handshake, a decrypt failure means a key mismatch, so
                         // alert: bad_record_mac, the one alert RFC 6347 4.1.2.1 allows for a
