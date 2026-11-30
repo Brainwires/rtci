@@ -374,6 +374,96 @@ fn the_course_of_a_run_does_not_depend_on_the_real_time_building_the_peers_took(
     udp_wins_and_the_unused_tcp_connections_close(net, peers)
 }
 
+/// webrtc-extensions 7 `icecandidatepairremove` for freeing: "Let cancelable be true if the
+/// candidate pair is being removed in order to free an unused candidate"; "If accepted is
+/// false, instruct the ICE agent to not remove the candidate pair ..., and instead continue to
+/// send and respond to ICE connectivity checks on the candidate pair as before." With
+/// `with_candidate_pair_proposals(true)` and the UDP pair selected, the engine's closing of the
+/// unused ICE-TCP connections proposes the removal of their pairs first
+/// (`OnIceCandidatePairRemoveProposal`), one at a time. Accepted: the pairs leave the list
+/// with no further `OnIceCandidatePairRemove`, and the connections close. Cancelled: the pair
+/// stays listed, its connection stays open, and it is not proposed again.
+#[test]
+fn freeing_an_unused_tcp_connection_proposes_its_pairs_removal_first() -> Result<()> {
+    for accept in [true, false] {
+        let mut net = Net::new();
+        net.udp = true;
+        let mut peers = peers(&net, || {
+            SettingEngineBuilder::new()
+                .with_candidate_pair_proposals(true)
+                .build()
+        });
+        let _channel = negotiate(&mut peers, &net)?;
+        let mut seen = vec![0usize; peers.len()];
+        let mut proposed: Vec<Vec<rtci::peer_connection::transport::RTCIceCandidatePair>> =
+            vec![vec![]; peers.len()];
+        let until = net.elapsed() + Duration::from_secs(40);
+        while net.elapsed() < until {
+            net.step(&mut peers);
+            net.advance(&mut peers);
+            let now = net.now;
+            for (i, p) in peers.iter_mut().enumerate() {
+                let fresh: Vec<RTCPeerConnectionEvent> = p.events[seen[i]..].to_vec();
+                seen[i] = p.events.len();
+                for event in fresh {
+                    match event {
+                        RTCPeerConnectionEvent::OnIceCandidatePairNominate(_) => {
+                            p.pc.resolve_candidate_pair_nomination(now, true);
+                        }
+                        RTCPeerConnectionEvent::OnIceCandidatePairRemoveProposal(pair) => {
+                            proposed[i].push(pair);
+                            p.pc.resolve_candidate_pair_removal(now, accept);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let now = net.now;
+        for p in peers.iter_mut() {
+            assert_eq!(nominated_protocol(&mut p.pc, now).as_deref(), Some("udp"));
+        }
+        assert!(!net.conns.is_empty(), "a TCP pair was checked");
+        assert!(
+            proposed.iter().any(|p| !p.is_empty()),
+            "accept {accept}: a removal was proposed"
+        );
+        for (i, p) in peers.iter_mut().enumerate() {
+            let listed =
+                p.pc.sctp()
+                    .map(|sctp| sctp.transport().ice_transport().get_candidate_pairs())
+                    .unwrap_or_default();
+            for pair in &proposed[i] {
+                let removed_again = p.events.iter().any(|e| {
+                    matches!(e, RTCPeerConnectionEvent::OnIceCandidatePairRemove(removed) if removed == pair)
+                });
+                assert!(!removed_again, "peer {i}: one event per removal: {pair:?}");
+                assert_eq!(
+                    listed.contains(pair),
+                    !accept,
+                    "peer {i}, accept {accept}: {pair:?} listed: {listed:?}"
+                );
+            }
+            let mut unique = proposed[i].clone();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                proposed[i].len(),
+                "peer {i}: proposed once each"
+            );
+        }
+        if accept {
+            assert_eq!(net.open_connections(), 0, "{:?}", net.conns);
+        } else {
+            assert!(
+                net.open_connections() > 0,
+                "a cancelled removal keeps the connection"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn with_the_close_of_unused_connections_off_they_stay_open() -> Result<()> {
     let mut net = Net::new();

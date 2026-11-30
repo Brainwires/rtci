@@ -556,6 +556,7 @@ impl RTCPeerConnection {
                 engine_turn,
                 engine_srflx,
             ),
+            pair_removals: Default::default(),
         })
     }
 

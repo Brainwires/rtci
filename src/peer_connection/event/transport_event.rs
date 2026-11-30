@@ -50,6 +50,9 @@ pub enum RTCTransportEventKind {
     CandidatePairNominate(RTCIceCandidatePair),
     /// webrtc-extensions 7 `icecandidatepairremove` (as `OnIceCandidatePairRemove`).
     CandidatePairRemove(RTCIceCandidatePair),
+    /// webrtc-extensions 7 `icecandidatepairremove`, cancelable (as
+    /// `OnIceCandidatePairRemoveProposal`).
+    CandidatePairRemoveProposal(RTCIceCandidatePair),
     /// `RTCDtlsTransport` `statechange` (as `OnDtlsTransportStateChange`).
     DtlsStateChange(RTCDtlsTransportState),
     /// `RTCDtlsTransport` `error` (as `OnDtlsTransportError`).

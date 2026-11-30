@@ -1424,6 +1424,20 @@ impl RTCPeerConnection {
             if !completed || link.relay.is_none() || self.relay_in_use(index) {
                 continue;
             }
+            // webrtc-extensions 7: freeing the relayed candidate removes its pairs first, as a
+            // cancelable proposal under `with_candidate_pair_proposals` (`pair_removal`); a
+            // cancelled one keeps the link.
+            let (transport, relay, relay_tcp) = (link.transport, link.relay, link.relay_tcp);
+            let carries = |local: &ice::candidate::Candidate, _: &ice::candidate::Candidate| {
+                relay.is_some_and(|relay| {
+                    let addr = local.addr();
+                    addr == relay || (relay_tcp && addr.ip() == relay.ip() && addr.port() == 9)
+                })
+            };
+            if !self.remove_freed_pairs(transport, carries) {
+                continue;
+            }
+            let link = &self.streams.turn.links[index];
             debug!(
                 "{}: ICE completed without its relayed candidate: closed",
                 link.url

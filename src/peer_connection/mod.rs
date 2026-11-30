@@ -255,6 +255,8 @@ pub(crate) mod handler;
 pub mod identity;
 mod internal;
 mod object_model;
+/// webrtc-extensions 7: the pairs removed when the engine frees an unused candidate.
+mod pair_removal;
 pub mod priority;
 mod prohibited;
 mod remote_tracks;
@@ -982,6 +984,8 @@ pub struct RTCPeerConnection {
     pub(crate) data_channel_coupling: priority::DataChannelCoupling,
     /// The engine's stream transports: its ICE-TCP candidates and their connections.
     pub(crate) streams: streams::EngineStreams,
+    /// webrtc-extensions 7: the removal proposals of the pairs of freed candidates.
+    pub(crate) pair_removals: pair_removal::PairRemovals,
 }
 
 impl RTCPeerConnection {
@@ -4359,7 +4363,10 @@ impl RTCPeerConnection {
         now: Instant,
         pair: &crate::peer_connection::transport::RTCIceCandidatePair,
     ) -> Result<()> {
-        if self.is_closed() || self.ice_transport().agent.proposal_pending() {
+        if self.is_closed()
+            || self.ice_transport().agent.proposal_pending()
+            || self.removal_proposal_pending()
+        {
             return Err(Error::InvalidStateError);
         }
         let (local, remote) = self.listed_candidate_pair(pair)?;
@@ -4395,7 +4402,10 @@ impl RTCPeerConnection {
         now: Instant,
         pair: &crate::peer_connection::transport::RTCIceCandidatePair,
     ) -> Result<()> {
-        if self.is_closed() || self.ice_transport().agent.proposal_pending() {
+        if self.is_closed()
+            || self.ice_transport().agent.proposal_pending()
+            || self.removal_proposal_pending()
+        {
             return Err(Error::InvalidStateError);
         }
         let (local, remote) = self.listed_candidate_pair(pair)?;

@@ -2519,7 +2519,29 @@ impl Agent {
         let index = self
             .listed_pair(local, remote)
             .ok_or(Error::NotFoundError)?;
-        self.remove_pair_at(now, index);
+        self.remove_pair_at(now, index, true);
+        Ok(())
+    }
+
+    /// webrtc-extensions 7, the accepted removal of a pair the agent's freeing proposed (a
+    /// cancelable `icecandidatepairremove` the application did not cancel): as
+    /// [`Self::remove_candidate_pair`], without a second `CandidatePairRemoved` (the proposal
+    /// was the event).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::remove_candidate_pair`].
+    pub fn remove_proposed_candidate_pair(
+        &mut self,
+        now: Instant,
+        local: &Candidate,
+        remote: &Candidate,
+    ) -> Result<()> {
+        self.check_pair_call_state()?;
+        let index = self
+            .listed_pair(local, remote)
+            .ok_or(Error::NotFoundError)?;
+        self.remove_pair_at(now, index, false);
         Ok(())
     }
 
@@ -2564,13 +2586,14 @@ impl Agent {
             {
                 continue;
             }
-            self.remove_pair_at(now, index);
+            self.remove_pair_at(now, index, true);
         }
         true
     }
 
-    /// Removes the pair `index` (`remove_candidate_pair`).
-    fn remove_pair_at(&mut self, now: Instant, index: usize) {
+    /// Removes the pair `index` (`remove_candidate_pair`), announced with
+    /// `CandidatePairRemoved` when `announce`.
+    fn remove_pair_at(&mut self, now: Instant, index: usize, announce: bool) {
         self.clock = self.clock.max(now);
         let pair = self.candidate_pairs[index];
         self.cancel_pair_checks(pair.local_index, pair.remote_index);
@@ -2582,7 +2605,9 @@ impl Agent {
             p.triggered = false;
             p.nomination_pending = false;
         }
-        self.announce_pair(index, false);
+        if announce {
+            self.announce_pair(index, false);
+        }
         self.candidate_pairs[index].removed = true;
         if self.nominated_pair == Some(index) {
             self.nominated_pair = None;
@@ -3740,7 +3765,7 @@ impl Agent {
         // 8.1.2) or an ICE restart, so the selection is cleared first and `remove_pair_at`
         // (whose fallback is for a pair the application removes) selects nothing.
         self.set_selected_pair(Some(now), None);
-        self.remove_pair_at(now, pair_index);
+        self.remove_pair_at(now, pair_index, true);
         self.candidate_pairs[pair_index].consent_lost = true;
         // The pairs the nomination took out of the checklist are Failed (RFC 8445 Section
         // 8.1.2, `conclude`): not left to check, and none of them could be nominated in this
