@@ -300,7 +300,7 @@ impl Client {
         // RFC 8489 §9.2.3: a request to a server the client has completed a successful
         // transaction with is a subsequent request (§9.2.3.2) and carries the cached
         // credential; only the first request to the server goes without (§9.2.3.1).
-        let cached = self.start_with.clone();
+        let cached: Option<Arc<Credential>> = None;
         let state = AllocateState {
             report_id: allocation_id,
             options,
