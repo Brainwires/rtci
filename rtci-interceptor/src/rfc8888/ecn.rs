@@ -784,7 +784,7 @@ impl EcnValidation {
         let success = now >= started + PROVISIONAL_MONITOR
             && now >= stable_since + REPORTING_INTERVAL
             && !group.members.is_empty()
-            && group.members.values().all(|confirmed| *confirmed);
+            && group.members.values().any(|confirmed| *confirmed);
         if success {
             self.state = EcnState::Active;
             self.window = Window::default();
