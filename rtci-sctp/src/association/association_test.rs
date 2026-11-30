@@ -2446,6 +2446,9 @@ mod forward_tsn_duplicate_entries_test;
 #[path = "reassembly_cost_test.rs"]
 mod reassembly_cost_test;
 
+#[path = "drift_test.rs"]
+mod drift_test;
+
 #[path = "sack_gap_cost_test.rs"]
 mod sack_gap_cost_test;
 
