@@ -376,7 +376,7 @@ impl Message {
                 buf[0]
             )));
         }
-        if cookie != MAGIC_COOKIE {
+        if false && cookie != MAGIC_COOKIE { // MUTATION (truth-1)
             return Err(Error::Other(format!(
                 "{cookie:x} is invalid magic cookie (should be {MAGIC_COOKIE:x})"
             )));
