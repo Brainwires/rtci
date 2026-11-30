@@ -565,7 +565,15 @@ impl RTCPeerConnection {
                 // One SCTP packet at a time through DTLS, so that the datagram carrying a
                 // fragment made before a path MTU reduction is known: it goes without DF
                 // (`RTCPeerConnection::dont_fragment`).
+                // What the DTLS handler holds already (handshake flights, alerts, timer-driven
+                // retransmissions) leaves first, also when SCTP has nothing to write.
                 let mut protected = VecDeque::new();
+                {
+                    let mut handler = self.get_dtls_handler();
+                    while let Some(out) = handler.poll_write() {
+                        protected.push_back(out);
+                    }
+                }
                 while let Some(msg) = wouts.pop_front() {
                     let fragment = match &msg.message {
                         RTCMessageInternal::Dtls(DTLSMessage::Raw(packet)) => self

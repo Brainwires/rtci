@@ -4,13 +4,13 @@
 # running the test the audit row names. Prints run-at-commits.sh's VERDICT lines, then the
 # failing test names of each commit.
 #
-#   scripts/dev/truth-2-ci.sh <group>      groups: dtls, sctp, all
+#   scripts/dev/truth-2-ci.sh <group>      groups: dtls, sctp, df, all
 set -uo pipefail
 group=${1:-all}
 root=$(git rev-parse --show-toplevel) || exit 2
 head=$(git -C "$root" rev-parse HEAD) || exit 2
 
-# crate | test | mutation branch
+# crate | test | mutation branch [| integration test target; empty: the crate's --lib tests]
 pairs_dtls=(
   "rtci-dtls|an_empty_protected_handshake_or_alert_record_is_an_unexpected_message|empty-record"
   "rtci-dtls|a_handshake_message_whose_fragments_span_a_key_change_is_an_unexpected_message|span-key-change"
@@ -28,21 +28,26 @@ pairs_dtls=(
 pairs_sctp=(
   "rtci-sctp|the_last_chunk_sent_may_cross_the_window_by_less_than_a_packet|rule-b-2"
 )
+pairs_df=(
+  "rtci|fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it|pre-reduction-df-2|sctp_rfc_defaults_rtc2rtc"
+)
 case $group in
   dtls) pairs=("${pairs_dtls[@]}") ;;
   sctp) pairs=("${pairs_sctp[@]}") ;;
-  all) pairs=("${pairs_dtls[@]}" "${pairs_sctp[@]}") ;;
+  df) pairs=("${pairs_df[@]}") ;;
+  all) pairs=("${pairs_dtls[@]}" "${pairs_sctp[@]}" "${pairs_df[@]}") ;;
   *) echo "unknown group $group" >&2; exit 2 ;;
 esac
 
 out=${RUN_AT_OUT:-$root/target/run-at-commits-out}
 export RUN_AT_OUT=$out
 for pair in "${pairs[@]}"; do
-  IFS='|' read -r crate test mutation <<<"$pair"
+  IFS='|' read -r crate test mutation target <<<"$pair"
+  if [ -n "${target:-}" ]; then kind="--test $target"; else kind="--lib"; fi
   git -C "$root" fetch --quiet --no-tags origin "mut/truth-2-$mutation" || { echo "PAIR $mutation: no branch"; continue; }
   mut=$(git -C "$root" rev-parse FETCH_HEAD)
   echo "PAIR $mutation test=$test head=$head mut=$mut"
-  "$root/scripts/dev/run-at-commits.sh" "cargo test -p $crate --lib -- $test 2>&1 | tail -n 40; exit \${PIPESTATUS[0]}" "$head" "$mut" \
+  "$root/scripts/dev/run-at-commits.sh" "cargo test -p $crate $kind -- $test 2>&1 | tail -n 40; exit \${PIPESTATUS[0]}" "$head" "$mut" \
     | grep -E '^VERDICT'
   for sha in "$head" "$mut"; do
     failed=$(grep -E '^test .* FAILED|panicked at' "$out/$sha.log" 2>/dev/null | head -n 3 | tr '\n' ' ')
