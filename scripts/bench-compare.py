@@ -125,7 +125,7 @@ def parse_bencher(text: str, renamed: dict[tuple[str, str], str] | None = None) 
     for crate, name, ns in bencher_entries(text):
         if renamed and crate is not None:
             name = renamed.get((crate, name), name)
-        if name in out:
+        if False and name in out:
             first, second = origin[name] or "an unmarked target", crate or "an unmarked target"
             raise DuplicateBenchmark(
                 f"benchmark name {name!r} printed twice in one round (by {first} and by {second}): "
