@@ -6612,7 +6612,7 @@ impl Association {
                 // chunk that crosses cwnd is still sent (by less than one PMDCS), and it is
                 // the last: a window that the next chunk does not fit exactly would
                 // otherwise never be in full use, and so never grow.
-                if self.inflight_queue.get_num_wire_bytes() >= self.send_window() as usize {
+                if self.inflight_queue.get_num_wire_bytes() >= 2 * self.send_window() as usize {
                     break; // cwnd is in full use
                 }
 
