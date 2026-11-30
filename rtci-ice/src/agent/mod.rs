@@ -2800,6 +2800,26 @@ impl Agent {
             .or_else(|| self.valid_media_path())
     }
 
+    /// The path [`Agent::media_path`] gives while no pair has been selected and no ICE restart
+    /// keeps a previous path: the valid pair the controlling agent is nominating, or, with
+    /// [`AgentConfig::send_data_before_nomination`], the best valid pair (RFC 8445 Section
+    /// 12.1: "An ICE agent MAY send data on any valid pair before selected pairs have been
+    /// produced for the data stream"). `None` once a pair is selected, and during a restart
+    /// whose data still goes on the previous path.
+    ///
+    /// A caller that starts a handshake on the transport (DTLS, RFC 8842 Section 6: the
+    /// connectivity checks are performed before it begins) can start it when this first
+    /// becomes `Some`, instead of waiting for the selection: data written meanwhile follows
+    /// [`Agent::media_path`], which moves to a better valid pair when one appears and to the
+    /// selected pair once there is one.
+    pub fn media_path_before_selection(&self) -> Option<MediaPath> {
+        if self.get_selected_pair().is_some() || self.previous_media_path.is_some() {
+            return None;
+        }
+        self.nominating_media_path()
+            .or_else(|| self.valid_media_path())
+    }
+
     /// The path an ICE restart replaced, while data on it is still taken after the restart's
     /// pair was selected (`RETIRED_MEDIA_PATH_GRACE`); nothing is sent on it.
     pub fn retired_media_path(&self) -> Option<MediaPath> {

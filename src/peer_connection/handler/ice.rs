@@ -67,6 +67,9 @@ pub(crate) struct IceHandlerContext {
     /// The path the DTLS association a new one replaced ran on, while it may be kept (RFC 8842
     /// sections 5.1 and 5.5; `PreviousAssociationPath`).
     pub(crate) previous_association_path: Option<PreviousAssociationPath>,
+    /// Whether the agent had a path before selection (`Agent::media_path_before_selection`)
+    /// when the handler last looked: `ICEPathBeforeSelection` is raised when it appears.
+    pub(crate) path_before_selection: bool,
 }
 
 /// Most DTLS datagrams held before ICE has a path ([`IceHandlerContext::early_dtls`]): a
@@ -91,6 +94,7 @@ impl IceHandlerContext {
             unsent_media: 0,
             mdns_destination: None,
             previous_association_path: None,
+            path_before_selection: false,
         }
     }
 }
@@ -300,6 +304,29 @@ impl<'a> IceHandler<'a> {
         "IceHandler"
     }
 
+    /// Raises `ICEPathBeforeSelection` when the agent has come to a path to send data on before
+    /// any pair is selected (RFC 8445 section 12.1: a valid pair), so that the DTLS client
+    /// starts its handshake on it (RFC 8842 section 6: the connectivity checks come before the
+    /// handshake, and one check has succeeded) instead of after the nomination. What DTLS
+    /// writes follows `Agent::media_path` from then on: a better valid pair, then the selected
+    /// one, retransmissions included.
+    fn note_path_before_selection(&mut self, now: Instant) {
+        let has_path = self
+            .ctx
+            .ice_transport
+            .agent
+            .media_path_before_selection()
+            .is_some();
+        if has_path && !self.ctx.path_before_selection {
+            debug!("ice has a valid pair before selection: data may be sent on it");
+            self.ctx.event_outs.push_back(TaggedRTCEventInternal {
+                now,
+                event: RTCEventInternal::ICEPathBeforeSelection,
+            });
+        }
+        self.ctx.path_before_selection = has_path;
+    }
+
     /// Counts a datagram on the candidate pair it travels on (webrtc-stats
     /// `RTCIceCandidatePairStats.packetsSent` / `packetsReceived`: the packets "on this candidate
     /// pair", every one of them).
@@ -345,8 +372,10 @@ impl<'a>
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
+        let now = msg.now;
         let result = self.read(msg);
         self.release_early_dtls();
+        self.note_path_before_selection(now);
         result
     }
 
@@ -632,7 +661,9 @@ impl<'a>
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<()> {
-        self.ctx.ice_transport.agent.handle_timeout(now)
+        let result = self.ctx.ice_transport.agent.handle_timeout(now);
+        self.note_path_before_selection(now);
+        result
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {

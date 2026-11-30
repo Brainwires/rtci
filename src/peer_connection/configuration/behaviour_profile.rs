@@ -466,18 +466,6 @@ governed_behaviours! {
         read: |s: &SettingEngine| s.ice.consent_response_wait,
     },
     {
-        id: "ice.data-before-nomination",
-        setting: "SettingEngineBuilder::with_ice_data_before_nomination",
-        clause: "RFC 8445 12.1 (MAY)",
-        rfc: false => "false",
-        chrome: true => "true",
-        strict_rfc: false => "false",
-        chrome_source: "libwebrtc p2p/base/basic_ice_controller.cc::BasicIceController::ShouldSwitchConnection and ::ReadyToSend @ a222406d: the selected connection is the best one that is writable (or unreliable), nominated or not; p2p_transport_channel.cc::SwitchSelectedConnectionInternal then sends on it and nominates it",
-        evidence: Source,
-        apply_setting: |b: SettingEngineBuilder, v| b.with_ice_data_before_nomination(v),
-        read: |s: &SettingEngine| s.ice.send_data_before_nomination,
-    },
-    {
         id: "ice.pairing-before-conveyed",
         setting: "SettingEngineBuilder::with_ice_pairing_before_candidates_are_conveyed",
         clause: "RFC 8838 10",
@@ -1549,6 +1537,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_ice_data_from_selected_pair_only",
         class: NotGovernedClass::Same,
         note: "off: data from any valid pair is accepted (RFC 8445 12.2), as libwebrtc accepts it on any connection",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_ice_data_before_nomination",
+        class: NotGovernedClass::Same,
+        note: "on: data goes on the best valid pair before a pair is selected (RFC 8445 12.1 MAY), and the DTLS client starts its handshake there, as libwebrtc does: p2p/dtls/dtls_transport.cc::DtlsTransportInternalImpl::OnWritableState -> MaybeStartDtls once the ICE transport is writable, p2p/base/p2p_transport_channel.cc::UpdateTransportState (writable when the selected connection is), basic_ice_controller.cc::ShouldSwitchConnection / ReadyToSend (the selected connection is the best writable one, nominated or not) @ cf19ca96a60c694cfc23bac3c08672bf904b9786 (2026-11-30). On in StrictRfc too: both forms are RFC 8445's, and no clause has a full agent wait for the nomination (12.1.1's wait binds a lite agent, which has no valid pair before it; RFC 8842 6 has the checks performed before the handshake, which a valid pair is). Off before perf-2 (the Chrome profile turned it on); tests/dtls_start_before_nomination_rtc2rtc.rs",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_ice_pacing",

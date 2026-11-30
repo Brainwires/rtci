@@ -109,6 +109,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **The DTLS handshake starts on the first valid ICE pair, not at the nomination**
+  (`conf/perf-2-faster-dtls-start`; RFC 8445 section 12.1, RFC 8842 section 6, RFC 8835
+  section 3.4; audit rows RFC8445-12.1-1, RFC8842-6-1). The DTLS client of a peer connection
+  (the answerer, as a rule) started its handshake when ICE selected a pair, which on the
+  controlled side is when the controlling agent's nomination arrives, and the controlling agent
+  nominates only after waiting for better candidates: 500 ms from its start for a
+  server-reflexive pair, 1 s for a peer-reflexive one, 2 s for a relayed one (host 0 ms), unless
+  both sides signalled the end of their candidates. RFC 8445 section 12.1: "An ICE agent MAY
+  send data on any valid pair before selected pairs have been produced"; RFC 8842 section 6
+  asks only that "the ICE connectivity checks are performed before the DTLS handshake begins".
+  Now `SettingEngineBuilder::with_ice_data_before_nomination` is on by default (and in every
+  profile: it was `Chrome`'s value only) and the client sends its ClientHello as soon as one of
+  its checks is answered, on the best valid pair; a DTLS server answers a ClientHello that
+  arrives on a valid pair before the nomination (it held it until then). DTLS records follow
+  the pair ICE sends on, a better valid pair and then the selected one, retransmissions
+  included: one association across the pairs (RFC 8835 section 3.4). libwebrtc does the same:
+  DTLS starts once its ICE transport is writable, its selected connection the best writable
+  one, nominated or not (`p2p/dtls/dtls_transport.cc` `OnWritableState` -> `MaybeStartDtls`,
+  `p2p/base/p2p_transport_channel.cc` `UpdateTransportState`, `basic_ice_controller.cc`
+  `ShouldSwitchConnection`, libwebrtc `main` at `cf19ca96`). Saved: the rest of the
+  nomination wait, up to about 500 ms on a server-reflexive pair and 2 s on a relayed one, and
+  on a host pair the nomination request's trip; the data channel opens that much earlier.
+  Visible to an application: the DTLS transport (and an SCTP association, a data channel) can be
+  `connected` while the ICE transport is still `checking` and the connection `connecting`.
+  `with_ice_data_before_nomination(false)` restores the wait. `rtci-ice` on its own keeps
+  `AgentConfig::send_data_before_nomination` off. Tests:
+  `tests/dtls_start_before_nomination_rtc2rtc.rs`.
+  Performance: dtls-start-on-valid-pair
 - **A peer connection's DTLS server answers the first ClientHello: no cookie exchange over
   ICE, one round trip less per handshake** (`conf/perf-2-faster-dtls-start`; RFC 9147
   section 5.1, RFC 6347 section 4.2.1; audit rows RFC9147-5.1-7, RFC6347-4.2.1-15). The peer

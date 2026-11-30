@@ -747,7 +747,10 @@ impl SettingEngine {
             stun_server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
             turn_unauthenticated_allocations: false,
             candidates: Default::default(),
-            ice: Default::default(),
+            ice: IceBehaviour {
+                send_data_before_nomination: true,
+                ..Default::default()
+            },
             multicast_dns: Default::default(),
             replay_protection: Default::default(),
             sdp_session_level_fingerprints: Default::default(),
@@ -2189,8 +2192,27 @@ impl SettingEngineBuilder {
 
     /// Lets data be sent on the best valid candidate pair before a pair is selected (RFC 8445
     /// section 12.1: "An ICE agent MAY send data on any valid pair before selected pairs have
-    /// been produced"). Off by default. With it a DTLS server answers a ClientHello that
-    /// arrives before the nomination does.
+    /// been produced"). On by default.
+    ///
+    /// With it the DTLS client starts its handshake on the first valid pair, and a DTLS
+    /// server answers a ClientHello that arrives before the nomination does, so that the
+    /// handshake no longer waits for the controlling agent's nomination (which waits for
+    /// better candidates first: 500 ms from the start for a server-reflexive pair, 2 s for a
+    /// relayed one, unless both sides have signalled the end of their candidates). DTLS
+    /// records follow the pair ICE sends on: the best valid pair, then the selected one; a
+    /// handshake in flight goes on across the change (RFC 8835 section 3.4: all the pairs of
+    /// a component are one DTLS association). This is what libwebrtc does: DTLS starts when
+    /// the ICE transport becomes writable (`p2p/dtls/dtls_transport.cc`
+    /// `DtlsTransportInternalImpl::OnWritableState` -> `MaybeStartDtls`), which is when its
+    /// selected connection, the best writable one, nominated or not, has had a check answered
+    /// (`p2p/base/p2p_transport_channel.cc` `UpdateTransportState`,
+    /// `p2p/base/basic_ice_controller.cc` `ShouldSwitchConnection` / `ReadyToSend`; libwebrtc
+    /// `main` at `cf19ca96`, 2026-11-30). No RFC asks a full agent to wait for the nomination
+    /// (RFC 8445 section 12.1.1's wait is for a lite agent, which has no valid pair before
+    /// it).
+    ///
+    /// `false`: data, and the DTLS handshake, wait for the selected pair (the controlling
+    /// agent still sends on the pair it is nominating).
     pub fn with_ice_data_before_nomination(mut self, enabled: bool) -> Self {
         self.0.ice.send_data_before_nomination = enabled;
         self

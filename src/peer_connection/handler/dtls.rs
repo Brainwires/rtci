@@ -898,6 +898,15 @@ impl<'a>
         if let RTCEventInternal::ICESelectedCandidatePairChange = evt.event {
             self.connect_client(now, false)?;
             self.on_new_path(now);
+        } else if let RTCEventInternal::ICEPathBeforeSelection = evt.event {
+            // RFC 8445 section 12.1: data MAY go on a valid pair before a pair is selected,
+            // and RFC 8842 section 6 asks only that the connectivity checks come before the
+            // handshake. The client starts on the first valid pair, as libwebrtc does once
+            // its ICE transport is writable (p2p/dtls/dtls_transport.cc
+            // `DtlsTransportInternalImpl::OnWritableState` -> `MaybeStartDtls`): the flights
+            // follow the path ICE sends on, to the selected pair once there is one. Not a path
+            // change of the association (`on_new_path` counts from the first selection).
+            self.connect_client(now, false)?;
         } else {
             self.ctx.event_outs.push_back(evt);
         }

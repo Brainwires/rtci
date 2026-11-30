@@ -936,6 +936,11 @@ pub(crate) enum RTCEventInternal {
     /// ICE selected candidate pair has changed
     ICESelectedCandidatePairChange,
 
+    /// ICE has a path to send data on before a pair is selected (`Agent::media_path_before_selection`:
+    /// a valid pair, RFC 8445 section 12.1): the DTLS client may start its handshake on it.
+    /// Raised when that path appears, not again until a pair is selected and it goes.
+    ICEPathBeforeSelection,
+
     /// DTLS handshake completed successfully
     ///
     /// Parameters:

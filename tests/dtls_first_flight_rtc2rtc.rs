@@ -17,6 +17,11 @@
 //! `handle_timeout` that brings drains the DTLS endpoint too; a driver that calls
 //! `handle_timeout` after the read, before it drains the selected-pair event, uses that wake up
 //! before the flight exists.
+//!
+//! These peers wait for the selected pair (`with_ice_data_before_nomination(false)`): by default
+//! the handshake starts on the first valid pair, before the selection
+//! (`tests/dtls_start_before_nomination_rtc2rtc.rs`), from the same kind of event and the same
+//! flight hand-over.
 
 use anyhow::{Result, bail};
 use rtci::peer_connection::RTCPeerConnection;
@@ -93,6 +98,7 @@ impl World {
                     .with_setting_engine(
                         SettingEngineBuilder::new()
                             .with_answering_dtls_role(answering_role)
+                            .with_ice_data_before_nomination(false)
                             .build(),
                     )
                     .build(now)?,
