@@ -366,6 +366,8 @@ pub struct AssociationStatus {
 
 /// How many T3-rtx retransmitted TSNs are remembered for SACK loss detection (RFC 9260 6.2).
 const MAX_T3_RETRANSMITTED_KEPT: usize = 512;
+/// Acknowledged TSNs kept for a later report of them as duplicates (`duplicate_bytes`).
+const RECENTLY_ACKNOWLEDGED_KEPT: usize = 4096;
 
 /// Selection is stable even after fragments leave either queue.
 #[derive(Debug, Copy, Clone)]
@@ -557,13 +559,13 @@ pub struct Association {
     /// The TSNs most recently sent again on a retransmission timeout (at most
     /// `MAX_T3_RETRANSMITTED_KEPT`): one the peer then reports as a duplicate shows a lost
     /// SACK (RFC 9260 6.2).
-    t3_retransmitted: VecDeque<u32>,
+    t3_retransmitted: crate::queue::recent_tsns::RecentTsns<(), MAX_T3_RETRANSMITTED_KEPT>,
     /// When the last COOKIE ECHO was sent: the start of the COOKIE ECHO / ERROR exchange a
     /// Cookie Preservative is sized from (RFC 9260 5.2.6).
     cookie_echo_sent_at: Option<Instant>,
     /// The TSN and wire size of DATA chunks acknowledged lately, for the bytes of the
     /// duplicates a SACK reports (RFC 9260 7.2.2). Each counts once.
-    recently_acknowledged: VecDeque<(u32, u32)>,
+    recently_acknowledged: crate::queue::recent_tsns::RecentTsns<u32, RECENTLY_ACKNOWLEDGED_KEPT>,
     /// The first DATA chunk of an association is acknowledged at once (RFC 9260 5.1).
     first_data_received: bool,
     /// Set while a packet is processed whose DATA must be acknowledged at once: it came with
@@ -680,11 +682,22 @@ pub struct Association {
     zero_window_probe_tsn: Option<u32>,
     /// The TSNs the last SACK showed the peer reneged on: they got their one miss indication
     /// there (RFC 9260 6.2.1 D iii), not another from the same SACK's Fast Retransmit count.
-    reneged_in_last_sack: Vec<u32>,
+    reneged_in_last_sack: FxHashSet<u32>,
     /// The work the Gap Ack Blocks of received SACKs cost: a TSN a block's walk visits, a block
     /// a TSN is checked against for a renege, a block put in order. What a peer's SACKs cost
     /// beyond the TSNs they acknowledge.
     pub(crate) gap_block_work: usize,
+    /// Streams by the highest TSN their reassembly queue holds for reordering
+    /// (`zero_window_renege_candidate`) and by the lowest TSN of a fragment there that may be an
+    /// orphan (`discard_orphaned_fragments`), as keys of `index_tsn_keys`; kept up to date by
+    /// `reindex_stream`, so neither looks at every stream or every TSN (perf-1).
+    held_index: std::collections::BTreeSet<(u64, StreamId)>,
+    /// Streams looked at for orphans (`discard_orphaned_fragments`): what tests bound.
+    pub(crate) discard_visits: usize,
+    held_noted: FxHashMap<StreamId, u64>,
+    orphan_index: std::collections::BTreeSet<(u64, StreamId)>,
+    orphan_noted: FxHashMap<StreamId, u64>,
+    index_tsn_keys: crate::queue::reassembly_queue::SerialKeys,
     /// A SHUTDOWN's Cumulative TSN Ack is being taken as a SACK without Gap Ack Blocks.
     acknowledging_by_shutdown: bool,
     /// The a_rwnd of the last SACK sent (of the INIT or INIT ACK before any).
@@ -828,9 +841,9 @@ impl Default for Association {
             random: RandomSource::default(),
             valid_cookie_life: Duration::from_secs(60),
             stale_cookie_restarts: 0,
-            t3_retransmitted: VecDeque::new(),
+            t3_retransmitted: crate::queue::recent_tsns::RecentTsns::new(),
             cookie_echo_sent_at: None,
-            recently_acknowledged: VecDeque::new(),
+            recently_acknowledged: crate::queue::recent_tsns::RecentTsns::new(),
             first_data_received: false,
             sack_packet_immediately: false,
             discard_rest_of_packet: false,
@@ -888,8 +901,14 @@ impl Default for Association {
             fast_retransmit_marked: vec![],
             zero_window_probe_at: None,
             zero_window_probe_tsn: None,
-            reneged_in_last_sack: vec![],
+            reneged_in_last_sack: FxHashSet::default(),
             gap_block_work: 0,
+            held_index: Default::default(),
+            discard_visits: 0,
+            held_noted: FxHashMap::default(),
+            orphan_index: Default::default(),
+            orphan_noted: FxHashMap::default(),
+            index_tsn_keys: Default::default(),
             acknowledging_by_shutdown: false,
             last_advertised_window: 0,
             received_since_sack: 0,
@@ -4115,19 +4134,71 @@ impl Association {
     /// stream's reassembly queue still holds in a message that is not readable whole and not
     /// in partial delivery (`ReassemblyQueue::remove_held`); a chunk the application can read
     /// now, has read part of, or that waits for a stream reset is not held for reordering.
-    fn zero_window_renege_candidate(&self) -> Option<(u32, StreamId, usize)> {
-        self.payload_queue.sorted.iter().rev().find_map(|&tsn| {
-            let c = self.payload_queue.get(tsn)?;
-            if c.user_data.is_empty() {
-                return None;
+    fn zero_window_renege_candidate(&mut self) -> Option<(u32, StreamId, usize)> {
+        // The stream holding the highest such TSN, from `held_index` (each entry checked against
+        // its queue, refreshed when it is out of date), instead of every TSN above the
+        // cumulative TSN in turn, each asked of every message of its stream (perf-1).
+        loop {
+            let &(key, id) = self.held_index.last()?;
+            let fresh = self
+                .streams
+                .get(&id)
+                .and_then(|s| s.reassembly_queue.max_held_tsn());
+            match fresh {
+                Some(tsn) if self.index_key(tsn) == key => {
+                    if !sna32gt(tsn, self.peer_last_tsn) {
+                        return None;
+                    }
+                    let c = self.payload_queue.get(tsn)?;
+                    if c.user_data.is_empty() || c.stream_identifier != id {
+                        return None;
+                    }
+                    return Some((tsn, id, c.user_data.len()));
+                }
+                _ => {
+                    let before = (key, id);
+                    self.note_stream_index(id);
+                    if self.held_index.last() == Some(&before) {
+                        // Not expected: the entry did not move. Leave it out.
+                        self.held_index.remove(&before);
+                        self.held_noted.remove(&id);
+                    }
+                }
             }
-            let s = self.streams.get(&c.stream_identifier)?;
-            s.reassembly_queue.is_held_for_reordering(tsn).then_some((
-                tsn,
-                c.stream_identifier,
-                c.user_data.len(),
-            ))
-        })
+        }
+    }
+
+    /// `tsn` as a key of the association's TSN indexes, near the cumulative TSN.
+    fn index_key(&self, tsn: u32) -> u64 {
+        self.index_tsn_keys.key32(tsn)
+    }
+
+    /// Brings stream `id`'s entries in `held_index` and `orphan_index` up to date.
+    pub(crate) fn note_stream_index(&mut self, id: StreamId) {
+        let cum = self.index_tsn_keys.key32(self.peer_last_tsn);
+        self.index_tsn_keys.note(cum);
+        let (held, orphan) = self.streams.get(&id).map_or((None, None), |s| {
+            (
+                s.reassembly_queue.max_held_tsn(),
+                s.reassembly_queue.orphan_candidate_tsn(),
+            )
+        });
+        let held = held.map(|tsn| self.index_key(tsn));
+        let orphan = orphan.map(|tsn| self.index_key(tsn));
+        if let Some(old) = self.held_noted.remove(&id) {
+            self.held_index.remove(&(old, id));
+        }
+        if let Some(key) = held {
+            self.held_index.insert((key, id));
+            self.held_noted.insert(id, key);
+        }
+        if let Some(old) = self.orphan_noted.remove(&id) {
+            self.orphan_index.remove(&(old, id));
+        }
+        if let Some(key) = orphan {
+            self.orphan_index.insert((key, id));
+            self.orphan_noted.insert(id, key);
+        }
     }
 
     /// Drops the chunk with `tsn`, held for reordering on `stream` (see
@@ -4268,15 +4339,36 @@ impl Association {
     /// (`ReassemblyQueue::discard_orphans`).
     fn discard_orphaned_fragments(&mut self) {
         let cumulative_tsn = self.peer_last_tsn;
-        let ids: Vec<StreamId> = self.streams_with_data.iter().copied().collect();
-        for id in ids {
-            let Some(s) = self.streams.get_mut(&id) else {
+        // Only the streams that hold a candidate at or below the cumulative TSN plus one
+        // (`orphan_index`), not every stream with data (perf-1).
+        let cum = self.index_tsn_keys.key32(cumulative_tsn);
+        self.index_tsn_keys.note(cum);
+        let mut seen = FxHashSet::default();
+        while let Some(&(key, id)) = self.orphan_index.first() {
+            if key > cum + 1 {
+                break;
+            }
+            if !seen.insert(id) {
+                // Not expected: a stream still a candidate after its pass. Leave it out.
+                self.orphan_index.remove(&(key, id));
+                self.orphan_noted.remove(&id);
                 continue;
+            }
+            self.discard_orphans_of(id, cumulative_tsn);
+            self.note_stream_index(id);
+        }
+    }
+
+    fn discard_orphans_of(&mut self, id: StreamId, cumulative_tsn: u32) {
+        self.discard_visits += 1;
+        {
+            let Some(s) = self.streams.get_mut(&id) else {
+                return;
             };
             let bytes_before = s.get_num_bytes_in_reassembly_queue();
             let dropped = s.reassembly_queue.discard_orphans(cumulative_tsn);
             if dropped == 0 {
-                continue;
+                return;
             }
             let readable = s.reassembly_queue.is_readable();
             self.orphans_dropped += dropped;
@@ -4353,8 +4445,7 @@ impl Association {
         // again on a retransmission timeout and that the peer reports as a duplicate had
         // reached the peer before: the SACK that said so was lost (or came after the RTO).
         for tsn in &d.duplicate_tsn {
-            if let Some(i) = self.t3_retransmitted.iter().position(|t| t == tsn) {
-                self.t3_retransmitted.remove(i);
+            if self.t3_retransmitted.take(*tsn).is_some() {
                 self.stats.inc_sack_losses();
             }
         }
@@ -4889,7 +4980,7 @@ impl Association {
             self.timers
                 .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
         }
-        self.reneged_in_last_sack = reneged;
+        self.reneged_in_last_sack = reneged.into_iter().collect();
 
         // Record peer acknowledgments independently of local payload release. Each block in the
         // order received, and of it only the TSNs no block before it covered: walking those
@@ -5067,12 +5158,8 @@ impl Association {
     /// Remembers that the chunk `tsn`, `wire` bytes on the wire, was acknowledged, for a
     /// duplicate report of it later (`duplicate_bytes`).
     fn note_acknowledged(&mut self, tsn: u32, wire: usize) {
-        const KEPT: usize = 4096;
-        if self.recently_acknowledged.len() >= KEPT {
-            self.recently_acknowledged.pop_front();
-        }
         self.recently_acknowledged
-            .push_back((tsn, u32::try_from(wire).unwrap_or(u32::MAX)));
+            .push(tsn, u32::try_from(wire).unwrap_or(u32::MAX));
     }
 
     /// The wire bytes of the chunks a SACK reports as duplicates (RFC 9260 7.2.2), each chunk
@@ -5080,12 +5167,7 @@ impl Association {
     fn duplicate_bytes(&mut self, duplicates: &[u32]) -> u32 {
         let mut bytes = 0u32;
         for tsn in duplicates {
-            if let Some(at) = self
-                .recently_acknowledged
-                .iter()
-                .position(|(acked, _)| acked == tsn)
-                && let Some((_, wire)) = self.recently_acknowledged.remove(at)
-            {
+            if let Some(wire) = self.recently_acknowledged.take(*tsn) {
                 bytes = bytes.saturating_add(wire);
             }
         }
@@ -5445,6 +5527,7 @@ impl Association {
             self.streams_with_data.remove(&id);
         }
         self.reindex_parts(id, readable);
+        self.note_stream_index(id);
     }
 
     /// Brings `part_readable_streams` up to date for stream `id`, and announces a stream
@@ -6121,10 +6204,7 @@ impl Association {
                 if c.reliability.limits_retransmission() {
                     self.stats.inc_partially_reliable_retransmissions();
                 }
-                if self.t3_retransmitted.len() == MAX_T3_RETRANSMITTED_KEPT {
-                    self.t3_retransmitted.pop_front();
-                }
-                self.t3_retransmitted.push_back(chunk.tsn);
+                self.t3_retransmitted.push(chunk.tsn, ());
                 // RFC 9260 6.2.1 B: a retransmitted chunk takes its size from rwnd again.
                 self.rwnd = self
                     .rwnd

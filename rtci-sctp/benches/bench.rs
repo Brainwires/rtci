@@ -12,10 +12,17 @@
 //!   followed by the question the receiver asks after every DATA chunk (which message can start
 //!   delivering in parts), above a partial delivery point of 64 bytes: one run growing, or the
 //!   first fragments of N messages. Linear in N: a walk of the run, or of every message, per
-//!   chunk made it quadratic.
+//!   chunk made it quadratic. `part-candidate-messages/ordered-N` is the first fragments of N
+//!   ordered messages, each looking for the messages it supersedes.
+//! * `SCTP/orphan-looks/N`: N fragments held, N looks for orphans (cumulative TSN jumps).
+//! * `SCTP/renege-largest/N`: the largest TSN held for reordering found and dropped N times.
+//! * `SCTP/sack-duplicate-tsns/N-x300`: a SACK listing 300 Duplicate TSNs.
 
 use criterion::{Criterion, criterion_main};
-use rtci_sctp::fuzzing::{SackGapBlocks, reassembly_part_candidate, reassembly_reverse_fragments};
+use rtci_sctp::fuzzing::{
+    SackGapBlocks, reassembly_orphan_looks, reassembly_part_candidate, reassembly_renege_largest,
+    reassembly_reverse_fragments,
+};
 
 fn benches() {
     let mut c = Criterion::default().configure_from_args();
@@ -34,12 +41,27 @@ fn benches() {
             });
         }
     }
-    for kind in ["unordered", "idata"] {
+    for kind in ["unordered", "idata", "ordered"] {
         for n in [4096u32, 16384] {
             g.bench_function(format!("part-candidate-messages/{kind}-{n}"), |b| {
                 b.iter(|| assert_eq!(n as usize, reassembly_part_candidate(n, kind, true, 64)));
             });
         }
+    }
+    for n in [4096u32, 16384] {
+        g.bench_function(format!("orphan-looks/{n}"), |b| {
+            b.iter(|| assert_eq!(0, reassembly_orphan_looks(n)));
+        });
+        g.bench_function(format!("renege-largest/{n}"), |b| {
+            b.iter(|| assert_eq!(n as usize, reassembly_renege_largest(n)));
+        });
+    }
+    for in_flight in [1000u32, 4000] {
+        let mut sack = SackGapBlocks::with_duplicates(in_flight, 0, 300, std::time::Instant::now())
+            .expect("TSNs in flight");
+        g.bench_function(format!("sack-duplicate-tsns/{in_flight}-x300"), |b| {
+            b.iter(|| sack.handle().expect("a SACK of TSNs sent"));
+        });
     }
     for in_flight in [1000u32, 4000] {
         let mut sack =

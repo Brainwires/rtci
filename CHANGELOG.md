@@ -79,7 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are indexed by the bytes of their run, so the question costs no walk in any of these states
   (`rtci-sctp/src/queue/part_candidate_cost_test.rs`,
   `a_run_growing_above_the_partial_delivery_point_is_not_walked_for_each_chunk`; benches
-  `SCTP/part-candidate-run/*`, `SCTP/part-candidate-messages/*`).
+  `SCTP/part-candidate-run/*`, `SCTP/part-candidate-messages/*`). Three more passes per chunk
+  went the same way: each first fragment of an ordered message passed over every ordered
+  message held, to drop those numbered after it that hold a lower TSN (`drop_superseded`; now an
+  ordered map with the least TSN of every subtree answers "the next such message" in O(log n));
+  each jump of the cumulative TSN by two or more (a gap filled, every other chunk if the peer
+  likes) passed over every fragment of every stream holding data, looking for fragments that lost
+  the start of their message (now indexes of the candidates by TSN, per stream and across
+  streams); and, with the window closed and the zero window renege on, each gap filler asked
+  every message of a stream about each TSN from the top (now the largest TSN held for
+  reordering comes from indexes). A FORWARD TSN and an I-FORWARD-TSN find the incomplete
+  messages they skip by key instead of passing over every message. Tests:
+  `part_candidate_cost_test.rs::looking_for_orphans_walks_nothing_held`,
+  `part_candidate_cost_test.rs::the_largest_tsn_held_is_found_and_taken_without_a_walk`,
+  `reassembly_cost_test.rs::a_cumulative_tsn_jump_looks_at_no_stream_without_a_candidate_orphan`,
+  the ordered case of `many_messages_are_not_walked_per_chunk_at_any_threshold`; benches
+  `SCTP/orphan-looks/*`, `SCTP/renege-largest/*`, `SCTP/part-candidate-messages/ordered-*`.
   Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
@@ -98,6 +113,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   step per TSN covered and per block. Tests:
   `rtci-sctp/src/association/sack_gap_cost_test.rs` (fails on the old code: 300,000 steps against
   a bound of 2,600).
+  Also per SACK: each Duplicate TSN was looked up by a pass over the last 512 TSNs retransmitted
+  on a timeout and the last 4,096 acknowledged (about 4,600 steps for each of up to about 4,000
+  duplicates a 16 KB SACK lists), now a hash lookup (`queue/recent_tsns.rs`, tested against the
+  pass it replaces; bench `SCTP/sack-duplicate-tsns/*`); and the TSNs reneged on in the last
+  SACK, looked up for each TSN below the highest acknowledged, are a set instead of a list.
   Performance: sctp-peer-cost
 - **An ICE restart into the "relay" policy no longer keeps using a host or server-reflexive
   pair** (`conf/ice-38-restart-drops-filtered-pair`; W3C webrtc-pc `RTCIceTransportPolicy`

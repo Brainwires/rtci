@@ -625,6 +625,44 @@ pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usiz
     queue.get_num_bytes()
 }
 
+/// Benchmarks (perf-1): `n` middle fragments of `n` ordered messages held far above the
+/// cumulative TSN, then `n` looks for orphans as a cumulative TSN jump makes (none found).
+/// Returns the fragments dropped (0).
+pub fn reassembly_orphan_looks(n: u32) -> usize {
+    let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
+    for i in 0..n {
+        queue.push(ChunkPayloadData {
+            tsn: 100_000u32.wrapping_add(2 * i),
+            stream_identifier: 0,
+            stream_sequence_number: i as u16,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        });
+    }
+    (0..n).map(|cum| queue.discard_orphans(1000 + cum)).sum()
+}
+
+/// Benchmarks (perf-1): `n` ordered messages of one middle fragment each, then the largest TSN
+/// held for reordering found and dropped `n` times, as the zero window renege does. Returns the
+/// bytes dropped.
+pub fn reassembly_renege_largest(n: u32) -> usize {
+    let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
+    for i in 0..n {
+        queue.push(ChunkPayloadData {
+            tsn: 1000u32.wrapping_add(2 * i),
+            stream_identifier: 0,
+            stream_sequence_number: (i + 1) as u16,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        });
+    }
+    let mut dropped = 0;
+    while let Some(tsn) = queue.max_held_tsn() {
+        dropped += queue.remove_held(tsn).unwrap_or(0);
+    }
+    dropped
+}
+
 /// Benchmarks (perf-1, review item S2): an established association with TSNs in flight and a
 /// SACK whose Gap Ack Blocks each cover every one of them, handled again and again (the same
 /// SACK changes nothing the second time).
@@ -638,6 +676,17 @@ impl SackGapBlocks {
     /// `in_flight` one-byte messages sent at `now`, and a SACK of `blocks` blocks over all of
     /// them.
     pub fn new(in_flight: u32, blocks: usize, now: std::time::Instant) -> Result<Self> {
+        Self::with_duplicates(in_flight, blocks, 0, now)
+    }
+
+    /// As [`new`](Self::new), the SACK also listing `duplicates` Duplicate TSNs (TSNs in
+    /// flight, each looked up among the TSNs remembered as acknowledged or retransmitted).
+    pub fn with_duplicates(
+        in_flight: u32,
+        blocks: usize,
+        duplicates: usize,
+        now: std::time::Instant,
+    ) -> Result<Self> {
         use crate::chunk::chunk_selective_ack::GapAckBlock;
         let (association, first) = crate::Association::bench_with_in_flight(in_flight, now)?;
         let every = GapAckBlock {
@@ -648,7 +697,9 @@ impl SackGapBlocks {
             cumulative_tsn_ack: first.wrapping_sub(1),
             advertised_receiver_window_credit: 1 << 24,
             gap_ack_blocks: vec![every; blocks],
-            duplicate_tsn: vec![],
+            duplicate_tsn: (0..duplicates)
+                .map(|i| first.wrapping_add(i as u32 % in_flight.max(1)))
+                .collect(),
         };
         Ok(SackGapBlocks {
             association,

@@ -407,3 +407,48 @@ fn a_run_growing_above_the_partial_delivery_point_is_not_walked_for_each_chunk()
     }
     Ok(())
 }
+
+/// Each time the cumulative TSN jumps by two or more (a gap filled, which a peer can do with
+/// every other chunk) the receiver looks for fragments that lost the start of their message.
+/// Only the streams that hold such a candidate at or below the cumulative TSN are looked at:
+/// with 1000 streams each holding the first fragment of a message (no candidate), `N` jumps
+/// look at none of them (every stream with data, each time, before: 1000 N).
+#[test]
+fn a_cumulative_tsn_jump_looks_at_no_stream_without_a_candidate_orphan() -> Result<()> {
+    const STREAMS: u32 = 1000;
+    let mut a = receiver(false);
+    let base = a.peer_last_tsn;
+    let chunk = |tsn: u32, stream: u16, whole: bool| ChunkPayloadData {
+        tsn,
+        stream_identifier: stream,
+        unordered: true,
+        beginning_fragment: true,
+        ending_fragment: whole,
+        payload_type: PayloadProtocolIdentifier::Binary,
+        user_data: Bytes::from_static(b"x"),
+        ..Default::default()
+    };
+    for s in 0..STREAMS {
+        a.handle_data(&chunk(base.wrapping_add(1 + s), s as u16, false))?;
+    }
+    let before = a.discard_visits;
+    let mut tsn = base.wrapping_add(1 + STREAMS);
+    for _ in 0..N {
+        // The second first, then the first: the cumulative TSN jumps by two.
+        a.handle_data(&chunk(tsn.wrapping_add(1), 0, true))?;
+        a.handle_data(&chunk(tsn, 0, true))?;
+        tsn = tsn.wrapping_add(2);
+    }
+    assert_eq!(a.peer_last_tsn, tsn.wrapping_sub(1), "every gap filled");
+    let visits = a.discard_visits - before;
+    eprintln!(
+        "{N} jumps with {STREAMS} streams holding data: {visits} streams looked at \
+         (bound {N}; every stream each time is {})",
+        N * STREAMS
+    );
+    assert!(
+        visits <= N as usize,
+        "{visits} streams looked at for {N} jumps"
+    );
+    Ok(())
+}

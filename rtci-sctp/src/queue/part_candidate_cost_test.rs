@@ -105,13 +105,14 @@ fn one_growing_run_is_not_walked_per_chunk_at_any_threshold() {
     }
 }
 
-/// Many unordered messages, each only its first fragment of one byte: none reaches the point,
-/// so the question looks for one among all of them after every chunk. And with the window
-/// closed every one can start: the first is the answer. (Ordered messages are asked about the
-/// one due only; their first fragments cost another pass, not bounded here: the handoff notes.)
+/// Many messages, each only its first fragment of one byte: none reaches the point, so the
+/// question looks for one among all of them after every chunk; with the window closed every
+/// one can start: the first is the answer (ordered: the one due). Each ordered first fragment
+/// also looks for the messages after it that it supersedes (`drop_superseded`): from an index,
+/// not a pass.
 #[test]
 fn many_messages_are_not_walked_per_chunk_at_any_threshold() {
-    for kind in [Kind::Unordered, Kind::Interleaved] {
+    for kind in [Kind::Unordered, Kind::Interleaved, Kind::Ordered] {
         for threshold in [POINT, CLOSED] {
             let mut q = queue(kind);
             let before = fragments_walked();
@@ -127,6 +128,11 @@ fn many_messages_are_not_walked_per_chunk_at_any_threshold() {
                 threshold == CLOSED,
                 q.part_readable(threshold),
                 "{kind:?}, threshold {threshold}"
+            );
+            assert_eq!(
+                N as usize,
+                q.get_num_bytes(),
+                "{kind:?}: nothing superseded"
             );
         }
     }
@@ -168,5 +174,55 @@ fn a_message_in_partial_delivery_takes_its_next_fragments_without_a_walk() {
         );
         let rest = q.read_part(POINT).expect("the rest so far");
         assert_eq!(N as usize, rest.chunks.len(), "{kind:?}");
+    }
+}
+
+/// Fragments that may be orphans are looked for each time the cumulative TSN jumps (a gap
+/// filled, peer-chosen): with many held that are not (they follow a gap whose TSN is still
+/// missing), each look costs nothing held, for unordered and ordered DATA and for I-DATA.
+#[test]
+fn looking_for_orphans_walks_nothing_held() {
+    for kind in [Kind::Unordered, Kind::Ordered, Kind::Interleaved] {
+        let mut q = queue(kind);
+        for i in 0..N {
+            // Middle fragments of messages, far above the cumulative TSN: not yet orphans.
+            q.push(fragment(kind, 100_000 + 2 * i, i, 1, false));
+        }
+        let before = fragments_walked();
+        for cum in 0..N {
+            assert_eq!(0, q.discard_orphans(1000 + cum), "{kind:?}");
+        }
+        bound(
+            &format!("{kind:?}, looking for orphans"),
+            fragments_walked() - before,
+        );
+        // Once the cumulative TSN reaches them, they all go.
+        assert_eq!(N as usize, q.discard_orphans(100_000 + 2 * N), "{kind:?}");
+        assert_eq!(0, q.get_num_bytes(), "{kind:?}");
+    }
+}
+
+/// With the window closed and the renege setting, the receiver drops "the largest TSN held for
+/// reordering" (RFC 9260 6.2) for each gap filler: found and taken out from the indexes, not by
+/// asking every message about each TSN from the top.
+#[test]
+fn the_largest_tsn_held_is_found_and_taken_without_a_walk() {
+    for kind in [Kind::Ordered, Kind::Unordered, Kind::Interleaved] {
+        let mut q = queue(kind);
+        for i in 0..N {
+            q.push(fragment(kind, 1000 + 2 * i, i + 1, 1, false));
+        }
+        let before = fragments_walked();
+        for i in (0..N).rev() {
+            let tsn = 1000 + 2 * i;
+            assert_eq!(Some(tsn), q.max_held_tsn(), "{kind:?}");
+            assert_eq!(Some(1), q.remove_held(tsn), "{kind:?}");
+        }
+        bound(
+            &format!("{kind:?}, renege of the largest"),
+            fragments_walked() - before,
+        );
+        assert_eq!(None, q.max_held_tsn());
+        assert_eq!(0, q.get_num_bytes());
     }
 }
