@@ -741,6 +741,7 @@ impl RtcpSessionBuilder {
             sender_report_requested: None,
             clock_rate_switch: None,
             compound_sent: false,
+            identifier_reports: HashMap::new(),
             reference_times: HashMap::new(),
             dlrr_limits: HashMap::new(),
             wall_clock: self.wall_clock,
@@ -1043,6 +1044,9 @@ pub struct RtcpSessionInterceptor {
     clock_rate_switch: Option<(u32, Vec<u32>)>,
     /// Whether a compound packet has been sent (RFC 5506 4: none reduced-size before).
     compound_sent: bool,
+    /// For each local SSRC with stream identifiers, the regular (full) compound packets
+    /// sent since they were given (`sdes_identifiers_due`).
+    identifier_reports: HashMap<u32, u64>,
     /// The receiver reference times received and not yet answered, by sender SSRC.
     reference_times: HashMap<u32, (u32, Instant)>,
     /// The largest DLRR block each bound stream's `rcvr-rtt=<mode>:<max>` allows, in octets
@@ -2334,18 +2338,35 @@ impl RtcpSessionInterceptor {
 
     // ---- building packets ------------------------------------------------------------
 
-    fn sdes_chunk(&self, ssrc: u32) -> SourceDescriptionChunk {
+    /// The SDES chunk of `ssrc`: its CNAME, and with `identifiers` its stream identifiers
+    /// (MID, RtpStreamId, RepairedRtpStreamId). RFC 3551 section 2: "While CNAME information
+    /// MUST be sent every reporting interval, other items SHOULD only be sent every third
+    /// reporting interval"; RFC 9143 and RFC 8852 define the identifiers as SDES items and set
+    /// no other frequency.
+    fn sdes_chunk(&self, ssrc: u32, identifiers: bool) -> SourceDescriptionChunk {
         let mut items = vec![SourceDescriptionItem {
             sdes_type: SdesType::SdesCname,
             text: self.cname.clone().into(),
         }];
-        if let Some(identifiers) = self.identifiers.get(&ssrc) {
+        if identifiers && let Some(identifiers) = self.identifiers.get(&ssrc) {
             items.extend(identifiers.iter().cloned());
         }
         SourceDescriptionChunk {
             source: ssrc,
             items,
         }
+    }
+
+    /// Whether the regular report about to go carries the stream identifiers of `ssrc`: in
+    /// the first three regular reports after they were given (RFC 9143 section 15: the MID
+    /// item "SHOULD be sent in the first few RTCP packets after joining the session and SHOULD
+    /// be sent regularly thereafter"), then in every third (RFC 3551 section 2: "other items
+    /// SHOULD only be sent every third reporting interval"). The minimal compound packets of
+    /// RFC 4585 carry the CNAME only.
+    fn sdes_identifiers_due(&self, ssrc: u32) -> bool {
+        self.identifier_reports
+            .get(&ssrc)
+            .is_some_and(|&sent| sent < 3 || sent % 3 == 0)
     }
 
     /// The SR of a local SSRC that sent lately, its RR otherwise (RFC 3550 6.4).
@@ -2673,6 +2694,7 @@ impl RtcpSessionInterceptor {
     /// indices of those that reported; `Shape::Minimal` carries the leading report alone.
     fn send_compound(&mut self, now: Instant, first: usize, shape: Shape) -> Vec<usize> {
         let mut budget = self.mtu;
+        let full = shape == Shape::Full;
         // RFC 7160 section 4.1: after a clock rate switch the packet leads with the report of
         // the SSRC now in use, and the SRs of the other clock rates' SSRCs follow it. The SSRC
         // whose timer brought the packet is in it as well.
@@ -2705,9 +2727,9 @@ impl RtcpSessionInterceptor {
         let chunk = self
             .locals
             .iter()
-            .map(|local| self.sdes_chunk(local.ssrc).marshal_size())
+            .map(|local| self.sdes_chunk(local.ssrc, full).marshal_size())
             .max()
-            .unwrap_or_else(|| self.sdes_chunk(0).marshal_size());
+            .unwrap_or_else(|| self.sdes_chunk(0, full).marshal_size());
         let block = 24;
 
         let reporter = self.reporter();
@@ -2847,7 +2869,10 @@ impl RtcpSessionInterceptor {
         packets.push(boxed(SourceDescription {
             chunks: included
                 .iter()
-                .map(|&index| self.sdes_chunk(self.locals[index].ssrc))
+                .map(|&index| {
+                    let ssrc = self.locals[index].ssrc;
+                    self.sdes_chunk(ssrc, full && self.sdes_identifiers_due(ssrc))
+                })
                 .collect(),
         }));
 
@@ -2875,6 +2900,14 @@ impl RtcpSessionInterceptor {
         }
         self.early_at = None;
         self.compound_sent = true;
+        if full {
+            for &index in &included {
+                let ssrc = self.locals[index].ssrc;
+                if let Some(sent) = self.identifier_reports.get_mut(&ssrc) {
+                    *sent += 1;
+                }
+            }
+        }
         self.send(now, packets);
         // RFC 3550 6.1: what a NACK too large for one compound packet asks for more is
         // "segmented into multiple shorter compound packets to be transmitted in separate
@@ -2882,7 +2915,7 @@ impl RtcpSessionInterceptor {
         for nack in rest {
             let report = self.report(first, now, vec![]);
             let sdes = boxed(SourceDescription {
-                chunks: vec![self.sdes_chunk(self.locals[first].ssrc)],
+                chunks: vec![self.sdes_chunk(self.locals[first].ssrc, false)],
             });
             self.send(now, vec![report, sdes, boxed(nack)]);
         }
@@ -3002,7 +3035,7 @@ impl RtcpSessionInterceptor {
                     ..Default::default()
                 }),
             };
-            leaving.push((report, self.sdes_chunk(local.ssrc), local.ssrc));
+            leaving.push((report, self.sdes_chunk(local.ssrc, false), local.ssrc));
         }
         if leaving.is_empty() {
             return;
@@ -3305,9 +3338,17 @@ impl RtcpSessionInterceptor {
                         .chain(departing)
                         .any(|local| local.ssrc == *kept)
                 });
+                let identifiers = &self.identifiers;
+                self.identifier_reports
+                    .retain(|kept, _| identifiers.contains_key(kept));
                 if items.is_empty() {
                     self.identifiers.remove(ssrc);
+                    self.identifier_reports.remove(ssrc);
                 } else {
+                    // New or changed identifiers start their first few reports again.
+                    if self.identifiers.get(ssrc) != Some(&items) {
+                        self.identifier_reports.insert(*ssrc, 0);
+                    }
                     self.identifiers.insert(*ssrc, items);
                 }
             }

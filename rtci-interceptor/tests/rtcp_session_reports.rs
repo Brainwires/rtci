@@ -1280,10 +1280,13 @@ fn identifiers(sent: &Sent) -> Vec<(u32, SdesType, String)> {
 /// RFC 9143 section 15: "The RTCP MID SDES item SHOULD be sent in the first few RTCP packets
 /// after joining the session and SHOULD be sent regularly thereafter"; RFC 8852 sections 3.1
 /// and 3.2: a source stream's RtpStreamId and a redundancy stream's RepairedRtpStreamId are
-/// SDES items too. Each compound packet describes each SSRC with what it was given; all `None`
-/// takes the items back.
+/// SDES items too; RFC 3551 section 2: "While CNAME information MUST be sent every reporting
+/// interval, other items SHOULD only be sent every third reporting interval". Each SSRC's
+/// items go in the first three regular compound packets after they were given, then in every
+/// third (packets 1, 2, 3, 4, 7, 10, ...), with what each SSRC was given; the CNAME goes in
+/// every one. All `None` takes the items back.
 #[test]
-fn every_compound_packet_carries_the_mid_and_rids_of_each_stream() {
+fn stream_identifiers_go_in_the_first_three_reports_then_every_third() {
     let mut chain = chain(builder().with_bandwidth(busy_session()));
     let base = Instant::now();
     chain.bind_local_stream(&video_with_repair(100, 101, 102));
@@ -1301,24 +1304,32 @@ fn every_compound_packet_carries_the_mid_and_rids_of_each_stream() {
         chain.handle_write(rtp(base, ssrc, 1, 3000)).unwrap();
     }
 
-    let sent = run(&mut chain, base + secs(10.0));
+    let sent = run(&mut chain, base + secs(60.0));
     let compound: Vec<&Sent> = sent.iter().filter(|s| s.is_compound()).collect();
-    assert!(compound.len() > 2, "{} compound packets", compound.len());
-    for packet in &compound {
+    assert!(compound.len() >= 7, "{} compound packets", compound.len());
+    let expected = vec![
+        (100, SdesType::SdesRtpStreamId, "hi".to_owned()),
+        (100, SdesType::SdesMid, "v0".to_owned()),
+        (101, SdesType::SdesRepairedRtpStreamId, "hi".to_owned()),
+        (101, SdesType::SdesMid, "v0".to_owned()),
+    ];
+    for (n, packet) in compound.iter().enumerate() {
         let mut items = identifiers(packet);
         items.sort_by_key(|(ssrc, typ, _)| (*ssrc, u8::from(*typ)));
-        assert_eq!(
-            items,
-            vec![
-                (100, SdesType::SdesRtpStreamId, "hi".to_owned()),
-                (100, SdesType::SdesMid, "v0".to_owned()),
-                (101, SdesType::SdesRepairedRtpStreamId, "hi".to_owned()),
-                (101, SdesType::SdesMid, "v0".to_owned()),
-            ]
-        );
+        if n < 3 || n % 3 == 0 {
+            assert_eq!(
+                items, expected,
+                "compound packet {n} carries the identifiers"
+            );
+        } else {
+            assert!(
+                items.is_empty(),
+                "compound packet {n} carries the CNAME only: {items:?}"
+            );
+        }
     }
 
-    let later = base + secs(10.0);
+    let later = base + secs(60.0);
     for ssrc in [100, 101] {
         control(
             &mut chain,
