@@ -98,6 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which is retried with the new nonce. A 401 to the cached credential authenticates anew; the
   cache is never used across server addresses or credentials. `rtci-turn`:
   `Client::cached_credential`, `Client::use_cached_credential`, `CachedCredential`.
+- `RTCRtpSender::write_rtp` drops an audio packet while the sender's track is ended, disabled or
+  muted (W3C webrtc-pc 5.2, `RTCRtpSender.track`: the sender "MUST NOT send (audio)"). It
+  returns `Ok` and nothing goes out, as for an inactive encoding; video packets still go out
+  (the black frames the clause asks for are the encoder's). truth-5.
 
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
@@ -557,6 +561,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ECN: a session with more than one RTCP CNAME follows RFC 6679 section 7.2.1's full initiation
+  procedure: a stream marks every packet only after three reporting intervals of probing, a
+  complete interval without a change of membership, and ECN reports from every participant
+  confirming the probes. Before, after the fallback for a second CNAME, two confirmed probes
+  from anyone made it mark every packet again. ECN reports are attributed to their sender's
+  CNAME, and each reporter's RFC 6679 counters are compared with its own. truth-5.
+- RTCP: each local media sender has its own TMMBR bounding set (RFC 5104 sections 3.5.4 and
+  4.2.2.2). With two sending streams, a TMMBR from one receiver for the second stream replaced
+  its limit on the first, and a TMMBN mixed both streams' tuples. truth-5.
+
+- RTCP: a TMMBN goes from the SSRC the TMMBR named (RFC 8108 section 5.4.1: a notification
+  "MUST be sent from the SSRC used for that RTP data"). An endpoint sending several streams
+  answered every TMMBR from the first SSRC it bound; now each local SSRC the compound packet's
+  TMMBRs named sends one, and each limited SSRC when the owner of a tuple leaves or times out.
+  The engine's own TMMBRs keep the SSRC the first one went from while it exists, so a limit set
+  while receive-only is lifted by the SSRC that set it after the endpoint starts sending (the
+  same section: "the same SSRC needs to be used to remove the limitation"). truth-5.
+
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
   (and `--excl-br-start`) with no stop, and grcov excludes from a start marker to the end of
@@ -700,6 +722,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nears its lifetime) and `RFC8839-5.6-2` (`ice2` is used only when the peer lists it) are
   `untested` until their mutations run. `RFC7714-7.2-1` is `violated`: bandwidth probing pads
   probe clusters with padding-only RTX packets under the default AEAD_AES_256_GCM profile.
+- Audit (truth-5): the `n/a` rows of the media group that the first sweep judged from their note
+  alone were checked against the code. Ten had a reason that is false today and now carry their
+  true verdict: `RFC8108-5.4.1-2` is `violated` (the TMMBN goes from the first local SSRC, not
+  from the one the TMMBR named), `RFC8108-5.4.1-4` and `RFC6679-7.2.1-11` are `partial` (the
+  engine's own TMMBR source SSRC can change between setting and lifting a limit; after the ECN
+  fallback for a second CNAME the full group procedure is missing), `RFC8285-7-13`,
+  `RFC6904-4.1-3`, `RFC6904-5-2`, `RFC8108-5.4.2-3` and `RFC4588-4-5` are `untested`,
+  `RFC7160-4.2-1` is `setting` (RTCP goes off with `b=RS:0` and `b=RR:0`) and `RFC7587-8-1` is
+  `tested`. The notes of 23 rows that stay `n/a` now give their true reason. Then the seven
+  `untested`, `violated` and `partial` rows were given tests (each with a mutation branch
+  `mut/truth-5-*`) and are `tested`; the RFC 8108 and RFC 6679 defects are fixed (see Fixed).
+  `RFC5104-4.2.1.2-8` and `-4.2.2.2-3` were `tested` for one sending stream only (one bounding
+  set for every local SSRC); fixed and `tested` again. The W3C group's n/a rows (71) were
+  checked the same way: `WEBRTC-5.2-6` (audio sent for a disabled track) and `WEBRTC-5.2-35`
+  (`replace_track` after close) were wrongly `n/a` and are now `tested`; 13 more notes give
+  their true reason.
 
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows

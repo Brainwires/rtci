@@ -1043,6 +1043,25 @@ impl RTCRtpSender<'_> {
         if sender.track_removed() {
             return Err(Error::ErrRTPSenderTrackRemoved);
         }
+        // W3C webrtc-pc 5.2 (`RTCRtpSender.track`): "If track is ended, or if the track's
+        // output is disabled, i.e. the track is disabled and/or muted, the RTCRtpSender ...
+        // MUST NOT send (audio)". The application's audio packets are dropped like an inactive
+        // encoding's; the engine's own (DTMF events) are not track content. Video goes on: the
+        // black frames the clause asks for are the application's encoder's to make.
+        if from_application
+            && sender.kind() == RtpCodecKind::Audio
+            && sender.attached_track().is_some_and(|track| {
+                !track.enabled()
+                    || track.muted()
+                    || track.ready_state() == crate::media_stream::MediaStreamTrackState::Ended
+            })
+        {
+            trace!(
+                "rtp_sender {:?} drops RTP ssrc {}: its audio track is ended, disabled or muted",
+                self.id, packet.header.ssrc
+            );
+            return Ok(());
+        }
         // An SSRC a collision replaced (RFC 3550 section 8.2) goes out as its replacement.
         packet.header.ssrc = sender.current_ssrc(packet.header.ssrc);
 
