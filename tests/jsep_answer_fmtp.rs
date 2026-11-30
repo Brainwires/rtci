@@ -253,6 +253,34 @@ fn sprop_parameter_sets_is_never_written() -> TestResult {
     Ok(())
 }
 
+/// RFC 6184 section 8.2.2: "If the offer includes in-band-parameter-sets equal to 1, the
+/// answerer MUST NOT include sprop-parameter-sets or sprop-level-parameter-sets in the answer".
+/// The application registered level parameter sets: an answer to an offer without the
+/// parameter states them, one to an offer with it does not.
+#[test]
+fn an_offer_asking_for_in_band_parameter_sets_is_answered_without_any() -> TestResult {
+    let level_sets = "sprop-level-parameter-sets=42e016:Z0LgFg==";
+    let registered = format!("packetization-mode=1;profile-level-id=42e01f;{level_sets}");
+    let answered = |offered: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut pc = h264_peer(&registered)?;
+        let sdp = answer(&mut pc, offer_with_h264(offered))?;
+        Ok(fmtp(&sdp, "100"))
+    };
+    let plain = answered("packetization-mode=1;profile-level-id=42e01f")?;
+    assert!(plain.contains(&level_sets.to_owned()), "{plain:?}");
+    let in_band =
+        answered("packetization-mode=1;profile-level-id=42e01f;in-band-parameter-sets=1")?;
+    assert!(
+        in_band.iter().all(|p| !p.starts_with("sprop-")),
+        "{in_band:?}"
+    );
+    assert!(
+        in_band.contains(&"profile-level-id=42e01f".to_owned()),
+        "{in_band:?}"
+    );
+    Ok(())
+}
+
 fn offer_with_h264(fmtp: &str) -> String {
     let fmtp = if fmtp.is_empty() {
         String::new()

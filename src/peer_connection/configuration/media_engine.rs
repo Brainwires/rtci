@@ -113,8 +113,36 @@ pub(crate) fn is_same_codec(first: &RTCRtpCodec, second: &RTCRtpCodec) -> bool {
 
 /// The fmtp line of an H.264 answer: this endpoint's parameters (`local`), with the offer's
 /// profile and the level RFC 6184 section 8.2.2 allows: this endpoint's own when both sides
-/// say `level-asymmetry-allowed=1`, else the lower of the two.
+/// say `level-asymmetry-allowed=1`, else the lower of the two. An offer with
+/// `in-band-parameter-sets=1` is answered without out-of-band parameter sets (section 8.2.2:
+/// "the answerer MUST NOT include sprop-parameter-sets or sprop-level-parameter-sets in the
+/// answer"; `sprop-parameter-sets` is never written anyway, [`h264_generated_fmtp`]).
 fn h264_answer_fmtp(local: &str, offered: &str) -> String {
+    let in_band = offered.split(';').any(|p| {
+        p.trim().split_once('=').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("in-band-parameter-sets") && v.trim() == "1"
+        })
+    });
+    let answer = h264_answer_level(local, offered);
+    if !in_band {
+        return answer;
+    }
+    answer
+        .split(';')
+        .map(str::trim)
+        .filter(|p| {
+            !p.split_once('=').is_some_and(|(k, _)| {
+                let k = k.trim();
+                k.eq_ignore_ascii_case("sprop-parameter-sets")
+                    || k.eq_ignore_ascii_case("sprop-level-parameter-sets")
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// [`h264_answer_fmtp`]'s level: `local` with the offer's profile and the answered level.
+fn h264_answer_level(local: &str, offered: &str) -> String {
     let parameter = |line: &str, key: &str| -> Option<String> {
         line.split(';').find_map(|p| {
             let (k, v) = p.trim().split_once('=')?;
