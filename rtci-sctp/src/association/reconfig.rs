@@ -1770,7 +1770,9 @@ impl Association {
         // A new map, not `clear` (which costs the capacity a peer once filled).
         self.skipped_on_absent_streams = FxHashMap::default();
         let threshold_before = self.partial_delivery_threshold();
-        let ids: Vec<StreamId> = self.numbering_dirty.drain().collect();
+        // MUTATION: every stream visited.
+        self.numbering_dirty.clear();
+        let ids: Vec<StreamId> = self.streams.keys().copied().collect();
         for id in &ids {
             work(1);
             if let Some(s) = self.streams.get_mut(id) {
