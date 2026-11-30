@@ -292,8 +292,11 @@ a=rtpmap:{format}
 
 /// RFC 9429 section 5.3.1: under must-bundle, an offered section that "is not the first 'm='
 /// section and is not in the first section's BUNDLE group" is rejected in the answer; the
-/// group's sections are accepted. Under balanced the section outside the group gets a
-/// transport of its own.
+/// group's sections are accepted. Under balanced, a section that "is not the first 'm='
+/// section for this media type or in the same bundle group as the first 'm=' section for this
+/// media type" is rejected too: the second video and the second audio, both outside the
+/// group their type's first section is in. Max-compat rejects neither: each gets a transport
+/// of its own.
 #[test]
 fn must_bundle_rejects_a_section_outside_the_first_sections_group() -> TestResult {
     let section = |media: &str, mid: &str, format: &str| {
@@ -307,14 +310,17 @@ a=rtpmap:{format}
         )
     };
     let offer = crlf(&format!(
-        "{SESSION}a=group:BUNDLE 0 1\n{}{}{}",
+        "{SESSION}a=group:BUNDLE 0 1\n{}{}{}{}",
         section("audio", "0", "111 opus/48000/2"),
         section("video", "1", "96 VP8/90000"),
         section("video", "2", "97 VP9/90000"),
+        section("audio", "3", "111 opus/48000/2"),
     ));
     for (policy, accepted) in [
-        (Some(RTCBundlePolicy::MustBundle), [true, true, false]),
-        (Some(RTCBundlePolicy::Balanced), [true, true, true]),
+        (Some(RTCBundlePolicy::MustBundle), [true, true, false, false]),
+        (Some(RTCBundlePolicy::Balanced), [true, true, false, false]),
+        (None, [true, true, false, false]),
+        (Some(RTCBundlePolicy::MaxCompat), [true, true, true, true]),
     ] {
         let mut pc = peer_with(policy, false)?;
         pc.set_remote_description(Instant::now(), RTCSessionDescription::offer(offer.clone())?)?;

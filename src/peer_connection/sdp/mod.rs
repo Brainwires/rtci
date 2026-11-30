@@ -2968,6 +2968,10 @@ impl RTCPeerConnection {
         // The media types (`audio`, `video`, `application`) of the sections so far that carry
         // their own transport parameters, for the bundle policy.
         let mut with_transport: Vec<String> = vec![];
+        // An answer to an offer with a BUNDLE group: the first accepted section of each media
+        // type and the offered group it is in, for the `balanced` policy (RFC 9429 section
+        // 5.3.1).
+        let mut first_of_type: Vec<(String, Option<usize>)> = vec![];
         // Whether a section was made bundle-only (an initial offer).
         let mut any_bundle_only = false;
 
@@ -3176,6 +3180,23 @@ impl RTCPeerConnection {
                         _ => with_transport.contains(&media_type),
                     };
                 let group = params.bundle.group_of(&m.mid);
+                // RFC 9429 section 5.3.1: the answer MUST reject a section when "The bundle
+                // policy is 'balanced', and this is not the first 'm=' section for this media
+                // type or in the same bundle group as the first 'm=' section for this media
+                // type". (An offer with no group is the `BundleMode::Answer(_)` arm below, by
+                // section 4.1.1's "reject all but the first 'm=' section of each type".)
+                let balanced_unbundled = matches!(&params.bundle, BundleMode::Answer(offered) if !offered.is_empty())
+                    && matches!(
+                        params.bundle_policy,
+                        RTCBundlePolicy::Balanced | RTCBundlePolicy::Unspecified
+                    )
+                    && match first_of_type.iter().find(|(t, _)| *t == media_type) {
+                        Some((_, first_group)) => first_group.is_none() || *first_group != group,
+                        None => {
+                            first_of_type.push((media_type.clone(), group));
+                            false
+                        }
+                    };
                 let join = |bundled: &mut Vec<Vec<String>>, index: usize| {
                     if bundled.len() <= index {
                         bundled.resize(index + 1, vec![]);
@@ -3203,6 +3224,13 @@ impl RTCPeerConnection {
                             join(&mut bundled, index);
                         }
                     }
+                    BundleMode::Answer(_) if balanced_unbundled => {
+                        if let Some(desc) = d.media_descriptions.last_mut()
+                            && reject_written_section(desc)
+                        {
+                            candidates_added = false;
+                        }
+                    }
                     BundleMode::Answer(_) if group.is_some() => {
                         join(&mut bundled, group.unwrap_or_default());
                     }
@@ -3210,7 +3238,8 @@ impl RTCPeerConnection {
                         if !offered.is_empty()
                             && params.bundle_policy != RTCBundlePolicy::MustBundle =>
                     {
-                        // Outside the offered group: it has a transport of its own (RFC 9143
+                        // Outside the offered group, under `max-compat`, or the first section
+                        // of its type under `balanced`: it has a transport of its own (RFC 9143
                         // section 7.3.2; `RTCPeerConnection::apply_transport_layout`).
                         with_transport.push(media_type);
                     }
