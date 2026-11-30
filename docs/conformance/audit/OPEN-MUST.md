@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 629; rows that
   apply: 5131.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5098 of 5131 (99.4 %).
-- Tested as the default (`tested`): 5058 of 5131 (98.6 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 33: 21 untested, 11 partial, 1 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5099 of 5131 (99.4 %).
+- Tested as the default (`tested`): 5059 of 5131 (98.6 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 32: 21 untested, 10 partial, 1 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 21 | 0 |
-| C | partly implemented | 11 | 0 |
+| C | partly implemented | 10 | 0 |
 | D | not implemented | 1 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 73 | 26 |
+| all | | 72 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 33 rows, 27 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 32 rows, 26 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-3 | 21 | 11 | 1 | 0 | 0 | 33 | 27 | 6 | 0 |
+| truth-3 | 21 | 10 | 1 | 0 | 0 | 32 | 26 | 6 | 0 |
 
 ## Rows
 
@@ -93,7 +93,6 @@ Sorted by class, then owner, size and ID.
 | WEBRTC-5.6-5 | `w3c-webrtc-pc.md` | Gathering finished: an icecandidate event with an empty candidate ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
-| RFC3264-5.1-13 | `rfc3264.md` | A ptime attribute is greater than zero | partial | C | `set_audio_packet_time` accepts 0 and writes ptime:0; refuse 0 (truth-3) | S | truth-3 |
 | RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | partial | C | Write side keeps only what a direction uses (tested); receive side to check (truth-3) | S | truth-3 |
 | RFC9429-5.2.3.2-1 | `rfc9429.md` | VoiceActivityDetection true: CN codecs offered for each audio codec ... | partial | C | No CN added at other non-DTX codecs' clock rates (truth-3) | S | truth-3 |
 | WEBRTC-4.4.1.4-3 | `w3c-webrtc-pc.md` | Local description: never gather from administratively prohibited ... | partial | C | Fetch bad ports not applied to STUN/TURN server addresses (truth-3) | S | truth-3 |
@@ -120,7 +119,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-64 rows: 14 of class B, 28 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+65 rows: 14 of class B, 29 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -138,6 +137,7 @@ Sorted by class, then owner, size and ID.
 | RFC9429-5.5-2 | `rfc9429.md` | setLocal(pranswer or answer) only in have-remote-offer or ... | B | tested |
 | RFC9429-5.5-3 | `rfc9429.md` | Wrong type for the state: stop with an error | B | tested |
 | RFC9605-X-4 | `rfc9605.md` | Per-packet SFrame: an application can encrypt each RTP payload and ... | B | tested |
+| RFC3264-5.1-13 | `rfc3264.md` | A ptime attribute is greater than zero | C | tested |
 | RFC4585-3.5.4-2 | `rfc4585.md` | avg_rtcp_size is updated for every RTCP packet sent or received, ... | C | tested |
 | RFC6544-9.2-1 | `rfc6544.md` | Close the selected pair's connection after an ICE restart | C | tested |
 | RFC6679-7.1-1 | `rfc6679.md` | An SDP-using ECN implementation implements the attribute (6.1), nack ... | C | tested |

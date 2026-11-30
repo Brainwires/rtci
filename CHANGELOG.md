@@ -528,6 +528,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`a=ptime:0` is no longer written** (`conf/truth-3-rtp-sdp-jsep`). RFC 3264 section 5.1: a
+  ptime "MUST be greater than zero"; `MediaEngine::set_audio_packet_time` with 0 wrote one. A
+  packet time of zero now states nothing, for `a=ptime` and `a=maxptime`. Row RFC3264-5.1-13.
+
 - **An mDNS name lost after a session's candidates are closed is not trickled**
   (`conf/truth-3-rtp-sdp-jsep`). RFC 8838 section 13 forbids conveying candidates after
   end-of-candidates or after a pair is nominated, but on an mDNS name conflict (RFC 6762
