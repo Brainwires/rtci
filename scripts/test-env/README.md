@@ -20,6 +20,8 @@ one log per stage, the NAT matrix, the interop matrix and Playwright's JSON repo
 | `RTC_TESTENV_LOCK` | a lock file to hold while running (on a shared build host, e.g. `~/.fork-cargo.lock`) |
 | `RTC_TESTENV_IMAGE` | an already-built image instead of building `Dockerfile` |
 | `RTC_TESTENV_COPY` | `1` copies the checkout into an image instead of bind-mounting it (automatic when `DOCKER_HOST` is `tcp://`, such as CI's docker pool) |
+| `RTC_TESTENV_UNIT_SHARD` | `k/n` (n at least 2): the unit stage runs only its k-th of n parts (see [CI](#ci)); unset, the whole stage |
+| `RTC_INTEROP_SHARD` | comma-separated parts of the interop matrix to run: `chromium`, `firefox`, `webkit` (each with its `-mdns` project), `peers` (every non-browser peer); default all four |
 
 ## What is inside
 
@@ -64,7 +66,8 @@ variables the tests read.
 
 ## The stages
 
-- **unit**: `cargo test --workspace`, everything that needs no environment.
+- **unit**: `cargo test --workspace`, everything that needs no environment, and the layer
+  crate `peers/layers` (rtci-dtls against dimpl, rtci-ice against rice-proto).
 - **env**: the tests in `tests/testenv_*.rs`, which are `#[ignore]`d with their reason outside
   the environment and run here with `--ignored`. `tests/testenv/mod.rs` drives sans-I/O peers
   over sockets created inside the namespaces (`setns(2)`), gathering host, server-reflexive (STUN)
@@ -149,10 +152,35 @@ variables the tests read.
 
 ## CI
 
-`.github/workflows/test-env.yml` runs it on push, pull request and dispatch: on our self-hosted
-Linux docker pool first (the job's own rootless Docker daemon, so the checkout is copied in),
-GitHub's `ubuntu-latest` when the pool is busy. Self-hosted runners take only a push, a dispatch
-or a pull request from a branch of this repository; a fork's pull request runs on `ubuntu-latest`.
+`.github/workflows/test-env.yml` runs it on push, pull request and dispatch, on GitHub's
+`ubuntu-latest` (the topology mounts sysfs inside network namespaces of a nested container, which
+a rootless Docker daemon cannot allow). The stages run as parallel jobs of one workflow run, each
+job pulling the image and running `run.sh` with its own stage, so each has the whole environment
+(topology, coturn, fixtures) to itself:
+
+| Job | Runs | Expected time |
+|---|---|---|
+| `unit (1/4)` | `RTC_TESTENV_UNIT_SHARD=1/4`: builds what `cargo test --workspace` builds (`--no-run`), then the library and binary unit tests (`--lib --bins`), the doc tests and the layer crate | 12-15 min |
+| `unit (2/4)` to `unit (4/4)` | the same build, then a third each of the integration test targets that build listed (`--workspace --test <name> ...`): the three that take minutes (`circuit_breaker_reordering_rtc2rtc`, `capacity_cap_video_rtc2rtc`, `capacity_instrument`, `UNIT_HEAVY` in `entry.sh`) one to a job, the rest round robin in name order | 9-12 min |
+| `env` | the `env` stage | 7-9 min |
+| `interop (chromium)`, `(firefox)`, `(webkit)` | `RTC_INTEROP_SHARD=<browser>`: the interop peer's build, then that browser's WAN and `-mdns` projects; its own gate over that browser | 7-9 min |
+| `interop (peers)` | `RTC_INTEROP_SHARD=peers`: the interop peer, aiortc, pion and str0m built, then their projects | 7-10 min |
+| `interop gate` | downloads every interop part's `interop-results.json` (the latest attempt of each), merges them (`interop/merge.mjs`), and runs `matrix.mjs` and `gate.mjs` over the whole matrix, every browser and peer required: the same "interop gate: N pass, ... 0 failing" line as the single-job stage, in its log and job summary | under 1 min |
+
+Every part builds the full test set, so its tests run with the features and target set of
+`cargo test --workspace`; a test target behind `required-features` runs where it ran before (only
+targets the build produced are named). Each job's `report.md` is its job summary and its logs are
+the artifact `test-env-<job part>-<attempt>` (`test-env-unit-2-1`, `test-env-interop-webkit-1`,
+...); `interop gate` uploads the merged matrix as `test-env-gate-<attempt>`. A wall clock for the
+whole run is about the slowest job (15 min) plus the queue for nine GitHub-hosted runners at once.
+
+A dispatch's `stages` input (default `unit env interop`) picks the jobs: `stages: "interop"` runs
+the four interop parts and the gate. A word other than `unit`, `env` or `interop` fails the run
+(an input that names no known stage starts the `env` job so that its check can fail). A push or a
+pull request cancels the earlier run on its ref; a dispatch cancels only an earlier dispatch of
+the same `stages` on its ref, so one ref can run `stages: "unit"` and `stages: "interop"` side by
+side. A pull request from a fork runs every stage in one job (`test_env_fork`, two hours at most).
+
 The image is cached in GHCR by the hash of `Dockerfile`, `interop/package.json` and
 `interop/package-lock.json`. Only the workflow's `image` job, on a push to `master`, publishes it;
 the jobs that run the environment have a read-only package token and build the image locally
@@ -160,3 +188,8 @@ when the registry lacks it. The base image is pinned by digest, `rustup-init`, G
 SHA-256, and aiortc by commit and SHA-256 (`peers/aiortc`). After changing
 `interop/package.json`, refresh the lockfile with `npm install --package-lock-only` in
 `interop/`.
+
+`scripts/dev/video-gate.sh` is the rtci-video gate for a branch: `cargo test -p rtci-video
+--all-features` with the system libraries (libvpx, libdav1d) and Cisco's OpenH264 binary that the
+cargo workflow's job "rtci-video, every feature" installs, so an `agent-test` dispatch on
+`ubuntu-latest` runs every feature's tests (`command="scripts/dev/video-gate.sh"`).

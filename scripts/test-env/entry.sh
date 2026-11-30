@@ -82,12 +82,79 @@ summarise() {
   awk '/^test result:/ { p+=$4; f+=$6; i+=$8 } END { printf "%d passed, %d failed, %d ignored\n", p, f, i }' "$1"
 }
 
+# RTC_TESTENV_UNIT_SHARD=k/n (n >= 2) runs one part of the unit stage, for CI's parallel jobs
+# (test-env.yml): every shard builds what `cargo test --workspace` builds (--no-run), so each
+# part runs with the same features and target set as the whole. Shard 1 runs the library and
+# binary unit tests, the doc tests and the layer tests; shards 2..n share the integration test
+# targets that build listed. The targets in UNIT_HEAVY (minutes each) go one to a shard first,
+# then the rest round robin in name order. Unset: the whole stage in one `cargo test`.
+UNIT_HEAVY="circuit_breaker_reordering_rtc2rtc capacity_cap_video_rtc2rtc capacity_instrument"
+
+unit_shard_targets() {
+  local k=$1 n=$2 json=$3
+  # Integration test targets (kind "test") of the default `cargo test --workspace` set; a name
+  # two packages share is one entry (`--workspace --test <name>` runs both).
+  local all
+  all=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and (.target.kind | index("test"))) | .target.name' "$json" | sort -u)
+  local heavy=() rest=() t h
+  for t in $all; do
+    h=0
+    for x in $UNIT_HEAVY; do [ "$t" = "$x" ] && h=1; done
+    if [ $h = 1 ]; then heavy+=("$t"); else rest+=("$t"); fi
+  done
+  local i=0 parts=$((n - 1))
+  for t in "${heavy[@]}" "${rest[@]}"; do
+    [ $((i % parts + 2)) -eq "$k" ] && echo "$t"
+    i=$((i + 1))
+  done
+}
+
 stage_unit() {
-  log "stage unit: cargo test --workspace (every test the environment does not need)"
-  cargo test --workspace --no-fail-fast > "$A/unit.log" 2>&1
-  local rc=$?
-  echo "## unit: $(summarise "$A/unit.log") (exit $rc)" >> "$REPORT"
+  local shard=${RTC_TESTENV_UNIT_SHARD:-}
+  local k='' n='' label=unit
+  if [ -n "$shard" ]; then
+    if [[ ! "$shard" =~ ^([0-9]+)/([0-9]+)$ ]] || [ "${BASH_REMATCH[2]}" -lt 2 ] \
+      || [ "${BASH_REMATCH[1]}" -lt 1 ] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+      echo "## unit: bad RTC_TESTENV_UNIT_SHARD '$shard' (expected k/n, 1 <= k <= n, n >= 2)" >> "$REPORT"
+      return 1
+    fi
+    k=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]} label="unit (shard $k/$n)"
+  fi
+  local rc
+  if [ -z "$k" ]; then
+    log "stage unit: cargo test --workspace (every test the environment does not need)"
+    cargo test --workspace --no-fail-fast > "$A/unit.log" 2>&1
+    rc=$?
+  else
+    log "stage unit, shard $k/$n: cargo test --workspace --no-run, then this shard's part"
+    cargo test --workspace --no-run --message-format=json-render-diagnostics \
+      > /tmp/unit-build.json 2> "$A/unit-build.log"
+    rc=$?
+    if [ $rc -ne 0 ]; then
+      tail -50 "$A/unit-build.log" > "$A/unit.log"
+      echo "## $label: the build failed (exit $rc; unit-build.log)" >> "$REPORT"
+      return $rc
+    fi
+    if [ "$k" -eq 1 ]; then
+      cargo test --workspace --no-fail-fast --lib --bins > "$A/unit.log" 2>&1
+      rc=$?
+      cargo test --workspace --no-fail-fast --doc >> "$A/unit.log" 2>&1 || rc=$?
+    else
+      local targets=() t
+      for t in $(unit_shard_targets "$k" "$n" /tmp/unit-build.json); do targets+=(--test "$t"); done
+      echo "shard $k/$n: $(( ${#targets[@]} / 2 )) integration test targets" | tee -a "$A/run.log"
+      if [ ${#targets[@]} -eq 0 ]; then
+        echo "## $label: no integration test target falls to this shard" >> "$REPORT"
+        return 0
+      fi
+      cargo test --workspace --no-fail-fast "${targets[@]}" > "$A/unit.log" 2>&1
+      rc=$?
+    fi
+  fi
+  echo "## $label: $(summarise "$A/unit.log") (exit $rc)" >> "$REPORT"
   grep -E '^test .* (FAILED|ignored, )' "$A/unit.log" | sed 's/^/    /' >> "$REPORT"
+  # Shards 2..n leave the layer tests to shard 1.
+  if [ -n "$k" ] && [ "$k" -ne 1 ]; then return $rc; fi
   # The layer interop tests (scripts/test-env/peers/layers): rtci-dtls against dimpl, rtci-ice
   # against librice's rice-proto, in a crate outside the workspace.
   cargo test --locked --manifest-path "$HERE/peers/layers/Cargo.toml" --target-dir "${CARGO_TARGET_DIR:-/target}/peers" \

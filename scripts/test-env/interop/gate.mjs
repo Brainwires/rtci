@@ -3,16 +3,17 @@
 //
 //   node gate.mjs /artifacts/interop-summary.json
 //
-// RTC_INTEROP_BROWSERS (default "chromium,firefox,webkit") and RTC_INTEROP_PEERS (default
-// none; interop/run.sh names every peer under scripts/test-env/peers/) name the projects that
-// must each have run at least one test. A cell fails the gate when it failed, timed out, is missing (the
+// RTC_INTEROP_BROWSERS (default "chromium,firefox,webkit" when unset; set and empty, none: a
+// peers-only shard) and RTC_INTEROP_PEERS (default none; interop/run.sh names every peer under
+// scripts/test-env/peers/ its parts ran) name the projects that must each have run at least
+// one test. A cell fails the gate when it failed, timed out, is missing (the
 // browser ran the spec file but not that test), or was skipped without a "na-browser:" /
 // "na-env:" reason and citation (na.mjs).
 import { readFileSync } from "node:fs";
 
 const summary = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const browsers = [
-  ...(process.env.RTC_INTEROP_BROWSERS || "chromium,firefox,webkit").split(","),
+  ...(process.env.RTC_INTEROP_BROWSERS ?? "chromium,firefox,webkit").split(","),
   ...(process.env.RTC_INTEROP_PEERS || "").split(","),
 ].filter(Boolean);
 const problems = [];
