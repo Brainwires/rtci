@@ -5670,6 +5670,9 @@ impl Association {
         // delay" (RFC 7053 5.1). The last chunk of this pass is such a chunk when nothing
         // follows it until its SACK comes back (`last_chunk_wants_immediate_sack`).
         if self.last_chunk_wants_immediate_sack()
+            && self.state() == AssociationState::ShutdownPending
+            && self.pending_queue.is_empty()
+            && self.held_write_count == 0
             && let Some(last) = chunks.last_mut()
         {
             last.immediate_sack = true;
