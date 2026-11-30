@@ -588,6 +588,19 @@ impl PeerDriver {
         &self.runtime
     }
 
+    /// The connection's `targetLatency` (webrtc-extensions section 16), which the driver, as
+    /// what sets up the network link, reads: "lowest" asks it to optimise latency, with "a
+    /// technique like network slicing" (ETSI TS 128 530) where one is available. None is: the
+    /// socket interfaces the driver uses on Linux, macOS, Windows and the BSDs expose no
+    /// network slice or latency class to a process (on Android a slice is requested through
+    /// `ConnectivityManager`, outside any socket). The driver's sockets are therefore the same
+    /// under both values; DSCP marking (RFC 8837) is the engine's per flow either way.
+    pub fn target_latency(
+        &self,
+    ) -> rtci::peer_connection::configuration::RTCConfigurationTargetLatency {
+        self.pc.get_configuration().target_latency()
+    }
+
     /// The peer connection.
     pub fn pc(&self) -> &RTCPeerConnection {
         &self.pc

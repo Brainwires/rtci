@@ -250,6 +250,21 @@ pub(crate) fn erase_ice_server_credentials(servers: &mut [RTCIceServer]) {
     }
 }
 
+/// webrtc-extensions section 16, `RTCConfigurationTargetLatency`: the latency class the
+/// application targets. The User Agent "is expected to set up the network link" for it: with
+/// "lowest" to optimise the connection latency (a SHOULD to use techniques like network slicing
+/// where available), with "none" without trying to (perhaps for power instead). The engine
+/// opens no link; the value is read by what does, such as `rtci-stream-driver`'s `PeerDriver`.
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RTCConfigurationTargetLatency {
+    /// "lowest" (the default): set up the link to optimise latency.
+    #[default]
+    Lowest,
+    /// "none": set up the link without trying to optimise latency.
+    None,
+}
+
 /// A Configuration defines how peer-to-peer communication via PeerConnection
 /// is established or re-established.
 /// Configurations may be set up once and reused across multiple connections.
@@ -309,6 +324,9 @@ pub struct RTCConfiguration {
     /// webrtc-extensions 13.2 `alwaysNegotiateDataChannels`, default false; it cannot change
     /// after construction.
     pub(crate) always_negotiate_data_channels: bool,
+
+    /// webrtc-extensions 16 `targetLatency`, default "lowest".
+    pub(crate) target_latency: RTCConfigurationTargetLatency,
 }
 
 impl RTCConfiguration {
@@ -351,6 +369,11 @@ impl RTCConfiguration {
     /// webrtc-extensions 13.2 `alwaysNegotiateDataChannels`.
     pub fn always_negotiate_data_channels(&self) -> bool {
         self.always_negotiate_data_channels
+    }
+
+    /// webrtc-extensions 16 `targetLatency` (default "lowest").
+    pub fn target_latency(&self) -> RTCConfigurationTargetLatency {
+        self.target_latency
     }
 
     /// Returns the peer identity.
@@ -808,6 +831,12 @@ impl RTCConfigurationBuilder {
         self
     }
 
+    /// Sets `targetLatency` (webrtc-extensions 16; default "lowest").
+    pub fn with_target_latency(mut self, target_latency: RTCConfigurationTargetLatency) -> Self {
+        self.0.target_latency = target_latency;
+        self
+    }
+
     /// Builds the RTCConfiguration.
     ///
     /// Creates an immutable configuration that can be used to create a peer connection.
@@ -975,5 +1004,36 @@ mod test {
         assert_eq!(json["rtcpMuxPolicy"], "require");
         assert!(config.certificates.is_empty());
         assert_eq!(config.ice_candidate_pool_size, 0);
+    }
+
+    /// webrtc-extensions section 16: `partial dictionary RTCConfiguration {
+    /// RTCConfigurationTargetLatency targetLatency = "lowest"; }`, with the enum values
+    /// "lowest" and "none". The member defaults to "lowest" (built and deserialised without
+    /// it), serialises by its W3C name and values, and keeps what the builder sets.
+    #[test]
+    fn webrtc_ext_16_1_target_latency_defaults_to_lowest_and_takes_none() {
+        let built = RTCConfigurationBuilder::new().build();
+        assert_eq!(
+            built.target_latency(),
+            RTCConfigurationTargetLatency::Lowest
+        );
+        let json = serde_json::to_value(&built).expect("json");
+        assert_eq!(json["targetLatency"], "lowest");
+        let parsed: RTCConfiguration = serde_json::from_str("{}").expect("empty dictionary");
+        assert_eq!(
+            parsed.target_latency(),
+            RTCConfigurationTargetLatency::Lowest
+        );
+        let none = RTCConfigurationBuilder::new()
+            .with_target_latency(RTCConfigurationTargetLatency::None)
+            .build();
+        assert_eq!(none.target_latency(), RTCConfigurationTargetLatency::None);
+        assert_eq!(
+            serde_json::to_value(&none).expect("json")["targetLatency"],
+            "none"
+        );
+        let parsed: RTCConfiguration =
+            serde_json::from_str(r#"{"targetLatency":"none"}"#).expect("none");
+        assert_eq!(parsed.target_latency(), RTCConfigurationTargetLatency::None);
     }
 }
