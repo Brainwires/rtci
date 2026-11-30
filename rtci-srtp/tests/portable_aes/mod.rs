@@ -58,7 +58,7 @@ fn scrub_below() {
 }
 
 /// Every portable schedule of `key` this module models, whole, with a name: RustCrypto's
-/// fixsliced object bytes, and on Linux the providers' (`provider_schedules`). For the
+/// fixsliced object bytes, and on Linux the providers' (`with_provider_schedules`). For the
 /// self-test's key-specificity check. Only on x86-64 without AES-NI.
 #[cfg(target_arch = "x86_64")]
 pub fn portable_schedules(key: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
@@ -81,7 +81,9 @@ pub fn portable_schedules(key: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
         },
     )];
     #[cfg(target_os = "linux")]
-    out.extend(provider_schedules(key));
+    with_provider_schedules(key, &mut |family, schedule| {
+        out.push((family, schedule.to_vec()))
+    });
     out
 }
 
@@ -211,8 +213,8 @@ fn push_windows(
 }
 
 /// The schedules ring and AWS-LC hold an AES key in on this CPU without AES-NI, each as the
-/// bytes of its round keys in order (16 bytes each), with a name: what `provider_schedule`
-/// cuts into needles and the self-test checks for key-specificity.
+/// bytes of its round keys in order (16 bytes each), handed to `each` with a name: what
+/// `provider_schedule` cuts into needles and the self-test checks for key-specificity.
 ///
 /// * AWS-LC's `AES_set_encrypt_key` (`crypto/fipsmodule/aes/aes.c`: hardware, else vpaes, else
 ///   no-hardware). With SSSE3 that is vpaes, the same assembly as ring's (`vpaes_set_encrypt_key`,
@@ -227,59 +229,74 @@ fn push_windows(
 ///   live AES-GCM key objects without it (`key_schedule_erasure.rs`, run 46389270411). ring has
 ///   no AES-192.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn provider_schedules(key: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+pub fn with_provider_schedules(key: &[u8], each: &mut dyn FnMut(&'static str, &[u8])) {
     let (bits, rounds): (u32, usize) = match key.len() {
         16 => (128, 10),
         24 => (192, 12),
         32 => (256, 14),
         n => panic!("no vpaes / no-hardware model for an AES key of {n} bytes"),
     };
-    let mut out = Vec::new();
-    // SAFETY: `AES_KEY` is plain data; all zeros is a valid value.
-    let mut schedule: aws_lc_sys::AES_KEY = unsafe { std::mem::zeroed() };
-    // SAFETY: `key` holds `bits / 8` bytes and `schedule` is a valid `AES_KEY` to write.
-    let made = unsafe { aws_lc_sys::AES_set_encrypt_key(key.as_ptr(), bits, &mut schedule) };
-    assert_eq!(made, 0, "AES_set_encrypt_key for a {bits}-bit key");
-    // SAFETY: `schedule` is initialised (zeroed, then written by AWS-LC); read as bytes only.
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            (&mut schedule as *mut aws_lc_sys::AES_KEY).cast::<u8>(),
-            std::mem::size_of::<aws_lc_sys::AES_KEY>(),
-        )
-    };
-    out.push((
-        "ring / AWS-LC: vpaes or no-hardware, as AWS-LC builds it here",
-        bytes[..16 * (rounds + 1)].to_vec(),
-    ));
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned byte of `schedule`.
-        unsafe { std::ptr::write_volatile(b, 0) };
+    let len = 16 * (rounds + 1);
+    // The schedules are held only in these stack arrays, wiped before returning: a heap buffer
+    // freed with them inside is what the whole-process search would then find (run
+    // 46393871737: a `Vec` of FIPS-197 round keys here, freed unwiped, was found as the master
+    // and session keys' round keys in the heap).
+    {
+        // SAFETY: `AES_KEY` is plain data; all zeros is a valid value.
+        let mut schedule: aws_lc_sys::AES_KEY = unsafe { std::mem::zeroed() };
+        // SAFETY: `key` holds `bits / 8` bytes and `schedule` is a valid `AES_KEY` to write.
+        let made = unsafe { aws_lc_sys::AES_set_encrypt_key(key.as_ptr(), bits, &mut schedule) };
+        assert_eq!(made, 0, "AES_set_encrypt_key for a {bits}-bit key");
+        // SAFETY: `schedule` is initialised (zeroed, then written by AWS-LC); read as bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut schedule as *mut aws_lc_sys::AES_KEY).cast::<u8>(),
+                std::mem::size_of::<aws_lc_sys::AES_KEY>(),
+            )
+        };
+        each(
+            "ring / AWS-LC: vpaes or no-hardware, as AWS-LC builds it here",
+            &bytes[..len],
+        );
+        wipe_bytes(bytes);
     }
     if key.len() != 24 {
-        let mut fips = fips_round_keys(key);
-        let mut compact = Vec::with_capacity(fips.len());
-        for round_key in fips.as_chunks::<16>().0 {
-            compact.extend_from_slice(&ring_compact_block(round_key));
+        let mut fips = [0u8; 240];
+        fips_round_keys(key, &mut fips[..len]);
+        let mut compact = [0u8; 240];
+        for (out, round_key) in compact[..len]
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(fips[..len].as_chunks::<16>().0)
+        {
+            *out = ring_compact_block(round_key);
         }
-        out.push(("ring no-hardware, compact", compact));
-        fips.iter_mut().for_each(|b| *b = 0);
+        each("ring no-hardware, compact", &compact[..len]);
+        wipe_bytes(&mut fips);
+        wipe_bytes(&mut compact);
     }
-    out
 }
 
-/// ring's and AWS-LC's portable schedules of `key` (`provider_schedules`), each cut into the
-/// windows that determine the key (`span_of`) as needles.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+
+/// ring's and AWS-LC's portable schedules of `key` (`with_provider_schedules`), each cut into
+/// the windows that determine the key (`span_of`) as needles.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn provider_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
-    for (family, mut schedule) in provider_schedules(key) {
-        let pushed = push_windows(push, family, &schedule, 16, span_of(key));
-        schedule.iter_mut().for_each(|b| *b = 0);
+    with_provider_schedules(key, &mut |family, schedule| {
+        let pushed = push_windows(push, family, schedule, 16, span_of(key));
         assert!(
             pushed > 0,
             "the {family} schedule of a {}-bit key yielded no needle",
             key.len() * 8
         );
-    }
+    });
 }
 
 /// ring 0.17.14 `aes_nohw_compact_block` on a 64-bit little-endian target.
@@ -303,8 +320,9 @@ fn ring_compact_block(input: &[u8; 16]) -> [u8; 16] {
     out
 }
 
-/// The FIPS-197 round keys of `key` (section 5.2), in order, 16 bytes each.
-fn fips_round_keys(key: &[u8]) -> Vec<u8> {
+/// The FIPS-197 round keys of `key` (section 5.2), in order, 16 bytes each, written into
+/// `out` (16 * (Nr + 1) bytes). Stack only: no heap buffer ever holds them.
+fn fips_round_keys(key: &[u8], out: &mut [u8]) {
     fn gmul(mut a: u8, mut b: u8) -> u8 {
         let mut p = 0;
         while b != 0 {
@@ -337,10 +355,12 @@ fn fips_round_keys(key: &[u8]) -> Vec<u8> {
     }
     let nk = key.len() / 4;
     let rounds = nk + 6;
-    let mut words: Vec<[u8; 4]> = key.as_chunks::<4>().0.to_vec();
+    assert_eq!(out.len(), 16 * (rounds + 1), "room for the round keys");
+    out[..key.len()].copy_from_slice(key);
     let mut rcon = 1u8;
     for i in nk..4 * (rounds + 1) {
-        let mut t = words[i - 1];
+        let mut t = [0u8; 4];
+        t.copy_from_slice(&out[4 * (i - 1)..4 * i]);
         if i % nk == 0 {
             t.rotate_left(1);
             t = t.map(sbox);
@@ -349,8 +369,9 @@ fn fips_round_keys(key: &[u8]) -> Vec<u8> {
         } else if nk > 6 && i % nk == 4 {
             t = t.map(sbox);
         }
-        let previous = words[i - nk];
-        words.push(std::array::from_fn(|j| previous[j] ^ t[j]));
+        for j in 0..4 {
+            out[4 * i + j] = out[4 * (i - nk) + j] ^ t[j];
+        }
+        wipe_bytes(&mut t);
     }
-    words.concat()
 }
