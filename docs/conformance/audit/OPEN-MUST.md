@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 639; rows that
   apply: 5121.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5118 of 5121 (99.9 %).
-- Tested as the default (`tested`): 5078 of 5121 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 3: 0 untested, 3 partial, 0 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5121 of 5121 (100.0 %).
+- Tested as the default (`tested`): 5081 of 5121 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 0 | 0 |
-| C | partly implemented | 3 | 0 |
+| C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 43 | 26 |
+| all | | 40 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 3 rows, 2 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,8 +36,6 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| cc (truth-5) | 0 | 2 | 0 | 0 | 0 | 2 | 2 | 0 | 0 |
-| ecn (truth-5) | 0 | 1 | 0 | 0 | 0 | 1 | 0 | 1 | 0 |
 
 ## Rows
 
@@ -73,9 +71,6 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| RFC5104-4.2.1.2-8 | `rfc5104.md` | Media sender computes the bounding set with an algorithm at least as ... | partial | C | One bounding set per local media sender, with a test and mutation | S | cc (truth-5) |
-| RFC5104-4.2.2.2-3 | `rfc5104.md` | TMMBN carries the bounding set current at transmission time | partial | C | As 4.2.1.2-8: the TMMBN of each media sender carries its own set | S | cc (truth-5) |
-| RFC6679-7.2.1-11 | `rfc6679.md` | Group membership is stable after three reporting intervals with ECT ... | partial | C | The full group procedure after the fallback: success only when membership has been stable for an interval after three reporting intervals and every CNAME seen confirmed the probes | M | ecn (truth-5) |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -91,7 +86,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-62 rows: 19 of class B, 21 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+65 rows: 19 of class B, 24 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -115,10 +110,13 @@ Sorted by class, then owner, size and ID.
 | RFC9429-5.5-3 | `rfc9429.md` | Wrong type for the state: stop with an error | B | tested |
 | RFC9605-X-4 | `rfc9605.md` | Per-packet SFrame: an application can encrypt each RTP payload and ... | B | tested |
 | RFC4585-3.5.4-2 | `rfc4585.md` | avg_rtcp_size is updated for every RTCP packet sent or received, ... | C | tested |
+| RFC5104-4.2.1.2-8 | `rfc5104.md` | Media sender computes the bounding set with an algorithm at least as ... | C | tested |
+| RFC5104-4.2.2.2-3 | `rfc5104.md` | TMMBN carries the bounding set current at transmission time | C | tested |
 | RFC6544-9.2-1 | `rfc6544.md` | Close the selected pair's connection after an ICE restart | C | tested |
 | RFC6679-7.1-1 | `rfc6679.md` | An SDP-using ECN implementation implements the attribute (6.1), nack ... | C | tested |
 | RFC6679-7.1-3 | `rfc6679.md` | a=rtcp-xr:ecn-sum is also used | C | tested |
 | RFC6679-7.1-4 | `rfc6679.md` | nack ecn is used when the initiation or congestion control needs ... | C | tested |
+| RFC6679-7.2.1-11 | `rfc6679.md` | Group membership is stable after three reporting intervals with ECT ... | C | tested |
 | RFC7675-1-1 | `rfc7675.md` | Consent to send applies to a single 5-tuple: it is kept, renewed and ... | C | tested |
 | RFC7742-6.2-10 | `rfc7742.md` | Parameter sets are signalled in-band; sprop-parameter-sets MUST NOT ... | C | tested |
 | RFC7742-6.2-6 | `rfc7742.md` | profile-level-id is included in the SDP generated | C | tested |

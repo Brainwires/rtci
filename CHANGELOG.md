@@ -520,6 +520,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ECN: a session with more than one RTCP CNAME follows RFC 6679 section 7.2.1's full initiation
+  procedure: a stream marks every packet only after three reporting intervals of probing, a
+  complete interval without a change of membership, and ECN reports from every participant
+  confirming the probes. Before, after the fallback for a second CNAME, two confirmed probes
+  from anyone made it mark every packet again. ECN reports are attributed to their sender's
+  CNAME, and each reporter's RFC 6679 counters are compared with its own. truth-5.
+- RTCP: each local media sender has its own TMMBR bounding set (RFC 5104 sections 3.5.4 and
+  4.2.2.2). With two sending streams, a TMMBR from one receiver for the second stream replaced
+  its limit on the first, and a TMMBN mixed both streams' tuples. truth-5.
+
 - RTCP: a TMMBN goes from the SSRC the TMMBR named (RFC 8108 section 5.4.1: a notification
   "MUST be sent from the SSRC used for that RTP data"). An endpoint sending several streams
   answered every TMMBR from the first SSRC it bound; now each local SSRC the compound packet's
@@ -663,9 +673,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RFC6904-4.1-3`, `RFC6904-5-2`, `RFC8108-5.4.2-3` and `RFC4588-4-5` are `untested`,
   `RFC7160-4.2-1` is `setting` (RTCP goes off with `b=RS:0` and `b=RR:0`) and `RFC7587-8-1` is
   `tested`. The notes of 23 rows that stay `n/a` now give their true reason. Then the seven
-  `untested`, `violated` and `partial` rows other than `RFC6679-7.2.1-11` were given tests (each
-  with a mutation branch `mut/truth-5-*`) and are `tested`; the two RFC 8108 defects are fixed
-  (see Fixed). `RFC6679-7.2.1-11` stays `partial` (class C).
+  `untested`, `violated` and `partial` rows were given tests (each with a mutation branch
+  `mut/truth-5-*`) and are `tested`; the RFC 8108 and RFC 6679 defects are fixed (see Fixed).
+  `RFC5104-4.2.1.2-8` and `-4.2.2.2-3` were `tested` for one sending stream only (one bounding
+  set for every local SSRC); fixed and `tested` again.
 
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
