@@ -976,3 +976,52 @@ fn turn_servers_set_by_set_configuration_are_allocated_on_from_the_next_gatherin
     );
     Ok(())
 }
+
+/// RFC 8489 section 9.2.3.2: "The client SHOULD cache the username, password, realm, and nonce
+/// for subsequent communications with the server." A later allocation of the connection to the
+/// same server with the same credentials (here the one a new DTLS association needs, from a
+/// new base, RFC 8842 section 5.1) starts with the realm and nonce the first allocation was
+/// granted with: one signed Allocate, one round trip, instead of the 401 exchange's two.
+#[test]
+fn a_later_allocation_to_the_same_server_reuses_the_realm_and_nonce() -> Result<()> {
+    let mut h = Harness::new(&format!("turn:{SERVER}"))?;
+    h.server.relay_per_base = true;
+    h.add_host(HOST)?;
+    h.run(h.now + Duration::from_secs(5))?;
+    let allocates_from = |h: &Harness, base: &str| {
+        h.server
+            .requests
+            .iter()
+            .zip(&h.server.sources)
+            .filter(|((_, m), from)| {
+                m.typ.method == METHOD_ALLOCATE && m.typ.class == CLASS_REQUEST && **from == a(base)
+            })
+            .map(|((_, m), _)| m.clone())
+            .collect::<Vec<Message>>()
+    };
+    let first = allocates_from(&h, HOST);
+    assert_eq!(first.len(), 2, "the first allocation: the 401 exchange");
+    assert!(!first[0].contains(ATTR_MESSAGE_INTEGRITY));
+
+    h.pc.renew_dtls_association();
+    let offer = h.pc.create_offer(None)?;
+    h.pc.set_local_description(h.now, offer)?;
+    h.run(h.now + Duration::from_secs(1))?;
+    let new_host = "10.0.0.1:4001";
+    h.add_host(new_host)?;
+    h.run(h.now + Duration::from_secs(5))?;
+    let later = allocates_from(&h, new_host);
+    assert_eq!(later.len(), 1, "one round trip: {later:?}");
+    assert!(later[0].contains(ATTR_MESSAGE_INTEGRITY), "signed at once");
+    let nonce = Nonce::get_from_as(&later[0], ATTR_NONCE)?;
+    assert_eq!(nonce.to_string(), "nonce", "the cached nonce");
+    let relayed = h.relayed();
+    assert_eq!(relayed.len(), 2, "{relayed:?}");
+    assert!(
+        relayed[1]
+            .0
+            .contains("192.0.2.20 50001 typ relay raddr 10.0.0.1 rport 4001"),
+        "{relayed:?}"
+    );
+    Ok(())
+}

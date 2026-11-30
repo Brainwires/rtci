@@ -72,6 +72,19 @@ impl Credential {
         self.session.is_some()
     }
 
+    /// Whether this credential was made from `login`: the same user name, password and
+    /// accepted password algorithms.
+    pub(crate) fn is_for(&self, login: &Login) -> bool {
+        self.login.username == login.username
+            && self.login.password == login.password
+            && self.login.password_algorithms == login.password_algorithms
+    }
+
+    /// Whether `other` was made from the same login as this credential.
+    pub(crate) fn has_login_of(&self, other: &Credential) -> bool {
+        self.is_for(&other.login)
+    }
+
     /// The nonce requests carry.
     #[cfg(test)]
     pub(crate) fn nonce(&self) -> Option<&str> {
