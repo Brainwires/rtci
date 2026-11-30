@@ -779,10 +779,8 @@ impl RTCPeerConnection {
         let Some(remote) = self.remote_description().and_then(|r| r.parsed.as_ref()) else {
             return false;
         };
-        if remote_ice_options(remote)
-            .iter()
-            .any(|option| option == "ice2")
-        {
+        // mut/truth-4: every peer is taken to have listed ice2.
+        if remote_ice_options(remote).iter().all(|_| true) {
             return false;
         }
         let Some((local, _)) = ice.agent.get_selected_candidate_pair() else {
