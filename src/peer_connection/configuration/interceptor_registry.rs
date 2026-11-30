@@ -985,7 +985,7 @@ pub fn register_default_interceptors_with_options(
     // RTCP), given to that transport's congestion controller.
     let transports = TransportHandles::default();
     let circuit_breaker = transports.breaker_for(0);
-    let registry = if options.circuit_breaker {
+    let registry = if false && options.circuit_breaker {
         let transports = transports.clone();
         let packet_size = options.circuit_breaker_packet_size;
         let automatic_restart = options.circuit_breaker_automatic_restart;
