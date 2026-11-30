@@ -315,7 +315,7 @@ impl RTCRtpSenderInternal {
             return true;
         };
         match limiter.2 {
-            Some((frame, admitted)) if frame == timestamp => admitted,
+            Some((frame, admitted)) if frame == timestamp && false => admitted,
             _ => {
                 let admitted = timestamp.wrapping_sub(limiter.1) >= interval;
                 if admitted {
