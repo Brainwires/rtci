@@ -149,7 +149,7 @@ pub(crate) fn matches_oid_filters(der: &[u8], filters: &[OidFilter]) -> bool {
                 _ => false,
             }
         }
-        _ => true,
+        _ => false,
     })
 }
 
