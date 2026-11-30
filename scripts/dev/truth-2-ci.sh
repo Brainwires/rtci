@@ -4,7 +4,8 @@
 # running the test the audit row names. Prints run-at-commits.sh's VERDICT lines, then the
 # failing test names of each commit.
 #
-#   scripts/dev/truth-2-ci.sh <group>      groups: dtls, sctp, df, d23 (the RFC8446-D.2-3 pairs alone), all
+#   scripts/dev/truth-2-ci.sh <group>      groups: dtls, sctp, df, d23 (the RFC8446-D.2-3 pairs alone), ecdsa (RFC8446-C.3-1:
+#   the ecdsa-rfc6979 feature's checks, then its mutation pair), all
 set -uo pipefail
 group=${1:-all}
 root=$(git rev-parse --show-toplevel) || exit 2
@@ -36,12 +37,28 @@ pairs_d23=(
   "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-2"
   "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-endpoint"
 )
+pairs_ecdsa=(
+  "rtci|deterministic_ecdsa_signs_the_certificate_key_by_rfc_6979|rfc6979-hedged"
+)
+if [ "$group" = ecdsa ]; then
+  # The feature's own checks first, as cargo.yml's ecdsa_rfc6979 job runs them.
+  step() { echo "STEP $*"; if ( cd "$root" && "$@" ) >"$root/target/ecdsa-step.log" 2>&1; then echo "  pass"; else echo "  FAIL"; grep -E '^test .* FAILED|panicked at|^error' "$root/target/ecdsa-step.log" | head -n 5; fi; }
+  mkdir -p "$root/target"
+  step cargo test -p rtci-crypto --features ecdsa-rfc6979 --lib rfc6979
+  step cargo test -p rtci-crypto --no-default-features --features crypto-aws-lc-rs,ecdsa-rfc6979 --lib rfc6979
+  step cargo test -p rtci-crypto --lib rfc6979
+  step cargo check -p rtci --lib
+  step sh -c '! cargo tree -p rtci -e normal,build -i p256 2>/dev/null | grep -q p256'
+  step cargo test -p rtci --test dtls_deterministic_ecdsa_rtc2rtc
+  step cargo test -p rtci --test behaviour_profiles
+fi
 case $group in
+  ecdsa) pairs=("${pairs_ecdsa[@]}") ;;
   d23) pairs=("${pairs_d23[@]}") ;;
   dtls) pairs=("${pairs_dtls[@]}") ;;
   sctp) pairs=("${pairs_sctp[@]}") ;;
   df) pairs=("${pairs_df[@]}") ;;
-  all) pairs=("${pairs_dtls[@]}" "${pairs_sctp[@]}" "${pairs_df[@]}") ;;
+  all) pairs=("${pairs_dtls[@]}" "${pairs_sctp[@]}" "${pairs_df[@]}" "${pairs_ecdsa[@]}") ;;
   *) echo "unknown group $group" >&2; exit 2 ;;
 esac
 

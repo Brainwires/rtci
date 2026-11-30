@@ -511,6 +511,8 @@ pub struct SettingEngine {
     pub(crate) answering_dtls_role: RTCDtlsRole,
     pub(crate) disable_certificate_fingerprint_verification: bool,
     pub(crate) allow_insecure_verification_algorithm: bool,
+    /// [`SettingEngineBuilder::with_deterministic_ecdsa`].
+    pub(crate) deterministic_ecdsa: bool,
     pub(crate) disable_media_engine_copy: bool,
     pub(crate) disable_media_engine_multiple_codecs: bool,
     /// [`SettingEngineBuilder::with_own_payload_types_in_answers`].
@@ -769,6 +771,7 @@ impl SettingEngine {
             answering_dtls_role: Default::default(),
             disable_certificate_fingerprint_verification: Default::default(),
             allow_insecure_verification_algorithm: Default::default(),
+            deterministic_ecdsa: false,
             disable_media_engine_copy: Default::default(),
             disable_media_engine_multiple_codecs: Default::default(),
             srtp_protection_profiles: Default::default(),
@@ -1647,6 +1650,32 @@ impl SettingEngineBuilder {
     /// * `is_allowed` - `true` to allow insecure algorithms, `false` to disallow
     pub fn with_allow_insecure_verification_algorithm(mut self, is_allowed: bool) -> Self {
         self.0.allow_insecure_verification_algorithm = is_allowed;
+        self
+    }
+
+    /// Signs the DTLS handshake (CertificateVerify, and ServerKeyExchange in DTLS 1.2) with an
+    /// ECDSA certificate key by RFC 6979 "deterministic ECDSA": the nonce is derived from the
+    /// private key and the message, with no randomness. RFC 8446 appendix C.3: "It is
+    /// RECOMMENDED that implementations implement "deterministic ECDSA" as specified in
+    /// [RFC6979]."
+    ///
+    /// Off by default, and in the `Rfc`, `Chrome` and `Performance` profiles; on in
+    /// `StrictRfc`. Off, the crypto provider signs with its hedged nonce (ring and AWS-LC mix
+    /// the private key and the digest with fresh randomness), as BoringSSL does in Chrome
+    /// (`crypto/fipsmodule/ecdsa/ecdsa.cc.inc`), and as draft-ietf-tls-rfc8446bis-14 warns
+    /// about the RFC form: "Note that purely deterministic ECC signatures such as
+    /// deterministic ECDSA and EdDSA may be vulnerable to certain side-channel and fault
+    /// injection attacks in easily accessible IoT devices."
+    ///
+    /// The RFC 6979 signer is built only with the `ecdsa-rfc6979` cargo feature of `rtci`
+    /// (RustCrypto's `p256` / `p384`). With the setting on and the feature off, building the
+    /// peer connection fails with an error that names the feature, rather than signing
+    /// another way. It applies to P-256 and P-384 certificate keys that export their PKCS#8
+    /// form (every key the engine generates or imports); an Ed25519 key signs
+    /// deterministically anyway and an RSA key is left as it is; a non-exportable ECDSA key
+    /// (one held in a hardware module) is refused with an error.
+    pub fn with_deterministic_ecdsa(mut self, deterministic: bool) -> Self {
+        self.0.deterministic_ecdsa = deterministic;
         self
     }
 

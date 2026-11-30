@@ -431,6 +431,25 @@ impl DtlsTransport {
         })
     }
 
+    /// RFC 8446 appendix C.3: the certificates' ECDSA keys sign by RFC 6979
+    /// (`SettingEngineBuilder::with_deterministic_ecdsa`). Each key keeps its public key and
+    /// its PKCS#8 form; one with no ECDSA scheme is left as it is.
+    pub(crate) fn sign_ecdsa_deterministically(&mut self) -> Result<()> {
+        for certificate in &mut self.certificates {
+            let private_key = &mut certificate.dtls_certificate.private_key;
+            match crypto::rfc6979::deterministic_ecdsa(private_key.signing_key.clone()) {
+                Ok(Some(key)) => private_key.signing_key = key,
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(Error::Crypto(format!(
+                        "SettingEngineBuilder::with_deterministic_ecdsa(true): {error}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The session group, when the current association takes part in it.
     pub(crate) fn session_group(&self) -> Option<&Arc<resumption::DtlsSessionGroup>> {
         self.resumption.as_ref().filter(|_| self.resumption_member)
@@ -1252,6 +1271,63 @@ mod tests {
                 .expect("profiles")
                 .contains(&SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32)
         );
+    }
+
+    /// RFC 8446 appendix C.3 (deterministic ECDSA, RFC 6979), the `StrictRfc` form of
+    /// `SettingEngineBuilder::with_deterministic_ecdsa`: the transport's generated P-256 key
+    /// signs a handshake message the same way each time once the setting is applied, with
+    /// the signature RFC 6979 gives for its scalar, which the provider verifies; the key's
+    /// public key (and so the certificate's fingerprint) is unchanged. By default the
+    /// provider's hedged nonce makes each signature differ.
+    #[test]
+    fn deterministic_ecdsa_signs_the_certificate_key_by_rfc_6979() {
+        use crypto::SignatureScheme;
+        use p256::ecdsa::signature::Signer;
+        use p256::pkcs8::DecodePrivateKey;
+        let scheme = SignatureScheme::EcdsaP256Sha256;
+        let message = b"TLS 1.3, server CertificateVerify";
+        let sign = |transport: &DtlsTransport| {
+            transport.certificates[0]
+                .dtls_certificate
+                .private_key
+                .signing_key
+                .sign(scheme, message)
+                .expect("a signature")
+        };
+        let mut transport = transport(vec![]);
+        assert_ne!(sign(&transport), sign(&transport), "the default is hedged");
+        let public = transport.certificates[0]
+            .dtls_certificate
+            .private_key
+            .signing_key
+            .public_key()
+            .bytes
+            .to_vec();
+        transport
+            .sign_ecdsa_deterministically()
+            .expect("an exportable P-256 key");
+        let key = transport.certificates[0]
+            .dtls_certificate
+            .private_key
+            .signing_key
+            .clone();
+        assert_eq!(key.public_key().bytes, public.as_slice());
+        let first = sign(&transport);
+        assert_eq!(first, sign(&transport));
+        let reference = p256::ecdsa::SigningKey::from_pkcs8_der(
+            key.to_pkcs8_der()
+                .expect("export")
+                .expect("an exportable key")
+                .as_ref(),
+        )
+        .expect("a P-256 PKCS#8 key");
+        let expected: p256::ecdsa::DerSignature = reference.sign(message);
+        assert_eq!(first, expected.as_bytes());
+        crypto::default_provider()
+            .expect("provider")
+            .crypto()
+            .verify_signature(scheme, key.public_key(), message, &first)
+            .expect("the provider verifies it");
     }
 
     fn transport(dtls_cipher_suites: Vec<CipherSuiteId>) -> DtlsTransport {

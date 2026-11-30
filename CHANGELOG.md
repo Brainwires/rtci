@@ -72,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- The `StrictRfc` behaviour profile signs the DTLS handshake with an ECDSA certificate key by
+  RFC 6979 deterministic ECDSA (RFC 8446 appendix C.3), and needs the new `ecdsa-rfc6979`
+  cargo feature for it: without the feature a `StrictRfc` peer connection with an ECDSA
+  certificate is refused with an error that names the feature. Every other profile, and the
+  default, keeps the crypto provider's hedged nonce.
 - rtci-dtls, DTLS 1.2: a chain that is validated (not fingerprint authentication) with a
   certificate signed with MD5 or SHA-1 is refused with bad_certificate, as in DTLS 1.3
   (RFC 8446 appendix D, section 4.4.2.4).
@@ -429,6 +434,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SettingEngineBuilder::with_deterministic_ecdsa(bool)` and the `ecdsa-rfc6979` cargo feature
+  (`rtci`, forwarded to `rtci-crypto`; off by default): the certificate's P-256 / P-384 key signs
+  by RFC 6979 (RFC 8446 appendix C.3) with RustCrypto's `p256` / `p384`, default features off;
+  19 crates join the graph with the feature, none without it. rtci-crypto:
+  `rfc6979::deterministic_ecdsa(key)`, tested against the RFC 6979 A.2.5 and A.2.6 vectors.
+  The default stays the providers' hedged nonce, as BoringSSL's, which
+  draft-ietf-tls-rfc8446bis-14 cautions about the purely deterministic form for.
+
 - rtci-dtls: `State::extended_master_secret()`: whether the session keys are bound to the
   handshake (always under DTLS 1.3; under DTLS 1.2 with RFC 7627), as RFC 8446 appendix D asks
   an API to say.
@@ -703,9 +716,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- Audit (truth-2, takeover): RFC8446-C.3-1 stays `missing` with the reason checked against the
-  sources: the clause asks for RFC 6979 itself; ring, AWS-LC and BoringSSL hedge the ECDSA nonce
-  (private key and digest mixed with fresh randomness), none signs by RFC 6979. RFC9653-5.2-6 keeps
+- Audit (truth-2, takeover): RFC8446-C.3-1 is implemented as a setting (`with_deterministic_ecdsa`,
+  feature `ecdsa-rfc6979`), its mutation pending: the clause asks for RFC 6979 itself; ring,
+  AWS-LC and BoringSSL hedge the ECDSA nonce (private key and digest mixed with fresh randomness),
+  the default. RFC9653-5.2-6 keeps
   `n/a` with the true reason (SCTP over DTLS, the one method used, has no method-specific
   constraints). RFC8446-D.1-1 re-read and kept. RFC9260-7.2.5.1-2, RFC8841-9.5-1 and -10.2-3 are
   `tested` (CI run 46413549743). RFC8446-4.1.2-4/-5, -4.2.2-4, -4.2.3-16, -4.4.2.1-2/-3, -5.1-5 to

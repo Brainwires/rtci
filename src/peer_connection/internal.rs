@@ -262,6 +262,9 @@ pub(super) fn new_dtls_transport(
     dtls_transport.connection_id_length = setting_engine.dtls_connection_id_length;
     dtls_transport.alpn = !setting_engine.dtls_alpn_off;
     dtls_transport.resumption = resumption;
+    if setting_engine.deterministic_ecdsa {
+        dtls_transport.sign_ecdsa_deterministically()?;
+    }
     Ok(dtls_transport)
 }
 
