@@ -991,6 +991,13 @@ impl Association {
                     .collect();
                 assert_eq!(ready, to_reset, "streams of request {rsn} ready");
             }
+            // MUTATION: the request's streams all looked at again, and its list kept again.
+            if let Some(list) = self.deferred_resets.get(&rsn) {
+                for id in list.first_at.keys() {
+                    work(2);
+                    let _ = self.awaits_drain(*id);
+                }
+            }
             // Each stream still to drain exists, so nothing is remembered for it as skipped.
             for id in &to_reset {
                 work(1);
