@@ -5326,7 +5326,8 @@ impl Association {
         };
         let missing = self.inflight_queue.first_missing(first, len);
         let present = missing.map_or(len, |m| u64::from(m.wrapping_sub(first)));
-        let candidates = self.inflight_queue.miss_open_in(first, present);
+        // MUTATION: every TSN of the range walked.
+        let candidates: Vec<u32> = (0..present).map(|i| first.wrapping_add(i as u32)).collect();
         self.miss_scan_work += candidates.len() + 1;
         for tsn in candidates {
             let reneged = self.reneged_in_last_sack.contains(&tsn);
