@@ -278,16 +278,14 @@ impl Mac for AwsLcRsHmac {
     fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
         common::check_tag_len(self.output_len, output.len())?;
         // AWS-LC computes the MAC on a copy of the keyed context (both padded-key states) in its
-        // own stack frames: overwritten after the call (`set_record_stack_erasure`).
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HMAC }, _>(
-            || {
-                let mut context = hmac::Context::with_key(&self.key);
-                for part in input {
-                    context.update(part);
-                }
-                output.copy_from_slice(context.sign().as_ref());
-            },
-        );
+        // own stack frames: a record operation (`set_record_stack_erasure`).
+        crate::secret::on_key_stack::<{ crate::secret::record_depth::AWS_LC_HMAC }, ()>(|| {
+            let mut context = hmac::Context::with_key(&self.key);
+            for part in input {
+                context.update(part);
+            }
+            output.copy_from_slice(context.sign().as_ref());
+        });
         Ok(())
     }
 
@@ -325,15 +323,22 @@ impl HeaderMask for AwsLcRsHeaderMask {
         sample: &[u8; HEADER_MASK_SAMPLE_LEN],
     ) -> Result<[u8; HEADER_MASK_LEN], CryptoError> {
         // The DTLS 1.3 record-number mask, once per record: AES-ECB or a ChaCha20 block keyed
-        // by the record-number key in AWS-LC's own frames, overwritten after the call
-        // (`set_record_stack_erasure`).
+        // by the record-number key in AWS-LC's own frames: a record operation
+        // (`set_record_stack_erasure`). The work says only whether it succeeded and writes the
+        // mask through a reference: see `secret::on_key_stack`.
         let key = &self.key;
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HEADER_MASK }, _>(
-            || {
-                key.new_mask(sample)
-                    .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
-            },
-        )
+        let mut mask = [0u8; HEADER_MASK_LEN];
+        let made = crate::secret::on_key_stack::<
+            { crate::secret::record_depth::AWS_LC_HEADER_MASK },
+            bool,
+        >(|| key.new_mask(sample).map(|made| mask = made).is_ok());
+        if made {
+            Ok(mask)
+        } else {
+            Err(CryptoError::Provider(
+                "header mask generation failed".into(),
+            ))
+        }
     }
 }
 
@@ -374,16 +379,22 @@ impl AeadCipher for AwsLcRsAead {
                 actual: nonce.len(),
             }
         })?;
-        // AWS-LC's AES-GCM leaves a GHASH table entry in its own stack frames: overwritten
-        // after the call (`set_record_stack_erasure`).
+        // AWS-LC's AES-GCM leaves a GHASH table entry in its own stack frames: a record
+        // operation (`set_record_stack_erasure`), which says only whether it succeeded.
         let key = &self.key;
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_AEAD }, _>(|| {
-            let tag = key
-                .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
-                .map_err(|_| CryptoError::AuthenticationFailed)?;
-            tag_out.copy_from_slice(tag.as_ref());
+        let sealed = crate::secret::on_key_stack::<
+            { crate::secret::record_depth::AWS_LC_AEAD },
+            bool,
+        >(|| {
+            key.seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
+                .map(|tag| tag_out.copy_from_slice(tag.as_ref()))
+                .is_ok()
+        });
+        if sealed {
             Ok(())
-        })
+        } else {
+            Err(CryptoError::AuthenticationFailed)
+        }
     }
 
     fn open_in_place(
@@ -402,16 +413,23 @@ impl AeadCipher for AwsLcRsAead {
             }
         })?;
         let key = &self.key;
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_AEAD }, _>(|| {
+        let opened = crate::secret::on_key_stack::<
+            { crate::secret::record_depth::AWS_LC_AEAD },
+            bool,
+        >(|| {
             key.open_in_place_separate_tag(
                 nonce,
                 aead::Aad::from(aad),
                 tag,
                 ciphertext_and_plaintext,
             )
-            .map(|_| ())
-            .map_err(|_| CryptoError::AuthenticationFailed)
-        })
+            .is_ok()
+        });
+        if opened {
+            Ok(())
+        } else {
+            Err(CryptoError::AuthenticationFailed)
+        }
     }
 }
 

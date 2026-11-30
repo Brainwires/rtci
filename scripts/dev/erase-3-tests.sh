@@ -9,6 +9,12 @@
 #   mechanism  the private stack's own tests, unoptimised and optimised
 #   fallback   the same tests built with --cfg rtci_key_stack_fallback (the overwrite only: what
 #              a target without the private stack runs)
+#   callsites  the depth probe (ordinary and private stack) and every rtci-crypto test with both
+#              providers, unoptimised and optimised: the record paths now run on the private stack
+#   residue    the SRTP and DTLS stack measurements and the heap measurements, both providers,
+#              unoptimised and optimised
+#   soft       the depth probe and the key derivation test with RustCrypto's portable AES
+#              (--cfg aes_force_soft)
 #   aarch64-linux  the same tests for aarch64-unknown-linux-gnu under qemu-user (ubuntu: installs
 #              the cross linker and qemu-user; built without a provider, so no C is cross-compiled)
 #
@@ -16,7 +22,7 @@
 # and exits 1 when any failed or when a filter matched no test.
 set -uo pipefail
 if [ $# -eq 0 ]; then
-    sed -n '2,17p' "$0" >&2
+    sed -n '2,23p' "$0" >&2
     exit 2
 fi
 log=${CARGO_TARGET_DIR:-target}/erase-3-tests.log
@@ -29,6 +35,13 @@ t() {
     cargo test "$@" >"$one" 2>&1
     local rc=$?
     cat "$one" >>"$log"
+    case " $* " in
+    *" --lib "* | *" --test "*)
+        if ! grep -q '^running [1-9]' "$one"; then
+            echo "NO TESTS: cargo test $*" | tee -a "$log"
+        fi
+        ;;
+    esac
     grep -E '^running|^test |test result|panicked|^KEY STACK|^RECORD DEPTH|^KEY SETUP' "$one" || tail -n 30 "$one"
     if [ "$rc" -ne 0 ]; then
         status=1
@@ -50,6 +63,33 @@ for group in "$@"; do
             exit "$status"
         ) || status=1
         ;;
+    callsites)
+        for profile in "" --release; do
+            t $profile -p rtci-crypto --features crypto-aws-lc-rs,test-support --lib record_stack_erasure_tests -- --nocapture --test-threads=1
+            t $profile -p rtci-crypto --features crypto-aws-lc-rs,test-support
+        done
+        ;;
+    residue)
+        for profile in "" --release; do
+            t $profile -p rtci-srtp --features crypto-aws-lc-rs --test key_residue -- --nocapture
+            t $profile -p rtci-dtls --features crypto-aws-lc-rs --test key_residue -- --nocapture
+            t $profile -p rtci-srtp --features crypto-aws-lc-rs --test key_erasure --test key_schedule_erasure
+            t $profile -p rtci-sframe --features crypto-aws-lc-rs --test key_erasure
+            t $profile -p rtci --test dtls_secret_erasure --test dtls_srtp_keying_material_erasure
+            t $profile -p rtci-crypto --features crypto-aws-lc-rs,test-support --test ring_key_object_erasure --test aws_lc_heap_erasure
+        done
+        ;;
+    soft)
+        (
+            export RUSTFLAGS="${RUSTFLAGS:-} --cfg aes_force_soft"
+            export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/aes-force-soft
+            for profile in "" --release; do
+                t $profile -p rtci-crypto --features crypto-aws-lc-rs,test-support --lib record_stack_erasure_tests -- --nocapture --test-threads=1
+                t $profile -p rtci-srtp --features crypto-aws-lc-rs --test key_residue -- --nocapture
+            done
+            exit "$status"
+        ) || status=1
+        ;;
     aarch64-linux)
         sudo apt-get update -q >/dev/null && sudo apt-get install -y -q gcc-aarch64-linux-gnu qemu-user >/dev/null || status=1
         rustup target add aarch64-unknown-linux-gnu || status=1
@@ -67,7 +107,9 @@ for group in "$@"; do
         ;;
     esac
 done
-if grep -q '^running 0 tests' "$log"; then
+# A run that names test targets must run at least one test in each; a whole-package run also
+# starts targets that are empty in this configuration, so only the named ones are checked.
+if grep -q '^NO TESTS' "$log"; then
     echo "a filter matched no test"
     status=1
 fi

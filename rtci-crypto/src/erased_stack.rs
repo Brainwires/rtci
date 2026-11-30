@@ -9,12 +9,24 @@
 //! context the master key with both of its AES schedules, session round keys, GHASH keys and
 //! HMAC states are in the dead frames of the thread that built it.
 //!
-//! [`on_erased_stack`] does not chase those copies one by one. It runs the work in a frame of
-//! its own and overwrites the stack below the caller's frame when the work has returned.
+//! [`on_erased_stack`] does not chase those copies one by one. It runs the work on the calling
+//! thread's private stack (`key_stack`), clean when the work starts and wiped when it has
+//! returned; on a target without one, in a frame of its own with the stack below the caller's
+//! frame overwritten afterwards.
 
-/// Runs `work` and overwrites the stack it ran on.
+/// Runs `work` and erases the stack it ran on.
 ///
-/// `work` runs in a frame of its own on the caller's stack, and
+/// On a target with the private stack (`key_stack`: x86-64 and AArch64 Linux and macOS, x86-64
+/// Windows) `work` runs on the calling thread's private stack. That stack is wiped first if
+/// earlier record operations left anything on it, so the bytes of a value `work` builds that no
+/// field writes (padding, the room of a smaller variant) carry nothing of another key into the
+/// heap; and it is wiped again when `work` has returned, down to the depth declared for key
+/// set-up (`record_depth::KEY_SETUP`, 16 KiB optimised, 128 KiB unoptimised) and wholly if
+/// `work` went deeper. Called from the private stack itself (nested), `work` runs in place and
+/// the stack below is wiped afterwards. A panic in `work` is caught there and resumed on the
+/// caller's stack after the wipe.
+///
+/// Elsewhere `work` runs in a frame of its own on the caller's stack, and
 /// [`scrub_stack`](crate::scrub_stack) then overwrites the stack below this function's frame,
 /// 32 KiB of it in an optimised build and 128 KiB in an unoptimised one: what `work` and its
 /// callees left in their frames within that reach is gone. Building an SRTP context uses about
@@ -27,13 +39,11 @@
 /// [`SecretVec`](crate::SecretVec) and zeroizing types there).
 #[inline(never)]
 pub fn on_erased_stack<R>(work: impl FnOnce() -> R) -> R {
-    #[inline(never)]
-    fn own_frame<R>(work: impl FnOnce() -> R) -> R {
-        work()
-    }
-    let value = own_frame(work);
-    crate::scrub_stack();
-    value
+    crate::key_stack::setup::<
+        { crate::secret::record_depth::KEY_SETUP },
+        { crate::secret::SCRUB_STACK_BYTES },
+        R,
+    >(work)
 }
 
 #[cfg(test)]

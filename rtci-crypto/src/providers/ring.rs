@@ -442,13 +442,17 @@ impl AeadCipher for RingAead {
             }
         })?;
         let key = self.key.get();
-        record_call(key, || {
-            let tag = key
-                .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
-                .map_err(|_| CryptoError::AuthenticationFailed)?;
-            tag_out.copy_from_slice(tag.as_ref());
+        // The work says only whether it succeeded: see `secret::on_key_stack`.
+        let sealed = record_call(key, || {
+            key.seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
+                .map(|tag| tag_out.copy_from_slice(tag.as_ref()))
+                .is_ok()
+        });
+        if sealed {
             Ok(())
-        })
+        } else {
+            Err(CryptoError::AuthenticationFailed)
+        }
     }
 
     fn open_in_place(
@@ -471,7 +475,7 @@ impl AeadCipher for RingAead {
             actual: tag.len(),
         })?;
         let key = self.key.get();
-        record_call(key, || {
+        let opened = record_call(key, || {
             key.open_in_place_separate_tag(
                 nonce,
                 aead::Aad::from(aad),
@@ -479,27 +483,31 @@ impl AeadCipher for RingAead {
                 ciphertext_and_plaintext,
                 0..,
             )
-            .map(|_| ())
-            .map_err(|_| CryptoError::AuthenticationFailed)
-        })
+            .is_ok()
+        });
+        if opened {
+            Ok(())
+        } else {
+            Err(CryptoError::AuthenticationFailed)
+        }
     }
 }
 
 /// One record of a ring AEAD. ring's ChaCha20-Poly1305 copies the key to the stack for every
 /// record (measured: DTLS key-block bytes of the write keys in dead stack frames after the
-/// records, `rtci-dtls/tests/key_residue.rs`), so it runs under the stack overwrite of
-/// `set_record_stack_erasure`. ring's AES-GCM leaves nothing on its hardware path; on its
+/// records, `rtci-dtls/tests/key_residue.rs`), so it runs as a record operation of
+/// `set_record_stack_erasure` (on the private stack, `key_stack`). ring's AES-GCM leaves nothing on its hardware path; on its
 /// portable path (vpaes or no-hardware AES with the fallback GHASH: a CPU without AES-NI and
 /// CLMUL) it leaves the GHASH key `H*x`, as the fallback key keeps it, in dead stack frames
 /// after the last record (the portable pass of `rtci-srtp/tests/key_residue.rs`: the SRTCP
-/// encryption key of the AES-GCM profiles, runs 46346020725 / 46346025637), so there it runs
-/// under the overwrite too.
+/// encryption key of the AES-GCM profiles, runs 46346020725 / 46346025637), so there it is
+/// one too.
 #[inline(always)]
-fn record_call<R>(key: &aead::LessSafeKey, work: impl FnOnce() -> R) -> R {
+fn record_call<R: crate::key_stack::Plain>(key: &aead::LessSafeKey, work: impl FnOnce() -> R) -> R {
     if key.algorithm() == &aead::CHACHA20_POLY1305 {
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::RING_CHACHA20 }, _>(work)
+        crate::secret::on_key_stack::<{ crate::secret::record_depth::RING_CHACHA20 }, R>(work)
     } else if !ring_aes_gcm_hardware() {
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::RING_AES_GCM_PORTABLE }, _>(
+        crate::secret::on_key_stack::<{ crate::secret::record_depth::RING_AES_GCM_PORTABLE }, R>(
             work,
         )
     } else {
@@ -847,13 +855,13 @@ impl Mac for RustCryptoHmacSha1 {
             output.copy_from_slice(&keyed.finalize_reset().into_bytes());
         };
         // Without SHA instructions `sha1` runs its portable code, which leaves the HMAC states'
-        // copies in its stack frames: overwritten after the call (`record_depth`).
+        // copies in its stack frames: a record operation of that depth (`record_depth`).
         if crate::secret::rustcrypto_sha1_hardware() {
             mac();
         } else {
-            crate::secret::erased_record_call::<
+            crate::secret::on_key_stack::<
                 { crate::secret::record_depth::RUSTCRYPTO_SHA1_PORTABLE },
-                _,
+                (),
             >(mac);
         }
         Ok(())

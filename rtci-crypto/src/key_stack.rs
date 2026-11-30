@@ -138,7 +138,6 @@ unsafe impl Plain for bool {}
 /// (no private stack) in a frame of its own with `DEPTH` bytes of stack below overwritten
 /// afterwards. `DEPTH` is how much stack the operation was measured to dirty
 /// (`secret::record_depth`): what a later wipe covers, or what the overwrite covers.
-#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 #[inline]
 pub(crate) fn record<const DEPTH: usize, R: Plain>(work: impl FnOnce() -> R) -> R {
     match native::enter(DEPTH, false) {
@@ -158,7 +157,6 @@ pub(crate) fn record<const DEPTH: usize, R: Plain>(work: impl FnOnce() -> R) -> 
 /// then wiped down to the lowest address declared; or (no private stack) in a frame of its own
 /// with `OVERWRITE` bytes of stack below overwritten afterwards. `PRIVATE` is the depth
 /// declared on the private stack.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn setup<const PRIVATE: usize, const OVERWRITE: usize, R>(
     work: impl FnOnce() -> R,
@@ -181,7 +179,6 @@ pub(crate) fn setup<const PRIVATE: usize, const OVERWRITE: usize, R>(
 
 /// Wipes the private stack below the caller when the thread is running on it, and says
 /// whether it was: [`crate::scrub_stack`] on a private stack.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn scrub_in_place() -> bool {
     match native::nested() {

@@ -93,7 +93,7 @@ impl From<Vec<u8>> for SecretVec {
 /// frame (which lies less than 4.9 KB below that point), out of a 32 KiB overwrite's reach.
 /// 128 KiB is the deepest unoptimised use measured (47 KiB) times 2.7, for other compilers and
 /// profiles. The optimised depth is unchanged, and so is an optimised build's cost.
-const SCRUB_STACK_BYTES: usize = if cfg!(debug_assertions) {
+pub(crate) const SCRUB_STACK_BYTES: usize = if cfg!(debug_assertions) {
     128 * 1024
 } else {
     32 * 1024
@@ -124,8 +124,23 @@ const SCRUB_STACK_BYTES: usize = if cfg!(debug_assertions) {
 /// copies the compiler or a provider leaves that no test can see are not observed, so their
 /// absence is not guaranteed. The tests show only that copies carried from dead frames into heap padding
 /// are gone (`tests/dtls_secret_erasure.rs`; docs/key-erasure.md).
+///
+/// Called while the thread is on its private stack (inside [`crate::on_erased_stack`] on a
+/// target that has one, `key_stack`), it wipes that stack below the caller instead, down to
+/// the lowest address the work there was declared to reach: the same effect, without a fill of
+/// a fixed depth.
 #[inline(never)]
 pub fn scrub_stack() {
+    if crate::key_stack::scrub_in_place() {
+        return;
+    }
+    scrub_ordinary_stack();
+}
+
+/// [`scrub_stack`] on an ordinary stack. A frame of its own: the buffer must not be part of
+/// `scrub_stack`'s frame, which is also entered on a private stack.
+#[inline(never)]
+fn scrub_ordinary_stack() {
     let mut area = std::mem::MaybeUninit::<[u8; SCRUB_STACK_BYTES]>::uninit();
     // SAFETY: the pointer is to a local buffer of exactly `SCRUB_STACK_BYTES` bytes, written
     // as bytes (any value is valid for `u8`) and never read as anything else.
@@ -135,64 +150,41 @@ pub fn scrub_stack() {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// How much stack [`scrub_record_stack`] overwrites: 48 KiB, in an unoptimised build only.
-///
-/// The deepest record-key form measured in an unoptimised build lay 31,288 bytes below the
-/// DTLS key residue measurement's floor (rustc 1.89, the AES-CCM records step,
-/// `rtci-dtls/tests/key_residue.rs`, run 46015302538). Every record call's own frame lies below
-/// that floor, so what the record work leaves lies less than that below the call. 48 KiB is
-/// that depth times 1.5, for other compilers and call paths; it is paid in unoptimised builds
-/// only.
-#[cfg(debug_assertions)]
-const SCRUB_RECORD_STACK_BYTES: usize = 48 * 1024;
-
-/// Overwrites the stack below the caller's frame after one record's work with RustCrypto's AES,
-/// in an unoptimised build (`debug_assertions`); in an optimised build it is not compiled.
-///
-/// At opt-level 0 the AES-NI intrinsics of the `aes` crate are calls whose vector arguments go
-/// through stack copies, so every block encrypted or decrypted leaves round keys (round key 0
-/// is the key) and AES states in stack temporaries; an optimised build keeps them in registers.
-/// Measured: on Windows a DTLS 1.2 AES-CCM write key left there was carried into a freed heap
-/// block by the unwritten bytes of a handshake message moved into a map (docs/key-erasure.md);
-/// with the `aes` and `ccm` crates optimised, with the portable AES, in an optimised build, or
-/// with an overwrite after each AES-CCM call, it was not (runs 46026969169, 46026978042).
-#[cfg(debug_assertions)]
-#[inline(never)]
-pub(crate) fn scrub_record_stack() {
-    let mut area = std::mem::MaybeUninit::<[u8; SCRUB_RECORD_STACK_BYTES]>::uninit();
-    // SAFETY: the pointer is to a local buffer of exactly `SCRUB_RECORD_STACK_BYTES` bytes,
-    // written as bytes and never read as anything else.
-    unsafe { std::ptr::write_bytes(area.as_mut_ptr().cast::<u8>(), 0, SCRUB_RECORD_STACK_BYTES) };
-    std::hint::black_box(&mut area);
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Whether the record paths whose provider leaves key copies in its own stack frames overwrite
-/// the stack after each record ([`set_record_stack_erasure`]). On unless turned off.
+/// Whether the record paths whose provider leaves key copies in its own stack frames are
+/// erased ([`set_record_stack_erasure`]). On unless turned off.
 static RECORD_STACK_ERASURE: AtomicBool = AtomicBool::new(true);
 
-/// Turns on or off, for the whole process, the stack overwrite after each record operation of
-/// the paths that leave key copies in dead stack frames of code the crate cannot change: the
-/// AWS-LC provider's AEAD (its AES-GCM leaves a GHASH table entry) and HMAC (each MAC is
-/// computed on a copy of the keyed context, HMAC-SHA1 for SRTP and the DTLS AES-CBC suites);
-/// the ring provider's ChaCha20-Poly1305 (the key is copied to the stack per record); and
-/// AES-CCM (RustCrypto's `aes` under `ccm`, which left round keys with compilers older than
-/// rustc 1.99.1 in an optimised build). Each such call then runs in a frame of its own and the
-/// stack below it is overwritten afterwards, as deep as that path was measured to use
-/// (`record_depth`: a few KiB optimised; 128 KiB unoptimised), so no key is left in a dead stack frame
-/// (RFC 7714 section 13.1: "All keys MUST be properly erased when no longer needed";
-/// `rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`). On by default.
+/// Turns on or off, for the whole process, the erasure of what the record operations of some
+/// paths leave on the stack: the paths that leave key copies in stack frames of code the crate
+/// cannot change. Those are the AWS-LC provider's AEAD (its AES-GCM leaves a GHASH table
+/// entry), HMAC (each MAC is computed on a copy of the keyed context) and DTLS 1.3
+/// record-number mask; the ring provider's ChaCha20-Poly1305 (the key is copied to the stack
+/// per record) and its AES-GCM on a CPU without AES and carry-less multiplication
+/// instructions; RustCrypto's AES and SHA-1 on a CPU where they run their portable code; and
+/// AES-CCM. On by default.
 ///
-/// Off, those copies stay until later calls on the same thread overwrite them, and an
-/// application that cares calls [`scrub_stack`] from that thread when a session ends. The
-/// cost is one overwrite per record on those paths only (docs/performance.md); ring's AES-GCM,
-/// RustCrypto's AES-CTR and AES-CBC and the ring provider's HMAC were measured to leave nothing
-/// and are not affected.
+/// On, each such operation runs on the calling thread's private stack (`key_stack`,
+/// docs/key-erasure.md): what it leaves stays in that region, which no other code runs on, and
+/// is wiped when a key is retired ([`crate::key_retired`]: a keyed object dropped, an SRTP
+/// context re-keyed or dropped, a DTLS epoch retired), on every thread. No key is then left in
+/// a dead frame of an ordinary stack, nor anywhere once it is retired (RFC 7714 section 13.1:
+/// "All keys MUST be properly erased when no longer needed"; `rtci-srtp/tests/key_residue.rs`,
+/// `rtci-dtls/tests/key_residue.rs`). On a target without the private stack (`key_stack` lists
+/// them) the operation instead runs in a frame of its own and the stack below it is
+/// overwritten afterwards, as deep as that path was measured to use (`record_depth`).
+///
+/// Off, those operations run where they are called, with neither: the copies stay in the dead
+/// frames of the calling thread's ordinary stack until later calls overwrite them, and an
+/// application that cares calls [`scrub_stack`] from that thread when a session ends. Key
+/// set-up ([`crate::on_erased_stack`]) is erased whatever this says. The cost of the setting
+/// on is the switch to the private stack per record on those paths (docs/performance.md);
+/// ring's AES-GCM, RustCrypto's AES-CTR and AES-CBC and the ring provider's HMAC leave nothing
+/// on their hardware paths and are called directly either way.
 pub fn set_record_stack_erasure(enabled: bool) {
     RECORD_STACK_ERASURE.store(enabled, Ordering::Relaxed);
 }
 
-/// Whether the stack overwrite after each record of [`set_record_stack_erasure`] is on.
+/// Whether the erasure of [`set_record_stack_erasure`] is on.
 #[must_use]
 pub fn record_stack_erasure() -> bool {
     RECORD_STACK_ERASURE.load(Ordering::Relaxed)
@@ -257,6 +249,19 @@ pub(crate) mod record_depth {
     pub(crate) const RUSTCRYPTO_SHA1_PORTABLE: usize = optimised(4 * 1024);
     /// AES-CCM (RustCrypto's `aes` under `ccm`), either provider.
     pub(crate) const CCM: usize = optimised(4 * 1024);
+    /// RustCrypto's AES record operations in an unoptimised build, where the AES-NI
+    /// intrinsics are calls whose vector arguments go through stack copies (round keys
+    /// included): the deepest form measured lay 31,288 bytes below the DTLS measurement's
+    /// floor (rustc 1.89, the AES-CCM records step, run 46015302538), so 48 KiB, that depth
+    /// times 1.5. Erased whatever the record setting says, as before.
+    #[cfg(debug_assertions)]
+    pub(crate) const RUSTCRYPTO_AES_UNOPTIMISED: usize = 48 * 1024;
+    /// Key set-up on the private stack ([`crate::on_erased_stack`]: an SRTP context, the DTLS
+    /// PRF and key schedule, a cookie MAC): how deep the work is declared to reach there, and
+    /// so what the wipe after it covers. Building an SRTP context was measured at about 3 KiB
+    /// optimised; the probe of `rtci-srtp/tests/key_residue.rs` prints what each step used.
+    /// (On an ordinary stack the overwrite after key set-up is [`super::SCRUB_STACK_BYTES`].)
+    pub(crate) const KEY_SETUP: usize = optimised(16 * 1024);
 }
 
 /// Whether RustCrypto's `aes` uses AES hardware on this CPU, by the test it makes itself
@@ -321,18 +326,16 @@ pub(crate) fn scrub_stack_bytes<const N: usize>() {
 }
 
 /// One record operation of a path [`set_record_stack_erasure`] covers: while the setting is on,
-/// run in a frame of its own and then `DEPTH` bytes of stack below are overwritten (the
-/// path's [`record_depth`]); as it is otherwise.
+/// on the thread's private stack (or, without one, in a frame of its own with `DEPTH` bytes of
+/// stack below overwritten afterwards: the path's [`record_depth`]); as it is otherwise. The
+/// result is a `Plain` value (`()` or `bool`): a `Result` built on the private stack would carry
+/// whatever lay in its unwritten bytes back to the ordinary one.
 #[inline(always)]
-pub(crate) fn erased_record_call<const DEPTH: usize, R>(work: impl FnOnce() -> R) -> R {
-    #[inline(never)]
-    fn own_frame<R>(work: impl FnOnce() -> R) -> R {
-        work()
-    }
+pub(crate) fn on_key_stack<const DEPTH: usize, R: crate::key_stack::Plain>(
+    work: impl FnOnce() -> R,
+) -> R {
     if record_stack_erasure() {
-        let value = own_frame(work);
-        scrub_stack_bytes::<DEPTH>();
-        value
+        crate::key_stack::record::<DEPTH, R>(work)
     } else {
         work()
     }
@@ -354,10 +357,35 @@ mod record_stack_erasure_tests {
         assert!(record_stack_erasure(), "on by default");
         set_record_stack_erasure(false);
         assert!(!record_stack_erasure());
-        assert_eq!(erased_record_call::<64, _>(|| 7), 7);
+        // Off: the work runs where it is called, on the ordinary stack.
+        let here = 0u8;
+        let frame = |local: &u8| std::hint::black_box(std::ptr::from_ref(local)) as usize;
+        let private = crate::key_stack::test_support::this_thread();
+        let on_private = |address: usize| private.as_ref().is_some_and(|p| p.contains(&address));
+        assert!(!on_private(frame(&here)));
+        let mut at = 0;
+        assert!(on_key_stack::<4096, bool>(|| {
+            let local = 0u8;
+            at = frame(&local);
+            true
+        }));
+        assert!(
+            !on_private(at),
+            "off, the record operation ran on the private stack"
+        );
         set_record_stack_erasure(true);
         assert!(record_stack_erasure());
-        assert_eq!(erased_record_call::<64, _>(|| 8), 8);
+        // On: on the private stack, where the target has one.
+        assert!(on_key_stack::<4096, bool>(|| {
+            let local = 0u8;
+            at = frame(&local);
+            true
+        }));
+        assert_eq!(
+            on_private(at),
+            crate::key_stack::mechanism() == crate::key_stack::Mechanism::PrivateStack,
+            "on, the record operation ran on the private stack exactly where there is one"
+        );
     }
 
     const PROBE_BYTES: usize = 64 * 1024;
@@ -389,6 +417,15 @@ mod record_stack_erasure_tests {
     #[inline(never)]
     fn depth_of(mut work: impl FnMut()) -> usize {
         work();
+        if PRIVATE_PASS.get() {
+            // The same call with the erasure on, on a wiped private stack: how deep it dirtied
+            // that stack, exactly, and how deep it declared (0 and 0 for a path that is called
+            // directly on this CPU, and where there is no private stack).
+            set_record_stack_erasure(true);
+            let measured = crate::key_stack::test_support::measure(&mut work);
+            set_record_stack_erasure(false);
+            PRIVATE_DEPTH.set(measured);
+        }
         let (start, end) = fill_below();
         call(&mut work);
         let mut lowest = end;
@@ -404,9 +441,31 @@ mod record_stack_erasure_tests {
         end - lowest
     }
 
+    thread_local! {
+        /// Set by the probe test: `depth_of` then also measures the path on the private stack.
+        static PRIVATE_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// What `depth_of` last measured there: bytes used, bytes declared.
+        static PRIVATE_DEPTH: std::cell::Cell<Option<(usize, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     /// Records `path`'s measured depth against its overwrite and prints it; a path that does
-    /// not fit with a 512-byte margin is added to `short`.
+    /// not fit with a 512-byte margin is added to `short`. The same for what `depth_of` last
+    /// measured on the private stack against what the path declared there (the extent a wipe
+    /// covers), with a 256-byte margin.
     fn assert_within(short: &mut Vec<String>, path: &str, depth: usize, overwrite: usize) {
+        if let Some((used, declared)) = PRIVATE_DEPTH.take() {
+            let fits = used == 0 || used + 256 <= declared;
+            println!(
+                "RECORD DEPTH {path}: private stack {used} bytes (declared {declared}){}",
+                if fits { "" } else { " TOO SHALLOW" }
+            );
+            if !fits {
+                short.push(format!(
+                    "{path}: {used} bytes of private stack, declared {declared}"
+                ));
+            }
+        }
         let fits = depth < PROBE_BYTES && depth + 512 <= overwrite;
         println!(
             "RECORD DEPTH {path}: {depth} bytes (overwrite {overwrite}){}",
@@ -577,6 +636,8 @@ mod record_stack_erasure_tests {
     fn each_record_path_dirties_no_more_stack_than_its_overwrite() {
         let _setting = SETTING.lock().unwrap_or_else(|e| e.into_inner());
         set_record_stack_erasure(false);
+        PRIVATE_PASS.set(true);
+        let exceeded = crate::key_stack::depth_exceeded();
         let result = std::panic::catch_unwind(|| {
             let mut short = Vec::new();
             #[cfg(feature = "crypto-aws-lc-rs")]
@@ -790,9 +851,18 @@ mod record_stack_erasure_tests {
             );
         });
         set_record_stack_erasure(true);
+        PRIVATE_PASS.set(false);
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+        // Every keyed object above has been dropped by now, each retiring its key: a path that
+        // went deeper than it declared would have been counted by one of those wipes.
+        crate::key_retired();
+        assert_eq!(
+            crate::key_stack::depth_exceeded(),
+            exceeded,
+            "a wipe found bytes below what the operations had declared"
+        );
     }
 
     /// The probe sees what a call writes: a call that writes 6 KiB of stack measures at least

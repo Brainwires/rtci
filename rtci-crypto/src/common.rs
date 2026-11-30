@@ -56,9 +56,11 @@ pub(crate) fn sha224(data: &[u8]) -> Vec<u8> {
 /// there, the next object built over those frames carries them into the heap in its unused
 /// bytes: the portable pass of `rtci-srtp/tests/key_residue.rs` found the master key's
 /// fixsliced schedule inside a live ring AES-GCM key object (run 46330510022, Nehalem and
-/// qemu64). So on that path the call runs in a frame of its own and its measured depth is
-/// overwritten afterwards, in every build and whatever [`crate::set_record_stack_erasure`] says:
-/// it is master key material, not a record path (RFC 7714 section 13.1, RFC 3711 section 9).
+/// qemu64). So on that path the call runs as a key set-up of its measured depth
+/// ([`crate::key_stack::setup`]: on the private stack, wiped when the block is done; without
+/// one, in a frame of its own with that depth overwritten afterwards), in every build and
+/// whatever [`crate::set_record_stack_erasure`] says: it is master key material, not a record
+/// path (RFC 7714 section 13.1, RFC 3711 section 9).
 pub(crate) fn block_encrypt(
     algorithm: BlockCipherAlgorithm,
     key: &[u8],
@@ -67,17 +69,11 @@ pub(crate) fn block_encrypt(
     if crate::secret::rustcrypto_aes_hardware() {
         return block_encrypt_work(algorithm, key, block);
     }
-    #[inline(never)]
-    fn own_frame(
-        algorithm: BlockCipherAlgorithm,
-        key: &[u8],
-        block: &mut [u8],
-    ) -> Result<(), CryptoError> {
-        block_encrypt_work(algorithm, key, block)
-    }
-    let result = own_frame(algorithm, key, block);
-    crate::secret::scrub_stack_bytes::<{ crate::secret::record_depth::RUSTCRYPTO_AES_KEY_SETUP }>();
-    result
+    crate::key_stack::setup::<
+        { crate::secret::record_depth::RUSTCRYPTO_AES_KEY_SETUP },
+        { crate::secret::record_depth::RUSTCRYPTO_AES_KEY_SETUP },
+        _,
+    >(|| block_encrypt_work(algorithm, key, block))
 }
 
 /// [`block_encrypt`] without the overwrite: what the depth probe and the erasure test measure.
@@ -205,47 +201,41 @@ impl ExpandedAesKey {
 }
 
 /// One record's work with RustCrypto's AES (AES-CTR, AES-CBC, AES-CCM). In an unoptimised build
-/// it runs in a frame of its own and the stack below the caller is overwritten afterwards
-/// ([`crate::secret::scrub_record_stack`]: the unoptimised AES-NI code leaves round keys in
-/// stack temporaries); in an optimised build it is `work()`, inlined, on a CPU with AES hardware,
-/// and followed by an overwrite of its measured depth on one without (`aes`'s portable code).
+/// it runs on the private stack whatever the record setting says (the unoptimised AES-NI code
+/// leaves round keys in stack temporaries; `record_depth::RUSTCRYPTO_AES_UNOPTIMISED`); in an
+/// optimised build it is `work()`, inlined, on a CPU with AES hardware, and a record operation
+/// of its measured depth on one without (`aes`'s portable code leaves schedule copies in its
+/// stack frames).
 #[inline(always)]
-fn record_work<R>(work: impl FnOnce() -> R) -> R {
+fn record_work<R: crate::key_stack::Plain>(work: impl FnOnce() -> R) -> R {
     #[cfg(debug_assertions)]
     {
-        #[inline(never)]
-        fn own_frame<R>(work: impl FnOnce() -> R) -> R {
-            work()
-        }
-        let value = own_frame(work);
-        crate::secret::scrub_record_stack();
-        value
+        crate::key_stack::record::<{ crate::secret::record_depth::RUSTCRYPTO_AES_UNOPTIMISED }, R>(
+            work,
+        )
     }
     #[cfg(not(debug_assertions))]
     {
-        // Without AES hardware `aes` runs its portable fixsliced code, which leaves schedule
-        // copies in its stack frames: overwritten after the call (`record_depth`).
         if crate::secret::rustcrypto_aes_hardware() {
             work()
         } else {
-            crate::secret::erased_record_call::<
-                { crate::secret::record_depth::RUSTCRYPTO_AES_PORTABLE },
-                _,
-            >(work)
+            crate::secret::on_key_stack::<{ crate::secret::record_depth::RUSTCRYPTO_AES_PORTABLE }, R>(
+                work,
+            )
         }
     }
 }
 
 /// One AES-CCM record: [`record_work`], and with [`crate::set_record_stack_erasure`] on (the
-/// default) followed by an overwrite of its measured depth (`record_depth::CCM`) in an
-/// optimised build too. With rustc 1.89 an
+/// default) a record operation of its measured depth (`record_depth::CCM`) in an optimised
+/// build too, on any CPU. With rustc 1.89 an
 /// optimised AES-CCM record path left one to three round keys of a DTLS 1.3 AES-CCM record key
 /// in dead stack frames, none with 1.99.1 or 1.100 (`rtci-dtls/tests/key_residue.rs`): what a
-/// compiler keeps in registers is its choice, so the overwrite does not depend on it.
+/// compiler keeps in registers is its choice, so the erasure does not depend on it.
 #[inline(always)]
-fn ccm_record_work<R>(work: impl FnOnce() -> R) -> R {
+fn ccm_record_work<R: crate::key_stack::Plain>(work: impl FnOnce() -> R) -> R {
     if crate::record_stack_erasure() {
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::CCM }, _>(work)
+        crate::key_stack::record::<{ crate::secret::record_depth::CCM }, R>(work)
     } else {
         record_work(work)
     }
@@ -304,16 +294,16 @@ where
     for<'a> &'a C: BlockEncrypt + BlockCipher + BlockSizeUser<BlockSize = U16>,
 {
     fn apply_keystream(&mut self, iv: &[u8], data: &mut [u8]) -> Result<(), CryptoError> {
+        check_nonce_len(AES_BLOCK_LEN, iv.len())?;
         record_work(|| {
-            check_nonce_len(AES_BLOCK_LEN, iv.len())?;
             // SRTP counter mode (RFC 3711 section 4.1.1) is AES-CTR with a big-endian 128-bit
             // counter.
             let mut stream = StreamCipherCoreWrapper::from_core(
                 CtrCore::<&C, Ctr128BE>::inner_iv_init(&*self.cipher, GenericArray::from_slice(iv)),
             );
             stream.apply_keystream(data);
-            Ok(())
-        })
+        });
+        Ok(())
     }
 }
 
@@ -327,13 +317,12 @@ impl CbcCipher for AesCbc {
     }
 
     fn encrypt_blocks(&mut self, iv: &[u8], blocks: &mut [u8]) -> Result<(), CryptoError> {
+        check_nonce_len(AES_BLOCK_LEN, iv.len())?;
+        check_blocks(blocks)?;
+        let mut previous: [u8; AES_BLOCK_LEN] = iv
+            .try_into()
+            .map_err(|_| invalid_nonce(AES_BLOCK_LEN, iv.len()))?;
         record_work(|| {
-            check_nonce_len(AES_BLOCK_LEN, iv.len())?;
-            check_blocks(blocks)?;
-            let mut previous: [u8; AES_BLOCK_LEN] = iv
-                .try_into()
-                .map_err(|_| invalid_nonce(AES_BLOCK_LEN, iv.len()))?;
-
             // `check_blocks` has already rejected a length that is not a whole number of blocks,
             // so the remainder this returns is empty and the array chunks are the whole input.
             for block in blocks.as_chunks_mut::<AES_BLOCK_LEN>().0 {
@@ -343,18 +332,17 @@ impl CbcCipher for AesCbc {
                 self.key.encrypt(block);
                 previous = *block;
             }
-            Ok(())
-        })
+        });
+        Ok(())
     }
 
     fn decrypt_blocks(&mut self, iv: &[u8], blocks: &mut [u8]) -> Result<(), CryptoError> {
+        check_nonce_len(AES_BLOCK_LEN, iv.len())?;
+        check_blocks(blocks)?;
+        let mut previous: [u8; AES_BLOCK_LEN] = iv
+            .try_into()
+            .map_err(|_| invalid_nonce(AES_BLOCK_LEN, iv.len()))?;
         record_work(|| {
-            check_nonce_len(AES_BLOCK_LEN, iv.len())?;
-            check_blocks(blocks)?;
-            let mut previous: [u8; AES_BLOCK_LEN] = iv
-                .try_into()
-                .map_err(|_| invalid_nonce(AES_BLOCK_LEN, iv.len()))?;
-
             for block in blocks.as_chunks_mut::<AES_BLOCK_LEN>().0 {
                 // The ciphertext masks the *next* block, so it has to be kept before decryption
                 // overwrites it in place.
@@ -365,8 +353,8 @@ impl CbcCipher for AesCbc {
                 }
                 previous = ciphertext;
             }
-            Ok(())
-        })
+        });
+        Ok(())
     }
 }
 
@@ -390,33 +378,32 @@ impl AeadCipher for CommonCcm {
         plaintext_and_ciphertext: &mut [u8],
         tag_out: &mut [u8],
     ) -> Result<(), CryptoError> {
-        ccm_record_work(|| {
-            check_nonce_len(CCM_NONCE_LEN, nonce.len())?;
-            check_tag_len(self.tag_len(), tag_out.len())?;
-            match self {
-                Self::Full(cipher) => {
-                    let tag = cipher
-                        .encrypt_in_place_detached(
-                            GenericArray::from_slice(nonce),
-                            aad,
-                            plaintext_and_ciphertext,
-                        )
-                        .map_err(|_| CryptoError::AuthenticationFailed)?;
-                    tag_out.copy_from_slice(&tag);
-                }
-                Self::Short(cipher) => {
-                    let tag = cipher
-                        .encrypt_in_place_detached(
-                            GenericArray::from_slice(nonce),
-                            aad,
-                            plaintext_and_ciphertext,
-                        )
-                        .map_err(|_| CryptoError::AuthenticationFailed)?;
-                    tag_out.copy_from_slice(&tag);
-                }
-            }
+        check_nonce_len(CCM_NONCE_LEN, nonce.len())?;
+        check_tag_len(self.tag_len(), tag_out.len())?;
+        // The work says only whether it succeeded: see `secret::on_key_stack`.
+        let sealed = ccm_record_work(|| match self {
+            Self::Full(cipher) => cipher
+                .encrypt_in_place_detached(
+                    GenericArray::from_slice(nonce),
+                    aad,
+                    plaintext_and_ciphertext,
+                )
+                .map(|tag| tag_out.copy_from_slice(&tag))
+                .is_ok(),
+            Self::Short(cipher) => cipher
+                .encrypt_in_place_detached(
+                    GenericArray::from_slice(nonce),
+                    aad,
+                    plaintext_and_ciphertext,
+                )
+                .map(|tag| tag_out.copy_from_slice(&tag))
+                .is_ok(),
+        });
+        if sealed {
             Ok(())
-        })
+        } else {
+            Err(CryptoError::AuthenticationFailed)
+        }
     }
 
     fn open_in_place(
@@ -426,28 +413,31 @@ impl AeadCipher for CommonCcm {
         ciphertext_and_plaintext: &mut [u8],
         tag: &[u8],
     ) -> Result<(), CryptoError> {
-        ccm_record_work(|| {
-            check_nonce_len(CCM_NONCE_LEN, nonce.len())?;
-            check_tag_len(self.tag_len(), tag.len())?;
-            match self {
-                Self::Full(cipher) => cipher
-                    .decrypt_in_place_detached(
-                        GenericArray::from_slice(nonce),
-                        aad,
-                        ciphertext_and_plaintext,
-                        GenericArray::from_slice(tag),
-                    )
-                    .map_err(|_| CryptoError::AuthenticationFailed),
-                Self::Short(cipher) => cipher
-                    .decrypt_in_place_detached(
-                        GenericArray::from_slice(nonce),
-                        aad,
-                        ciphertext_and_plaintext,
-                        GenericArray::from_slice(tag),
-                    )
-                    .map_err(|_| CryptoError::AuthenticationFailed),
-            }
-        })
+        check_nonce_len(CCM_NONCE_LEN, nonce.len())?;
+        check_tag_len(self.tag_len(), tag.len())?;
+        let opened = ccm_record_work(|| match self {
+            Self::Full(cipher) => cipher
+                .decrypt_in_place_detached(
+                    GenericArray::from_slice(nonce),
+                    aad,
+                    ciphertext_and_plaintext,
+                    GenericArray::from_slice(tag),
+                )
+                .is_ok(),
+            Self::Short(cipher) => cipher
+                .decrypt_in_place_detached(
+                    GenericArray::from_slice(nonce),
+                    aad,
+                    ciphertext_and_plaintext,
+                    GenericArray::from_slice(tag),
+                )
+                .is_ok(),
+        });
+        if opened {
+            Ok(())
+        } else {
+            Err(CryptoError::AuthenticationFailed)
+        }
     }
 }
 
