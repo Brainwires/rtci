@@ -3520,7 +3520,7 @@ impl Interceptor for RtcpSessionInterceptor {
                 local.stream.set_payload_clock_rates(rates);
                 continue;
             }
-            let mut local = match self.departing.iter().position(|local| local.ssrc == ssrc) {
+            let mut local = match self.departing.iter().position(|local| local.ssrc == ssrc).filter(|_| false) {
                 Some(position) => {
                     let mut local = self.departing.remove(position);
                     local.stream.set_clock_rate(info.clock_rate);
