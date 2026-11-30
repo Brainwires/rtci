@@ -1397,6 +1397,20 @@ impl CircuitBreakerInterceptor {
                         .cloned()
                         .map(|report| (sr.ssrc, report, true)),
                 );
+            } else if let Some(ecn) =
+                any.downcast_ref::<rtcp::transport_feedbacks::ecn_feedback::EcnFeedback>()
+            {
+                reports.push((
+                    ecn.sender_ssrc,
+                    rtcp::reception_report::ReceptionReport {
+                        ssrc: ecn.media_ssrc,
+                        fraction_lost: 255,
+                        total_lost: u32::from(ecn.counters.ce),
+                        last_sequence_number: ecn.extended_highest_sequence_number,
+                        ..Default::default()
+                    },
+                    false,
+                ));
             } else if let Some(rr) = any.downcast_ref::<rtcp::receiver_report::ReceiverReport>() {
                 has_report_packet = true;
                 reports.extend(
