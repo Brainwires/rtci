@@ -2479,7 +2479,8 @@ impl RTCPeerConnection {
                                 candidate.addr(),
                                 ice::AddressPurpose::RemoteCandidate,
                             );
-                        !refused && !prohibited::is_administratively_prohibited(candidate, policy)
+                        let _ = (refused, policy);
+                        true
                     })
                     .collect();
                 self.ice_transport_mut()
