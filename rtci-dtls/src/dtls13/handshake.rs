@@ -429,6 +429,17 @@ impl Conn13 {
         if hello.selected_version() != Some(DTLS1_3_WIRE_VERSION) {
             return Err(illegal(Error::ErrUnsupportedProtocolVersion));
         }
+        // RFC 9846 section 4.2.3: "A client which receives a TLS 1.3 Server Hello with a
+        // legacy_version value not equal to 0x0303 MUST abort the handshake with a
+        // "protocol_version" alert" ({254, 253} in DTLS 1.3, RFC 9147 section 5.4). The
+        // version is still the one supported_versions selects (section 4.3.1). A
+        // HelloRetryRequest has the ServerHello's fields with their meaning (section 4.2.4).
+        if hello.legacy_version != super::DTLS1_2_WIRE_VERSION {
+            return Err(refuse(
+                alert::PROTOCOL_VERSION,
+                Error::ErrUnsupportedProtocolVersion,
+            ));
+        }
         if !hello.legacy_session_id_echo.is_empty() || hello.legacy_compression_method != 0 {
             return Err(illegal(Error::ErrInvalidCompressionMethod));
         }
@@ -661,7 +672,16 @@ impl Conn13 {
                 ));
             }
             match *extension_type {
-                EXT_SERVER_NAME | EXT_SUPPORTED_GROUPS => {}
+                // RFC 6066 section 3: the server's server_name "SHALL be empty"; RFC 9846
+                // section 4.3: data left over after the structure is a decode_error.
+                EXT_SERVER_NAME => {
+                    if !data.is_empty() {
+                        return Err(decode_error(Error::ErrLengthMismatch));
+                    }
+                }
+                // Not acted on before the handshake completes (RFC 8446 section 4.2.7), and
+                // not read here.
+                EXT_SUPPORTED_GROUPS => {}
                 // RFC 8446 sections 4.2.10 and 4.2.11: the server took the 0-RTT data, which
                 // went with the first PSK; a selected_identity other than 0 is an
                 // illegal_parameter.
@@ -928,6 +948,15 @@ impl Conn13 {
     fn on_client_hello(&mut self, body: &[u8]) -> std::result::Result<(), Refusal> {
         let hello = ClientHello::parse(body).map_err(decode_error)?;
         if !hello.offers_dtls13() {
+            return Err(refuse(
+                alert::PROTOCOL_VERSION,
+                Error::ErrUnsupportedProtocolVersion,
+            ));
+        }
+        // RFC 9846 section 4.2.2 (which obsoletes RFC 8446): "A server which receives a
+        // legacy_version value not equal to 0x0303 MUST abort the handshake with a
+        // "protocol_version" alert"; DTLS 1.3's value is {254, 253} (RFC 9147 section 5.3).
+        if hello.legacy_version != super::DTLS1_2_WIRE_VERSION {
             return Err(refuse(
                 alert::PROTOCOL_VERSION,
                 Error::ErrUnsupportedProtocolVersion,
@@ -1640,11 +1669,21 @@ impl Conn13 {
     /// # Errors
     ///
     /// For a client, before the handshake is complete, when the client did not send
-    /// post_handshake_auth (RFC 8446 section 4.2.6 forbids the request then), and with
+    /// post_handshake_auth (RFC 8446 section 4.2.6 forbids the request then), after a
+    /// handshake authenticated by an external PSK (RFC 9846 section 4.4.2: "servers which are
+    /// authenticating with an external PSK MUST NOT send the CertificateRequest message in
+    /// the main handshake or request post-handshake authentication"), and with
     /// [`MAX_PENDING_CERTIFICATE_REQUESTS`] unanswered.
     pub(crate) fn request_client_certificate(&mut self) -> Result<()> {
         if !self.established || self.closed {
             return Err(Error::ErrConnClosed);
+        }
+        if self.external_psk {
+            return Err(Error::Other(
+                "no post-handshake authentication after an external PSK handshake (RFC 9846 \
+                 section 4.4.2)"
+                    .to_owned(),
+            ));
         }
         if self.is_client || !self.post_handshake_auth_offered() {
             return Err(Error::Other(

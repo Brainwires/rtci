@@ -5,7 +5,7 @@
 # failing test names of each commit.
 #
 #   scripts/dev/truth-2-ci.sh <group>      groups: dtls, sctp, df, d23 (the RFC8446-D.2-3 pairs alone), ecdsa (RFC8446-C.3-1:
-#   the ecdsa-rfc6979 feature's checks, then its mutation pair), all
+#   the ecdsa-rfc6979 feature's checks, then its mutation pair), rfc9846 (the RFC 9846 delta), all
 set -uo pipefail
 group=${1:-all}
 root=$(git rev-parse --show-toplevel) || exit 2
@@ -37,6 +37,19 @@ pairs_d23=(
   "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-2"
   "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-endpoint"
 )
+pairs_rfc9846=(
+  "rtci-dtls|a_dtls_1_3_client_hello_with_another_legacy_version_is_a_protocol_version|9846-ch-legacy-endpoint"
+  "rtci-dtls|a_dtls_1_3_client_hello_with_another_legacy_version_is_a_protocol_version|9846-ch-legacy-association"
+  "rtci-dtls|a_server_hello_or_retry_request_with_another_legacy_version_is_a_protocol_version|9846-sh-legacy"
+  "rtci-dtls|the_version_is_negotiated_between_dtls_1_2_and_1_3|client-version-from-legacy"
+  "rtci-dtls|the_default_configuration_negotiates_dtls_1_3|9846-trailing-byte"
+  "rtci-dtls|an_extension_with_data_after_its_structure_is_a_decode_error|9846-ee-server-name"
+  "rtci-dtls|groups_are_listed_once_and_key_shares_are_fresh_per_connection|9846-duplicate-group"
+  "rtci-dtls|no_post_handshake_authentication_after_an_external_psk_handshake|9846-external-psk-pha"
+  "rtci-dtls|no_second_update_request_before_the_peers_key_update|9846-key-update-gate"
+  "rtci-dtls|a_close_notify_is_sent_at_level_warning|9846-close-notify-level"
+  "rtci-dtls|data_after_a_user_canceled_is_read_until_the_close_notify|9846-user-canceled"
+)
 pairs_ecdsa=(
   "rtci|deterministic_ecdsa_signs_the_certificate_key_by_rfc_6979|rfc6979-hedged"
 )
@@ -53,12 +66,13 @@ if [ "$group" = ecdsa ]; then
   step cargo test -p rtci --test behaviour_profiles
 fi
 case $group in
+  rfc9846) pairs=("${pairs_rfc9846[@]}") ;;
   ecdsa) pairs=("${pairs_ecdsa[@]}") ;;
   d23) pairs=("${pairs_d23[@]}") ;;
   dtls) pairs=("${pairs_dtls[@]}") ;;
   sctp) pairs=("${pairs_sctp[@]}") ;;
   df) pairs=("${pairs_df[@]}") ;;
-  all) pairs=("${pairs_dtls[@]}" "${pairs_sctp[@]}" "${pairs_df[@]}" "${pairs_ecdsa[@]}") ;;
+  all) pairs=("${pairs_dtls[@]}" "${pairs_sctp[@]}" "${pairs_df[@]}" "${pairs_ecdsa[@]}" "${pairs_rfc9846[@]}") ;;
   *) echo "unknown group $group" >&2; exit 2 ;;
 esac
 

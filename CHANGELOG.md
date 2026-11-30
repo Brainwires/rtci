@@ -72,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- rtci-dtls, DTLS 1.3, following RFC 9846 (July 2026, which obsoletes RFC 8446): a ClientHello
+  offering DTLS 1.3, or a ServerHello / HelloRetryRequest selecting it, whose legacy_version is not
+  {254, 253} is refused with protocol_version (sections 4.2.2, 4.2.3; before, the value was
+  ignored). A received user_canceled no longer ends the reading: data is read until the
+  close_notify (section 6.1).
 - The `StrictRfc` behaviour profile signs the DTLS handshake with an ECDSA certificate key by
   RFC 6979 deterministic ECDSA (RFC 8446 appendix C.3), and needs the new `ecdsa-rfc6979`
   cargo feature for it: without the feature a `StrictRfc` peer connection with an ECDSA
@@ -574,6 +579,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- rtci-dtls, DTLS 1.3 (RFC 9846): a server could ask for post-handshake authentication after an
+  external PSK handshake (section 4.4.2 forbids it); a second KeyUpdate could ask for an update
+  before the peer's KeyUpdate arrived (section 4.7.3); a server_name with content in
+  EncryptedExtensions was taken (section 4.3: data left over is a decode_error).
+
 - rtci-dtls, DTLS 1.3: an authenticated Handshake or Alert record with empty content is
   refused with unexpected_message (RFC 8446 section 5.4); it was decode_error.
 - rtci-dtls, DTLS 1.3: a handshake message whose fragments come under two epochs (it spans
@@ -715,6 +725,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conformant receiver.
 
 ### Documentation
+
+- Audit (truth-2): RFC 9846 delta pass on `rfc8446.md` (header lists what was checked): 15
+  `RFC9846-*` rows for its new requirements, ten rows' notes; `draft-work.md` row 33,
+  `spec-issues.md` row 37 (legacy_version: abort against "ignore").
 
 - Audit (truth-2, takeover): RFC8446-C.3-1 is implemented as a setting (`with_deterministic_ecdsa`,
   feature `ecdsa-rfc6979`), its mutation pending: the clause asks for RFC 6979 itself; ring,

@@ -138,3 +138,13 @@ RFC8446-D.1-3	B	S	truth-2	needs the CI run of mutation mut/truth-2-client-versio
 RFC8446-D.2-1	B	S	truth-2	needs the CI run of mutation mut/truth-2-server-ignores-supported-versions
 RFC8446-D.2-2	B	S	truth-2	needs the CI run of mutation mut/truth-2-server-1-3-unoffered
 RFC8446-D.2-3	B	S	truth-2	test strengthened (fragmented ClientHello) after mut/truth-2-server-version-alert survived run 46418160485; needs the CI run of mut/truth-2-server-version-alert-2 and -endpoint
+RFC8446-4.2.1-12	B	S	truth-2	re-judged against RFC 9846 (legacy_version now refused, RFC9846-4.2.3-1); needs the CI run of mut/truth-2-client-version-from-legacy
+RFC9846-4.2.2-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-ch-legacy-endpoint and -association
+RFC9846-4.2.3-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-sh-legacy
+RFC9846-4.3-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-trailing-byte
+RFC9846-4.3-2	B	S	truth-2	RFC 9846 delta, fixed (EncryptedExtensions server_name); needs the CI run of mut/truth-2-9846-ee-server-name
+RFC9846-4.3.7-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-duplicate-group
+RFC9846-4.3.8-1	B	M	truth-2	RFC 9846 delta, met by construction and tested; a mutation needs a key-share cache added to the code
+RFC9846-4.4.2-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-external-psk-pha
+RFC9846-4.7.3-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-key-update-gate
+RFC9846-6.1-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-close-notify-level

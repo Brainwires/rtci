@@ -394,6 +394,11 @@ pub(crate) struct Conn13 {
     /// A KeyUpdate of this side is waiting for its ACK, and whether another was asked for
     /// meanwhile.
     key_update_requested_by_peer: bool,
+    /// This side sent a KeyUpdate with update_requested and has had no KeyUpdate from the
+    /// peer since: RFC 9846 section 4.7.3, "Until receiving a subsequent KeyUpdate from the
+    /// peer, the sender MUST NOT send another KeyUpdate with request_update set to
+    /// "update_requested"".
+    awaiting_peer_key_update: bool,
     connection_id_request_outstanding: bool,
     connection_id_requests_received: u32,
     /// When a flight was last sent, answered or acknowledged.
@@ -521,6 +526,7 @@ impl Conn13 {
             fatal_alert_sent: None,
             fatal_alert_received: None,
             key_update_requested_by_peer: false,
+            awaiting_peer_key_update: false,
             connection_id_request_outstanding: false,
             connection_id_requests_received: 0,
             last_flight_activity: None,
@@ -1771,15 +1777,20 @@ impl Conn13 {
         };
         debug!("<- alert {description}");
         match *description {
-            // RFC 8446 section 6.1: both are closure alerts, and "Any data received after a
-            // closure alert has been received MUST be ignored" (RFC 9147 section 5.10). A
-            // user_canceled ends the reading as a close_notify does (the close_notify that
-            // "SHOULD" follow it is not read any more); the answer is this side's own
-            // close_notify.
-            alert::CLOSE_NOTIFY | alert::USER_CANCELED => {
+            // RFC 9846 section 6.1 (which obsoletes RFC 8446): after a close_notify "Any data
+            // received ... MUST be ignored" (RFC 9147 section 5.10); the answer is this
+            // side's own close_notify.
+            alert::CLOSE_NOTIFY => {
                 self.closed_by_peer = true;
                 self.closed = true;
                 self.send_alert(alert::CLOSE_NOTIFY);
+                Ok(())
+            }
+            // RFC 9846 section 6.1: a user_canceled "MUST be followed by a "close_notify"",
+            // and "Receiving implementations SHOULD continue to read data from the peer until
+            // a "close_notify" is received". It is noted, and the reading goes on.
+            alert::USER_CANCELED => {
+                debug!("dtls 1.3: the peer sent user_canceled; reading until its close_notify");
                 Ok(())
             }
             // Section 6.2: every other alert is an error alert, whatever its level says.
@@ -2118,11 +2129,18 @@ impl Conn13 {
         if self.send_epoch() >= MAX_SEND_EPOCH {
             return Err(Error::ErrSequenceNumberOverflow);
         }
+        // RFC 9846 section 4.7.3: no second update_requested before the peer's KeyUpdate;
+        // this side's keys are updated all the same.
+        let request_update = request_update && !self.awaiting_peer_key_update;
         self.send_post_handshake(
             FlightKind::KeyUpdate,
             KEY_UPDATE,
             key_update(request_update),
-        )
+        )?;
+        if request_update {
+            self.awaiting_peer_key_update = true;
+        }
+        Ok(())
     }
 
     /// The peer acknowledged this side's KeyUpdate: the next sending keys take over.
@@ -2295,6 +2313,7 @@ impl Conn13 {
             }
             KEY_UPDATE => {
                 let update_requested = parse_key_update(body)?;
+                self.awaiting_peer_key_update = false;
                 self.advance_read_keys()
                     .map_err(|err| refuse(alert::INTERNAL_ERROR, err))?;
                 if update_requested {

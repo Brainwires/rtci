@@ -400,6 +400,72 @@ fn an_empty_key_share_is_answered_with_a_hello_retry_request() -> Result<()> {
     Ok(())
 }
 
+/// RFC 9846 section 6.1 (which obsoletes RFC 8446): close_notify "MUST be sent with
+/// AlertLevel=warning". A server that answered with a HelloRetryRequest has no keys yet, so
+/// its close_notify on closing is a plaintext record whose level can be read: warning (1).
+#[test]
+fn a_close_notify_is_sent_at_level_warning() -> Result<()> {
+    let mut pair = Pair::new(client_builder(), no_cookies())?;
+    let up = take(&mut pair.client);
+    let (handshake_type, message_seq, body, sequence) = first_message(&up[0]);
+    assert_eq!(handshake_type, messages::CLIENT_HELLO);
+    let mut hello = Hello::parse(&body);
+    hello.set(
+        messages::EXT_SUPPORTED_GROUPS,
+        u16_list(&[X25519, SECP256R1]),
+    );
+    hello.set(messages::EXT_KEY_SHARE, client_key_shares(&[]));
+    pair.deliver_to_server(vec![handshake_datagram(
+        messages::CLIENT_HELLO,
+        message_seq,
+        &hello.encode(),
+        sequence,
+    )]);
+    let retry = take(&mut pair.server);
+    assert!(plaintext_alerts(&retry).is_empty(), "a HelloRetryRequest");
+    let now = pair.now;
+    pair.server.close(now)?;
+    assert_eq!(
+        plaintext_alerts(&take(&mut pair.server)),
+        vec![(1, alert::CLOSE_NOTIFY)]
+    );
+    Ok(())
+}
+
+/// RFC 9846 section 4.3.7: "The "named_group_list" MUST NOT contain any duplicate entries."
+/// Section 4.3.8: "Clients and Servers MUST NOT reuse a key share for multiple connections."
+/// Two ClientHellos of one configuration: each lists every group once, and their key shares
+/// differ.
+#[test]
+fn groups_are_listed_once_and_key_shares_are_fresh_per_connection() -> Result<()> {
+    let hello = || -> Result<Hello> {
+        let mut pair = Pair::new(client_builder(), no_cookies())?;
+        let up = take(&mut pair.client);
+        let (handshake_type, _, body, _) = first_message(&up[0]);
+        assert_eq!(handshake_type, messages::CLIENT_HELLO);
+        Ok(Hello::parse(&body))
+    };
+    let (first, second) = (hello()?, hello()?);
+    let groups = first
+        .get(messages::EXT_SUPPORTED_GROUPS)
+        .expect("supported_groups")
+        .to_vec();
+    let groups: Vec<u16> = groups[2..]
+        .chunks(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    let mut unique = groups.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), groups.len(), "{groups:04x?}");
+    assert_ne!(
+        first.get(messages::EXT_KEY_SHARE),
+        second.get(messages::EXT_KEY_SHARE),
+        "a key share used for two connections"
+    );
+    Ok(())
+}
+
 /// RFC 8446 section 4.1.2: the compression methods of a TLS 1.3 ClientHello are exactly
 /// one zero byte; anything else is an illegal_parameter.
 #[test]
@@ -677,8 +743,8 @@ fn a_second_client_hello_that_changes_the_suite_is_an_illegal_parameter() -> Res
 
 /// RFC 8446 section 4.1.3: the session id echo is what the client sent (nothing), the suite
 /// one it offered, the compression method zero; anything else is an illegal_parameter. The
-/// same for a HelloRetryRequest (section 4.1.4). Its legacy_version is ignored (section 4.2.1,
-/// the next test).
+/// same for a HelloRetryRequest (section 4.1.4). A legacy_version other than {254, 253} is a
+/// protocol_version (RFC 9846 section 4.2.3, the next test).
 #[test]
 fn a_server_hello_or_retry_request_with_wrong_fixed_fields_is_an_illegal_parameter() -> Result<()> {
     let changes: Vec<(&str, Box<dyn Fn(&mut Answer)>)> = vec![
@@ -714,35 +780,93 @@ fn a_server_hello_or_retry_request_with_wrong_fixed_fields_is_an_illegal_paramet
     Ok(())
 }
 
-/// RFC 8446 section 4.2.1: when the ServerHello carries "supported_versions", "clients MUST
-/// ignore the ServerHello.legacy_version value and MUST use only the "supported_versions"
-/// extension to determine the selected version". A ServerHello, or a HelloRetryRequest,
-/// whose legacy_version is not {254, 253} (RFC 9147 section 5.4 binds the sender) is taken by
-/// its supported_versions: no alert, and the handshake goes on.
+/// RFC 9846 section 4.2.3 (which obsoletes RFC 8446): "A client which receives a TLS 1.3
+/// Server Hello with a legacy_version value not equal to 0x0303 MUST abort the handshake with
+/// a "protocol_version" alert" ({254, 253} in DTLS 1.3, RFC 9147 section 5.4). The same for a
+/// HelloRetryRequest, whose fields have the ServerHello's meaning (section 4.2.4). The
+/// version itself is still the one supported_versions selects (section 4.3.1,
+/// `the_version_is_negotiated_between_dtls_1_2_and_1_3`).
 #[test]
-fn a_server_hello_or_retry_request_with_another_legacy_version_is_taken() -> Result<()> {
+fn a_server_hello_or_retry_request_with_another_legacy_version_is_a_protocol_version() -> Result<()>
+{
     let client =
         || client_builder().with_cipher_suites(vec![CipherSuiteId::Tls_Aes_128_Gcm_Sha256]);
-    for legacy_version in [0xfeff, 0x0303, 0x0000] {
-        // A ServerHello: the client waits for EncryptedExtensions.
+    for legacy_version in [0xfeff, 0x0303, 0xfefc, 0x0000] {
+        // A ServerHello (no cookie exchange) and a HelloRetryRequest (with it).
+        for server in [no_cookies(), server_builder()] {
+            let mut pair = Pair::new(client(), server)?;
+            assert_eq!(
+                client_refuses(&mut pair, |answer| answer.legacy_version = legacy_version),
+                fatal(alert::PROTOCOL_VERSION),
+                "{legacy_version:#06x}"
+            );
+            assert!(
+                pair.client.is_connection_failed(&server_addr()),
+                "{legacy_version:#06x}"
+            );
+        }
+        // {254, 253} itself goes on (the answer as the server wrote it).
         let mut pair = Pair::new(client(), no_cookies())?;
-        let sent = client_answers(&mut pair, |answer| answer.legacy_version = legacy_version);
-        assert!(plaintext_alerts(&sent).is_empty(), "{legacy_version:#06x}");
-        assert!(!pair.client.is_connection_failed(&server_addr()));
+        let sent = client_answers(&mut pair, |_| {});
+        assert!(plaintext_alerts(&sent).is_empty());
         assert_eq!(
             pair.client_conn().state,
-            HandshakeState::ClientWaitEncryptedExtensions,
-            "{legacy_version:#06x}"
+            HandshakeState::ClientWaitEncryptedExtensions
         );
-        // A HelloRetryRequest: the client answers with its second ClientHello.
-        let mut pair = Pair::new(client(), server_builder())?;
-        let sent = client_answers(&mut pair, |answer| answer.legacy_version = legacy_version);
-        assert!(plaintext_alerts(&sent).is_empty(), "{legacy_version:#06x}");
-        assert!(!pair.client.is_connection_failed(&server_addr()));
+    }
+    Ok(())
+}
+
+/// RFC 9846 section 4.2.2: "A server which receives a legacy_version value not equal to
+/// 0x0303 MUST abort the handshake with a "protocol_version" alert" ({254, 253} in DTLS 1.3,
+/// RFC 9147 section 5.3). A ClientHello offering DTLS 1.3 with another legacy_version:
+/// refused by the endpoint before any cookie exchange when it comes whole, and by the
+/// association that put it together when it comes in two fragments.
+#[test]
+fn a_dtls_1_3_client_hello_with_another_legacy_version_is_a_protocol_version() -> Result<()> {
+    for legacy_version in [0xfeff, 0x0303, 0xfefc] {
+        for server in [no_cookies(), server_builder()] {
+            let answer = server_answers(server, |hello| hello.legacy_version = legacy_version)?;
+            assert_eq!(
+                plaintext_alerts(&answer),
+                fatal(alert::PROTOCOL_VERSION),
+                "whole, {legacy_version:#06x}"
+            );
+        }
+        // Two fragments, two records: an association reassembles it (cookie exchange on).
+        let mut pair = Pair::new(client_builder(), server_builder())?;
+        let up = take(&mut pair.client);
+        let (handshake_type, message_seq, body, sequence) = first_message(&up[0]);
+        assert_eq!(handshake_type, messages::CLIENT_HELLO);
+        let mut hello = Hello::parse(&body);
+        hello.legacy_version = legacy_version;
+        let body = hello.encode();
+        let half = body.len() / 2;
+        let fragments = [(0, &body[..half]), (half, &body[half..])];
+        let datagrams = fragments
+            .iter()
+            .enumerate()
+            .map(|(index, (offset, piece))| {
+                BytesMut::from(
+                    &plaintext_record(
+                        CONTENT_TYPE_HANDSHAKE,
+                        sequence + index as u64,
+                        &messages::handshake_fragment(
+                            messages::CLIENT_HELLO,
+                            body.len(),
+                            message_seq,
+                            *offset,
+                            piece,
+                        ),
+                    )[..],
+                )
+            })
+            .collect();
+        pair.deliver_to_server(datagrams);
         assert_eq!(
-            first_message(&sent[0]).0,
-            messages::CLIENT_HELLO,
-            "{legacy_version:#06x}"
+            plaintext_alerts(&take(&mut pair.server)),
+            fatal(alert::PROTOCOL_VERSION),
+            "fragmented, {legacy_version:#06x}"
         );
     }
     Ok(())
@@ -918,6 +1042,57 @@ fn encrypted_extensions_with_forbidden_or_unoffered_extensions_are_refused() -> 
         &encrypted_extensions(&[]),
         EPOCH_HANDSHAKE,
     ))?;
+    Ok(())
+}
+
+/// RFC 9846 section 4.3: "When processing an extension, receivers MUST abort the handshake
+/// with a "decode_error" alert if there is data left over after parsing the structure". In
+/// EncryptedExtensions: a server_name with content (RFC 6066 section 3: it "SHALL be
+/// empty"), a use_srtp answer and an ALPN answer each with a byte after the structure.
+#[test]
+fn an_extension_with_data_after_its_structure_is_a_decode_error() -> Result<()> {
+    use crate::extension::extension_use_srtp::SrtpProtectionProfile;
+    let profile = SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm;
+    let client = || {
+        client_builder()
+            .with_server_name("localhost".to_owned())
+            .with_srtp_protection_profiles(vec![profile])
+            .with_alpn_protocols(vec!["webrtc".to_owned()])
+    };
+    let mut use_srtp = vec![0, 2];
+    use_srtp.extend_from_slice(&(profile as u16).to_be_bytes());
+    use_srtp.push(0); // the empty MKI
+    let mut alpn = vec![0, 7, 6];
+    alpn.extend_from_slice(b"webrtc");
+    let answers = |extra: &[u8]| {
+        let with = |data: &Vec<u8>| [data.as_slice(), extra].concat();
+        vec![
+            (messages::EXT_USE_SRTP, with(&use_srtp)),
+            (messages::EXT_ALPN, with(&alpn)),
+        ]
+    };
+    // Well formed, the answers are taken.
+    let mut pair = client_after_server_hello(client())?;
+    taken(pair.client_conn().on_handshake_message(
+        messages::ENCRYPTED_EXTENSIONS,
+        &encrypted_extensions(&[answers(&[]), vec![(messages::EXT_SERVER_NAME, vec![])]].concat()),
+        EPOCH_HANDSHAKE,
+    ))?;
+    // One extension at a time with a byte after its structure.
+    let cases = [
+        ("server_name", vec![(messages::EXT_SERVER_NAME, vec![0])]),
+        ("use_srtp", vec![answers(&[0])[0].clone()]),
+        ("alpn", vec![answers(&[0])[1].clone()]),
+    ];
+    for (what, extensions) in cases {
+        let mut pair = client_after_server_hello(client())?;
+        let outcome = pair.client_conn().on_handshake_message(
+            messages::ENCRYPTED_EXTENSIONS,
+            &encrypted_extensions(&extensions),
+            EPOCH_HANDSHAKE,
+        );
+        assert_eq!(refusal_alert(outcome), Some(alert::DECODE_ERROR), "{what}");
+    }
     Ok(())
 }
 
@@ -2000,6 +2175,35 @@ fn rsa_keys_above_8192_bits_are_refused() -> Result<()> {
 // RFC 9147: the last epoch, closure, a new association, ACKs, CCM_8.
 // ----------------------------------------------------------------------------------------
 
+/// RFC 9846 section 4.7.3: "Until receiving a subsequent KeyUpdate from the peer, the sender
+/// MUST NOT send another KeyUpdate with request_update set to "update_requested"". The
+/// client asks for an update; the server, at its last epoch, acknowledges and sends no
+/// KeyUpdate of its own; the client's next KeyUpdate updates its keys without asking again.
+#[test]
+fn no_second_update_request_before_the_peers_key_update() -> Result<()> {
+    let mut pair = Pair::new(client_builder(), no_cookies())?.complete();
+    pair.server_conn().set_send_epoch_for_test(MAX_SEND_EPOCH);
+    let request = |conn: &Conn13| -> Vec<u8> {
+        conn.post_handshake
+            .iter()
+            .rev()
+            .find(|flight| flight.kind == FlightKind::KeyUpdate)
+            .map(|flight| flight.messages[0].body.clone())
+            .expect("a KeyUpdate in flight")
+    };
+    pair.client_conn().send_key_update(true)?;
+    assert_eq!(request(pair.client_conn()), vec![1], "update_requested");
+    pair.run();
+    assert!(!pair.client_conn().key_update_outstanding(), "acknowledged");
+    pair.client_conn().send_key_update(true)?;
+    assert_eq!(
+        request(pair.client_conn()),
+        vec![0],
+        "no second update_requested before the server's KeyUpdate"
+    );
+    Ok(())
+}
+
 /// RFC 9147 sections 4.2.1, 6.1 and 8: the epoch never passes 2^48-1. At it no KeyUpdate
 /// is sent, none in answer to the peer's either, and when the keys run out the association
 /// is closed rather than the epoch wrapped.
@@ -2536,12 +2740,13 @@ fn an_alert_of_an_unknown_type_is_an_error_alert() -> Result<()> {
     Ok(())
 }
 
-/// RFC 8446 section 6.1: closure alerts are close_notify and user_canceled; "Any data
-/// received after a closure alert has been received MUST be ignored" (RFC 9147 section 5.10:
-/// after it by epoch and sequence number). A protected user_canceled followed by data, in
-/// the same datagram and in a later one: the data is not read.
+/// RFC 9846 section 6.1 (which obsoletes RFC 8446): a user_canceled "MUST be followed by a
+/// "close_notify"", and "Receiving implementations SHOULD continue to read data from the peer
+/// until a "close_notify" is received". A protected user_canceled followed by data, in the
+/// same datagram and in a later one: the data is read, the association goes on, and the
+/// close_notify that follows ends the reading.
 #[test]
-fn data_after_a_user_canceled_is_ignored() -> Result<()> {
+fn data_after_a_user_canceled_is_read_until_the_close_notify() -> Result<()> {
     for together in [false, true] {
         let mut pair = Pair::new(client_builder(), no_cookies())?.complete();
         let canceled = pair
@@ -2552,6 +2757,14 @@ fn data_after_a_user_canceled_is_ignored() -> Result<()> {
             .server_conn()
             .seal_for_fuzzing(CONTENT_TYPE_APPLICATION_DATA, b"after the user_canceled")
             .expect("a record");
+        let close = pair
+            .server_conn()
+            .seal_for_fuzzing(CONTENT_TYPE_ALERT, &[1, alert::CLOSE_NOTIFY])
+            .expect("a record");
+        let last = pair
+            .server_conn()
+            .seal_for_fuzzing(CONTENT_TYPE_APPLICATION_DATA, b"after the close_notify")
+            .expect("a record");
         pair.to_client.clear();
         if together {
             let mut datagram = BytesMut::from(&canceled[..]);
@@ -2561,13 +2774,21 @@ fn data_after_a_user_canceled_is_ignored() -> Result<()> {
             pair.deliver_to_client(vec![BytesMut::from(&canceled[..])]);
             pair.deliver_to_client(vec![BytesMut::from(&after[..])]);
         }
-        assert!(
-            application_data(&pair.to_client).is_empty(),
+        assert_eq!(
+            application_data(&pair.to_client),
+            vec![b"after the user_canceled".to_vec()],
             "together: {together}"
         );
         assert!(
             !pair.client.is_connection_failed(&server_addr()),
-            "together: {together}: a closure alert, not an error alert"
+            "together: {together}: not an error alert"
+        );
+        pair.to_client.clear();
+        pair.deliver_to_client(vec![BytesMut::from(&close[..])]);
+        pair.deliver_to_client(vec![BytesMut::from(&last[..])]);
+        assert!(
+            application_data(&pair.to_client).is_empty(),
+            "together: {together}: nothing is read after the close_notify"
         );
     }
     Ok(())
