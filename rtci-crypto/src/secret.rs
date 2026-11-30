@@ -241,8 +241,11 @@ pub(crate) mod record_depth {
     pub(crate) const RUSTCRYPTO_AES_PORTABLE: usize = optimised(4 * 1024);
     /// RustCrypto's AES key set-up and one block (the SRTP key derivation over the master key,
     /// `common::block_encrypt`) on a CPU without AES hardware: overwritten in every build,
-    /// whatever the record setting. Measured by the probe below for AES-128, -192 and -256.
-    pub(crate) const RUSTCRYPTO_AES_KEY_SETUP: usize = optimised(4 * 1024);
+    /// whatever the record setting. Measured by the probe below for AES-128, -192 and -256: at
+    /// most 5,240 bytes on CPUs without AES hardware (emulated Nehalem and qemu64, run
+    /// 46339769787: 4,968 / 5,240 / 5,224), less with `--cfg aes_force_soft` on AES hardware;
+    /// 8 KiB is that depth times 1.5.
+    pub(crate) const RUSTCRYPTO_AES_KEY_SETUP: usize = optimised(8 * 1024);
     /// The ring provider's HMAC-SHA1 (RustCrypto `hmac` / `sha1`) on a CPU without SHA
     /// instructions, where `sha1` runs its portable code ([`super::rustcrypto_sha1_hardware`]).
     #[cfg(feature = "crypto-ring")]
