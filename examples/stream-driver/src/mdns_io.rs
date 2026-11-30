@@ -99,7 +99,9 @@ impl MdnsEgress {
 /// The IPv4 mDNS socket: port 5353, joined to 224.0.0.251 (as rtci-mdns' `MulticastSocket`) on
 /// the interface of each of `interfaces`.
 pub(crate) fn mdns_v4(interfaces: Vec<IpAddr>) -> MulticastConfig {
-    MulticastConfig::mdns(MDNS_MULTICAST_IPV4.into(), interfaces)
+    let mut config = MulticastConfig::mdns(MDNS_MULTICAST_IPV4.into(), interfaces);
+    config.port = 5354;
+    config
 }
 
 /// The IPv6 mDNS socket: `[::]:5353`, IPv6 only, joined to ff02::fb on the interface of each of
