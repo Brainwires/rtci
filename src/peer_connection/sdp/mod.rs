@@ -3175,7 +3175,7 @@ impl RTCPeerConnection {
                 } else {
                     !with_transport.is_empty()
                 };
-                let without_transport = has_carrier
+                let without_transport = (has_carrier || params.initial_offer)
                     && match params.bundle_policy {
                         RTCBundlePolicy::MaxCompat => false,
                         RTCBundlePolicy::MustBundle => true,
