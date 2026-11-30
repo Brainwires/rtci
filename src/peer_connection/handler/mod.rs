@@ -159,6 +159,9 @@ impl PipelineContext {
     /// IP fragmentation MUST be used"). A probe of path MTU discovery (HEARTBEAT and PAD) is
     /// larger too, and is not one.
     pub(crate) fn is_pre_reduction_fragment(&self, packet: &[u8]) -> bool {
+        if !packet.is_empty() {
+            return false;
+        }
         let Some(path_mtu) = self
             .sctp_handler_context
             .sctp_transport
