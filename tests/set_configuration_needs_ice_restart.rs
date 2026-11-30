@@ -129,6 +129,10 @@ fn new_servers_while_gathering_before_any_local_description_make_new_credentials
     let before = ufrag(&pc.create_offer(None)?.sdp);
     pc.set_configuration(config("stun:192.0.2.31:3478"))?;
     let offer = pc.create_offer(None)?;
-    assert_ne!(ufrag(&offer.sdp), before, "the offer has new ICE credentials");
+    assert_ne!(
+        ufrag(&offer.sdp),
+        before,
+        "the offer has new ICE credentials"
+    );
     Ok(())
 }

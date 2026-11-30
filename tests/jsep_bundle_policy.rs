@@ -317,7 +317,10 @@ a=rtpmap:{format}
         section("audio", "3", "111 opus/48000/2"),
     ));
     for (policy, accepted) in [
-        (Some(RTCBundlePolicy::MustBundle), [true, true, false, false]),
+        (
+            Some(RTCBundlePolicy::MustBundle),
+            [true, true, false, false],
+        ),
         (Some(RTCBundlePolicy::Balanced), [true, true, false, false]),
         (None, [true, true, false, false]),
         (Some(RTCBundlePolicy::MaxCompat), [true, true, true, true]),

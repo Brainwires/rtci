@@ -1638,13 +1638,8 @@ fn test_a_name_lost_after_the_candidates_are_closed_renames_them_at_the_restart_
         assert_eq!(a.get_local_candidates()[0].address(), lost);
         if nominated {
             a.add_remote_candidate(host(addr(REMOTE_A))).unwrap();
-            a.start_connectivity_checks(
-                now,
-                true,
-                REMOTE_UFRAG.to_owned(),
-                REMOTE_PWD.to_owned(),
-            )
-            .unwrap();
+            a.start_connectivity_checks(now, true, REMOTE_UFRAG.to_owned(), REMOTE_PWD.to_owned())
+                .unwrap();
         }
         let probed = first_mdns_write(&mut a, now).expect("a probe");
         let at = now + probed;
