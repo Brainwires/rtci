@@ -320,6 +320,25 @@ fn with_connection_ids_a_forged_change_cipher_spec_does_not_end_the_association(
                 .connection_mut(&peer)
                 .and_then(|conn| conn.state.receive_connection_id().map(<[u8]>::to_vec))
                 .expect("a connection id was negotiated");
+            // A protected record without the id is not this association's: it is discarded
+            // before it is opened, so it is not even counted as a record that failed
+            // authentication (`invalid_records`, what `with_invalid_record_limit` bounds).
+            let invalid_before = victim.connection_mut(&peer).unwrap().invalid_records;
+            for (n, body) in [vec![0x01], vec![0x02], vec![]].into_iter().enumerate() {
+                assert_discarded(
+                    pair.now,
+                    victim,
+                    peer,
+                    change_cipher_spec(1, 3_000_000 + n as u64, &body),
+                    &format!("{suite}: ChangeCipherSpec without the connection id"),
+                );
+            }
+            assert_eq!(
+                victim.connection_mut(&peer).unwrap().invalid_records,
+                invalid_before,
+                "{suite}: a ChangeCipherSpec without the connection id was opened as this \
+                 association's record"
+            );
             let mut forged = forgeries();
             for (n, body) in [vec![0x01], vec![0x02], vec![0x5a; 40]]
                 .into_iter()

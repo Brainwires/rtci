@@ -27,6 +27,8 @@ mod agent_open_rows_test;
 #[cfg(test)]
 mod agent_ported_test;
 #[cfg(test)]
+mod agent_relay_policy_restart_test;
+#[cfg(test)]
 mod agent_rfc6544_mdns_test;
 #[cfg(test)]
 mod agent_rfc7675_test;
@@ -252,9 +254,9 @@ impl UnpairedRemote {
 pub(crate) struct PreviousGeneration {
     /// The local credentials of the replaced generation: the peer's consent requests on the
     /// old pair name this fragment and are signed with this password.
-    pub(crate) local_credentials: Credentials,
+    pub(crate) local_credentials: ErasedCredentials,
     /// The peer's credentials of the replaced generation, for our own consent requests.
-    pub(crate) remote_credentials: Credentials,
+    pub(crate) remote_credentials: ErasedCredentials,
     /// The PRIORITY attribute of the consent requests.
     pub(crate) priority: u32,
     /// When the peer last consented (a lite agent: when it last sent an authenticated request).
@@ -304,17 +306,66 @@ pub struct Credentials {
     pub pwd: String,
 }
 
+/// [`Credentials`] as the agent keeps them: the password (the `MESSAGE-INTEGRITY` key) is
+/// overwritten when the value is dropped or replaced, so no copy the agent held is freed with
+/// it (the crate's key-erasure rule, docs/key-erasure.md). The public [`Credentials`] keeps its
+/// public fields; this wrapper is how the agent stores them.
+#[derive(Default, Clone)]
+pub(crate) struct ErasedCredentials(Credentials);
+
+impl From<Credentials> for ErasedCredentials {
+    fn from(credentials: Credentials) -> Self {
+        Self(credentials)
+    }
+}
+
+impl std::ops::Deref for ErasedCredentials {
+    type Target = Credentials;
+    fn deref(&self) -> &Credentials {
+        &self.0
+    }
+}
+
+/// Overwrites the passwords (TURN credentials) of `urls` in place, before they are freed.
+pub(crate) fn erase_url_passwords(urls: &mut [Url]) {
+    for url in urls {
+        zeroize::Zeroize::zeroize(&mut url.password);
+    }
+}
+
+/// The agent's copies of the TURN passwords are overwritten when it is dropped (its ICE
+/// passwords are in [`ErasedCredentials`]).
+impl Drop for Agent {
+    fn drop(&mut self) {
+        erase_url_passwords(&mut self.urls);
+    }
+}
+
+/// Tests set a field in place; the agent itself replaces whole values, which erases the old.
+#[cfg(test)]
+impl std::ops::DerefMut for ErasedCredentials {
+    fn deref_mut(&mut self) -> &mut Credentials {
+        &mut self.0
+    }
+}
+
+impl Drop for ErasedCredentials {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0.pwd);
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct UfragPwd {
-    pub(crate) local_credentials: Credentials,
-    pub(crate) remote_credentials: Option<Credentials>,
+    pub(crate) local_credentials: ErasedCredentials,
+    pub(crate) remote_credentials: Option<ErasedCredentials>,
     /// Credentials generated for an ICE restart that has not been applied yet.
     ///
     /// JSEP requires `createOffer` to be free of side effects, so the offer advertises these
     /// while the live session keeps authenticating with `local_credentials`. They are installed
     /// by [`Agent::apply_restart`] when the local description is set. If the offer is discarded,
     /// they are simply dropped and the existing session is undisturbed.
-    pub(crate) pending_local_credentials: Option<Credentials>,
+    pub(crate) pending_local_credentials: Option<ErasedCredentials>,
 }
 
 /// RFC 8445 Section 7.3: "the agent MUST consider the username to be valid if it consists of
@@ -510,6 +561,12 @@ pub struct Agent {
     pub(crate) retired_media_path: Option<(MediaPath, Instant)>,
     /// The credentials and consent state that go with `previous_media_path`.
     pub(crate) previous_generation: Option<PreviousGeneration>,
+    /// The type of the local candidate `previous_media_path` leaves from (a learned one's: its
+    /// base's), so that a later restart can tell whether the candidate types then allowed
+    /// still allow it ([`Agent::set_candidate_types`]).
+    pub(crate) previous_media_path_type: Option<CandidateType>,
+    /// The same for `retired_media_path`.
+    pub(crate) retired_media_path_type: Option<CandidateType>,
     /// The session an ICE restart replaced, while that restart can be taken back
     /// ([`Agent::apply_restart_revertible`]).
     pub(crate) restart_undo: Option<Box<restart_undo::RestartUndo>>,
@@ -547,7 +604,6 @@ pub struct Agent {
     pub(crate) early_requests: Vec<EarlyRequest>,
 
     // the following variables won't be changed after init_with_defaults()
-    pub(crate) insecure_skip_verify: bool,
     pub(crate) max_binding_requests: u16,
     pub(crate) host_acceptance_min_wait: Duration,
     pub(crate) srflx_acceptance_min_wait: Duration,
@@ -591,6 +647,11 @@ pub struct Agent {
     /// `QueryAndGather` without a fixed `mdns_local_ip`: the `<uuid>.local` name each local
     /// address is published under, one per address, made when its first host candidate is added.
     pub(crate) mdns_local_names: Vec<(IpAddr, String)>,
+    /// mDNS names lost to another host (RFC 6762 section 9) after this session's candidates
+    /// could no longer be conveyed (end-of-candidates, or a nominated pair; RFC 8838 section
+    /// 13): the lost name and its replacement. The session's candidates keep the name they
+    /// were conveyed with; the next ICE restart gives the kept ones the new name.
+    pub(crate) mdns_deferred_renames: Vec<(String, String)>,
     /// `QueryAndGather`: the `<uuid>.local` name each local address whose name could not be
     /// registered goes out under (never published), reused for its other candidates.
     pub(crate) mdns_unpublished_names: Vec<(IpAddr, String)>,
@@ -803,12 +864,12 @@ impl Agent {
             previous_media_path: None,
             retired_media_path: None,
             previous_generation: None,
+            previous_media_path_type: None,
+            retired_media_path_type: None,
             restart_undo: None,
             candidate_pairs: vec![],
 
             connection_state: ConnectionState::New,
-
-            insecure_skip_verify: config.insecure_skip_verify,
 
             //started_ch_tx: MuteSome(started_ch_tx)),
 
@@ -894,6 +955,7 @@ impl Agent {
             mdns_local_name,
             mdns_local_ip: config.multicast_dns_local_ip,
             mdns_local_names: Vec::new(),
+            mdns_deferred_renames: Vec::new(),
             mdns_unpublished_names: Vec::new(),
             mdns_fail_closed: config.multicast_dns_fail_closed,
             mdns_publishing: config.multicast_dns_publishing,
@@ -1269,6 +1331,7 @@ impl Agent {
             );
             self.mdns_known_public.clear();
         }
+        erase_url_passwords(&mut self.urls);
         self.urls = urls;
     }
 
@@ -1544,20 +1607,43 @@ impl Agent {
         // it orders the candidates, and the rank the low one, so that two candidates of one
         // precedence still have unique priorities (Section 5.2: "each candidate MUST have a
         // unique priority").
+        //
+        // A TCP candidate keeps RFC 6544 section 4.2's form, "local preference = (2^13) *
+        // direction-pref + other-pref", the precedence going into other-pref ("the preference
+        // for the particular IP address from which the candidate was obtained"), followed by
+        // the rank: an active and a passive candidate on one address must not share a priority
+        // (two lite agents pick their pair by it, RFC 8445 Section 8.2, and the controlling
+        // one opens the connection of an active-to-passive pair, RFC 6544 Section 6.1).
         if self.lite && self.is_dual_stack_or_ipv6(c) {
             let precedence = rfc6724_precedence(c.addr().ip());
-            let local_preference = (u16::from(precedence) << 8) | (255 - rank.min(255));
+            let local_preference = if c.network_type().is_tcp() {
+                (1u16 << 13) * c.tcp_direction_pref()
+                    + ((u16::from(precedence) << 7) | (127 - rank.min(127)))
+            } else {
+                (u16::from(precedence) << 8) | (255 - rank.min(255))
+            };
             c.priority_override = (u32::from(c.type_preference(c.candidate_type())) << 24)
                 + (u32::from(local_preference) << 8)
                 + 256u32.saturating_sub(u32::from(c.component()));
         }
     }
 
-    /// Whether the agent is dual-stack or IPv6-only: its network types include an IPv6 one,
-    /// or it holds (or is given) an IPv6 candidate.
+    /// RFC 8445 Section 5.2: "If a host is IPv6 or dual stack, the local preference value
+    /// SHOULD be set to the precedence value for IP addresses ... If a host is IPv4 only, the
+    /// local preference value SHOULD be set to 65535." Whether the host is IPv6 or dual stack
+    /// is judged from the candidates the agent holds when `c` is ranked, `c` included (not
+    /// from the configured network types, which by default allow IPv6 on any host): an
+    /// IPv6 candidate, or an IPv4 one beside held IPv6 ones.
+    ///
+    /// Candidates come one at a time, and a signalled priority does not change (re-ranking
+    /// would need the candidates conveyed again): an IPv4-only host's candidates keep 65535
+    /// (less their rank) after an IPv6 candidate comes; that candidate, and every one after
+    /// it, take the precedence form. Priorities stay unique ("each candidate MUST be assigned a
+    /// unique priority"): the IPv4-only forms (65535 less the rank for UDP; other-pref 8191
+    /// less the rank for TCP) lie above the precedence forms of the same kind (at most
+    /// `50 << 8 | 255`; other-pref at most `50 << 7 | 127`).
     fn is_dual_stack_or_ipv6(&self, c: &Candidate) -> bool {
-        self.network_types.iter().any(|t| t.is_ipv6())
-            || c.network_type().is_ipv6()
+        c.network_type().is_ipv6()
             || self
                 .local_candidates
                 .iter()
@@ -1691,6 +1777,58 @@ impl Agent {
     pub fn set_multicast_dns_destination_reported(&mut self, reported: bool) {
         if let Some(mdns_conn) = self.mdns.as_mut() {
             mdns_conn.set_destination_reported(reported);
+        }
+    }
+
+    /// Feeds a datagram received on the host's mDNS socket (local port 5353) together with
+    /// the destination address of its IP header, as the driver read it (`IP_PKTINFO`,
+    /// `IPV6_PKTINFO`, `IP_RECVDSTADDR`): `224.0.0.251` or `ff02::fb` for one that arrived on
+    /// the group, the host's own address for one sent to it by unicast. Otherwise as
+    /// `handle_read`, and a datagram that is not the mDNS socket's (its local address is a
+    /// local candidate's, or not on port 5353) is read as `handle_read` reads it.
+    ///
+    /// With the destination known, the mDNS connection applies the RFC 6762 rules that turn
+    /// on it, whatever [`AgentConfig::multicast_dns_destination_reported`] says: a query
+    /// received by direct unicast is answered as a "QU" question, and only when its source is
+    /// on the link (section 5.5); a unicast response is taken only for a recent question that
+    /// asked for one (section 6); a response that arrived on the group is on the link whatever
+    /// its source (section 11). The link is the one
+    /// [`set_multicast_dns_on_link_subnets`](Self::set_multicast_dns_on_link_subnets) gives,
+    /// else the scope of the source address.
+    pub fn handle_mdns_datagram(&mut self, msg: TaggedBytesMut, destination: IpAddr) -> Result<()> {
+        let mdns_socket = msg.transport.local_addr.port() == mdns::MDNS_PORT
+            && self
+                .find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
+                .is_none();
+        self.read_datagram(msg, mdns_socket.then_some(destination))
+    }
+
+    /// The host's network may have changed: it woke from sleep, a link came up or changed, an
+    /// address changed. The agent's mDNS responder and resolver start over
+    /// (`Mdns::network_changed` of rtci-mdns): the address cache is
+    /// emptied (RFC 6762 section 10.3, "cache flush on topology change"), and every published
+    /// name is probed for again and announced (section 8: "whenever a Multicast DNS responder
+    /// starts up, wakes up from sleep, receives an indication of a network interface 'Link
+    /// Change' event, or has any other reason to believe that its network connectivity may
+    /// have changed in some relevant way, it MUST perform the two startup steps"; section
+    /// 10.2: the announcements after reconnection). A no-op without mDNS.
+    pub fn multicast_dns_network_changed(&mut self) {
+        if let Some(mdns) = self.mdns.as_mut() {
+            mdns.network_changed();
+        }
+    }
+
+    /// Sets the subnets of the link the mDNS socket is on, as (address, prefix length) pairs
+    /// (the driver enumerates the interfaces; the agent cannot know their prefixes). RFC 6762
+    /// section 5.5: a responder checks "that the source address in the query packet matches
+    /// the local subnet for that link (or, in the case of IPv6, the source address has an
+    /// on-link prefix) and silently ignore[s] the packet if not"; section 11 holds the senders
+    /// of answers to the same test. Empty (the default): the scope of the source address
+    /// decides (private, shared, link-local and loopback IPv4; link-local, unique-local and
+    /// loopback IPv6).
+    pub fn set_multicast_dns_on_link_subnets(&mut self, subnets: Vec<(IpAddr, u8)>) {
+        if let Some(mdns_conn) = self.mdns.as_mut() {
+            mdns_conn.set_on_link_subnets(subnets);
         }
     }
 
@@ -2044,6 +2182,30 @@ impl Agent {
                 *published = name.clone();
             }
         }
+        // RFC 8838 section 13: "an agent MUST NOT trickle any new candidates within an ICE
+        // session after nomination of a candidate pair", nor after its end-of-candidates. A
+        // renamed candidate is a candidate the peer does not have: in a session where none
+        // may be conveyed any more, the candidates keep the name they were conveyed with (the
+        // path runs on addresses, not names), and the next ICE restart, which conveys a new
+        // set, gives them the new one. A candidate of a staged restart is the next session's.
+        let conveying_closed = (self.local_gathering_complete || self.selected_pair.is_some())
+            && !self.has_pending_restart();
+        if conveying_closed {
+            for (_, deferred) in &mut self.mdns_deferred_renames {
+                if deferred == lost {
+                    *deferred = name.clone();
+                }
+            }
+            if self.local_candidates.iter().any(|c| c.address == lost) {
+                warn!(
+                    "[{}]: the candidates named {} keep that name until an ICE restart: none may be conveyed in this session any more",
+                    self.get_name(),
+                    lost
+                );
+                self.mdns_deferred_renames.push((lost.to_owned(), name));
+            }
+            return;
+        }
         for c in &mut self.local_candidates {
             if c.address == lost {
                 c.address = name.clone();
@@ -2092,6 +2254,18 @@ impl Agent {
     /// [`Agent::set_failed_without_end_of_candidates`]). An ICE restart starts a new generation.
     pub fn set_remote_end_of_candidates(&mut self) {
         self.remote_end_of_candidates = true;
+        self.request_connectivity_check();
+    }
+
+    /// RFC 9429 Section 5.7: the local description that began this agent's gathering was
+    /// rolled back before any answer ("Any resources or candidates that were allocated by the
+    /// abandoned local description are discarded"). Its local candidates go, with the pairs
+    /// and what the checks taught; the credentials stay; local gathering starts again with
+    /// the candidates added next.
+    pub fn discard_gathering(&mut self) {
+        self.delete_all_candidates(false);
+        self.local_gathering_complete = false;
+        self.remote_end_of_candidates = false;
         self.request_connectivity_check();
     }
 
@@ -2222,10 +2396,13 @@ impl Agent {
             return Err(Error::ErrRemotePwdEmpty);
         }
 
-        self.ufrag_pwd.remote_credentials = Some(Credentials {
-            ufrag: remote_ufrag,
-            pwd: remote_pwd,
-        });
+        self.ufrag_pwd.remote_credentials = Some(
+            Credentials {
+                ufrag: remote_ufrag,
+                pwd: remote_pwd,
+            }
+            .into(),
+        );
 
         // Checks can start: the pairs formed so far get their initial states (RFC 8445
         // Section 6.1.2.6).
@@ -2240,7 +2417,7 @@ impl Agent {
 
     /// Returns the remote credentials.
     pub fn get_remote_credentials(&self) -> Option<&Credentials> {
-        self.ufrag_pwd.remote_credentials.as_ref()
+        self.ufrag_pwd.remote_credentials.as_deref()
     }
 
     /// Returns the local credentials.
@@ -2377,7 +2554,29 @@ impl Agent {
         let index = self
             .listed_pair(local, remote)
             .ok_or(Error::NotFoundError)?;
-        self.remove_pair_at(now, index);
+        self.remove_pair_at(now, index, true);
+        Ok(())
+    }
+
+    /// webrtc-extensions 7, the accepted removal of a pair the agent's freeing proposed (a
+    /// cancelable `icecandidatepairremove` the application did not cancel): as
+    /// [`Self::remove_candidate_pair`], without a second `CandidatePairRemoved` (the proposal
+    /// was the event).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::remove_candidate_pair`].
+    pub fn remove_proposed_candidate_pair(
+        &mut self,
+        now: Instant,
+        local: &Candidate,
+        remote: &Candidate,
+    ) -> Result<()> {
+        self.check_pair_call_state()?;
+        let index = self
+            .listed_pair(local, remote)
+            .ok_or(Error::NotFoundError)?;
+        self.remove_pair_at(now, index, false);
         Ok(())
     }
 
@@ -2422,13 +2621,14 @@ impl Agent {
             {
                 continue;
             }
-            self.remove_pair_at(now, index);
+            self.remove_pair_at(now, index, true);
         }
         true
     }
 
-    /// Removes the pair `index` (`remove_candidate_pair`).
-    fn remove_pair_at(&mut self, now: Instant, index: usize) {
+    /// Removes the pair `index` (`remove_candidate_pair`), announced with
+    /// `CandidatePairRemoved` when `announce`.
+    fn remove_pair_at(&mut self, now: Instant, index: usize, announce: bool) {
         self.clock = self.clock.max(now);
         let pair = self.candidate_pairs[index];
         self.cancel_pair_checks(pair.local_index, pair.remote_index);
@@ -2440,7 +2640,9 @@ impl Agent {
             p.triggered = false;
             p.nomination_pending = false;
         }
-        self.announce_pair(index, false);
+        if announce {
+            self.announce_pair(index, false);
+        }
         self.candidate_pairs[index].removed = true;
         if self.nominated_pair == Some(index) {
             self.nominated_pair = None;
@@ -2607,8 +2809,14 @@ impl Agent {
     /// Replaces the candidate types the agent accepts as local candidates from now on
     /// (`AgentConfig::candidate_types`; empty means the default set).
     ///
-    /// Candidates already added stay: a new ICE transport policy takes effect at the next
-    /// gathering (RFC 9429, Section 4.1.18). A lite agent keeps host candidates only.
+    /// Candidates already added stay, and so does the pair in use: a new ICE transport policy
+    /// takes effect at the next gathering (RFC 9429, Section 4.1.18; W3C webrtc-pc "set the
+    /// configuration": "no action will be taken until the next gathering phase. If a script
+    /// wants this to happen immediately, it should do an ICE restart"). The next ICE restart
+    /// ([`Agent::apply_restart`]) drops the local candidates of a type no longer allowed, and
+    /// does not keep the path in use when its local candidate is of such a type (the W3C
+    /// "relay" policy: "The ICE Agent uses only media relay candidates"). A lite agent keeps
+    /// host candidates only.
     pub fn set_candidate_types(&mut self, candidate_types: Vec<CandidateType>) {
         if self.lite {
             return;
@@ -2669,10 +2877,11 @@ impl Agent {
 
     /// The path data (DTLS, SRTP) is sent on and accepted from: the selected pair's, and
     /// during an ICE restart, until the restart selects a pair, the one the session had when
-    /// the restart was applied.
+    /// the restart was applied, if the candidate types allowed then still allow its local
+    /// candidate ([`Agent::set_candidate_types`]).
     ///
-    /// RFC 8445 Section 9: "the ICE agent continues to use the previously selected candidate
-    /// pair until a new pair is selected by the restart". Without it every packet between
+    /// RFC 8445 Section 9: "during the restart, data can continue to be sent using existing
+    /// data sessions". Without it every packet between
     /// `apply_restart` and the first nomination of the new generation was dropped, on both
     /// sides, for as long as the offer/answer exchange took.
     ///
@@ -2731,6 +2940,45 @@ impl Agent {
         }
         let pair = &self.candidate_pairs[self.get_best_valid_candidate_pair()?];
         Some(self.path_of(pair.local_index, pair.remote_index))
+    }
+
+    /// The type of the local candidate [`Agent::media_path`] leaves from, found the way
+    /// `media_path` finds the path. A learned (peer-reflexive) local candidate is of its base's
+    /// type: its packets leave from that candidate's base (RFC 8445 Section 7.2.5.3.1).
+    fn media_path_local_type(&self) -> Option<CandidateType> {
+        if let Some(pair_index) = self.get_selected_pair() {
+            return Some(self.path_local_type(self.candidate_pairs[pair_index].local_index));
+        }
+        if self.previous_media_path.is_some() {
+            return self.previous_media_path_type;
+        }
+        if self.nominating_media_path().is_some() {
+            let pair = self.candidate_pairs[self.nominated_pair?];
+            return Some(self.path_local_type(pair.local_index));
+        }
+        if self.valid_media_path().is_some() {
+            let pair = self.candidate_pairs[self.get_best_valid_candidate_pair()?];
+            return Some(self.path_local_type(pair.local_index));
+        }
+        None
+    }
+
+    /// The type of local candidate `local_index`, a learned one's being its base's (see
+    /// `media_path_local_type`); a learned one whose base is gone stays peer-reflexive.
+    fn path_local_type(&self, local_index: usize) -> CandidateType {
+        let local = &self.local_candidates[local_index];
+        if local.candidate_type() != CandidateType::PeerReflexive {
+            return local.candidate_type();
+        }
+        let (base, network_type) = (local.base_addr(), local.network_type());
+        self.local_candidates
+            .iter()
+            .find(|c| {
+                c.candidate_type() != CandidateType::PeerReflexive
+                    && c.network_type() == network_type
+                    && c.base_addr() == base
+            })
+            .map_or(CandidateType::PeerReflexive, |c| c.candidate_type())
     }
 
     fn path_of(&self, local_index: usize, remote_index: usize) -> MediaPath {
@@ -2918,7 +3166,7 @@ impl Agent {
 
         check_local_credentials(&ufrag, &pwd)?;
 
-        self.ufrag_pwd.pending_local_credentials = Some(Credentials { ufrag, pwd });
+        self.ufrag_pwd.pending_local_credentials = Some(Credentials { ufrag, pwd }.into());
 
         Ok(())
     }
@@ -3022,6 +3270,36 @@ impl Agent {
             }
             _ => self.previous_generation.take(),
         };
+        // The candidate types allowed now: a new ICE transport policy takes effect with the
+        // restart (W3C webrtc-pc "set the configuration": "If a script wants this to happen
+        // immediately, it should do an ICE restart"), and the "relay" policy allows the ICE
+        // agent "only media relay candidates". RFC 8445 Section 9 lets data "continue to be
+        // sent using existing data sessions" during a restart, a permission: a path whose local
+        // candidate is of a type no longer allowed is not kept (the peer would go on learning
+        // the address the policy hides, and receiving from it), so the agent checks until the
+        // new generation selects a pair. Nor is a retired one.
+        let previous_media_path_type = previous_media_path.and(self.media_path_local_type());
+        let allowed =
+            |t: Option<CandidateType>| t.is_some_and(|t| self.candidate_types.contains(&t));
+        let (previous_media_path, previous_generation) = if allowed(previous_media_path_type) {
+            (previous_media_path, previous_generation)
+        } else {
+            if let Some(path) = previous_media_path {
+                debug!(
+                    "[{}]: not keeping the path {} -> {} across the ICE restart: its local candidate ({:?}) is not of a type now allowed ({:?})",
+                    self.get_name(),
+                    path.local_addr,
+                    path.peer_addr,
+                    previous_media_path_type,
+                    self.candidate_types
+                );
+            }
+            (None, None)
+        };
+        if self.retired_media_path.is_some() && !allowed(self.retired_media_path_type) {
+            self.retired_media_path = None;
+            self.retired_media_path_type = None;
+        }
 
         if let Some(credentials) = self.ufrag_pwd.pending_local_credentials.take() {
             self.ufrag_pwd.local_credentials = credentials;
@@ -3049,13 +3327,31 @@ impl Agent {
         }
         // A withdrawn candidate is not the new session's.
         self.local_candidates.retain(|c| !c.withdrawn);
+        // Nor is a kept one of a type no longer allowed (`set_candidate_types`): the restart is
+        // the next gathering phase, where a new ICE transport policy takes effect (RFC 9429
+        // Section 4.1.18), and the "relay" policy allows "only media relay candidates" (W3C
+        // webrtc-pc `RTCIceTransportPolicy`). Kept, the new generation would pair it, check it
+        // and select the very path the policy rules out.
+        let candidate_types = self.candidate_types.clone();
+        self.local_candidates
+            .retain(|c| candidate_types.contains(&c.candidate_type()));
         self.delete_all_candidates(true);
         for c in &mut self.local_candidates {
             c.restart_generation = false;
             c.awaiting_restart = false;
         }
         self.reevaluate_kept_host_candidates();
+        // The names lost while the previous session could convey nothing: the new
+        // generation's candidates take the new ones (`replace_local_mdns_name`).
+        for (lost, name) in std::mem::take(&mut self.mdns_deferred_renames) {
+            for c in &mut self.local_candidates {
+                if c.address == lost {
+                    c.address = name.clone();
+                }
+            }
+        }
         self.previous_media_path = previous_media_path;
+        self.previous_media_path_type = previous_media_path.and(previous_media_path_type);
         self.previous_generation = previous_media_path.and(previous_generation);
         self.start(now);
 
@@ -3306,6 +3602,7 @@ impl Agent {
             if let Some(previous) = self.previous_media_path.take() {
                 let now = now.unwrap_or(self.clock);
                 self.retired_media_path = Some((previous, now + RETIRED_MEDIA_PATH_GRACE));
+                self.retired_media_path_type = self.previous_media_path_type.take();
             }
             self.previous_generation = None;
 
@@ -3503,7 +3800,7 @@ impl Agent {
         // 8.1.2) or an ICE restart, so the selection is cleared first and `remove_pair_at`
         // (whose fallback is for a pair the application removes) selects nothing.
         self.set_selected_pair(Some(now), None);
-        self.remove_pair_at(now, pair_index);
+        self.remove_pair_at(now, pair_index, true);
         self.candidate_pairs[pair_index].consent_lost = true;
         // The pairs the nomination took out of the checklist are Failed (RFC 8445 Section
         // 8.1.2, `conclude`): not left to check, and none of them could be nominated in this

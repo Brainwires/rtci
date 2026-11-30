@@ -277,11 +277,17 @@ impl Mac for AwsLcRsHmac {
 
     fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
         common::check_tag_len(self.output_len, output.len())?;
-        let mut context = hmac::Context::with_key(&self.key);
-        for part in input {
-            context.update(part);
-        }
-        output.copy_from_slice(context.sign().as_ref());
+        // AWS-LC computes the MAC on a copy of the keyed context (both padded-key states) in its
+        // own stack frames: overwritten after the call (`set_record_stack_erasure`).
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HMAC }, _>(
+            || {
+                let mut context = hmac::Context::with_key(&self.key);
+                for part in input {
+                    context.update(part);
+                }
+                output.copy_from_slice(context.sign().as_ref());
+            },
+        );
         Ok(())
     }
 
@@ -318,9 +324,16 @@ impl HeaderMask for AwsLcRsHeaderMask {
         &mut self,
         sample: &[u8; HEADER_MASK_SAMPLE_LEN],
     ) -> Result<[u8; HEADER_MASK_LEN], CryptoError> {
-        self.key
-            .new_mask(sample)
-            .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
+        // The DTLS 1.3 record-number mask, once per record: AES-ECB or a ChaCha20 block keyed
+        // by the record-number key in AWS-LC's own frames, overwritten after the call
+        // (`set_record_stack_erasure`).
+        let key = &self.key;
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HEADER_MASK }, _>(
+            || {
+                key.new_mask(sample)
+                    .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
+            },
+        )
     }
 }
 
@@ -361,12 +374,16 @@ impl AeadCipher for AwsLcRsAead {
                 actual: nonce.len(),
             }
         })?;
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
-            .map_err(|_| CryptoError::AuthenticationFailed)?;
-        tag_out.copy_from_slice(tag.as_ref());
-        Ok(())
+        // AWS-LC's AES-GCM leaves a GHASH table entry in its own stack frames: overwritten
+        // after the call (`set_record_stack_erasure`).
+        let key = &self.key;
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_AEAD }, _>(|| {
+            let tag = key
+                .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), plaintext_and_ciphertext)
+                .map_err(|_| CryptoError::AuthenticationFailed)?;
+            tag_out.copy_from_slice(tag.as_ref());
+            Ok(())
+        })
     }
 
     fn open_in_place(
@@ -384,10 +401,17 @@ impl AeadCipher for AwsLcRsAead {
                 actual: nonce.len(),
             }
         })?;
-        self.key
-            .open_in_place_separate_tag(nonce, aead::Aad::from(aad), tag, ciphertext_and_plaintext)
+        let key = &self.key;
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_AEAD }, _>(|| {
+            key.open_in_place_separate_tag(
+                nonce,
+                aead::Aad::from(aad),
+                tag,
+                ciphertext_and_plaintext,
+            )
             .map(|_| ())
             .map_err(|_| CryptoError::AuthenticationFailed)
+        })
     }
 }
 
@@ -535,6 +559,7 @@ impl ActiveKeyExchange for AwsLcRsKeyExchange {
     }
 
     fn complete(self: Box<Self>, peer_public_key: &[u8]) -> Result<SecretVec, CryptoError> {
+        check_wire_share(self.algorithm, peer_public_key)?;
         let peer = agreement::UnparsedPublicKey::new(self.backend_algorithm, peer_public_key);
         agreement::agree(
             &self.private_key,
@@ -542,6 +567,26 @@ impl ActiveKeyExchange for AwsLcRsKeyExchange {
             CryptoError::InvalidPublicKey,
             |secret| Ok(SecretVec::new(secret.to_vec())),
         )
+    }
+}
+
+/// Takes only the wire form of a key share: the uncompressed point for P-256 and P-384 (RFC
+/// 8446 section 4.2.8.2, `legacy_form = 4`; RFC 8422 section 5.4.1) and the 32-byte
+/// u-coordinate for X25519, which is all ring takes. aws-lc-rs also parses a
+/// SubjectPublicKeyInfo and a compressed or hybrid point, so a peer could send those
+/// (Wycheproof `ecdh_secp256r1_ecpoint_test.json` tcId 2).
+fn check_wire_share(algorithm: KeyExchangeAlgorithm, share: &[u8]) -> Result<(), CryptoError> {
+    let wire = match algorithm {
+        KeyExchangeAlgorithm::P256 => share.len() == 65 && share[0] == 0x04,
+        KeyExchangeAlgorithm::P384 => share.len() == 97 && share[0] == 0x04,
+        KeyExchangeAlgorithm::X25519 => share.len() == 32,
+        // Its own type (`HybridKeyExchange`) splits the share at fixed lengths.
+        KeyExchangeAlgorithm::X25519MlKem768 => true,
+    };
+    if wire {
+        Ok(())
+    } else {
+        Err(CryptoError::InvalidPublicKey)
     }
 }
 

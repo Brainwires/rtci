@@ -13,8 +13,12 @@
 
 use rtci_srtp::protection_profile::ProtectionProfile;
 
-/// The longest needle: an AES-256 key.
-pub const MAX_NEEDLE: usize = 32;
+#[path = "../portable_aes/mod.rs"]
+pub mod portable_aes;
+
+/// The longest needle: two consecutive round keys of RustCrypto's fixsliced schedule (128
+/// bytes: `portable_aes`); an AES-256 key is 32.
+pub const MAX_NEEDLE: usize = 128;
 
 /// One byte string to look for, kept inverted.
 #[derive(Clone, Copy)]
@@ -63,6 +67,16 @@ impl Needle {
     /// The needle's length in bytes.
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// The needle's bytes (for a diagnostic: the caller holds them in the clear).
+    pub fn plain(&self) -> Vec<u8> {
+        self.inverted[..self.len].iter().map(|b| !b).collect()
+    }
+
+    /// Where in `haystack` the needle first starts.
+    pub fn position_in(&self, haystack: &[u8]) -> Option<usize> {
+        (0..=haystack.len().checked_sub(self.len)?).find(|&at| self.starts(&haystack[at..]))
     }
 
     /// Whether `haystack` holds the needle anywhere.
@@ -447,6 +461,18 @@ fn aes_needles(
         out.push(Needle::new(key_name, "GHASH key H", false, &h));
         wipe(&mut h);
     }
+    portable_forms(
+        &mut |form, bytes| out.push(Needle::new(key_name, form, false, bytes)),
+        key,
+    );
+}
+
+/// The forms an AES key takes in the providers' portable code, on a CPU without AES-NI (none on
+/// one with it): RustCrypto's fixsliced schedule and ring's / AWS-LC's vpaes or no-hardware
+/// schedule, each block handed to `push` (`portable_aes`, shared with the DTLS measurement).
+/// Used by both needle sets (`aes_needles`, `every_aes_form`).
+fn portable_forms(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
+    portable_aes::portable_forms(push, key);
 }
 
 fn hmac_needles(out: &mut Vec<Needle>, key_name: &'static str, key: &[u8]) {
@@ -563,6 +589,10 @@ const INVERSE_ROUND_KEYS: [&str; 15] = [
 /// word first; the other word order is searched too).
 fn every_aes_form(out: &mut Vec<Needle>, key_name: &str, key: &[u8], gcm: bool) {
     out.push(Needle::named(key_name.to_owned(), "the key", key));
+    portable_forms(
+        &mut |form, bytes| out.push(Needle::named(key_name.to_owned(), form, bytes)),
+        key,
+    );
     let schedule = Schedule::expand(key);
     let nk = key.len() / 4;
     for (i, name) in ROUND_KEYS.iter().enumerate().take(schedule.rounds + 1) {
@@ -864,4 +894,16 @@ pub fn rtp_with_extension(sequence_number: u16) -> Vec<u8> {
 /// An RTCP receiver report without report blocks (RFC 3550 section 6.4.2).
 pub fn rtcp() -> Vec<u8> {
     vec![0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44]
+}
+
+/// The portable-code forms of `key` (RustCrypto's fixsliced schedule and, on x86-64 Linux, ring's
+/// / AWS-LC's vpaes or no-hardware one), as the residue measurement uses them: empty on a CPU
+/// with AES-NI. For the self-test that checks the model against live cipher objects.
+pub fn portable_aes_needles(key: &[u8]) -> Vec<Needle> {
+    let mut out = Vec::new();
+    portable_forms(
+        &mut |form, bytes| out.push(Needle::new("model", form, false, bytes)),
+        key,
+    );
+    out
 }

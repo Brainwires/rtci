@@ -24,6 +24,8 @@ mod srtp_test;
 mod srtp_upstream_test;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod wrap_soak_test;
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};

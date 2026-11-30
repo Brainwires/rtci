@@ -26,6 +26,10 @@ pub(crate) const RECEIVE_MTU: usize = 8192;
 /// (1280 - 40 IPv6 - 8 UDP - 4 TURN ChannelData - 37 DTLS), the derivation
 /// from pion/sctp#476, adopted by webrtc-rs/webrtc#807 (webrtc v0.17.2).
 pub(crate) const INITIAL_MTU: u32 = 1191;
+
+/// The longest a FORWARD TSN is held back for DATA (RFC 3758 3.5 F3: "SHOULD NOT exceed
+/// 200ms").
+pub(crate) const MAX_FORWARD_TSN_DELAY: Duration = Duration::from_millis(200);
 pub(crate) const INITIAL_RECV_BUF_SIZE: u32 = 1024 * 1024;
 pub(crate) const COMMON_HEADER_SIZE: u32 = 12;
 pub(crate) const DATA_CHUNK_HEADER_SIZE: u32 = 16;
@@ -116,6 +120,9 @@ pub struct TransportConfig {
     path_mtu_discovery: Option<PathMtuDiscoveryConfig>,
     zero_window_overcommit: bool,
     zero_window_renege: bool,
+    send_buffer_size: Option<u32>,
+    data_in_cookie_echo: bool,
+    forward_tsn_delay: Option<Duration>,
     partial_delivery_point: Option<u32>,
     no_fragmentation: bool,
     handshake_timers_back_off_rto: bool,
@@ -145,6 +152,9 @@ impl Default for TransportConfig {
             path_mtu_discovery: None,
             zero_window_overcommit: false,
             zero_window_renege: false,
+            send_buffer_size: None,
+            data_in_cookie_echo: false,
+            forward_tsn_delay: None,
             partial_delivery_point: None,
             no_fragmentation: false,
             handshake_timers_back_off_rto: true,
@@ -208,6 +218,103 @@ impl TransportConfig {
     /// See [`with_zero_window_renege`](Self::with_zero_window_renege).
     pub fn zero_window_renege(&self) -> bool {
         self.zero_window_renege
+    }
+
+    /// The size of the association's send buffer: the bytes of user data written and not yet
+    /// acknowledged (queued, or sent and outstanding), over every stream. A write that would
+    /// take the buffer past it fails with [`Error::ErrBufferFull`](shared::error::Error::ErrBufferFull) and
+    /// queues nothing, unless the priority policy makes room for it (below). `None`, the
+    /// default, sets no limit.
+    ///
+    /// The priority policy of RFC 7496 section 3.2: "When storing a user message in the send
+    /// buffer while there is not enough available space, the SCTP stack at the sender side MAY
+    /// abandon other user message(s) of the same SCTP association (with the same or a
+    /// different stream) with a priority lower than the provided one. User messages sent
+    /// reliably are considered to have a priority higher than all messages sent with the
+    /// Priority Policy." A stream sends with the policy after
+    /// [`Stream::set_reliability_params`](crate::Stream::set_reliability_params) with
+    /// [`ReliabilityType::Priority`](crate::ReliabilityType::Priority) and the priority (section
+    /// 4.2: 0 is the highest, a larger value a lower priority). When a write does not fit,
+    /// the messages of that policy with a lower priority than the one written are abandoned,
+    /// the lowest priority first and, among equal ones, the one written first, until it fits;
+    /// a message written without the policy (reliable, or with a lifetime or a retransmission
+    /// limit) ranks above all of them. Only messages none of which has been sent are
+    /// abandoned: that takes no TSN and needs no FORWARD TSN, so the peer sees nothing of it.
+    /// Each is reported as [`StreamEvent::MessageAbandoned`](crate::StreamEvent::MessageAbandoned) with
+    /// `transmitted: false`. When abandoning every such message would not make room, none is
+    /// abandoned and the write fails. A message of the policy that has been sent is
+    /// retransmitted as a reliable one is.
+    ///
+    /// WebRTC has no use for it: a data channel's priority (RFC 8831 section 6.4, RFC 8832
+    /// section 5.1) is the weight of the stream scheduler
+    /// ([`Stream::set_priority`](crate::Stream::set_priority)), and neither the Data Channel
+    /// Establishment Protocol nor `RTCDataChannelInit` has a way to ask for this policy.
+    pub fn with_send_buffer_size(mut self, value: Option<u32>) -> Self {
+        self.send_buffer_size = value;
+        self
+    }
+
+    /// See [`with_send_buffer_size`](Self::with_send_buffer_size).
+    pub fn send_buffer_size(&self) -> Option<u32> {
+        self.send_buffer_size
+    }
+
+    /// Whether DATA goes in the packet of the COOKIE ECHO: RFC 9260 section 5.1 C, "The
+    /// COOKIE ECHO chunk MAY be bundled with any pending outbound DATA chunks, but it MUST be
+    /// the first chunk in the packet and, until the COOKIE ACK chunk is returned, the sender
+    /// MUST NOT send any other packets to the peer" (and 3.3.11: the COOKIE ECHO "MAY be
+    /// bundled with one or more DATA chunks in the same packet"). Off by default.
+    ///
+    /// On, a stream takes writes in COOKIE-ECHOED (the INIT ACK has told what the peer
+    /// accepts; in COOKIE-WAIT writes are refused as before), and the packet of each COOKIE
+    /// ECHO, the first and every T1-cookie retransmission, carries after it the DATA that fits
+    /// the path MTU: the DATA sent with an earlier COOKIE ECHO again first (counted as
+    /// retransmissions, no round trip measured with them, RFC 9260 6.3.1 C5), then DATA
+    /// written since, as far as the peer's a_rwnd and the congestion window allow. DATA
+    /// written after a COOKIE ECHO has left waits for the COOKIE ACK, or for the next
+    /// retransmission. The first DATA then reaches the peer one round trip earlier. The
+    /// receiver takes the COOKIE ECHO first (RFC 9260 5.1 D), so the DATA arrives on an
+    /// ESTABLISHED association. libwebrtc's dcSCTP, the SCTP stack of the browsers, sends its
+    /// own DATA so (`TransmissionControlBlock::SendBufferedPackets` in
+    /// net/dcsctp/socket/transmission_control_block.cc puts the COOKIE ECHO first in a packet
+    /// of DATA and sends no other packet until the COOKIE ACK).
+    ///
+    /// Off by default because WebRTC never has DATA to bundle: the data channel layer writes
+    /// nothing before the association is up (`Event::Connected`, which follows the COOKIE
+    /// ACK), so the setting would not change what a peer connection sends.
+    pub fn with_data_in_cookie_echo(mut self, value: bool) -> Self {
+        self.data_in_cookie_echo = value;
+        self
+    }
+
+    /// See [`with_data_in_cookie_echo`](Self::with_data_in_cookie_echo).
+    pub fn data_in_cookie_echo(&self) -> bool {
+        self.data_in_cookie_echo
+    }
+
+    /// How long a FORWARD TSN (RFC 3758) or I-FORWARD-TSN (RFC 8260) that finds no DATA to go
+    /// with may wait for some. RFC 3758 3.5 F2: "The data sender SHOULD always attempt to
+    /// bundle an outgoing FORWARD TSN with outbound DATA chunks for efficiency. A sender MAY
+    /// even choose to delay the sending of the FORWARD TSN in the hope of bundling it with an
+    /// outbound DATA chunk." F3: "Any delay applied to the sending of FORWARD TSN chunk SHOULD
+    /// NOT exceed 200ms and MUST NOT exceed 500ms", so a longer value is taken as 200 ms.
+    ///
+    /// `None`, the default, does not wait: a FORWARD TSN goes with DATA sent at the same time
+    /// when a packet has room for it, and alone otherwise, at the instant the
+    /// Advanced.Peer.Ack.Point moves. With a delay, a FORWARD TSN that would go alone is held:
+    /// the first DATA sent in the delay carries it, and at the end of the delay, counted from
+    /// when it was first due, it goes alone. A SACK that catches up with the
+    /// Advanced.Peer.Ack.Point in the meantime makes it unnecessary, and it is not sent. The
+    /// T3-rtx timer runs throughout (RFC 3758 3.5 C5). The delay holds back the receiver's
+    /// delivery of what it keeps for reordering behind the abandoned message (F3's NOTE).
+    pub fn with_forward_tsn_delay(mut self, value: Option<Duration>) -> Self {
+        self.forward_tsn_delay = value.map(|delay| delay.min(MAX_FORWARD_TSN_DELAY));
+        self
+    }
+
+    /// See [`with_forward_tsn_delay`](Self::with_forward_tsn_delay).
+    pub fn forward_tsn_delay(&self) -> Option<Duration> {
+        self.forward_tsn_delay
     }
 
     /// The partial delivery point (RFC 6458 section 8.1.21, `SCTP_PARTIAL_DELIVERY_POINT`):

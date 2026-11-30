@@ -10,6 +10,8 @@ below. It is what ReachMyDevice pins, and what the Deno WebRTC extension (Brainw
 This project descends from webrtc-rs `rtc` ([webrtc-rs/rtc](https://github.com/webrtc-rs/rtc)); the last upstream commit merged is `0fbcaa74` (sync point below). It is developed independently. At 0.1.0 its crates were renamed from `rtc` / `rtc-*` to `rtci` / `rtci-*` (rtci: an RTC implementation) and the repository became `Brainwires/rtci`; statements about upstream below keep upstream's crate names. Upstream's licence and copyright notices are retained.
 <!-- rtci-lineage:end -->
 
+Forked from [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc); its original authors are Rain Liu and the webrtc-rs contributors, whose copyright notice (WebRTC.rs) the licence files keep.
+
 ## Sync point
 
 | | |
@@ -19,7 +21,7 @@ This project descends from webrtc-rs `rtc` ([webrtc-rs/rtc](https://github.com/w
 | Open upstream work last triaged | 2026-11-24 (every open pull request and issue of `webrtc-rs/rtc`, and `webrtc-rs/webrtc` since 2026-11-01; `scripts/upstream-watch.py` lists what came after) |
 | Previous sync point (original fork point) | `bf30a00c` (2026-04-06) |
 | Fork master before this sync | `81bc7c6b` |
-| Fork release | `0.4.1` (tag `v0.4.1`, a security patch release of the 0.4 line: see CHANGELOG `[0.4.1]`); before it `0.4.0` (tag `v0.4.0`, the first release of the 0.4 line: default behaviour changes, no API break), `0.3.0` (tag `v0.3.0`, the first release of the 0.3 line), `0.2.1` (tag `v0.2.1`, a patch release of the 0.2 line) and `0.2.0` (tag `v0.2.0`, the second release under the `rtci` names); `0.1.0` (tag `v0.1.0`) was the first. The version line restarted at 0.1.0 because crates.io ignores build metadata and could not order the earlier `0.22.0+brainwires.N` line; those releases (`0.22.0+brainwires.1` to `.6`) keep their tags `v0.22.0+brainwires.N`. Based on upstream 0.21.1. |
+| Fork release | `0.5.0` (tag `v0.5.0`), the first release of the 0.5 line (default behaviour changes, no API break: see CHANGELOG `[0.5.0]`); before it `0.4.1` (tag `v0.4.1`, a security patch release of the 0.4 line), `0.4.0` (tag `v0.4.0`, the first release of the 0.4 line: default behaviour changes, no API break), `0.3.0` (tag `v0.3.0`, the first release of the 0.3 line), `0.2.1` (tag `v0.2.1`, a patch release of the 0.2 line) and `0.2.0` (tag `v0.2.0`, the second release under the `rtci` names); `0.1.0` (tag `v0.1.0`) was the first. The version line restarted at 0.1.0 because crates.io ignores build metadata and could not order the earlier `0.22.0+brainwires.N` line; those releases (`0.22.0+brainwires.1` to `.6`) keep their tags `v0.22.0+brainwires.N`. Based on upstream 0.21.1. |
 
 The fork is kept in sync by **merging** upstream into a branch (never rebasing), so the fork's
 history stays intact.
@@ -225,7 +227,7 @@ under "Defaults the fork narrows on purpose" and in the `rtci::data_channel` mod
 | Congestion control feedback outside the regular RTCP timing, sized to the media it reports on | `rtci-interceptor/src/cc/feedback_cadence.rs`, `rtcp_session/mod.rs` (`with_immediate_congestion_feedback`) | TWCC / RFC 8888 feedback at 5% of the media received, every 50 to 250 ms, sent as built (browser behaviour); RFC 4585's one Early packet per interval is the setting `false`. Regular RTCP on the measured session bandwidth, with a start-up value of 1 Mbit/s with video. With `T_rr_interval` zero (no `trr-int`, RFC 4585's default) regular reports spend the 5% share: tens to a hundred-odd small compound reports a second at high bitrates (about 50 at 1 Mbit/s, 125 at 2.5 Mbit/s, 2 to 3% of the media); `trr-int` or `RtcpSessionBuilder::with_t_rr_interval` reduces the count. Upstream has no RTCP session. |
 | REMB generation (receive-side GCC) and abs-send-time stamping | `rtci-interceptor/src/gcc/remb.rs`, `interceptor_registry.rs` (`configure_remb`) | Upstream offers `goog-remb` and never sends one. Active only for streams without transport-cc / RFC 8888, so browser sessions are unchanged. |
 | Bandwidth probing and path-change detection in the congestion controller | `rtci-interceptor/src/cc/probe.rs`, `cc/interceptor.rs` (`with_bandwidth_probing`, `observe_path`), `pacing/sender.rs` (probe clusters), `nack/responder.rs` (`fill_probe`, padding-only RTX), `gcc/estimator.rs` (`on_probe_result`) | Upstream has neither. Probing is on in the default interceptor set (RFC 8836 section 2, requirement 4), with clusters filled by padding on the RTX stream and a probe after a large drop; `DefaultInterceptorOptions::bandwidth_probing = false` turns it off. The pacer holds padding-only packets behind every other packet (media written during a cluster fills it in their place, as in libwebrtc), and the NACK responder's `poll_timeout` is due at once while padding or retransmissions it made on the read leg wait. |
-| `Gcc` meets RFC 8836's multi-flow requirements: a loss out of a queue at its limit is over-use (lasting over-use cutting once per round trip is a setting, the `Chrome` profile's) | `rtci-interceptor/src/gcc/queue_limit.rs` (`QueueLimitDetector`), `gcc/estimator.rs` (`with_loss_at_queue_limit_as_overuse`, `with_one_decrease_per_round_trip`), `gcc/rate_control.rs` | The queue-limit signal is a deviation from draft-ietf-rmcat-gcc-02 (section 6), on by default because the draft as written starves a TCP transfer and a late-joining flow on a full tail-drop queue (RFC 8836 section 2, requirements 2a and 3); `false` gives the draft as written. The decrease on every update is the draft's and the default since both forms were measured to hold these requirements. Upstream follows pion's draft port. |
+| `Gcc` meets RFC 8836's multi-flow requirements: a loss out of a queue at its limit is over-use (lasting over-use cutting once per round trip is a setting, the `Chrome` profile's) | `rtci-interceptor/src/gcc/queue_limit.rs` (`QueueLimitDetector`), `gcc/estimator.rs` (`with_loss_at_queue_limit_as_overuse`, `with_one_decrease_per_round_trip`), `gcc/rate_control.rs` | The queue-limit signal is an addition to draft-ietf-rmcat-gcc-02 (section 6) that neither the draft nor libwebrtc has (libwebrtc's loss response is `goog_cc/loss_based_bwe_v2.cc`): a choice of rtci's default, on because the draft as written starves a TCP transfer and a late-joining flow on a full tail-drop queue (RFC 8836 section 2, requirements 2a and 3); `false` gives the draft as written. The decrease on every update is the draft's and the default since both forms were measured to hold these requirements. Upstream follows pion's draft port. |
 | RFC behaviour by default in congestion control and FEC, browser behaviour as a setting | `src/peer_connection/configuration/interceptor_registry.rs` (`DefaultInterceptorOptions`, `CongestionFeedback::Negotiated`, `configure_tmmbr`, `configure_ulpfec_with_placement`), `rtci-interceptor/src/cc/{feedback,feedback_cadence}.rs`, `twcc/{sender,receiver}.rs`, `rfc8888/sender.rs`, `pacing/sender.rs`, `ulpfec/sender.rs`, `src/peer_connection/configuration/media_engine.rs` (`set_flexfec_with_retransmission`), `src/rtp_transceiver/rtp_sender/rtp_codec.rs` | RFC 8888 offered beside transport-cc, one of them per stream (RFC 8888 section 6); TMMBR only where negotiated (RFC 5104); FlexFEC answered without RTX (RFC 8627 section 1.1.7; not `flexfec-03`); ULPFEC never by itself in RED (RFC 5109 section 14.2); feedback generated at the rate the RTCP bandwidth carries; a packet inside the pacer's budget leaves at once. Upstream has none of the settings. |
 | Congestion control and the RTP circuit breaker in the default interceptor set | `src/peer_connection/configuration/interceptor_registry.rs` (`register_default_interceptors`, `register_default_interceptors_with_handles`, `register_default_interceptors_without_congestion_control`, `configure_circuit_breaker`) | RFC 8834 section 7 requires both. Upstream's default has neither (its decision D6: pacing is not acquired without asking); the fork's opt-out restores that set. `GccInterceptor` / `GccHandle` (ReachMyDevice, Deno) keep working: in `Slot::CongestionControl` they replace the default estimator and the default pacer follows the estimate they announce. |
 | RTP circuit breaker (RFC 8083) | `rtci-interceptor/src/circuit_breaker/mod.rs` (`CircuitBreakerInterceptor`, `CircuitBreakerBuilder`, `CircuitBreakerHandle`), `Slot::CircuitBreaker` (2_500) | Upstream has none. Works from SR / RR report blocks only. |
@@ -393,11 +395,14 @@ user name sent in the clear, as it is to any RFC 5389 server). The one downgrade
 guard, PASSWORD-ALGORITHMS stripped from a response whose nonce cookie announces it, is
 refused.
 
-Also as the RFC has it: a success response to the first, unauthenticated Allocate is an
-allocation (RFC 8656 section 7.2 step 1 lets a server ask for no credential). Nothing can sign
-that response, so a sender that passes the server-address filter and knows the request's
-transaction id can make the client believe in an allocation; requests for such an allocation
-carry no credential until the server asks for one with a 401.
+A success response to the first, unauthenticated Allocate is an allocation only for a client
+without a credential, or one told to take it (`Client::set_unauthenticated_allocations`,
+`SettingEngineBuilder::with_turn_unauthenticated_allocations`; RFC 8656 section 7.2 step 1 lets
+a server ask for no credential, RFC 8155 section 9). Nothing can sign that response, so a
+sender that passes the server-address filter and knows the request's transaction id could make
+the client believe in an allocation: a client with a credential discards it by default (RFC
+8489 section 9.2.5, RFC 8656 section 21.1.5, `conf/turn-2-client-hardening`). Requests for an
+allocation taken that way carry no credential until the server asks for one with a 401.
 
 Key erasure (`conf/zeroize-1-dtls-srtp-key-erasure`, docs/key-erasure.md): every secret
 `rtci-dtls`, `rtci-srtp` and `rtci-crypto` hold is overwritten before its memory is freed (the
@@ -538,16 +543,25 @@ versions that support it. Raising it is a deliberate change of the manifest.
   counter-mode suites (RFC 6188 section 4; `Context::set_key_lifetime` changes it).
 
 - DTLS: the default WebRTC cipher suites are AEAD only (AES-128-GCM, ChaCha20-Poly1305); the
-  AES-256-CBC-SHA suites are opt-in. This is the one deliberate exception to rule 1, decided by
-  the maintainer for security. To offer CBC again, list the suites with
+  AES-256-CBC-SHA suites are opt-in. This is the one deliberate exception to rule 1, on the
+  ground of BCP 195 (RFC 9325 section 4.2: the four RECOMMENDED TLS 1.2 suites are AEAD, and "A
+  cipher suite that operates in CBC (cipher block chaining) mode ... SHOULD NOT be used unless
+  the encrypt_then_mac extension [RFC7366] is also successfully negotiated"). libwebrtc still
+  offers the ECDHE CBC-SHA suites (`rtc_base/openssl_stream_adapter.cc`, cipher list
+  `DEFAULT:!NULL:!aNULL:!SHA256:!SHA384:!aECDH:!AESGCM+AES256:!aPSK:!3DES`, at c048ba6a) and
+  negotiates the GCM ones with this engine. To offer CBC again, list the suites with
   `SettingEngineBuilder::with_dtls_cipher_suites` (for example
   `CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Cbc_Sha`).
 - Codecs: `register_default_codecs` no longer offers ULPFEC (`video/ulpfec`, PT 116). Nothing
   in the engine encodes or decodes RFC 5109 FEC (and RED, which carries it from browsers, was
   never offered), so offering it invited repair packets that were dropped: a claim the engine
   did not keep. This takes upstream's `4d0c5070` (#837), which the fork had reverted under
-  rule 1; the maintainer decided the exception. An application with its own coder registers
-  `MIME_TYPE_ULP_FEC` itself. RED + ULPFEC receive is planned work, not a default.
+  rule 1. Ground: RFC 8854 section 7 makes RFC 5109 FEC a MAY ("Additional FEC mechanisms"), so
+  not offering it is the RFC's form; libwebrtc offers video `red` + `ulpfec`
+  (`media/engine/webrtc_video_engine.cc`, `GetDefaultSupportedFormats`), which the `Chrome`
+  behaviour profile does (`fec.video-red-ulpfec`). ULPFEC in RED is now implemented and opt-in
+  (D1 in `docs/conformance.md`): an application registers `MIME_TYPE_ULP_FEC` and calls
+  `configure_ulpfec`.
 - Codecs: `MediaEngine::register_codec` refuses a payload type of 64 to 95, and a remote format
   numbered so is not used (RFC 5761 section 4: such a packet with the marker bit set has the
   second octet of an RTCP packet, and the engine always multiplexes RTP and RTCP). No switch:

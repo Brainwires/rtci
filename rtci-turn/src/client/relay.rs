@@ -350,6 +350,110 @@ impl Relay<'_> {
         self.send(now, p, peer_addr)
     }
 
+    /// Whether a channel to `peer_addr` is bound and live on the server, so that
+    /// [`Self::send_to`] sends ChannelData.
+    #[must_use]
+    pub fn channel_ready(&mut self, now: Instant, peer_addr: SocketAddr) -> bool {
+        let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) else {
+            return false;
+        };
+        relay.binding_mgr.get_by_addr(&peer_addr).is_some_and(|b| {
+            matches!(b.state(), BindingState::Ready | BindingState::Refresh) && b.is_live(now)
+        })
+    }
+
+    /// Asks the server for a channel to `peer_addr` (RFC 8656 §12) without sending data: a
+    /// ChannelBind when none is bound, under way or refused for the moment. A permission for
+    /// the peer must be in place, as for [`Self::send_to`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_to`]'s, but for the length.
+    pub fn bind_channel(&mut self, now: Instant, peer_addr: SocketAddr) -> Result<()> {
+        let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) else {
+            return Err(Error::ErrConnClosed);
+        };
+        if relay.releasing {
+            return Err(Error::ErrConnClosed);
+        }
+        if relay.transport == RelayTransport::Tcp {
+            return Err(not_a_udp_allocation());
+        }
+        if !relay
+            .perm_map
+            .get(&peer_addr.ip())
+            .is_some_and(|perm| perm.is_permitted(now))
+        {
+            return Err(Error::ErrNoPermission);
+        }
+        if !relay.relays_family_of(&peer_addr.ip()) {
+            return Err(peer_family_mismatch(peer_addr));
+        }
+        if relay.binding_mgr.find_by_addr(&peer_addr).is_none() {
+            let _ = relay.binding_mgr.create(now, peer_addr);
+        }
+        let mut bind = None;
+        if let Some(b) = relay.binding_mgr.get_by_addr(&peer_addr) {
+            if b.state() == BindingState::Failed && b.retry_at.is_none_or(|at| at <= now) {
+                b.set_state(BindingState::Idle);
+            }
+            let stale = matches!(b.state(), BindingState::Ready) && !b.is_live(now);
+            if b.state() == BindingState::Idle || stale {
+                b.set_state(BindingState::Request);
+                bind = Some(b.number);
+            }
+        }
+        if let Some(number) = bind {
+            let credential = relay.credential.clone();
+            self.channel_bind(
+                now,
+                self.relayed_addr,
+                peer_addr,
+                number,
+                credential,
+                Retry::default(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Sends `p` to `peer_addr` in a Send indication (RFC 8656 §11.1), never as ChannelData,
+    /// and binds no channel for the peer. For a caller that defers channels, as RFC 8445
+    /// §7.2.1 recommends an ICE agent do "until ICE completes": its connectivity checks go
+    /// this way, and [`Self::send_to`] (which binds a channel to the peer) once a pair through
+    /// the allocation is selected. A channel already bound to the peer is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_to`].
+    pub fn send_indication_to(
+        &mut self,
+        now: Instant,
+        p: &[u8],
+        peer_addr: SocketAddr,
+    ) -> Result<()> {
+        let Some(relay) = self.client.relays.get(&self.relayed_addr) else {
+            return Err(Error::ErrConnClosed);
+        };
+        if relay.releasing {
+            return Err(Error::ErrConnClosed);
+        }
+        if relay.transport == RelayTransport::Tcp {
+            return Err(not_a_udp_allocation());
+        }
+        if !relay
+            .perm_map
+            .get(&peer_addr.ip())
+            .is_some_and(|perm| perm.is_permitted(now))
+        {
+            return Err(Error::ErrNoPermission);
+        }
+        if !relay.relays_family_of(&peer_addr.ip()) {
+            return Err(peer_family_mismatch(peer_addr));
+        }
+        self.send_indication(now, p, peer_addr, false)
+    }
+
     /// Sends `p` to `peer_addr` in a Send indication carrying DONT-FRAGMENT, which asks the
     /// server to set the DF bit on the datagram it sends the peer (RFC 8656 §11.1). The data
     /// never goes as ChannelData, which cannot say so.
@@ -498,7 +602,7 @@ impl Relay<'_> {
         }
     }
 
-    fn connect_with(
+    pub(super) fn connect_with(
         &mut self,
         now: Instant,
         peer_addr: SocketAddr,
@@ -941,6 +1045,7 @@ impl Relay<'_> {
         self.client
             .tr_map
             .delete_where(|tr| tr.relay() == Some(relayed_addr));
+        self.client.drop_resends_of(relayed_addr);
         self.refresh_allocation(now, Duration::from_secs(0))
     }
 
@@ -951,6 +1056,7 @@ impl Relay<'_> {
         self.client
             .tr_map
             .delete_where(|tr| tr.relay() == Some(relayed_addr));
+        self.client.drop_resends_of(relayed_addr);
     }
 
     /// The server no longer holds the allocation: the client drops its copy, with its
@@ -974,7 +1080,7 @@ impl Relay<'_> {
             .push_back(Event::AllocationReleased(name));
     }
 
-    fn create_permissions(
+    pub(super) fn create_permissions(
         &mut self,
         now: Instant,
         peer_addrs: &[SocketAddr],

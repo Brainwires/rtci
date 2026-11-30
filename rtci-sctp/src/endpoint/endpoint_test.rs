@@ -2090,8 +2090,9 @@ fn test_assoc_unreliable_rexmit_timed_unordered() -> Result<()> {
     Ok(())
 }
 
-//TODO: TestAssocT1InitTimer
-//TODO: TestAssocT1CookieTimer
+// TestAssocT1InitTimer and TestAssocT1CookieTimer are
+// `handshake_retransmission_test.rs::an_unanswered_init_is_sent_max_init_retransmits_times_then_the_setup_fails`
+// and `..._cookie_echo_is_sent_max_init_retransmits_times_then_the_setup_fails`.
 //TODO: TestAssocT3RtxTimer
 
 // test_assoc_congestion_control_fast_retransmission is in association_flow_test.rs.

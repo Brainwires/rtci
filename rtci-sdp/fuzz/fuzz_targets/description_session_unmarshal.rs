@@ -1,8 +1,7 @@
 #![no_main]
-use libfuzzer_sys::fuzz_target;
-use rtci_sdp::SessionDescription;
+//! The oracle is `rtci_sdp::fuzz_oracles::description_session_unmarshal`, shared with the replay test of
+//! `fuzz/regressions/description_session_unmarshal/` (`src/fuzz_regressions_test.rs`).
 
-fuzz_target!(|data: &[u8]| {
-    let mut cursor = std::io::Cursor::new(data);
-    let _session = SessionDescription::unmarshal(&mut cursor);
-});
+use libfuzzer_sys::fuzz_target;
+
+fuzz_target!(|data: &[u8]| rtci_sdp::fuzz_oracles::description_session_unmarshal(data));

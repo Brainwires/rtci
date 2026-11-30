@@ -56,7 +56,10 @@ struct Peer {
 impl Peer {
     /// VP8 without NACK, RED and ULPFEC; a ULPFEC encoder that sends one FEC packet for every
     /// two media packets whatever the loss, reading them as they leave (its wire tap), and the
-    /// decoder. A new DTLS association stays on the peer's address.
+    /// decoder. A new DTLS association stays on the peer's address. Its probe clusters are
+    /// not filled with FEC (`with_probe_fill(false)`): such FEC takes the media stream's
+    /// sequence numbers (RFC 8854 section 8, `rtci-interceptor/tests/fec_probe_fill.rs`), and
+    /// the test names the block's packets by theirs.
     fn new(addr: &str) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
         for (mime_type, payload_type) in [
@@ -84,6 +87,7 @@ impl Peer {
             .with_num_media_packets(2)
             .with_num_fec_packets(1)
             .with_adaptive_rate(false)
+            .with_probe_fill(false)
             .build();
         let tap = encoder.wire_tap();
         let registry = registry

@@ -8,6 +8,8 @@
 **rtci** (an RTC implementation) descends from webrtc-rs [`rtc`](https://github.com/webrtc-rs/rtc) as of upstream commit `0fbcaa74` and is developed independently; [FORK.md](FORK.md) lists what it carries over upstream. Its crates were renamed from `rtc` / `rtc-*` to `rtci` / `rtci-*` at 0.1.0. Upstream's licence and copyright notices are retained.
 <!-- rtci-lineage:end -->
 
+Forked from [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc); its original authors are Rain Liu and the webrtc-rs contributors, whose copyright notice (WebRTC.rs) the licence files keep.
+
 - [Overview](#overview)
 - [Status](#status)
 - [Installation](#installation)
@@ -49,29 +51,32 @@ whole session reproducible in a test without a socket or a sleep.
 
 ## Status
 
-As of 2026-11-26 the workspace is audited clause by clause against 113 specifications (the W3C WebRTC
+As of 2026-11-30 the workspace is audited clause by clause against 113 specifications (the W3C WebRTC
 API, statistics, extensions, encoded transform and SVC specifications, and the IETF RFCs and drafts
 WebRTC uses); every row names the code and the test that proves it. From
 [docs/conformance/audit/COUNTS.md](docs/conformance/audit/COUNTS.md), of the rows that bind this engine:
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5111 | 5108 (99.9 %) | 5069 (99.2 %) |
-| SHOULD | 986 | 969 (98.3 %) | 962 (97.6 %) |
-| MAY | 605 | 503 (83.1 %) | 501 (82.8 %) |
+| MUST | 5217 | 5217 (100.0 %) | 5177 (99.2 %) |
+| SHOULD | 1060 | 1060 (100.0 %) | 1044 (98.5 %) |
+| MAY | 612 | 511 (83.5 %) | 508 (83.0 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
-browser or a deployed peer cannot interoperate with it by default. 3 MUST rows are open (0 untested,
-3 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
-is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST by
-the owner's decision, not for interoperability, and are listed in docs/conformance.md ("Standing departures from a
-MUST"), each with the setting that gives the RFC form (the `StrictRfc` profile sets all three): the H.264
-de-interleaving order (**this default does not follow RFC 6184 section 7.2**: PDON does not start at 0, which would
-deliver a stream's DON 0 last; `MediaEngine::set_h264_literal_pdon(true)`), the formats of an answer (RFC 9429
-section 5.3.1, whose "MUST be added after all existing formats" the next bullet's "MAY include formats that are
-locally supported but not present in the offer" contradicts: answers list only the offered formats;
-`SettingEngineBuilder::with_answer_offered_formats_only(false)`) and the RTP circuit breaker's packet size (RFC 8083
-section 3; `DefaultInterceptorOptions::circuit_breaker_packet_size`, the `LastFrames` form). Known issues are tracked
+browser or a deployed peer cannot interoperate with it by default. 0 MUST rows are open (0 untested,
+0 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
+is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST
+although a peer could take the RFC form; docs/conformance.md ("Standing departures from a MUST") gives each one's
+ground (the standards bodies' work, then libwebrtc, then a measurement in this repository) and the setting that
+gives the RFC form (the `StrictRfc` profile sets all three): the formats of an answer (RFC 9429 section 5.3.1, whose
+"MUST be added after all existing formats" the next bullet's "MAY include formats that are locally supported but not
+present in the offer" contradicts: answers list only the offered formats, as libwebrtc's do;
+`SettingEngineBuilder::with_answer_offered_formats_only(false)`), the H.264 de-interleaving order (**this default
+does not follow RFC 6184 section 7.2**: PDON does not start at 0, which would deliver a stream's DON 0 last; libwebrtc
+has no interleaved mode, so this is a choice of rtci's default profile; `MediaEngine::set_h264_literal_pdon(true)`)
+and the RTP circuit breaker's packet size (RFC 8083 section 3; libwebrtc has no circuit breaker, so this is a choice
+of rtci's default profile, on a measurement; `DefaultInterceptorOptions::circuit_breaker_packet_size`, the
+`LastFrames` form). Known issues are tracked
 in the repository's [issues](https://github.com/Brainwires/rtci/issues), security problems as
 [SECURITY.md](SECURITY.md) describes.
 
@@ -79,7 +84,7 @@ in the repository's [issues](https://github.com/Brainwires/rtci/issues), securit
 
 ```toml
 [dependencies]
-rtci = "0.4"
+rtci = "0.5"
 ```
 
 The crates use Rust edition 2024; the minimum supported Rust version is 1.89 (`rust-version` in the manifests,
@@ -92,18 +97,21 @@ Cargo features are **additive**: enabling both builds, and `ring` is preferred w
 
 ```toml
 # Default: the ring provider, no C toolchain required.
-rtci = "0.4"
+rtci = "0.5"
 
 # aws-lc-rs instead (pulls in the aws-lc-sys C toolchain).
-rtci = { version = "0.4", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtci = { version = "0.5", default-features = false, features = ["crypto-aws-lc-rs"] }
 ```
 
 There is **no process-global provider to install**. The provider is selected per peer connection through
 `SettingEngine::set_crypto_provider`, so two peer connections in one process may use different ones. Applications
 needing OpenSSL, a FIPS-validated module, an HSM, or a platform backend can implement the public traits themselves and
 validate the result against the bundled conformance suite (`rtci_crypto::conformance::assert_provider`, behind the
-`test-support` feature). The other features: `pem` (PEM certificate import in DTLS), `turn-tls-webpki-roots` (the Mozilla
-roots for TURN over TLS) and `openssl` / `vendored-openssl` (an OpenSSL AES-CTR cipher for SRTP).
+`test-support` feature). The other features: `turn-tls-webpki-roots` (the Mozilla roots for TURN over TLS), `ecdsa-rfc6979`
+(RFC 6979 deterministic ECDSA for the certificate key, RFC 8446 appendix C.3: RustCrypto's `p256` / `p384`, selected by
+`SettingEngineBuilder::with_deterministic_ecdsa` and the `StrictRfc` profile, which needs it) and `openssl` /
+`vendored-openssl` (an OpenSSL AES-CTR cipher for SRTP). `pem` changes nothing: PEM certificate import and
+export is always built, and the feature is kept so that dependents that enable it still build.
 
 [`RTCCryptoProvider`]: rtci-crypto/README.md
 
@@ -564,8 +572,8 @@ that ported code trips over first:
 - **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider
 
 Each claim above, with its specification section, where it is implemented and the test that proves it, is in
-[docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption and 0-RTT,
-I-DATA, a TURN server and others).
+[docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption
+other than between the transports of one connection, 0-RTT, a TURN server and others).
 
 ## Behaviour profiles
 
@@ -620,7 +628,7 @@ more than one m= section (nor, by the same rule, a `balanced` offer with two sec
 with one section of each type. Offers from browsers and answers are not affected.
 
 **Answers list the offered formats only (since 0.3.0).** Without codec preferences, an answer lists the offered
-formats this endpoint supports, in the offer's order, as every browser answers (RFC 9429 5.3.1: the answer "MAY include
+formats this endpoint supports, in the offer's order, as libwebrtc (Chrome, WebKit) answers (RFC 9429 5.3.1: the answer "MAY include
 formats that are locally supported but not present in the offer"). Up to 0.2.x it also listed every other media format
 registered for the kind after them, the literal reading of the bullet before ("MUST be added after all existing
 formats"), and received on them; `SettingEngineBuilder::with_answer_offered_formats_only(false)`, or the `StrictRfc`
@@ -702,7 +710,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.4.0 release); the fuzz crates, the benchmark and the test environment's peers.
+the 0.5.0 release); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 
@@ -857,10 +865,14 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 
 ## Documentation
 
-- API documentation: the crate documentation (`cargo doc --open`; docs.rs once published)
+- [rtci.dev](https://rtci.dev) - The documentation site
+- API documentation: [docs.rs/rtci](https://docs.rs/rtci) for the root crate, and `https://docs.rs/rtci-<crate>` for each
+  crate below it (for example [rtci-sctp](https://docs.rs/rtci-sctp)); `cargo doc --open` builds the same locally
 - [Conformance](docs/conformance.md) - Every claim with its spec section and test, and what is not implemented
 - [Test exclusions](docs/test-exclusions.md) and [upstream test parity](docs/upstream-test-parity.md) - Every test runs,
   and every upstream test is accounted for
+- [Mutation testing](docs/mutation-testing.md) - The `mutants.yml` gate: how a cargo-mutants run is started and read,
+  and how missed mutants are taken into the clause audit
 - [Examples](examples/) - Working code examples
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
 - [FORK.md](FORK.md) - What this code base carries over upstream, and why
@@ -891,8 +903,10 @@ python3 scripts/check-test-parity.py      # every upstream test has a fork test,
 python3 scripts/check-fuzz-registry.py    # every fuzz target is listed for OSS-Fuzz and run by CI
 python3 scripts/check-workflow-pins.py    # actions pinned by SHA, no self-hosted runner for a fork PR
 
-# Fuzz one target (nightly toolchain and cargo-fuzz; each crate's fuzz/ directory, ./fuzz for `rtci`)
+# Fuzz one target (nightly toolchain and cargo-fuzz; each crate's fuzz/ directory, ./fuzz for `rtci`).
+# It starts from the committed seeds in fuzz/corpus/<target>; see fuzz/corpus/README.md.
 cd rtci-sctp/fuzz && cargo fuzz run --debug-assertions endpoint_handle_datagrams
+# A crash input dropped into <crate>/fuzz/regressions/<target>/ is replayed by `cargo test -p <crate>`
 ```
 
 ## Semantic Versioning

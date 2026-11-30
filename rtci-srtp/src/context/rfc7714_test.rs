@@ -18,6 +18,8 @@ const SALT: &str = "517569642070726f2071756f";
 /// "Gallia est omnis divisa in partes tres", sequence number 0xf17b, SSRC 0x5501a0b2.
 const RTP_PLAIN: &str = "8040f17b 8041f8d3 5501a0b2 47616c6c 69612065 7374206f 6d6e6973
                          20646976 69736120 696e2070 61727465 73207472 6573";
+/// The base RTCP packet of section 17 as its verified erratum 7858 corrects it (length 0x0d,
+/// `NTP2`, `e930`): the packet every example of the section was computed from.
 const RTCP_PLAIN: &str = "81c8000d 4d617273 4e545031 4e545032 52545020 0000042a 0000e930
                           4c756e61 deadbeef deadbeef deadbeef deadbeef deadbeef";
 const RTCP_SSRC_MARS: u32 = 0x4d61_7273;
@@ -36,6 +38,7 @@ fn vector_context(profile: ProtectionProfile) -> Context {
     Context::from_cipher(profile, Box::new(cipher))
 }
 
+// vector-set rfc7714-16.x.1-2: 4 cases
 /// Sections 16.1.1 / 16.1.2 and 16.2.1 / 16.2.2: SRTP encryption and decryption.
 #[test]
 fn srtp_aead_aes_gcm_matches_rfc_7714_section_16() {
@@ -59,6 +62,7 @@ fn srtp_aead_aes_gcm_matches_rfc_7714_section_16() {
     }
 }
 
+// vector-set rfc7714-17.1-17.2: 2 cases
 /// Sections 17.1 (AES-128) and 17.2 (AES-256): SRTCP encryption and tagging, verification and
 /// decryption, with SRTCP index 0x5d4.
 #[test]
@@ -87,6 +91,7 @@ fn srtcp_aead_aes_gcm_matches_rfc_7714_sections_17_1_and_17_2() {
     }
 }
 
+// vector-set rfc7714-17.3-17.4: 2 cases
 /// Sections 17.3 (AES-128) and 17.4 (AES-256), and section 9.3: an SRTCP packet with the E flag
 /// clear is authenticated as a whole (the packet and the ESRTCP word are the associated data),
 /// carries its tag before the ESRTCP word, and is not decrypted.

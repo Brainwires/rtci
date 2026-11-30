@@ -560,6 +560,79 @@ impl PendingQueue {
         Ok(message.into_fragments())
     }
 
+    /// RFC 7496 3.2: the queued messages of the priority policy nothing of which has been sent
+    /// or numbered, as (message, priority, bytes, arrival). Abandoning one takes no TSN and no
+    /// FORWARD TSN.
+    pub(crate) fn unsent_priority_messages(&self) -> Vec<(MessageId, u32, usize, u64)> {
+        let mut found = vec![];
+        for q in self.streams.values() {
+            for (i, (arrival, entry)) in q.entries.iter().enumerate() {
+                if i == 0 && q.part_sent {
+                    continue;
+                }
+                let PendingEntry::Message(message) = entry else {
+                    continue;
+                };
+                let snapshot = message.snapshot();
+                if let (Some(id), MessageReliability::Priority { priority }) =
+                    (snapshot.id, snapshot.reliability)
+                    && message
+                        .peek()
+                        .is_some_and(|c| c.beginning_fragment && c.numbers_pending)
+                {
+                    found.push((id, priority, message.bytes(), *arrival));
+                }
+            }
+        }
+        found
+    }
+
+    /// Removes the message `id`, wherever it waits in its stream's queue, when nothing of it
+    /// has been sent. Returns its fragments (none when it is not queued).
+    pub(crate) fn remove_unsent_message(&mut self, id: MessageId) -> Result<Vec<ChunkPayloadData>> {
+        let found = self.streams.iter().find_map(|(stream, q)| {
+            q.entries
+                .iter()
+                .position(|(_, entry)| {
+                    matches!(entry, PendingEntry::Message(m) if m.snapshot().id == Some(id))
+                })
+                .map(|index| (*stream, index, index == 0 && q.part_sent))
+        });
+        let Some((stream, index, part_sent)) = found else {
+            return Ok(vec![]);
+        };
+        if part_sent {
+            return Err(Error::OtherSctpErr(
+                "a message part sent cannot be removed unsent".into(),
+            ));
+        }
+        let (count, bytes) = match self.streams.get(&stream).and_then(|q| q.entries.get(index)) {
+            Some((_, PendingEntry::Message(message))) => message.validate_tail()?,
+            _ => return Err(Error::OtherSctpErr("missing pending message".into())),
+        };
+        if count > self.queue_len || bytes > self.n_bytes {
+            return Err(Error::OtherSctpErr(
+                "invalid pending message accounting".into(),
+            ));
+        }
+        if index == 0 {
+            self.unschedule(stream);
+        }
+        let entry = self
+            .streams
+            .get_mut(&stream)
+            .and_then(|q| q.entries.remove(index));
+        if index == 0 {
+            self.schedule(stream);
+        }
+        let Some((_, PendingEntry::Message(message))) = entry else {
+            return Err(Error::OtherSctpErr("missing pending message".into()));
+        };
+        self.queue_len -= count;
+        self.n_bytes -= bytes;
+        Ok(message.into_fragments())
+    }
+
     /// The message at the head of `stream` is over: sent to its last fragment, or abandoned.
     fn finish_message(&mut self, stream: u16) {
         if self.locked == Some(stream) {

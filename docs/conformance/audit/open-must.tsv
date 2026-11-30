@@ -1,8 +1,8 @@
 # Classes of the open MUST rows, read by scripts/open-must.py, which writes OPEN-MUST.md.
 # One line per row: ID, class, size, owner, what would close it (tab-separated). Classes:
-#   A  RFC behaviour implemented and tested, a named setting, not the default because a named
-#      browser cell or deployed peer cannot interoperate, or a named repository test measured
-#      it worse (verdict `setting`)
+#   A  RFC behaviour implemented and tested, a named setting, not the default on a cited ground
+#      (standards-body work, libwebrtc as shipped in Chrome, a browser cell or deployed peer
+#      that cannot interoperate, or a named repository test that measured it worse) (`setting`)
 #   B  implemented, lacking a test that fails without it
 #   C  partly implemented (the close column says what is missing)
 #   D  not implemented
@@ -12,7 +12,7 @@
 # A row closed since it was classified (tested / n/a) is reported by --check as stale.
 #
 # ID	class	size	owner	close
-FLEXFEC03-4.2-17	D	S	media (running)	A `flexfec-03` mode with the literal mask reading (SN base + j + 1); every libwebrtc sender uses SN base + j, which RFC 8627 later wrote down. Owner decision whether to offer it
+FLEXFEC03-4.2-17	D	S	media (running)	A `flexfec-03` mode with the literal mask reading (SN base + j + 1); every libwebrtc sender uses SN base + j, which RFC 8627 later wrote down. To be decided whether to offer it
 FLEXFEC03-5.1-5	E	S	media (running)	`flexfec` is registered to the RFC 8627 coder (IANA); the draft-03 coder cannot also take the name. Proposed n/a: superseded by RFC 8627
 GCC-5.5-11	A	S	media (running)	`setting` (measured): `Gcc::with_received_rate_bound(ReceivedRateBound::Clamps)`, RFC test mutation-checked; as a clamp the estimate of an application that sends less than it falls to 1.5 x what is sent with no congestion signal (`capacity_cap_video_rtc2rtc.rs`)
 RFC2198-5-4	E	S	media (running)	RED depacketizing for audio is the application's; the engine-side guarantee (bare packets of a RED stream are delivered) can be tested on an audio stream
@@ -40,7 +40,6 @@ RFC6679-7.1-3	C	S	sdp	Offer `a=rtcp-xr:ecn-sum` with ECN
 RFC6679-7.1-4	C	S	sdp	Offer `nack ecn` where ECN is offered
 RFC7164-5-1	E	S	media (running)	The clock is the application's (sans-I/O) and Unix time hides leap seconds; proposed n/a, or a leap-second input the application feeds
 RFC7496-3-1	F	S	sctp	RFC 3758's MUST rows are all tested (rfc3758.md: 39 tested, 4 n/a); cite them
-RFC7714-13.1-3	E	M	dtls-srtp / crypto	Tested (default provider ring, optimised build, x86-64 Linux with the oldest supported compiler and stable, AArch64 macOS, CI job key_residue): no key an SRTP session derives is found in any form in the dead stack frames of the thread after building, packets, re-keying or tearing down, nor (Linux) anywhere else in the process after the teardown; either provider, unoptimised and optimised builds, the same compilers: building and tearing down leave nothing on the stack (the overwrite is 128 KiB deep unoptimised, 32 KiB optimised) and every heap copy is erased. Not met or not shown: the AWS-LC provider's packet path leaves HMAC-SHA1 states and a GHASH table entry in dead stack frames for every packet (its own frames; known_limit_with_aws_lc_the_packet_path_leaves_keys_in_dead_stack_frames, ignored); the packet path of a build with `debug_assertions` off for rtci-crypto but `aes` unoptimised; CPU registers and what saves them (signal frames, lazy thread-local set-up); Windows and other architectures not measured; a provider deeper than the overwrite. DTLS (measured, zeroize-5): no secret of key derivation in a dead stack frame after any step, either provider, every build and compiler measured; not shown: the record path (ring ChaCha20-Poly1305 per record, AWS-LC GHASH / HMAC-SHA1), AES-CCM below rustc 1.99.1 optimised (1 to 3 round keys), IVs; the unoptimised record path is overwritten (dtls-34) and asserted. Unproven for both: registers and signal frames, the Windows stack (heap side only), AWS-LC internals. Closes by the AWS-LC packet / record path erased or the provider taken out of the claim, the ChaCha20 / old-compiler AES-CCM record residue erased or accepted, and the owner accepting the remaining items as outside the clause for an engine
 RFC7742-5-2	F	S	payload	`tests/jsep_sweep_rfc9429.rs::an_offer_has_the_mandatory_audio_and_video_formats` (VP8, H.264 42e0xx); mutation-check and cite
 RFC7742-6.2-6	C	S	payload	Give an application-registered H.264 format without fmtp a `profile-level-id`
 RFC7742-6.2-7	C	S	sdp	Compare the level; take the RFC 6184 defaults (`42000A`, mode 0) when absent (codec matching is JSEP's)
@@ -73,11 +72,11 @@ RFC9605-X-5	F	S	sframe	Stale note: `a=sframe` is offered and answered (`tests/en
 RFC9605-X-6	C	S	sframe	Stale in part: the Dependency Descriptor is offered by default (`tests/svc_encoded_transform.rs::the_dependency_descriptor_is_offered_for_video`) and an extension the application sets is carried; the engine does not write it itself (it has no encoder)
 RFC9628-6-1	A	S	media (running)	`setting`: VP9 receiver limits
 RFC9653-4-3	E	S	sctp	Never testable: only the INIT / INIT ACK chunk type has an open parameter list; no other chunk the engine sends can carry the parameter, so there is nothing to mutate
-RFC8830-3-6	E	S	jsep (running)	`conflict`: both forms tested, the governing specification's is the default; open only if the owner changes the default
-RFC8830-3-8	E	S	jsep (running)	`conflict`: both forms tested, the governing specification's is the default; open only if the owner changes the default
+RFC8830-3-6	E	S	jsep (running)	`conflict`: both forms tested, the governing specification's is the default; open only if the default changes
+RFC8830-3-8	E	S	jsep (running)	`conflict`: both forms tested, the governing specification's is the default; open only if the default changes
 RFC8830-3.2.5-1	E	S	jsep (running)	`conflict`: no msid left ends the track only with the setting (StrictRfc sets it); memberships tested. RFC8830-3-7, the same behaviour in section 3's words ("can"), is MAY since conf/audit-1
-RFC8839-4.4.1.2.2-2	E	S	jsep (running)	`conflict`: both forms tested, the governing specification's is the default; open only if the owner changes the default
-RFC8839-4.4.2-4	E	S	jsep	`conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the owner changes the default
+RFC8839-4.4.1.2.2-2	E	S	jsep (running)	`conflict`: both forms tested, the governing specification's is the default; open only if the default changes
+RFC8839-4.4.2-4	E	S	jsep	`conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes
 RFC8839-4.3.2-3	E	S	jsep (jsep-98)	`conflict` (jsep-98): answers carry `ice2` only when the offer did (RFC 9429 5.3.1, the default); AnswerIceOptions::Always (StrictRfc) is this row's form; spec-issues row 28
 RFC8839-4.2.1.5-1	E	S	jsep (jsep-98)	`conflict` (jsep-98): as RFC8839-4.3.2-3 for answers; offers always say `ice2`
 RFC9143-7.1.3-3	A	S	jsep (running)	`setting`: bundle attributes in the tagged section only
@@ -91,7 +90,7 @@ RFC9429-5.2.1-40	A	S	jsep (running)	`setting`: bundle attributes in the tagged s
 RFC9429-5.2.2-10	A	S	jsep (running)	`setting`: bundle attributes in the tagged section only
 RFC9429-5.2.2-27	A	S	jsep (running)	`setting`: bundle attributes in the tagged section only
 RFC9429-5.3-1	A	S	jsep (running)	`setting`: bundle attributes in the tagged section only (umbrella; 5.3.2-5, and 5.3.1-6 `conflict`)
-RFC9429-5.3.1-6	E	S	jsep (running)	`conflict`: both forms tested, the governing specification's is the default; open only if the owner changes the default
+RFC9429-5.3.1-6	E	S	jsep (running)	`conflict`: both forms tested, the governing specification's is the default; open only if the default changes
 RFC9429-5.3.2-5	A	S	jsep (running)	`setting`: bundle attributes in the tagged section only
 RFC9429-5.8-1	A	S	jsep (running)	`setting`: trailing white space in attribute values (webrtc-rs 0.17)
 RFC7160-4.1-1	A	S	media (media-25)	`setting`: one SSRC across clock rates by default; `with_ssrc_per_clock_rate(true)` is the RFC 7160 4.1 form (libwebrtc does not follow a new SSRC)
@@ -100,13 +99,144 @@ RFC7160-4.1-3	A	S	media (media-25)	`setting`: one SSRC across clock rates by def
 RFC8834-4.3-6	A	S	media (media-25)	`setting`: one SSRC across clock rates by default; `with_ssrc_per_clock_rate(true)` is the RFC 7160 4.1 form (libwebrtc does not follow a new SSRC)
 RFC8083-3-3	A	S	media (running)	`setting` (measured): `CircuitBreakerBuilder::with_packet_size(PacketSize::LastFrames)`, RFC test both forms; section 3's s ceased a talking call in 14 of 24 sweep cells (5 % loss: after 3.8 to 5.0 s), the default in none (`circuit_breaker_reordering_rtc2rtc.rs`)
 RFC4585-3.5.4-2	C	S	media (running)	Count the congestion control feedback sent at once in `avg_rtcp_size` as the received is, or decide with RFC4585-3.5.2-5 (now `setting`)
-RFC6184-7.2.2-1	C	S	media (media-25)	Owner decision 2026-11-26, a standing departure: this default does not follow RFC 6184 section 7.2 (PDON starts at the DON before the earliest buffered one, not 0, which would deliver a DON 0 last); the RFC form is `MediaEngine::set_h264_literal_pdon(true)`, set by `StrictRfc` (`H264DeinterleavingBuffer::with_literal_pdon(true)` in rtci-rtp)
-RFC9429-5.2.2-15	E	S	jsep	`conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the owner changes the default
-RFC9429-5.2.2-16	E	S	jsep	`conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the owner changes the default
+RFC6184-7.2.2-1	A	S	media	`setting` (measured, must-3): `MediaEngine::set_h264_literal_pdon(true)` (`StrictRfc`), RFC test mutation-checked; the engine's own mode-2 sender numbers from DON 0, and the RFC's PDON 0 passes 31 of its 32 NAL units on before the SPS (28 and 30 for first DONs 65533, 65535), the default none (`tests/h264_deinterleaving_profile.rs`); mode 2 is not negotiated by default
+RFC9429-5.2.2-15	E	S	jsep	`conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes
+RFC9429-5.2.2-16	E	S	jsep	`conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes
 RFC9429-5.5-1	B	S	jsep	Implemented (check_next_signaling_state is a whitelist), no test refuses setLocal(offer) in have-remote-offer or a pranswer state (audit-3 sweep)
 RFC9429-5.5-2	B	S	jsep	Implemented, no test refuses a local answer / pranswer in stable or have-local-offer; needs the last-created answer in a refusing state (e.g. after a rollback) so the 5.4 check does not mask it (audit-3 sweep)
 RFC9429-5.5-3	B	S	jsep	As 5.5-1 / 5.5-2: a test that a local description of the wrong type for the state stops with an error (audit-3 sweep)
-RFC6347-4.2.1-8	E	S	dtls-srtp	Cannot be met: RFC 6347 4.2.1 contradicts itself (SHOULD DTLS 1.0 in the HelloVerifyRequest, MUST the ServerHello version). Coordinator ruling 2026-11-26: the default keeps the SHOULD, as OpenSSL does; the MUST form is with_hello_verify_request_version(PROTOCOL_VERSION1_2), StrictRfc not on it; listed under Standing departures from a MUST (dtlsrows2)
 RFC9429-5.3.1-16	A	S	jsep (running)	`setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (draft erratum handoff/erratum-rfc9429-5.3.1.md)
 
 RFC8445-10-1	E	S	jsep (jsep-98)	`conflict` (jsep-98): as RFC8839-4.3.2-3; offers always say `ice2`
+RFC6544-4.5-4	D	M	ice (truth-1)	Write `a=connection` (RFC 4145) when the default candidate is TCP; the answerer's `a=setup` already meets RFC 4145 as the DTLS role
+RFC6544-9.1-1	D	M	ice (truth-1)	`a=connection:existing` in an updated offer whose TCP default connection stays (with RFC6544-4.5-4)
+RFC7983-7-4	B	S	ice (truth-1)	A CI test that sends inbound ChannelData from the engine's TURN server and sees the payload reach ICE / DTLS (the env test is `#[ignore]`d)
+RFC9443-3-6	B	S	ice (truth-1)	As RFC7983-7-4
+RFC8445-5.1.1.4-1	C	M	ice (truth-1)	Keep server-reflexive bindings alive (RFC8445-5.1.1.4-2)
+RFC8445-5.1.1.4-2	D	M	ice (truth-1)	Binding requests to the STUN server from each server-reflexive candidate's base until ICE completes
+RFC8445-5.1.2-1	C	S	ice (truth-1)	The engine's own candidates are ranked by the agent (no priority carried in from their string)
+RFC8445-5.1.2.1-5	C	S	ice (truth-1)	As RFC8445-5.1.2-1
+RFC8445-5.1.2.2-3	C	S	ice (truth-1)	As RFC8445-5.1.2-1, with a two-TURN-server test
+RFC8445-7.2.1-1	F	S	ice (truth-1)	Mutation-check `turn_udp.rs::two_peers_connect_through_the_engine_udp_allocation` against `send_via_turn` holding the check for the permission
+RFC8445-7.2.1-2	F	S	ice (truth-1)	As RFC8445-7.2.1-1, the permission's peer IP
+RFC8445-7.2.1-4	B	S	ice (truth-1)	An engine-level test that the permission is refreshed while ICE runs, mutation-checked
+RFC8445-11-7	F	S	ice (truth-1)	Mutation-check `multi_transport_rtc2rtc.rs::a_rejected_section_releases_its_own_transport_at_once`
+RFC8489-6.2.3-1	E	S	ice (truth-1)	Never testable here for the DHE half: rustls and rtci-dtls implement no finite-field DHE suite. The ECDHE half is tested. Decision that would close it: whether RFC 8656 section 3.1 ("The guidance given in [RFC7525] MUST be followed") with RFC 9325 section 4.1 ("TLS 1.2 implementations SHOULD NOT negotiate cipher suites based on ephemeral finite-field Diffie-Hellman key agreement") is the TURN usage's deprecation that 6.2.3 excepts; if so, n/a
+RFC8489-6.2.3-2	F	S	ice (truth-1)	Mutation-check the TLS and DTLS ClientHello tests
+RFC8489-6.2.3-3	B	S	ice (truth-1)	A test with a certificate for another name, mutation-checked
+RFC8489-8.1-2	F	S	ice (truth-1)	Mutation-check the SRV tests
+RFC8489-8.1-3	F	S	ice (truth-1)	Mutation-check the dual-stack tests
+RFC8489-9.2.5-10	C	M	ice (truth-1)	Remember a final 401 per server and credentials across ICE generations (with RFC8656-7.4-6)
+RFC8489-10-3	C	M	ice (truth-1)	Verify an alternate server's certificate against ALTERNATE-DOMAIN when the 300 carries one
+RFC8489-11-2	B	S	ice (truth-1)	A test on the TURN-over-DTLS path that a cookie-less message is dropped
+RFC8656-3.7-1	C	S	ice (truth-1)	Decision: relayed engine datagrams fit 1280 only as ChannelData (DTLS 1200, SRTP 1216 against 1176 for an IPv6 Send indication). Either cap engine-made datagrams at 1176 bytes on a relayed path, or hold data (not checks) until the channel is bound; then test
+RFC8656-7.3-2	C	S	ice (truth-1)	Keep the client until its deleting Refresh over UDP is answered or times out
+RFC8656-7.3-3	C	M	ice (truth-1)	Hold the family-mismatch block per server in the engine, across clients and ICE generations
+RFC8656-7.3-5	C	M	ice (truth-1)	As RFC8656-7.3-3 for a 440
+RFC8656-7.4-9	C	M	ice (truth-1)	As RFC8656-7.3-5
+RFC8656-21.1.6-1	C	M	ice (truth-1)	Over UDP / TCP to a server without USERHASH: tell the application, or refuse unless it allows a clear user name
+RFC8828-5.2-1	C	M	ice (truth-1)	TURN over UDP from every UDP base, not only the first of the server's family
+RFC8839-4.3.4-3	D	M	ice (truth-1)	A controlling agent offers a stream whose checklist failed with port 0
+RFC8839-4.4.1.1.3-1	F	S	ice (truth-1)	Mutation-check `multi_transport_rtc2rtc.rs::a_transport_added_by_a_later_negotiation_runs_a_full_handshake`
+RFC8839-4.4.1.2.1-4	F	S	ice (truth-1)	Mutation-check `jsep_default_candidate.rs::answers_and_later_offers_have_no_rtcp_line_and_the_default_candidate`
+RFC8839-4.4.3.1-3	F	S	ice (truth-1)	As RFC8839-4.4.1.1.3-1
+RFC8839-5.4-2	B	S	ice (truth-1)	A generation test (every section not bundled into another carries ice-ufrag / ice-pwd), mutation-checked
+RFC8842-3.1-4	F	S	sdp (truth-4)	The cited rekeying tests, checked by mutation (negotiation-needed not raised by `request_dtls_renewal`)
+RFC8839-5.6-2	F	S	sdp (truth-4)	The cited ice2 test, checked by mutation (`needs_alignment_offer` taking ice2 as listed)
+# truth-5 (2026-11-30): n/a rows of the Media group whose reason was stale
+RFC4588-4-5	B	S	rtcp (truth-5)	A test that a collision of the media SSRC sends no BYE for the RTX SSRC, checked by mutation
+RFC6679-7.2.1-11	C	M	ecn (truth-5)	The full group procedure after the fallback: success only when membership has been stable for an interval after three reporting intervals and every CNAME seen confirmed the probes
+RFC6904-4.1-3	B	S	sdp (truth-5)	A test that `Encrypted` offers the encrypted form alone, checked by mutation
+RFC6904-5-2	B	S	srtp (truth-5)	The default-profile test checked by mutation (a 32-bit tag in the default list)
+RFC8108-5.4.1-2	C	S	cc (truth-5)	TMMBN sent from the SSRC each TMMBR named, with a test and mutation
+RFC8108-5.4.1-4	C	S	cc (truth-5)	The TMMBR source SSRC kept while it exists, with a test and mutation
+RFC8108-5.4.2-3	B	S	rtcp (truth-5)	A test with several remote SSRCs of one CNAME, checked by mutation
+RFC8285-7-13	B	S	sdp (truth-5)	A test that every id names one configuration across a BUNDLE group, checked by mutation
+RFC5104-4.2.1.2-8	C	S	cc (truth-5)	One bounding set per local media sender, with a test and mutation
+RFC5104-4.2.2.2-3	C	S	cc (truth-5)	As 4.2.1.2-8: the TMMBN of each media sender carries its own set
+# truth-5 (2026-11-30): n/a rows of the W3C group whose reason was stale
+WEBRTC-5.2-6	C	S	sender (truth-5)	No audio sent for an ended, disabled or muted track, with a test and mutation
+WEBRTC-5.2-35	B	S	sender (truth-5)	A test that replace_track after close is an InvalidStateError and keeps the track, checked by mutation
+RFC2198-3-9	B	S	truth-3	Implemented (audio RED replaces a copy larger than the primary); mutation of the cited test to record (truth-3 re-mark, 2026-11-30)
+RFC6464-3-7	B	S	truth-3	Implemented (RED carries the primary's extensions); mutation of the cited test to record (truth-3)
+RFC6464-3-4	B	S	truth-3	Level 0 / NaN maps to 127; a test that writes level 0 and reads 127 on the wire (truth-3)
+RFC3551-4.1-1	B	S	truth-3	Jitter-buffer interceptors order by sequence number; a test with a silence gap (timestamp jump, consecutive sequence numbers) that is not loss (truth-3)
+RFC6184-8.2.2-11	C	M	truth-3	Peer's sprop sets decoded for the application, never written; level rules for using or ignoring them not applied (truth-3)
+RFC7798-7.2.2-18	C	S	truth-3	Write side keeps only what a direction uses (tested); receive side to check (truth-3)
+RFC8083-5-4	B	S	truth-3	Circuit breaker reads only SR/RR; a test that reduced-size ECN feedback with CE counts does not trip it (truth-3)
+RFC7742-6.1-2	B	S	truth-3	max-fs / max-fr drops implemented and tested; mutation to record (truth-3)
+RFC9429-3.6.2-3	B	S	truth-3	imageattr reads x, y, q, sar only; a test with par / other values and a rotated case (truth-3)
+RFC9429-3.6.2-4	B	S	truth-3	`square_pixels` tested; mutation to record (truth-3)
+RFC9429-3.6.2-6	B	S	truth-3	No upscaling; mutation to record (truth-3)
+RFC9143-7.2.1-1	B	S	truth-3	Bundle-only sections exist; the tagged section is never one; mutation to record (truth-3)
+RFC9143-7.1.2-1	B	S	truth-3	b= written and read; a bundled-section test per RFC 8859 and its mutation (truth-3)
+RFC9143-9.3.1.1-3	B	S	truth-3	a=rtcp written per section; uniqueness test and mutation (truth-3)
+RFC8858-4.2-3	B	S	truth-3	a=rtcp carries the m= port and address; mutation to record (truth-3)
+RFC8859-A-12	B	S	truth-3	a=rtcp is a TRANSPORT attribute; test and mutation (truth-3)
+RFC3264-5.1-13	C	S	truth-3	`set_audio_packet_time` accepts 0 and writes ptime:0; refuse 0 (truth-3)
+WEBRTC-4.9-16	C	S	truth-3	Origin recorded by serialize, never checked by deserialize (truth-3)
+WEBRTC-4.4.1.4-3	C	S	truth-3	Fetch bad ports not applied to STUN/TURN server addresses (truth-3)
+WEBRTC-4.4.2-67	C	M	truth-3	A refuse-all policy leaves ICE-TCP listeners and TCP host candidates (inferred; truth-3)
+WEBRTC-EXT-7-5	D	M	truth-3	No removal proposal for the pairs of candidates the engine frees (TCP connections, TURN links after completion); a cancelled one must keep the pair, its checks and the link (truth-3)
+RFC9429-5.3.1-9	C	S	truth-3	Under balanced an answer gave a section outside the first of its type's group a transport (truth-3)
+RFC9429-3.5.3-2	C	S	truth-3	set_configuration gives the policy to the first transport only (truth-3)
+RFC9429-3.5.3-1	C	S	truth-3	As RFC9429-3.5.3-2 (truth-3)
+WEBRTC-4.4.1.5-10	C	S	truth-3	As RFC9429-3.5.3-2 (truth-3)
+RFC9429-8-2	C	S	truth-3	As RFC9429-3.5.3-2 (truth-3)
+RFC9429-4.1.18-3	C	S	truth-3	needs-ice-restart requires a local description although gathering can run before one (truth-3)
+RFC9429-5.2.3.2-1	C	S	truth-3	No CN added at other non-DTX codecs' clock rates (truth-3)
+WEBRTC-4.4.2-64	C	S	truth-3	Lite-agent remote update skips the bad-port check (truth-3)
+WEBRTC-4.4.1.5-12	B	S	truth-3	Re-cite a test of the engine's gatherers with a mutation (truth-3)
+RFC9429-5.9-3	B	S	truth-3	Re-cite the engine's gathering on new credentials with a mutation (truth-3)
+WEBRTC-5.6-4	B	S	truth-3	Re-cite a test with STUN/TURN servers with a mutation (truth-3)
+WEBRTC-5.6-5	B	S	truth-3	As WEBRTC-5.6-4 (truth-3)
+WEBRTC-5.6-6	B	S	truth-3	As WEBRTC-5.6-4 (truth-3)
+WEBRTC-5.6-7	B	S	truth-3	As WEBRTC-5.6-4 (truth-3)
+RFC9429-5.2.2-13	B	S	truth-3	As WEBRTC-5.6-4 (truth-3)
+RFC6762-8-1	C	M	truth-3	Mdns::network_changed unreachable through the engine (truth-3)
+RFC6762-10.2-1	C	M	truth-3	As RFC6762-8-1 (truth-3)
+RFC6762-10.3	C	M	truth-3	As RFC6762-8-1 (truth-3)
+RFC8838-13-6	C	S	truth-3	mDNS rename re-announces candidates after end-of-candidates (truth-3)
+RFC8838-13-8	C	S	truth-3	As RFC8838-13-6 (truth-3)
+RFC8838-13-10	C	S	truth-3	As RFC8838-13-6, after nomination (truth-3)
+WEBRTC-EXT-7-4	C	M	truth-3	The engine frees unselected TCP connections and unused TURN links after completion with no icecandidatepairremove (cancelable) and the pairs stay listed; route the freeing through a removal proposal (truth-3)
+RFC3611-4.7.1-1	C	M	truth-3	XR discard rate is 0 while the engine's opt-in jitter buffers discard late/overflowing packets; share their discard counts with the XR generator, test with both (truth-3)
+RFC5077-3.3-8	B	S	truth-2	Fixed (claim on completion or failure); its test needs the CI run of mutation mut/truth-2-ticket-spent-early. Was: Record the presented ticket as used once the client's Finished is verified or the association fails, not on the ClientHello; test with a second association during the first
+RFC7627-5.4-3	F	S	truth-2	Needs the CI run of mutation mut/truth-2-ems-resume
+RFC8446-4.2.3-16	B	S	truth-2	The test failed at bbe807ee (the refusal is answered before an association exists; the test now reads the alert sent); needs the CI run of mutation mut/truth-2-sha1-first-2
+RFC8446-4.2.5-2	F	S	truth-2	Needs the CI run of mutation mut/truth-2-oid-missing-extension
+RFC8446-4.2.5-3	F	S	truth-2	Needs the CI run of mutation mut/truth-2-oid-values
+RFC8446-4.2.5-4	F	S	truth-2	Needs the CI run of mutation mut/truth-2-oid-unknown
+RFC8446-7.5-7	B	S	truth-2	Test added (configurations sharing one issuer); needs the CI run of mutation mut/truth-2-shared-issuer
+RFC8446-D.2-5	B	S	truth-2	Fixed (protocol_version); needs the CI run of mutation mut/truth-2-early-data-dtls12. Was: Abort with protocol_version when a client that sent 0-RTT data gets a DTLS 1.2 ServerHello; test
+RFC8841-9.5-1	B	S	truth-2	Test added; needs the CI run of mutation mut/truth-2-holdconn
+RFC8841-10.2-3	B	S	truth-2	Fixed (a=connection:new in an initial TCP/DTLS/SCTP offer); needs the CI run of mutation mut/truth-2-connection-new
+RFC9260-6.1-11	B	S	truth-2	The first mutation (58bdc53d, in pending_data_for_cookie_echo) survived; it was not the path the test drives. New mutation mut/truth-2-rule-b-2 on the send_window gate; needs its CI run
+RFC9260-6.2-13	B	S	truth-2	Test added (reads_that_leave_the_window_open_send_no_window_update); needs the CI run of mutation mut/truth-2-window-update-burst
+RFC9260-6.9-4	F	S	truth-2	Needs the CI run of mutation mut/truth-2-no-fragmentation-check
+RFC9260-6.9-7	B	S	truth-2	Fixed (dont_fragment false for pre-reduction fragments); needs the CI run of mutation mut/truth-2-pre-reduction-df-4
+RFC9260-6.9-9	F	S	truth-2	Needs the CI run of mutation mut/truth-2-sack-room
+RFC9260-7.2.5.1-2	F	S	truth-2	Needs the CI run of mutation mut/truth-2-dscp-restart
+RFC8446-4.1.2-4	B	S	truth-2	needs the CI run of mutation mut/truth-2-renegotiation
+RFC8446-4.1.2-5	B	S	truth-2	as RFC8446-4.1.2-4
+RFC8446-4.2.2-4	B	S	truth-2	needs the CI run of mutation mut/truth-2-stateless-0rtt
+RFC8446-4.4.2.1-2	B	S	truth-2	needs the CI run of mutation mut/truth-2-status-request-v2
+RFC8446-4.4.2.1-3	B	S	truth-2	as RFC8446-4.4.2.1-2
+RFC8446-5.1-5	B	S	truth-2	needs the CI run of mutation mut/truth-2-epoch-per-message
+RFC8446-5.1-6	B	S	truth-2	fixed (one epoch per message); needs the CI run of mutation mut/truth-2-span-key-change
+RFC8446-5.1-7	B	S	truth-2	as RFC8446-5.1-5
+RFC8446-5.4-3	B	S	truth-2	fixed (unexpected_message); needs the CI run of mutation mut/truth-2-empty-record
+RFC8446-B.3.1.4-1	B	S	truth-2	needs the CI run of mutation mut/truth-2-obsolete-group
+RFC8446-D.1-3	B	S	truth-2	needs the CI run of mutation mut/truth-2-client-version-alert
+RFC8446-D.2-1	B	S	truth-2	needs the CI run of mutation mut/truth-2-server-ignores-supported-versions
+RFC8446-D.2-2	B	S	truth-2	needs the CI run of mutation mut/truth-2-server-1-3-unoffered
+RFC8446-4.2.1-12	B	S	truth-2	re-judged against RFC 9846 (legacy_version now refused, RFC9846-4.2.3-1); needs the CI run of mut/truth-2-client-version-from-legacy
+RFC9846-4.2.2-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-ch-legacy-endpoint and -association
+RFC9846-4.2.3-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-sh-legacy
+RFC9846-4.3-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-trailing-byte
+RFC9846-4.3-2	B	S	truth-2	RFC 9846 delta, fixed (EncryptedExtensions server_name); needs the CI run of mut/truth-2-9846-ee-server-name
+RFC9846-4.3.7-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-duplicate-group
+RFC9846-4.3.8-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-key-share-reuse
+RFC9846-4.4.2-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-external-psk-pha
+RFC9846-4.7.3-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-key-update-gate-2 (test fixed: the first never put the KeyUpdate on the wire)
+RFC9846-6.1-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-close-notify-level-2 (test fixed: the first closed a stateless HelloRetryRequest server)

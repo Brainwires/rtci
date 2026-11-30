@@ -120,6 +120,10 @@ pub(crate) struct InterceptorHandlerContext {
     /// (`CircuitBreakerNotice`): an encoding whose media SSRC is here takes no share of the
     /// target.
     pub(crate) ceased_flows: std::collections::BTreeSet<u32>,
+    /// The data channels as a flow of each transport's division of the target (RFC 8836
+    /// section 2, requirement 6a; `priority::DataChannelCoupling`): (weight, what they may
+    /// take, bits per second), by transport key. Empty while they are not coupled.
+    pub(crate) data_channel_flows: std::collections::BTreeMap<usize, (f64, f64)>,
     /// The RTP sessions (transport ids) whose RTCP session has been told to join and not to
     /// leave since (`RTCPeerConnection::sync_rtcp_sessions`).
     pub(crate) rtcp_joined: std::collections::BTreeSet<usize>,
@@ -244,6 +248,7 @@ impl Default for InterceptorHandlerContext {
             target_bitrate: None,
             transport_targets: std::collections::BTreeMap::new(),
             ceased_flows: std::collections::BTreeSet::new(),
+            data_channel_flows: std::collections::BTreeMap::new(),
             rtcp_joined: Default::default(),
             rtcp_leaving: Default::default(),
             fec_session_map: None,
@@ -1011,7 +1016,7 @@ impl<'a> InterceptorHandler<'a> {
     fn process_session_event(&mut self, now: Instant, event: &RtcpSessionEvent) {
         match event {
             RtcpSessionEvent::RemoteCname { ssrc, cname } => {
-                self.stats.on_remote_cname(now, cname);
+                self.stats.on_remote_cname(now, *ssrc, cname);
                 if self.ctx.remote_cnames.len() < MAX_REMOTE_CNAMES
                     || self.ctx.remote_cnames.contains_key(ssrc)
                 {
@@ -1745,7 +1750,12 @@ impl<'a> InterceptorHandler<'a> {
         } else {
             None
         };
-        if let Some(ntp) = ntp.filter(|ntp| *ntp != 0) {
+        // RFC 7164 section 5: "generating or using NTP timestamps during the entire last second
+        // of a day on which a positive leap second has been scheduled SHOULD be avoided"; one
+        // is assumed at the end of every month (section 5.1). A timestamp from the two seconds
+        // around it is not used, as a sender report's is not (`rtcp_session` `observe_rtcp`):
+        // the stream keeps the mapping it had.
+        if let Some(ntp) = ntp.filter(|ntp| *ntp != 0 && !shared::time::near_leap_second(*ntp)) {
             stream.in_band_ntp = Some((ntp, packet.header.timestamp, now));
             stream.on_in_band_ntp_clock();
         }
@@ -2536,6 +2546,7 @@ impl<'a> InterceptorHandler<'a> {
                     total,
                     |mid: &str| stats.section_transport_key(mid) == key,
                     &self.ctx.ceased_flows,
+                    self.ctx.data_channel_flows.get(&key).copied(),
                 );
                 // The shares only: `total` is the target the streams were last given, zero
                 // while the pacer has the source paused, and not the path's estimate
@@ -2650,7 +2661,11 @@ impl<'a> InterceptorHandler<'a> {
                     &mut payload.as_ref(),
                 )
                 .ok()
-            });
+            })
+            // RFC 7164 section 5 (as for `ntp-64` in `record_in_band_ntp`): a capture time in
+            // the two seconds around the end of a month is not used; the frame and the source
+            // have none, as when the element is absent.
+            .filter(|capture| !shared::time::near_leap_second(capture.timestamp));
         // The AV1 RTP specification's Dependency Descriptor (appendix A), on video: what
         // places the frame in the stream's frame numbering (webrtc-encoded-transform 4.2).
         let dependency_descriptor = (header.extension
@@ -2701,6 +2716,12 @@ impl<'a> InterceptorHandler<'a> {
                     .unwrap_or(true)
             });
         let receptive = self.rtp_transceivers[id].receptive();
+        // W3C webrtc 5.3: the larger target of the receivers synchronized with this one.
+        let jitter_buffer_target =
+            crate::rtp_transceiver::rtp_receiver::synchronized_jitter_buffer_target(
+                self.rtp_transceivers,
+                id,
+            );
         if let Some(receiver) = self.rtp_transceivers[id].receiver_mut() {
             let (ssrc_changed, csrc_changed) = receiver.record_sources(
                 now,
@@ -2715,7 +2736,7 @@ impl<'a> InterceptorHandler<'a> {
             );
             // W3C webrtc 5.3 jitterBufferTarget: a stream the receiver did not have when the
             // target was set is given it now (`RTCRtpReceiver::set_jitter_buffer_target`).
-            if ssrc_changed && let Some(target) = receiver.jitter_buffer_target() {
+            if ssrc_changed && let Some(target) = jitter_buffer_target {
                 let control = interceptor::JitterBufferControl {
                     ssrcs: vec![header.ssrc],
                     target: Some(target),
@@ -3138,6 +3159,7 @@ impl<'a>
                                     *bits_per_second,
                                     on_transport,
                                     &self.ctx.ceased_flows,
+                                    self.ctx.data_channel_flows.get(&key).copied(),
                                 );
                             self.stats.on_target_bitrate(key, *bits_per_second, &shares);
                             // A pause of the source (the pacer's queue is long) is a target
@@ -3404,6 +3426,10 @@ mod interceptor_repair_feedback_test;
 #[cfg(test)]
 #[path = "interceptor_sources_test.rs"]
 mod interceptor_sources_test;
+
+#[cfg(test)]
+#[path = "interceptor_leap_second_test.rs"]
+mod interceptor_leap_second_test;
 
 #[cfg(test)]
 #[path = "interceptor_association_test.rs"]

@@ -1,0 +1,36 @@
+# cargo-mutants configuration: read by `cargo mutants` and by .github/workflows/mutants.yml.
+# How a run is started and read, and how what it finds goes into the clause audit:
+# docs/mutation-testing.md.
+#
+# Mutants are made only where a surviving one would say something about the tests of the
+# engine. Left out:
+
+# Files that are tests, test data or harnesses, not engine code. (`#[cfg(test)]` items and
+# `#[test]` functions are skipped by cargo-mutants itself; these are the files that hold them,
+# and the recorded handshakes and vectors that are data.) A glob without a slash matches the
+# file name; one with a slash, the path from the repository root.
+exclude_globs = [
+    "*_test.rs",
+    "test_util.rs",
+    "test_vectors.rs",
+    "header_vectors.rs",
+    "*_recordings.rs",
+    "fuzzing.rs",
+    "fuzz_harness.rs",
+    "**/tests/**",
+    "**/benches/**",
+    "**/fuzz/**",
+    "benchmarks/**",
+    "examples/**",
+    "oss-fuzz/**",
+    "scripts/**",
+]
+
+# Names of mutants (as `cargo mutants --list` prints them) that are left out: `Debug` and
+# `Display` implementations, whose text no clause of the audit is about (a test that pins a
+# redacted `Debug`, like `session_keys_debug_output_holds_no_key_bytes`, is checked by its own
+# mutation branch instead).
+exclude_re = [
+    "<impl (std::)?(core::)?(fmt::)?Debug for ",
+    "<impl (std::)?(core::)?(fmt::)?Display for ",
+]

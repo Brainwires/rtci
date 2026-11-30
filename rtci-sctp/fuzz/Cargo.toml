@@ -309,3 +309,17 @@ path = "fuzz_targets/param_param_zero_checksum_acceptable_unmarshal.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "packet_roundtrip"
+path = "fuzz_targets/packet_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunks_roundtrip"
+path = "fuzz_targets/chunks_roundtrip.rs"
+test = false
+doc = false
+bench = false

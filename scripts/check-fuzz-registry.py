@@ -9,7 +9,11 @@ repository (`fuzz/` for the `rtci` crate, `<crate>/fuzz/` for the others) this f
 * the crate is missing from ``oss-fuzz/build.sh`` (``FUZZ_CRATES``);
 * the crate is missing from ``.github/workflows/fuzz.yml``'s ``targets: all`` matrix, or its
   runner key from the ``pick runners`` job;
-* a name in a matrix ``stateful`` list is not a target of that crate.
+* a name in a matrix ``stateful`` or ``parsers`` list is not a target of that crate;
+* a directory in ``<fuzz>/regressions/`` or ``<fuzz>/corpus/`` is not named after a target of
+  that crate, or a ``regressions/<target>`` directory is not replayed by the crate's
+  ``src/fuzz_regressions_test.rs`` (``replay_tests!``), or that file replays a target that has no
+  regressions directory (every committed crash input must run in the ordinary test job).
 
 Usage: ``python3 scripts/check-fuzz-registry.py``.
 """
@@ -95,9 +99,32 @@ def main() -> int:
             if crate not in crates:
                 errors.append(f"fuzz.yml: matrix names crate {crate!r}, which has no fuzz crate")
                 continue
-            for target in entry.get("stateful", "").split():
-                if target not in names[crate]:
-                    errors.append(f"fuzz.yml: {crate} stateful target {target!r} is not a [[bin]]")
+            for key in ("stateful", "parsers"):
+                for target in entry.get(key, "").split():
+                    if target not in names[crate]:
+                        errors.append(f"fuzz.yml: {crate} {key} target {target!r} is not a [[bin]]")
+
+    for crate, fuzz_dir in crates.items():
+        for kind in ("corpus", "regressions"):
+            base = fuzz_dir / kind
+            if not base.is_dir():
+                continue
+            for d in sorted(x for x in base.iterdir() if x.is_dir()):
+                if d.name not in names[crate] and d.name != "LICENSES":
+                    errors.append(f"{crate}: {d.relative_to(ROOT)} is named after no target")
+        regressions = fuzz_dir / "regressions"
+        dirs = {d.name for d in regressions.iterdir() if d.is_dir()} if regressions.is_dir() else set()
+        harness = fuzz_dir.parent / "src" / "fuzz_regressions_test.rs"
+        replayed: set[str] = set()
+        if harness.exists():
+            block = re.search(r"replay_tests!\((.*?)\);", harness.read_text(encoding="utf-8"), flags=re.S)
+            replayed = set(re.findall(r"\w+", block.group(1))) if block else set()
+        for name in sorted(dirs - replayed):
+            errors.append(f"{crate}: fuzz/regressions/{name} is replayed by no test (add it to replay_tests! in {harness.relative_to(ROOT)})")
+        for name in sorted(replayed - dirs):
+            errors.append(f"{crate}: {harness.relative_to(ROOT)} replays {name}, which has no fuzz/regressions/{name}")
+        for name in sorted(replayed - names[crate]):
+            errors.append(f"{crate}: {harness.relative_to(ROOT)} replays {name}, which is not a [[bin]]")
 
     if errors:
         print("Fuzz registry check failed:\n")

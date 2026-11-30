@@ -4,7 +4,7 @@
 
 //! Shared types and utilities for the Sans-I/O WebRTC stack.
 //!
-//! This crate holds what every other crate in the [`rtci`](https://docs.rs/rtc) stack needs:
+//! This crate holds what every other crate in the [`rtci`](https://docs.rs/rtci) stack needs:
 //! the common [`Error`](error::Error) type, the [`Marshal`](marshal::Marshal)/[`Unmarshal`](marshal::Unmarshal)
 //! traits that every protocol codec implements, and the transport plumbing that carries
 //! bytes between the network and a protocol state machine.
@@ -56,7 +56,7 @@
 //! # }
 //! ```
 //!
-//! Most applications do not depend on this crate directly — the [`rtci`](https://docs.rs/rtc)
+//! Most applications do not depend on this crate directly — the [`rtci`](https://docs.rs/rtci)
 //! crate re-exports what it needs as `rtci::shared`.
 
 #[cfg(target_family = "windows")]

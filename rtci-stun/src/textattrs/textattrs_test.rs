@@ -258,35 +258,57 @@ fn test_nonce_get_from() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8489 section 14.10: a NONCE "MUST be fewer than 128 characters (which can be as long
+/// as 509 bytes when encoding them and a long as 763 bytes when decoding them)". At the
+/// boundary: 127 characters are sent, 128 are refused with `ErrAttributeSizeOverflow` and
+/// leave the message without the attribute; 127 four-byte characters (508 bytes) are sent;
+/// and a received NONCE of 763 bytes is read.
 #[test]
 fn test_nonce_add_to_invalid() -> Result<()> {
-    let mut m = Message::new();
-    let s = TextAttribute {
-        attr: ATTR_NONCE,
-        text: String::from_utf8(vec![0; 1024]).unwrap(),
+    let add = |text: String| -> (Result<()>, Message) {
+        let mut m = Message::new();
+        m.write_header();
+        let result = TextAttribute::new(ATTR_NONCE, text).add_to(&mut m);
+        (result, m)
     };
-    let result = s.add_to(&mut m);
-    if let Err(err) = result {
-        assert!(
-            is_attr_size_overflow(&err),
-            "add_to should return AttrOverflowErr, got: {err}"
+
+    for text in ["n".repeat(127), "\u{1f600}".repeat(127)] {
+        let (result, m) = add(text.clone());
+        assert_eq!(result, Ok(()), "{} bytes", text.len());
+        assert_eq!(TextAttribute::get_from_as(&m, ATTR_NONCE)?.text, text);
+    }
+    assert_eq!("\u{1f600}".repeat(127).len(), 508);
+
+    for text in [
+        "n".repeat(128),
+        "\u{1f600}".repeat(128),
+        String::from_utf8(vec![0; 1024]).unwrap(),
+    ] {
+        let (result, m) = add(text.clone());
+        assert_eq!(
+            result,
+            Err(Error::ErrAttributeSizeOverflow),
+            "{} characters",
+            text.chars().count()
         );
-    } else {
-        panic!("expected error, but got ok");
+        assert!(is_attr_size_overflow(&result.unwrap_err()));
+        assert_eq!(
+            TextAttribute::get_from_as(&m, ATTR_NONCE),
+            Err(Error::ErrAttributeNotFound),
+            "nothing was added"
+        );
     }
 
-    let result = TextAttribute::get_from_as(&m, ATTR_NONCE);
-    if let Err(err) = result {
-        assert_eq!(
-            Error::ErrAttributeNotFound,
-            err,
-            "GetFrom should return {}, got: {}",
-            Error::ErrAttributeNotFound,
-            err
-        );
-    } else {
-        panic!("expected error, but got ok");
-    }
+    let received = "n".repeat(763);
+    let mut m = Message::new();
+    m.write_header();
+    m.add(ATTR_NONCE, received.as_bytes());
+    let mut decoded = Message::new();
+    decoded.unmarshal_binary(&m.raw)?;
+    assert_eq!(
+        TextAttribute::get_from_as(&decoded, ATTR_NONCE)?.text,
+        received
+    );
 
     Ok(())
 }

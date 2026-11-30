@@ -56,7 +56,7 @@
 //! ```
 //!
 //! Most applications do not depend on this crate directly — the
-//! [`rtci`](https://docs.rs/rtc) crate creates the contexts from the DTLS handshake and
+//! [`rtci`](https://docs.rs/rtci) crate creates the contexts from the DTLS handshake and
 //! applies them to media as one layer of the peer-connection pipeline.
 //! Applications constructing contexts directly can select cryptography explicitly with
 //! [`context::Context::new`]; [`context::Context::new`] retains default-provider
@@ -95,6 +95,8 @@ pub mod option;
 /// The DTLS-SRTP protection profiles and their key, salt and tag lengths.
 pub mod protection_profile;
 
+#[cfg(test)]
+mod cavp_srtp_kdf_test;
 #[cfg(test)]
 mod rfc_vectors_test;
 

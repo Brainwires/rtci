@@ -6,29 +6,29 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 649; rows that
-  apply: 5111.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5108 of 5111 (99.9 %).
-- Tested as the default (`tested`): 5069 of 5111 (99.2 %); `setting`: 27; `conflict` (two specifications conflict, the governing one's form is the default): 12.
-- Open (not tested in any form): 3: 0 untested, 3 partial, 0 missing, 0 violated.
+- MUST rows: 5771; `n/a` (the clause does not bind this engine): 554; rows that
+  apply: 5217.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5217 of 5217 (100.0 %).
+- Tested as the default (`tested`): 5177 of 5217 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
-| A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 27 | 20 |
+| A | RFC behaviour tested, a setting; the default differs on a cited ground (standards work, libwebrtc, a cell or peer, a measurement) | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 0 | 0 |
-| C | partly implemented | 1 | 0 |
+| C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
-| E | cannot be met or observed inside this engine | 14 | 6 |
+| E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 42 | 26 |
+| all | | 40 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 1 rows, 1 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
-- Owner decisions (class E with a proposal: `n/a`, or an engine-side guarantee to test): 2 rows.
-- Never testable inside this engine (class E, reason stated): 0 rows:
+- Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
+- Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
+- Never testable inside this engine (class E, reason stated): 0 rows.
 
-Class C rows that say "Owner decision" are implemented as a setting whose default differs
+Class C rows that say "Decision" are implemented as a setting whose default differs
 for a reason that is not a failing cell or peer (measured performance, a design rule); they
 become `setting` only if such a cell is named, or close when the default changes.
 
@@ -36,9 +36,6 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| dtls-srtp | 0 | 0 | 0 | 1 | 0 | 1 | 1 | 0 | 0 |
-| dtls-srtp / crypto | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 1 | 0 |
-| media (media-25) | 0 | 1 | 0 | 0 | 0 | 1 | 1 | 0 | 0 |
 
 ## Rows
 
@@ -60,6 +57,7 @@ Sorted by class, then owner, size and ID.
 | RFC9429-5.3.1-16 | `rfc9429.md` | Available formats absent from the offer are added after the offered ... | setting | A | `setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (draft erratum handoff/erratum-rfc9429-5.3.1.md) | S | jsep (running) |
 | RFC9429-5.3.2-5 | `rfc9429.md` | A bundled section carries no ICE credentials | setting | A | `setting`: bundle attributes in the tagged section only | S | jsep (running) |
 | RFC9429-5.8-1 | `rfc9429.md` | Any line that is not well formed rejects the description, even when ... | setting | A | `setting`: trailing white space in attribute values (webrtc-rs 0.17) | S | jsep (running) |
+| RFC6184-7.2.2-1 | `rfc6184.md` | De-interleaving process (DON-ordered output, ... | setting | A | `setting` (measured, must-3): `MediaEngine::set_h264_literal_pdon(true)` (`StrictRfc`), RFC test mutation-checked; the engine's own mode-2 sender numbers from DON 0, and the RFC's PDON 0 passes 31 of its 32 NAL units on before the SPS (28 and 30 for first DONs 65533, 65535), the default none (`tests/h264_deinterleaving_profile.rs`); mode 2 is not negotiated by default | S | media |
 | RFC7160-4.1-1 | `rfc7160.md` | A sender with RTCP on uses a different SSRC for each clock rate | setting | A | `setting`: one SSRC across clock rates by default; `with_ssrc_per_clock_rate(true)` is the RFC 7160 4.1 form (libwebrtc does not follow a new SSRC) | S | media (media-25) |
 | RFC7160-4.1-2 | `rfc7160.md` | Send BYE and take a new SSRC when the clock rate switches back to one ... | setting | A | `setting`: one SSRC across clock rates by default; `with_ssrc_per_clock_rate(true)` is the RFC 7160 4.1 form (libwebrtc does not follow a new SSRC) | S | media (media-25) |
 | RFC7160-4.1-3 | `rfc7160.md` | Next compound RTCP carries several SRs: current clock rate first, ... | setting | A | `setting`: one SSRC across clock rates by default; `with_ssrc_per_clock_rate(true)` is the RFC 7160 4.1 form (libwebrtc does not follow a new SSRC) | S | media (media-25) |
@@ -73,80 +71,207 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| RFC6184-7.2.2-1 | `rfc6184.md` | De-interleaving process (DON-ordered output, ... | partial | C | Owner decision 2026-11-26, a standing departure: this default does not follow RFC 6184 section 7.2 (PDON starts at the DON before the earliest buffered one, not 0, which would deliver a DON 0 last); the RFC form is `MediaEngine::set_h264_literal_pdon(true)`, set by `StrictRfc` (`H264DeinterleavingBuffer::with_literal_pdon(true)` in rtci-rtp) | S | media (media-25) |
-| RFC6347-4.2.1-8 | `rfc6347.md` | Server uses the same version in HelloVerifyRequest as in ServerHello | partial | E | Cannot be met: RFC 6347 4.2.1 contradicts itself (SHOULD DTLS 1.0 in the HelloVerifyRequest, MUST the ServerHello version). Coordinator ruling 2026-11-26: the default keeps the SHOULD, as OpenSSL does; the MUST form is with_hello_verify_request_version(PROTOCOL_VERSION1_2), StrictRfc not on it; listed under Standing departures from a MUST (dtlsrows2) | S | dtls-srtp |
-| RFC7714-13.1-3 | `rfc7714.md` | All keys erased when no longer needed | partial | E | Tested (default provider ring, optimised build, x86-64 Linux with the oldest supported compiler and stable, AArch64 macOS, CI job key_residue): no key an SRTP session derives is found in any form in the dead stack frames of the thread after building, packets, re-keying or tearing down, nor (Linux) anywhere else in the process after the teardown; either provider, unoptimised and optimised builds, the same compilers: building and tearing down leave nothing on the stack (the overwrite is 128 KiB deep unoptimised, 32 KiB optimised) and every heap copy is erased. Not met or not shown: the AWS-LC provider's packet path leaves HMAC-SHA1 states and a GHASH table entry in dead stack frames for every packet (its own frames; known_limit_with_aws_lc_the_packet_path_leaves_keys_in_dead_stack_frames, ignored); the packet path of a build with `debug_assertions` off for rtci-crypto but `aes` unoptimised; CPU registers and what saves them (signal frames, lazy thread-local set-up); Windows and other architectures not measured; a provider deeper than the overwrite. DTLS (measured, zeroize-5): no secret of key derivation in a dead stack frame after any step, either provider, every build and compiler measured; not shown: the record path (ring ChaCha20-Poly1305 per record, AWS-LC GHASH / HMAC-SHA1), AES-CCM below rustc 1.99.1 optimised (1 to 3 round keys), IVs; the unoptimised record path is overwritten (dtls-34) and asserted. Unproven for both: registers and signal frames, the Windows stack (heap side only), AWS-LC internals. Closes by the AWS-LC packet / record path erased or the provider taken out of the claim, the ChaCha20 / old-compiler AES-CCM record residue erased or accepted, and the owner accepting the remaining items as outside the clause for an engine | M | dtls-srtp / crypto |
-| RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the owner changes the default | S | jsep |
-| RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the owner changes the default | S | jsep |
-| RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the owner changes the default | S | jsep |
+| RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
+| RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
+| RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC8445-10-1 | `rfc8445.md` | A compliant agent tells its peer with the ice2 ICE option | conflict | E | `conflict` (jsep-98): as RFC8839-4.3.2-3; offers always say `ice2` | S | jsep (jsep-98) |
 | RFC8839-4.2.1.5-1 | `rfc8839.md` | Include ice-options with the ice2 value | conflict | E | `conflict` (jsep-98): as RFC8839-4.3.2-3 for answers; offers always say `ice2` | S | jsep (jsep-98) |
 | RFC8839-4.3.2-3 | `rfc8839.md` | Answer has ice-options with ice2 | conflict | E | `conflict` (jsep-98): answers carry `ice2` only when the offer did (RFC 9429 5.3.1, the default); AnswerIceOptions::Always (StrictRfc) is this row's form; spec-issues row 28 | S | jsep (jsep-98) |
-| RFC8830-3-6 | `rfc8830.md` | A new msid-id (not -) lets the application learn of a new ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the owner changes the default | S | jsep (running) |
-| RFC8830-3-8 | `rfc8830.md` | The track also ends when all its SSRCs are gone (BYE, timeout) or the ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the owner changes the default | S | jsep (running) |
+| RFC8830-3-6 | `rfc8830.md` | A new msid-id (not -) lets the application learn of a new ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
+| RFC8830-3-8 | `rfc8830.md` | The track also ends when all its SSRCs are gone (BYE, timeout) or the ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
 | RFC8830-3.2.5-1 | `rfc8830.md` | On a modified session: added msid values add stream memberships, ... | conflict | E | `conflict`: no msid left ends the track only with the setting (StrictRfc sets it); memberships tested. RFC8830-3-7, the same behaviour in section 3's words ("can"), is MAY since conf/audit-1 | S | jsep (running) |
-| RFC8839-4.4.1.2.2-2 | `rfc8839.md` | After nomination, list candidates other than the nominated pair's ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the owner changes the default | S | jsep (running) |
+| RFC8839-4.4.1.2.2-2 | `rfc8839.md` | After nomination, list candidates other than the nominated pair's ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
 | RFC9429-4.1.9-2 | `rfc9429.md` | Each answer line follows the answer rules of its defining spec | conflict | E | `conflict`: umbrella of 5.3.1-6 | S | jsep (running) |
-| RFC9429-5.3.1-6 | `rfc9429.md` | Reject (port 0) when the associated transceiver is stopped | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the owner changes the default | S | jsep (running) |
+| RFC9429-5.3.1-6 | `rfc9429.md` | Reject (port 0) when the associated transceiver is stopped | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
 
 ## Closed since classified
 
-55 rows: 14 of class B, 19 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+185 rows: 79 of class B, 60 of class C, 13 of class D, 8 of class E, 25 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
+| RFC2198-3-9 | `rfc2198.md` | Redundant encoding MUST NOT use more bandwidth than the primary | B | tested |
+| RFC3551-4.1-1 | `rfc3551.md` | Receivers assume senders may suppress silence (gaps in timestamps ... | B | tested |
+| RFC4588-4-5 | `rfc4588.md` | No BYE for the associated stream when only the other collided | B | tested |
+| RFC5077-3.3-8 | `rfc5077.md` | The server does not assume the client got the renewed ticket before ... | B | tested |
 | RFC5124-2-1 | `rfc5124.md` | The RFC 3550 RTCP encryption prefix is not used with SAVPF | B | tested |
 | RFC5583-5.2.1-4 | `rfc5583.md` | With several codecs the media streams have the same dependency ... | B | tested |
+| RFC6464-3-4 | `rfc6464.md` | Digital silence (a muted source) is sent as 127 | B | tested |
+| RFC6464-3-7 | `rfc6464.md` | With RFC 2198 redundancy the level describes the primary encoding | B | tested |
 | RFC6544-4.1-9 | `rfc6544.md` | TCP STUN transactions are paced one per Ta | B | tested |
 | RFC6544-7-1 | `rfc6544.md` | TCP and UDP pairs share one checklist, checked in priority order | B | tested |
+| RFC6904-4.1-3 | `rfc6904.md` | Offer best-effort only when lack of confidentiality is acceptable | B | tested |
+| RFC6904-5-2 | `rfc6904.md` | Strong authentication where forged guessable header bits could matter | B | tested |
+| RFC7742-6.1-2 | `rfc7742.md` | VP8 encoders respect the receiver's max-fr and max-fs | B | tested |
 | RFC7874-3-12 | `rfc7874.md` | Received tones/events are at least dropped gracefully | B | tested |
 | RFC7941-6-2 | `rfc7941.md` | The protection of the header extension is of commensurate strength ... | B | tested |
+| RFC7983-7-4 | `rfc7983.md` | First byte 64 to 79: the packet is a TURN channel | B | tested |
+| RFC8083-5-4 | `rfc8083.md` | ECN-CE counts from reduced-size ECN feedback without SR/RR are ignored | B | tested |
 | RFC8108-5.3.2-5 | `rfc8108.md` | T_rr_interval suppression is not used in the step b calculation | B | tested |
+| RFC8108-5.4.2-3 | `rfc8108.md` | It is not decided by connection type or by the number of SSRCs | B | tested |
+| RFC8285-7-13 | `rfc8285.md` | Differently configured instances of one extension in a BUNDLE group ... | B | tested |
+| RFC8445-7.2.1-4 | `rfc8445.md` | Keep the permission alive until ICE concludes | B | tested |
+| RFC8446-4.1.2-4 | `rfc8446.md` | If a server established a TLS connection with a previous version of ... | B | tested |
+| RFC8446-4.1.2-5 | `rfc8446.md` | In particular, it MUST NOT negotiate TLS 1.3. | B | tested |
+| RFC8446-4.2.1-12 | `rfc8446.md` | If this extension is present, clients MUST ignore the ... | B | tested |
+| RFC8446-4.2.2-4 | `rfc8446.md` | Servers operating statelessly MUST ignore these records. | B | tested |
+| RFC8446-4.2.3-16 | `rfc8446.md` | TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless no ... | B | tested |
+| RFC8446-4.4.2.1-2 | `rfc8446.md` | TLS 1.3 servers MUST NOT act upon its presence or information in it ... | B | tested |
+| RFC8446-4.4.2.1-3 | `rfc8446.md` | TLS 1.3 servers MUST be able to process ClientHello messages that ... | B | tested |
+| RFC8446-5.1-5 | `rfc8446.md` | - Handshake messages MUST NOT span key changes. | B | tested |
+| RFC8446-5.1-6 | `rfc8446.md` | Implementations MUST verify that all messages immediately preceding a ... | B | tested |
+| RFC8446-5.1-7 | `rfc8446.md` | Because the ClientHello, EndOfEarlyData, ServerHello, Finished, and ... | B | tested |
+| RFC8446-5.4-3 | `rfc8446.md` | Implementations MUST NOT send Handshake and Alert records that have a ... | B | tested |
+| RFC8446-7.5-7 | `rfc8446.md` | The server MUST ensure that any instance of it (be it a machine, a ... | B | tested |
+| RFC8446-B.3.1.4-1 | `rfc8446.md` | Values within "obsolete_RESERVED" ranges are used in previous ... | B | tested |
+| RFC8446-D.1-3 | `rfc8446.md` | If the version chosen by the server is not supported by the client ... | B | tested |
+| RFC8446-D.2-1 | `rfc8446.md` | If the "supported_versions" extension is present, the server MUST ... | B | tested |
+| RFC8446-D.2-2 | `rfc8446.md` | If the "supported_versions" extension is not present, the server MUST ... | B | tested |
+| RFC8446-D.2-5 | `rfc8446.md` | A client that attempts to send 0-RTT data MUST fail a connection if ... | B | tested |
+| RFC8489-11-2 | `rfc8489.md` | DTLS never with RFC 3489; cookie-less messages over DTLS invalid | B | tested |
+| RFC8489-6.2.3-3 | `rfc8489.md` | Verify the server certificate and identity (RFC 6125) before sending | B | tested |
+| RFC8839-5.4-2 | `rfc8839.md` | Every data stream has an ice-ufrag and an ice-pwd | B | tested |
+| RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | B | tested |
+| RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | B | tested |
 | RFC8852-5-2 | `rfc8852.md` | The identifiers have integrity and source authentication | B | tested |
+| RFC8858-4.2-3 | `rfc8858.md` | With rtcp-mux-only, an a=rtcp attribute carries the RTP port's ... | B | tested |
+| RFC8859-A-12 | `rfc8859.md` | rtcp (port attribute): TRANSPORT | B | tested |
+| RFC9143-7.1.2-1 | `rfc9143.md` | b= lines in bundled sections follow RFC 8859 | B | tested |
+| RFC9143-7.2.1-1 | `rfc9143.md` | A bundle-only section is not suggested as the offerer-tagged one | B | tested |
+| RFC9143-9.3.1.1-3 | `rfc9143.md` | Initial offer: the RTCP address:port is unique per bundled RTP section | B | tested |
+| RFC9260-6.1-11 | `rfc9260.md` | Rule B: the breach is one packet only | B | tested |
+| RFC9260-6.2-13 | `rfc9260.md` | Window updates are not sent in large numbers | B | tested |
+| RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | B | tested |
 | RFC9335-4-5 | `rfc9335.md` | Subsequent offers / answers use the same procedure for including the ... | B | tested |
 | RFC9335-5-2 | `rfc9335.md` | With two-byte extensions, the id carried in "appbits" (value 256) is ... | B | tested |
+| RFC9429-3.6.2-3 | `rfc9429.md` | Values other than the x / y limits (e.g. par) are ignored; unrotated ... | B | tested |
+| RFC9429-3.6.2-4 | `rfc9429.md` | An attribute with sar other than 1.0 is not used | B | tested |
+| RFC9429-3.6.2-6 | `rfc9429.md` | No upscaling to satisfy a minimum; such an attribute is not used | B | tested |
+| RFC9429-5.2.2-13 | `rfc9429.md` | a=end-of-candidates once gathering for the section is complete | B | tested |
 | RFC9429-5.5-1 | `rfc9429.md` | setLocal(offer) only in stable or have-local-offer | B | tested |
 | RFC9429-5.5-2 | `rfc9429.md` | setLocal(pranswer or answer) only in have-remote-offer or ... | B | tested |
 | RFC9429-5.5-3 | `rfc9429.md` | Wrong type for the state: stop with an error | B | tested |
+| RFC9429-5.9-3 | `rfc9429.md` | New local ICE credentials start gathering (or an ICE restart) | B | tested |
+| RFC9443-3-6 | `rfc9443.md` | First byte 64 to 79 from a responding TURN server's address: TURN ... | B | tested |
 | RFC9605-X-4 | `rfc9605.md` | Per-packet SFrame: an application can encrypt each RTP payload and ... | B | tested |
+| RFC9846-4.2.2-1 | `rfc8446.md` | A server which receives a legacy_version value not equal to 0x0303 ... | B | tested |
+| RFC9846-4.2.3-1 | `rfc8446.md` | A client which receives a TLS 1.3 Server Hello with a legacy_version ... | B | tested |
+| RFC9846-4.3-1 | `rfc8446.md` | That is, senders MUST NOT include data after the structure in the ... | B | tested |
+| RFC9846-4.3-2 | `rfc8446.md` | When processing an extension, receivers MUST abort the handshake with ... | B | tested |
+| RFC9846-4.3.7-1 | `rfc8446.md` | The "named_group_list" MUST NOT contain any duplicate entries. | B | tested |
+| RFC9846-4.3.8-1 | `rfc8446.md` | Clients and Servers MUST NOT reuse a key share for multiple ... | B | tested |
+| RFC9846-4.4.2-1 | `rfc8446.md` | In the absence of some other specification to the contrary, servers ... | B | tested |
+| RFC9846-4.7.3-1 | `rfc8446.md` | Until receiving a subsequent KeyUpdate from the peer, the sender MUST ... | B | tested |
+| RFC9846-6.1-1 | `rfc8446.md` | close_notify: This alert MUST be sent with AlertLevel=warning. | B | tested |
+| WEBRTC-4.4.1.5-12 | `w3c-webrtc-pc.md` | The ICE agent's server list becomes iceServers | B | tested |
+| WEBRTC-5.2-35 | `w3c-webrtc-pc.md` | replaceTrack: runs on the operations chain; no-op once the connection ... | B | tested |
+| WEBRTC-5.6-4 | `w3c-webrtc-pc.md` | Gathering finished: add a=end-of-candidates to the pending and ... | B | tested |
+| WEBRTC-5.6-5 | `w3c-webrtc-pc.md` | Gathering finished: an icecandidate event with an empty candidate ... | B | tested |
+| WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | B | tested |
+| WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | B | tested |
+| RFC3264-5.1-13 | `rfc3264.md` | A ptime attribute is greater than zero | C | tested |
+| RFC3611-4.7.1-1 | `rfc3611.md` | Loss rate and discard rate are populated; zero if no packets were ... | C | tested |
 | RFC4585-3.5.4-2 | `rfc4585.md` | avg_rtcp_size is updated for every RTCP packet sent or received, ... | C | tested |
+| RFC5104-4.2.1.2-8 | `rfc5104.md` | Media sender computes the bounding set with an algorithm at least as ... | C | tested |
+| RFC5104-4.2.2.2-3 | `rfc5104.md` | TMMBN carries the bounding set current at transmission time | C | tested |
+| RFC6184-8.2.2-11 | `rfc6184.md` | Out-of-band parameter sets (sprop-*) are used or ignored per the ... | C | tested |
 | RFC6544-9.2-1 | `rfc6544.md` | Close the selected pair's connection after an ICE restart | C | tested |
 | RFC6679-7.1-1 | `rfc6679.md` | An SDP-using ECN implementation implements the attribute (6.1), nack ... | C | tested |
 | RFC6679-7.1-3 | `rfc6679.md` | a=rtcp-xr:ecn-sum is also used | C | tested |
 | RFC6679-7.1-4 | `rfc6679.md` | nack ecn is used when the initiation or congestion control needs ... | C | tested |
+| RFC6679-7.2.1-11 | `rfc6679.md` | Group membership is stable after three reporting intervals with ECT ... | C | tested |
+| RFC6762-10.2-1 | `rfc6762.md` | Announcements after (re)connection, with the cache-flush bit on ... | C | tested |
+| RFC6762-10.3 | `rfc6762.md` | Cache flush on topology change, reconfirmation queries, passive ... | C | tested |
+| RFC6762-8-1 | `rfc6762.md` | Probe and announce at start-up, wake and link change | C | tested |
 | RFC7675-1-1 | `rfc7675.md` | Consent to send applies to a single 5-tuple: it is kept, renewed and ... | C | tested |
 | RFC7742-6.2-10 | `rfc7742.md` | Parameter sets are signalled in-band; sprop-parameter-sets MUST NOT ... | C | tested |
 | RFC7742-6.2-6 | `rfc7742.md` | profile-level-id is included in the SDP generated | C | tested |
 | RFC7742-6.2-7 | `rfc7742.md` | profile-level-id is interpreted when received | C | tested |
+| RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | C | tested |
 | RFC7941-4.2.6-1 | `rfc7941.md` | An item from an RTP packet with the same or a lower extended sequence ... | C | tested |
 | RFC8083-3-6 | `rfc8083.md` | Tdr is the sender's estimate of the receiver's deterministic ... | C | tested |
+| RFC8108-5.4.1-2 | `rfc8108.md` | Notifications about RTP data an endpoint processed (TMMBN, and so on) ... | C | tested |
+| RFC8108-5.4.1-4 | `rfc8108.md` | Feedback that needs a consistent SSRC (TMMBR set and remove) uses the ... | C | tested |
 | RFC8122-6.2-5 | `rfc8122.md` | Server ends with bad_certificate when the client sends none or a ... | C | tested |
 | RFC8122-6.2-6 | `rfc8122.md` | An offerer with passive or actpass listens as soon as it sends the ... | C | tested |
+| RFC8445-5.1.1.4-1 | `rfc8445.md` | Keep srflx / relayed candidates alive until ICE completes | C | tested |
+| RFC8445-5.1.2-1 | `rfc8445.md` | Each candidate of a stream has a unique priority in 1..2^31-1 | C | tested |
+| RFC8445-5.1.2.1-5 | `rfc8445.md` | Several candidates of one type: each has a unique local preference | C | tested |
+| RFC8445-5.1.2.2-3 | `rfc8445.md` | Candidates from several TURN servers have unique local preferences | C | tested |
+| RFC8489-10-3 | `rfc8489.md` | Certificate checked against ALTERNATE-DOMAIN (or the original domain) ... | C | tested |
+| RFC8489-9.2.5-10 | `rfc8489.md` | No retry without changing username, realm or password | C | tested |
+| RFC8656-21.1.6-1 | `rfc8656.md` | If the username reveals the user, use USERHASH or (D)TLS to the server | C | tested |
+| RFC8656-3.7-1 | `rfc8656.md` | Application not using DF assumes a path MTU of 1280 | C | tested |
+| RFC8656-7.3-2 | `rfc8656.md` | If not, delete the allocation | C | tested |
+| RFC8656-7.3-3 | `rfc8656.md` | And do not allocate on that server again until the mismatch is fixed | C | tested |
+| RFC8656-7.3-5 | `rfc8656.md` | ADDRESS-ERROR-CODE 440: do not retry that address type | C | tested |
+| RFC8656-7.4-9 | `rfc8656.md` | 440: do not retry | C | tested |
+| RFC8828-5.2-1 | `rfc8828.md` | Mode 1: use all network interfaces to reach STUN servers, TURN ... | C | tested |
+| RFC8838-13-10 | `rfc8838.md` | Trickle new candidates after a pair has been nominated | C | tested |
+| RFC8838-13-6 | `rfc8838.md` | Convey more candidates after end-of-candidates | C | tested |
+| RFC8838-13-8 | `rfc8838.md` | Trickle new candidates in this session once end-of-candidates was ... | C | tested |
 | RFC8842-5.1-1 | `rfc8842.md` | New association over UDP: at least one endpoint allocates a new ... | C | tested |
 | RFC8842-5.1-2 | `rfc8842.md` | Offerer needing a new association allocates a new 3-tuple for the ... | C | tested |
 | RFC8842-5.1-3 | `rfc8842.md` | Answerer needing a new association allocates one if the offerer did ... | C | tested |
 | RFC8842-5.2-4 | `rfc8842.md` | Offerer is ready for a ClientHello before the answer arrives | C | tested |
 | RFC9335-9.1-1 | `rfc9335.md` | a=cryptex: property attribute, no value, mux category TRANSPORT | C | tested |
+| RFC9429-3.5.3-1 | `rfc9429.md` | The ICE candidate policy can be changed mid-session | C | tested |
+| RFC9429-3.5.3-2 | `rfc9429.md` | Candidates the policy disallows are not exposed, used for checks, or ... | C | tested |
+| RFC9429-4.1.18-3 | `rfc9429.md` | New STUN/TURN servers or a new ICE candidate policy once a gathering ... | C | tested |
+| RFC9429-5.2.3.2-1 | `rfc9429.md` | VoiceActivityDetection true: CN codecs offered for each audio codec ... | C | tested |
+| RFC9429-5.3.1-9 | `rfc9429.md` | Reject under balanced when not the first of its media type and not ... | C | tested |
+| RFC9429-8-2 | `rfc9429.md` | Hiding the public IP address is done by configuring relay-only ... | C | tested |
 | RFC9605-X-6 | `rfc9605.md` | A forwarder can route frames without reading the payload (dependency ... | C | tested |
+| WEBRTC-4.4.1.4-3 | `w3c-webrtc-pc.md` | Local description: never gather from administratively prohibited ... | C | tested |
+| WEBRTC-4.4.1.5-10 | `w3c-webrtc-pc.md` | The ICE agent's transports setting follows iceTransportPolicy, from ... | C | tested |
+| WEBRTC-4.4.2-64 | `w3c-webrtc-pc.md` | Connections to ports on the Fetch bad-port list are prohibited | C | tested |
+| WEBRTC-4.4.2-67 | `w3c-webrtc-pc.md` | With every candidate prohibited, connect to none and gather from no ... | C | tested |
+| WEBRTC-4.9-16 | `w3c-webrtc-pc.md` | [[Origin]] is recorded and the certificate is unusable from another ... | C | tested |
+| WEBRTC-5.2-6 | `w3c-webrtc-pc.md` | An ended, disabled or muted track: black frames (video), nothing ... | C | tested |
+| WEBRTC-EXT-7-4 | `w3c-webrtc-extensions.md` | Before removing a pair, icecandidatepairremove fires, cancelable when ... | C | tested |
 | FLEXFEC03-4.2-17 | `draft-ietf-payload-flexible-fec-scheme-03.md` | Mask bit j set means the packet SN base + j + 1 is protected (literal ... | D | n/a |
 | RFC5109-14.1-2 | `rfc5109.md` | SSRC of a separate FEC stream equals the protected stream's SSRC | D | tested |
 | RFC5109-14.1-5 | `rfc5109.md` | Separate-stream SDP: own m= line, a=rtpmap:<pt> ulpfec/<rate>, ... | D | tested |
 | RFC5109-14.3-1 | `rfc5109.md` | Offerer of a separate FEC stream implements RFC 3388 grouping and RFC ... | D | tested |
 | RFC5109-7.2-2 | `rfc5109.md` | FEC packet SSRC SHALL equal the SSRC of the media stream it protects | D | tested |
+| RFC6544-4.5-4 | `rfc6544.md` | TCP default candidate: include a=setup and a=connection (RFC 4145) | D | tested |
 | RFC6544-6.1-3 | `rfc6544.md` | Keep a connection made in parallel if it matches the new offer; else ... | D | tested |
+| RFC6544-9.1-1 | `rfc6544.md` | Updated offer uses RFC 4145 attributes to say the existing connection ... | D | tested |
+| RFC8445-5.1.1.4-2 | `rfc8445.md` | Keep srflx bindings alive with Binding requests to the server | D | tested |
 | RFC8835-3.5-3 | `rfc8835.md` | SCTP I-DATA (RFC 8260) | D | tested |
 | RFC8835-3.5-6 | `rfc8835.md` | Protocol identification in the DTLS handshake (ALPN webrtc / ... | D | tested |
+| RFC8839-4.3.4-3 | `rfc8839.md` | Failed checklist: controlling agent offers the stream with port zero | D | n/a |
+| WEBRTC-EXT-7-5 | `w3c-webrtc-extensions.md` | A cancelled removal keeps the pair and its connectivity checks | D | tested |
 | FLEXFEC03-5.1-5 | `draft-ietf-payload-flexible-fec-scheme-03.md` | Media subtype name is flexfec | E | n/a |
 | RFC2198-5-4 | `rfc2198.md` | A receiver that lists RED is prepared to receive the listed encodings ... | E | tested |
 | RFC5124-3.3.1-6 | `rfc5124.md` | A media section offered with another profile is rejected by an ... | E | n/a |
 | RFC5246-4.7-1 | `rfc5246.md` | RSA signatures use DER DigestInfo; accept NULL or absent hash ... | E | tested |
 | RFC7164-5-1 | `rfc7164.md` | Participants using a leap-second-bearing reference recognise leap ... | E | n/a |
+| RFC8489-6.2.3-1 | `rfc8489.md` | TLS_DHE_RSA / TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 implemented for ... | E | tested |
 | RFC8826-4.3-3 | `rfc8826.md` | No API extracts long-term keying material or reaches stored traffic ... | E | n/a |
 | RFC9653-4-3 | `rfc9653.md` | The parameter MUST NOT appear in any other chunk. | E | tested |
 | RFC5124-3.1-1 | `rfc5124.md` | The profile is identified as SAVPF in the m= proto field | F | tested |
 | RFC5124-5-2 | `rfc5124.md` | A master key is not reused across sessions/SSRC collisions (two-time ... | F | tested |
 | RFC7496-3-1 | `rfc7496.md` | RFC 3758 is REQUIRED to be implemented to implement these policies. | F | tested |
+| RFC7627-5.4-3 | `rfc7627.md` | Resumptions that drop the extension are aborted | F | tested |
 | RFC7742-5-2 | `rfc7742.md` | Both mandatory codecs are available for negotiation | F | tested |
 | RFC7941-4.1-2 | `rfc7941.md` | A sender places the SDES item (MID) in the header extension of its ... | F | tested |
+| RFC8445-11-7 | `rfc8445.md` | Stop keepalives for a removed data stream | F | tested |
+| RFC8445-7.2.1-1 | `rfc8445.md` | Create a TURN permission before a check from a relayed candidate | F | tested |
+| RFC8445-7.2.1-2 | `rfc8445.md` | The permission is towards the remote candidate's IP address | F | tested |
+| RFC8446-4.2.5-2 | `rfc8446.md` | If the server has included a non-empty filters list, the client ... | F | tested |
+| RFC8446-4.2.5-3 | `rfc8446.md` | For each extension OID recognized by the client, all of the specified ... | F | tested |
+| RFC8446-4.2.5-4 | `rfc8446.md` | However, the client MUST ignore and skip any unrecognized certificate ... | F | tested |
+| RFC8489-6.2.3-2 | `rfc8489.md` | Prefer PFS suites; no DES / RC4; TLS compression off; follow BCP 195 | F | tested |
+| RFC8489-8.1-2 | `rfc8489.md` | A domain name is resolved with SRV (RFC 2782); next SRV target on ... | F | tested |
+| RFC8489-8.1-3 | `rfc8489.md` | A dual-stack client queries A and AAAA and tries all addresses (RFC ... | F | tested |
+| RFC8839-4.4.1.1.3-1 | `rfc8839.md` | An added stream is described as in an initial offer and starts ICE | F | tested |
+| RFC8839-4.4.1.2.1-4 | `rfc8839.md` | A candidate attribute matches the default destination | F | tested |
+| RFC8839-4.4.3.1-3 | `rfc8839.md` | Added stream: new checklist | F | tested |
+| RFC8839-5.6-2 | `rfc8839.md` | An extension is used only when both sides list it | F | tested |
+| RFC8842-3.1-4 | `rfc8842.md` | An entity that needs a new association starts an offer/answer exchange | F | tested |
 | RFC8852-3.3-1 | `rfc8852.md` | The identifiers are carried in RTP header extensions per RFC 7941, in ... | F | tested |
+| RFC9260-6.9-4 | `rfc9260.md` | Without fragmentation, an oversized send returns an error | F | tested |
+| RFC9260-6.9-9 | `rfc9260.md` | Fragment size accounts for a bundled SACK | F | tested |
+| RFC9260-7.2.5.1-2 | `rfc9260.md` | A DSCP change that changes queues resets congestion control | F | tested |
 | RFC9605-X-5 | `rfc9605.md` | Use of SFrame is signalled in SDP so both ends and an SFU agree | F | tested |

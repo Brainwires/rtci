@@ -109,6 +109,9 @@ thread_local! {
     /// `with_audio_redundancy_depth` and `with_audio_redundancy_on_loss` of the peers built
     /// next.
     static RED_SETTINGS: Cell<(usize, bool)> = const { Cell::new((1, false)) };
+    /// Whether the peers built next leave `with_audio_redundancy_on_loss` at the engine's
+    /// default instead of `RED_SETTINGS`'s.
+    static RED_ON_LOSS_DEFAULT: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Peer {
@@ -146,14 +149,19 @@ impl Peer {
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
             .with_media_engine(media_engine)
-            .with_setting_engine(
-                SettingEngineBuilder::new()
+            .with_setting_engine({
+                let settings = SettingEngineBuilder::new()
                     .with_ssrc_per_clock_rate(ssrc_per_clock_rate)
                     .with_audio_redundancy(audio_redundancy)
-                    .with_audio_redundancy_depth(RED_SETTINGS.with(Cell::get).0)
-                    .with_audio_redundancy_on_loss(RED_SETTINGS.with(Cell::get).1)
-                    .build(),
-            )
+                    .with_audio_redundancy_depth(RED_SETTINGS.with(Cell::get).0);
+                if RED_ON_LOSS_DEFAULT.with(Cell::get) {
+                    settings.build()
+                } else {
+                    settings
+                        .with_audio_redundancy_on_loss(RED_SETTINGS.with(Cell::get).1)
+                        .build()
+                }
+            })
             .with_interceptor_registry(registry)
             .build(Instant::now())?;
         Ok(Self {
@@ -942,6 +950,34 @@ fn with_redundancy_on_loss_the_receivers_reports_turn_red_on() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8854 section 7 ("Use of these formats when sending ... is RECOMMENDED") as the default:
+/// two peers built with the engine's defaults negotiate RED after Opus (the default codecs offer
+/// it), and once the receiver's reports show the loss (one packet in twenty from the fourth
+/// second) the sender's audio goes in RED, with room in the target and no fall of the estimate.
+#[test]
+fn by_default_the_receivers_reports_turn_red_on() -> Result<()> {
+    RED_ON_LOSS_DEFAULT.with(|default| default.set(true));
+    let connected =
+        World::connected_with_audio_redundancy(|sdp| sdp, [AudioRedundancy::default(); 2]);
+    RED_ON_LOSS_DEFAULT.with(|default| default.set(false));
+    let (mut world, sender) = connected?;
+    world.lose = (150..=750u16).filter(|seq| seq % 20 == 0).collect();
+    for seq in 1..=750u16 {
+        world.send_sized(sender, seq, 111, OPUS_24K_PAYLOAD)?;
+    }
+    let types = |range: std::ops::RangeInclusive<u16>| -> Vec<u8> {
+        world
+            .wire
+            .iter()
+            .filter(|header| range.contains(&header.sequence_number))
+            .map(|header| header.payload_type)
+            .collect()
+    };
+    assert_eq!(types(1..=149), vec![111; 149], "no loss: Opus");
+    assert_eq!(types(651..=750), vec![63; 100], "the loss: RED by default");
+    Ok(())
+}
+
 /// The setting is about sending: a receiver takes RED apart and recovers a loss whatever its
 /// own `with_audio_redundancy` (RFC 8854 section 7: an endpoint "MUST be able to receive and
 /// make use of" the FEC formats it indicated).
@@ -1060,5 +1096,58 @@ fn codec_preferences_do_not_renumber_the_formats_a_sender_sends() -> Result<()> 
         .first()
         .map(|c| c.rtp_codec.mime_type.to_ascii_lowercase());
     assert_eq!(first.as_deref(), Some("audio/opus"), "the negotiated order");
+    Ok(())
+}
+
+/// W3C webrtc-pc 5.2, `RTCRtpSender.track`: "If track is ended, or if the track's output is
+/// disabled, i.e. the track is disabled and/or muted, the RTCRtpSender ... MUST NOT send
+/// (audio)". What the application writes while its audio track is disabled, muted or ended
+/// does not reach the peer; enabled and unmuted again, it does.
+#[test]
+fn a_disabled_muted_or_ended_audio_track_sends_nothing() -> Result<()> {
+    let (mut world, sender) = World::connected(RtpCodecKind::Audio, |sdp| sdp)?;
+    // The transceiver was added by kind: give its sender a track (it keeps its encodings).
+    world.peers[0]
+        .pc
+        .rtp_sender(sender)
+        .expect("sender")
+        .replace_track(Some(rtci::media_stream::MediaStreamTrack::new(
+            "stream".to_owned(),
+            "audio".to_owned(),
+            "audio".to_owned(),
+            RtpCodecKind::Audio,
+            vec![],
+        )))?;
+    let track = |world: &mut World, change: &dyn Fn(&mut rtci::media_stream::MediaStreamTrack)| {
+        let mut handle = world.peers[0].pc.rtp_sender(sender).expect("sender");
+        change(handle.track_mut().expect("a track"));
+    };
+    let received = |world: &World| -> Vec<u16> {
+        world.peers[1]
+            .read_rtp
+            .iter()
+            .map(|h| h.sequence_number)
+            .collect()
+    };
+
+    world.send(sender, 1, 111)?;
+    track(&mut world, &|t| t.set_enabled(false));
+    world.send(sender, 2, 111)?;
+    track(&mut world, &|t| t.set_enabled(true));
+    world.send(sender, 3, 111)?;
+    track(&mut world, &|t| t.set_muted(true));
+    world.send(sender, 4, 111)?;
+    track(&mut world, &|t| t.set_muted(false));
+    world.send(sender, 5, 111)?;
+    track(&mut world, &|t| t.stop());
+    world.send(sender, 6, 111)?;
+    let until = world.now + Duration::from_secs(1);
+    world.run_until(until)?;
+
+    assert_eq!(
+        vec![1, 3, 5],
+        received(&world),
+        "nothing while the track is disabled, muted or ended"
+    );
     Ok(())
 }

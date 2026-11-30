@@ -43,12 +43,12 @@
 //! ```
 //!
 //! Most applications do not depend on this crate directly — the
-//! [`rtci`](https://docs.rs/rtc) crate layers it over [`rtci-sctp`] and exposes
+//! [`rtci`](https://docs.rs/rtci) crate layers it over [`rtci-sctp`] and exposes
 //! `RTCDataChannel`.
 //!
 //! [RFC 8832]: https://datatracker.ietf.org/doc/html/rfc8832
 //! [RFC 8831]: https://datatracker.ietf.org/doc/html/rfc8831
-//! [`rtci-sctp`]: https://docs.rs/rtc-sctp
+//! [`rtci-sctp`]: https://docs.rs/rtci-sctp
 
 /// One data channel's state and its read/write surface over an SCTP stream.
 pub mod data_channel;

@@ -77,6 +77,11 @@ impl HandshakeMessageHelloVerifyRequest {
         if cookie.len() < cookie_length as usize {
             return Err(Error::ErrBufferTooSmall);
         }
+        // RFC 6347 4.2.1: opaque cookie<0..2^8-1> ends the message; bytes past the length the
+        // message gives its cookie are not part of it.
+        if cookie.len() > cookie_length as usize {
+            return Err(Error::ErrInvalidPacketLength);
+        }
 
         Ok(HandshakeMessageHelloVerifyRequest {
             version: ProtocolVersion { major, minor },

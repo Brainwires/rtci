@@ -507,10 +507,28 @@ pub(crate) fn load_certs(raw_certificates: &[Vec<u8>]) -> Result<Vec<Certificate
     Ok(certs)
 }
 
+/// RFC 8446 appendix D: implementations "SHOULD support validation of certification paths
+/// based on the expectations in this document, even when handling prior TLS versions'
+/// handshakes". A DTLS 1.2 chain that is validated is held to section 4.4.2.4 as a DTLS 1.3
+/// one is: a certificate signed with MD5 or SHA-1 in it is refused (bad_certificate where
+/// the callers send their alert).
+fn refuse_weak_hashes(raw_certificates: &[Vec<u8>]) -> Result<()> {
+    if raw_certificates.iter().any(|der| {
+        crate::dtls13::certificate_checks::signed_with_md5(der)
+            || crate::dtls13::certificate_checks::signed_with_sha1(der)
+    }) {
+        return Err(Error::Other(
+            "a certificate signed with MD5 or SHA-1 in a chain to validate".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_client_cert(
     raw_certificates: &[Vec<u8>],
     cert_verifier: &Arc<dyn ClientCertVerifier>,
 ) -> Result<Vec<CertificateDer<'static>>> {
+    refuse_weak_hashes(raw_certificates)?;
     let chains = load_certs(raw_certificates)?;
 
     let (end_entity, intermediates) = chains
@@ -534,6 +552,7 @@ pub(crate) fn verify_server_cert(
     cert_verifier: &Arc<dyn ServerCertVerifier>,
     server_name: &str,
 ) -> Result<Vec<CertificateDer<'static>>> {
+    refuse_weak_hashes(raw_certificates)?;
     let chains = load_certs(raw_certificates)?;
     let server_name = match ServerName::try_from(server_name) {
         Ok(server_name) => server_name,

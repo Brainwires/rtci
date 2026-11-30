@@ -30,6 +30,8 @@
 # BENCH_WARMUP seconds [1], BENCH_MEASURE seconds [2], BENCH_OUT directory
 # [target/bench-compare-out], and any bench-compare.py option in BENCH_COMPARE_ARGS (for example
 # --threshold 0.3).
+# BENCH_FEATURES [none]: cargo features for both trees' benches (e.g. crypto-aws-lc-rs, so the
+# AWS-LC provider's benchmarks are built and compared too).
 # A benchmark target the base does not have (or cannot build) is reported as new, not compared.
 set -euo pipefail
 
@@ -70,7 +72,7 @@ target_of() { # tree
 }
 
 build() { # tree crate bench
-  (cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo bench --quiet -p "$2" --bench "$3" --no-run)
+  (cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo bench --quiet -p "$2" --bench "$3" ${BENCH_FEATURES:+--features "$BENCH_FEATURES"} --no-run)
 }
 
 # Criterion compares each bench with the results it saved last time in <target>/criterion. A
@@ -94,7 +96,7 @@ for target in "$@"; do
 done
 
 run() { # tree crate bench output [criterion filter]
-  (cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo bench --quiet -p "$2" --bench "$3" -- --output-format bencher \
+  (cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo bench --quiet -p "$2" --bench "$3" ${BENCH_FEATURES:+--features "$BENCH_FEATURES"} -- --output-format bencher \
      --warm-up-time "$warmup" --measurement-time "$measure" --noplot ${5:+"$5"}) >> "$4"
 }
 

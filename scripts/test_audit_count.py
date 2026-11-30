@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/audit-count.py's README check (`readme_count_errors`): README.md's
-status figures against COUNTS.md and the number of audited specifications.
+status figures against COUNTS.md and the number of audited specifications; and its check of a
+`conflict` between two clauses of one specification (`check_internal_conflict`, RULES.md as
+amended 2026-11-29).
 
     python3 scripts/test_audit_count.py
 
@@ -70,6 +72,50 @@ class ReadmeCounts(unittest.TestCase):
     def test_a_missing_sentence_is_reported(self):
         changed = README.replace("MUST rows are open", "MUST rows remain")
         self.assertTrue(any("no open-MUST sentence" in e for e in self.errors(changed)))
+
+
+ISSUES = {
+    "26": "| 26 | erratum-pending | RFC 6347 4.2.1 | ... | RFC6347-4.2.1-8, RFC6347-4.2.1-3 |\n",
+    "14": "| 14 | contradiction | RFC 6184 7.2.2 against RFC 6184 5.5 | ... | RFC6184-7.2.2-1 |\n",
+}
+GOOD = (
+    "Default differs: RFC 6347 4.2.1 governs by its MUST sentence (spec-issues.md row 26). "
+    "Evidence: a MUST outranks a SHOULD of the same section; no draft work says otherwise."
+)
+
+
+class InternalConflict(unittest.TestCase):
+    def errors(self, note: str, governing: str = "RFC 6347 4.2.1", file_name: str = "rfc6347.md",
+               row: str = "RFC6347-4.2.1-3") -> list[str]:
+        errors: list[str] = []
+        gate.check_internal_conflict(note, governing, file_name, row, errors, "x", ISSUES)
+        return errors
+
+    def test_a_note_meeting_the_conditions_passes(self):
+        self.assertEqual(self.errors(GOOD), [])
+
+    def test_the_spec_issues_row_is_required(self):
+        errors = self.errors(GOOD.replace(" (spec-issues.md row 26)", ""))
+        self.assertTrue(any("spec-issues.md row N" in e for e in errors), errors)
+
+    def test_a_missing_spec_issues_row_is_named(self):
+        errors = self.errors(GOOD.replace("row 26", "row 99"))
+        self.assertTrue(any("has no row 99" in e for e in errors), errors)
+
+    def test_the_spec_issues_row_must_name_the_audit_row(self):
+        errors = self.errors(GOOD.replace("row 26", "row 14"))
+        self.assertTrue(any("does not name RFC6347-4.2.1-3" in e for e in errors), errors)
+
+    def test_the_evidence_is_required(self):
+        errors = self.errors(GOOD.split(" Evidence:")[0])
+        self.assertTrue(any("Evidence:" in e for e in errors), errors)
+
+    def test_a_conflict_with_another_specification_is_not_held_to_it(self):
+        self.assertEqual(self.errors("no row, no evidence", governing="RFC 9429 5.2.2"), [])
+        self.assertEqual(self.errors("no row, no evidence", governing="W3C webrtc-pc 5.4"), [])
+
+    def test_the_tree_has_its_spec_issues_rows(self):
+        self.assertIn("26", gate.spec_issue_rows())
 
 
 if __name__ == "__main__":

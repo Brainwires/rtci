@@ -34,6 +34,7 @@ fn keystream_ends(prf: Prf, session_key: &str) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+// vector-set rfc3711-b.2: 1 case
 /// RFC 3711 Appendix B.2.
 #[test]
 fn aes_128_cm_keystream_matches_rfc_3711_appendix_b2() {
@@ -52,6 +53,7 @@ fn aes_128_cm_keystream_matches_rfc_3711_appendix_b2() {
     );
 }
 
+// vector-set rfc6188-7.1: 1 case
 /// RFC 6188 section 7.1.
 #[test]
 fn aes_256_cm_keystream_matches_rfc_6188_section_7_1() {
@@ -73,6 +75,7 @@ fn aes_256_cm_keystream_matches_rfc_6188_section_7_1() {
     );
 }
 
+// vector-set rfc6188-7.3: 1 case
 /// RFC 6188 section 7.3.
 #[test]
 fn aes_192_cm_keystream_matches_rfc_6188_section_7_3() {
@@ -109,6 +112,8 @@ fn derived(prf: Prf, label: u8, key: &str, salt: &str, len: usize) -> Vec<u8> {
     .to_vec()
 }
 
+// vector-set rfc3711-b.3: 1 case
+// vector-set rfc6904-a.1: 1 case
 /// RFC 3711 Appendix B.3, with the whole 94-octet authentication key (six AES blocks), and RFC
 /// 6904 Appendix A.1, which derives the header keys from the same master key and salt.
 #[test]
@@ -144,6 +149,7 @@ fn aes_cm_prf_matches_rfc_3711_appendix_b3_and_rfc_6904_appendix_a1() {
     );
 }
 
+// vector-set rfc6188-7.2: 1 case
 /// RFC 6188 section 7.2.
 #[test]
 fn aes_256_cm_prf_matches_rfc_6188_section_7_2() {
@@ -164,6 +170,7 @@ fn aes_256_cm_prf_matches_rfc_6188_section_7_2() {
     );
 }
 
+// vector-set rfc6188-7.4: 1 case
 /// RFC 6188 section 7.4.
 #[test]
 fn aes_192_cm_prf_matches_rfc_6188_section_7_4() {
@@ -184,6 +191,7 @@ fn aes_192_cm_prf_matches_rfc_6188_section_7_4() {
     );
 }
 
+// vector-set rfc7714-16.x.3-4: 4 cases
 /// RFC 7714 sections 16.1.3 / 16.1.4 (AES-128) and 16.2.3 / 16.2.4 (AES-256): the whole RTP
 /// packet is associated data, there is no plaintext, and the cipher is the tag. SRTP has no
 /// such mode (section 8.2 has every packet encrypted), so these are run against the AEAD

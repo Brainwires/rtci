@@ -38,14 +38,14 @@
 //! # let _ = endpoint_config;
 //! ```
 //!
-//! Most applications do not depend on this crate directly — the [`rtci`](https://docs.rs/rtc)
+//! Most applications do not depend on this crate directly — the [`rtci`](https://docs.rs/rtci)
 //! crate drives it as one layer of the peer-connection pipeline and exposes data channels,
 //! and [`webrtc`](https://docs.rs/webrtc) wraps that in an async API.
 //!
 //! [RFC 4960]: https://datatracker.ietf.org/doc/html/rfc4960
 //! [RFC 3758]: https://datatracker.ietf.org/doc/html/rfc3758
 //! [RFC 6525]: https://datatracker.ietf.org/doc/html/rfc6525
-//! [`rtci-datachannel`]: https://docs.rs/rtc-datachannel
+//! [`rtci-datachannel`]: https://docs.rs/rtci-datachannel
 
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]
@@ -93,12 +93,20 @@ pub use crate::queue::reassembly_queue::{Chunk, Chunks, MessagePart};
 
 pub(crate) mod util;
 
+/// The checks the fuzz targets in `fuzz/` run, shared with the replay test of
+/// `fuzz/regressions/`. Built with `cfg(fuzzing)` (cargo-fuzz) or for this crate's tests; not
+/// part of the supported API.
+#[cfg(any(fuzzing, test))]
+#[doc(hidden)]
+pub mod fuzz_oracles;
+#[cfg(test)]
+mod fuzz_regressions_test;
 /// Entry points for fuzz targets and benchmarks.
 ///
 /// Thin wrappers that drive one encode or decode step over a raw byte slice, so a fuzzer or
 /// a benchmark can reach the packet codec without setting up an association. Gated behind
-/// `cfg(fuzzing)` or the `bench` feature; not part of the supported API.
-#[cfg(any(fuzzing, feature = "bench"))]
+/// `cfg(fuzzing)`, this crate's tests (the replayable fuzz targets) or the `bench` feature; not part of the supported API.
+#[cfg(any(fuzzing, test, feature = "bench"))]
 pub mod fuzzing;
 
 /// Whether an endpoint was the initiator of an association

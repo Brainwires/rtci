@@ -566,6 +566,7 @@ fn test_responses_are_authenticated_discarded_or_challenges() -> Result<()> {
     Ok(())
 }
 
+// vector-set rfc8489-b.1: 1 case
 /// RFC 8489 appendix B.1 as corrected by its verified erratum 6268 (the message length
 /// excludes the header, PASSWORD-ALGORITHM is present, the HMAC is recomputed): the sample
 /// request with long-term authentication, MESSAGE-INTEGRITY-SHA256 and USERHASH.

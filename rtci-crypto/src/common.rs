@@ -49,7 +49,40 @@ pub(crate) fn sha224(data: &[u8]) -> Vec<u8> {
     sha2::Sha224::digest(data).to_vec()
 }
 
+/// One AES block under `key`: the SRTP key derivation (RFC 3711 section 4.3.3, RFC 6188 section
+/// 3), whose key is the master key. Without AES hardware `aes` runs its portable fixsliced code,
+/// whose key schedule computation leaves copies of the schedule in its stack frames (the
+/// object itself is erased on drop by the `zeroize` feature; its temporaries are not). Left
+/// there, the next object built over those frames carries them into the heap in its unused
+/// bytes: the portable pass of `rtci-srtp/tests/key_residue.rs` found the master key's
+/// fixsliced schedule inside a live ring AES-GCM key object (run 46330510022, Nehalem and
+/// qemu64). So on that path the call runs in a frame of its own and its measured depth is
+/// overwritten afterwards, in every build and whatever [`crate::set_record_stack_erasure`] says:
+/// it is master key material, not a record path (RFC 7714 section 13.1, RFC 3711 section 9).
 pub(crate) fn block_encrypt(
+    algorithm: BlockCipherAlgorithm,
+    key: &[u8],
+    block: &mut [u8],
+) -> Result<(), CryptoError> {
+    if crate::secret::rustcrypto_aes_hardware() {
+        return block_encrypt_work(algorithm, key, block);
+    }
+    #[inline(never)]
+    fn own_frame(
+        algorithm: BlockCipherAlgorithm,
+        key: &[u8],
+        block: &mut [u8],
+    ) -> Result<(), CryptoError> {
+        block_encrypt_work(algorithm, key, block)
+    }
+    let result = own_frame(algorithm, key, block);
+    crate::secret::scrub_stack_bytes::<{ crate::secret::record_depth::RUSTCRYPTO_AES_KEY_SETUP }>();
+    result
+}
+
+/// [`block_encrypt`] without the overwrite: what the depth probe and the erasure test measure.
+#[inline(always)]
+pub(crate) fn block_encrypt_work(
     algorithm: BlockCipherAlgorithm,
     key: &[u8],
     block: &mut [u8],
@@ -174,7 +207,8 @@ impl ExpandedAesKey {
 /// One record's work with RustCrypto's AES (AES-CTR, AES-CBC, AES-CCM). In an unoptimised build
 /// it runs in a frame of its own and the stack below the caller is overwritten afterwards
 /// ([`crate::secret::scrub_record_stack`]: the unoptimised AES-NI code leaves round keys in
-/// stack temporaries); in an optimised build it is `work()`, inlined, and adds nothing.
+/// stack temporaries); in an optimised build it is `work()`, inlined, on a CPU with AES hardware,
+/// and followed by an overwrite of its measured depth on one without (`aes`'s portable code).
 #[inline(always)]
 fn record_work<R>(work: impl FnOnce() -> R) -> R {
     #[cfg(debug_assertions)]
@@ -189,31 +223,31 @@ fn record_work<R>(work: impl FnOnce() -> R) -> R {
     }
     #[cfg(not(debug_assertions))]
     {
-        work()
+        // Without AES hardware `aes` runs its portable fixsliced code, which leaves schedule
+        // copies in its stack frames: overwritten after the call (`record_depth`).
+        if crate::secret::rustcrypto_aes_hardware() {
+            work()
+        } else {
+            crate::secret::erased_record_call::<
+                { crate::secret::record_depth::RUSTCRYPTO_AES_PORTABLE },
+                _,
+            >(work)
+        }
     }
 }
 
-/// One record's work with RustCrypto's AES-CCM. In an unoptimised build it is [`record_work`].
-/// In an optimised build it also runs in a frame of its own and the stack below the caller is
-/// overwritten afterwards ([`crate::secret::scrub_ccm_record_stack`]): the `ccm` crate's AES-NI
-/// code leaves round keys of the record key in stack temporaries with some compilers and
-/// inlining (measured with rustc 1.100.0, run 46343497438: round keys 6 and 10 of a DTLS 1.3
-/// AES-128-CCM record key, after a change elsewhere in `rtci-dtls` moved the inlining).
+/// One AES-CCM record: [`record_work`], and with [`crate::set_record_stack_erasure`] on (the
+/// default) followed by an overwrite of its measured depth (`record_depth::CCM`) in an
+/// optimised build too. With rustc 1.89 an
+/// optimised AES-CCM record path left one to three round keys of a DTLS 1.3 AES-CCM record key
+/// in dead stack frames, none with 1.99.1 or 1.100 (`rtci-dtls/tests/key_residue.rs`): what a
+/// compiler keeps in registers is its choice, so the overwrite does not depend on it.
 #[inline(always)]
 fn ccm_record_work<R>(work: impl FnOnce() -> R) -> R {
-    #[cfg(debug_assertions)]
-    {
+    if crate::record_stack_erasure() {
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::CCM }, _>(work)
+    } else {
         record_work(work)
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        #[inline(never)]
-        fn own_frame<R>(work: impl FnOnce() -> R) -> R {
-            work()
-        }
-        let value = own_frame(work);
-        crate::secret::scrub_ccm_record_stack();
-        value
     }
 }
 

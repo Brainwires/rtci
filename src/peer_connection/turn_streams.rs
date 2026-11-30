@@ -41,7 +41,9 @@ use bytes::BytesMut;
 use ice::url::{ProtoType, SchemeType, Url};
 use log::debug;
 use sansio::Protocol;
-use shared::stream::happy_eyeballs::{CONNECTION_ATTEMPT_DELAY, HappyEyeballs, sort_addresses};
+use shared::stream::happy_eyeballs::{
+    AddressRank, CONNECTION_ATTEMPT_DELAY, HappyEyeballs, sort_addresses_ranked,
+};
 use shared::stream::{Framing, StreamId, StreamLayer};
 use shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use std::collections::{HashMap, HashSet};
@@ -60,6 +62,14 @@ const LOSER_GRACE: Duration = Duration::from_secs(40);
 
 /// Datagrams held per peer address while their permission is being created.
 const MAX_HELD_PER_PEER: usize = 32;
+
+/// RFC 8656 section 3.7: "the application MUST assume a Path MTU (PMTU) of 1280 bytes". A Send
+/// indication to an IPv6 peer adds 56 bytes (header, XOR-PEER-ADDRESS, DATA, FINGERPRINT) and
+/// UDP / IPv6 48 more: 1176 bytes of payload fit, fewer than the engine's DTLS records (1200)
+/// and SRTP packets (1216) take; as ChannelData (4 bytes) they fit. So once the relayed pair is
+/// selected, data waits for the channel (at most this many datagrams per link) instead of
+/// going as Send indications; checks still go at once.
+const MAX_HELD_FOR_CHANNEL: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkState {
@@ -218,6 +228,9 @@ pub(crate) struct TurnLink {
     server: Option<SocketAddr>,
     link_local: Option<SocketAddr>,
     relay: Option<SocketAddr>,
+    /// The other relayed address of a dual allocation (ADDITIONAL-ADDRESS-FAMILY, RFC 8656
+    /// section 7.1): the IPv6 one beside `relay`, when the server gave both.
+    relay_more: Vec<SocketAddr>,
     /// The ICE generation (local ufrag) the relayed candidate was last announced for.
     announced_ufrag: Option<String>,
     /// The name's query, while its per-family answers may still come.
@@ -231,16 +244,95 @@ pub(crate) struct TurnLink {
     /// ALTERNATE-SERVER redirects followed in this resolution (RFC 8489 section 10: at most
     /// a few, against loops).
     redirects: u8,
+    /// The servers this resolution's Allocate went to, against a redirection back to one of
+    /// them (RFC 8489 section 10).
+    redirect_guard: stun::alternate::RedirectGuard,
+    /// Data (not checks) for a peer whose channel is being bound, after ICE selected the pair
+    /// through this relay: it goes as ChannelData once the channel is bound, so that it fits a
+    /// 1280-byte path MTU (RFC 8656 section 3.7, [`MAX_HELD_FOR_CHANNEL`]).
+    channel_held: Vec<(SocketAddr, Vec<u8>)>,
+    /// A `turn:` link over UDP made for one more UDP base of its transport (RFC 8828 section
+    /// 5.2, Mode 1: every interface reaches the TURN server): it allocates only from a base no
+    /// other link to the server uses, and fails when there is none.
+    extra_base: bool,
+    /// The ALTERNATE-DOMAIN of the (authenticated) 300 this link followed: the name the
+    /// alternate server's certificate is checked against over TLS or DTLS (RFC 8489 section
+    /// 10). `None`: the URI's host.
+    alternate_domain: Option<String>,
     /// A link whose server left the list a new ICE generation took (new credentials, say)
     /// while its relayed candidate carried the data: kept, refreshed and relaying, until the
     /// agent no longer uses that path (RFC 8445 section 9: "during the restart, data can
     /// continue to be sent using existing data sessions"; section 5.1.1.4), then released.
     retiring: bool,
+    /// The ICE generation (local ufrag) whose start retired the link: a rollback of that
+    /// generation's local offer brings the link back (RFC 9429 section 5.7).
+    retired_for: Option<String>,
+    /// The ICE generation a link was made for when it replaced a link kept retiring (a new
+    /// DTLS association): a rollback of that generation's local offer drops it.
+    created_for: Option<String>,
 }
 
 impl TurnLink {
+    fn new(transport: TransportId, url: Url, carrier: Carrier, relay_tcp: bool) -> Self {
+        Self {
+            transport,
+            url,
+            carrier,
+            dtls_attempts: vec![],
+            dtls: None,
+            udp_attempts: vec![],
+            relay_tcp,
+            data: vec![],
+            permitted: HashSet::new(),
+            state: LinkState::Pending,
+            race: None,
+            attempts: vec![],
+            client: None,
+            server: None,
+            link_local: None,
+            relay: None,
+            relay_more: vec![],
+            announced_ufrag: None,
+            query: None,
+            discovery: None,
+            held: HashMap::new(),
+            generation: None,
+            redirects: 0,
+            redirect_guard: stun::alternate::RedirectGuard::new(),
+            extra_base: false,
+            channel_held: vec![],
+            alternate_domain: None,
+            retiring: false,
+            retired_for: None,
+            created_for: None,
+        }
+    }
+
+    /// A link not started yet, to `url` over `carrier` for `transport`.
+    fn pending(transport: TransportId, url: Url, carrier: Carrier, relay_tcp: bool) -> Self {
+        Self::new(transport, url, carrier, relay_tcp)
+    }
+
+    /// The relayed addresses of the allocation: `relay`, and the second of a dual one.
+    fn relays(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.relay
+            .into_iter()
+            .chain(self.relay_more.iter().copied())
+    }
+
+    /// Whether `addr` is a relayed address of the allocation.
+    fn is_relay(&self, addr: SocketAddr) -> bool {
+        self.relays().any(|r| r == addr)
+    }
+
     fn settled(&self) -> bool {
         matches!(self.state, LinkState::Failed | LinkState::Released) || self.relay.is_some()
+    }
+
+    /// The name the server's certificate is checked against (RFC 8489 sections 6.2.3 and
+    /// 10): the ALTERNATE-DOMAIN of a redirect when there was one, else the URI's host.
+    fn certificate_name(&self) -> &str {
+        self.alternate_domain.as_deref().unwrap_or(&self.url.host)
     }
 
     fn url_string(&self) -> String {
@@ -322,6 +414,12 @@ pub(crate) struct EngineTurn {
     servers: ServersInForce,
     /// The bases of the UDP host candidates of each transport: where a DTLS link starts.
     udp_bases: Vec<(TransportId, SocketAddr)>,
+    /// Relayed UDP addresses of allocations that were lost (`turn_allocation_lost`): the
+    /// agent may still write from their candidate (the selected pair until the restart selects
+    /// another); those writes go nowhere rather than out of the application's socket from an
+    /// address that is not its own. An allocation that gets such an address again takes it
+    /// back.
+    dead_relays: HashSet<SocketAddr>,
     /// The transports whose links were made (once each, failed ones are not made again).
     made_for: HashSet<TransportId>,
     links: Vec<TurnLink>,
@@ -355,7 +453,33 @@ pub(crate) struct EngineTurn {
     /// 5-tuples whose release ended: (base, server, the instant a new Allocate may leave from
     /// it: the end plus `SettingEngine::turn_reallocation_delay`).
     freed: Vec<(SocketAddr, SocketAddr, Instant)>,
+    /// Servers an Allocate was refused by in a way RFC 8656 section 7.4 (and 7.3) says not to
+    /// retry "until it believes the problem has been fixed": no link allocates on them again,
+    /// in any later ICE generation, from any new client ([`TurnRefusal`]).
+    refused: Vec<TurnRefusal>,
+    /// The credentials servers accepted an allocation with (realm, nonce, password
+    /// algorithm, per server address and login): RFC 8489 section 9.2.3.2, "The client
+    /// SHOULD cache the username, password, realm, and nonce for subsequent communications
+    /// with the server". A later allocation to the same server with the same login starts
+    /// with them (`seed_turn_client`), one round trip less than the first request's 401.
+    accepted_credentials: Vec<turn::client::CachedCredential>,
 }
+
+/// A server the engine does not ask for an allocation again (RFC 8656 sections 7.3 and 7.4).
+/// A refusal of the credentials (401 after they were sent, 441) lasts while the configuration
+/// gives that server the same user name and password (RFC 8489 section 9.2.5: no retry
+/// "without changing the username, realm, or password"); the others (400, 403, 440, 442, an
+/// allocation of a family that was not asked for) last until the application sets a
+/// configuration again (`set_servers`), which is its way of saying the problem is fixed.
+struct TurnRefusal {
+    server: SocketAddr,
+    username: String,
+    password: String,
+    of_credentials: bool,
+}
+
+/// Most credentials `EngineTurn::accepted_credentials` keeps (one per server and login).
+const MAX_CACHED_CREDENTIALS: usize = 16;
 
 impl EngineTurn {
     /// The links of the `turn:...?transport=tcp` and `turns:` URLs among `urls`.
@@ -365,6 +489,7 @@ impl EngineTurn {
         Self {
             servers,
             udp_bases: vec![],
+            dead_relays: HashSet::new(),
             made_for: HashSet::new(),
             links: vec![],
             enabled,
@@ -379,7 +504,35 @@ impl EngineTurn {
             releases: vec![],
             mismatched: vec![],
             freed: vec![],
+            refused: vec![],
+            accepted_credentials: vec![],
         }
+    }
+
+    /// Has `client` start its Allocate with the credential its server accepted an earlier
+    /// allocation of this connection with, when one with its login is cached (RFC 8489
+    /// section 9.2.3.2); the client checks the server and the login itself.
+    pub(crate) fn seed_turn_client(&self, client: &mut turn::client::Client) {
+        for cached in self.accepted_credentials.iter().rev() {
+            if client.use_cached_credential(cached) {
+                debug!(
+                    "TURN {}: the Allocate carries the cached realm and nonce",
+                    cached.server()
+                );
+                return;
+            }
+        }
+    }
+
+    /// Caches the credential a server accepted an allocation with, replacing the one of the
+    /// same server and login.
+    pub(crate) fn remember_turn_credential(&mut self, cached: turn::client::CachedCredential) {
+        self.accepted_credentials
+            .retain(|c| !c.is_for_same_server_and_login(&cached));
+        if self.accepted_credentials.len() >= MAX_CACHED_CREDENTIALS {
+            self.accepted_credentials.remove(0);
+        }
+        self.accepted_credentials.push(cached);
     }
 
     /// Whether the engine runs links over `carrier`: over UDP when it gathers relayed
@@ -423,6 +576,37 @@ impl EngineTurn {
                 .any(|(b, s, at)| *b == base && *s == server && now < *at)
     }
 
+    /// Whether a retiring link still holds its allocation on the 5-tuple (`base`, `server`):
+    /// kept for the data or for a rollback of the restart (`turn_free_udp_base`).
+    fn five_tuple_held(&self, base: SocketAddr, server: SocketAddr) -> bool {
+        self.links.iter().any(|l| {
+            l.retiring
+                && l.client.is_some()
+                && l.carrier == Carrier::Udp
+                && l.link_local == Some(base)
+                && l.server == Some(server)
+        })
+    }
+
+    /// Whether a link on datagrams uses, or is trying, the 5-tuple (`base`, `server`).
+    fn five_tuple_used(&self, base: SocketAddr, server: SocketAddr) -> bool {
+        self.links.iter().any(|l| {
+            l.on_datagrams()
+                && ((l.link_local == Some(base) && l.server == Some(server))
+                    || l.udp_attempts
+                        .iter()
+                        .any(|a| a.base == base && a.remote == server)
+                    || l.dtls_attempts
+                        .iter()
+                        .any(|a| a.base == base && a.remote == server))
+        })
+    }
+
+    /// How many links there are (RFC 8445 section 14.3, `gathering_rto`).
+    pub(crate) fn link_count(&self) -> usize {
+        self.links.len()
+    }
+
     /// Whether `server` is held back at `now`.
     fn is_held_back(&self, server: SocketAddr, now: Instant) -> bool {
         self.held_back
@@ -434,6 +618,16 @@ impl EngineTurn {
     /// on them (W3C webrtc-pc "set the configuration", RFC 9429 section 4.1.18).
     pub(crate) fn set_servers(&mut self, urls: &[Url]) {
         self.servers.set(turn_servers(urls));
+        self.refused.retain(|r| r.of_credentials);
+    }
+
+    /// Whether `server` refused an allocation to `url`'s credentials for good
+    /// ([`TurnRefusal`]).
+    fn is_refused(&self, server: SocketAddr, url: &Url) -> bool {
+        self.refused.iter().any(|r| {
+            r.server == server
+                && (!r.of_credentials || (r.username == url.username && r.password == url.password))
+        })
     }
 
     /// The links of `transport` for its generation `ufrag`, one per server of the list that
@@ -487,34 +681,45 @@ impl EngineTurn {
                 &[false]
             };
             for &relay_tcp in kinds {
-                self.links.push(TurnLink {
-                    transport,
-                    url: url.clone(),
-                    carrier,
-                    dtls_attempts: vec![],
-                    dtls: None,
-                    udp_attempts: vec![],
-                    relay_tcp,
-                    data: vec![],
-                    permitted: HashSet::new(),
-                    state: LinkState::Pending,
-                    race: None,
-                    attempts: vec![],
-                    client: None,
-                    server: None,
-                    link_local: None,
-                    relay: None,
-                    announced_ufrag: None,
-                    query: None,
-                    discovery: None,
-                    held: HashMap::new(),
-                    generation: None,
-                    redirects: 0,
-                    retiring: false,
-                });
+                self.links
+                    .push(TurnLink::new(transport, url.clone(), carrier, relay_tcp));
             }
         }
         dropped
+    }
+
+    /// RFC 8828 section 5.2, Mode 1: "WebRTC MUST use all network interfaces to attempt
+    /// communication with STUN servers, TURN servers, or peers." Each `turn:` server over UDP
+    /// or DTLS of `transport` gets a link per usable UDP base (`usable`), one allocation from
+    /// each
+    /// interface the application gave a host candidate on; the links beyond the first are
+    /// `extra_base`.
+    fn add_links_for_bases(&mut self, transport: TransportId, usable: usize) {
+        let mut urls: Vec<(Url, Carrier)> = vec![];
+        for l in self.links.iter().filter(|l| {
+            l.transport == transport && l.on_datagrams() && !l.retiring && !l.extra_base
+        }) {
+            if !urls.iter().any(|(u, _)| same_url(u, &l.url)) {
+                urls.push((l.url.clone(), l.carrier));
+            }
+        }
+        for (url, carrier) in urls {
+            let have = self
+                .links
+                .iter()
+                .filter(|l| {
+                    l.transport == transport
+                        && l.carrier == carrier
+                        && !l.retiring
+                        && same_url(&l.url, &url)
+                })
+                .count();
+            for _ in have..usable {
+                let mut link = TurnLink::new(transport, url.clone(), carrier, false);
+                link.extra_base = true;
+                self.links.push(link);
+            }
+        }
     }
 
     /// Whether a link of `transport` is still on its way to a relayed candidate. A link over
@@ -536,6 +741,27 @@ impl EngineTurn {
     pub(crate) fn note_udp_base(&mut self, transport: TransportId, base: SocketAddr) {
         if !self.udp_bases.contains(&(transport, base)) {
             self.udp_bases.push((transport, base));
+        }
+    }
+
+    /// The Allocate of a link of `transport` (UDP relaying; a TCP allocation takes
+    /// `tcp_relay::tcp_allocation`). RFC 6544 section 5: "If the local network or host does
+    /// not support IPv6 addressing, then clients SHOULD make use of other techniques, e.g.,
+    /// TURN-IPv6 [RFC6156] ... for obtaining IPv6 candidates." When the host candidates the
+    /// application gave for the transport are all IPv4, the Allocate also asks for an IPv6
+    /// relayed address (ADDITIONAL-ADDRESS-FAMILY, RFC 8656 section 7.1); a server that has
+    /// none gives the IPv4 one alone. With no host candidate yet nothing is known of the
+    /// host's families, and the Allocate asks for the IPv4 address only.
+    fn allocate_options(&self, transport: TransportId) -> turn::client::AllocateOptions {
+        let mut bases = self
+            .udp_bases
+            .iter()
+            .filter(|(t, _)| *t == transport)
+            .map(|(_, b)| b);
+        let ipv4_only = bases.clone().next().is_some() && !bases.any(SocketAddr::is_ipv6);
+        turn::client::AllocateOptions {
+            additional_ipv6: ipv4_only,
+            ..Default::default()
         }
     }
 
@@ -587,16 +813,21 @@ impl EngineTurn {
         self.links.iter().any(|l| l.relay_tcp && l.relay.is_some())
     }
 
+    /// Whether `addr` is the relayed UDP address of an allocation that was lost.
+    pub(crate) fn is_dead_relay(&self, addr: SocketAddr) -> bool {
+        self.dead_relays.contains(&addr)
+    }
+
     /// The link whose relayed UDP address is `addr`.
     pub(crate) fn link_of_relay(&self, addr: SocketAddr) -> Option<usize> {
         self.links
             .iter()
-            .position(|l| !l.relay_tcp && l.relay == Some(addr))
+            .position(|l| !l.relay_tcp && l.is_relay(addr))
     }
 
     /// The links and their relayed addresses, for diagnostics.
     pub(crate) fn relays(&self) -> Vec<SocketAddr> {
-        self.links.iter().filter_map(|l| l.relay).collect()
+        self.links.iter().flat_map(TurnLink::relays).collect()
     }
 
     pub(crate) fn tls_config(&self) -> &TurnTlsConfig {
@@ -712,7 +943,7 @@ impl RTCPeerConnection {
             .links
             .iter()
             .filter(|l| l.retiring)
-            .filter_map(|l| l.relay.map(|r| (l.transport, r, l.relay_tcp)))
+            .flat_map(|l| l.relays().map(|r| (l.transport, r, l.relay_tcp)))
             .collect();
         for (transport, relay, tcp) in retiring {
             self.withdraw_relay_candidate(transport, relay, tcp);
@@ -728,22 +959,33 @@ impl RTCPeerConnection {
             dropped.extend(self.streams.turn.make_links(transport, &ufrag));
         }
         // A dropped link whose relayed candidate carries the data stays until the restart has
-        // its own path (RFC 8445 section 9); the others close.
+        // its own path (RFC 8445 section 9); so does every dropped link while the local offer
+        // that restarted ICE is not answered: a rollback of the offer brings its session back,
+        // allocations included (RFC 9429 section 5.7, `revert_turn_generation`). The others
+        // close.
         let mut closed = vec![];
         for mut link in dropped {
-            if self.turn_relay_carries_data(&link) {
+            let uncommitted = self.restart_uncommitted(link.transport);
+            if self.turn_relay_carries_data(&link) || (uncommitted && link.client.is_some()) {
                 debug!(
-                    "{}: kept while its relayed candidate carries the data",
+                    "{}: kept while its relayed candidate carries the data or the restart is not answered",
                     link.url
                 );
                 // Its relayed candidate is the previous path's only: a restart that keeps the
                 // local candidates would carry it into the new session, which would pair (and
                 // nominate) it, and the allocation of the credentials just replaced would never
                 // be let go (`Agent::withdraw_local_candidate`).
-                if let Some(relay) = link.relay {
+                for relay in link.relays().collect::<Vec<_>>() {
                     self.withdraw_relay_candidate(link.transport, relay, link.relay_tcp);
                 }
                 link.retiring = true;
+                link.retired_for = Some(
+                    self.ice_transport_of(link.transport)
+                        .agent
+                        .get_local_credentials()
+                        .ufrag
+                        .clone(),
+                );
                 self.streams.turn.links.push(link);
             } else {
                 closed.push(link);
@@ -755,18 +997,29 @@ impl RTCPeerConnection {
         for index in 0..self.streams.turn.links.len() {
             let link = &self.streams.turn.links[index];
             // A link over a stream starts for a driver that serves the stream interface; a
-            // DTLS or UDP link from a UDP host candidate's base, once the transport has one.
+            // DTLS or UDP link from a UDP host candidate's base, once the transport has one (of
+            // the server's family, for a server given by address: a link started on a base of
+            // the other family would fail for good, and the application may add its host
+            // candidates in any order).
             // A UDP link for a server the application gathers from itself never starts.
+            // An IPv4 address on an IPv6-only host waits for the NAT64 prefix, and with one
+            // is reached from an IPv6 base (RFC 8305 section 7.1).
+            let literal = link.url.host.parse::<IpAddr>().ok();
+            let nat64 = &self.streams.nat64;
+            let v4_literal = literal.is_some_and(|ip| ip.is_ipv4());
             if link.state != LinkState::Pending
                 || self.streams.turn.left_to_application(link)
                 || (!link.on_datagrams() && !driver)
+                || (v4_literal && nat64.waiting())
                 || (link.on_datagrams()
-                    && !self
-                        .streams
-                        .turn
-                        .udp_bases
-                        .iter()
-                        .any(|(t, b)| *t == link.transport && self.turn_base_usable(*t, *b)))
+                    && !self.streams.turn.udp_bases.iter().any(|(t, b)| {
+                        *t == link.transport
+                            && self.turn_base_usable(*t, *b)
+                            && literal.is_none_or(|ip| {
+                                ip.is_ipv6() == b.is_ipv6()
+                                    || (ip.is_ipv4() && b.is_ipv6() && nat64.synthesizes())
+                            })
+                    }))
             {
                 continue;
             }
@@ -779,10 +1032,28 @@ impl RTCPeerConnection {
             let link = &mut self.streams.turn.links[index];
             link.generation = Some(generation);
             link.redirects = 0;
+            link.alternate_domain = None;
+            link.redirect_guard = stun::alternate::RedirectGuard::new();
+            // A link for one more interface takes its server's address from the first link
+            // (`drive_turn_races`): it resolves nothing itself.
+            if link.extra_base {
+                link.race = None;
+                link.state = LinkState::Connecting;
+                continue;
+            }
             match link.url.host.parse::<IpAddr>() {
                 Ok(ip) => {
-                    let addr = SocketAddr::new(ip, link.url.port);
-                    link.race = Some(HappyEyeballs::new(vec![addr], CONNECTION_ATTEMPT_DELAY));
+                    // With a NAT64 prefix, the synthesized IPv6 addresses first (RFC 8305
+                    // section 7.1).
+                    let addresses = self
+                        .streams
+                        .nat64
+                        .addresses_for(SocketAddr::new(ip, link.url.port));
+                    let link = &mut self.streams.turn.links[index];
+                    link.race = Some(HappyEyeballs::new(
+                        sort_addresses_ranked(&addresses, true, |_| AddressRank::default()),
+                        CONNECTION_ATTEMPT_DELAY,
+                    ));
                     link.state = LinkState::Connecting;
                 }
                 // RFC 5928 section 3: without a port, S-NAPTR and SRV find the server.
@@ -873,16 +1144,84 @@ impl RTCPeerConnection {
             if self.streams.turn.links[index].state != LinkState::Connecting {
                 continue;
             }
-            while let Some(addr) = self.streams.turn.links[index]
-                .race
-                .as_mut()
-                .and_then(|r| r.next_attempt(now))
-            {
+            // A link for one more interface (`extra_base`) waits for its server's first link:
+            // once that has its allocation, it allocates on the same server address from
+            // another base of that family; if that failed, so has this one.
+            if self.streams.turn.links[index].extra_base {
+                let link = &self.streams.turn.links[index];
+                let primary = self.streams.turn.links.iter().find(|l| {
+                    l.transport == link.transport
+                        && l.carrier == link.carrier
+                        && !l.extra_base
+                        && !l.retiring
+                        && same_url(&l.url, &link.url)
+                });
+                match primary.map(|p| (p.state, p.server)) {
+                    Some((LinkState::OpenUdp | LinkState::OpenDtls, Some(server))) => {
+                        // No other interface of the server's family: nothing to do, quietly.
+                        let transport = link.transport;
+                        let turn = &self.streams.turn;
+                        let free = turn.udp_base(transport, server, |b| {
+                            self.turn_base_usable(transport, b) && !turn.five_tuple_used(b, server)
+                        });
+                        let idle = {
+                            let l = &self.streams.turn.links[index];
+                            l.udp_attempts.is_empty()
+                                && l.dtls_attempts.is_empty()
+                                && l.dtls.is_none()
+                                && l.client.is_none()
+                        };
+                        if free.is_none() && idle {
+                            self.streams.turn.links[index].state = LinkState::Failed;
+                            continue;
+                        }
+                        let link = &mut self.streams.turn.links[index];
+                        if idle {
+                            link.race =
+                                Some(HappyEyeballs::new(vec![server], CONNECTION_ATTEMPT_DELAY));
+                        }
+                    }
+                    Some((LinkState::Failed | LinkState::Released, _)) | None => {
+                        self.streams.turn.links[index].state = LinkState::Failed;
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            // An address skipped before anything was sent to it (address policy, held back,
+            // refused for good) generated no transaction: the next one is still the first.
+            let mut first_skipped = false;
+            loop {
+                // RFC 8445 section 5.1.1.2: "the agent SHOULD NOT generate transactions more
+                // frequently than one every Ta milliseconds", shared with the server-reflexive
+                // Binding requests (`srflx.rs`). A server's first attempt waits for the gate;
+                // the attempts after it within one race are paced by Happy Eyeballs (250 ms), and
+                // one that follows a failed attempt starts at once (RFC 8305 section 5): "first"
+                // is the race's first start, not an empty list of attempts after a failure.
+                // Only an attempt that sends takes the Ta slot: a server skipped unasked does
+                // not hold back the next transaction.
+                let first = first_skipped || {
+                    let l = &self.streams.turn.links[index];
+                    !l.race.as_ref().is_some_and(HappyEyeballs::started)
+                        && l.client.is_none()
+                        && l.redirects == 0
+                };
+                if first && self.streams.srflx.ta_gate_closed(now) {
+                    break;
+                }
+                let Some(addr) = self.streams.turn.links[index]
+                    .race
+                    .as_mut()
+                    .and_then(|r| r.next_attempt(now))
+                else {
+                    break;
+                };
                 if !self.address_allowed(addr, ice::AddressPurpose::StunTurnServer) {
                     debug!("TURN server {addr}: the address policy refuses it, not used");
                     if let Some(r) = self.streams.turn.links[index].race.as_mut() {
                         r.failed();
                     }
+                    first_skipped = first;
                     continue;
                 }
                 if self.streams.turn.is_held_back(addr, now) {
@@ -890,8 +1229,25 @@ impl RTCPeerConnection {
                     if let Some(r) = self.streams.turn.links[index].race.as_mut() {
                         r.failed();
                     }
+                    first_skipped = first;
                     continue;
                 }
+                if self
+                    .streams
+                    .turn
+                    .is_refused(addr, &self.streams.turn.links[index].url)
+                {
+                    debug!("TURN server {addr} refused this allocation for good: not asked again");
+                    if let Some(r) = self.streams.turn.links[index].race.as_mut() {
+                        r.failed();
+                    }
+                    first_skipped = first;
+                    continue;
+                }
+                if first {
+                    self.streams.srflx.transaction_started(now);
+                }
+                first_skipped = false;
                 if self.streams.turn.links[index].carrier == Carrier::Udp {
                     if !self.start_udp_attempt(now, index, addr)
                         && let Some(r) = self.streams.turn.links[index].race.as_mut()
@@ -921,7 +1277,7 @@ impl RTCPeerConnection {
                         self.streams.turn.links[index].state = LinkState::Failed;
                         break;
                     };
-                    match TlsLayer::new(config, &self.streams.turn.links[index].url.host) {
+                    match TlsLayer::new(config, self.streams.turn.links[index].certificate_name()) {
                         Ok(layer) => Some(Box::new(layer)),
                         Err(err) => {
                             debug!("TURN TLS: {err}");
@@ -1065,18 +1421,26 @@ impl RTCPeerConnection {
         addresses: &[SocketAddr],
     ) {
         let now = self.pipeline_context.now;
-        if let Some(link) = self.streams.turn.links.iter_mut().find(|l| {
+        if let Some(index) = self.streams.turn.links.iter().position(|l| {
             l.query == Some(query)
                 && (l.state == LinkState::Resolving(query)
                     || (l.state == LinkState::Connecting
                         && l.race.as_ref().is_some_and(HappyEyeballs::awaiting)))
         }) {
+            let ranks = self.turn_address_ranks(index, addresses);
+            let rank = |a: &SocketAddr| {
+                ranks
+                    .iter()
+                    .find(|(r, _)| r == a)
+                    .map_or_else(AddressRank::default, |(_, rank)| *rank)
+            };
+            let link = &mut self.streams.turn.links[index];
             match ipv6 {
                 None => {
                     link.query = None;
                     // No address: an exhausted race, which moves on to the next SRV target
                     // or fails the link (`drive_turn_races`).
-                    let sorted = sort_addresses(addresses, true);
+                    let sorted = sort_addresses_ranked(addresses, true, rank);
                     link.race = Some(HappyEyeballs::new(sorted, CONNECTION_ATTEMPT_DELAY));
                     link.state = LinkState::Connecting;
                 }
@@ -1085,12 +1449,45 @@ impl RTCPeerConnection {
                         .get_or_insert_with(|| {
                             HappyEyeballs::awaiting_answers(CONNECTION_ATTEMPT_DELAY)
                         })
-                        .answer(now, ipv6, addresses, true);
+                        .answer_ranked(now, ipv6, addresses, true, rank);
                     link.state = LinkState::Connecting;
                 }
             }
         }
         self.drive_turn_races(now);
+    }
+
+    /// RFC 8305 section 4: the history's rank of each of `addresses` for link `index`, from
+    /// the UDP base an attempt on that address would leave from. A link over TCP or TLS keeps
+    /// the resolver's order: the interface of its connection is the operating system's choice,
+    /// unknown before it connects, and the history "MUST NOT be used across different network
+    /// interfaces".
+    fn turn_address_ranks(
+        &self,
+        index: usize,
+        addresses: &[SocketAddr],
+    ) -> Vec<(SocketAddr, AddressRank)> {
+        let link = &self.streams.turn.links[index];
+        if !link.on_datagrams() {
+            return vec![];
+        }
+        let transport = link.transport;
+        addresses
+            .iter()
+            .filter_map(|a| {
+                let base = self.turn_udp_base(transport, *a)?;
+                Some((*a, self.streams.history.rank(base.ip(), *a)))
+            })
+            .collect()
+    }
+
+    /// The time from the start of the attempt on `remote` of link `index` to now.
+    fn turn_attempt_rtt(&self, index: usize, remote: SocketAddr, now: Instant) -> Duration {
+        self.streams.turn.links[index]
+            .race
+            .as_ref()
+            .and_then(|r| r.started_at(remote))
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
     }
 
     /// A TURN connection attempt connected: the race is won, the client starts.
@@ -1120,6 +1517,10 @@ impl RTCPeerConnection {
             self.streams.turn.links[index].state = LinkState::Failed;
             return;
         };
+        let options = self
+            .streams
+            .turn
+            .allocate_options(self.streams.turn.links[index].transport);
         let link = &mut self.streams.turn.links[index];
         if let Some(race) = link.race.as_mut() {
             race.succeeded();
@@ -1141,18 +1542,29 @@ impl RTCPeerConnection {
                 .setting_engine
                 .turn_allocation_refresh_interval_cap,
             software: self.setting_engine.turn_software(),
+            // RFC 8656 section 21.1.6: over TCP, not over TLS.
+            username_anonymity_required: self.setting_engine.turn_username_identifies_user
+                && !link.tls(),
             ..Default::default()
         };
         let tcp = link.relay_tcp;
-        match turn::client::Client::new(config, provider).and_then(|mut client| {
+        let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
+        let engine_turn = &self.streams.turn;
+        let made = turn::client::Client::new(config, provider).and_then(|mut client| {
+            client.set_server_error_resends(resends);
+            client.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut client);
             if tcp {
                 // RFC 6062 section 4.1: REQUESTED-TRANSPORT TCP.
                 client.allocate_with(now, tcp_relay::tcp_allocation())?;
             } else {
-                client.allocate(now)?;
+                client.allocate_with(now, options)?;
             }
             Ok(client)
-        }) {
+        });
+        let link = &mut self.streams.turn.links[index];
+        match made {
             Ok(client) => link.client = Some(client),
             Err(err) => {
                 debug!("TURN client for {}: {err}", link.url);
@@ -1196,6 +1608,42 @@ impl RTCPeerConnection {
     /// use has failed.
     pub(crate) fn turn_allocation_lost(&mut self, now: Instant, index: usize) {
         let in_use = self.relay_in_use(index);
+        // The relayed candidates of the lost allocation leave the agent (they are not carried
+        // into the restart's session), and what the agent still writes from them goes nowhere.
+        let (transport, tcp) = {
+            let l = &self.streams.turn.links[index];
+            (l.transport, l.relay_tcp)
+        };
+        let gone: Vec<SocketAddr> = self.streams.turn.links[index].relays().collect();
+        for relay in gone {
+            self.withdraw_relay_candidate(transport, relay, tcp);
+            if !tcp {
+                self.streams.turn.dead_relays.insert(relay);
+            }
+        }
+        let link = &mut self.streams.turn.links[index];
+        // The client of a UDP link may still be deleting the allocation (a Refresh of
+        // LIFETIME 0 after a 400 to a ChannelBind, RFC 8656 section 12.3): it finishes as a
+        // release.
+        if link.carrier == Carrier::Udp
+            && let (Some(base), Some(server)) = (link.link_local, link.server)
+            && link
+                .client
+                .as_mut()
+                .is_some_and(|c| c.poll_timeout().is_some())
+            && let Some(client) = link.client.take()
+        {
+            let url = link.url_string();
+            self.streams.turn.releases.push(UdpRelease {
+                url,
+                base,
+                server,
+                client,
+                relay: None,
+                signed: true,
+                done: false,
+            });
+        }
         let link = &mut self.streams.turn.links[index];
         for conn in std::mem::take(&mut link.data) {
             if let Some(id) = conn.stream() {
@@ -1205,6 +1653,7 @@ impl RTCPeerConnection {
         let link = &mut self.streams.turn.links[index];
         link.client = None;
         link.relay = None;
+        link.relay_more.clear();
         link.dtls = None;
         link.udp_attempts.clear();
         link.permitted.clear();
@@ -1304,6 +1753,63 @@ impl RTCPeerConnection {
                 return;
             }
         }
+        // RFC 8656 section 7.4: after a 400, 403, 441 or 442 "the client SHOULD NOT retry the
+        // request with this server until it believes the problem has been fixed"; after a 401
+        // to the credentials "the client SHOULD NOT send any further requests to this server
+        // until it believes the problem has been fixed"; after a 440 "the client MUST NOT
+        // retry"; and section 7.3, after an allocation of a family it did not ask for, "the
+        // client MUST NOT ... retry" on that server "until it believes the mismatch has been
+        // fixed". The client that saw it is dropped below and a later ICE generation makes a
+        // new one, so the engine remembers the server itself.
+        let link = &self.streams.turn.links[index];
+        let of_credentials = matches!(code, Some(ErrorCode(401)) | Some(ErrorCode(441)));
+        let for_good = of_credentials
+            || matches!(
+                code,
+                Some(ErrorCode(400))
+                    | Some(ErrorCode(403))
+                    | Some(ErrorCode(440))
+                    | Some(ErrorCode(442))
+            )
+            || link
+                .client
+                .as_ref()
+                .is_some_and(turn::client::Client::answered_another_family);
+        if for_good && let Some(server) = server {
+            debug!("TURN server {server} refused the allocation ({code:?}): not asked again");
+            let (username, password) = (link.url.username.clone(), link.url.password.clone());
+            self.streams.turn.refused.push(TurnRefusal {
+                server,
+                username,
+                password,
+                of_credentials,
+            });
+        }
+        // RFC 8656 section 7.3: an allocation the client cannot use is deleted with a Refresh
+        // of LIFETIME 0, which the client sent; over UDP it is a transaction with
+        // retransmissions, followed to its end as a release (`UdpRelease`) rather than dropped
+        // with the client.
+        let link = &mut self.streams.turn.links[index];
+        if link.carrier == Carrier::Udp
+            && code.is_none()
+            && let (Some(base), Some(server)) = (link.link_local, server)
+            && let Some(mut client) = link.client.take()
+        {
+            if client.poll_timeout().is_some() {
+                let url = link.url_string();
+                self.streams.turn.releases.push(UdpRelease {
+                    url,
+                    base,
+                    server,
+                    client,
+                    relay: None,
+                    signed: true,
+                    done: false,
+                });
+            } else {
+                link.client = Some(client);
+            }
+        }
         // The connection (or association) to the refusing server is of no further use.
         let link = &mut self.streams.turn.links[index];
         if let LinkState::Open(id) = link.state {
@@ -1328,6 +1834,12 @@ impl RTCPeerConnection {
             Some(ErrorCode(437)) => Some(Duration::from_secs(120)),
             _ => None,
         };
+        if matches!(code, Some(ErrorCode(486)) | Some(ErrorCode(508)))
+            && carrier == Carrier::Udp
+            && let (Some(base), Some(server)) = (base, server)
+        {
+            self.fall_back_to_binding(now, transport, base, server);
+        }
         if let (Some(hold), Some(server)) = (hold, server) {
             debug!("TURN server {server} held back for {hold:?}");
             self.streams
@@ -1337,13 +1849,41 @@ impl RTCPeerConnection {
             self.streams.turn.held_back.push((server, now + hold));
         }
         let link = &mut self.streams.turn.links[index];
+        // RFC 8489 section 14.15: the ALTERNATE-SERVER names "a different STUN server"; one
+        // that can be none (port 0, an unspecified, multicast, broadcast or IPv4-mapped
+        // address, a loopback address from a server elsewhere) is not followed, and the link
+        // goes on as after any other refusal.
+        let original = server
+            .map(|s| s.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        // RFC 8489 section 10: "If the client has been redirected to a server to which it has
+        // already sent this request within the last five minutes, it MUST ignore the
+        // redirection and consider the transaction to have failed."
+        if code == Some(ErrorCode(300))
+            && let Some(server) = server
+        {
+            link.redirect_guard.sent_to(server, now);
+        }
         if code == Some(ErrorCode(300))
             && link.redirects < MAX_REDIRECTS
             && let turn::client::RequestError::Rejected(response) = &err
             && let Some(alternate) = response.alternate_server
+            && stun::alternate::is_usable_alternate(alternate, original)
+            && link.redirect_guard.follow(alternate, now)
         {
             debug!("{}: trying the alternate server {alternate}", link.url);
             link.redirects += 1;
+            // RFC 8489 section 10: over TLS or DTLS, "If the attribute is found, the domain
+            // MUST be used to validate the certificate ... If the attribute is not found, the
+            // same domain that was used for the original request MUST be used." Only an
+            // authenticated 300 gives one (`try_alternate`, section 14.8).
+            if let Some(domain) = response
+                .try_alternate
+                .as_ref()
+                .and_then(|t| t.domain.clone())
+            {
+                link.alternate_domain = Some(domain);
+            }
             link.race = Some(HappyEyeballs::new(
                 vec![alternate],
                 CONNECTION_ATTEMPT_DELAY,
@@ -1373,7 +1913,8 @@ impl RTCPeerConnection {
             .get_selected_candidate_pair()
             .is_some_and(|(local, _)| {
                 let addr = local.addr();
-                addr == relay || (link.relay_tcp && addr.ip() == relay.ip() && addr.port() == 9)
+                link.is_relay(addr)
+                    || (link.relay_tcp && addr.ip() == relay.ip() && addr.port() == 9)
             })
     }
 
@@ -1390,14 +1931,27 @@ impl RTCPeerConnection {
             if link.retiring {
                 continue;
             }
-            let completed = self
-                .ice_transport_of(link.transport)
-                .agent
-                .get_selected_candidate_pair()
-                .is_some();
+            let transport = link.transport;
+            // RFC 8445 section 8.3.1: three seconds after the pair was selected.
+            let completed = self.ice_settled(transport);
+            let link = &self.streams.turn.links[index];
             if !completed || link.relay.is_none() || self.relay_in_use(index) {
                 continue;
             }
+            // webrtc-extensions 7: freeing the relayed candidate removes its pairs first, as a
+            // cancelable proposal under `with_candidate_pair_proposals` (`pair_removal`); a
+            // cancelled one keeps the link.
+            let (transport, relay, relay_tcp) = (link.transport, link.relay, link.relay_tcp);
+            let carries = |local: &ice::candidate::Candidate, _: &ice::candidate::Candidate| {
+                relay.is_some_and(|relay| {
+                    let addr = local.addr();
+                    addr == relay || (relay_tcp && addr.ip() == relay.ip() && addr.port() == 9)
+                })
+            };
+            if !self.remove_freed_pairs(transport, carries) {
+                continue;
+            }
+            let link = &self.streams.turn.links[index];
             debug!(
                 "{}: ICE completed without its relayed candidate: closed",
                 link.url
@@ -1412,6 +1966,7 @@ impl RTCPeerConnection {
             link.state = LinkState::Released;
             link.client = None;
             link.relay = None;
+            link.relay_more.clear();
             link.attempts.clear();
             link.permitted.clear();
             self.streams.table.close(id);
@@ -1450,7 +2005,9 @@ impl RTCPeerConnection {
         let mut peers_ready = vec![];
         let mut failed_peers = vec![];
         let mut refused = vec![];
+        let mut lost: Vec<usize> = vec![];
         let mut rejected = vec![];
+        let mut accepted = vec![];
         for index in 0..self.streams.turn.links.len() {
             let link = &mut self.streams.turn.links[index];
             let id = match link.state {
@@ -1463,11 +2020,17 @@ impl RTCPeerConnection {
                 continue;
             };
             let mut granted = vec![];
+            let mut bind_failed: Vec<SocketAddr> = vec![];
             while let Some(event) = client.poll_event() {
                 match event {
                     turn::client::Event::AllocateResponse(_, relayed) => {
                         link.relay = Some(relayed);
                         announce.push(index);
+                        // RFC 8489 section 9.2.3.2: what the server accepted is cached for
+                        // the connection's later allocations to it.
+                        if let Some(cached) = client.cached_credential() {
+                            accepted.push(cached);
+                        }
                     }
                     turn::client::Event::AllocateError(_, err) => {
                         debug!("TURN allocation on {} refused: {err:?}", link.url);
@@ -1486,8 +2049,11 @@ impl RTCPeerConnection {
                     turn::client::Event::AllocationLost(_, err) => {
                         debug!("TURN allocation on {} lost: {err:?}", link.url);
                         rejected.push((link_url.clone(), link.relay, "Refresh", err.code()));
-                        link.state = LinkState::Failed;
-                        link.relay = None;
+                        // RFC 8656 section 12.3 (a 400 to a ChannelBind: "delete the allocation
+                        // and start afresh with a new allocation"), and any allocation lost:
+                        // `turn_allocation_lost` starts the link over when its relayed
+                        // candidate carries the session.
+                        lost.push(index);
                     }
                     turn::client::Event::RefreshError(relay, err) => {
                         debug!("TURN Refresh on {} refused: {err:?}", link.url);
@@ -1501,8 +2067,9 @@ impl RTCPeerConnection {
                             err.code(),
                         ));
                     }
-                    turn::client::Event::ChannelBindError(relay, _, err) => {
+                    turn::client::Event::ChannelBindError(relay, peer, err) => {
                         rejected.push((link_url.clone(), Some(relay), "ChannelBind", err.code()));
+                        bind_failed.push(peer);
                     }
                     turn::client::Event::CreatePermissionResponse(_, peer) => {
                         granted.push(peer.ip());
@@ -1517,7 +2084,14 @@ impl RTCPeerConnection {
                         ));
                     }
                     turn::client::Event::DataIndicationOrChannelData(_, peer, data) => {
-                        if let Some(relay) = link.relay {
+                        // On the relayed address of the peer's family.
+                        let relay = link
+                            .relay_more
+                            .iter()
+                            .copied()
+                            .find(|r| r.is_ipv6() == peer.is_ipv6())
+                            .or(link.relay);
+                        if let Some(relay) = relay {
                             inbound.push((link.transport, relay, peer, data));
                         }
                     }
@@ -1534,11 +2108,43 @@ impl RTCPeerConnection {
                     _ => {}
                 }
             }
+            // A dual allocation (`EngineTurn::allocate_options`): its second relayed address.
+            if announce.last() == Some(&index)
+                && let (Some(relay), Some(client)) = (link.relay, link.client.as_mut())
+                && let Ok(r) = client.relay(relay)
+            {
+                link.relay_more = r
+                    .relayed_addrs()
+                    .into_iter()
+                    .filter(|a| *a != relay)
+                    .collect();
+            }
+            // Data held for its channel: as ChannelData once the channel is bound; as Send
+            // indications when the server refused the channel (RFC 8656 section 12: a channel
+            // is optional).
+            if let (Some(relay), Some(client)) = (link.relay, link.client.as_mut())
+                && !link.channel_held.is_empty()
+            {
+                for (peer, data) in std::mem::take(&mut link.channel_held) {
+                    let Ok(mut r) = client.relay(relay) else {
+                        continue;
+                    };
+                    if r.channel_ready(now, peer) {
+                        let _ = r.send_to(now, &data, peer);
+                    } else if bind_failed.contains(&peer) {
+                        let _ = r.send_indication_to(now, &data, peer);
+                    } else {
+                        link.channel_held.push((peer, data));
+                    }
+                }
+            }
             if let (Some(relay), Some(client)) = (link.relay, link.client.as_mut()) {
                 for ip in granted {
                     for (peer, data) in link.held.remove(&ip).unwrap_or_default() {
+                        // Held for the permission: sent before a pair through the relay
+                        // can be selected, so as a Send indication (`turn_channel_wanted`).
                         if let Ok(mut r) = client.relay(relay) {
-                            let _ = r.send_to(now, &data, peer);
+                            let _ = r.send_indication_to(now, &data, peer);
                         }
                     }
                 }
@@ -1570,8 +2176,16 @@ impl RTCPeerConnection {
                 }
             }
         }
+        for cached in accepted {
+            self.streams.turn.remember_turn_credential(cached);
+        }
+        let announced = !announce.is_empty();
         for index in announce {
             self.announce_relay_candidate(index);
+        }
+        // A link waiting for its server's first allocation (`extra_base`) can go on.
+        if announced {
+            self.drive_turn_races(now);
         }
         for (index, peer, connection_id, attempt) in peers_ready {
             self.turn_tcp_peer_ready(index, peer, connection_id, attempt);
@@ -1595,6 +2209,13 @@ impl RTCPeerConnection {
         }
         for (index, err) in refused {
             self.turn_allocate_refused(now, index, err);
+        }
+        for index in lost {
+            // The control connection, still open, is of no further use.
+            if let LinkState::Open(id) = self.streams.turn.links[index].state {
+                self.streams.table.close(id);
+            }
+            self.turn_allocation_lost(now, index);
         }
         for index in 0..self.streams.turn.links.len() {
             self.pump_turn_data(now, index);
@@ -1625,21 +2246,36 @@ impl RTCPeerConnection {
             return;
         };
         let (url, protocol, transport) = (link.url_string(), link.protocol(), link.transport);
+        if !link.relay_tcp {
+            let relays: Vec<SocketAddr> = link.relays().collect();
+            for r in relays {
+                self.streams.turn.dead_relays.remove(&r);
+            }
+        }
+        let link = &self.streams.turn.links[index];
         // A TCP allocation: a passive relayed candidate, and on port 9 an active one (RFC
-        // 6544 sections 4.5 and 5.5).
-        let kinds: Vec<(&str, u16, Option<ice::tcp_type::TcpType>)> = if link.relay_tcp {
+        // 6544 sections 4.5 and 5.5). A UDP allocation: one per relayed address (two of a dual
+        // allocation, `EngineTurn::allocate_options`).
+        let kinds: Vec<(IpAddr, &str, u16, Option<ice::tcp_type::TcpType>)> = if link.relay_tcp {
             vec![
-                ("tcp", relay.port(), Some(ice::tcp_type::TcpType::Passive)),
-                ("tcp", 9, Some(ice::tcp_type::TcpType::Active)),
+                (
+                    relay.ip(),
+                    "tcp",
+                    relay.port(),
+                    Some(ice::tcp_type::TcpType::Passive),
+                ),
+                (relay.ip(), "tcp", 9, Some(ice::tcp_type::TcpType::Active)),
             ]
         } else {
-            vec![("udp", relay.port(), None)]
+            link.relays()
+                .map(|r| (r.ip(), "udp", r.port(), None))
+                .collect()
         };
-        for (network, port, tcp_type) in kinds {
+        for (ip, network, port, tcp_type) in kinds {
             let candidate = ice::candidate::candidate_relay::CandidateRelayConfig {
                 base_config: ice::candidate::CandidateConfig {
                     network: network.to_owned(),
-                    address: relay.ip().to_string(),
+                    address: ip.to_string(),
                     port,
                     component: 1,
                     ..Default::default()
@@ -1688,6 +2324,7 @@ impl RTCPeerConnection {
     pub(crate) fn send_via_turn(&mut self, index: usize, msg: TaggedBytesMut) {
         let now = msg.now.max(self.pipeline_context.now);
         let peer = msg.transport.peer_addr;
+        let channel = self.turn_channel_wanted(index, peer);
         let link = &mut self.streams.turn.links[index];
         let (Some(relay), Some(client)) = (link.relay, link.client.as_mut()) else {
             return;
@@ -1695,7 +2332,20 @@ impl RTCPeerConnection {
         let Ok(mut r) = client.relay(relay) else {
             return;
         };
-        match r.send_to(now, &msg.message, peer) {
+        // Data, not a STUN check (RFC 7983: 0 to 3), for a peer whose channel is not bound yet.
+        let wait_for_channel =
+            channel && msg.message.first().is_some_and(|b| *b > 3) && !r.channel_ready(now, peer);
+        let sent = if wait_for_channel {
+            r.bind_channel(now, peer)
+        } else if channel {
+            r.send_to(now, &msg.message, peer)
+        } else {
+            r.send_indication_to(now, &msg.message, peer)
+        };
+        if wait_for_channel && sent.is_ok() && link.channel_held.len() < MAX_HELD_FOR_CHANNEL {
+            link.channel_held.push((peer, msg.message.to_vec()));
+        }
+        match sent {
             Ok(()) => {}
             Err(shared::error::Error::ErrNoPermission) => {
                 let first = !link.held.contains_key(&peer.ip());
@@ -1712,6 +2362,23 @@ impl RTCPeerConnection {
         self.pump_turn(now);
     }
 
+    /// Whether what link `index` relays to `peer` may go on a TURN channel: only once ICE of
+    /// its transport has selected the pair from the link's relayed candidate to `peer`. RFC
+    /// 8445 section 7.2.1: "it is RECOMMENDED that the agent defer creation of a TURN channel
+    /// until ICE completes", and section 12.1 (RECOMMENDED) then binds one to the remote
+    /// candidate of the selected pair. Until then the checks, and anything else relayed, go
+    /// as Send indications, which need a permission only.
+    fn turn_channel_wanted(&self, index: usize, peer: SocketAddr) -> bool {
+        let link = &self.streams.turn.links[index];
+        if link.relay.is_none() {
+            return false;
+        }
+        self.ice_transport_of(link.transport)
+            .agent
+            .get_selected_candidate_pair()
+            .is_some_and(|(local, remote)| link.is_relay(local.addr()) && remote.addr() == peer)
+    }
+
     /// A new DTLS association needs a new 3-tuple (RFC 8842 section 5.1), the relayed one
     /// included: each link of the active transport that holds an allocation deletes it (over
     /// UDP a Refresh of LIFETIME 0, RFC 8656 section 8; over TCP, TLS and DTLS its connection
@@ -1719,6 +2386,42 @@ impl RTCPeerConnection {
     /// candidate of a new allocation.
     pub(crate) fn reallocate_turn_links_of_active_transport(&mut self, now: Instant) {
         let transport = self.pipeline_context.transports.active_id();
+        // A local offer not answered yet may be rolled back, and "Any resources or candidates
+        // that were allocated by the abandoned local description are discarded" (RFC 9429
+        // section 5.7) while the session before it goes on: its allocations are kept,
+        // retiring, and new links allocate for the new generation (make before break, from
+        // the new bases the new association needs). The answer commits the restart and the
+        // retiring links are released once the data has left them
+        // (`release_retired_turn_links`); a rollback drops the new links and brings the old
+        // ones back (`revert_turn_generation`).
+        if self.restart_uncommitted(transport) {
+            let ufrag = self
+                .ice_transport_of(transport)
+                .agent
+                .get_local_credentials()
+                .ufrag
+                .clone();
+            let mut fresh = vec![];
+            for l in self
+                .streams
+                .turn
+                .links
+                .iter_mut()
+                .filter(|l| l.transport == transport && l.relay.is_some() && !l.retiring)
+            {
+                debug!(
+                    "{}: a new DTLS association: kept retiring, allocating anew",
+                    l.url
+                );
+                l.retiring = true;
+                l.retired_for = Some(ufrag.clone());
+                let mut link = TurnLink::pending(transport, l.url.clone(), l.carrier, l.relay_tcp);
+                link.created_for = Some(ufrag.clone());
+                fresh.push(link);
+            }
+            self.streams.turn.links.extend(fresh);
+            return;
+        }
         let mut ended = vec![];
         let out = &mut self.pipeline_context.write_outs;
         let releases = &mut self.streams.turn.releases;
@@ -1745,6 +2448,7 @@ impl RTCPeerConnection {
             debug!("{}: a new DTLS association: allocating again", l.url);
             l.client = None;
             l.relay = None;
+            l.relay_more.clear();
             l.dtls = None;
             l.udp_attempts.clear();
             l.permitted.clear();
@@ -1782,6 +2486,26 @@ impl RTCPeerConnection {
         }
     }
 
+    /// Releases every link of `on` (a Refresh of LIFETIME 0 over UDP, RFC 8656 section 7;
+    /// the connection's end otherwise) and forgets the servers its generation took: the
+    /// gathering of a rolled-back first local offer is discarded (RFC 9429 section 5.7), and
+    /// the next local description makes its links anew.
+    pub(crate) fn release_turn_links_of(&mut self, on: TransportId) {
+        let mut gone = vec![];
+        let mut i = 0;
+        while i < self.streams.turn.links.len() {
+            if self.streams.turn.links[i].transport == on {
+                gone.push(self.streams.turn.links.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        self.close_turn_links(gone);
+        self.streams.turn.made_for.remove(&on);
+        self.streams.turn.udp_bases.retain(|(t, _)| *t != on);
+        self.streams.turn.servers.forget(on);
+    }
+
     /// Drops the links of transports a description removed, and their connections.
     pub(crate) fn release_removed_turn_links(&mut self) {
         let ids = self.pipeline_context.transports.ids();
@@ -1813,7 +2537,18 @@ impl RTCPeerConnection {
 
     /// The TURN clients' and races' next timer.
     pub(crate) fn turn_poll_timeout(&mut self) -> Option<Instant> {
-        let mut next: Option<Instant> = None;
+        let now = self.pipeline_context.now;
+        // A first attempt held by the Ta gate is due when the gate opens.
+        let mut next: Option<Instant> = self.streams.srflx.ta_gate().filter(|gate| {
+            *gate > now
+                && self.streams.turn.links.iter().any(|l| {
+                    l.state == LinkState::Connecting
+                        && l.attempts.is_empty()
+                        && l.udp_attempts.is_empty()
+                        && l.dtls_attempts.is_empty()
+                        && l.client.is_none()
+                })
+        });
         for link in self.streams.turn.links.iter_mut() {
             let t = match link.state {
                 LinkState::Discovering(_) => link.discovery.as_ref().and_then(|d| d.poll_timeout()),
@@ -1962,6 +2697,92 @@ impl RTCPeerConnection {
     /// Whether the relayed candidate of `link` is the local end of the path the agent of its
     /// transport sends data on, or still takes data on (the path an ICE restart replaced, for
     /// `RETIRED_MEDIA_PATH_GRACE` after the restart selected its pair).
+    /// Whether `transport` has an ICE restart a local offer applied and no answer has
+    /// committed yet: a rollback of the offer would take it back (RFC 9429 section 5.7).
+    fn restart_uncommitted(&self, transport: TransportId) -> bool {
+        self.ice_transport_of(transport)
+            .gathering_before_local_restart
+            .is_some()
+    }
+
+    /// RFC 9429 section 5.7: "Any resources or candidates that were allocated by the abandoned
+    /// local description are discarded". The local offer that began generation `abandoned` of
+    /// `transport` was rolled back and `restored` is its generation again. Its servers are the
+    /// ones `restored` took; the links that generation retired gather again for it as before;
+    /// the allocations made for the abandoned generation are released (a Refresh of LIFETIME
+    /// 0 over UDP, RFC 8656 section 7; the connection's end over TCP / TLS; close_notify over
+    /// DTLS): the links made for it, the links of a server the restored list does not take,
+    /// and a link that allocated again for it (one released once ICE had completed). Their
+    /// relayed candidates are not announced for the restored generation.
+    pub(crate) fn revert_turn_generation(
+        &mut self,
+        transport: TransportId,
+        abandoned: &str,
+        restored: &str,
+    ) {
+        self.streams
+            .turn
+            .servers
+            .revert(transport, abandoned, restored);
+        let servers: Vec<Url> = self
+            .streams
+            .turn
+            .servers
+            .taken_by(transport)
+            .map(<[Url]>::to_vec)
+            .unwrap_or_default();
+        let mut dropped = vec![];
+        let mut again = vec![];
+        let mut i = 0;
+        while i < self.streams.turn.links.len() {
+            let l = &mut self.streams.turn.links[i];
+            if l.transport != transport {
+                i += 1;
+                continue;
+            }
+            if l.retiring {
+                if l.retired_for.as_deref() == Some(abandoned) {
+                    l.retiring = false;
+                    l.retired_for = None;
+                }
+                i += 1;
+                continue;
+            }
+            let made_for_abandoned = l.created_for.as_deref() == Some(abandoned);
+            let listed = servers.iter().any(|u| same_url(u, &l.url));
+            if made_for_abandoned || !listed {
+                dropped.push(self.streams.turn.links.remove(i));
+                continue;
+            }
+            if l.generation.as_deref() == Some(abandoned) {
+                again.push(i);
+            } else if l.announced_ufrag.as_deref() == Some(abandoned) {
+                // Announced again for the abandoned generation: the restored session holds
+                // the candidate already (`Agent::revert_restart`).
+                l.announced_ufrag = Some(restored.to_owned());
+            }
+            i += 1;
+        }
+        if !dropped.is_empty() {
+            debug!(
+                "{} TURN link(s) of a rolled-back ICE generation released",
+                dropped.len()
+            );
+        }
+        self.close_turn_links(dropped);
+        for i in again {
+            debug!(
+                "{}: allocated for a rolled-back ICE generation: released",
+                self.streams.turn.links[i].url
+            );
+            self.release_turn_link_in_place(i);
+            let l = &mut self.streams.turn.links[i];
+            // Released as it was for the restored generation; a later one allocates again.
+            l.announced_ufrag = Some(restored.to_owned());
+            l.generation = Some(restored.to_owned());
+        }
+    }
+
     fn turn_relay_carries_data(&self, link: &TurnLink) -> bool {
         let Some(relay) = link.relay else {
             return false;
@@ -1971,7 +2792,7 @@ impl RTCPeerConnection {
             .into_iter()
             .flatten()
             .any(|p| {
-                p.local_addr == relay
+                link.is_relay(p.local_addr)
                     || (link.relay_tcp
                         && p.local_addr.ip() == relay.ip()
                         && p.local_addr.port() == 9)
@@ -2010,6 +2831,7 @@ impl RTCPeerConnection {
                 && link.client.is_some()
                 && link.state != LinkState::Failed
                 && !self.turn_relay_carries_data(link)
+                && !self.restart_uncommitted(link.transport)
             {
                 debug!(
                     "{}: the data left its relayed candidate: released",
@@ -2047,6 +2869,7 @@ impl RTCPeerConnection {
         release_udp_allocation(link, now, out, &mut self.streams.turn.releases);
         link.client = None;
         link.relay = None;
+        link.relay_more.clear();
         link.dtls = None;
         link.dtls_attempts.clear();
         link.udp_attempts.clear();
@@ -2063,29 +2886,79 @@ impl RTCPeerConnection {
     /// 5-tuple's (RFC 8656 section 2.2: a second allocation "must" use "a different 5-tuple";
     /// an Allocate on one in use is answered 437, section 7.2). When every base is taken by a
     /// retiring link (one socket, the same server), that link is released first and its base
-    /// is used: break before make.
+    /// is used: break before make. With several sockets (an allocation per base, RFC 8828
+    /// section 5.2) the base of a retiring link whose relayed candidate does not carry the data
+    /// is preferred. While the local offer that restarted ICE is not answered, nothing is
+    /// released (a rollback brings those allocations back, RFC 9429 section 5.7): with
+    /// `wait`, a UDP Allocate from that base waits for the link to be let go
+    /// ([`EngineTurn::five_tuple_held`], `release_retired_turn_links` at the answer).
     fn turn_free_udp_base(
         &mut self,
+        transport: TransportId,
+        server: SocketAddr,
+        wait: bool,
+    ) -> Option<SocketAddr> {
+        if let Some(base) = self.turn_unused_udp_base(transport, server) {
+            return Some(base);
+        }
+        let holder = |l: &TurnLink, base: SocketAddr| {
+            l.retiring
+                && l.client.is_some()
+                && l.link_local == Some(base)
+                && l.server == Some(server)
+        };
+        let idle_retiring = self.streams.turn.udp_base(transport, server, |base| {
+            self.turn_base_usable(transport, base)
+                && self
+                    .streams
+                    .turn
+                    .links
+                    .iter()
+                    .any(|l| holder(l, base) && !self.turn_relay_carries_data(l))
+        });
+        let base = match idle_retiring {
+            Some(base) => base,
+            None => self.turn_udp_base(transport, server)?,
+        };
+        if wait && self.restart_uncommitted(transport) {
+            debug!(
+                "TURN to {server}: the 5-tuple from {base} is held for a possible rollback; the Allocate waits"
+            );
+            return Some(base);
+        }
+        self.release_retiring_holder(base, server);
+        Some(base)
+    }
+
+    /// A UDP base of `transport` from which no link holds an allocation, or tries one, to
+    /// `server` (and no 437 was answered on that 5-tuple lately).
+    fn turn_unused_udp_base(
+        &self,
         transport: TransportId,
         server: SocketAddr,
     ) -> Option<SocketAddr> {
         let taken = |links: &[TurnLink], base: SocketAddr| {
             links.iter().any(|l| {
                 l.on_datagrams()
-                    && l.client.is_some()
-                    && l.link_local == Some(base)
-                    && l.server == Some(server)
+                    && ((l.client.is_some()
+                        && l.link_local == Some(base)
+                        && l.server == Some(server))
+                        || l.udp_attempts
+                            .iter()
+                            .any(|a| a.base == base && a.remote == server))
             })
         };
         let now = self.pipeline_context.now;
-        if let Some(base) = self.streams.turn.udp_base(transport, server, |base| {
+        self.streams.turn.udp_base(transport, server, |base| {
             self.turn_base_usable(transport, base)
                 && !taken(&self.streams.turn.links, base)
                 && !self.streams.turn.is_mismatched(base, server, now)
-        }) {
-            return Some(base);
-        }
-        let base = self.turn_udp_base(transport, server)?;
+        })
+    }
+
+    /// Releases the retiring link holding the 5-tuple (`base`, `server`): a new allocation
+    /// needs it (break before make, `OnTurnAllocationReplacedInPlace`).
+    fn release_retiring_holder(&mut self, base: SocketAddr, server: SocketAddr) {
         for i in 0..self.streams.turn.links.len() {
             let l = &self.streams.turn.links[i];
             if l.retiring
@@ -2107,7 +2980,6 @@ impl RTCPeerConnection {
                 );
             }
         }
-        Some(base)
     }
 }
 
@@ -2139,6 +3011,21 @@ impl RTCPeerConnection {
             .turn
             .note_udp_base(on, SocketAddr::new(ip, candidate.port()));
         self.start_turn_links();
+        let usable = self
+            .streams
+            .turn
+            .udp_bases
+            .iter()
+            .filter(|(t, b)| *t == on && self.turn_base_usable(on, *b))
+            .count();
+        let before = self.streams.turn.links.len();
+        self.streams.turn.add_links_for_bases(on, usable);
+        if self.streams.turn.links.len() > before {
+            self.start_turn_links();
+        }
+        // An Allocate held for a 5-tuple can leave from the new base.
+        let now = self.pipeline_context.now;
+        self.start_waiting_udp_attempts(now);
     }
 
     /// The DTLS client configuration of a link to `host` (RFC 7350 section 4, RFC 8656
@@ -2220,9 +3107,18 @@ impl RTCPeerConnection {
     fn start_dtls_attempt(&mut self, now: Instant, index: usize, addr: SocketAddr) -> bool {
         let (transport, host) = {
             let l = &self.streams.turn.links[index];
-            (l.transport, l.url.host.clone())
+            (l.transport, l.certificate_name().to_owned())
         };
-        let Some(base) = self.turn_free_udp_base(transport, addr) else {
+        let base = if self.streams.turn.links[index].extra_base {
+            // Only a base no other link to the server uses: one allocation per interface.
+            let turn = &self.streams.turn;
+            turn.udp_base(transport, addr, |b| {
+                self.turn_base_usable(transport, b) && !turn.five_tuple_used(b, addr)
+            })
+        } else {
+            self.turn_free_udp_base(transport, addr, false)
+        };
+        let Some(base) = base else {
             debug!("TURN over DTLS to {addr}: no UDP base of that family");
             return false;
         };
@@ -2318,6 +3214,15 @@ impl RTCPeerConnection {
     /// A DTLS handshake of link `index` completed: the race is won, the TURN client starts
     /// over the association, with UDP's retransmissions (RFC 7350 section 4).
     fn turn_dtls_won(&mut self, now: Instant, index: usize, base: SocketAddr, remote: SocketAddr) {
+        let gathering_rto = self.gathering_rto();
+        if self.streams.turn.links[index].state == LinkState::Connecting {
+            let rtt = self.turn_attempt_rtt(index, remote, now);
+            self.streams.history.succeeded(base.ip(), remote, rtt);
+        }
+        let options = self
+            .streams
+            .turn
+            .allocate_options(self.streams.turn.links[index].transport);
         let link = &mut self.streams.turn.links[index];
         if link.state != LinkState::Connecting {
             return;
@@ -2354,17 +3259,27 @@ impl RTCPeerConnection {
             username: link.url.username.clone(),
             password: link.url.password.clone(),
             realm: String::new(),
-            rto_in_ms: 0,
+            // RFC 8445 section 14.3 (`gathering_rto`).
+            rto_in_ms: u64::try_from(gathering_rto.as_millis()).unwrap_or(u64::MAX),
             allocation_refresh_interval_cap: self
                 .setting_engine
                 .turn_allocation_refresh_interval_cap,
             software: self.setting_engine.turn_software(),
+            // Over DTLS: RFC 8656 section 21.1.6 is met by the association.
             ..Default::default()
         };
-        match turn::client::Client::new(config, provider).and_then(|mut client| {
-            client.allocate(now)?;
+        let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
+        let engine_turn = &self.streams.turn;
+        let made = turn::client::Client::new(config, provider).and_then(|mut client| {
+            client.set_server_error_resends(resends);
+            client.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut client);
+            client.allocate_with(now, options)?;
             Ok(client)
-        }) {
+        });
+        let link = &mut self.streams.turn.links[index];
+        match made {
             Ok(client) => link.client = Some(client),
             Err(err) => {
                 debug!("TURN client for {}: {err}", link.url);
@@ -2397,6 +3312,8 @@ impl RTCPeerConnection {
             if let Some(race) = link.race.as_mut() {
                 race.failed();
             }
+            // RFC 8305 section 4: the handshake from this base failed.
+            self.streams.history.failed(base.ip(), remote);
             self.drive_turn_races(now);
         }
     }
@@ -2599,8 +3516,20 @@ impl RTCPeerConnection {
     /// Starts an unauthenticated Allocate to `addr` for the UDP link `index`, from the
     /// transport's UDP base of that family (RFC 8656 section 3.9). Returns whether it started.
     fn start_udp_attempt(&mut self, now: Instant, index: usize, addr: SocketAddr) -> bool {
+        let gathering_rto = self.gathering_rto();
         let transport = self.streams.turn.links[index].transport;
-        let Some(base) = self.turn_free_udp_base(transport, addr) else {
+        let base = if self.streams.turn.links[index].extra_base {
+            // Only a base no other link to the server uses: one allocation per interface.
+            let turn = &self.streams.turn;
+            turn.udp_base(transport, addr, |b| {
+                self.turn_base_usable(transport, b)
+                    && !turn.is_mismatched(b, addr, now)
+                    && !turn.five_tuple_used(b, addr)
+            })
+        } else {
+            self.turn_free_udp_base(transport, addr, true)
+        };
+        let Some(base) = base else {
             debug!("TURN over UDP to {addr}: no UDP base of that family");
             return false;
         };
@@ -2617,19 +3546,29 @@ impl RTCPeerConnection {
             username: link.url.username.clone(),
             password: link.url.password.clone(),
             realm: String::new(),
-            rto_in_ms: 0,
+            // RFC 8445 section 14.3 (`gathering_rto`).
+            rto_in_ms: u64::try_from(gathering_rto.as_millis()).unwrap_or(u64::MAX),
             allocation_refresh_interval_cap: self
                 .setting_engine
                 .turn_allocation_refresh_interval_cap,
             software: self.setting_engine.turn_software(),
+            username_anonymity_required: self.setting_engine.turn_username_identifies_user,
             ..Default::default()
         };
         // The 5-tuple's previous allocation is still being deleted: the Allocate waits for
         // the release to end (`start_waiting_udp_attempts`).
-        let sent = !self.streams.turn.five_tuple_in_release(base, addr, now);
+        let sent = !self.streams.turn.five_tuple_in_release(base, addr, now)
+            && !self.streams.turn.five_tuple_held(base, addr);
+        let options = self.streams.turn.allocate_options(transport);
+        let resends = self.setting_engine.stun_server_error_resends;
+        let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
+        let engine_turn = &self.streams.turn;
         let mut client = match turn::client::Client::new(config, provider).and_then(|mut c| {
+            c.set_server_error_resends(resends);
+            c.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut c);
             if sent {
-                c.allocate(now)?;
+                c.allocate_with(now, options)?;
             }
             Ok(c)
         }) {
@@ -2674,17 +3613,46 @@ impl RTCPeerConnection {
             let mut i = 0;
             while i < self.streams.turn.links[index].udp_attempts.len() {
                 let a = &self.streams.turn.links[index].udp_attempts[i];
+                let (base, remote, sent) = (a.base, a.remote, a.sent);
+                // Held for a rollback while the restart was not answered: once it is, the
+                // holder is let go as `turn_free_udp_base` would have done.
+                let transport = self.streams.turn.links[index].transport;
+                if !sent && self.streams.turn.five_tuple_held(base, remote) {
+                    if !self.restart_uncommitted(transport) {
+                        self.release_retiring_holder(base, remote);
+                    } else if self.turn_unused_udp_base(transport, remote).is_some() {
+                        // A socket the application bound since (for the restart, say) is free:
+                        // the Allocate leaves from it now rather than wait for the held one.
+                        debug!(
+                            "TURN over UDP to {remote}: a free 5-tuple appeared; the Allocate moves to it"
+                        );
+                        self.streams.turn.links[index].udp_attempts.remove(i);
+                        if !self.start_udp_attempt(now, index, remote)
+                            && let Some(r) = self.streams.turn.links[index].race.as_mut()
+                        {
+                            r.failed();
+                            failed = true;
+                        }
+                        continue;
+                    }
+                }
+                let a = &self.streams.turn.links[index].udp_attempts[i];
                 if a.sent
                     || self
                         .streams
                         .turn
                         .five_tuple_in_release(a.base, a.remote, now)
+                    || self.streams.turn.five_tuple_held(a.base, a.remote)
                 {
                     i += 1;
                     continue;
                 }
+                let options = self
+                    .streams
+                    .turn
+                    .allocate_options(self.streams.turn.links[index].transport);
                 let a = &mut self.streams.turn.links[index].udp_attempts[i];
-                if let Err(err) = a.client.allocate(now) {
+                if let Err(err) = a.client.allocate_with(now, options) {
                     debug!("TURN client for {}: {err}", a.remote);
                     self.streams.turn.links[index].udp_attempts.remove(i);
                     if let Some(race) = self.streams.turn.links[index].race.as_mut() {
@@ -2717,6 +3685,7 @@ impl RTCPeerConnection {
     /// failed before any answer) fails its address: the next one starts at once.
     fn pump_udp_attempts(&mut self, now: Instant) {
         let mut failed = vec![];
+        let mut unanswered: Vec<(SocketAddr, SocketAddr)> = vec![];
         for index in 0..self.streams.turn.links.len() {
             let link = &mut self.streams.turn.links[index];
             if link.udp_attempts.is_empty() {
@@ -2732,6 +3701,10 @@ impl RTCPeerConnection {
                     });
                 }
                 while let Some(event) = a.client.poll_event() {
+                    if matches!(event, turn::client::Event::TransactionTimeout(_)) {
+                        // RFC 8305 section 4: unanswered from this base.
+                        unanswered.push((a.base, a.remote));
+                    }
                     if matches!(
                         event,
                         turn::client::Event::TransactionTimeout(_)
@@ -2750,6 +3723,9 @@ impl RTCPeerConnection {
                 }
                 failed.push(index);
             }
+        }
+        for (base, remote) in unanswered {
+            self.streams.history.failed(base.ip(), remote);
         }
         if !failed.is_empty() {
             self.drive_turn_races(now);
@@ -2841,10 +3817,16 @@ impl RTCPeerConnection {
     /// Attempt `position` of UDP link `index` was answered first: its client runs on, the
     /// others lose (kept until their answer: `turn_udp_loser_answered`).
     fn turn_udp_won(&mut self, now: Instant, index: usize, position: usize) {
-        let link = &mut self.streams.turn.links[index];
-        if link.state != LinkState::Connecting {
+        if self.streams.turn.links[index].state != LinkState::Connecting {
             return;
         }
+        let (base, remote) = {
+            let a = &self.streams.turn.links[index].udp_attempts[position];
+            (a.base, a.remote)
+        };
+        let rtt = self.turn_attempt_rtt(index, remote, now);
+        self.streams.history.succeeded(base.ip(), remote, rtt);
+        let link = &mut self.streams.turn.links[index];
         let winner = link.udp_attempts.remove(position);
         self.streams.turn.udp_losers.extend(
             std::mem::take(&mut link.udp_attempts)
@@ -2942,6 +3924,7 @@ impl RTCPeerConnection {
             );
             link.client = None;
             link.relay = None;
+            link.relay_more.clear();
             link.race = None;
             link.state = LinkState::Failed;
         }

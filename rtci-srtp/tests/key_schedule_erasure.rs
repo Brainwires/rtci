@@ -47,6 +47,17 @@ static FREED: [AtomicU32; MAX_NEEDLES] = [const { AtomicU32::new(0) }; MAX_NEEDL
 static LIVE: [(AtomicUsize, AtomicUsize); MAX_LIVE] =
     [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; MAX_LIVE];
 static LIVE_LOST: AtomicUsize = AtomicUsize::new(0);
+/// The step of the scenario, for the diagnostic (`RTCI_HEAP_DIAG`): 0 none, 1 building the
+/// contexts, 2 protecting and unprotecting, 3 dropping them.
+static STAGE: AtomicUsize = AtomicUsize::new(0);
+/// The step in which each live block was allocated (parallel to `LIVE`).
+static LIVE_STAGE: [AtomicUsize; MAX_LIVE] = [const { AtomicUsize::new(0) }; MAX_LIVE];
+/// Per needle, of the last freed block that held it: its address, size, the offset of the
+/// needle in it, and the step it was allocated in (0: before tracking, not the scenario's).
+static FREED_ADDR: [AtomicUsize; MAX_NEEDLES] = [const { AtomicUsize::new(0) }; MAX_NEEDLES];
+static FREED_SIZE: [AtomicUsize; MAX_NEEDLES] = [const { AtomicUsize::new(0) }; MAX_NEEDLES];
+static FREED_AT: [AtomicUsize; MAX_NEEDLES] = [const { AtomicUsize::new(0) }; MAX_NEEDLES];
+static FREED_ALLOC_STAGE: [AtomicUsize; MAX_NEEDLES] = [const { AtomicUsize::new(0) }; MAX_NEEDLES];
 static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct Recording;
@@ -55,14 +66,15 @@ unsafe impl GlobalAlloc for Recording {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() && TRACKING.load(Ordering::SeqCst) {
-            let slot = LIVE.iter().find(|(address, _)| {
+            let slot = LIVE.iter().position(|(address, _)| {
                 address
                     .compare_exchange(0, ptr as usize, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             });
             match slot {
-                Some((_, size)) => {
-                    size.store(layout.size(), Ordering::SeqCst);
+                Some(i) => {
+                    LIVE[i].1.store(layout.size(), Ordering::SeqCst);
+                    LIVE_STAGE[i].store(STAGE.load(Ordering::SeqCst), Ordering::SeqCst);
                     LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
                 }
                 None => {
@@ -74,9 +86,11 @@ unsafe impl GlobalAlloc for Recording {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let mut alloc_stage = 0;
         if LIVE_COUNT.load(Ordering::SeqCst) > 0 {
-            for (address, size) in &LIVE {
+            for (i, (address, size)) in LIVE.iter().enumerate() {
                 if address.load(Ordering::SeqCst) == ptr as usize {
+                    alloc_stage = LIVE_STAGE[i].load(Ordering::SeqCst);
                     size.store(0, Ordering::SeqCst);
                     address.store(0, Ordering::SeqCst);
                     LIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
@@ -93,8 +107,12 @@ unsafe impl GlobalAlloc for Recording {
             {
                 let needles = NEEDLES.read().unwrap_or_else(|e| e.into_inner());
                 for (i, needle) in needles.iter().enumerate() {
-                    if needle.found_in(block) {
+                    if let Some(at) = needle.position_in(block) {
                         FREED[i].fetch_add(1, Ordering::SeqCst);
+                        FREED_ADDR[i].store(ptr as usize, Ordering::SeqCst);
+                        FREED_SIZE[i].store(block.len(), Ordering::SeqCst);
+                        FREED_AT[i].store(at, Ordering::SeqCst);
+                        FREED_ALLOC_STAGE[i].store(alloc_stage, Ordering::SeqCst);
                     }
                 }
             }
@@ -135,13 +153,22 @@ fn session(provider: &Arc<dyn RTCCryptoProvider>, profile: ProtectionProfile) ->
     let (key, salt) = key_material::per_profile(profile, &MASTER_KEY, &MASTER_SALT);
     let master_key = &key[..profile.key_len()];
     let master_salt = &salt[..if profile.is_aead() { 12 } else { 14 }];
-    let needles = context_needles(profile, master_key, master_salt);
+    // The needles are computed on a thread of their own (its own stack, its own malloc arena),
+    // so nothing the test's model does can leave bytes where the scenario's allocations land.
+    let needles = std::thread::scope(|scope| {
+        scope
+            .spawn(|| context_needles(profile, master_key, master_salt))
+            .join()
+            .expect("the needles")
+    });
     assert!(needles.len() <= MAX_NEEDLES);
+    let diag = std::env::var_os("RTCI_HEAP_DIAG").is_some();
     for counter in &FREED {
         counter.store(0, Ordering::SeqCst);
     }
     *NEEDLES.write().unwrap_or_else(|e| e.into_inner()) = needles.clone();
 
+    STAGE.store(1, Ordering::SeqCst);
     TRACKING.store(true, Ordering::SeqCst);
     let keying = Keying {
         key_derivation_rate: KeyDerivationRate::ZERO,
@@ -163,6 +190,7 @@ fn session(provider: &Arc<dyn RTCCryptoProvider>, profile: ProtectionProfile) ->
     };
     let mut sender = context();
     let mut receiver = context();
+    STAGE.store(2, Ordering::SeqCst);
     for sequence_number in 0..4 {
         let protected = sender.encrypt_rtp(&rtp(sequence_number)).expect("SRTP");
         receiver.decrypt_rtp(&protected).expect("unprotected SRTP");
@@ -174,7 +202,9 @@ fn session(provider: &Arc<dyn RTCCryptoProvider>, profile: ProtectionProfile) ->
     TRACKING.store(false, Ordering::SeqCst);
 
     let mut live = vec![false; needles.len()];
-    for (address, size) in &LIVE {
+    // For the diagnostic, per needle: the first live block holding it, as a description.
+    let mut live_where: Vec<Option<String>> = vec![None; needles.len()];
+    for (slot, (address, size)) in LIVE.iter().enumerate() {
         let (ptr, len) = (address.load(Ordering::SeqCst), size.load(Ordering::SeqCst));
         if ptr == 0 || len == 0 {
             continue;
@@ -182,15 +212,66 @@ fn session(provider: &Arc<dyn RTCCryptoProvider>, profile: ProtectionProfile) ->
         // SAFETY: the block is live (its dealloc would have cleared the slot) and nothing else
         // runs while the serial lock is held; the bytes are only read.
         let block = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-        for (i, needle) in needles.iter().enumerate() {
-            live[i] |= needle.found_in(block);
+        let found: Vec<(usize, usize)> = needles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, needle)| needle.position_in(block).map(|at| (i, at)))
+            .collect();
+        for &(i, at) in &found {
+            live[i] = true;
+            if diag && live_where[i].is_none() {
+                let others: Vec<String> = found
+                    .iter()
+                    .filter(|&&(j, _)| needles[j].key == needles[i].key)
+                    .map(|&(j, at)| format!("{} @{at}", needles[j].form))
+                    .collect();
+                let from = at.saturating_sub(64);
+                let to = (at + needles[i].len() + 64).min(len);
+                live_where[i] = Some(format!(
+                    "live block {ptr:#x} size {len} allocated in step {} offset {at} \
+                     (aligned 16: {}); same key's forms in this block: {others:?}; bytes \
+                     [{from}..{to}]: {}",
+                    LIVE_STAGE[slot].load(Ordering::SeqCst),
+                    (ptr + at).is_multiple_of(16),
+                    hex(&block[from..to])
+                ));
+            }
         }
     }
 
+    STAGE.store(3, Ordering::SeqCst);
     CHECKING.store(true, Ordering::SeqCst);
     drop(sender);
     drop(receiver);
     CHECKING.store(false, Ordering::SeqCst);
+    STAGE.store(0, Ordering::SeqCst);
+    if diag {
+        for (i, needle) in needles.iter().enumerate() {
+            let freed = FREED[i].load(Ordering::SeqCst);
+            // Also a master key form found live: nothing should hold the master key's schedule
+            // once the session keys are derived.
+            let master_live = live[i] && needle.key == "master key" && needle.form != "the key";
+            if freed == 0 && !master_live {
+                continue;
+            }
+            let addr = FREED_ADDR[i].load(Ordering::SeqCst);
+            let at = FREED_AT[i].load(Ordering::SeqCst);
+            println!(
+                "DIAG {} {profile:?} {}: freed {freed}x, last block {addr:#x} size {} offset {at} \
+                 (aligned 16: {}) allocated in step {} (0 = before the scenario); in unrelated \
+                 keys' schedules: {}; {}",
+                provider.name(),
+                needle.describe(),
+                FREED_SIZE[i].load(Ordering::SeqCst),
+                (addr + at).is_multiple_of(16),
+                FREED_ALLOC_STAGE[i].load(Ordering::SeqCst),
+                in_unrelated_schedules(needle),
+                live_where[i]
+                    .as_deref()
+                    .unwrap_or("not found in a live block")
+            );
+        }
+    }
     for (address, size) in &LIVE {
         size.store(0, Ordering::SeqCst);
         address.store(0, Ordering::SeqCst);
@@ -211,6 +292,34 @@ fn session(provider: &Arc<dyn RTCCryptoProvider>, profile: ProtectionProfile) ->
             freed: FREED[i].load(Ordering::SeqCst),
         })
         .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// For the diagnostic: in how many of 64 unrelated keys' portable schedules (each length) the
+/// needle's bytes occur, at any offset: a needle that is not its key's own shows here.
+fn in_unrelated_schedules(needle: &Needle) -> usize {
+    let mut state = 0x0bad_5eed_u64;
+    let mut hits = 0;
+    for _ in 0..64 {
+        for len in [16usize, 24, 32] {
+            let key: Vec<u8> = (0..len)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    (state >> 56) as u8
+                })
+                .collect();
+            hits += key_material::portable_aes_needles(&key)
+                .iter()
+                .filter(|o| o.len() >= needle.len() && needle.found_in(&o.plain()))
+                .count();
+        }
+    }
+    hits
 }
 
 /// Every profile with every provider of the build, printed as a table.

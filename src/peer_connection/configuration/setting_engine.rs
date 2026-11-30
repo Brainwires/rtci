@@ -432,10 +432,19 @@ pub struct SettingEngine {
     /// The wall clock paired with the engine's clock ([`SettingEngineBuilder::with_wall_clock`]);
     /// `None`: read once when the peer connection is built.
     pub(crate) wall_clock: Option<shared::time::SystemInstant>,
+    /// W3C webrtc-pc 4.4.1.1 `[[DocumentOrigin]]` ([`SettingEngineBuilder::with_document_origin`]).
+    pub(crate) document_origin: Option<String>,
     pub(crate) timeout: Timeout,
     pub(crate) data_channel: DataChannel,
     pub(crate) turn_allocation_refresh_interval_cap: Option<Duration>,
+    pub(crate) turn_username_identifies_user: bool,
     pub(crate) turn_reallocation_delay: Duration,
+    /// See [`SettingEngineBuilder::with_stun_server_error_resends`].
+    pub(crate) stun_server_error_resends: u32,
+    /// See [`SettingEngineBuilder::with_turn_unauthenticated_allocations`].
+    pub(crate) turn_unauthenticated_allocations: bool,
+    /// See [`SettingEngineBuilder::with_gathering_before_local_description`].
+    pub(crate) gathering_before_local_description: bool,
     pub(crate) candidates: Candidates,
     pub(crate) ice: IceBehaviour,
     pub(crate) multicast_dns: MulticastDNS,
@@ -507,6 +516,8 @@ pub struct SettingEngine {
     pub(crate) answering_dtls_role: RTCDtlsRole,
     pub(crate) disable_certificate_fingerprint_verification: bool,
     pub(crate) allow_insecure_verification_algorithm: bool,
+    /// [`SettingEngineBuilder::with_deterministic_ecdsa`].
+    pub(crate) deterministic_ecdsa: bool,
     pub(crate) disable_media_engine_copy: bool,
     pub(crate) disable_media_engine_multiple_codecs: bool,
     /// [`SettingEngineBuilder::with_own_payload_types_in_answers`].
@@ -564,6 +575,8 @@ pub struct SettingEngine {
     pub(crate) non_interactive_video: bool,
     /// [`SettingEngineBuilder::with_dscp_marking`].
     pub(crate) dscp_marking: crate::peer_connection::priority::RTCDscpMarking,
+    /// [`SettingEngineBuilder::with_data_channel_congestion_coupling`].
+    pub(crate) data_channel_congestion_coupling: bool,
     /// [`SettingEngineBuilder::with_srtp_key_lifetime`].
     pub(crate) srtp_key_lifetime: Option<srtp::keying::KeyLifetime>,
     /// [`SettingEngineBuilder::with_dtls_connection_id`].
@@ -732,10 +745,15 @@ impl SettingEngine {
             behaviour_profile: BehaviourProfile::Rfc,
             crypto_provider: Default::default(),
             wall_clock: None,
+            document_origin: None,
             timeout: Default::default(),
             data_channel: Default::default(),
             turn_allocation_refresh_interval_cap: Default::default(),
+            turn_username_identifies_user: false,
             turn_reallocation_delay: Duration::ZERO,
+            stun_server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
+            turn_unauthenticated_allocations: false,
+            gathering_before_local_description: false,
             candidates: Default::default(),
             ice: Default::default(),
             multicast_dns: Default::default(),
@@ -761,6 +779,7 @@ impl SettingEngine {
             answering_dtls_role: Default::default(),
             disable_certificate_fingerprint_verification: Default::default(),
             allow_insecure_verification_algorithm: Default::default(),
+            deterministic_ecdsa: false,
             disable_media_engine_copy: Default::default(),
             disable_media_engine_multiple_codecs: Default::default(),
             srtp_protection_profiles: Default::default(),
@@ -785,6 +804,7 @@ impl SettingEngine {
             data_channel_send_before_ack: Default::default(),
             non_interactive_video: Default::default(),
             dscp_marking: Default::default(),
+            data_channel_congestion_coupling: true,
             srtp_key_lifetime: Default::default(),
             srtp_automatic_rekeying_off: Default::default(),
             srtp_rekeying_both_at_warning: Default::default(),
@@ -831,7 +851,7 @@ impl SettingEngine {
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
             audio_redundancy_depth: interceptor::RED_AUDIO_DEFAULT_REDUNDANCY,
-            audio_redundancy_on_loss: false,
+            audio_redundancy_on_loss: true,
             // Train 13's field (sctp-15), at the value the derive gave it.
             sctp_inbound_reassembly_limit: Default::default(),
             // Train 13's field (mt-9), at the value the derive gave it.
@@ -1048,6 +1068,19 @@ impl SettingEngineBuilder {
         self
     }
 
+    /// W3C webrtc-pc 4.4.1.1 `[[DocumentOrigin]]`: the origin of the document the peer
+    /// connection belongs to, for an embedder that has one (a script runtime). The constructor
+    /// then refuses, with `InvalidAccessError`, a certificate whose `[[Origin]]`
+    /// ([`RTCCertificate::origin`](crate::peer_connection::certificate::RTCCertificate::origin))
+    /// is another origin: "If certificate.[[Origin]] is not same origin with
+    /// connection.[[DocumentOrigin]], throw an InvalidAccessError". Origins are compared as
+    /// the strings given (their serializations). `None` (the default): the connection has no
+    /// origin and takes any certificate.
+    pub fn with_document_origin(mut self, origin: impl Into<String>) -> Self {
+        self.0.document_origin = Some(origin.into());
+        self
+    }
+
     /// Overrides the default SRTP protection profiles.
     ///
     /// SRTP profiles define the encryption algorithms used for media streams.
@@ -1121,6 +1154,80 @@ impl SettingEngineBuilder {
     /// one second are rounded up by the TURN client.
     pub fn with_turn_allocation_refresh_interval_cap(mut self, cap: Duration) -> Self {
         self.0.turn_allocation_refresh_interval_cap = Some(cap);
+        self
+    }
+
+    /// Says that the user names of the configuration's TURN servers reveal who the user is
+    /// (RFC 8656 section 21.1.6: "If the username reveals the identity of the user, the client
+    /// MUST use the USERHASH attribute instead of the USERNAME attribute or use (D)TLS"). The
+    /// engine then sends such a name to a `turn:` server over UDP or TCP only as USERHASH; a
+    /// server whose challenge does not offer USERHASH gets no request with the credential,
+    /// and its link fails with a gathering error. `turns:` (TLS, DTLS) is unaffected. Off by
+    /// default: whether a name identifies the user is the application's to know (WebRTC
+    /// deployments usually hand out short-lived names, RFC 8489 section 9.2's REST form).
+    pub fn with_turn_username_identifies_user(mut self, identifies: bool) -> Self {
+        self.0.turn_username_identifies_user = identifies;
+        self
+    }
+
+    /// How many times a request to a STUN or TURN server that is answered with a server error
+    /// (500 to 599) is sent again before the error counts (RFC 8489 section 6.3.4: the client
+    /// "MAY resend the request; clients that do so MUST limit the number of times they do
+    /// this. Unless a specific error code specifies a different value, the number of
+    /// retransmissions SHOULD be limited to 4"). The default is 4; `0` takes the first
+    /// server error as the answer.
+    ///
+    /// It governs the engine's server-reflexive gathering (each Binding request) and its TURN
+    /// clients (Allocate, Refresh, CreatePermission, ChannelBind, Connect: see
+    /// `rtci_turn::client::Client::set_server_error_resends`; a 508 (Insufficient Capacity)
+    /// is never resent, RFC 8656 section 7.4). A resend is a new transaction under a new
+    /// transaction id and waits after the error as long as the retransmission of the same
+    /// number would: RTO, 2 RTO, 4 RTO, 8 RTO (7.5 s in all at the default 500 ms). The
+    /// application sees the error (an `icecandidateerror` with the server's code, the
+    /// TURN link moving to its next server address) only once the resends are used up.
+    /// Connectivity checks are not resent this way: an error response to one fails its pair
+    /// (RFC 8445 section 7.2.5.2.4).
+    pub fn with_stun_server_error_resends(mut self, resends: u32) -> Self {
+        self.0.stun_server_error_resends = resends;
+        self
+    }
+
+    /// Whether the engine's TURN clients take an allocation from a success response that
+    /// carries no integrity attribute (off by default). The engine always has a credential for
+    /// a TURN server (`RTCIceServer::username`, `credential`), and its first Allocate goes
+    /// without it (RFC 8489 section 9.2.3.1), so a server that asks for no credential
+    /// (RFC 8656 section 7.2 step 1, the access-network servers of RFC 8155 section 9) answers
+    /// it with an unsigned success.
+    ///
+    /// Off, that success is discarded as one that fails its integrity check (RFC 8489 section
+    /// 9.2.5): over UDP the Allocate is retransmitted and, answered by nothing else, fails
+    /// after its last retransmission; over TCP or TLS it fails at once. The server gives no
+    /// relayed candidate. RFC 8656 section 21.1.5 relies on the integrity of responses to stop
+    /// an attacker handing the client "a faked relayed address". On, the allocation is taken
+    /// and its requests go without the credential until the server asks for it with a 401
+    /// (`rtci_turn::client::Client::set_unauthenticated_allocations`).
+    pub fn with_turn_unauthenticated_allocations(mut self, accept: bool) -> Self {
+        self.0.turn_unauthenticated_allocations = accept;
+        self
+    }
+
+    /// Whether the engine sends its STUN requests to the configuration's STUN servers before
+    /// the first local description, as soon as the application adds a host candidate. Off by
+    /// default.
+    ///
+    /// RFC 9429 section 4.1.1: pre-gathering "MUST only occur upon application request, and
+    /// therefore the default candidate pool size MUST be zero"; section 3.5.4 has gathering
+    /// begin with `set_local_description`. The engine keeps no candidate pool, so by default it
+    /// pre-gathers nothing, whatever `iceCandidatePoolSize`: a host candidate added before the
+    /// first local description gets its server-reflexive probes from `set_local_description`
+    /// on, and its TURN allocations too. On (an explicit request of the application), the
+    /// STUN probes start when the host candidate is added, as rtci 0.4 did (TURN still waits);
+    /// the candidates found are held until a description all the same (W3C webrtc-pc 5.6,
+    /// `[[EarlyCandidates]]`). libwebrtc starts gathering in `set_local_description` too
+    /// (`pc/sdp_offer_answer.cc` `SdpOfferAnswerHandler::DoSetLocalDescription`, which calls
+    /// `MaybeStartGathering`), unless a pool was asked for.
+    pub fn with_gathering_before_local_description(mut self, on: bool) -> Self {
+        self.0.gathering_before_local_description = on;
         self
     }
 
@@ -1597,6 +1704,33 @@ impl SettingEngineBuilder {
     /// * `is_allowed` - `true` to allow insecure algorithms, `false` to disallow
     pub fn with_allow_insecure_verification_algorithm(mut self, is_allowed: bool) -> Self {
         self.0.allow_insecure_verification_algorithm = is_allowed;
+        self
+    }
+
+    /// Signs the DTLS handshake (CertificateVerify, and ServerKeyExchange in DTLS 1.2) with an
+    /// ECDSA certificate key by RFC 6979 "deterministic ECDSA": the nonce is derived from the
+    /// private key and the message, with no randomness. RFC 8446 appendix C.3: "It is
+    /// RECOMMENDED that implementations implement "deterministic ECDSA" as specified in
+    /// [RFC6979]."
+    ///
+    /// Off by default, and in the `Rfc`, `Chrome` and `Performance` profiles; on in
+    /// `StrictRfc`. Off, the crypto provider signs with its hedged nonce (ring and AWS-LC mix
+    /// the private key and the digest with fresh randomness), as BoringSSL does in Chrome
+    /// (`crypto/fipsmodule/ecdsa/ecdsa.cc.inc`), and as RFC 9846 (Standards Track, July 2026,
+    /// which obsoletes RFC 8446) warns about the RFC form in its appendix C.3: "Note that
+    /// purely deterministic Elliptic Curve Cryptography (ECC) signatures such as deterministic
+    /// ECDSA and EdDSA may be vulnerable to certain side-channel and fault injection attacks
+    /// in easily accessible Internet of Things (IoT) devices."
+    ///
+    /// The RFC 6979 signer is built only with the `ecdsa-rfc6979` cargo feature of `rtci`
+    /// (RustCrypto's `p256` / `p384`). With the setting on and the feature off, building the
+    /// peer connection fails with an error that names the feature, rather than signing
+    /// another way. It applies to P-256 and P-384 certificate keys that export their PKCS#8
+    /// form (every key the engine generates or imports); an Ed25519 key signs
+    /// deterministically anyway and an RSA key is left as it is; a non-exportable ECDSA key
+    /// (one held in a hardware module) is refused with an error.
+    pub fn with_deterministic_ecdsa(mut self, deterministic: bool) -> Self {
+        self.0.deterministic_ecdsa = deterministic;
         self
     }
 
@@ -2326,7 +2460,10 @@ impl SettingEngineBuilder {
     /// it. RFC 8842 section 6 asks the same over ICE ("at least one of the endpoints MUST
     /// allocate a completely new set of ICE candidates"). With `true` such a description
     /// establishes a new association on the ICE session it has (RFC 8842 section 3.1 alone),
-    /// for a peer that replaces its DTLS identity on the same ICE session.
+    /// for a peer that replaces its DTLS identity on the same ICE session. The previous
+    /// association is kept while the new one forms (RFC 8842 section 5.5): on the 5-tuple both
+    /// use, a record in the clear begins the new handshake and a protected record is read by
+    /// the association whose keys authenticate it.
     ///
     /// # Examples
     ///
@@ -2360,7 +2497,11 @@ impl SettingEngineBuilder {
     /// had, with `ErrICECandidateAddressOfPreviousDtlsAssociation`: the application gathers on
     /// new ports. The engine-run TURN clients delete their allocations and allocate again.
     /// The addresses stay refused until the next ICE restart that is not for a new
-    /// association.
+    /// association. While the new association's handshake runs, the previous one is kept for
+    /// what still arrives on those addresses (RFC 8842 section 5.5: "each endpoint needs to be
+    /// prepared to receive data on both the new and old DTLS associations as long as both are
+    /// alive"), and closed once the new one is established, at the latest 30 seconds after
+    /// it was replaced.
     ///
     /// The answerer allocates whether or not the offerer did: with trickle ICE it cannot know
     /// when it answers.
@@ -2368,8 +2509,10 @@ impl SettingEngineBuilder {
     /// `true` keeps the candidates (unless
     /// `with_discard_local_candidates_during_ice_restart` is set) and accepts the previous
     /// addresses, for an application with one fixed socket whose peer allocates the new
-    /// 3-tuple; packets of the previous association that arrive late then reach the new one,
-    /// which drops them as records it cannot decrypt.
+    /// 3-tuple. The previous association is kept all the same while the new one forms: on its
+    /// own 5-tuple, a record in the clear begins the new handshake and a protected record is
+    /// read by the association whose keys authenticate it (on an ICE-TCP connection, the order
+    /// decides: RFC 8842 section 5.1).
     ///
     /// A new association without an ICE restart
     /// ([`with_dtls_new_association_without_ice_restart`](Self::with_dtls_new_association_without_ice_restart))
@@ -3462,6 +3605,35 @@ impl SettingEngineBuilder {
         self
     }
 
+    /// Whether the data channels share the media's congestion control estimate (the default)
+    /// or send under their SCTP association's congestion control alone.
+    ///
+    /// RFC 8836 section 2, requirement 6a: the algorithm "should also share information and
+    /// adaptation with other non-RTP flows between the same endpoints, such as a WebRTC data
+    /// channel"; RFC 8835 section 4.1: streams "congestion controlled under the same congestion
+    /// control regime" each get about twice the capacity of the priority level below, the
+    /// first example strategy being to "configure each codec and each data channel with a
+    /// target send rate that is appropriate to its share of the available bandwidth". With it,
+    /// while the connection sends media and its data channels share its one transport:
+    ///
+    /// - the data channels' send rate, measured over the last second, takes part in the
+    ///   division of the congestion controller's target among the encodings (with the weight
+    ///   of the highest-priority open channel, capped at a quarter above what they sent): the
+    ///   media's targets are lowered by what the data channels send, up to their share
+    ///   (`RTCRtpSender::target_bitrates`);
+    /// - the SCTP association sends new DATA at no more than the channels' share of the target
+    ///   (their share as if they asked for all they may have;
+    ///   `sctp::Association::set_max_send_rate`): its own congestion control runs as ever,
+    ///   under that bound.
+    ///
+    /// Data channels with no media sent, or before the first estimate, are left to the
+    /// association alone. `false`: the association and the media congestion control act as two
+    /// independent senders on the path (libwebrtc's form, the `Chrome` profile).
+    pub fn with_data_channel_congestion_coupling(mut self, coupled: bool) -> Self {
+        self.0.data_channel_congestion_coupling = coupled;
+        self
+    }
+
     /// Sets how many packets a DTLS-SRTP master key may protect. `None`, the default, is the
     /// profile's: 2^31 for the RFC 5764 profiles (section 4.1.2), 2^48 SRTP and 2^31 SRTCP
     /// packets for the AEAD ones (RFC 7714). When a key has a sixteenth of its lifetime left
@@ -3979,9 +4151,9 @@ impl SettingEngineBuilder {
     /// reports is 0.5% or more (smoothed), back to the codec under half of it (RFC 8854
     /// section 5: FEC "should only be activated if network conditions warrant it"; section 7:
     /// "Use of these formats when sending ... is RECOMMENDED";
-    /// `RedAudioBuilder::with_redundancy_on_loss`). Off by default: RED about doubles the audio
-    /// rate, and RFC 8854 section 8 warns that under congestion loss the redundant data "may
-    /// actually make the situation worse".
+    /// `RedAudioBuilder::with_redundancy_on_loss`), within RFC 8854 section 8's limits: not on
+    /// congestion loss and only with room for it in the target. On by default and in the
+    /// `StrictRfc` profile, off in `Chrome` (measured: audit row RFC8854-7-3).
     pub fn with_audio_redundancy_on_loss(mut self, on_loss: bool) -> Self {
         self.0.audio_redundancy_on_loss = on_loss;
         self

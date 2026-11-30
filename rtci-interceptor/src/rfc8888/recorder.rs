@@ -345,6 +345,63 @@ mod tests {
         assert_eq!(vec![2], report.destination_ssrcs_for_test());
     }
 
+    /// RFC 8888 section 3.1: metric blocks cover begin_seq to begin_seq + num_reports "using
+    /// arithmetic modulo 65536". A window across the wrap of the sequence number, split into
+    /// reports of ten, starts the second report at 4 (65530 + 10, modulo 65536); on the wire and
+    /// read back by the sender every packet is where it was, the two lost ones lost.
+    /// libwebrtc `CanGenerateRtcpPacketFromTwoSsrcWithMissingPacketsAndWrap`.
+    #[test]
+    fn a_window_across_the_sequence_wrap_splits_and_reads_back_in_place() {
+        use shared::marshal::{Marshal, Unmarshal};
+
+        let now = Instant::now();
+        let mut recorder = CcFeedbackRecorder::new();
+        let lost = [65533u16, 2];
+        let window: Vec<u16> = (65530u16..=65535).chain(0..=9).collect();
+        for &sequence_number in &window {
+            if !lost.contains(&sequence_number) {
+                recorder.add_packet(now, 1, sequence_number, Ecn::Ect0);
+            }
+        }
+
+        // 12 report overhead + 8 block overhead leaves 20 bytes, i.e. 10 metric blocks.
+        let reports = recorder.build_reports(now, 9, 0x1234_5678, 40);
+        assert_eq!(
+            vec![(65530u16, 10usize), (4, 6)],
+            reports
+                .iter()
+                .map(|report| (
+                    report.report_blocks[0].begin_sequence,
+                    report.report_blocks[0].metric_blocks.len()
+                ))
+                .collect::<Vec<_>>()
+        );
+
+        let mut described = vec![];
+        for report in &reports {
+            let mut raw = report.marshal().unwrap();
+            let parsed = CcFeedbackReport::unmarshal(&mut raw).unwrap();
+            assert_eq!(report, &parsed);
+            let (_, per_stream) = crate::rtpfb::convert::convert_ccfb(&parsed);
+            described.extend(
+                per_stream[&1]
+                    .iter()
+                    .map(|ack| (ack.sequence_number, ack.arrived, ack.ecn)),
+            );
+        }
+        let expected: Vec<(u16, bool, Ecn)> = window
+            .iter()
+            .map(|&sequence_number| {
+                if lost.contains(&sequence_number) {
+                    (sequence_number, false, Ecn::NotEct)
+                } else {
+                    (sequence_number, true, Ecn::Ect0)
+                }
+            })
+            .collect();
+        assert_eq!(expected, described);
+    }
+
     /// A report describing packets already reported would tell the sender they arrived twice.
     #[test]
     fn a_second_report_describes_only_what_arrived_since() {

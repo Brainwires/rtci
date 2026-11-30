@@ -83,13 +83,18 @@ impl TryAlternate {
     }
 
     /// The alternate server of the address family of `original`, the server the request was
-    /// sent to; the first alternate of any family when there is none.
+    /// sent to; the first alternate of any family when there is none. Only an alternate that
+    /// [`is_usable_alternate`] is taken: `None` when the response names no other.
     #[must_use]
     pub fn server_for(&self, original: IpAddr) -> Option<SocketAddr> {
-        self.servers
+        let mut usable = self
+            .servers
             .iter()
+            .filter(|s| is_usable_alternate(**s, original));
+        let first = usable.clone().next();
+        usable
             .find(|s| s.is_ipv4() == original.is_ipv4())
-            .or(self.servers.first())
+            .or(first)
             .copied()
     }
 
@@ -105,6 +110,29 @@ impl TryAlternate {
             })
             .collect()
     }
+}
+
+/// Whether `server`, read from an ALTERNATE-SERVER, can name "a different STUN server that the
+/// STUN client should try" (RFC 8489 section 14.15) for a client that reached the redirecting
+/// server at `original`.
+///
+/// Not when it is no destination at all: port 0, the unspecified address (or any of
+/// 0.0.0.0/8, "this network"), a multicast address, the IPv4 broadcast address, or an
+/// IPv4-mapped IPv6 address (an IPv4 address in the attribute's IPv6 family, which RFC 8489
+/// section 14.1 does not provide for). Not a loopback address either, unless `original` is
+/// one too: a server elsewhere cannot run on this host, and following it would send the
+/// client's requests, with its credential, to whatever listens locally.
+#[must_use]
+pub fn is_usable_alternate(server: SocketAddr, original: IpAddr) -> bool {
+    if server.port() == 0 {
+        return false;
+    }
+    let ip = server.ip();
+    let no_destination = match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 0 || v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast() || v6.to_ipv4_mapped().is_some(),
+    };
+    !no_destination && (!ip.is_loopback() || original.is_loopback())
 }
 
 /// Remembers which servers a request went to, so that a redirection back to one of them

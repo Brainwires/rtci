@@ -93,16 +93,19 @@ pub const PAUSE_HALVING: Duration = Duration::from_secs(10);
 /// - **No clock.** Every instant is a parameter, which is what makes a bitrate trajectory
 ///   reproducible.
 pub struct Gcc {
-    slope: SlopeEstimator,
-    detector: OveruseDetector,
+    /// The delay-based detection of each codepoint the sent flows carry, by DSCP (RFC 8836
+    /// section 2, requirement 9; [`Gcc::on_flow_codepoints`]): one for all of them while they
+    /// share one, which is every flow of a connection whose encodings and channels keep the
+    /// default priority (`low`: DSCP 0).
+    paths: std::collections::BTreeMap<u8, DelayPath>,
+    /// The DSCP of each sent stream, by SSRC; a stream not named is DSCP 0.
+    codepoints: std::collections::HashMap<u32, u8>,
     rate: RateCalculator,
     delay_control: RateController,
     loss_control: LossController,
     min: f64,
     max: f64,
     target: f64,
-    /// Delay-gradient readings so far, capped at [`MAX_SCALED_DELTAS`].
-    deltas: u32,
     /// One report's arrival on the receiver's clock and the local instant it is placed at, so
     /// later arrivals can be placed on this endpoint's timeline for the received-rate window.
     arrival_anchor: Option<(Duration, Instant)>,
@@ -140,6 +143,41 @@ pub struct Gcc {
     usage: Usage,
 }
 
+/// The delay half's grouping, filter and detector over the packets of one DSCP (RFC 8836
+/// section 2, requirement 9): flows marked differently may wait in different queues of a
+/// bottleneck that honours the marking, and the arrival times of one queue say nothing of the
+/// growth of another's. Each codepoint's packets are grouped and filtered on their own, and
+/// the path reads over-used when any of its queues grows ([`combine_usage`]). Where the
+/// bottleneck does not honour the marking, every codepoint sees the one queue and reads the
+/// same.
+struct DelayPath {
+    slope: SlopeEstimator,
+    detector: OveruseDetector,
+    /// Delay-gradient readings so far, capped at [`MAX_SCALED_DELTAS`].
+    deltas: u32,
+}
+
+impl DelayPath {
+    fn new(time_base: ThresholdTimeBase) -> Self {
+        Self {
+            slope: SlopeEstimator::new(),
+            detector: OveruseDetector::new().with_threshold_time_base(time_base),
+            deltas: 0,
+        }
+    }
+}
+
+/// The reading of a path whose codepoints read `usages`: over-used when any queue grows (more
+/// is sent than one of them carries), else under-used when any drains (hold: room is being
+/// given back somewhere), else normal. With one codepoint, its reading.
+fn combine_usage(usages: impl Iterator<Item = Usage>) -> Usage {
+    usages.fold(Usage::Normal, |combined, usage| match (combined, usage) {
+        (Usage::Over, _) | (_, Usage::Over) => Usage::Over,
+        (Usage::Under, _) | (_, Usage::Under) => Usage::Under,
+        _ => Usage::Normal,
+    })
+}
+
 impl Default for Gcc {
     fn default() -> Self {
         Self::new(
@@ -175,15 +213,17 @@ impl Gcc {
     pub fn new(initial: f64, min: f64, max: f64) -> Self {
         let initial = initial.clamp(min, max);
         Self {
-            slope: SlopeEstimator::new(),
-            detector: OveruseDetector::new(),
+            paths: std::collections::BTreeMap::from([(
+                0,
+                DelayPath::new(ThresholdTimeBase::default()),
+            )]),
+            codepoints: std::collections::HashMap::new(),
             rate: RateCalculator::default(),
             delay_control: RateController::new(initial, min, max),
             loss_control: LossController::new(initial, min, max),
             min,
             max,
             target: initial,
-            deltas: 0,
             arrival_anchor: None,
             newest_arrival: None,
             configured: (min, max),
@@ -263,7 +303,9 @@ impl Gcc {
     /// [`ThresholdTimeBase::ArrivalCapped`] or [`ThresholdTimeBase::Departure`].
     pub fn with_threshold_time_base(mut self, time_base: ThresholdTimeBase) -> Self {
         self.threshold_time_base = time_base;
-        self.detector = self.detector.with_threshold_time_base(time_base);
+        for path in self.paths.values_mut() {
+            path.detector = path.detector.with_threshold_time_base(time_base);
+        }
         self
     }
 
@@ -361,8 +403,7 @@ impl BandwidthEstimator for Gcc {
             self.delay_control.set_measured_rate(None);
         }
 
-        // Delay: group, filter, detect, control.
-        let mut usage = self.detector.usage();
+        // Delay: group, filter, detect (each codepoint on its own), control.
         for report in reports {
             // The received rate is what arrived per unit of the *receiver's* time
             // (draft-ietf-rmcat-gcc-02 5.5). Counting acknowledged bytes at the instant their
@@ -376,15 +417,22 @@ impl BandwidthEstimator for Gcc {
                 self.rate.add(at, report.size);
                 self.newest_arrival = Some(self.newest_arrival.map_or(at, |newest| newest.max(at)));
             }
-            if let Some(trend) = self.slope.accumulate(report) {
-                self.deltas = (self.deltas + 1).min(MAX_SCALED_DELTAS);
-                usage = self.detector.update_with_arrival(
+            let codepoint = self.codepoints.get(&report.ssrc).copied().unwrap_or(0);
+            let time_base = self.threshold_time_base;
+            let path = self
+                .paths
+                .entry(codepoint)
+                .or_insert_with(|| DelayPath::new(time_base));
+            if let Some(trend) = path.slope.accumulate(report) {
+                path.deltas = (path.deltas + 1).min(MAX_SCALED_DELTAS);
+                path.detector.update_with_arrival(
                     trend.at,
                     trend.arrival,
-                    trend.estimate_ms * f64::from(self.deltas),
+                    trend.estimate_ms * f64::from(path.deltas),
                 );
             }
         }
+        let mut usage = combine_usage(self.paths.values().map(|path| path.detector.usage()));
 
         let received = self
             .newest_arrival
@@ -448,6 +496,20 @@ impl BandwidthEstimator for Gcc {
         if self.feedback_interval.is_some() && self.feedback_deadline.is_none() {
             self.feedback_deadline = Some(now + self.effective_feedback_timeout());
         }
+    }
+
+    /// RFC 8836 section 2, requirement 9: each codepoint's packets get a delay detection of
+    /// their own ([`DelayPath`]). A codepoint no stream carries any longer is dropped; one
+    /// that appears starts fresh.
+    fn on_flow_codepoints(&mut self, codepoints: &[(u32, u8)]) {
+        self.codepoints = codepoints
+            .iter()
+            .copied()
+            .filter(|(_, dscp)| *dscp != 0)
+            .collect();
+        let used: std::collections::BTreeSet<u8> = self.codepoints.values().copied().collect();
+        self.paths
+            .retain(|codepoint, _| *codepoint == 0 || used.contains(codepoint));
     }
 
     fn on_round_trip_time(&mut self, _now: Instant, round_trip_time: Duration) {
@@ -529,10 +591,11 @@ impl BandwidthEstimator for Gcc {
     fn on_path_change(&mut self, _now: Instant) {
         // Delay measurements across two paths mean nothing, and neither does where the old
         // path converged.
-        self.slope = SlopeEstimator::new();
-        self.detector = OveruseDetector::new().with_threshold_time_base(self.threshold_time_base);
+        let time_base = self.threshold_time_base;
+        for path in self.paths.values_mut() {
+            *path = DelayPath::new(time_base);
+        }
         self.rate = RateCalculator::default();
-        self.deltas = 0;
         self.arrival_anchor = None;
         self.newest_arrival = None;
         self.queue_limit = QueueLimitDetector::new();
@@ -675,6 +738,78 @@ mod tests {
             gcc.usage(),
             "a queue that no longer grows does not"
         );
+    }
+
+    /// RFC 8836 section 2, requirement 9: "The algorithm SHOULD attempt to leverage DSCP
+    /// markings when they're available." Video marked AF41 (SSRC 1) waits in a queue that grows
+    /// (sent 10 ms apart, arriving 20 ms apart); audio marked EF (SSRC 2) is sent 5 ms after
+    /// each video packet and goes through a queue that stays at 500 ms. Told the codepoints,
+    /// the estimator reads the path exactly as it reads the video alone, after every batch
+    /// (the audio's arrivals, interleaved, do not enter the video's delay signal), and that
+    /// reading is over-use. The precondition: the audio arrives after the video packet before
+    /// it for the first batches, so a signal that mixed the two would take its arrivals in.
+    #[test]
+    fn each_codepoints_queue_is_read_on_its_own() {
+        let epoch = Instant::now();
+        let packet = |ssrc: u32, id: u64, departure_ms: u64, arrival_ms: u64| PacketReport {
+            ssrc,
+            id,
+            rtp_sequence_number: id as u16,
+            is_twcc: true,
+            twcc_sequence_number: id as u16,
+            size: 1200,
+            arrived: true,
+            departure: epoch + Duration::from_millis(departure_ms),
+            arrival: Some(Duration::from_millis(arrival_ms)),
+            ecn: Ecn::default(),
+        };
+        let mut alone = Gcc::new(1_000_000.0, 100_000.0, 10_000_000.0);
+        let mut marked = Gcc::new(1_000_000.0, 100_000.0, 10_000_000.0);
+        marked.on_flow_codepoints(&[(1, 34), (2, 46)]);
+        let (mut id, mut over, mut audio_after_video) = (0u64, false, 0);
+        for batch in 0..20u64 {
+            let mut video = Vec::new();
+            let mut both = Vec::new();
+            for n in 0..10u64 {
+                let k = batch * 10 + n;
+                let video_arrival = 50 + 20 * k;
+                id += 1;
+                let v = packet(1, id, 10 * k, video_arrival);
+                video.push(v.clone());
+                both.push(v);
+                id += 1;
+                let audio_arrival = 10 * k + 5 + 500;
+                audio_after_video += usize::from(audio_arrival > video_arrival);
+                both.push(packet(2, id, 10 * k + 5, audio_arrival));
+            }
+            let now = epoch + Duration::from_millis(100 * (batch + 1));
+            alone.on_reports(now, &video);
+            marked.on_reports(now, &both);
+            assert_eq!(alone.usage(), marked.usage(), "after batch {batch}");
+            over |= marked.usage() == Usage::Over;
+        }
+        assert!(over, "the video's growing queue reads as over-use");
+        assert!(
+            audio_after_video >= 20,
+            "the precondition: interleaved arrivals ({audio_after_video})"
+        );
+    }
+
+    /// Without codepoints (every flow DSCP 0, the default priority) the estimator keeps one
+    /// delay signal, as before requirement 9 was read; and codepoints a flow no longer carries
+    /// are forgotten.
+    #[test]
+    fn flows_of_one_codepoint_share_one_delay_signal() {
+        let mut gcc = Gcc::default();
+        assert_eq!(gcc.paths.len(), 1);
+        gcc.on_flow_codepoints(&[(1, 34), (2, 46), (3, 0)]);
+        assert_eq!(
+            gcc.codepoints,
+            std::collections::HashMap::from([(1, 34), (2, 46)])
+        );
+        gcc.on_flow_codepoints(&[(1, 0), (2, 0)]);
+        assert!(gcc.codepoints.is_empty());
+        assert_eq!(gcc.paths.keys().copied().collect::<Vec<_>>(), vec![0]);
     }
 
     /// Empty feedback says nothing and must not move anything.

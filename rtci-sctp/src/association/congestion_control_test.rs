@@ -517,6 +517,43 @@ fn max_burst_limits_what_is_released_at_once() {
     }
 }
 
+/// A bound from outside on the send rate (`set_max_send_rate`, for a controller that shares one
+/// estimate among the flows of a path: RFC 8836 section 2, requirement 6a): with cwnd and the
+/// peer's window wide open, new DATA leaves at the rate (50 chunks a second here: one per 20 ms
+/// step, give or take the first burst), not all at once; the bound lifted, the rest leaves.
+#[test]
+fn a_bound_on_the_send_rate_paces_new_data() {
+    let now = Instant::now();
+    let mut a = sender(config().with_max_burst(None), 200, now);
+    a.cwnd = 1000 * CHUNK as u32;
+    let rate = (WIRE * 8 * 50) as f64;
+    a.set_max_send_rate(Some(rate));
+    assert_eq!(Some(rate), a.max_send_rate());
+    let mut sent: usize = send(&mut a, now).iter().map(Vec::len).sum();
+    assert!((1..=2).contains(&sent), "the first burst: {sent}");
+    for step in 1..=50u64 {
+        sent += send(&mut a, now + Duration::from_millis(20 * step))
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>();
+    }
+    assert!(
+        (45..=56).contains(&sent),
+        "about 50 chunks in one second at 50 a second: {sent}"
+    );
+    a.set_max_send_rate(None);
+    assert_eq!(None, a.max_send_rate());
+    let rest: usize = send(&mut a, now + Duration::from_millis(1020))
+        .iter()
+        .map(Vec::len)
+        .sum();
+    assert_eq!(
+        200 - sent,
+        rest,
+        "the rest at once once the bound is lifted"
+    );
+}
+
 /// RFC 9260 7.2.5: when the path changes, congestion control and the RTO start again from
 /// their initial values, and the timer of what is outstanding runs on the initial RTO.
 #[test]
@@ -623,6 +660,32 @@ fn a_sack_announces_the_window_when_the_application_drains_it() {
         link.bytes_sent[0] - before >= 1000,
         "the sender sent no new DATA in the 100 ms after the window reopened"
     );
+}
+
+/// RFC 9260 6.2: "The receiver MUST avoid sending a large number of window updates -- in
+/// particular, large bursts of them." A window update goes only when the window as the
+/// sender last saw it has fallen below min(half the buffer, one PMDCS): an application that
+/// reads message by message from a buffer whose window stays wide open makes no SACK of its
+/// own with any read.
+#[test]
+fn reads_that_leave_the_window_open_send_no_window_update() {
+    let mut link = link_with_receive_buffer(1 << 20, 313);
+    let now = link.now;
+    {
+        let mut s = link.client.conn().open_stream(1, PPI).unwrap();
+        for i in 0..10u8 {
+            s.write_sctp(now, &Bytes::from(vec![i; 1000]), PPI).unwrap();
+        }
+    }
+    link.run_for(Duration::from_millis(400));
+    let (mut read, mut sacks) = (0, 0);
+    while let Ok(Some(_)) = link.server.conn().stream(1).unwrap().read_sctp() {
+        read += 1;
+        let at = link.now;
+        sacks += chunks_of_type(&sent_datagrams(link.server.conn(), at), CT_SACK.0).len();
+    }
+    assert_eq!(10, read, "every message arrived");
+    assert_eq!(0, sacks, "no window update for a window that stayed open");
 }
 
 /// RFC 9260 6.2: a DATA chunk dropped for lack of receive window is answered with a SACK at

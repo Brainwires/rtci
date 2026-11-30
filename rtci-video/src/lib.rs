@@ -68,7 +68,7 @@ pub mod timing;
 mod test_util;
 
 pub use frame::{Codec, EncodedFrame};
-pub use receive::{DecodeOutcome, DecodeRequest, ReceiveConfig, ReceivePipeline};
+pub use receive::{DecodeOutcome, DecodeRequest, DecodedPicture, ReceiveConfig, ReceivePipeline};
 pub use send::{SendConfig, SendPipeline};
 
 /// The RTP clock rate of every video payload format WebRTC uses.

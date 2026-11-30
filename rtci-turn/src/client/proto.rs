@@ -39,6 +39,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedBytesMut, ()> for Client {
         for exhausted in self.tr_map.handle_timeout(now) {
             self.handle_transaction_failure(now, exhausted, Failure::Timeout);
         }
+        self.send_due_resends(now);
 
         #[allow(clippy::map_clone)]
         let relayed_addrs: Vec<SocketAddr> = self.relays.keys().map(|key| *key).collect();
@@ -54,7 +55,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedBytesMut, ()> for Client {
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
-        let mut eto = None;
+        let mut eto = self.resends_poll_timeout();
         if let Some(to) = self.tr_map.poll_timeout()
             && (eto.is_none() || to < *eto.as_ref().unwrap())
         {
@@ -80,6 +81,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedBytesMut, ()> for Client {
 
     fn close(&mut self) -> Result<(), Self::Error> {
         self.tr_map.delete_all();
+        self.resends.clear();
         Ok(())
     }
 }

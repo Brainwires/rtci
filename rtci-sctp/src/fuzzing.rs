@@ -346,21 +346,6 @@ pub fn param_param_unknown_unmarshal(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sample_data_packet_roundtrips() {
-        // sample_data_packet builds a valid, check-summed packet; packet_marshal
-        // unmarshals then re-marshals it, so the bytes must round-trip exactly.
-        let pkt = sample_data_packet(1200, 2);
-        assert_eq!(packet_marshal(&pkt).unwrap(), pkt);
-        // exercise the perf-harness entry point as well.
-        assert!(bench_packet_marshal(&pkt, 3).is_ok());
-    }
-}
-
 /// Rewrites the CRC-32C field (bytes 8..12) of a raw SCTP packet so it verifies. Without this a
 /// fuzzer almost never gets past the checksum to the chunk parsers.
 pub fn fix_checksum(data: &[u8]) -> Vec<u8> {
@@ -588,4 +573,19 @@ pub fn bench_recovery_flushes(
     now: std::time::Instant,
 ) {
     crate::association::recovery_bench::recovery_flushes(association, count, fast, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sample_data_packet_roundtrips() {
+        // sample_data_packet builds a valid, check-summed packet; packet_marshal
+        // unmarshals then re-marshals it, so the bytes must round-trip exactly.
+        let pkt = sample_data_packet(1200, 2);
+        assert_eq!(packet_marshal(&pkt).unwrap(), pkt);
+        // exercise the perf-harness entry point as well.
+        assert!(bench_packet_marshal(&pkt, 3).is_ok());
+    }
 }

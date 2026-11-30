@@ -18,8 +18,13 @@
 
 #![allow(dead_code)]
 
-/// The longest needle: a DTLS 1.2 master secret is 48 bytes, an HMAC-SHA-256 key up to 64.
-pub const MAX_NEEDLE: usize = 64;
+#[path = "../../../rtci-srtp/tests/portable_aes/mod.rs"]
+mod portable_aes;
+
+/// The longest needle: two consecutive round keys of RustCrypto's fixsliced AES schedule, 128
+/// bytes (`rtci-srtp/tests/portable_aes`); a DTLS 1.2 master secret is 48, an HMAC-SHA-256 key
+/// up to 64.
+pub const MAX_NEEDLE: usize = 128;
 
 /// One byte string to look for, kept inverted.
 #[derive(Clone, Copy)]
@@ -450,12 +455,18 @@ const INVERSE_ROUND_KEYS: [&str; 15] = [
     "inverse round key 14",
 ];
 
-/// Every form of an AES key: the key, each round key not inside the key, the round keys of
-/// the equivalent inverse cipher (rounds 1 to Nr - 1), and with `gcm` the GHASH key `H` in
-/// the forms of `rtci-srtp/tests/key_material` (`H`, two host-order words, the table entry
-/// `H*x` in both word orders).
+/// Every form of an AES key: the key, its portable-code schedules on an x86-64 CPU without
+/// AES-NI (`rtci-srtp/tests/portable_aes`, the model the SRTP measurement uses and checks
+/// against live cipher objects), each round key not inside the key, the round keys of the
+/// equivalent inverse cipher (rounds 1 to Nr - 1), and with `gcm` the GHASH key `H` in the
+/// forms of `rtci-srtp/tests/key_material` (`H`, two host-order words, the table entry `H*x`
+/// in both word orders).
 pub fn aes_forms(out: &mut Vec<Needle>, name: &str, key: &[u8], gcm: bool) {
     out.push(Needle::plain(name, "the key", key));
+    portable_aes::portable_forms(
+        &mut |form, bytes| out.push(Needle::plain(name, form, bytes)),
+        key,
+    );
     let schedule = Schedule::expand(key);
     let nk = key.len() / 4;
     for (i, form) in ROUND_KEYS.iter().enumerate().take(schedule.rounds + 1) {

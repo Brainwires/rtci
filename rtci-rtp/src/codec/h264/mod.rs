@@ -747,8 +747,9 @@ struct BufferedNalUnit {
 /// NAL unit whose DON is 0 is at DON distance 65535 - 0 + 0 + 1 = 65536, the largest there
 /// is, and a stream numbered from DON 0 has its first NAL unit passed on last. Until a NAL
 /// unit has been passed on, this buffer takes PDON as the DON just before the earliest one it
-/// holds (owner decision, 2026-11-26; no erratum to RFC 6184 changes section 7.2 as of that
-/// date). [`with_literal_pdon(true)`](Self::with_literal_pdon) is the RFC's form.
+/// holds. libwebrtc has no interleaved mode to follow and no erratum to RFC 6184 touches
+/// section 7.2, so this is a choice of rtci's default (recorded 2026-11-26; measured in
+/// `docs/conformance.md`, "Standing departures from a MUST"). [`with_literal_pdon(true)`](Self::with_literal_pdon) is the RFC's form.
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub struct H264DeinterleavingBuffer {
     /// N of section 7.2.2: `sprop-interleaving-depth` plus one.
@@ -1000,6 +1001,36 @@ impl H264Packet {
             .map(H264DeinterleavingBuffer::flush)
             .unwrap_or_default();
         self.format(&units)
+    }
+
+    /// As [`depacketize`](Depacketizer::depacketize), for a packet received at `now`: the
+    /// first NAL unit given to the de-interleaving buffer starts its `sprop-init-buf-time`
+    /// ([`H264DeinterleavingBuffer::push_at`]), so that
+    /// [`is_initial_buffering`](Self::is_initial_buffering) can end by the time as RFC 6184
+    /// section 7.2.2 has it, and not only by the depth or the DON spread.
+    ///
+    /// # Errors
+    ///
+    /// As [`depacketize`](Depacketizer::depacketize).
+    pub fn depacketize_at(&mut self, now: Instant, packet: &Bytes) -> Result<Bytes> {
+        let mut units = self.nal_units(packet)?;
+        if let Some(buffer) = &mut self.deinterleaving {
+            units = units
+                .into_iter()
+                .flat_map(|unit| buffer.push_at(now, unit))
+                .collect();
+        }
+        Ok(self.format(&units))
+    }
+
+    /// Whether an interleaved stream's receiver is still in initial buffering at `now` and so
+    /// is not to start decoding (RFC 6184 section 7.2.2;
+    /// [`H264DeinterleavingBuffer::is_initial_buffering`]). False without a de-interleaving
+    /// buffer: modes 0 and 1 have no initial buffering of their own.
+    pub fn is_initial_buffering(&self, now: Instant) -> bool {
+        self.deinterleaving
+            .as_ref()
+            .is_some_and(|buffer| buffer.is_initial_buffering(now))
     }
 
     /// As [`depacketize`](Depacketizer::depacketize), given the packet's RTP sequence number:

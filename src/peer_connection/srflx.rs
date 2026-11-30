@@ -34,7 +34,9 @@ use ice::tcp_type::TcpType;
 use ice::url::{SchemeType, Url};
 use log::debug;
 use sansio::Protocol;
-use shared::stream::happy_eyeballs::{CONNECTION_ATTEMPT_DELAY, HappyEyeballs, sort_addresses};
+use shared::stream::happy_eyeballs::{
+    CONNECTION_ATTEMPT_DELAY, HappyEyeballs, sort_addresses_ranked,
+};
 use shared::stream::{Framing, StreamId, StreamLayer};
 use shared::{TaggedBytesMut, TransportProtocol};
 use std::net::{IpAddr, SocketAddr};
@@ -58,6 +60,14 @@ pub const ALPN_STUN_NAT_DISCOVERY: &[u8] = b"stun.nat-discovery";
 
 /// RFC 8445 section 14.2: the default pacing of gathering transactions.
 const TA: Duration = Duration::from_millis(50);
+
+/// How often a server-reflexive binding learned over UDP is refreshed with a Binding request
+/// to the server while ICE of its transport has not completed (RFC 8445 section 5.1.1.4: "the
+/// bindings MUST be kept alive by additional Binding requests to the server"). The interval
+/// is ICE's own keepalive default, Tr (RFC 8445 section 11: "Tr SHOULD be configurable and
+/// SHOULD have a default of 15 seconds"), well inside the two minutes a NAT keeps an idle UDP
+/// mapping at least (RFC 4787 REQ-5).
+const SRFLX_REFRESH: Duration = Duration::from_secs(15);
 
 /// The port an active TCP candidate is signalled with (RFC 6544 section 4.5).
 const ACTIVE_PORT: u16 = 9;
@@ -96,6 +106,14 @@ struct Attempt {
     /// Over TCP / TLS: this is the new connection opened after one whose transaction failed
     /// (RFC 8489 section 6.2.2: RST, then a new connection), so a second failure fails it.
     retried: bool,
+    /// How many times the Binding request was sent again after a server error (RFC 8489
+    /// section 6.3.4).
+    server_errors: u32,
+    /// When the request answered with a server error is sent again.
+    resend_at: Option<Instant>,
+    /// A keepalive of a binding already announced (RFC 8445 section 5.1.1.4), not a
+    /// gathering transaction: its answer announces nothing.
+    refresh: bool,
 }
 
 /// How an attempt's transaction ended.
@@ -106,6 +124,9 @@ enum Outcome {
     TimedOut,
     /// An error response, a response without an address, or another end.
     Failed,
+    /// A server error (500 to 599) while resends are left: the request is sent again after
+    /// this wait (RFC 8489 section 6.3.4).
+    Resend(Duration),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +163,17 @@ struct Probe {
     kept: Option<(StreamId, SocketAddr)>,
     /// The last error response a server address gave (code, reason), for `icecandidateerror`.
     error: Option<(u16, String)>,
+    /// Over UDP, once a mapped address was learned: the server address that gave it and when
+    /// the binding is next refreshed ([`SRFLX_REFRESH`]), until ICE of the transport has
+    /// completed.
+    refresh: Option<(SocketAddr, Instant)>,
+    /// What the probe was for the generation before the one it was last taken for: its
+    /// ufrag, whether it was done, and the address it had found. A rollback of the local ICE
+    /// restart brings it back (`revert_srflx_generation`).
+    before_restart: Option<(String, bool, Option<SocketAddr>)>,
+    /// The keepalive of that generation's binding ([`Probe::refresh`]), brought back with it
+    /// (RFC 8445 section 5.1.1.4: kept alive until ICE processing has completed).
+    refresh_before_restart: Option<(SocketAddr, Instant)>,
 }
 
 impl Probe {
@@ -182,6 +214,22 @@ fn rejected_by_rfc8489(url: &Url) -> bool {
 }
 
 impl EngineSrflx {
+    /// When the next gathering transaction may start (RFC 8445 section 5.1.1.2, Ta), across
+    /// the engine's Binding requests and TURN Allocates.
+    pub(crate) fn ta_gate(&self) -> Option<Instant> {
+        self.last_start.map(|last| last + TA)
+    }
+
+    /// Whether a gathering transaction may not start at `now`.
+    pub(crate) fn ta_gate_closed(&self, now: Instant) -> bool {
+        self.ta_gate().is_some_and(|gate| now < gate)
+    }
+
+    /// A gathering transaction (a TURN Allocate) started at `now`.
+    pub(crate) fn transaction_started(&mut self, now: Instant) {
+        self.last_start = Some(now);
+    }
+
     pub(crate) fn new(
         urls: &[Url],
         mode: ReflexiveGathering,
@@ -274,12 +322,16 @@ impl EngineSrflx {
                         found.push((mapped, p.url_string()));
                     }
                 } else {
+                    p.before_restart =
+                        Some((p.ufrag.clone(), p.state == ProbeState::Done, p.mapped));
+                    p.refresh_before_restart = p.refresh;
                     p.ufrag = ufrag.to_owned();
                     // One still on its way answers for the new generation; one that is done
                     // starts over, from the name (RFC 8445 section 9: the new generation's
                     // candidates are gathered anew).
                     if p.state == ProbeState::Done {
                         p.state = ProbeState::Pending;
+                        p.refresh = None;
                         p.mapped = None;
                         p.race = None;
                         p.query = None;
@@ -303,6 +355,9 @@ impl EngineSrflx {
                 ufrag: ufrag.to_owned(),
                 kept: None,
                 error: None,
+                refresh: None,
+                before_restart: None,
+                refresh_before_restart: None,
             });
         }
         found
@@ -316,6 +371,7 @@ impl EngineSrflx {
         for p in self.probes.iter_mut().filter(|p| p.base == base) {
             p.state = ProbeState::Done;
             p.attempts.clear();
+            p.refresh = None;
         }
     }
 
@@ -398,6 +454,59 @@ impl RTCPeerConnection {
     }
 
     /// The local ufrag of `transport`'s current ICE generation.
+    /// RFC 8445 section 5.1.1.2: "If an Allocate request is rejected because the server lacks
+    /// resources to fulfill it, the agent SHOULD instead send a Binding request to obtain a
+    /// server-reflexive candidate." A `turn:` server over UDP that answered 486 or 508 is
+    /// asked for the mapped address of `base` with a Binding request, as a `stun:` server
+    /// would be (the end of gathering waits for it).
+    pub(crate) fn fall_back_to_binding(
+        &mut self,
+        now: Instant,
+        transport: TransportId,
+        base: SocketAddr,
+        server: SocketAddr,
+    ) {
+        if self.streams.srflx.mode != ReflexiveGathering::Engine
+            || self.streams.srflx.application_bases.contains(&base)
+        {
+            return;
+        }
+        let host = match server.ip() {
+            IpAddr::V6(ip) => format!("[{ip}]"),
+            IpAddr::V4(ip) => ip.to_string(),
+        };
+        let Ok(url) = Url::parse_url(&format!("stun:{host}:{}", server.port())) else {
+            return;
+        };
+        let ufrag = self.ice_username_fragment_of(transport);
+        if self.streams.srflx.probes.iter().any(|p| {
+            p.transport == transport && p.base == base && same_url(&p.url, &url) && p.ufrag == ufrag
+        }) {
+            return;
+        }
+        debug!("{server}: no resources for an allocation; a Binding request from {base}");
+        self.streams.srflx.probes.push(Probe {
+            transport,
+            base,
+            kind: Base::Udp,
+            url,
+            tls: false,
+            state: ProbeState::Pending,
+            race: None,
+            attempts: vec![],
+            query: None,
+            mapped: None,
+            discovery: None,
+            ufrag,
+            kept: None,
+            error: None,
+            refresh: None,
+            before_restart: None,
+            refresh_before_restart: None,
+        });
+        self.drive_srflx(now);
+    }
+
     fn ice_username_fragment_of(&self, transport: TransportId) -> String {
         self.ice_transport_of(transport)
             .agent
@@ -544,15 +653,31 @@ impl RTCPeerConnection {
             .srflx
             .probes
             .retain(|p| ids.contains(&p.transport));
+        // RFC 9429 sections 4.1.1 and 3.5.4: nothing goes to a server before the first local
+        // description unless the application asked (`early_candidates`); the probes wait and
+        // start with the description.
+        if !self.engine_gathering_allowed() {
+            self.finish_deferred_gathering();
+            return;
+        }
         for index in 0..self.streams.srflx.probes.len() {
             let probe = &mut self.streams.srflx.probes[index];
             if probe.state != ProbeState::Pending {
                 continue;
             }
             match probe.url.host.parse::<IpAddr>() {
+                // An IPv4 address on an IPv6-only host waits for the NAT64 prefix (RFC 8305
+                // section 7.1, RFC 8445 section 5.1.1.2).
+                Ok(IpAddr::V4(_)) if self.streams.nat64.waiting() => {}
                 Ok(ip) => {
+                    // With a NAT64 prefix, the synthesized IPv6 addresses first (RFC 8305
+                    // section 7.1): from an IPv6 base the IPv4 one cannot be reached.
+                    let addresses = self
+                        .streams
+                        .nat64
+                        .addresses_for(SocketAddr::new(ip, probe.url.port));
                     probe.race = Some(HappyEyeballs::new(
-                        vec![SocketAddr::new(ip, probe.url.port)],
+                        sort_addresses_ranked(&addresses, true, |_| Default::default()),
                         CONNECTION_ATTEMPT_DELAY,
                     ));
                     probe.state = ProbeState::Racing;
@@ -646,6 +771,68 @@ impl RTCPeerConnection {
         self.start_srflx_attempt_on(now, index, server, false);
     }
 
+    /// RFC 8445 section 5.1.1.4: "Once server-reflexive and relayed candidates are allocated,
+    /// they MUST be kept alive until ICE processing has completed ... For server-reflexive
+    /// candidates learned through a Binding request, the bindings MUST be kept alive by
+    /// additional Binding requests to the server." A UDP probe's binding is refreshed every
+    /// [`SRFLX_REFRESH`] with a Binding transaction from its base to the server address that
+    /// answered, until a pair of its transport is selected (as `close_settled_srflx_connections`
+    /// judges ICE completed for a Binding connection over TCP, whose binding lives with the
+    /// connection). A refresh that fails ends the refreshes of that binding.
+    fn refresh_srflx_bindings(&mut self, now: Instant) {
+        for index in 0..self.streams.srflx.probes.len() {
+            let probe = &self.streams.srflx.probes[index];
+            let Some((server, at)) = probe.refresh else {
+                continue;
+            };
+            if at > now {
+                continue;
+            }
+            if probe.attempts.iter().any(|a| a.refresh) {
+                // The previous keepalive is still being retransmitted: the next one waits.
+                self.streams.srflx.probes[index].refresh = Some((server, now + SRFLX_REFRESH));
+                continue;
+            }
+            let (transport, base) = (probe.transport, probe.base);
+            let completed = self
+                .pipeline_context
+                .transports
+                .transport(transport)
+                .is_none()
+                || self
+                    .ice_transport_of(transport)
+                    .agent
+                    .get_selected_candidate_pair()
+                    .is_some();
+            if completed || self.is_closed() {
+                self.streams.srflx.probes[index].refresh = None;
+                continue;
+            }
+            match self.binding_client(now, base, server, TransportProtocol::UDP) {
+                Ok((client, transaction)) => {
+                    let probe = &mut self.streams.srflx.probes[index];
+                    probe.refresh = Some((server, now + SRFLX_REFRESH));
+                    probe.attempts.push(Attempt {
+                        server,
+                        client,
+                        transaction,
+                        stream: None,
+                        retried: false,
+                        server_errors: 0,
+                        resend_at: None,
+                        refresh: true,
+                    });
+                    let attempt = probe.attempts.len() - 1;
+                    self.pump_srflx_attempt(now, index, attempt);
+                }
+                Err(err) => {
+                    debug!("keepalive Binding request to {server} from {base}: {err}");
+                    self.streams.srflx.probes[index].refresh = None;
+                }
+            }
+        }
+    }
+
     /// Starts a Binding transaction to `server`: over UDP from the base; over TCP / TLS on the
     /// connection kept open from an earlier answer of that server (RFC 8489 section 6.2.2-4:
     /// several transactions may share one), or on a new connection (`retried`: one that
@@ -681,15 +868,8 @@ impl RTCPeerConnection {
         } else {
             TransportProtocol::TCP
         };
-        let software = self.setting_engine.srflx_software();
         let started = (|| -> shared::error::Result<Attempt> {
-            let mut client = ClientBuilder::new().build(now, base, server, protocol)?;
-            let request = binding_request(software.as_deref())?;
-            let transaction = request.transaction_id.0;
-            client.handle_write(TaggedMessage {
-                now,
-                message: request,
-            })?;
+            let (client, transaction) = self.binding_client(now, base, server, protocol)?;
             let stream = if kind == Base::Udp {
                 None
             } else if let Some(id) = reuse {
@@ -718,6 +898,9 @@ impl RTCPeerConnection {
                 transaction,
                 stream,
                 retried,
+                server_errors: 0,
+                resend_at: None,
+                refresh: false,
             })
         })();
         match started {
@@ -738,9 +921,69 @@ impl RTCPeerConnection {
         }
     }
 
+    /// RFC 8445 section 14.3: "During the ICE gathering phase, ICE agents SHOULD calculate the
+    /// RTO value using the following formula: RTO = MAX (500ms, Ta * (Num-Of-Cands))",
+    /// Num-Of-Cands being the server-reflexive and relay candidates: here the engine's
+    /// server-reflexive probes and TURN links, one candidate each at least.
+    pub(crate) fn gathering_rto(&self) -> Duration {
+        let candidates = self.streams.srflx.probes.len() + self.streams.turn.link_count();
+        Duration::from_millis(500).max(TA * u32::try_from(candidates).unwrap_or(u32::MAX))
+    }
+
+    /// A client for one Binding transaction from `base` to `server`, its request written:
+    /// the client and the request's transaction id.
+    fn binding_client(
+        &self,
+        now: Instant,
+        base: SocketAddr,
+        server: SocketAddr,
+        protocol: TransportProtocol,
+    ) -> shared::error::Result<(Client, [u8; 12])> {
+        let software = self.setting_engine.srflx_software();
+        let mut client = ClientBuilder::new()
+            .with_rto(self.gathering_rto())
+            .build(now, base, server, protocol)?;
+        let request = binding_request(software.as_deref())?;
+        let transaction = request.transaction_id.0;
+        client.handle_write(TaggedMessage {
+            now,
+            message: request,
+        })?;
+        Ok((client, transaction))
+    }
+
+    /// RFC 8489 section 6.3.4: sends the Binding request of an attempt that was answered
+    /// with a server error again, as a new transaction under a new transaction id, from the
+    /// same base to the same server address (over TCP / TLS on the same connection).
+    fn resend_srflx_attempt(&mut self, now: Instant, index: usize, attempt: usize) {
+        let (base, kind, server) = {
+            let p = &self.streams.srflx.probes[index];
+            (p.base, p.kind, p.attempts[attempt].server)
+        };
+        let protocol = if kind == Base::Udp {
+            TransportProtocol::UDP
+        } else {
+            TransportProtocol::TCP
+        };
+        match self.binding_client(now, base, server, protocol) {
+            Ok((client, transaction)) => {
+                let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+                a.client = client;
+                a.transaction = transaction;
+                a.resend_at = None;
+                self.pump_srflx_attempt(now, index, attempt);
+            }
+            Err(err) => {
+                debug!("Binding request to {server} from {base} not sent again: {err}");
+                self.srflx_attempt_failed(now, index, attempt);
+            }
+        }
+    }
+
     /// Sends what an attempt's client has to send and acts on its events.
     fn pump_srflx_attempt(&mut self, now: Instant, index: usize, attempt: usize) {
         let mut outcome: Option<Outcome> = None;
+        let resends = self.setting_engine.stun_server_error_resends;
         {
             let probe = &mut self.streams.srflx.probes[index];
             let a = &mut probe.attempts[attempt];
@@ -764,8 +1007,23 @@ impl RTCPeerConnection {
                                     code.code.0,
                                     String::from_utf8_lossy(&code.reason).into_owned(),
                                 ));
+                                // RFC 8489 section 6.3.4: a server error is resent, a
+                                // bounded number of times, backing off as retransmissions
+                                // do; the error is reported once they are used up.
+                                if stun::timer::is_server_error(code.code.0)
+                                    && a.server_errors < resends
+                                {
+                                    a.server_errors += 1;
+                                    Outcome::Resend(stun::timer::server_error_resend_delay(
+                                        a.client.rto(),
+                                        a.server_errors,
+                                    ))
+                                } else {
+                                    Outcome::Failed
+                                }
+                            } else {
+                                Outcome::Failed
                             }
-                            Outcome::Failed
                         }
                     },
                     StunEvent::TransactionTimeOut => {
@@ -779,11 +1037,40 @@ impl RTCPeerConnection {
                 });
             }
         }
+        if outcome.is_some() && self.streams.srflx.probes[index].attempts[attempt].refresh {
+            // A keepalive's answer: the binding lives on (the next refresh is already due at
+            // its time); a failed one ends the refreshes. Nothing is announced either way.
+            let a = self.streams.srflx.probes[index].attempts.remove(attempt);
+            match outcome {
+                Some(Outcome::Mapped(mapped)) => {
+                    let probe = &self.streams.srflx.probes[index];
+                    if probe.mapped != Some(mapped) {
+                        debug!(
+                            "{}: the binding of {} now maps to {mapped} (was {:?})",
+                            a.server, probe.base, probe.mapped
+                        );
+                    }
+                }
+                _ => {
+                    debug!("{}: keepalive Binding transaction failed", a.server);
+                    self.streams.srflx.probes[index].refresh = None;
+                }
+            }
+            return;
+        }
         match outcome {
             None => {}
             Some(Outcome::Mapped(mapped)) => self.srflx_won(now, index, attempt, mapped),
             Some(Outcome::TimedOut) => self.srflx_attempt_timed_out(now, index, attempt),
             Some(Outcome::Failed) => self.srflx_attempt_failed(now, index, attempt),
+            Some(Outcome::Resend(wait)) => {
+                let a = &mut self.streams.srflx.probes[index].attempts[attempt];
+                debug!(
+                    "{}: server error; Binding request sent again in {wait:?} (resend {})",
+                    a.server, a.server_errors
+                );
+                a.resend_at = Some(stun::timer::after(now, wait));
+            }
         }
     }
 
@@ -809,6 +1096,8 @@ impl RTCPeerConnection {
         if let Some(id) = a.stream {
             self.streams.table.close(id);
         }
+        let base = self.streams.srflx.probes[index].base.ip();
+        self.streams.history.failed(base, a.server);
         if let Some(r) = self.streams.srflx.probes[index].race.as_mut() {
             r.failed();
         }
@@ -818,12 +1107,23 @@ impl RTCPeerConnection {
     /// The first answer: the race is over, the candidate is announced.
     fn srflx_won(&mut self, now: Instant, index: usize, attempt: usize, mapped: SocketAddr) {
         let probe = &mut self.streams.srflx.probes[index];
+        if let Some(server) = probe.attempts.get(attempt).map(|a| a.server) {
+            let started = probe.race.as_ref().and_then(|r| r.started_at(server));
+            self.streams.history.succeeded(
+                probe.base.ip(),
+                server,
+                started.map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+            );
+        }
         if let Some(r) = probe.race.as_mut() {
             r.succeeded();
         }
         probe.state = ProbeState::Done;
         probe.mapped = Some(mapped);
         let winner = probe.attempts.remove(attempt);
+        if probe.kind == Base::Udp {
+            probe.refresh = Some((winner.server, now + SRFLX_REFRESH));
+        }
         let losers: Vec<Attempt> = std::mem::take(&mut probe.attempts);
         let (transport, base, kind, url) =
             (probe.transport, probe.base, probe.kind, probe.url_string());
@@ -846,6 +1146,83 @@ impl RTCPeerConnection {
             Base::Tcp(tcp_type) => self.announce_tcp_srflx(transport, base, tcp_type, mapped, &url),
         }
         self.drive_srflx(now);
+    }
+
+    /// RFC 9429 section 5.7: "Any resources or candidates that were allocated by the abandoned
+    /// local description are discarded". A local offer's ICE restart was rolled back: the
+    /// probes of `transport` taken for its generation `abandoned` go back to what they were
+    /// for `restored`. One that was on its way for `restored` goes on for it; one that had
+    /// found its address is done again with that address; one made for the abandoned
+    /// generation ends. The transactions and connections the abandoned generation started
+    /// end with them, so that a late answer is not announced for the restored session.
+    pub(crate) fn revert_srflx_generation(
+        &mut self,
+        transport: TransportId,
+        abandoned: &str,
+        restored: &str,
+    ) {
+        // The servers the restored generation took, not the abandoned one's.
+        self.streams
+            .srflx
+            .servers
+            .revert(transport, abandoned, restored);
+        let mut ended = vec![];
+        for p in self
+            .streams
+            .srflx
+            .probes
+            .iter_mut()
+            .filter(|p| p.transport == transport && p.ufrag == abandoned)
+        {
+            match p.before_restart.take() {
+                Some((ufrag, false, _)) if ufrag == restored => {
+                    p.ufrag = ufrag;
+                    continue;
+                }
+                Some((ufrag, true, mapped)) if ufrag == restored => {
+                    p.ufrag = ufrag;
+                    p.mapped = mapped;
+                    // The restored binding is kept alive again (RFC 8445 section 5.1.1.4).
+                    p.refresh = p.refresh_before_restart.take();
+                }
+                _ => {
+                    p.mapped = None;
+                    p.refresh = None;
+                }
+            }
+            p.refresh_before_restart = None;
+            p.state = ProbeState::Done;
+            p.race = None;
+            p.query = None;
+            p.discovery = None;
+            ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
+        }
+        for id in ended {
+            self.streams.table.close(id);
+        }
+    }
+
+    /// Ends every probe of `on`, with its transactions and connections, and forgets what it
+    /// announced and the servers its generation took: the gathering of a rolled-back first
+    /// local offer is discarded (RFC 9429 section 5.7).
+    pub(crate) fn end_srflx_of(&mut self, on: TransportId) {
+        let mut ended = vec![];
+        for p in self
+            .streams
+            .srflx
+            .probes
+            .iter_mut()
+            .filter(|p| p.transport == on)
+        {
+            ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
+            ended.extend(p.kept.take().map(|(id, _)| id));
+        }
+        self.streams.srflx.probes.retain(|p| p.transport != on);
+        self.streams.srflx.announced.retain(|(t, _, _, _)| *t != on);
+        self.streams.srflx.servers.forget(on);
+        for id in ended {
+            self.streams.table.close(id);
+        }
     }
 
     /// A passive or simultaneous-open server-reflexive candidate, and (RFC 6544 section 5.2)
@@ -1060,17 +1437,21 @@ impl RTCPeerConnection {
                 continue;
             }
             ours = true;
+            // RFC 8305 section 4: what earlier attempts from this base came to.
+            let history = &self.streams.history;
+            let local = probe.base.ip();
+            let rank = |a: &SocketAddr| history.rank(local, *a);
             match ipv6 {
                 None => {
                     probe.query = None;
-                    let sorted = sort_addresses(addresses, true);
+                    let sorted = sort_addresses_ranked(addresses, true, rank);
                     probe.race = Some(HappyEyeballs::new(sorted, CONNECTION_ATTEMPT_DELAY));
                 }
                 Some(ipv6) => {
                     let race = probe.race.get_or_insert_with(|| {
                         HappyEyeballs::awaiting_answers(CONNECTION_ATTEMPT_DELAY)
                     });
-                    race.answer(now, ipv6, addresses, true);
+                    race.answer_ranked(now, ipv6, addresses, true, rank);
                 }
             }
             probe.state = ProbeState::Racing;
@@ -1158,9 +1539,12 @@ impl RTCPeerConnection {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
             for a in probe.attempts.iter_mut() {
-                if let Some(t) = a.client.poll_timeout() {
+                if let Some(t) = a.client.poll_timeout().into_iter().chain(a.resend_at).min() {
                     next = Some(next.map_or(t, |n| n.min(t)));
                 }
+            }
+            if let Some((_, t)) = probe.refresh {
+                next = Some(next.map_or(t, |n| n.min(t)));
             }
             if probe.state == ProbeState::Racing
                 && let Some(race) = probe.race.as_ref()
@@ -1189,6 +1573,13 @@ impl RTCPeerConnection {
                 {
                     continue;
                 }
+                if self.streams.srflx.probes[index].attempts[attempt]
+                    .resend_at
+                    .is_some_and(|t| t <= now)
+                {
+                    self.resend_srflx_attempt(now, index, attempt);
+                    continue;
+                }
                 let a = &mut self.streams.srflx.probes[index].attempts[attempt];
                 if a.client.poll_timeout().is_some_and(|t| t <= now)
                     && let Err(err) = a.client.handle_timeout(now)
@@ -1198,6 +1589,7 @@ impl RTCPeerConnection {
                 self.pump_srflx_attempt(now, index, attempt);
             }
         }
+        self.refresh_srflx_bindings(now);
         // A records query the driver did not answer counts as empty.
         let unanswered: Vec<u64> = self
             .streams
@@ -1438,6 +1830,8 @@ mod tests {
                 SettingEngineBuilder::new()
                     .with_answering_dtls_role(RTCDtlsRole::Server)
                     .with_tcp_simultaneous_open(false)
+                    // The probes go before the local description, as the test needs.
+                    .with_gathering_before_local_description(true)
                     .build(),
             )
             .build(now)
@@ -1552,6 +1946,9 @@ mod tests {
             .build(now)
             .unwrap();
         pc.create_data_channel("software", None).unwrap();
+        // RFC 9429 section 3.5.4: the probes start with the local description.
+        let offer = pc.create_offer(None).unwrap();
+        pc.set_local_description(now, offer).unwrap();
         pc.add_local_candidate(RTCIceCandidateInit {
             candidate: "candidate:1 1 udp 2130706431 127.0.0.1 5000 typ host".to_owned(),
             ..Default::default()

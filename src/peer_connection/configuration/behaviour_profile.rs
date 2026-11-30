@@ -20,6 +20,10 @@
 //!   interoperable one (the audit's `setting` rows and a few RFC SHOULDs). For conformance
 //!   testing: it does **not** interoperate with browsers (Chromium, Firefox and WebKit refuse a
 //!   bundled section without `a=rtcp-mux`, and ignore a new `a=tls-id`).
+//!   One of its rows needs a cargo feature: deterministic ECDSA (RFC 8446 appendix C.3,
+//!   [`SettingEngineBuilder::with_deterministic_ecdsa`]) is built only with `rtci`'s
+//!   `ecdsa-rfc6979` feature; without it a `StrictRfc` peer connection is refused with an error
+//!   that names the feature.
 //! - [`BehaviourProfile::Performance`]: the engine's defaults, with each behaviour where an
 //!   RFC offers a form that does the same thing at lower cost (a parameter such as
 //!   `T_rr_interval`, a MAY) set to it: fewer regular RTCP reports, congestion control
@@ -184,8 +188,7 @@ pub(crate) enum Evidence {
     /// the revision (`docs/behaviour-profiles.md` the full commit).
     Source,
     /// Neither observed nor established from the source: marked "unverified" in the table,
-    /// with the reason. No row is at present.
-    #[allow(dead_code)]
+    /// with the reason.
     Unverified,
 }
 
@@ -407,6 +410,18 @@ governed_behaviours! {
         read: |s: &SettingEngine| s.ice.nomination_acceptance,
     },
     {
+        id: "mdns.unicast-response",
+        setting: "SettingEngineBuilder::with_multicast_dns_unicast_response",
+        clause: "draft-ietf-mmusic-mdns-ice-candidates-03 3.2.1, RFC 6762 5.4, 15.1",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "chromium/src net/dns/mdns_client_impl.cc::MDnsClientImpl::Core::SendQuery @ 8dafa8bc (Chromium's mDNS client, not libwebrtc; services/network/p2p/socket_manager.cc sends .local candidate names to it with HostResolverSource::MULTICAST_DNS): the query is DnsQuery(0, name, rrtype), whose question class net/dns/dns_query.cc writes as dns_protocol::kClassIN (1), the QU bit clear. Chrome's responder for its own names (services/network/mdns_responder.cc) drops a query whose class is not exactly IN (DnsQuery::Parse), so a QU query for a Chrome name is answered only at the retry",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_multicast_dns_unicast_response(v),
+        read: |s: &SettingEngine| s.multicast_dns.unicast_response,
+    },
+    {
         id: "ice.failed-nomination",
         setting: "SettingEngineBuilder::with_ice_failed_nomination",
         clause: "RFC 8445 7.2.5.3.4",
@@ -574,6 +589,18 @@ governed_behaviours! {
         evidence: Source,
         apply_setting: |b: SettingEngineBuilder, v| b.with_dtls_session_resumption(v),
         read: |s: &SettingEngine| s.dtls_session_resumption,
+    },
+    {
+        id: "dtls.deterministic-ecdsa",
+        setting: "SettingEngineBuilder::with_deterministic_ecdsa",
+        clause: "RFC 8446 C.3 (RECOMMENDED)",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "BoringSSL crypto/fipsmodule/ecdsa/ecdsa.cc.inc @ a0035907 (bssl::ecdsa_sign_fixed): the nonce comes from the random generator with a SHA-512 of the private key and the digest as additional data (\"a hardening measure against entropy failure\"), not RFC 6979; Chrome's DTLS signs through it (libwebrtc rtc_base/openssl_stream_adapter.cc). Off in `Rfc` too, on the standards body's current text: RFC 9846 (Standards Track, July 2026; obsoletes RFC 8446) appendix C.3 keeps the recommendation and adds \"Note that purely deterministic Elliptic Curve Cryptography (ECC) signatures such as deterministic ECDSA and EdDSA may be vulnerable to certain side-channel and fault injection attacks in easily accessible Internet of Things (IoT) devices.\" ring and AWS-LC hedge the same way. `StrictRfc` signs P-256 and P-384 certificate keys by RFC 6979; it needs the `ecdsa-rfc6979` cargo feature of `rtci` for this row (without it the peer connection is refused, naming the feature)",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_deterministic_ecdsa(v),
+        read: |s: &SettingEngine| s.deterministic_ecdsa,
     },
     // ---- JSEP / SDP ----
     {
@@ -836,6 +863,18 @@ governed_behaviours! {
         read: |s: &SettingEngine| s.sctp_zero_window_renege,
     },
     {
+        id: "sctp.coupled-congestion-control",
+        setting: "SettingEngineBuilder::with_data_channel_congestion_coupling",
+        clause: "RFC 8836 2 (6a, should), RFC 8835 4.1 (SHOULD)",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "not read at a222406d: libwebrtc's data channels run dcSCTP (media/sctp/dcsctp_transport.cc), whose congestion window is the association's own (RFC 9260 7.2); no path from the call's send-side bandwidth estimation into the SCTP transport is known to the engine's maintainers. The value is the engine's reading of that design, not a line of the source",
+        evidence: Unverified,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_data_channel_congestion_coupling(v),
+        read: |s: &SettingEngine| s.data_channel_congestion_coupling,
+    },
+    {
         id: "datachannel.send-before-ack",
         setting: "SettingEngineBuilder::with_data_channel_send_before_ack",
         clause: "RFC 8832 6 (MAY), W3C webrtc-pc 6.2 send()",
@@ -972,11 +1011,11 @@ governed_behaviours! {
     {
         id: "h264.literal-pdon",
         setting: "MediaEngine::set_h264_literal_pdon",
-        clause: "RFC 6184 7.2.2 (MUST; the default departs, docs/conformance.md)",
+        clause: "RFC 6184 7.2.2 (MUST; the default departs, measured: docs/conformance.md)",
         rfc: false => "false",
         chrome: false => "false",
         strict_rfc: true => "true",
-        chrome_source: "libwebrtc has no interleaved mode, so nothing of Chrome's to follow and the engine's value stands: modules/rtp_rtcp/source/video_rtp_depacketizer_h264.cc @ a222406d (VideoRtpDepacketizerH264::Parse) reads FU-A and otherwise STAP-A or a single NAL unit, no STAP-B, MTAP, FU-B or DON; rtp_format_h264.cc RTC_CHECKs packetization mode NonInterleaved or SingleNalUnit. This default does not follow RFC 6184 section 7.2: PDON starts at the DON before the earliest one buffered, not at 0 (owner decision 2026-11-26)",
+        chrome_source: "libwebrtc has no interleaved mode, so nothing of Chrome's to follow and the engine's value stands: modules/rtp_rtcp/source/video_rtp_depacketizer_h264.cc @ a222406d (VideoRtpDepacketizerH264::Parse) reads FU-A and otherwise STAP-A or a single NAL unit, no STAP-B, MTAP, FU-B or DON; rtp_format_h264.cc RTC_CHECKs packetization mode NonInterleaved or SingleNalUnit. This default does not follow RFC 6184 section 7.2: PDON starts at the DON before the earliest one buffered, not at 0, so a stream numbered from DON 0 is not passed on with its first NAL unit last; with no libwebrtc behaviour and no erratum, a choice of rtci's default profile, measured (docs/conformance.md)",
         evidence: Source,
         apply_media: |m: &mut MediaEngine, v| m.set_h264_literal_pdon(v),
         read: |m: &MediaEngine| m.h264_literal_pdon,
@@ -1059,6 +1098,18 @@ governed_behaviours! {
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.congestion_feedback_cadence = v,
         read: |o: &DefaultInterceptorOptions| o.congestion_feedback_cadence,
+    },
+    {
+        id: "cc.rfc8888-leap-second-window",
+        setting: "DefaultInterceptorOptions::rfc8888_leap_second_window",
+        clause: "RFC 7164 5, 5.1",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc modules/remote_bitrate_estimator/congestion_control_feedback_generator.cc::SendFeedback @ a222406d: every report is stamped CompactNtp(ConvertTimestampToNtpTime(now)) whenever feedback is due, with no leap-second check; the engine's default is the same",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.rfc8888_leap_second_window = v,
+        read: |o: &DefaultInterceptorOptions| o.rfc8888_leap_second_window,
     },
     {
         id: "cc.feedback-share",
@@ -1173,6 +1224,30 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.fec_latency_budget,
     },
     {
+        id: "fec.audio-redundancy-on-loss",
+        setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
+        clause: "RFC 8854 7 (RECOMMENDED), 8",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only (lines 1610-1622: \"RED codec needs to be negotiated before the actual codec they reference\"), and modules/audio_coding/codecs/red/audio_encoder_copy_red.cc (lines 46-47, kRedNumberOfRedundantEncodings 1) then sends one copy always: no loss rule, no congestion gate",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_audio_redundancy_on_loss(v),
+        read: |s: &SettingEngine| s.audio_redundancy_on_loss,
+    },
+    {
+        id: "fec.probe-fill",
+        setting: "DefaultInterceptorOptions::fec_probe_fill",
+        clause: "RFC 8854 8",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc modules/pacing/pacing_controller.cc @ a222406d: a probe cluster that the queued media does not fill gets PaddingToAdd(recommended_probe_size, ...) from packet_sender_->GeneratePadding (lines 492-496); modules/rtp_rtcp/source/rtp_sender.cc::RTPSender::GeneratePadding (lines 415-458) makes it of RTX payload padding, old media packets resent on the RTX stream (AppendPayloadPadding, lines 460-487), then padding-only packets: never FEC. Performance: same as Rfc (a cluster carries the same octets)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.fec_probe_fill = v,
+        read: |o: &DefaultInterceptorOptions| o.fec_probe_fill,
+    },
+    {
         id: "fec.video-flexfec",
         setting: "DefaultInterceptorOptions::video_flexfec",
         clause: "RFC 8854 5.2 (SHOULD), RFC 8627 1.1.7",
@@ -1183,6 +1258,18 @@ governed_behaviours! {
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.video_flexfec = v,
         read: |o: &DefaultInterceptorOptions| o.video_flexfec,
+    },
+    {
+        id: "cc.feedback-stretch-when-stable",
+        setting: "DefaultInterceptorOptions::congestion_feedback_stretch_when_stable",
+        clause: "RFC 8836 2 (8c, may)",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc modules/remote_bitrate_estimator/transport_sequence_number_feedback_generator.cc::OnSendBandwidthEstimateChanged @ a222406d: the interval follows the send estimate only, nothing stretches it on a stable path. The Rfc value is measured: the capacity instrument broke the merge-point rule with the stretch on (audit row RFC8836-2-8c, runs 46273767959 and 46284528739)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.congestion_feedback_stretch_when_stable = v,
+        read: |o: &DefaultInterceptorOptions| o.congestion_feedback_stretch_when_stable,
     },
     {
         id: "gcc.threshold-time-base",
@@ -1233,6 +1320,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.pacer_queue_overflow,
     },
     {
+        id: "pacer.audio-in-share",
+        setting: "DefaultInterceptorOptions::pacer_audio_in_share",
+        clause: "RFC 8835 4.1",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc modules/pacing/pacing_controller.cc @ a222406d: pace_audio_ is set only by the WebRTC-Pacer-BlockAudio field trial (line 66), and without it NextUnpacedSendTime sends a queued audio packet at once (lines 730-737); modules/pacing/prioritized_packet_queue.cc GetPriorityForType (lines 42-44: 'Audio is always prioritized over other packet types'). An audio stream above its share takes what it writes from the other streams. Performance: same as Rfc for audio within its share (never held under either)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.pacer_audio_in_share = v,
+        read: |o: &DefaultInterceptorOptions| o.pacer_audio_in_share,
+    },
+    {
         id: "cc.probe-after-drop",
         setting: "DefaultInterceptorOptions::probe_after_drop",
         clause: "RFC 8836 2 (1f)",
@@ -1243,6 +1342,18 @@ governed_behaviours! {
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.probe_after_drop = v,
         read: |o: &DefaultInterceptorOptions| o.probe_after_drop,
+    },
+    {
+        id: "cc.probe-padding",
+        setting: "DefaultInterceptorOptions::probe_padding",
+        clause: "RFC 7714 7.2 (RECOMMENDED)",
+        rfc: true => "true",
+        chrome: true => "true",
+        strict_rfc: false => "false",
+        chrome_source: "libwebrtc modules/rtp_rtcp/source/rtp_sender.cc::RTPSender::GeneratePadding @ a222406d (lines 415-458): a probe cluster the queued media does not fill gets RTX payload padding (AppendPayloadPadding, lines 461-488) when the RTX mode allows it, and padding-only packets for the rest (BuildPaddingPacket, lines 451-456), whatever the SRTP profile, and the AES-GCM profiles are on by default (api/crypto/crypto_options.h line 51, enable_gcm_crypto_suites = true)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.probe_padding = v,
+        read: |o: &DefaultInterceptorOptions| o.probe_padding,
     },
     {
         id: "cb.packet-size",
@@ -1335,6 +1446,11 @@ pub(crate) struct NotGoverned {
 /// fields on lines of their own.
 pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     // ---- engine-only capabilities (class 2) ----
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_stun_server_error_resends",
+        class: NotGovernedClass::EngineOnly,
+        note: "RFC 8489 6.3.4 MAY: a STUN / TURN request answered with 500 to 599 is resent, at most 4 times, backing off from RTO; libwebrtc fails the request on the first server error (from memory of p2p/base/stun_port.cc and turn_port.cc, not rechecked at a222406d), and a peer does not see the difference",
+    },
     NotGoverned {
         setting: "SettingEngineBuilder::with_sctp_message_interleaving",
         class: NotGovernedClass::EngineOnly,
@@ -1434,6 +1550,16 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_published_rid_id_grammar",
         class: NotGovernedClass::Same,
         note: "off: received rid-ids follow RFC 8851 10 as corrected by erratum 7132, 1*255(alpha-numeric). libwebrtc is stricter (modules/rtp_rtcp/include/rtp_rtcp_defines.cc @ a222406d: IsLegalRsidName takes 1 to kMidRsidMaxSize 16 alphanumerics; pc/webrtc_sdp.cc discards a malformed a=rid line), and Firefox refuses '-' and '_' and more than 255 (dom/media/webrtc/sdp/SdpAttribute.cpp, CheckRidValidity, citing eid7132); no browser in the fixtures writes another rid",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_gathering_before_local_description",
+        class: NotGovernedClass::Same,
+        note: "off: the engine sends nothing to a STUN or TURN server before the first local description (RFC 9429 4.1.1: pre-gathering only on request; 3.5.4; it keeps no candidate pool); libwebrtc starts gathering in SetLocalDescription too (pc/sdp_offer_answer.cc SdpOfferAnswerHandler::DoSetLocalDescription calls MaybeStartGathering @ a222406d). On: the STUN probes start when a host candidate is added",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_turn_unauthenticated_allocations",
+        class: NotGovernedClass::Same,
+        note: "off: with the TURN credential the engine always has, an Allocate success without an integrity attribute is discarded (RFC 8489 9.2.5, RFC 8656 21.1.5); libwebrtc rejects it as well (the test audit's reading of p2p/base/turn_port_unittest.cc TestUnauthenticatedAllocateSuccessRejected, not rechecked at a222406d). On, for a server that asks for no credential (RFC 8656 7.2 step 1, RFC 8155 9)",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_ice_unauthenticated_requests",
@@ -1627,6 +1753,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "a NAT keep-alive need of the deployment",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_turn_username_identifies_user",
+        class: NotGovernedClass::Input,
+        note: "whether the deployment's TURN user names reveal the user (RFC 8656 21.1.6)",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_turn_reallocation_delay",
         class: NotGovernedClass::Input,
         note: "a TURN server that keeps a deleted allocation's 5-tuple after answering (coturn: about a second); zero, RFC 8656 section 8.2, in every profile",
@@ -1690,11 +1821,6 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_multicast_dns_destination_reported",
         class: NotGovernedClass::Input,
         note: "what the application's socket layer reports",
-    },
-    NotGoverned {
-        setting: "SettingEngineBuilder::with_multicast_dns_unicast_response",
-        class: NotGovernedClass::Input,
-        note: "depends on the application's socket being the only one on port 5353",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_multicast_dns_rate_limit",
@@ -1907,7 +2033,7 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     NotGoverned {
         setting: "DefaultInterceptorOptions::nack_retransmission_rate_limit",
         class: NotGovernedClass::Same,
-        note: "the same in every profile: the engine default (UpToTarget on master, the measured choice in tests/capacity_cap_video_rtc2rtc.rs; WithinTarget, RFC 4588 7, once conf/gcc-2-rfc-retransmission lands). libwebrtc has no retransmission rate limit on video at a222406d: call/rtp_video_sender.cc (lines 292-354) configures no retransmission_rate_limiter, which modules/rtp_rtcp/source/rtp_rtcp_interface.h line 92 defaults to nullptr, so RTPSender::ReSendPacket's TryUseRate check (rtp_sender.cc lines 331-333) never applies; instead modules/video_coding/fec_controller_default.cc (lines 146-167) lowers the encoder target by the share NACK and FEC took, capped at kProtectionOverheadRateThreshold 0.5 (line 31). That is the RFC's form (retransmissions inside the target, the originals lowered to make room) closer than UpToTarget, which is not libwebrtc's rule at this revision; Performance keeps the default (UpToTarget measured worse than WithinTarget on the paced default chain by gcc-2's owner)",
+        note: "the same in every profile: the engine default, WithinTarget (RFC 4588 7: retransmissions count against the target and the original stream gives them room); UpToTarget is the form of libwebrtc's RtpSender when it is given a retransmission_rate_limiter. libwebrtc has no retransmission rate limit on video at a222406d: call/rtp_video_sender.cc (lines 292-354) configures no retransmission_rate_limiter, which modules/rtp_rtcp/source/rtp_rtcp_interface.h line 92 defaults to nullptr, so RTPSender::ReSendPacket's TryUseRate check (rtp_sender.cc lines 331-333) never applies; instead modules/video_coding/fec_controller_default.cc (lines 146-167) lowers the encoder target by the share NACK and FEC took, capped at kProtectionOverheadRateThreshold 0.5 (line 31). That is the RFC's form (retransmissions inside the target, the originals lowered to make room) closer than UpToTarget, which is not libwebrtc's rule at this revision; Performance keeps the default (UpToTarget measured worse than WithinTarget on the paced default chain in gcc-2)",
     },
     NotGoverned {
         setting: "DefaultInterceptorOptions::rtcp_share_follows_send_rate",
@@ -1935,6 +2061,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "an injected wall-clock anchor for the NTP times the interceptors write (sender reports, XR receiver reference times, RFC 8888 report timestamps, the RFC 6051 header extension), for virtual-time runs that repeat within one process; `None` (the process-wide SystemInstant::shared) in every profile",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_document_origin",
+        class: NotGovernedClass::Input,
+        note: "the embedder's document origin (W3C webrtc-pc 4.4.1.1 [[DocumentOrigin]]), against which the constructor checks each certificate's [[Origin]]; `None` (no origin, any certificate) in every profile",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_wall_clock",
         class: NotGovernedClass::Input,
         note: "an injected wall-clock time for the instant the peer connection is built at, for the wall-clock values it writes itself (the o= session version, RFC 8866 5.2; the receivers' source timestamps; the NTP times of the RTCP session it installs), for virtual-time runs that repeat; `None` (the system clock, read once) in every profile",
@@ -1948,11 +2079,6 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_audio_redundancy_depth",
         class: NotGovernedClass::Same,
         note: "one earlier packet per RED packet in every profile, as libwebrtc sends Opus RED: modules/audio_coding/codecs/red/audio_encoder_copy_red.cc @ a222406d (lines 46-61: kRedNumberOfRedundantEncodings 1, unless the WebRTC-Audio-Red-For-Opus field trial names 0 to 9)",
-    },
-    NotGoverned {
-        setting: "SettingEngineBuilder::with_audio_redundancy_on_loss",
-        class: NotGovernedClass::EngineOnly,
-        note: "RED turned on by the reported loss (RFC 8854 sections 5, 7, 8), off in every profile: libwebrtc has no such rule (media/engine/webrtc_voice_engine.cc::WebRtcVoiceSendChannel::SetSendCodecs @ a222406d takes RED from the negotiated order only), and the default waits for a measurement under congestion (RFC 8854 section 8: redundancy against congestion loss \"may actually make the situation worse\")",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_own_payload_types_in_answers",

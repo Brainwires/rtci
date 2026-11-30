@@ -1466,6 +1466,90 @@ fn test_legacy_unicast_query_is_answered_by_unicast() {
     assert_ne!(replies[0].message[2] & 0x80, 0, "a response");
 }
 
+/// An agent in `QueryAndGather` with one host candidate, past its name's probes and
+/// announcements, the time it got there, and a QM query for its name.
+fn announced_agent(now: Instant) -> (Agent, Instant, Vec<u8>) {
+    let cfg = AgentConfig {
+        multicast_dns_mode: MulticastDnsMode::QueryAndGather,
+        ..AgentConfig::default()
+    };
+    let mut a = Agent::new(now, Arc::new(cfg), provider()).unwrap();
+    a.add_local_candidate(host(addr(LOCAL))).unwrap();
+    let name = a.get_local_candidates()[0].address().to_owned();
+    assert!(name.ends_with(".local"));
+    let mut at = now;
+    while at < now + Duration::from_secs(5) {
+        a.handle_timeout(at).unwrap();
+        while a.poll_write().is_some() {}
+        at = a
+            .poll_timeout()
+            .map_or(at + Duration::from_secs(1), |t| t.max(at + MS));
+    }
+    // One QM question (class IN, no unicast-response bit), ID 0.
+    let mut query = vec![0, 0, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        query.push(u8::try_from(label.len()).unwrap());
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    (a, at, query)
+}
+
+/// RFC 6762 Section 5.5: "When a Multicast DNS responder receives a query via direct unicast,
+/// it SHOULD respond as it would for "QU" questions", and responders "SHOULD check that the
+/// source address in the query packet matches the local subnet for that link [...] and
+/// silently ignore the packet if not". The driver gives the destination of the datagram's IP
+/// header with it (`handle_mdns_datagram`) and the link's subnets
+/// (`set_multicast_dns_on_link_subnets`); the agent's default configuration applies both.
+#[test]
+fn test_mdns_query_given_with_a_unicast_destination_is_answered_by_unicast_from_the_link_only() {
+    let now = Instant::now();
+    let datagram = |at: Instant, from: &str, query: &[u8]| TaggedBytesMut {
+        now: at,
+        transport: path("0.0.0.0:5353", from, TransportProtocol::UDP),
+        message: BytesMut::from(query),
+    };
+    let own: IpAddr = "192.168.0.2".parse().unwrap();
+
+    // Sent to the host by unicast: answered by unicast, to the asker.
+    let (mut a, at, query) = announced_agent(now);
+    a.handle_mdns_datagram(datagram(at, "192.168.0.50:5353", &query), own)
+        .unwrap();
+    let replies: Vec<TaggedBytesMut> = std::iter::from_fn(|| a.poll_write()).collect();
+    assert_eq!(replies.len(), 1, "one answer");
+    assert_eq!(replies[0].transport.peer_addr, addr("192.168.0.50:5353"));
+    assert_ne!(replies[0].message[2] & 0x80, 0, "a response");
+
+    // The same query read without its destination (`handle_read`, the default
+    // configuration) is taken to have arrived on the group, and answered there.
+    let (mut a, at, query) = announced_agent(now);
+    a.handle_read(datagram(at, "192.168.0.50:5353", &query))
+        .unwrap();
+    let replies: Vec<TaggedBytesMut> = std::iter::from_fn(|| a.poll_write()).collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].transport.peer_addr, addr(MDNS_GROUP));
+
+    // From off the link the driver gave: ignored.
+    let (mut a, at, query) = announced_agent(now);
+    a.set_multicast_dns_on_link_subnets(vec![("192.168.0.0".parse().unwrap(), 24)]);
+    a.handle_mdns_datagram(datagram(at, "10.9.9.9:5353", &query), own)
+        .unwrap();
+    a.handle_timeout(at + Duration::from_secs(1)).unwrap();
+    assert!(
+        a.poll_write().is_none(),
+        "a unicast query from off the link is ignored"
+    );
+    // And from on it, answered.
+    a.handle_mdns_datagram(
+        datagram(at + Duration::from_secs(2), "192.168.0.50:5353", &query),
+        own,
+    )
+    .unwrap();
+    let replies: Vec<TaggedBytesMut> = std::iter::from_fn(|| a.poll_write()).collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].transport.peer_addr, addr("192.168.0.50:5353"));
+}
+
 /// RFC 6762 Section 9: a host that finds its name in use by another "MUST [...] choose a new
 /// name". The agent's probe for the name it was configured with meets a defender: the
 /// candidate gets a new `<uuid>.local` name, which the responder answers for, and is reported
@@ -1528,6 +1612,83 @@ fn test_lost_mdns_name_is_replaced_and_the_candidate_announced_again() {
     // A candidate added later on that address is published under the new name too.
     a.add_local_candidate(udp("192.168.0.2", 1001, 0)).unwrap();
     assert_eq!(a.get_local_candidates()[1].address(), name);
+}
+
+/// RFC 8838 section 13: no candidate is conveyed after end-of-candidates ("MUST NOT") or after
+/// a pair is nominated. A name lost to another host then (RFC 6762 section 9) is replaced in
+/// the responder, but the session's candidates keep the name they were conveyed with and no
+/// `LocalCandidateRenamed` is raised; the next ICE restart gives the kept candidates the new
+/// name. Both ways of closing the session's candidates are run.
+#[test]
+fn test_a_name_lost_after_the_candidates_are_closed_renames_them_at_the_restart_only() {
+    use mdns::{Mdns, MdnsConfig, MdnsProbePolicy};
+
+    for nominated in [false, true] {
+        let now = Instant::now();
+        let lost = "ice-agent-host.local";
+        let cfg = AgentConfig {
+            multicast_dns_mode: MulticastDnsMode::QueryAndGather,
+            multicast_dns_local_name: lost.to_owned(),
+            multicast_dns_local_ip: Some("192.168.0.2".parse().unwrap()),
+            is_controlling: true,
+            ..AgentConfig::default()
+        };
+        let mut a = Agent::new(now, Arc::new(cfg), provider()).unwrap();
+        a.add_local_candidate(host(addr(LOCAL))).unwrap();
+        assert_eq!(a.get_local_candidates()[0].address(), lost);
+        if nominated {
+            a.add_remote_candidate(host(addr(REMOTE_A))).unwrap();
+            a.start_connectivity_checks(now, true, REMOTE_UFRAG.to_owned(), REMOTE_PWD.to_owned())
+                .unwrap();
+        }
+        let probed = first_mdns_write(&mut a, now).expect("a probe");
+        let at = now + probed;
+        if nominated {
+            assert!(!a.candidate_pairs.is_empty(), "a pair to nominate");
+            a.set_selected_pair(Some(at), Some(0));
+        } else {
+            a.set_local_gathering_complete();
+        }
+        let _ = events(&mut a);
+
+        let mut owner = Mdns::new(
+            now,
+            MdnsConfig::new()
+                .with_local_names(vec![lost.to_owned()])
+                .with_local_ip("192.168.0.77".parse().unwrap())
+                .with_probe_policy(MdnsProbePolicy::Never),
+        );
+        owner.handle_timeout(at).unwrap();
+        let announcement = owner.poll_write().expect("the owner announces its name");
+        a.handle_read(TaggedBytesMut {
+            now: at,
+            transport: path(MDNS_GROUP, "192.168.0.77:5353", TransportProtocol::UDP),
+            message: announcement.message,
+        })
+        .unwrap();
+
+        let renamed = events(&mut a)
+            .into_iter()
+            .filter(|e| matches!(e, Event::LocalCandidateRenamed(_)))
+            .count();
+        assert_eq!(renamed, 0, "nominated {nominated}: nothing is conveyed");
+        assert_eq!(
+            a.get_local_candidates()[0].address(),
+            lost,
+            "nominated {nominated}: the session's candidate keeps its name"
+        );
+        assert_eq!(
+            a.get_local_candidates_to_signal()[0].address(),
+            lost,
+            "nominated {nominated}"
+        );
+
+        a.restart(at + MS, String::new(), String::new(), true)
+            .unwrap();
+        let name = a.get_local_candidates()[0].address().to_owned();
+        assert_ne!(name, lost, "nominated {nominated}: the restart renames it");
+        assert!(crate::mdns::is_ice_mdns_name(&name), "{name}");
+    }
 }
 
 /// RFC 8839 section 5.4: `ice-ufrag` is 4 to 256 `ice-char`s (letters, digits, `+`, `/`) and

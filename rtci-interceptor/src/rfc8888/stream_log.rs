@@ -99,7 +99,10 @@ impl StreamLog {
             self.floor = extended;
             self.highest_received = extended;
         }
-        if extended < self.floor {
+        // Below the floor, or from before the stream's first packet across the wrap: the
+        // extender has no cycle below the first one and clamps such a packet to 0, where it
+        // would be taken for the packet numbered 0.
+        if extended < self.floor || extended as u16 != sequence_number {
             return;
         }
 
@@ -466,6 +469,73 @@ mod tests {
             received(&block),
             "0 follows 65535 rather than opening a 65534-packet gap"
         );
+    }
+
+    /// A packet from before a stream's first one, across the wrap (65535 when the first was 0),
+    /// is not that first packet. It was taken for packet 0, so its ECN-CE mark became packet
+    /// 0's (RFC 8888 section 3.1: the mark of a packet's own copies). It is dropped like any
+    /// packet below the first, and packet 0 keeps its own mark and arrival time.
+    #[test]
+    fn a_packet_from_before_the_first_across_the_wrap_is_not_taken_for_it() {
+        let now = Instant::now();
+        let mut log = StreamLog::new(1);
+        log.add(now, 0, Ecn::Ect0);
+        log.add(now + Duration::from_millis(5), 65535, Ecn::Ce);
+        log.add(now + Duration::from_millis(6), 1, Ecn::Ect0);
+
+        let reference = now + Duration::from_millis(10);
+        let block = log.metrics_after(reference, MAX_REPORTS_PER_BLOCK);
+        assert_eq!(0, block.begin_sequence);
+        assert_eq!(
+            vec![(true, Ecn::Ect0), (true, Ecn::Ect0)],
+            block
+                .metric_blocks
+                .iter()
+                .map(|metric| (metric.received, metric.ecn))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            arrival_time_offset(reference, now),
+            block.metric_blocks[0].arrival_time_offset
+        );
+    }
+
+    /// RFC 8888 section 3.1: a report block "MUST NOT include more than 16384 packet metric
+    /// blocks". After a forward jump of 20000 the block describes the newest 16384 sequence
+    /// numbers, ending with the packet that arrived; the ones before it are reports of packets
+    /// never received, and the packet before the jump is not described again. The block
+    /// marshals, and reads back the same.
+    #[test]
+    fn a_jump_beyond_a_quarter_of_the_sequence_space_reports_the_newest_16384() {
+        use rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport;
+        use shared::marshal::{Marshal, Unmarshal};
+
+        let now = Instant::now();
+        let mut log = StreamLog::new(1);
+        log.add(now, 100, Ecn::NotEct);
+        log.add(now, 20_100, Ecn::Ect1);
+
+        let block = log.metrics_after(now, MAX_REPORTS_PER_BLOCK);
+        assert_eq!(20_100 - 16_383, block.begin_sequence);
+        assert_eq!(MAX_REPORTS_PER_BLOCK, block.metric_blocks.len());
+        let (last, before) = block.metric_blocks.split_last().unwrap();
+        assert!(last.received);
+        assert_eq!(Ecn::Ect1, last.ecn);
+        assert!(before.iter().all(|metric| !metric.received));
+        assert!(
+            log.is_empty(),
+            "everything up to the newest packet was described"
+        );
+
+        let report = CcFeedbackReport {
+            sender_ssrc: 9,
+            report_blocks: vec![block],
+            report_timestamp: 0,
+        };
+        let mut raw = report
+            .marshal()
+            .expect("16384 metric blocks are within the limit");
+        assert_eq!(report, CcFeedbackReport::unmarshal(&mut raw).unwrap());
     }
 
     // ---------------------------------------------------------------------------------------

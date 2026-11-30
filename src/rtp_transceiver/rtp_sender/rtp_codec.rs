@@ -135,15 +135,18 @@ impl RTCRtpCodec {
     /// Creates an H.264 depacketizer for a stream received with this codec, configured from
     /// the sender's stream properties in its fmtp line: with `packetization-mode=2` NAL units
     /// leave in decoding order through a de-interleaving buffer sized by
-    /// `sprop-interleaving-depth` and `sprop-max-don-diff` (RFC 6184 sections 7.2.2, 8.1).
+    /// `sprop-interleaving-depth` and `sprop-max-don-diff` (RFC 6184 sections 7.2.2, 8.1),
+    /// whose initial buffering also ends after `sprop-init-buf-time` when the packets are
+    /// given with their arrival time (`H264Packet::depacketize_at`,
+    /// `H264Packet::is_initial_buffering`).
     ///
     /// Use it on a remote track's codec: its fmtp line is the one the sender described.
     ///
     /// **This default does not follow RFC 6184 section 7.2.** The RFC initialises PDON to 0,
     /// so a NAL unit whose DON is 0 is at the largest DON distance (65536) and a stream
     /// numbered from DON 0 has its first NAL unit passed on last; here, until a NAL unit has
-    /// been passed on, PDON is the DON just before the earliest one buffered (owner decision,
-    /// 2026-11-26; `docs/conformance.md`, "Standing departures from a MUST").
+    /// been passed on, PDON is the DON just before the earliest one buffered (a choice of rtci's
+    /// default, with its ground in `docs/conformance.md`, "Standing departures from a MUST").
     /// [`MediaEngine::h264_depacketizer`] with [`MediaEngine::set_h264_literal_pdon`]`(true)`,
     /// which the `StrictRfc` behaviour profile sets, gives the RFC's form
     /// ([`H264DeinterleavingBuffer::with_literal_pdon`]).
@@ -172,13 +175,20 @@ impl RTCRtpCodec {
         let packet = rtp::codec::h264::H264Packet::default();
         match h264_packetization_mode(&self.sdp_fmtp_line) {
             0 | 1 => Ok(packet),
-            2 => Ok(packet.with_deinterleaving(
-                rtp::codec::h264::H264DeinterleavingBuffer::new(
+            2 => {
+                let mut buffer = rtp::codec::h264::H264DeinterleavingBuffer::new(
                     fmtp_number(&self.sdp_fmtp_line, "sprop-interleaving-depth").unwrap_or(0),
                     fmtp_number(&self.sdp_fmtp_line, "sprop-max-don-diff"),
                 )
-                .with_literal_pdon(literal_pdon),
-            )),
+                .with_literal_pdon(literal_pdon);
+                // RFC 6184 section 7.2.2: initial buffering also ends once it has lasted
+                // sprop-init-buf-time (90 kHz ticks, section 8.1); read by `depacketize_at`
+                // and `is_initial_buffering`.
+                if let Some(ticks) = fmtp_number(&self.sdp_fmtp_line, "sprop-init-buf-time") {
+                    buffer = buffer.with_init_buf_time(ticks);
+                }
+                Ok(packet.with_deinterleaving(buffer))
+            }
             other => Err(Error::Other(format!(
                 "H.264 packetization-mode is 0, 1 or 2, not {other}"
             ))),
@@ -219,10 +229,18 @@ impl RTCRtpCodec {
 
     /// The out-of-band parameter sets of the sender's stream, in the order the fmtp line
     /// gives them: H.264 `sprop-parameter-sets` (RFC 6184 section 8.1, base64 NAL units
-    /// separated by commas), H.265 `sprop-vps`, `sprop-sps`, `sprop-pps` and `sprop-sei`
+    /// separated by commas) and the parameter set lists (`PSL`) of `sprop-level-parameter-sets`
+    /// (`PLId:PSL` pairs), H.265 `sprop-vps`, `sprop-sps`, `sprop-pps` and `sprop-sei`
     /// (RFC 7798 section 7.1). A decoder takes them before the first NAL unit of the stream
     /// (RFC 6184 section 8.2.2, RFC 7798 section 7.2.2). Empty for another codec or a line
     /// without them.
+    ///
+    /// The codec of a received H.264 stream (a receiver's parameters, a remote track's codec)
+    /// carries the peer's line with the sets RFC 6184 section 8.2.2 has this endpoint ignore
+    /// already left out: `sprop-parameter-sets` only when the level to use is the peer's
+    /// default level, `sprop-level-parameter-sets` only for the level to use and only when
+    /// this endpoint's own line says `use-level-src-parameter-sets=1`, neither when it says
+    /// `in-band-parameter-sets=1`. A codec built by hand is read as it is.
     ///
     /// # Errors
     ///
@@ -230,7 +248,7 @@ impl RTCRtpCodec {
     pub fn sprop_parameter_sets(&self) -> Result<Vec<bytes::Bytes>> {
         use base64::Engine as _;
         let keys: &[&str] = if self.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264) {
-            &["sprop-parameter-sets"]
+            &["sprop-parameter-sets", "sprop-level-parameter-sets"]
         } else if self.mime_type.eq_ignore_ascii_case(MIME_TYPE_HEVC) {
             &["sprop-vps", "sprop-sps", "sprop-pps", "sprop-sei"]
         } else {
@@ -241,7 +259,18 @@ impl RTCRtpCodec {
             let Some(value) = fmtp_value(&self.sdp_fmtp_line, key) else {
                 continue;
             };
-            for set in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            // `PLId:PSL:PLId:PSL...`: every second field is a list of sets.
+            let lists: Vec<&str> = if *key == "sprop-level-parameter-sets" {
+                value.split(':').skip(1).step_by(2).collect()
+            } else {
+                vec![value]
+            };
+            for set in lists
+                .into_iter()
+                .flat_map(|list| list.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let nal_unit = base64::engine::general_purpose::STANDARD
                     .decode(set)
                     .map_err(|e| Error::Other(format!("{key}: {e}")))?;

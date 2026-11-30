@@ -39,6 +39,7 @@ enum Control {
     Session(RtcpSessionControl),
     BitrateLimit(Option<f64>),
     Nack(NackControl),
+    Codepoints(Vec<(u32, u8)>),
 }
 
 type Seen = Arc<Mutex<Vec<Control>>>;
@@ -76,6 +77,9 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for Probe {
         }
         if let Some(control) = msg.message.custom::<NackControl>() {
             seen.push(Control::Nack(*control));
+        }
+        if let Some(codepoints) = msg.message.custom::<rtci::interceptor::FlowCodepoints>() {
+            seen.push(Control::Codepoints(codepoints.codepoints.clone()));
         }
         drop(seen);
         self.write_queue.push_back(msg);
@@ -494,5 +498,52 @@ fn the_rtcp_session_is_told_the_mid_of_each_sent_stream() -> TestResult {
     ];
     expected.sort();
     assert_eq!(identified, expected);
+    Ok(())
+}
+
+/// RFC 8836 section 2, requirement 9 ("The algorithm SHOULD attempt to leverage DSCP markings
+/// when they're available"): the congestion controller is told the codepoint of every stream
+/// the connection sends (`FlowCodepoints`), the media and RTX streams of an encoding with the
+/// encoding's RFC 8837 codepoint: DSCP 0 at the default priority (`low`) once the answer is
+/// applied, AF42 (36) after `setParameters` makes the video `medium`.
+#[test]
+fn the_congestion_controller_is_told_each_streams_codepoint() -> TestResult {
+    use rtci::peer_connection::priority::RTCPriorityType;
+    let (mut a, seen_a) = peer("apt=96", None)?;
+    let (mut b, _) = peer("apt=96", None)?;
+    let sender = a.add_track(video_track("camera", 0x0a0a_0a0a))?;
+    let (offer, _) = negotiate(&mut a, &mut b, str::to_owned)?;
+    let rtx_ssrc: u32 = media_sections(&offer)
+        .into_iter()
+        .find(|section| section[0].starts_with("m=video"))
+        .and_then(|video| {
+            video
+                .iter()
+                .find_map(|line| line.strip_prefix("a=ssrc-group:FID "))
+                .and_then(|group| group.split_whitespace().nth(1))
+                .map(str::to_owned)
+        })
+        .expect("an RTX SSRC")
+        .parse()?;
+    let last = |seen: &Seen| {
+        take(seen)
+            .into_iter()
+            .rev()
+            .find_map(|control| match control {
+                Control::Codepoints(codepoints) => Some(codepoints),
+                _ => None,
+            })
+    };
+    let mut expected = vec![(0x0a0a_0a0a, 0), (rtx_ssrc, 0)];
+    expected.sort_unstable();
+    assert_eq!(last(&seen_a), Some(expected), "at the default priority");
+
+    let mut rtp_sender = a.rtp_sender(sender).expect("the sender");
+    let mut parameters = rtp_sender.get_parameters().clone();
+    parameters.encodings[0].priority = RTCPriorityType::Medium;
+    rtp_sender.set_parameters(parameters, None)?;
+    let mut expected = vec![(0x0a0a_0a0a, 36), (rtx_ssrc, 36)];
+    expected.sort_unstable();
+    assert_eq!(last(&seen_a), Some(expected), "medium video is AF42");
     Ok(())
 }

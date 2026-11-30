@@ -376,6 +376,14 @@ pub struct RTCCertificate {
 
     /// Timestamp after which this certificate is no longer valid
     pub expires: SystemTime,
+
+    /// W3C webrtc-pc 4.9 `[[Origin]]`: the origin a certificate made by [`Self::deserialize`]
+    /// was serialized for (`RTCSerializedCertificate::origin`), or one the embedder sets.
+    /// `None` for a certificate this process made, which records no origin. A peer
+    /// connection with a document origin
+    /// ([`SettingEngineBuilder::with_document_origin`](crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_document_origin))
+    /// refuses a certificate whose origin is another one (W3C 4.4.1.1: `InvalidAccessError`).
+    pub origin: Option<String>,
 }
 
 /// A handle to an [`RTCCertificate`]'s private key (W3C webrtc-pc 4.9.2 `[[Handle]]`): it
@@ -505,6 +513,7 @@ impl RTCCertificate {
                 signing_key,
             ),
             expires,
+            origin: None,
         }
     }
 
@@ -568,9 +577,11 @@ impl RTCCertificate {
             return Err(Error::Other("Unsupported key_pair".to_owned()));
         };
         let provider = crypto::default_provider().map_err(crypto_error)?;
+        // The PKCS#8 copy rcgen hands out is the private key: overwritten before it is freed.
+        let pkcs8 = zeroize::Zeroizing::new(key_pair.serialize_der());
         let signing_key = provider
             .crypto()
-            .import_signing_key(scheme, &key_pair.serialize_der())
+            .import_signing_key(scheme, &pkcs8)
             .map_err(crypto_error)?;
         let params = CertificateParams::new(vec![shared::util::math_rand_alpha(16)])
             .map_err(|error| Error::Other(error.to_string()))?;
@@ -829,6 +840,7 @@ impl RTCCertificate {
         Self {
             dtls_certificate,
             expires,
+            origin: None,
         }
     }
 
@@ -866,6 +878,7 @@ impl RTCCertificate {
                 private_key: serialized.handle.0.clone(),
             },
             expires: serialized.expires,
+            origin: Some(serialized.origin.clone()),
         }
     }
 
@@ -1478,6 +1491,48 @@ mod test {
         Ok(())
     }
 
+    /// W3C webrtc-pc 4.9: a certificate's `[[Origin]]` is recorded when it is serialized and
+    /// comes back with it; 4.4.1.1: "If certificate.[[Origin]] is not same origin with
+    /// connection.[[DocumentOrigin]], throw an InvalidAccessError". A connection with a
+    /// document origin takes a certificate of that origin and one that records none, and
+    /// refuses one of another origin; a connection without one takes any.
+    #[test]
+    fn a_certificate_of_another_origin_is_refused() -> Result<()> {
+        use crate::peer_connection::RTCPeerConnectionBuilder;
+        use crate::peer_connection::configuration::RTCConfigurationBuilder;
+        use crate::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        let crypto = default_test_provider()?;
+        let made = RTCCertificate::generate_certificate(
+            crypto.crypto(),
+            SignatureScheme::EcdsaP256Sha256,
+            None,
+            SystemTime::now(),
+        )?;
+        let ours = RTCCertificate::deserialize(&made.serialize("https://a.example"));
+        let theirs = RTCCertificate::deserialize(&made.serialize("https://b.example"));
+        let build = |certificate: &RTCCertificate, origin: Option<&str>| {
+            let mut settings = SettingEngineBuilder::new();
+            if let Some(origin) = origin {
+                settings = settings.with_document_origin(origin);
+            }
+            RTCPeerConnectionBuilder::new()
+                .with_configuration(
+                    RTCConfigurationBuilder::new()
+                        .with_certificates(vec![certificate.clone()])
+                        .build(),
+                )
+                .with_setting_engine(settings.build())
+                .build(std::time::Instant::now())
+                .map(|_| ())
+        };
+        let a = Some("https://a.example");
+        assert_eq!(build(&theirs, a), Err(Error::InvalidAccessError));
+        assert_eq!(build(&ours, a), Ok(()));
+        assert_eq!(build(&made, a), Ok(()));
+        assert_eq!(build(&theirs, None), Ok(()));
+        Ok(())
+    }
+
     /// W3C webrtc-pc 4.9.2: serialization keeps expires, the certificate, the origin and a
     /// handle to the key, not the key; deserialization gives the same certificate back, which
     /// signs with the same key (the same fingerprints, the same public key).
@@ -1514,6 +1569,11 @@ mod test {
         let back = RTCCertificate::deserialize(&serialized);
         assert_eq!(back, cert);
         assert_eq!(back.expires, cert.expires);
+        assert_eq!(
+            cert.origin, None,
+            "a certificate made here records no origin"
+        );
+        assert_eq!(back.origin.as_deref(), Some("https://example.org"));
         assert_eq!(
             back.get_fingerprints(crypto.crypto())?,
             cert.get_fingerprints(crypto.crypto())?

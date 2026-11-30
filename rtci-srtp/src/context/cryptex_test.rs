@@ -255,11 +255,13 @@ fn check(profile: ProtectionProfile, vectors: &[Vector]) {
 
 #[test]
 fn cryptex_aes_cm_test_vectors() {
+    assert_eq!(AES_CM_VECTORS.len(), 6);
     check(ProtectionProfile::Aes128CmHmacSha1_80, AES_CM_VECTORS);
 }
 
 #[test]
 fn cryptex_aead_aes_gcm_test_vectors() {
+    assert_eq!(GCM_VECTORS.len(), 6);
     check(ProtectionProfile::AeadAes128Gcm, GCM_VECTORS);
 }
 

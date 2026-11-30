@@ -1,8 +1,7 @@
 #![no_main]
-use libfuzzer_sys::fuzz_target;
-use rtci_dtls::handshake::Handshake;
+//! The oracle is `rtci_dtls::fuzz_oracles::handshake_mod_unmarshal`, shared with the replay test of
+//! `fuzz/regressions/handshake_mod_unmarshal/` (`src/fuzz_regressions_test.rs`).
 
-fuzz_target!(|data: &[u8]| {
-    let mut cursor = std::io::Cursor::new(data);
-    let _ = Handshake::unmarshal(&mut cursor);
-});
+use libfuzzer_sys::fuzz_target;
+
+fuzz_target!(|data: &[u8]| rtci_dtls::fuzz_oracles::handshake_mod_unmarshal(data));

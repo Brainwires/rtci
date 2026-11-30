@@ -69,6 +69,10 @@ impl HandshakeMessageCertificate {
         while offset < payload_size {
             let certificate_len = reader.read_u24::<BigEndian>()? as usize;
             offset += HANDSHAKE_MESSAGE_CERTIFICATE_LENGTH_FIELD_SIZE;
+            // RFC 5246 7.4.2: ASN.1Cert<1..2^24-1>, every entry inside certificate_list.
+            if certificate_len == 0 || offset + certificate_len > payload_size {
+                return Err(Error::ErrInvalidPacketLength);
+            }
 
             // Grown with what is read, not sized by the three-octet length first: a short
             // message announcing a 16 MiB certificate must not cost a 16 MiB allocation.

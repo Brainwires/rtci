@@ -20,6 +20,8 @@ mod connection_id_test;
 #[cfg(test)]
 mod forged_change_cipher_spec_test;
 #[cfg(test)]
+mod handshake_order_test;
+#[cfg(test)]
 mod mbedtls_cid_kat_test;
 #[cfg(test)]
 mod openssl_kat_test;
@@ -371,6 +373,15 @@ impl DTLSConn {
     }
 
     /// Copies what the DTLS 1.3 association has reached into the state callers read.
+    /// DTLS 1.3: erases the exporter secret, in the association's state and in the DTLS 1.3
+    /// handshake that made it ([`crate::endpoint::Endpoint::forget_exporter_secret`]).
+    pub(crate) fn forget_exporter_secret(&mut self) {
+        self.state.forget_exporter_secret();
+        if let Some(v13) = &mut self.v13 {
+            v13.exporter_secret = None;
+        }
+    }
+
     pub(crate) fn sync_dtls13(&mut self) {
         let Some(v13) = &mut self.v13 else {
             return;
@@ -778,6 +789,21 @@ impl DTLSConn {
                 {
                     return VersionOutcome::Refuse(
                         AlertDescription::IllegalParameter,
+                        Error::ErrUnsupportedProtocolVersion,
+                    );
+                }
+                // RFC 8446 appendix D.2: "A client that attempts to send 0-RTT data MUST fail
+                // a connection if it receives a ServerHello with TLS 1.2 or older." The data
+                // went out with the ClientHello; no DTLS 1.2 handshake can account for it.
+                // The alert is protocol_version: the version is what is refused.
+                if self
+                    .state
+                    .tls13_offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.early_data.is_some())
+                {
+                    return VersionOutcome::Refuse(
+                        AlertDescription::ProtocolVersion,
                         Error::ErrUnsupportedProtocolVersion,
                     );
                 }
@@ -2197,9 +2223,9 @@ impl DTLSConn {
                             srv_cli_str(self.is_client),
                             err
                         );
-                        // Authenticated, it is the peer's: decode_error (RFC 5246 7.2.2). Not
-                        // reached today: the only message taken protected is a Finished, whose
-                        // body is whatever bytes it holds.
+                        // Authenticated, it is the peer's: decode_error (RFC 5246 7.2.2). The
+                        // only message taken protected is a Finished, and this is one whose
+                        // verify_data is not 12 bytes long.
                         if epoch != 0 {
                             return (
                                 true,

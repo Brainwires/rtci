@@ -379,6 +379,15 @@ pub struct DefaultInterceptorOptions {
     /// [`nack_repair_backlog_bound`](Self::nack_repair_backlog_bound)), whatever those are
     /// set to, so nothing sent is ever given up for a key frame.
     pub pacer_backlog: interceptor::PacerBacklog,
+    /// Whether audio takes part in the pacer's share by priority (RFC 8835 section 4.1: "each
+    /// stream at each level of priority is being given approximately twice the transmission
+    /// capacity ... of the level below", "independent of the media type"). `true` by default:
+    /// an audio stream that writes above its share while other streams wait in the pacer is
+    /// held to it, and audio within its share leaves the moment it is written, as before.
+    /// `false` in the `Chrome` profile: every audio packet leaves when written (libwebrtc paces
+    /// no audio). See
+    /// [`PacerBuilder::with_audio_in_share`](interceptor::PacerBuilder::with_audio_in_share).
+    pub pacer_audio_in_share: bool,
     /// Whether the path is probed for capacity above the target with short clusters of
     /// packets, as libwebrtc does. `true` by default: RFC 8836 section 2 asks that a
     /// congestion controller "adapt as quickly as possible to initial network conditions"
@@ -389,6 +398,12 @@ pub struct DefaultInterceptorOptions {
     /// (none without RTX negotiated). `false` sends only what the application writes. See
     /// [`CongestionControlBuilder::with_bandwidth_probing`](interceptor::CongestionControlBuilder::with_bandwidth_probing).
     pub bandwidth_probing: bool,
+    /// Whether, with [`Self::bandwidth_probing`], a cluster the application's media and the FEC
+    /// encoder leave unfilled is filled with padding-only packets on the RTX stream. `true` by
+    /// default, as libwebrtc; `false` (the `StrictRfc` profile) is RFC 7714 section 7.2's form,
+    /// RTP padding only to disguise a length: clusters then carry media and FEC alone. See
+    /// [`NackResponderBuilder::with_probe_padding`](interceptor::NackResponderBuilder::with_probe_padding).
+    pub probe_padding: bool,
     /// With [`Self::bandwidth_probing`], what is probed for after a large drop of the target
     /// ([`AfterDropProbe`](interceptor::AfterDropProbe)): the engine's repeated probe, or
     /// libwebrtc's single one (the `Chrome` profile). See
@@ -529,6 +544,13 @@ pub struct DefaultInterceptorOptions {
     /// amount follows the reported loss whatever the round trip. See
     /// `FecRate::with_latency_budget`.
     pub fec_latency_budget: Option<Duration>,
+    /// Whether the FEC encoders of [`Self::video_red_ulpfec`] and [`Self::video_flexfec`] fill
+    /// bandwidth probe clusters with FEC (RFC 8854 section 8: "when probing bandwidth ... FEC
+    /// data SHOULD be used as the additional data"), the NACK responder padding only what their
+    /// FEC does not fill. `true` by default; `false` in the `Chrome` profile, whose probes are
+    /// RTX padding as libwebrtc's are. See `UlpfecSendBuilder::with_probe_fill` and
+    /// `FlexFecSendBuilder::with_probe_fill`.
+    pub fec_probe_fill: bool,
     /// How the RTP circuit breaker takes s, the packet size of RFC 8083 section 4.3's TCP
     /// throughput equation: by default the mean size of the packets sent over the reporting
     /// intervals the sending rate is measured over;
@@ -582,6 +604,25 @@ pub struct DefaultInterceptorOptions {
     /// `ReceivedMedia` and `SendEstimate` cadences. 250 ms by default. See
     /// [`TwccReceiverBuilder::with_max_adaptive_interval`](interceptor::TwccReceiverBuilder::with_max_adaptive_interval).
     pub congestion_feedback_max_interval: Duration,
+    /// RFC 7164 section 5's form for RFC 8888 report timestamps ("generating or using NTP
+    /// timestamps during the entire last second of a day on which a positive leap second has
+    /// been scheduled SHOULD be avoided", one assumed at the end of every month): no RFC 8888
+    /// report is generated in the two seconds around a month end, and a received one stamped
+    /// there gives loss and arrival but no timing. `false` by default (the reports are congestion
+    /// control's input: two seconds without them cut the sender's rate, measured in audit row
+    /// RFC7164-5-3); `true` in the `StrictRfc` profile. See
+    /// [`Rfc8888Builder::with_leap_second_window`](interceptor::Rfc8888Builder::with_leap_second_window)
+    /// and
+    /// [`CongestionControlBuilder::with_leap_second_window`](interceptor::CongestionControlBuilder::with_leap_second_window).
+    pub rfc8888_leap_second_window: bool,
+    /// RFC 8836 section 2, requirement 8c: the congestion control feedback interval doubles
+    /// (up to 500 ms) while the path reads stable (no packet missing, the interarrival jitter
+    /// under 5 ms and no queue of 20 ms, for four reports in a row) and comes back at once when
+    /// it does not. `false` by default (measured: with it the capacity instrument's 1000 ms
+    /// queue cell lost audio for over a second in 64 to 69 % of calls against 29 %, audit row
+    /// RFC8836-2-8c); `true` in the `StrictRfc` profile. See
+    /// [`TwccReceiverBuilder::with_stability_stretch`](interceptor::TwccReceiverBuilder::with_stability_stretch).
+    pub congestion_feedback_stretch_when_stable: bool,
     /// Where the RTCP sessions draw their random numbers from (the report interval's
     /// variation, RFC 3550 section 6.3.1; the dither of early feedback, RFC 4585 section
     /// 3.5.2; their SSRC and CNAME): the provider's `random()` when one is given, as ICE, DTLS
@@ -635,7 +676,9 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
             .field("pacer_immediate_release", &self.pacer_immediate_release)
             .field("pacer_queue_overflow", &self.pacer_queue_overflow)
             .field("pacer_backlog", &self.pacer_backlog)
+            .field("pacer_audio_in_share", &self.pacer_audio_in_share)
             .field("bandwidth_probing", &self.bandwidth_probing)
+            .field("probe_padding", &self.probe_padding)
             .field("probe_after_drop", &self.probe_after_drop)
             .field("recovery_probing", &self.recovery_probing)
             .field("rapid_synchronisation", &self.rapid_synchronisation)
@@ -669,6 +712,7 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 &self.receiver_reference_time_on_audio,
             )
             .field("video_red_ulpfec", &self.video_red_ulpfec)
+            .field("fec_probe_fill", &self.fec_probe_fill)
             .field(
                 "ulpfec_zero_mutable_extensions",
                 &self.ulpfec_zero_mutable_extensions,
@@ -702,8 +746,16 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
             )
             .field("congestion_feedback_share", &self.congestion_feedback_share)
             .field(
+                "congestion_feedback_stretch_when_stable",
+                &self.congestion_feedback_stretch_when_stable,
+            )
+            .field(
                 "congestion_feedback_max_interval",
                 &self.congestion_feedback_max_interval,
+            )
+            .field(
+                "rfc8888_leap_second_window",
+                &self.rfc8888_leap_second_window,
             )
             .field("nack_max_nacks_per_packet", &self.nack_max_nacks_per_packet)
             .field(
@@ -730,7 +782,9 @@ impl DefaultInterceptorOptions {
             pacer_immediate_release: true,
             pacer_queue_overflow: interceptor::PacerQueueOverflow::default(),
             pacer_backlog: interceptor::PacerBacklog::default(),
+            pacer_audio_in_share: true,
             bandwidth_probing: true,
+            probe_padding: true,
             probe_after_drop: interceptor::AfterDropProbe::Repeated,
             recovery_probing: false,
             rapid_synchronisation: true,
@@ -749,6 +803,7 @@ impl DefaultInterceptorOptions {
             abs_send_time_on_audio: false,
             receiver_reference_time_on_audio: false,
             video_red_ulpfec: false,
+            fec_probe_fill: true,
             ulpfec_zero_mutable_extensions: false,
             video_flexfec: false,
             fec_latency_budget: Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
@@ -761,6 +816,8 @@ impl DefaultInterceptorOptions {
             congestion_feedback_cadence: interceptor::CongestionFeedbackCadence::ReceivedMedia,
             congestion_feedback_share: 0.05,
             congestion_feedback_max_interval: Duration::from_millis(250),
+            rfc8888_leap_second_window: false,
+            congestion_feedback_stretch_when_stable: false,
             rtcp_random: None,
             nack_max_nacks_per_packet: 0,
             nack_retransmission_rate_limit: interceptor::RetransmissionRateLimit::default(),
@@ -976,18 +1033,25 @@ pub fn register_default_interceptors_with_options(
         let one_decrease_per_round_trip = options.gcc_one_decrease_per_round_trip;
         let received_rate_bound = options.gcc_received_rate_bound;
         let send_rate_told_to_rtcp = options.rtcp_share_follows_send_rate;
+        let leap_second_window = options.rfc8888_leap_second_window;
+        let wall_clock = options.wall_clock;
         move |session: usize| {
             let estimator = Gcc::new(start, min, max)
                 .with_threshold_time_base(threshold_time_base)
                 .with_one_decrease_per_round_trip(one_decrease_per_round_trip)
                 .with_received_rate_bound(received_rate_bound);
-            CongestionControlBuilder::new(estimator)
+            let builder = CongestionControlBuilder::new(estimator)
                 .with_circuit_breaker(transports.breaker_for(session))
                 .with_unnegotiated_tmmbr(unnegotiated_tmmbr)
                 .with_bandwidth_probing(bandwidth_probing)
                 .with_after_drop_probe(probe_after_drop)
                 .with_recovery_probing(recovery_probing)
                 .with_send_rate_told_to_rtcp(send_rate_told_to_rtcp)
+                .with_leap_second_window(leap_second_window);
+            match wall_clock {
+                Some(anchor) => builder.with_wall_clock(anchor),
+                None => builder,
+            }
         }
     };
     let (congestion_control, handle) = congestion_control_builder(0).build_with_handle();
@@ -995,6 +1059,7 @@ pub fn register_default_interceptors_with_options(
     let pacer_immediate_release = options.pacer_immediate_release;
     let pacer_queue_overflow = options.pacer_queue_overflow;
     let pacer_backlog = options.pacer_backlog;
+    let pacer_audio_in_share = options.pacer_audio_in_share;
     let registry = registry
         .with_per_rtp_session(
             Slot::CongestionControl,
@@ -1023,6 +1088,7 @@ pub fn register_default_interceptors_with_options(
                     .with_immediate_release(pacer_immediate_release)
                     .with_queue_overflow(pacer_queue_overflow)
                     .with_backlog(pacer_backlog)
+                    .with_audio_in_share(pacer_audio_in_share)
                     .build()
             }),
         );
@@ -1045,12 +1111,18 @@ pub fn register_default_interceptors_with_options(
             media_engine,
             options.ulpfec_zero_mutable_extensions,
             options.fec_latency_budget,
+            options.fec_probe_fill,
         )?
     } else {
         registry
     };
     let registry = if options.video_flexfec {
-        video_flexfec(registry, media_engine, options.fec_latency_budget)?
+        video_flexfec(
+            registry,
+            media_engine,
+            options.fec_latency_budget,
+            options.fec_probe_fill,
+        )?
     } else {
         registry
     };
@@ -1354,7 +1426,9 @@ fn with_congestion_feedback_recorders(
     let cadence = options.congestion_feedback_cadence;
     let share = options.congestion_feedback_share;
     let max_interval = options.congestion_feedback_max_interval;
+    let stretch = options.congestion_feedback_stretch_when_stable;
     let wall_clock = options.wall_clock;
+    let leap_second_window = options.rfc8888_leap_second_window;
     // Each transport's arrivals are reported on that transport (the remote numbers each
     // transport on its own).
     let registry = if feedback.offers_twcc() {
@@ -1366,6 +1440,7 @@ fn with_congestion_feedback_recorders(
                     .with_cadence(cadence)
                     .with_feedback_share(share)
                     .with_max_adaptive_interval(max_interval)
+                    .with_stability_stretch(stretch)
                     .build()
             }),
         )
@@ -1379,7 +1454,9 @@ fn with_congestion_feedback_recorders(
                 let builder = Rfc8888Builder::new()
                     .with_cadence(cadence)
                     .with_feedback_share(share)
-                    .with_max_adaptive_interval(max_interval);
+                    .with_max_adaptive_interval(max_interval)
+                    .with_leap_second_window(leap_second_window)
+                    .with_stability_stretch(stretch);
                 match wall_clock {
                     Some(anchor) => builder.with_wall_clock(anchor),
                     None => builder,
@@ -1398,6 +1475,15 @@ fn with_congestion_feedback_recorders(
 /// It needs nothing negotiated: it reads the report blocks of the RTCP sender and receiver
 /// reports every RTP endpoint sends. A flow it stops is restarted only by the application,
 /// through the handle.
+///
+/// Its congestion breaker (RFC 8083 section 4.3) needs the round trip time. The breaker
+/// measures it from this endpoint's sender reports only when they pass it on the way out;
+/// with the RTCP session wire-ward of it ([`Slot::RtcpSession`], as the standard set places
+/// it) they do not, and the round trip time must be handed to the returned handle
+/// ([`CircuitBreakerHandle::report_round_trip_time`], or the congestion controller given the
+/// handle with `CongestionControlBuilder::with_circuit_breaker`). Without it only the RTCP
+/// timeout and media timeout breakers (sections 4.1 and 4.2) can trip.
+/// [`register_default_interceptors`] does this wiring itself.
 pub fn configure_circuit_breaker(registry: Registry) -> (Registry, CircuitBreakerHandle) {
     let (breaker, handle) = CircuitBreakerBuilder::new().build();
     (registry.with(Slot::CircuitBreaker, breaker), handle)
@@ -1507,6 +1593,7 @@ fn configure_nack_with(
                 .with_rate_limit(options.nack_retransmission_rate_limit)
                 .with_max_repair_age(max_repair_age)
                 .with_repair_backlog_bound(repair_backlog_bound)
+                .with_probe_padding(options.probe_padding)
                 .build()
         })
         .with(
@@ -1657,11 +1744,30 @@ pub fn configure_rtcp_reports_with(registry: Registry, session: RtcpSessionBuild
 /// remote streams that negotiated them with `a=rtcp-xr` (section 5.1). A stream that did not
 /// gets none. Part of [`register_default_interceptors`].
 ///
+/// The engine builds no jitter buffer, so the VoIP Metrics block's discard rate is 0 and its
+/// burst and gap metrics count lost packets only (RFC 3611 sections 4.7.1 and 4.7.2: nothing
+/// in this chain discards). An application that adds one of the engine's jitter buffers
+/// ([`Slot::JitterBuffer`]) MUST give it and the XR generator the same
+/// [`JitterBufferDiscards`](crate::interceptor::JitterBufferDiscards), replacing this slot's
+/// generator, or the block reports no discards while the buffer drops packets:
+///
 /// ```
-/// use rtci::interceptor::Registry;
+/// use rtci::interceptor::{
+///     JitterBufferBuilder, JitterBufferDiscards, Registry, Slot, XrReportBuilder,
+/// };
 /// use rtci::peer_connection::configuration::interceptor_registry::configure_extended_reports;
 ///
-/// let registry = configure_extended_reports(Registry::new());
+/// let discards = JitterBufferDiscards::new();
+/// let registry = configure_extended_reports(Registry::new())
+///     // Replaces the generator above (a slot holds one interceptor).
+///     .with(
+///         Slot::ExtendedReports,
+///         XrReportBuilder::new().with_jitter_buffer_discards(&discards).build(),
+///     )
+///     .with(
+///         Slot::JitterBuffer,
+///         JitterBufferBuilder::new().with_discard_count(&discards).build(),
+///     );
 /// # let _ = registry;
 /// ```
 pub fn configure_extended_reports(registry: Registry) -> Registry {
@@ -2525,16 +2631,19 @@ pub fn configure_video_red_ulpfec_with(
         media_engine,
         zero_mutable_extensions,
         Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
+        true,
     )
 }
 
 /// [`configure_video_red_ulpfec_with`], the encoder with `latency_budget`
-/// (`DefaultInterceptorOptions::fec_latency_budget`).
+/// (`DefaultInterceptorOptions::fec_latency_budget`) and `probe_fill`
+/// (`DefaultInterceptorOptions::fec_probe_fill`).
 fn video_red_ulpfec(
     registry: Registry,
     media_engine: &mut MediaEngine,
     zero_mutable_extensions: bool,
     latency_budget: Option<Duration>,
+    probe_fill: bool,
 ) -> Result<Registry> {
     let has = |media_engine: &MediaEngine, subtype: &str| {
         media_engine.video_codecs.iter().any(|codec| {
@@ -2578,6 +2687,7 @@ fn video_red_ulpfec(
             .with_flush_on_marker(true)
             .with_mutable_extensions_zeroed(zero_mutable_extensions)
             .with_latency_budget(latency_budget)
+            .with_probe_fill(probe_fill)
             .build();
     let tap = encoder.wire_tap();
     Ok(registry
@@ -2641,15 +2751,25 @@ pub fn configure_video_flexfec(
         registry,
         media_engine,
         Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
+        true,
     )
 }
 
 /// [`configure_video_flexfec`], the encoder with `latency_budget`
-/// (`DefaultInterceptorOptions::fec_latency_budget`).
+/// (`DefaultInterceptorOptions::fec_latency_budget`) and `probe_fill`
+/// (`DefaultInterceptorOptions::fec_probe_fill`).
+///
+/// The repair stream's first sequence number and RTP timestamp are the encoder's own draw from
+/// `rand`, as the NACK responder's RTX stream's first sequence number is: not from
+/// `DefaultInterceptorOptions::rtcp_random`, whose seeded draws are the RTCP report times. Two
+/// draws taken from it for the FlexFEC stream moved every report time after them, and with
+/// them the measurements seeded runs pin (an audio-only call's RTCP share, the feedback
+/// timing of a camera call; workspace run 46323736817, diagnostic run 46329367731).
 fn video_flexfec(
     registry: Registry,
     media_engine: &mut MediaEngine,
     latency_budget: Option<Duration>,
+    probe_fill: bool,
 ) -> Result<Registry> {
     let registered = media_engine.video_codecs.iter().any(|codec| {
         codec.rtp_codec.mime_type.eq_ignore_ascii_case(
@@ -2678,6 +2798,7 @@ fn video_flexfec(
     }
     let mut encoder = interceptor::FlexFecSendBuilder::new()
         .with_latency_budget(latency_budget)
+        .with_probe_fill(probe_fill)
         .build();
     let tap = encoder.wire_tap();
     Ok(registry

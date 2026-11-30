@@ -264,6 +264,40 @@ fn test_connect_carries_the_peer_address_and_yields_the_connection_id() -> Resul
     client.close()
 }
 
+/// RFC 8489 §9.2.5 for a Connect: its success carries the CONNECTION-ID the application
+/// opens a data connection for, and a forged one would bind that connection to someone else's
+/// peer. One without the allocation's integrity attribute is discarded and, over TCP, ends the
+/// transaction at once as an integrity violation.
+#[test]
+fn test_an_unsigned_connect_success_is_an_integrity_violation() -> Result<()> {
+    let now = Instant::now();
+    let server = TestServer::new()?;
+    let mut client = tcp_allocation(&server, now)?;
+    let tid = client.relay(relayed_addr())?.connect(now, peer())?;
+    let connect = server.next_request(&mut client);
+    assert!(
+        connect.contains(ATTR_MESSAGE_INTEGRITY),
+        "the Connect is signed"
+    );
+    server.answer(
+        &mut client,
+        now,
+        &connect,
+        CLASS_SUCCESS_RESPONSE,
+        vec![Box::new(ConnectionId(0x0102_0304))],
+        None,
+    )?;
+    match client.poll_event() {
+        Some(Event::ConnectError(id, to, RequestError::Failed(Error::ErrIntegrityMismatch))) => {
+            assert_eq!(id, tid);
+            assert_eq!(to, peer());
+        }
+        other => panic!("expected the integrity violation, got {other:?}"),
+    }
+    assert!(!client.has_transaction(&connect.transaction_id));
+    client.close()
+}
+
 /// RFC 6062 §4.3: several Connect requests may be outstanding, but never two for the same
 /// peer address.
 #[test]

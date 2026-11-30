@@ -909,6 +909,134 @@ fn test_query_received_by_unicast_is_answered_by_unicast_to_an_on_link_sender_on
     assert!(out[0].multicast());
 }
 
+/// Gives `conn` a datagram from `from` with the destination of its IP header
+/// (`Mdns::handle_datagram`), the socket's own address in `local_addr` as a driver of a
+/// wildcard-bound socket has it.
+fn deliver_with_destination(
+    conn: &mut Mdns,
+    now: Instant,
+    from: &str,
+    destination: &str,
+    bytes: &[u8],
+) {
+    conn.handle_datagram(
+        TaggedBytesMut {
+            now,
+            transport: TransportContext {
+                local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), MDNS_PORT),
+                peer_addr: from.parse().unwrap(),
+                transport_protocol: TransportProtocol::UDP,
+                ecn: None,
+            },
+            message: BytesMut::from(bytes),
+        },
+        ip(destination),
+    )
+    .unwrap();
+}
+
+/// A responder with the default configuration (no `with_destination_reported`) that has
+/// probed for and announced `UUID_1` at `HOST`.
+fn established_by_default(base: Instant) -> Mdns {
+    let mut conn = Mdns::new(base, MdnsConfig::default().with_jitter_seed(1));
+    assert!(conn.add_local_name(UUID_1, ip(HOST)));
+    run(&mut conn, base, ms(0), ms(10_000));
+    assert!(conn.poll_timeout().is_none(), "nothing is left to do");
+    conn
+}
+
+// RFC 6762 section 5.5: "When a Multicast DNS responder receives a query via direct unicast,
+// it SHOULD respond as it would for "QU" questions". With the default configuration, a
+// datagram handed over with the destination of its IP header is held to it: no setting.
+#[test]
+fn test_a_query_given_with_its_unicast_destination_is_answered_as_qu_by_default() {
+    let base = Instant::now();
+    let mut conn = established_by_default(base);
+    // A plain QM question (no QU bit), the record multicast within a quarter of its TTL.
+    let ask = question(UUID_1, TYPE_A, CLASS_IN);
+
+    deliver_with_destination(&mut conn, base + ms(20_000), PEER, HOST, &ask);
+    let out = sent(&mut conn, base);
+    assert_eq!(out.len(), 1, "one answer");
+    assert_eq!(out[0].to, PEER.parse().unwrap(), "by unicast, to the asker");
+    assert_eq!(out[0].msg.answers[0].addr(), Some(ip(HOST)));
+
+    // The same question at the group is answered on the group: the destination decided.
+    deliver_with_destination(&mut conn, base + ms(22_000), PEER, "224.0.0.251", &ask);
+    let out = sent(&mut conn, base);
+    assert_eq!(out.len(), 1);
+    assert!(
+        out[0].multicast(),
+        "a QM question at the group is answered there"
+    );
+
+    // As for a QU question (section 5.4): when the neighbours are due the record (not
+    // multicast within a quarter of its TTL, 30 s), the answer goes on the group.
+    deliver_with_destination(&mut conn, base + ms(60_000), PEER, HOST, &ask);
+    let out = sent(&mut conn, base);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].multicast());
+}
+
+// RFC 6762 section 5.5: responders "SHOULD check that the source address in the query packet
+// matches the local subnet for that link (or, in the case of IPv6, the source address has an
+// on-link prefix) and silently ignore the packet if not". By default the scope of the source
+// decides; with the link's subnets (`Mdns::set_on_link_subnets`, the driver's knowledge), the
+// subnets do.
+#[test]
+fn test_a_unicast_query_from_off_the_link_is_ignored_by_default_and_by_the_given_subnets() {
+    let base = Instant::now();
+    let ask = question(UUID_1, TYPE_A, CLASS_IN);
+
+    // Default: a public source is off the link, a private one on it.
+    let mut conn = established_by_default(base);
+    deliver_with_destination(&mut conn, base + ms(20_000), "203.0.113.5:5353", HOST, &ask);
+    assert!(sent(&mut conn, base).is_empty(), "ignored");
+    assert!(conn.poll_timeout().is_none(), "nothing planned either");
+    deliver_with_destination(&mut conn, base + ms(20_100), PEER, HOST, &ask);
+    assert_eq!(
+        sent(&mut conn, base).len(),
+        1,
+        "precondition: an on-link asker is answered"
+    );
+
+    // The link is 192.168.1.0/24: another private network is off it, behind a router.
+    let mut conn = established_by_default(base);
+    conn.set_on_link_subnets(vec![(ip("192.168.1.0"), 24)]);
+    deliver_with_destination(&mut conn, base + ms(20_000), "10.1.2.3:5353", HOST, &ask);
+    assert!(
+        sent(&mut conn, base).is_empty(),
+        "10.1.2.3 is not on 192.168.1.0/24"
+    );
+    assert!(conn.poll_timeout().is_none());
+    deliver_with_destination(&mut conn, base + ms(20_100), PEER, HOST, &ask);
+    let out = sent(&mut conn, base);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to, PEER.parse().unwrap());
+
+    // A link with a public prefix: its hosts are on it.
+    let mut conn = established_by_default(base);
+    conn.set_on_link_subnets(vec![(ip("203.0.113.0"), 24)]);
+    deliver_with_destination(&mut conn, base + ms(20_000), "203.0.113.5:5353", HOST, &ask);
+    let out = sent(&mut conn, base);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to, "203.0.113.5:5353".parse().unwrap());
+
+    // The same off-link query at the group is no unicast query: section 5.5 does not apply.
+    let mut conn = established_by_default(base);
+    conn.set_on_link_subnets(vec![(ip("192.168.1.0"), 24)]);
+    deliver_with_destination(
+        &mut conn,
+        base + ms(20_000),
+        "10.1.2.3:5353",
+        "224.0.0.251",
+        &ask,
+    );
+    let out = sent(&mut conn, base);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].multicast());
+}
+
 // RFC 6762 sections 6.7, 10.2: a query from another port is from a legacy resolver. It gets a
 // conventional DNS reply, straight back: its ID and question repeated, no cache-flush bit, a
 // TTL of at most ten seconds.

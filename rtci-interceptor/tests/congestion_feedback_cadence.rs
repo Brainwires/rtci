@@ -577,3 +577,84 @@ fn the_estimator_is_updated_within_every_response_time_under_the_drafts_cadence(
         "default: the rate is not low enough for the test: {longest:?}: {updates:?}"
     );
 }
+
+/// RFC 8836 section 2, requirement 8c, with `TwccReceiverBuilder::with_stability_stretch`:
+/// "When the channel is unstable ... backchannel feedback may be more frequent". One video
+/// stream, a frame of three packets every 40 ms with no loss and no jitter: after the first
+/// reports the interval is stretched (the precondition: the gaps before the loss are about
+/// twice the cadence's own, over 330 ms where the cadence gives at most 250). Then a packet
+/// goes missing 50 ms after a report: the report already scheduled at the stretched interval
+/// comes at the cadence's own interval after the last one instead (under 300 ms), not up to
+/// half a second later.
+#[test]
+fn with_the_stability_stretch_a_report_comes_sooner_once_a_packet_is_missing() {
+    let epoch = Instant::now();
+    let mut chain = Registry::new()
+        .with(
+            Slot::TwccReceiver,
+            TwccReceiverBuilder::new()
+                .with_stability_stretch(true)
+                .build(),
+        )
+        .build();
+    chain.bind_remote_stream(&stream(VIDEO, "video/VP8", TWCC));
+    let packet = |now: Instant, sequence_number: u16, transport: u16, timestamp: u32, marker| {
+        let mut packet = rtp(now, VIDEO, sequence_number, transport, marker);
+        if let Packet::Rtp(rtp) = &mut packet.message.packet {
+            rtp.header.timestamp = timestamp;
+        }
+        packet
+    };
+    let mut times = vec![];
+    let (mut sequence, mut transport) = (0u16, 0u16);
+    let mut lost_at = None;
+    for frame in 0..100u32 {
+        let at = Duration::from_millis(11 + 40 * u64::from(frame));
+        let now = epoch + at;
+        timers(&mut chain, epoch, now, &mut times);
+        if lost_at.is_none()
+            && at >= Duration::from_secs(3)
+            && times
+                .last()
+                .is_some_and(|last| at >= *last + Duration::from_millis(50))
+        {
+            // One packet of this frame never arrives.
+            sequence = sequence.wrapping_add(1);
+            lost_at = Some(at);
+        }
+        for part in 0..3u32 {
+            chain
+                .handle_read(packet(
+                    now + Duration::from_millis(u64::from(part)),
+                    sequence,
+                    transport,
+                    frame * 3600,
+                    part == 2,
+                ))
+                .unwrap();
+            sequence = sequence.wrapping_add(1);
+            transport = transport.wrapping_add(1);
+            collect(&mut chain, epoch, &mut times);
+        }
+    }
+    let lost_at = lost_at.expect("the precondition: a packet went missing");
+    let before: Vec<Duration> = times.iter().copied().filter(|t| *t < lost_at).collect();
+    let stretched = gaps(&before[before.len() - 3..]);
+    assert!(
+        stretched
+            .iter()
+            .all(|gap| *gap > Duration::from_millis(330)),
+        "the precondition: the interval was stretched before the loss: {stretched:?}"
+    );
+    let last = *before.last().expect("reports before the loss");
+    let next = times
+        .iter()
+        .copied()
+        .find(|t| *t > last)
+        .expect("a report after the loss");
+    assert!(
+        next - last < Duration::from_millis(300),
+        "the report came at the cadence's interval once the packet was missing: {:?} after the last",
+        next - last
+    );
+}

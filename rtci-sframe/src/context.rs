@@ -121,12 +121,23 @@ impl KeyContext {
         kid: u64,
         base_key: &[u8],
         role: Role,
-    ) -> Result<Self> {
-        let derived = derive_key_salt(crypto, suite, kid, base_key)?;
-        Ok(Self {
-            aead: SuiteAead::new(crypto, suite, &derived.key)?,
-            salt: derived.salt,
-            role,
+    ) -> Result<Box<Self>> {
+        // A key context lives in a heap block of its own (the store holds the box), so that
+        // moving it, in or out of the store or when the store grows, copies a pointer and not
+        // the salt: a `HashMap` that moves a value leaves its bytes in the bucket and frees the
+        // table without erasing it. It is derived and built in frames below this one over stack
+        // that has just been overwritten (so the bytes of the new value that no field writes,
+        // padding and the room of a smaller variant, carry nothing from earlier key work), and
+        // the stack is overwritten again afterwards (so no copy of the key or the salt is left
+        // in a dead frame, to be carried into a later heap value the same way; docs/key-erasure.md).
+        crypto::scrub_stack();
+        crypto::on_erased_stack(|| {
+            let derived = derive_key_salt(crypto, suite, kid, base_key)?;
+            Ok(Box::new(Self {
+                aead: SuiteAead::new(crypto, suite, &derived.key)?,
+                salt: derived.salt,
+                role,
+            }))
         })
     }
 
@@ -137,7 +148,7 @@ impl KeyContext {
         kid: u64,
         base_key: &[u8],
         replay_window: Option<usize>,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let replay = replay_window.map(ReplayWindow::new);
         Self::derive(crypto, suite, kid, base_key, Role::Recv { replay })
     }
@@ -244,10 +255,10 @@ pub struct SFrameContext {
     suite: CipherSuite,
     provider: Arc<dyn RTCCryptoProvider>,
     config: SFrameConfig,
-    keys: HashMap<u64, KeyContext>,
+    keys: HashMap<u64, Box<KeyContext>>,
     /// A decryption key that belongs to no sender, for ciphertexts that have none: see
     /// [`decrypt_uncounted`](Self::decrypt_uncounted). Made with the first decryption key.
-    decoy: Option<KeyContext>,
+    decoy: Option<Box<KeyContext>>,
     /// Reused to join header and metadata for a native AEAD.
     scratch: Vec<u8>,
     stats: SFrameStats,
@@ -387,7 +398,7 @@ impl SFrameContext {
     }
 
     /// Stores a decryption key derived elsewhere in this crate, replacing what `kid` held.
-    pub(crate) fn insert_key(&mut self, kid: u64, key: KeyContext) {
+    pub(crate) fn insert_key(&mut self, kid: u64, key: Box<KeyContext>) {
         self.keys.insert(kid, key);
     }
 
@@ -408,7 +419,7 @@ impl SFrameContext {
     /// What the key stored under `kid` is for, if there is one.
     #[must_use]
     pub fn key_usage(&self, kid: u64) -> Option<KeyUsage> {
-        self.keys.get(&kid).map(KeyContext::usage)
+        self.keys.get(&kid).map(|key| key.usage())
     }
 
     /// The number of keys stored.

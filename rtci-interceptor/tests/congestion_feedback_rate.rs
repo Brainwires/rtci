@@ -600,7 +600,21 @@ fn a_low_starting_sender_gets_feedback_every_100_ms() {
                         "{rate} bit/s, {layers} layers: the {side}'s RTCP is {:.2}% of the media",
                         share * 100.0
                     );
+                    // RFC 3550 6.2: the interval is scaled to keep RTCP at its fraction of the
+                    // session bandwidth (5%, half each for two members that are not all
+                    // senders' quarter: about 2.5% a side), not only under it. A side whose
+                    // regular RTCP stopped or thinned out would pass the bound above; at 0.2%
+                    // the margin under the RFC share is more than tenfold.
+                    assert!(
+                        share >= 0.002,
+                        "{rate} bit/s, {layers} layers: the {side}'s RTCP is only {:.3}% of the media",
+                        share * 100.0
+                    );
                 }
+                assert!(
+                    measured.sender_datagrams_per_second > 0.0,
+                    "{rate} bit/s, {layers} layers: the sender sent no RTCP"
+                );
             }
         }
     }

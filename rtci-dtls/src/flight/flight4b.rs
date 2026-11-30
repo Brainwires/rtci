@@ -39,17 +39,17 @@ impl Flight for Flight4b {
         cache: &HandshakeCache,
         cfg: &HandshakeConfig,
     ) -> Result<Box<dyn Flight>, (Option<Alert>, Option<Error>)> {
-        let Ok((_, msgs)) = cache.full_pull_map(
-            state.handshake_recv_sequence,
-            &[HandshakeCachePullRule {
-                typ: HandshakeType::Finished,
-                epoch: cfg.initial_epoch + 1,
-                is_client: true,
-                optional: false,
-            }],
-        ) else {
-            return Err((None, None));
-        };
+        let (_, msgs) = cache
+            .full_pull_map(
+                state.handshake_recv_sequence,
+                &[HandshakeCachePullRule {
+                    typ: HandshakeType::Finished,
+                    epoch: cfg.initial_epoch + 1,
+                    is_client: true,
+                    optional: false,
+                }],
+            )
+            .map_err(pull_failure)?;
         let Some(HandshakeMessage::Finished(finished)) = msgs.get(&HandshakeType::Finished) else {
             return Err(fatal(
                 AlertDescription::InternalError,

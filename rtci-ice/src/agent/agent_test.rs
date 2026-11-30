@@ -237,10 +237,13 @@ fn test_handle_peer_reflexive_udp_pflx_candidate() -> Result<()> {
     let remote_addr = SocketAddr::from_str("172.17.0.3:999")?;
 
     let (username, local_pwd, tie_breaker) = {
-        a.ufrag_pwd.remote_credentials = Some(Credentials {
-            ufrag: "".to_string(),
-            pwd: "".to_string(),
-        });
+        a.ufrag_pwd.remote_credentials = Some(
+            Credentials {
+                ufrag: "".to_string(),
+                pwd: "".to_string(),
+            }
+            .into(),
+        );
         (
             a.ufrag_pwd.local_credentials.ufrag.to_owned() + ":",
             a.ufrag_pwd.local_credentials.pwd.clone(),
@@ -316,10 +319,13 @@ fn test_handle_peer_reflexive_unknown_remote() -> Result<()> {
             SocketAddr::from_str("0.0.0.0:0")?,
             Duration::from_secs(4),
         )];
-        a.ufrag_pwd.remote_credentials = Some(Credentials {
-            ufrag: "".to_string(),
-            pwd: "".to_string(),
-        });
+        a.ufrag_pwd.remote_credentials = Some(
+            Credentials {
+                ufrag: "".to_string(),
+                pwd: "".to_string(),
+            }
+            .into(),
+        );
         "".to_string()
     };
 
@@ -434,10 +440,13 @@ fn test_role_conflict_both_controlling_smaller_tiebreaker_switches() -> Result<(
     agent.add_remote_candidate(remote_candidate)?;
 
     // Set remote credentials
-    agent.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote_ufrag".to_string(),
-        pwd: "remote_pwd".to_string(),
-    });
+    agent.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote_ufrag".to_string(),
+            pwd: "remote_pwd".to_string(),
+        }
+        .into(),
+    );
 
     let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
     let local_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
@@ -557,10 +566,13 @@ fn test_role_conflict_both_controlling_larger_tiebreaker_stays() -> Result<()> {
     agent.add_remote_candidate(remote_candidate)?;
 
     // Set remote credentials
-    agent.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote_ufrag".to_string(),
-        pwd: "remote_pwd".to_string(),
-    });
+    agent.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote_ufrag".to_string(),
+            pwd: "remote_pwd".to_string(),
+        }
+        .into(),
+    );
 
     let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
     let local_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
@@ -645,10 +657,13 @@ fn test_controlling_agent_answers_use_candidate_without_ice_controlling() -> Res
     };
     agent.add_remote_candidate(remote_host_config.new_candidate_host()?)?;
 
-    agent.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote_ufrag".to_string(),
-        pwd: "remote_pwd".to_string(),
-    });
+    agent.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote_ufrag".to_string(),
+            pwd: "remote_pwd".to_string(),
+        }
+        .into(),
+    );
 
     let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
     let local_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
@@ -737,10 +752,13 @@ fn test_role_conflict_both_controlled_larger_tiebreaker_switches() -> Result<()>
     agent.add_remote_candidate(remote_candidate)?;
 
     // Set remote credentials
-    agent.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote_ufrag".to_string(),
-        pwd: "remote_pwd".to_string(),
-    });
+    agent.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote_ufrag".to_string(),
+            pwd: "remote_pwd".to_string(),
+        }
+        .into(),
+    );
 
     let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
     let local_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
@@ -841,10 +859,13 @@ fn test_role_conflict_both_controlled_smaller_tiebreaker_stays() -> Result<()> {
     agent.add_remote_candidate(remote_candidate)?;
 
     // Set remote credentials
-    agent.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote_ufrag".to_string(),
-        pwd: "remote_pwd".to_string(),
-    });
+    agent.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote_ufrag".to_string(),
+            pwd: "remote_pwd".to_string(),
+        }
+        .into(),
+    );
 
     let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
     let local_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
@@ -969,8 +990,44 @@ fn test_candidate_type_filtering() -> Result<()> {
     Ok(())
 }
 
-// Verify that check_keepalive sends a STUN ping even when media traffic has
-// recently updated the candidate timestamps (RFC 7675).
+/// The keepalives of the selected pair (RFC 8445 section 11, RFC 7675 section 5.1): sent
+/// every interval while media flows, whatever the candidates last saw. Each is decoded: a
+/// STUN Binding request (the format every ICE peer answers) to the selected remote
+/// candidate, authenticated as a connectivity check is (USERNAME "remote:local",
+/// MESSAGE-INTEGRITY with the peer's password, FINGERPRINT), and a new transaction each time
+/// (RFC 7675 section 5.1: consent requests are not retransmitted).
+fn keepalives(a: &mut Agent) -> Vec<Message> {
+    let remote: SocketAddr = "1.2.3.4:12340".parse().unwrap();
+    let username = format!("remoteufrag:{}", a.ufrag_pwd.local_credentials.ufrag);
+    a.write_outs
+        .drain(..)
+        .map(|out| {
+            assert_eq!(
+                out.transport.peer_addr, remote,
+                "sent to the selected remote"
+            );
+            let mut m = Message {
+                raw: out.message.to_vec(),
+                ..Message::default()
+            };
+            m.decode().expect("a STUN message");
+            assert_eq!(m.typ, BINDING_REQUEST);
+            assert_eq!(
+                TextAttribute::get_from_as(&m, ATTR_USERNAME).map(|u| u.text),
+                Ok(username.clone())
+            );
+            MessageIntegrity::check(
+                &mut m.clone(),
+                b"remotepwd",
+                test_crypto_provider().crypto(),
+            )
+            .expect("MESSAGE-INTEGRITY with the remote password");
+            FINGERPRINT.check(&m).expect("FINGERPRINT");
+            m
+        })
+        .collect()
+}
+
 #[test]
 fn test_keepalive_sent_during_media_flow() -> Result<()> {
     let mut a = Agent::new(
@@ -1008,10 +1065,13 @@ fn test_keepalive_sent_during_media_flow() -> Result<()> {
     .new_candidate_relay()?;
     a.add_remote_candidate(relay_remote)?;
 
-    a.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remoteufrag".to_string(),
-        pwd: "remotepwd".to_string(),
-    });
+    a.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remoteufrag".to_string(),
+            pwd: "remotepwd".to_string(),
+        }
+        .into(),
+    );
     a.is_controlling = true;
 
     a.add_pair(0, 0);
@@ -1032,8 +1092,10 @@ fn test_keepalive_sent_during_media_flow() -> Result<()> {
 
     // First call should send a consent ping immediately
     a.check_keepalive(base);
-    assert!(
-        !a.write_outs.is_empty(),
+    let first = keepalives(&mut a);
+    assert_eq!(
+        first.len(),
+        1,
         "check_keepalive must send a STUN ping even when media timestamps are fresh"
     );
 
@@ -1052,9 +1114,15 @@ fn test_keepalive_sent_during_media_flow() -> Result<()> {
     // Advance virtual time past the longest interval (1.2 times 5 seconds): the next ping goes
     // out, instantly and reproducibly.
     a.check_keepalive(base + Duration::from_millis(6001));
-    assert!(
-        !a.write_outs.is_empty(),
+    let second = keepalives(&mut a);
+    assert_eq!(
+        second.len(),
+        1,
         "check_keepalive must send again once the consent interval has elapsed"
+    );
+    assert_ne!(
+        first[0].transaction_id, second[0].transaction_id,
+        "each keepalive is a new transaction"
     );
 
     a.close()?;
@@ -1284,10 +1352,13 @@ fn test_handle_inbound_request_defers_failing_connectivity_check() -> Result<()>
     let local_priority = local_candidate.priority();
     a.add_local_candidate(local_candidate)?;
 
-    a.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "".to_string(),
-        pwd: "".to_string(),
-    });
+    a.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "".to_string(),
+            pwd: "".to_string(),
+        }
+        .into(),
+    );
     let username = a.ufrag_pwd.local_credentials.ufrag.clone() + ":";
     let local_pwd = a.ufrag_pwd.local_credentials.pwd.clone();
     let tie_breaker = a.tie_breaker;
@@ -1591,10 +1662,13 @@ fn test_staged_ice_restart_keeps_live_session_authenticating() -> Result<()> {
     let local_priority = local_candidate.priority();
     a.add_local_candidate(local_candidate)?;
 
-    a.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: String::new(),
-        pwd: String::new(),
-    });
+    a.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: String::new(),
+            pwd: String::new(),
+        }
+        .into(),
+    );
 
     let original = a.ufrag_pwd.local_credentials.clone();
     let remote_addr = SocketAddr::from_str("172.17.0.3:999")?;
@@ -1868,10 +1942,13 @@ fn test_controlling_rechecks_failed_pair_on_inbound_binding_request() -> Result<
     .new_candidate_host()?;
     a.add_remote_candidate(remote_candidate)?;
 
-    a.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote_ufrag".to_string(),
-        pwd: "remote_pwd".to_string(),
-    });
+    a.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote_ufrag".to_string(),
+            pwd: "remote_pwd".to_string(),
+        }
+        .into(),
+    );
 
     assert_eq!(a.candidate_pairs.len(), 1);
     // The pair's check timed out and the pair failed.
@@ -1978,10 +2055,13 @@ fn test_pending_binding_requests_are_bounded() -> Result<()> {
     }
     .new_candidate_host()?;
     a.add_remote_candidate(remote_candidate)?;
-    a.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote_ufrag".to_string(),
-        pwd: "remote_pwd".to_string(),
-    });
+    a.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote_ufrag".to_string(),
+            pwd: "remote_pwd".to_string(),
+        }
+        .into(),
+    );
     assert_eq!(a.candidate_pairs.len(), 1);
     a.pending_binding_requests.clear();
 
@@ -2090,10 +2170,13 @@ fn test_role_conflict_needs_message_integrity() -> Result<()> {
     agent.add_remote_candidate(remote_candidate)?;
 
     // Set remote credentials
-    agent.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote_ufrag".to_string(),
-        pwd: "remote_pwd".to_string(),
-    });
+    agent.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote_ufrag".to_string(),
+            pwd: "remote_pwd".to_string(),
+        }
+        .into(),
+    );
 
     let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
     let local_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
@@ -2497,10 +2580,13 @@ fn test_mdns_resolved_candidates_respect_the_remote_candidate_cap() -> Result<()
 /// A Binding request that passes `handle_inbound`'s username and MESSAGE-INTEGRITY checks, as
 /// the controlled peer sends it.
 fn authenticated_check_from_controlled(a: &mut Agent) -> Result<Message> {
-    a.ufrag_pwd.remote_credentials = Some(Credentials {
-        ufrag: "remote".to_string(),
-        pwd: "remotepasswordremotepassword".to_string(),
-    });
+    a.ufrag_pwd.remote_credentials = Some(
+        Credentials {
+            ufrag: "remote".to_string(),
+            pwd: "remotepasswordremotepassword".to_string(),
+        }
+        .into(),
+    );
     let username = a.ufrag_pwd.local_credentials.ufrag.clone() + ":remote";
     let mut msg = Message::new();
     msg.build(&[
@@ -2765,14 +2851,15 @@ fn test_published_mdns_host_candidates_resolve_at_the_peer() -> Result<()> {
     assert_eq!(b.mdns_queries.len(), 2);
 
     b.handle_timeout(now)?;
-    assert_eq!(carry_mdns(&mut b, "192.168.1.4", &mut a, now)?, 2);
-    // Each query asks two questions (A and AAAA): the answers wait 20 to 120 ms (RFC 6762
-    // section 6.3).
-    assert_eq!(carry_mdns(&mut a, "192.168.1.3", &mut b, now)?, 0);
-    let later = now + Duration::from_millis(120);
-    a.handle_timeout(later)?;
-    assert_eq!(carry_mdns(&mut a, "192.168.1.3", &mut b, later)?, 2);
-    b.handle_timeout(later)?;
+    // An A and an AAAA question for each name, each in a message of its own (Chromium's
+    // responder ignores a message of more than one question).
+    assert_eq!(carry_mdns(&mut b, "192.168.1.4", &mut a, now)?, 4);
+    // A one-question query about a name of A's own is answered at once (RFC 6762 sections 6,
+    // 6.3): the address record, and the NSEC record for the family the name lacks, where the
+    // per-record multicast gap lets it go.
+    let answers = carry_mdns(&mut a, "192.168.1.3", &mut b, now)?;
+    assert!((2..=4).contains(&answers), "{answers} answers");
+    b.handle_timeout(now)?;
 
     let mut resolved: Vec<SocketAddr> = b.remote_candidates.iter().map(|c| c.addr()).collect();
     resolved.sort();

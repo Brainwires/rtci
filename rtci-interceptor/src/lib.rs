@@ -269,13 +269,16 @@ pub use audio_red::{
     AudioRedundancy, RED_AUDIO_DEFAULT_MAX_PAYLOAD_SIZE, RED_AUDIO_DEFAULT_REDUNDANCY,
     RED_AUDIO_LOSS_ON, RedAudioBuilder, RedAudioInterceptor, RedundantEncoding,
 };
-pub use cc::estimator::{BandwidthEstimator, ConstantBitrate, EstimatorStats};
+pub use cc::estimator::{BandwidthEstimator, ConstantBitrate, EstimatorStats, FlowCodepoints};
 pub use cc::fec_rate::{
     FEC_DEFAULT_LATENCY_BUDGET, FecRate, LossPattern as FecLossPattern, MIN_LOSS as FEC_MIN_LOSS,
 };
 pub use cc::feedback::{CongestionFeedbackFormat, negotiated_congestion_feedback};
 pub use cc::feedback_cadence::{
     CongestionFeedbackCadence, PER_FRAME_INTERVAL, PER_FRAME_MAX_INTERVAL,
+    STABLE_JITTER as STABLE_FEEDBACK_JITTER, STABLE_MAX_INTERVAL as STABLE_FEEDBACK_MAX_INTERVAL,
+    STABLE_QUEUE as STABLE_FEEDBACK_QUEUE, STABLE_REPORTS as STABLE_FEEDBACK_REPORTS,
+    STABLE_STRETCH as STABLE_FEEDBACK_STRETCH,
 };
 pub use cc::interceptor::{
     CongestionControlBuilder, CongestionControlHandle, CongestionControlInterceptor,
@@ -370,6 +373,7 @@ pub use intervalpli::generator::{
 pub use jitterbuffer::buffer::{
     JitterBuffer, JitterBufferStats, Rejected, State as JitterBufferState,
 };
+pub use jitterbuffer::discards::JitterBufferDiscards;
 pub use jitterbuffer::receiver::{
     DEFAULT_CAPACITY as JITTER_BUFFER_DEFAULT_CAPACITY,
     DEFAULT_DEPTH as JITTER_BUFFER_DEFAULT_DEPTH, JitterBufferBuilder, JitterBufferInterceptor,

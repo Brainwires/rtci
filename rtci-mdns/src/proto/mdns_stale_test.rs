@@ -138,3 +138,23 @@ fn test_one_unanswered_query_or_an_answered_pair_keeps_the_record() {
     run(&mut conn, base, ms(2_100), ms(20_000));
     assert!(cached(&mut conn, base + ms(20_000)));
 }
+
+/// Section 10.4's queries are asked as every query of this crate is (RFC 6762 section 5.3;
+/// Chromium's responder drops a query of more than one question): an A and then an AAAA
+/// question, each in a message of its own, for each of the two queries.
+#[test]
+fn test_reconfirmation_queries_carry_one_question_each() {
+    let base = Instant::now();
+    let mut conn = caching(base);
+    assert!(conn.reconfirm(base, UUID_1));
+    let out = run(&mut conn, base, ms(0), ms(5_000));
+    let queries: Vec<&Sent> = out.iter().filter(|s| !s.is_response()).collect();
+    assert_eq!(queries.len(), 4, "two queries, two messages each");
+    for packet in &queries {
+        assert_eq!(packet.msg.questions.len(), 1, "one question a message");
+        assert_eq!(&packet.raw[4..6], &[0, 1], "QDCOUNT 1");
+        assert_eq!(packet.msg.questions[0].name, format!("{UUID_1}."));
+        assert!(!packet.msg.questions[0].unicast);
+    }
+    assert_eq!(query_rounds(&out), vec![ms(0), ms(1_000)]);
+}

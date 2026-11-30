@@ -11,6 +11,10 @@ Checks each crate's `[dependencies]` / `[dev-dependencies]` / `[build-dependenci
   `rtci-crypto`.
 * `rand`. It is an entropy source, not a crypto implementation, appears in no public signature,
   and is a documented exception (see `docs/crypto-provider-decisions.md`).
+* `aes` as a dev-dependency of `rtci-srtp` and `rtci-dtls` only (`TEST_MODEL_ALLOWED`). Their
+  key residue measurements build RustCrypto's cipher objects to learn the form its portable
+  code keeps a key in, and look for that form in memory (`rtci-srtp/tests/portable_aes`). The
+  tests encrypt nothing with it and no build of either crate links it.
 
 Run from the workspace root. Exits non-zero and prints offenders on failure.
 """
@@ -50,6 +54,12 @@ CRYPTO_IMPLEMENTATIONS = {
 # so these stay in the crates that own X.509 handling.
 CERTIFICATE_FORMAT_ALLOWED = {"rcgen", "rustls", "x509-parser", "der-parser", "pem"}
 
+# (crate, dependency) pairs allowed in a `[dev-dependencies]` section only (or a
+# `[target.*.dev-dependencies]` one): see the module docstring.
+TEST_MODEL_ALLOWED = {("rtci-srtp", "aes"), ("rtci-dtls", "aes")}
+
+DEV_DEPENDENCY_SECTION = re.compile(r"^\[(?:target\.[^\]]+\.)?dev-dependencies\]$")
+
 DEPENDENCY_SECTION = re.compile(
     r"^\[(?:target\.[^\]]+\.)?(?:dev-|build-)?dependencies\]$"
 )
@@ -57,19 +67,24 @@ SECTION = re.compile(r"^\[.*\]$")
 DEPENDENCY_NAME = re.compile(r"^([A-Za-z0-9_-]+)\s*[.=]")
 
 
-def dependencies_of(manifest: Path) -> set[str]:
+def dependencies_of(manifest: Path, crate: str) -> set[str]:
     names: set[str] = set()
     in_dependencies = False
+    in_dev = False
     for line in manifest.read_text().splitlines():
         stripped = line.strip()
         if SECTION.match(stripped):
             in_dependencies = bool(DEPENDENCY_SECTION.match(stripped))
+            in_dev = bool(DEV_DEPENDENCY_SECTION.match(stripped))
             continue
         if not in_dependencies:
             continue
         match = DEPENDENCY_NAME.match(stripped)
         if match:
-            names.add(match.group(1))
+            name = match.group(1)
+            if in_dev and (crate, name) in TEST_MODEL_ALLOWED:
+                continue
+            names.add(name)
     return names
 
 
@@ -80,7 +95,7 @@ def main() -> int:
         crate = manifest.parent.name if manifest.parent.name else "rtci"
         if crate == "rtci-crypto":
             continue
-        found = dependencies_of(manifest) & CRYPTO_IMPLEMENTATIONS
+        found = dependencies_of(manifest, crate) & CRYPTO_IMPLEMENTATIONS
         for dependency in sorted(found):
             offenders.append(f"{manifest_path}: {dependency}")
 

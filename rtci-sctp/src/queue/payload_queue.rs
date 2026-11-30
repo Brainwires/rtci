@@ -1,4 +1,4 @@
-use crate::chunk::chunk_payload_data::{ChunkPayloadData, MessageId, MessageReliability};
+use crate::chunk::chunk_payload_data::{ChunkPayloadData, MessageId};
 use crate::chunk::chunk_selective_ack::GapAckBlock;
 use crate::util::*;
 
@@ -130,9 +130,11 @@ impl PayloadQueue {
         if p.beginning_fragment && p.ending_fragment {
             return None;
         }
-        match p.reliability {
-            MessageReliability::Reliable => None,
-            _ => p.message_id,
+        // A message of the priority policy (RFC 7496 3.2) is never abandoned once sent.
+        if p.reliability.limits_retransmission() {
+            p.message_id
+        } else {
+            None
         }
     }
 
@@ -430,6 +432,7 @@ impl PayloadQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk::chunk_payload_data::MessageReliability;
     use bytes::Bytes;
 
     #[test]

@@ -198,9 +198,25 @@ pub(crate) fn signed_with_sha1(der: &[u8]) -> bool {
     })
 }
 
+/// Whether a certificate of `chain` is issued by one of `authorities` (the DER of X.501 Names,
+/// from a certificate_authorities extension), or is one of them: RFC 8446 section 4.4.2.3.
+/// `true` when `authorities` is empty (no extension).
+pub(crate) fn issued_by_one_of(chain: &[CertificateDer<'static>], authorities: &[Vec<u8>]) -> bool {
+    authorities.is_empty()
+        || chain.iter().any(|der| {
+            x509_parser::parse_x509_certificate(der.as_ref()).is_ok_and(|(_, certificate)| {
+                let tbs = &certificate.tbs_certificate;
+                authorities.iter().any(|name| {
+                    name.as_slice() == tbs.issuer.as_raw()
+                        || name.as_slice() == tbs.subject.as_raw()
+                })
+            })
+        })
+}
+
 /// Whether a certificate is self-signed: it begins a certification path, so its signature
 /// is not validated and may use an algorithm the peer did not list (RFC 8446 section 4.2.3).
-fn is_self_signed(der: &[u8]) -> bool {
+pub(crate) fn is_self_signed(der: &[u8]) -> bool {
     x509_parser::parse_x509_certificate(der).is_ok_and(|(_, certificate)| {
         certificate.tbs_certificate.issuer.as_raw() == certificate.tbs_certificate.subject.as_raw()
     })

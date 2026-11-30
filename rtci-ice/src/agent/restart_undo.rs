@@ -9,8 +9,8 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct RestartUndo {
     connection_state: ConnectionState,
-    local_credentials: Credentials,
-    remote_credentials: Option<Credentials>,
+    local_credentials: ErasedCredentials,
+    remote_credentials: Option<ErasedCredentials>,
     local_candidates: Vec<Candidate>,
     remote_candidates: Vec<Candidate>,
     candidate_pairs: Vec<CandidatePair>,
@@ -18,6 +18,7 @@ pub(crate) struct RestartUndo {
     selected_pair: Option<usize>,
     previous_media_path: Option<MediaPath>,
     previous_generation: Option<PreviousGeneration>,
+    previous_media_path_type: Option<CandidateType>,
     pending_binding_requests: Vec<BindingRequest>,
     early_requests: Vec<EarlyRequest>,
     triggered_queue: VecDeque<(usize, usize)>,
@@ -33,6 +34,7 @@ pub(crate) struct RestartUndo {
     tie_breaker: u64,
     ice_generation: u64,
     mdns_known_public: KnownPublicAddresses,
+    mdns_deferred_renames: Vec<(String, String)>,
 }
 
 impl Agent {
@@ -59,6 +61,7 @@ impl Agent {
                 selected_pair: self.selected_pair,
                 previous_media_path: self.previous_media_path,
                 previous_generation: self.previous_generation.clone(),
+                previous_media_path_type: self.previous_media_path_type,
                 pending_binding_requests: self.pending_binding_requests.clone(),
                 early_requests: self.early_requests.clone(),
                 triggered_queue: self.triggered_queue.clone(),
@@ -74,6 +77,7 @@ impl Agent {
                 tie_breaker: self.tie_breaker,
                 ice_generation: self.ice_generation,
                 mdns_known_public: self.mdns_known_public.clone(),
+                mdns_deferred_renames: self.mdns_deferred_renames.clone(),
             }),
         };
         self.apply_restart(now, keep_local_candidates)?;
@@ -129,6 +133,7 @@ impl Agent {
         self.selected_pair = undo.selected_pair;
         self.previous_media_path = undo.previous_media_path;
         self.previous_generation = undo.previous_generation;
+        self.previous_media_path_type = undo.previous_media_path_type;
         self.pending_binding_requests = undo.pending_binding_requests;
         self.early_requests = undo.early_requests;
         self.triggered_queue = undo.triggered_queue;
@@ -136,6 +141,7 @@ impl Agent {
         // The generation taken back is gone: what its gathering showed public with it.
         self.ice_generation = undo.ice_generation;
         self.mdns_known_public = undo.mdns_known_public;
+        self.mdns_deferred_renames = undo.mdns_deferred_renames;
         self.local_gathering_complete = undo.local_gathering_complete;
         self.lite_update_raised = undo.lite_update_raised;
         self.lite_update_taken = undo.lite_update_taken;

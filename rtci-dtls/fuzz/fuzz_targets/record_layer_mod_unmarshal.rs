@@ -1,8 +1,7 @@
 #![no_main]
-use libfuzzer_sys::fuzz_target;
-use rtci_dtls::record_layer::RecordLayer;
+//! The oracle is `rtci_dtls::fuzz_oracles::record_layer_mod_unmarshal`, shared with the replay test of
+//! `fuzz/regressions/record_layer_mod_unmarshal/` (`src/fuzz_regressions_test.rs`).
 
-fuzz_target!(|data: &[u8]| {
-    let mut cursor = std::io::Cursor::new(data);
-    let _ = RecordLayer::unmarshal(&mut cursor);
-});
+use libfuzzer_sys::fuzz_target;
+
+fuzz_target!(|data: &[u8]| rtci_dtls::fuzz_oracles::record_layer_mod_unmarshal(data));

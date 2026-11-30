@@ -36,7 +36,9 @@ use rtci::peer_connection::configuration::media_engine::{
     MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine,
 };
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
-use rtci::peer_connection::event::{RTCPeerConnectionEvent, RTCTrackEvent};
+use rtci::peer_connection::event::{
+    RTCKeyFrameRequestOrigin, RTCPeerConnectionEvent, RTCTrackEvent,
+};
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::state::RTCPeerConnectionState;
 use rtci::peer_connection::transport::{
@@ -468,6 +470,9 @@ struct Sender {
     force_key: bool,
     sent: HashMap<u32, Bytes>,
     plis: u32,
+    /// The key-frame requests that reached the sender as a remote Picture Loss Indication
+    /// (`OnKeyFrameRequestOrigin`, `RemotePictureLossIndication`): PLIs on the wire.
+    remote_plis: u32,
     /// When set, each picture's last packet carries a Coordination of Video Orientation
     /// element (`write_rtp_with_video_orientation`), and the element of each picture is kept
     /// here by RTP timestamp.
@@ -732,6 +737,7 @@ impl Call {
                 force_key: true,
                 sent: HashMap::new(),
                 plis: 0,
+                remote_plis: 0,
                 orientations: None,
                 #[cfg(feature = "vp8")]
                 real: None,
@@ -1001,6 +1007,13 @@ impl Call {
                     RTCPeerConnectionEvent::OnKeyFrameRequest { .. } if i == 0 => {
                         self.sender.force_key = true;
                         self.sender.plis += 1;
+                    }
+                    RTCPeerConnectionEvent::OnKeyFrameRequestOrigin(event)
+                        if i == 0
+                            && event.origin
+                                == RTCKeyFrameRequestOrigin::RemotePictureLossIndication =>
+                    {
+                        self.sender.remote_plis += 1;
                     }
                     _ => {}
                 }
@@ -1363,6 +1376,78 @@ fn a_packet_lost_for_good_is_not_asked_for_once_playout_has_passed_it() -> Resul
         nacks.behind_horizon, 0,
         "NACKs for packets behind the horizon"
     );
+    Ok(())
+}
+
+/// RFC 4585 section 4.2: the receivers of a session whose `a=rtcp-fb` lines list `nack pli`
+/// "SHOULD provide feedback information as specified in this document using any of the RTCP
+/// feedback packets as specified in one of the 'rtcp-fb' attributes". The receive pipeline
+/// decides when the decoder needs a key frame (here: a packet lost for good, past the repair
+/// window); `VideoReceiver::poll` sends that request as a Picture Loss Indication, which
+/// reaches the sending peer from the wire (`RemotePictureLossIndication`), once per request,
+/// one for one. The section negotiated PLI (the precondition).
+#[test]
+fn the_receive_pipelines_key_frame_request_reaches_the_sender_as_a_pli() -> Result<()> {
+    let mut call = Call::new(Link::lossy(0.0, 0), 15, Some(500_000))?;
+    call.run_for(Duration::from_secs(3))?;
+    let negotiated = {
+        let id = call.receiver.receiver_id.expect("receiving");
+        call.receiver
+            .pc
+            .rtp_receiver(id)
+            .expect("receiver")
+            .get_parameters()
+            .rtp_parameters
+            .codecs
+            .iter()
+            .any(|c| {
+                c.rtp_codec
+                    .rtcp_feedback
+                    .iter()
+                    .any(|fb| fb.typ == "nack" && fb.parameter == "pli")
+            })
+    };
+    assert!(negotiated, "the precondition: `nack pli` was negotiated");
+    let before = (
+        call.receiver.video.as_ref().expect("receiving").plis_sent(),
+        call.sender.remote_plis,
+    );
+    assert_eq!(
+        before.0, before.1,
+        "every PLI before the loss arrived: {before:?}"
+    );
+    let next = call
+        .trace
+        .horizons
+        .last()
+        .map(|(_, h)| *h)
+        .expect("pictures played");
+    call.trace
+        .doomed
+        .lock()
+        .expect("doomed")
+        .push(next.wrapping_add(60));
+    call.run_for(Duration::from_secs(10))?;
+    let sent = call.receiver.video.as_ref().expect("receiving").plis_sent();
+    println!(
+        "MEASURE PLI: the pipeline asked {:?}; PLIs sent {sent}, PLIs read by the sender {}",
+        call.receiver.reasons, call.sender.remote_plis
+    );
+    assert!(
+        call.receiver
+            .reasons
+            .iter()
+            .any(|(_, r)| *r == KeyFrameReason::RepairWindow),
+        "the precondition: the pipeline asked for a key frame: {:?}",
+        call.receiver.reasons
+    );
+    assert!(sent > before.0, "the request went out as a PLI");
+    assert_eq!(
+        call.sender.remote_plis - before.1,
+        sent - before.0,
+        "each PLI the receiver sent reached the sender from the wire"
+    );
+    assert_eq!(call.receiver.corrupt, 0);
     Ok(())
 }
 

@@ -185,6 +185,10 @@ pub enum Error {
     /// No cipher suite for export_keying_material.
     #[error("no cipher suite for export_keying_material")]
     CipherSuiteUnset,
+    /// The association's exporter secret was erased once no more exports were needed
+    /// (RFC 8446 appendix E.1.4): nothing more can be exported from it.
+    #[error("the exporter secret was erased: nothing more can be exported")]
+    ExporterSecretForgotten,
     /// Export_keying_material hash.
     #[error("export_keying_material hash: {0}")]
     Hash(String),
@@ -1058,6 +1062,10 @@ pub enum Error {
     /// Client sent certificate verify but we have no certificate to verify.
     #[error("client sent certificate verify but we have no certificate to verify")]
     ErrCertificateVerifyNoCertificate,
+    /// A handshake message arrived where another was required: sent early, sent twice, or in
+    /// place of one left out (RFC 5246 7.4).
+    #[error("handshake message out of order")]
+    ErrHandshakeMessageOutOfOrder,
     /// Client+server do not support any shared cipher suites.
     #[error("client+server do not support any shared cipher suites")]
     ErrCipherSuiteNoIntersection,
@@ -1558,6 +1566,10 @@ pub enum Error {
     /// Init chunk must not be bundled with any other chunk.
     #[error("init chunk must not be bundled with any other chunk")]
     ErrInitChunkBundled,
+    /// A SHUTDOWN COMPLETE chunk must not be bundled with any other chunk (RFC 9260 3.1,
+    /// 6.10).
+    #[error("shutdown complete chunk must not be bundled with any other chunk")]
+    ErrShutdownCompleteChunkBundled,
     /// Init chunk expects a verification tag of 0 on the packet when out-of-the-blue.
     #[error("init chunk expects a verification tag of 0 on the packet when out-of-the-blue")]
     ErrInitChunkVerifyTagNotZero,

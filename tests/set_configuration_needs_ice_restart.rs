@@ -13,6 +13,7 @@ use rtci::peer_connection::configuration::{
     RTCConfiguration, RTCConfigurationBuilder, RTCIceServer, RTCIceTransportPolicy,
 };
 use rtci::peer_connection::event::RTCPeerConnectionEvent;
+use rtci::peer_connection::transport::RTCIceCandidateInit;
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::sansio::Protocol;
 use std::time::Instant;
@@ -100,5 +101,32 @@ fn the_same_servers_change_nothing() -> Result<()> {
     assert!(!negotiation_needed(&mut pc), "no negotiationneeded");
     let offer = pc.create_offer(None)?;
     assert_eq!(ufrag(&offer.sdp), before, "no restart");
+    Ok(())
+}
+
+/// "If an ICE gathering phase has already started or completed": gathering can start before
+/// any local description (the application adds its host candidates, from which the engine
+/// asks its STUN servers). New servers then make the first offer's credentials new ones, not
+/// the ones the gathering ran with.
+#[test]
+fn new_servers_while_gathering_before_any_local_description_make_new_credentials() -> Result<()> {
+    common::install_crypto_provider();
+    let now = Instant::now();
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_configuration(config("stun:192.0.2.30:3478"))
+        .build(now)?;
+    pc.create_data_channel("d", None)?;
+    pc.add_local_candidate(RTCIceCandidateInit {
+        candidate: "candidate:1 1 udp 2130706431 10.0.0.1 5000 typ host".to_owned(),
+        ..Default::default()
+    })?;
+    let before = ufrag(&pc.create_offer(None)?.sdp);
+    pc.set_configuration(config("stun:192.0.2.31:3478"))?;
+    let offer = pc.create_offer(None)?;
+    assert_ne!(
+        ufrag(&offer.sdp),
+        before,
+        "the offer has new ICE credentials"
+    );
     Ok(())
 }

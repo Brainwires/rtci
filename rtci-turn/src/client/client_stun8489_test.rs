@@ -587,6 +587,68 @@ fn test_userhash_replaces_username_when_the_nonce_cookie_announces_it() -> Resul
     client.close()
 }
 
+/// A client whose user name may not go in the clear (`username_anonymity_required`).
+fn anonymous_client() -> Result<Client> {
+    Client::new(
+        ClientConfig {
+            turn_serv_addr: server_addr().to_string(),
+            local_addr: local_addr(),
+            transport_protocol: TransportProtocol::UDP,
+            username: USERNAME.to_owned(),
+            password: PASSWORD.to_owned(),
+            username_anonymity_required: true,
+            ..Default::default()
+        },
+        test_crypto_provider(),
+    )
+}
+
+/// RFC 8656 §21.1.6: "If the username reveals the identity of the user, the client MUST use
+/// the USERHASH attribute instead of the USERNAME attribute or use (D)TLS". Over UDP, with
+/// `username_anonymity_required`, a challenge that offers no USERHASH gets no request with the
+/// credential (the user name is never sent), and the Allocate fails.
+#[test]
+fn test_a_name_that_may_not_go_in_the_clear_is_not_sent_without_userhash() -> Result<()> {
+    let now = Instant::now();
+    let server = TestServer::new()?;
+    let mut client = anonymous_client()?;
+    let tid = client.allocate(now)?;
+    let first = server.next_request(&mut client);
+    let nonce = nonce_with(SecurityFeatures::PASSWORD_ALGORITHMS, "plain");
+    deliver(&mut client, now, &challenge_8489(&first, &nonce)?)?;
+    let sent = server.requests(&mut client);
+    assert!(
+        sent.iter().all(|m| !m.contains(ATTR_USERNAME)),
+        "the user name went in the clear"
+    );
+    assert!(sent.is_empty(), "nothing with the credential: {sent:?}");
+    assert!(matches!(
+        client.poll_event(),
+        Some(Event::AllocateError(id, RequestError::Failed(_))) if id == tid
+    ));
+    client.close()
+}
+
+/// The same client with a server whose nonce cookie offers USERHASH: the request goes, with
+/// USERHASH and no USERNAME.
+#[test]
+fn test_a_name_that_may_not_go_in_the_clear_goes_as_userhash() -> Result<()> {
+    let now = Instant::now();
+    let server = TestServer::new()?;
+    let mut client = anonymous_client()?;
+    client.allocate(now)?;
+    let first = server.next_request(&mut client);
+    let nonce = nonce_with(
+        SecurityFeatures::PASSWORD_ALGORITHMS.with(SecurityFeatures::USERNAME_ANONYMITY),
+        "anonymous",
+    );
+    deliver(&mut client, now, &challenge_8489(&first, &nonce)?)?;
+    let second = server.next_request(&mut client);
+    assert!(!second.contains(ATTR_USERNAME));
+    assert!(second.contains(stun::attributes::ATTR_USER_HASH));
+    client.close()
+}
+
 /// RFC 8489 §9.2.5: a 401 whose nonce cookie has the "password algorithms" bit but which
 /// carries no PASSWORD-ALGORITHMS had the attribute removed on the way, to make the client
 /// fall back to MD5. The client MUST NOT retry.

@@ -153,6 +153,11 @@ impl RTCPeerConnection {
         ice_transport
             .agent
             .set_temporary_ipv6_addresses(self.temporary_ipv6_addresses.clone());
+        if !self.mdns_on_link_subnets.is_empty() {
+            ice_transport
+                .agent
+                .set_multicast_dns_on_link_subnets(self.mdns_on_link_subnets.clone());
+        }
         ice_transport.agent.set_failed_without_end_of_candidates(
             self.setting_engine.ice_failed_without_end_of_candidates,
         );
@@ -264,7 +269,16 @@ impl RTCPeerConnection {
             closed
         };
         if let Some(mut bundle) = closed {
-            let _ = sansio::Protocol::close(&mut bundle.ice_handler_context.ice_transport.agent);
+            let agent = &mut bundle.ice_handler_context.ice_transport.agent;
+            let _ = sansio::Protocol::close(agent);
+            // RFC 6762 section 10.1: the names the closed agent published stop being answered
+            // for, so their records are about to become invalid, and the host "SHOULD send an
+            // unsolicited Multicast DNS response packet ... with the TTL set to zero". Its
+            // close queued those goodbyes: they go out with the connection's next writes,
+            // not with the dropped transport.
+            while let Some(datagram) = sansio::Protocol::poll_write(agent) {
+                self.pipeline_context.write_outs.push_back(datagram);
+            }
         }
         Ok(())
     }
@@ -886,6 +900,7 @@ impl RTCPeerConnection {
                 // 5.2.1: port 9, `c=IN IP4 0.0.0.0` and `a=rtcp:9 IN IP4 0.0.0.0`), not the
                 // default transport's.
                 set_default_destination(m, std::net::Ipv4Addr::UNSPECIFIED.into(), 9);
+                crate::peer_connection::sdp::set_tcp_connection(m, None);
                 m.attributes.push(Attribute::new(
                     "ice-ufrag".to_owned(),
                     Some(ufrag.to_owned()),
@@ -1000,6 +1015,22 @@ impl RTCPeerConnection {
         }
     }
 
+    /// Tells the connection that the host's network may have changed (it woke from sleep, a
+    /// link came up or changed, an address changed): every transport's mDNS responder and
+    /// resolver start over (RFC 6762 sections 8, 10.2 and 10.3), as
+    /// [`Agent::multicast_dns_network_changed`](ice::agent::Agent::multicast_dns_network_changed)
+    /// says. Only the application sees such an event, so only it can tell; without mDNS this
+    /// does nothing.
+    pub fn network_changed(&mut self) {
+        for bundle in self.pipeline_context.transports.iter_mut() {
+            bundle
+                .ice_handler_context
+                .ice_transport
+                .agent
+                .multicast_dns_network_changed();
+        }
+    }
+
     /// Declares, for every transport (those made later included), whether the application
     /// hands each mDNS datagram to `handle_read` with its destination address in `local_addr`
     /// (as `SettingEngineBuilder::with_multicast_dns_destination_reported`, for a driver that
@@ -1015,6 +1046,64 @@ impl RTCPeerConnection {
                 .agent
                 .set_multicast_dns_destination_reported(reported);
         }
+    }
+
+    /// Feeds one datagram received on the host's mDNS socket (local port 5353) together with
+    /// the destination address of its IP header, as the driver read it (`IP_PKTINFO`,
+    /// `IPV6_PKTINFO`, `IP_RECVDSTADDR`): `224.0.0.251` or `ff02::fb` for one that arrived on
+    /// the mDNS group, the host's own address for one sent to it by unicast. Otherwise exactly
+    /// as `handle_read` (`msg.transport.local_addr` the socket's address, port 5353); a
+    /// datagram that turns out not to be mDNS is read as `handle_read` reads it.
+    ///
+    /// The engine sees no IP header: this is how a driver that reads the destination tells
+    /// it, datagram by datagram, with no setting. With it the mDNS connection applies the RFC
+    /// 6762 rules that turn on the destination:
+    ///
+    /// - section 5.5: "When a Multicast DNS responder receives a query via direct unicast, it
+    ///   SHOULD respond as it would for "QU" questions", and a unicast query whose source is
+    ///   not on the link is silently ignored (the link is what
+    ///   [`set_multicast_dns_on_link_subnets`](Self::set_multicast_dns_on_link_subnets)
+    ///   gives, else the scope of the source address);
+    /// - section 6: a response that arrived by unicast is taken only for a recent question
+    ///   that asked for one;
+    /// - section 11: a response that arrived on the group is on the link whatever its source.
+    ///
+    /// A driver that cannot read the destination calls `handle_read`, and every datagram is
+    /// then taken to have arrived on the group (unless it declared
+    /// [`set_multicast_dns_destination_reported`](Self::set_multicast_dns_destination_reported)).
+    pub fn handle_mdns_datagram(
+        &mut self,
+        msg: shared::TaggedBytesMut,
+        destination: std::net::IpAddr,
+    ) -> Result<()> {
+        for bundle in self.pipeline_context.transports.iter_mut() {
+            bundle.ice_handler_context.mdns_destination = Some(destination);
+        }
+        let result = sansio::Protocol::handle_read(self, msg);
+        for bundle in self.pipeline_context.transports.iter_mut() {
+            bundle.ice_handler_context.mdns_destination = None;
+        }
+        result
+    }
+
+    /// Sets, for every transport (those made later included), the subnets of the link the
+    /// mDNS socket is on, as (address, prefix length) pairs: the driver enumerates the
+    /// interfaces, the engine cannot know their prefixes. RFC 6762 section 5.5: responders
+    /// "SHOULD check that the source address in the query packet matches the local subnet
+    /// for that link (or, in the case of IPv6, the source address has an on-link prefix) and
+    /// silently ignore the packet if not"; section 11 holds the senders of answers to the
+    /// same test. Empty (the default): the scope of the source address decides (private,
+    /// shared, link-local and loopback IPv4; link-local, unique-local and loopback IPv6),
+    /// which takes a private address behind a router for an on-link one.
+    pub fn set_multicast_dns_on_link_subnets(&mut self, subnets: Vec<(std::net::IpAddr, u8)>) {
+        for bundle in self.pipeline_context.transports.iter_mut() {
+            bundle
+                .ice_handler_context
+                .ice_transport
+                .agent
+                .set_multicast_dns_on_link_subnets(subnets.clone());
+        }
+        self.mdns_on_link_subnets = subnets;
     }
 
     /// Marks which local addresses are RFC 4941 temporary IPv6 addresses (replacing what was

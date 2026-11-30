@@ -31,6 +31,9 @@ const TRANSPORT_CC_URI: &str =
 const LOCAL: u32 = 0x0A0B_0C0D;
 const REMOTE: u32 = 0x5E5E_5E5E;
 
+/// Each `FlowCodepoints` an estimator was told, in order.
+type CodepointsTold = Arc<Mutex<Vec<Vec<(u32, u8)>>>>;
+
 /// What an estimator was told from outside.
 #[derive(Clone, Default)]
 struct Told {
@@ -38,6 +41,7 @@ struct Told {
     round_trips: Arc<Mutex<Vec<Duration>>>,
     receiver_reports: Arc<Mutex<Vec<f64>>>,
     path_changes: Arc<Mutex<u32>>,
+    codepoints: CodepointsTold,
 }
 
 impl Told {
@@ -62,6 +66,9 @@ impl BandwidthEstimator for Told {
     }
     fn on_path_change(&mut self, _now: Instant) {
         *self.path_changes.lock().unwrap() += 1;
+    }
+    fn on_flow_codepoints(&mut self, codepoints: &[(u32, u8)]) {
+        self.codepoints.lock().unwrap().push(codepoints.to_vec());
     }
 }
 
@@ -525,6 +532,91 @@ fn a_repeated_tmmbr_is_acknowledged_again_and_a_bye_empties_the_bounding_set() {
     assert_eq!(None, told.max());
 }
 
+/// RFC 8108 section 5.4.1: "RTCP feedback packets and RTCP codec control messages that are
+/// notifications or indications regarding RTP data processed by an endpoint MUST be sent from
+/// the SSRC used for that RTP data. This includes notifications that relate to a previously
+/// received request or command". An endpoint sending two streams answers a TMMBR for the
+/// second from the second's SSRC; TMMBRs for both in one compound packet get one TMMBN from
+/// each; when the owner leaves, each limited sender notifies the empty set.
+#[test]
+fn a_tmmbn_comes_from_the_ssrc_the_tmmbr_named() {
+    const SECOND: u32 = LOCAL + 1;
+    let told = Told::default();
+    let mut harness = Harness::new(told.clone());
+    harness.chain.bind_local_stream(&StreamInfo {
+        ssrc: SECOND,
+        ..stream()
+    });
+
+    harness.receive(ms(100), tmmbr(REMOTE, SECOND, 2, 65_536, 40));
+    assert_eq!(
+        vec![(SECOND, vec![(REMOTE, 262_144, 40)])],
+        harness.tmmbns(),
+        "from the SSRC the request named, not the first one bound"
+    );
+
+    let first: Box<dyn rtcp::Packet> = tmmbr(REMOTE, LOCAL, 2, 65_536, 40);
+    let second: Box<dyn rtcp::Packet> = tmmbr(REMOTE, SECOND, 2, 65_536, 40);
+    let message = harness.tagged(ms(200), Packet::Rtcp(vec![first, second]));
+    harness.chain.handle_read(message).expect("read");
+    harness.drain();
+    let mut senders: Vec<u32> = harness.tmmbns()[1..]
+        .iter()
+        .map(|(sender, _)| *sender)
+        .collect();
+    senders.sort_unstable();
+    assert_eq!(
+        vec![LOCAL, SECOND],
+        senders,
+        "one TMMBN from each media sender named"
+    );
+
+    harness.receive(
+        ms(300),
+        Box::new(rtcp::goodbye::Goodbye {
+            sources: vec![REMOTE],
+            ..Default::default()
+        }),
+    );
+    let mut emptied = harness.tmmbns()[3..].to_vec();
+    emptied.sort_unstable();
+    assert_eq!(vec![(LOCAL, vec![]), (SECOND, vec![])], emptied);
+}
+
+/// RFC 5104 sections 3.5.4 and 4.2.2.2: a TMMBR limit is "for a media stream", the FCI entry
+/// naming "the media sender that the tuple applies to", and a TMMBN gives "this media sender's
+/// state". One owner limiting two local streams has a tuple in each stream's bounding set: its
+/// request for the second stream does not replace its limit on the first, each stream's
+/// TMMBN carries that stream's tuple only, and the endpoint stays within the tighter limit.
+#[test]
+fn each_local_media_sender_has_its_own_bounding_set() {
+    const SECOND: u32 = LOCAL + 1;
+    let told = Told::default();
+    let mut harness = Harness::new(told.clone());
+    harness.chain.bind_local_stream(&StreamInfo {
+        ssrc: SECOND,
+        ..stream()
+    });
+
+    // 100 000 bit/s on the first stream, then 500 000 (125 000 * 2^2) on the second.
+    harness.receive(ms(100), tmmbr(REMOTE, LOCAL, 0, 100_000, 40));
+    harness.receive(ms(200), tmmbr(REMOTE, SECOND, 2, 125_000, 40));
+    assert_eq!(
+        vec![
+            (LOCAL, vec![(REMOTE, 100_000, 40)]),
+            (SECOND, vec![(REMOTE, 500_000, 40)]),
+        ],
+        harness.tmmbns(),
+        "each media sender's own set"
+    );
+    harness.tick(ms(5_000));
+    assert_eq!(
+        Some(100_000.0),
+        told.max(),
+        "the first stream's limit holds after the owner's request for the second"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Signalling inputs, round trip time, receiver reports
 // ---------------------------------------------------------------------------------------------
@@ -549,6 +641,27 @@ fn the_session_bitrate_limit_bounds_the_target_with_the_other_limits() {
 
     harness.receive(ms(30), tmmbr(REMOTE, LOCAL, 2, 65_536, 0));
     assert_eq!(262_144.0, harness.handle.target_bitrate());
+}
+
+/// RFC 8836 section 2, requirement 9: the codepoints the peer connection writes into the chain
+/// (`FlowCodepoints`) reach the estimator, each time, as written.
+#[test]
+fn the_flows_codepoints_reach_the_estimator() {
+    let told = Told::default();
+    let mut harness = Harness::new(told.clone());
+    for codepoints in [vec![(LOCAL, 36), (LOCAL + 1, 36)], vec![(LOCAL, 0)]] {
+        harness
+            .chain
+            .handle_write(
+                rtci_interceptor::FlowCodepoints::new(codepoints).into_packet(harness.epoch),
+            )
+            .unwrap();
+        harness.drain();
+    }
+    assert_eq!(
+        *told.codepoints.lock().unwrap(),
+        vec![vec![(LOCAL, 36), (LOCAL + 1, 36)], vec![(LOCAL, 0)]]
+    );
 }
 
 /// A path change reaches the estimator once (RFC 8836 section 2, requirement 1d).
@@ -978,6 +1091,83 @@ fn gcc_halves_the_target_for_every_feedback_timeout_without_feedback() {
 
     harness.tick(ms(2000));
     assert_eq!(before * 0.25, harness.handle.target_bitrate());
+}
+
+/// The cost of RFC 7164's form for RFC 8888 reports (`Rfc8888Builder::with_leap_second_window`,
+/// audit row RFC7164-5-3): a receiver that generates no report in the two seconds around a
+/// month end leaves its sender two seconds without congestion feedback once a month, then
+/// reports everything at once. A `Gcc` sender of 1200-octet packets every 10 ms (960 kbit/s)
+/// on a path that delivers them 10 ms apart, fed back every 100 ms: from 10 s, two seconds
+/// with no report (the RFC form), against reports all along (the default). Each `Gcc` timeout
+/// (500 ms after the first packet nothing was heard about, then every 500 ms) halves the
+/// target: at 10.5, 11.0 and 11.5 s (an eighth by 12 s), and at 12.0 s before the first report
+/// after the window (12.095 s); the feedback that follows does not undo it in a second. The numbers are printed (`MEASURED`) and the bounds asserted.
+#[test]
+fn two_seconds_without_feedback_cut_the_target() {
+    // (target at 10 s, at 12 s, the lowest from 10 s, at 13 s, at 15 s, at 20 s), in bit/s.
+    let run = |window: bool| -> [f64; 6] {
+        let mut harness = Harness::new(Gcc::new(1_000_000.0, 50_000.0, 10_000_000.0));
+        let mut acknowledged = 0u16;
+        let mut sent = 0u16;
+        let mut lowest = f64::INFINITY;
+        let mut at_10 = 0.0;
+        let mut at_12 = 0.0;
+        let mut at_13 = 0.0;
+        let mut at_15 = 0.0;
+        for index in 0..2000u64 {
+            let now = index * 10;
+            harness.send(ms(now), 1200);
+            sent = sent.wrapping_add(1);
+            let silent = window && (10_000..12_000).contains(&now);
+            if index % 10 == 9 && !silent {
+                let count = sent.wrapping_sub(acknowledged);
+                harness.acknowledge(ms(now + 5), acknowledged, count, ms(10));
+                acknowledged = sent;
+            }
+            harness.tick(ms(now + 9));
+            let target = harness.handle.target_bitrate();
+            if now >= 10_000 {
+                lowest = lowest.min(target);
+            }
+            match now {
+                9_990 => at_10 = target,
+                11_990 => at_12 = target,
+                12_990 => at_13 = target,
+                14_990 => at_15 = target,
+                _ => {}
+            }
+        }
+        [
+            at_10,
+            at_12,
+            lowest,
+            at_13,
+            at_15,
+            harness.handle.target_bitrate(),
+        ]
+    };
+    let default = run(false);
+    let rfc = run(true);
+    println!(
+        "MEASURED rfc7164-ccfb-window: default (at 10 s, 12 s, lowest, 13 s, 15 s, 20 s) = {:?} bit/s; RFC form = {:?} bit/s",
+        default.map(|t| t.round()),
+        rfc.map(|t| t.round())
+    );
+    let before = rfc[0];
+    assert_eq!(default[0], before, "the same up to the window");
+    assert!(
+        default[2] >= before * 0.95,
+        "the default keeps its target through the window: {default:?}"
+    );
+    assert!(
+        rfc[1] <= before * 0.125 * 1.001,
+        "three halvings by the end of the window: {} against {before}",
+        rfc[1]
+    );
+    assert!(
+        rfc[3] < before * 0.9 && rfc[3] < default[3] * 0.9,
+        "a second later the target has not come back: {rfc:?} against {default:?}"
+    );
 }
 
 /// A sender that stopped sending is not waiting for feedback: nothing is cut and no timer runs.

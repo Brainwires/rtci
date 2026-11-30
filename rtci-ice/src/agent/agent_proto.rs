@@ -41,56 +41,7 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
     /// received on, not `0.0.0.0:port` / `[::]:port`. A datagram on an address that is no
     /// local candidate's is discarded with [`Error::ErrUnhandledStunpacket`].
     fn handle_read(&mut self, msg: TaggedBytesMut) -> Result<()> {
-        self.clock = self.clock.max(msg.now);
-        // The embedder's address policy: a datagram from a source it refuses is dropped before
-        // anything reads it, as a firewall would drop it: no response, no peer-reflexive
-        // candidate, no consent, no pair (`AgentConfig::address_policy`).
-        if !self.remote_policy.allows_source(msg.transport.peer_addr) {
-            debug!(
-                "[{}]: dropped a datagram from {}: the address policy refuses the source",
-                self.get_name(),
-                msg.transport.peer_addr
-            );
-            return Ok(());
-        }
-        // mDNS arrives on the host's mDNS socket, the one bound to MDNS_PORT that this
-        // agent's queries leave from. A source port says nothing: anyone can send from 5353 to
-        // an ICE socket, and an answer taken from there could point a `.local` candidate at an
-        // address of the sender's choosing. Datagrams on ICE sockets are ICE traffic, whatever
-        // their source port.
-        // (Whatever arrives on the mDNS socket goes to the mDNS connection, from any source
-        // port: a query from another port is a legacy unicast query, which RFC 6762 Section
-        // 6.7 has answered by unicast; a response from another port is refused there. With
-        // `multicast_dns_destination_reported` the local address is the datagram's
-        // destination, the mDNS group's or the host's own.)
-        if msg.transport.local_addr.port() == MDNS_PORT
-            && self
-                .find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
-                .is_none()
-        {
-            let now = msg.now;
-            if let Some(mdns_conn) = &mut self.mdns {
-                mdns_conn.handle_read(msg)?;
-            }
-            let remote_candidates = self.drain_mdns_events(now);
-            self.trigger_request_connectivity_check(remote_candidates);
-
-            Ok(())
-        } else if self.handle_previous_generation(&msg) {
-            // Consent traffic of the generation an ICE restart replaced, on the path that is
-            // still in use.
-            Ok(())
-        } else if let Some(local_index) =
-            self.find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
-        {
-            self.handle_inbound_candidate_msg(local_index, msg)
-        } else {
-            warn!(
-                "{}",
-                unmatched_local_address_log(self.get_name(), &msg.transport)
-            );
-            Err(Error::ErrUnhandledStunpacket)
-        }
+        self.read_datagram(msg, None)
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
@@ -176,5 +127,69 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
             mdns_conn.close()?;
         }
         Ok(())
+    }
+}
+
+impl Agent {
+    /// `handle_read`, and, for a datagram of the mDNS socket, `destination`: the destination
+    /// address of its IP header, where the driver read it (`Agent::handle_mdns_datagram`).
+    pub(crate) fn read_datagram(
+        &mut self,
+        msg: TaggedBytesMut,
+        destination: Option<IpAddr>,
+    ) -> Result<()> {
+        self.clock = self.clock.max(msg.now);
+        // The embedder's address policy: a datagram from a source it refuses is dropped before
+        // anything reads it, as a firewall would drop it: no response, no peer-reflexive
+        // candidate, no consent, no pair (`AgentConfig::address_policy`).
+        if !self.remote_policy.allows_source(msg.transport.peer_addr) {
+            debug!(
+                "[{}]: dropped a datagram from {}: the address policy refuses the source",
+                self.get_name(),
+                msg.transport.peer_addr
+            );
+            return Ok(());
+        }
+        // mDNS arrives on the host's mDNS socket, the one bound to MDNS_PORT that this
+        // agent's queries leave from. A source port says nothing: anyone can send from 5353 to
+        // an ICE socket, and an answer taken from there could point a `.local` candidate at an
+        // address of the sender's choosing. Datagrams on ICE sockets are ICE traffic, whatever
+        // their source port.
+        // (Whatever arrives on the mDNS socket goes to the mDNS connection, from any source
+        // port: a query from another port is a legacy unicast query, which RFC 6762 Section
+        // 6.7 has answered by unicast; a response from another port is refused there. With
+        // `multicast_dns_destination_reported` the local address is the datagram's
+        // destination, the mDNS group's or the host's own.)
+        if msg.transport.local_addr.port() == MDNS_PORT
+            && self
+                .find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
+                .is_none()
+        {
+            let now = msg.now;
+            if let Some(mdns_conn) = &mut self.mdns {
+                match destination {
+                    Some(destination) => mdns_conn.handle_datagram(msg, destination)?,
+                    None => mdns_conn.handle_read(msg)?,
+                }
+            }
+            let remote_candidates = self.drain_mdns_events(now);
+            self.trigger_request_connectivity_check(remote_candidates);
+
+            Ok(())
+        } else if self.handle_previous_generation(&msg) {
+            // Consent traffic of the generation an ICE restart replaced, on the path that is
+            // still in use.
+            Ok(())
+        } else if let Some(local_index) =
+            self.find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
+        {
+            self.handle_inbound_candidate_msg(local_index, msg)
+        } else {
+            warn!(
+                "{}",
+                unmatched_local_address_log(self.get_name(), &msg.transport)
+            );
+            Err(Error::ErrUnhandledStunpacket)
+        }
     }
 }

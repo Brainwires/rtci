@@ -65,6 +65,7 @@ const CASES: [(&[u8], &[u8], &str); 7] = [
     ),
 ];
 
+// vector-set rfc2202-3: 7 cases
 #[test]
 fn hmac_sha1_matches_rfc_2202_with_every_provider_and_a_keyed_object_is_reusable() {
     for provider in providers() {

@@ -1,0 +1,137 @@
+name: mutants
+
+# Mutation testing with cargo-mutants (MIT), started by hand (workflow_dispatch) for one crate:
+# every mutant cargo-mutants makes of the crate's code (a function body replaced, an operator
+# swapped, a condition negated) is built and the crate's tests run against it. A mutant the
+# tests still pass on is "missed": the code it changed is not checked by any test. How to
+# start a run, read it, and take what it finds into the clause audit: docs/mutation-testing.md.
+#
+#   package: rtci-stun   file: rtci-stun/src/message.rs   timeout: (empty)
+#
+# It is a measurement: missed mutants and timeouts leave the run green; the run is red only
+# when the tool fails (bad inputs, a failing unmutated baseline, cargo-mutants' own errors,
+# no outcomes written). GitHub-hosted runners only (ubuntu-latest, as the other dispatch-only
+# workflows, agent-test.yml and capacity-compare.yml): a run of hours never takes a slot on
+# the self-hosted pools from the CI train. No schedule, by the CI rule.
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Workspace crate whose code is mutated (and whose tests judge it), e.g. rtci-stun
+        required: true
+        type: string
+      file:
+        description: "Optional: only mutate files matching this glob (cargo mutants --file; with a slash it matches the path from the repository root)"
+        required: false
+        default: ''
+        type: string
+      timeout:
+        description: "Optional: seconds one mutant's tests may run before it counts as a timeout (empty: cargo-mutants derives it from the baseline)"
+        required: false
+        default: ''
+        type: string
+
+run-name: "mutants ${{ inputs.package }} ${{ inputs.file }}"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  # Pinned: the outcomes.json format scripts/mutants-summary.py reads is that version's.
+  CARGO_MUTANTS_VERSION: 27.1.0
+  # The mutation run stops (keeping what it measured) this long after it starts, well inside
+  # the job's limit, so that the outcomes are always uploaded.
+  RUN_BUDGET_MINUTES: 300
+
+jobs:
+  mutants:
+    name: cargo-mutants (${{ inputs.package }})
+    # runners-first: a measurement of hours must not hold a self-hosted pool slot the CI train needs (as agent-test.yml and capacity-compare.yml)
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mutants
+      - name: Check the inputs
+        env:
+          PACKAGE: ${{ inputs.package }}
+          TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json, os, sys; names = {p["name"] for p in json.load(sys.stdin)["packages"]}; p = os.environ["PACKAGE"]; sys.exit(0 if p in names else f"::error::{p!r} is no workspace package: {sorted(names)}")'
+          case "$TIMEOUT" in
+            '') ;;
+            *[!0-9]*) echo "::error::timeout is a whole number of seconds"; exit 2 ;;
+          esac
+      - name: Install cargo-mutants ${{ env.CARGO_MUTANTS_VERSION }}
+        run: cargo install cargo-mutants --version "$CARGO_MUTANTS_VERSION" --locked
+      - name: Mutate and test
+        id: run
+        env:
+          PACKAGE: ${{ inputs.package }}
+          FILE_GLOB: ${{ inputs.file }}
+          TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          set -uo pipefail
+          echo "ref: $(git rev-parse HEAD)"
+          cargo mutants --version
+          args=(mutants --package "$PACKAGE" --in-place --no-shuffle --colors never)
+          [ -z "$FILE_GLOB" ] || args+=(--file "$FILE_GLOB")
+          [ -z "$TIMEOUT" ] || args+=(--timeout "$TIMEOUT")
+          echo "cargo ${args[*]}"
+          status=0
+          timeout --signal=INT --kill-after=120 "${RUN_BUDGET_MINUTES}m" cargo "${args[@]}" 2>&1 | tee mutants.log || status=${PIPESTATUS[0]}
+          # cargo-mutants' exit codes (its book, exit-codes.md): 0 all caught, 2 missed
+          # mutants, 3 timeouts: the measurement. 4 the unmutated baseline failed; 1 usage,
+          # 5 and 6 a bad --in-diff, 70 an internal error: the tool failed. 124: the budget
+          # ran out and the run was interrupted, with what it measured kept.
+          case "$status" in
+            0|2|3) verdict=measured ;;
+            124) verdict=partial; echo "::warning::the run reached its ${RUN_BUDGET_MINUTES}-minute budget: the outcomes are partial" ;;
+            4) verdict=error; echo "::error::the unmutated baseline failed: the crate's tests do not pass, so no mutant can be judged" ;;
+            *) verdict=error; echo "::error::cargo-mutants failed (exit status $status)" ;;
+          esac
+          if [ ! -s mutants.out/outcomes.json ]; then
+            verdict=error
+            echo "::error::no mutants.out/outcomes.json was written"
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+      - name: Summary (caught, missed, timeout, unviable; the missed mutants)
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ -s mutants.out/outcomes.json ]; then
+            python3 scripts/mutants-summary.py mutants.out/outcomes.json | tee mutants.out/summary.md
+            cat mutants.out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no outcomes to summarise" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          cp mutants.log mutants.out/ 2>/dev/null || true
+      - name: Keep the outcomes
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mutants-${{ inputs.package }}
+          if-no-files-found: warn
+          path: |
+            mutants.out/summary.md
+            mutants.out/outcomes.json
+            mutants.out/mutants.json
+            mutants.out/*.txt
+            mutants.out/diff/
+            mutants.out/mutants.log
+      - name: Red only on a tool error
+        if: always()
+        env:
+          VERDICT: ${{ steps.run.outputs.verdict }}
+        run: |
+          echo "verdict: ${VERDICT:-error}"
+          [ "${VERDICT:-error}" != error ]

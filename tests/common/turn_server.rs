@@ -111,6 +111,8 @@ pub struct TurnServer {
     pub lose_releases: usize,
     /// The next authenticated request is answered 438 (Stale Nonce) with a new nonce.
     pub stale_nonce_next: bool,
+    /// The next this many authenticated requests are answered 500 (Server Error), signed.
+    pub server_errors_next: usize,
     /// While set, what the server sends waits in `held` instead of `out`.
     pub hold: bool,
     pub held: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
@@ -136,6 +138,7 @@ impl TurnServer {
             relayed: vec![],
             lose_releases: 0,
             stale_nonce_next: false,
+            server_errors_next: 0,
             hold: false,
             held: vec![],
             release_linger: None,
@@ -354,6 +357,20 @@ impl TurnServer {
                     Box::new(Realm::new(ATTR_REALM, REALM.to_owned())),
                 ],
                 None,
+            );
+        }
+        if self.server_errors_next > 0 {
+            self.server_errors_next -= 1;
+            self.rejections
+                .push((m.typ.method, 500, username.to_owned()));
+            return Self::build(
+                m,
+                CLASS_ERROR_RESPONSE,
+                vec![Box::new(ErrorCodeAttribute {
+                    code: ErrorCode(500),
+                    reason: b"Server Error".to_vec(),
+                })],
+                Some(&key[..]),
             );
         }
         let key = Some(&key[..]);

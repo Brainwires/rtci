@@ -5,6 +5,7 @@ pub(crate) mod dtls;
 pub(crate) mod endpoint;
 pub(crate) mod ice;
 pub(crate) mod interceptor;
+pub(crate) mod previous_association_path;
 pub(crate) mod sctp;
 pub(crate) mod sdes_send_policy;
 pub(crate) mod srtp;
@@ -125,11 +126,67 @@ pub(crate) struct PipelineContext {
     /// `close()` takes no time of its own, and this crate reads no clock, so the `close_notify`
     /// it sends is stamped with this.
     pub(crate) now: Instant,
+
+    /// The DTLS datagrams written lately that carry an SCTP packet larger than its
+    /// association's path MTU with DATA in it: a fragment made before the path MTU was
+    /// reduced, which SCTP does not cut again, so the IP layer has to (RFC 9260 section 6.9).
+    /// Kept as a hash of the datagram, the newest [`FRAGMENTABLE_KEPT`] of them, for
+    /// [`RTCPeerConnection::dont_fragment`](crate::peer_connection::RTCPeerConnection::dont_fragment).
+    pub(crate) fragmentable_datagrams: VecDeque<u64>,
 }
+
+/// How many [`PipelineContext::fragmentable_datagrams`] are remembered: more than one flush
+/// of an association writes.
+pub(crate) const FRAGMENTABLE_KEPT: usize = 1024;
 
 impl PipelineContext {
     pub(crate) fn observe(&mut self, now: Instant) {
         self.now = self.now.max(now);
+    }
+
+    /// The hash [`Self::fragmentable_datagrams`] keeps of a DTLS datagram.
+    pub(crate) fn datagram_hash(dtls_datagram: &[u8]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        dtls_datagram.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Whether `packet`, an SCTP packet about to be protected by DTLS, is one SCTP sends
+    /// larger than its association's path MTU allows, with a DATA or I-DATA chunk in it: a
+    /// fragment made before a path MTU reduction (RFC 9260 section 6.9: "Once a user message
+    /// is fragmented, it cannot be re-fragmented. Instead, if the PMTU has been reduced, then
+    /// IP fragmentation MUST be used"). A probe of path MTU discovery (HEARTBEAT and PAD) is
+    /// larger too, and is not one.
+    pub(crate) fn is_pre_reduction_fragment(&self, packet: &[u8]) -> bool {
+        let Some(path_mtu) = self
+            .sctp_handler_context
+            .sctp_transport
+            .sctp_associations
+            .values()
+            .map(|association| association.path_mtu() as usize)
+            .max()
+        else {
+            return false;
+        };
+        if packet.len() <= path_mtu {
+            return false;
+        }
+        // The chunks after the 12-byte common header (RFC 9260 section 3): type, flags,
+        // length, each padded to four bytes. DATA is 0, I-DATA 64 (RFC 8260).
+        let mut at = 12;
+        while at + 4 <= packet.len() {
+            let kind = packet[at];
+            let length = u16::from_be_bytes([packet[at + 2], packet[at + 3]]) as usize;
+            if kind == 0 || kind == 64 {
+                return true;
+            }
+            if length < 4 {
+                return false;
+            }
+            at += length.div_ceil(4) * 4;
+        }
+        false
     }
 }
 
@@ -504,16 +561,83 @@ impl RTCPeerConnection {
                     }
                 }), [get_datachannel_handler, get_sctp_handler]);
             }
-            process_handler_list!(call_macro: process_handler!(self, handler, {
+            if id == data {
+                // One SCTP packet at a time through DTLS, so that the datagram carrying a
+                // fragment made before a path MTU reduction is known: it goes without DF
+                // (`RTCPeerConnection::dont_fragment`).
+                // What the DTLS handler holds already (handshake flights, alerts, timer-driven
+                // retransmissions) leaves first. Only queued records are taken here and
+                // between the packets: the full `poll_write`, which also queues a requested
+                // close_notify, runs after the last SCTP packet, so that the alert follows the
+                // data written before the close (and the association it closes is still there
+                // to protect that data).
+                let mut protected = VecDeque::new();
+                {
+                    let mut handler = self.get_dtls_handler();
+                    while let Some(out) = handler.take_queued_write() {
+                        protected.push_back(out);
+                    }
+                }
                 while let Some(msg) = wouts.pop_front() {
+                    let fragment = match &msg.message {
+                        RTCMessageInternal::Dtls(DTLSMessage::Raw(packet)) => self
+                            .pipeline_context
+                            .is_pre_reduction_fragment(packet)
+                            .then_some(packet.len()),
+                        _ => None,
+                    };
+                    let mut handler = self.get_dtls_handler();
                     if let Err(err) = handler.handle_write(msg) {
                         warn!("{}.handle_write got error: {}", handler.name(), err);
                     }
+                    let mut written = vec![];
+                    while let Some(out) = handler.take_queued_write() {
+                        written.push(out);
+                    }
+                    for out in written {
+                        if let (Some(size), RTCMessageInternal::Dtls(DTLSMessage::Raw(datagram))) =
+                            (fragment, &out.message)
+                            && datagram.len() > size
+                        {
+                            let kept = &mut self.pipeline_context.fragmentable_datagrams;
+                            if kept.len() >= FRAGMENTABLE_KEPT {
+                                kept.pop_front();
+                            }
+                            kept.push_back(PipelineContext::datagram_hash(datagram));
+                        }
+                        protected.push_back(out);
+                    }
                 }
-                while let Some(msg) = handler.poll_write() {
-                    wouts.push_back(msg);
+                // Then what `poll_write` adds: a handshake to start, a close_notify.
+                {
+                    let mut handler = self.get_dtls_handler();
+                    while let Some(out) = handler.poll_write() {
+                        protected.push_back(out);
+                    }
                 }
-            }), [get_dtls_handler, get_ice_handler, get_demuxer_handler]);
+                wouts = protected;
+                process_handler_list!(call_macro: process_handler!(self, handler, {
+                    while let Some(msg) = wouts.pop_front() {
+                        if let Err(err) = handler.handle_write(msg) {
+                            warn!("{}.handle_write got error: {}", handler.name(), err);
+                        }
+                    }
+                    while let Some(msg) = handler.poll_write() {
+                        wouts.push_back(msg);
+                    }
+                }), [get_ice_handler, get_demuxer_handler]);
+            } else {
+                process_handler_list!(call_macro: process_handler!(self, handler, {
+                    while let Some(msg) = wouts.pop_front() {
+                        if let Err(err) = handler.handle_write(msg) {
+                            warn!("{}.handle_write got error: {}", handler.name(), err);
+                        }
+                    }
+                    while let Some(msg) = handler.poll_write() {
+                        wouts.push_back(msg);
+                    }
+                }), [get_dtls_handler, get_ice_handler, get_demuxer_handler]);
+            }
             self.pipeline_context.activate_transport(previous);
 
             // Final poll write out to pipeline's write out; what leaves from one of the
@@ -1160,6 +1284,14 @@ impl RTCPeerConnection {
         addr: std::net::SocketAddr,
         purpose: ::ice::AddressPurpose,
     ) -> bool {
+        // W3C webrtc-pc 4.4.1.4 / 4.4.2: a STUN or TURN server is a remote gathering source,
+        // and "The UA MUST prohibit connections to addresses on the [Fetch] block bad port
+        // list": one on such a port is administratively prohibited, never contacted.
+        if purpose == ::ice::AddressPurpose::StunTurnServer
+            && crate::peer_connection::prohibited::BAD_PORTS.contains(&addr.port())
+        {
+            return false;
+        }
         self.setting_engine
             .candidates
             .address_policy
@@ -1379,6 +1511,8 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         self.restart_sctp_congestion_control_on_dscp_change(now);
         // RFC 8835 section 4.2: a marked media flow the network blocks goes back to DSCP 0.
         self.detect_blocked_dscp(now);
+        // RFC 8836 section 2, requirement 6a: the data channels share the media's estimate.
+        self.couple_data_channels(now);
         // The connection's handlers once, each transport's for every transport.
         process_handler_list!(call_macro: process_handler!(self, handler, {
             handler.handle_timeout(now)?;
@@ -1409,6 +1543,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         self.run_dtmf(now)?;
         // The engine's TURN-over-stream clients and connection races, and its Binding
         // requests to STUN servers.
+        self.nat64_handle_timeout(now);
         self.turn_handle_timeout(now);
         self.srflx_handle_timeout(now);
         self.end_srtp_rekeying_waits(now);
@@ -1449,11 +1584,21 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         if let Some(dtmf) = self.dtmf_timeout() {
             eto = Some(eto.map_or(dtmf, |curr| curr.min(dtmf)));
         }
+        // Data channel DATA held to its share of the estimate (RFC 8836 2, 6a).
+        if let Some(data) = self.data_channel_coupling_timeout() {
+            eto = Some(eto.map_or(data, |curr| curr.min(data)));
+        }
         if let Some(turn) = self.turn_poll_timeout() {
             eto = Some(eto.map_or(turn, |curr| curr.min(turn)));
         }
         if let Some(srflx) = self.srflx_poll_timeout() {
             eto = Some(eto.map_or(srflx, |curr| curr.min(srflx)));
+        }
+        if let Some(nat64) = self.nat64_poll_timeout() {
+            eto = Some(eto.map_or(nat64, |curr| curr.min(nat64)));
+        }
+        if let Some(grace) = self.conclusion_timeout() {
+            eto = Some(eto.map_or(grace, |curr| curr.min(grace)));
         }
         if let Some(wait) = self.srtp_rekeying_wait_timeout() {
             eto = Some(eto.map_or(wait, |curr| curr.min(wait)));

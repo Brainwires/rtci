@@ -167,3 +167,65 @@ impl RtoEstimator {
             .min(MAX_RTO.max(self.initial));
     }
 }
+
+/// RFC 8489 section 6.3.4: after an error response of 500 through 599 "the client MAY resend
+/// the request; clients that do so MUST limit the number of times they do this. Unless a
+/// specific error code specifies a different value, the number of retransmissions SHOULD be
+/// limited to 4." The engine's clients resend that many times by default.
+pub const DEFAULT_SERVER_ERROR_RESENDS: u32 = 4;
+
+/// Whether `code` is one of the server errors (500 through 599) after which RFC 8489 section
+/// 6.3.4 lets a client resend its request.
+#[must_use]
+pub fn is_server_error(code: u16) -> bool {
+    (500..=599).contains(&code)
+}
+
+/// How long a client waits, after the server-error response, before the `resend`-th resend
+/// of a request (1 for the first): the interval its retransmission of the same number would
+/// wait (RFC 8489 section 6.2.1: RTO, then twice that, and so on), so that four resends are
+/// spread over RTO, 2 RTO, 4 RTO and 8 RTO (7.5 s at 500 ms) and a failing server is not
+/// asked again at the rate it answers. Each resend is a new transaction, under a new
+/// transaction id, with the retransmission timer of its own.
+#[must_use]
+pub fn server_error_resend_delay(rto: Duration, resend: u32) -> Duration {
+    let doublings = 1u32
+        .checked_shl(resend.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+    rto.saturating_mul(doublings)
+}
+
+#[cfg(test)]
+mod server_error_tests {
+    use super::*;
+
+    /// RFC 8489 section 6.3.4: 500 through 599 only.
+    #[test]
+    fn only_500_through_599_are_server_errors() {
+        assert!(!is_server_error(499));
+        assert!(is_server_error(500));
+        assert!(is_server_error(508));
+        assert!(is_server_error(599));
+        assert!(!is_server_error(600));
+        assert!(!is_server_error(300));
+        assert!(!is_server_error(438));
+    }
+
+    /// The resends back off as retransmissions do: RTO, 2 RTO, 4 RTO, 8 RTO.
+    #[test]
+    fn the_server_error_resends_back_off_like_retransmissions() {
+        let rto = Duration::from_millis(500);
+        let delays: Vec<Duration> = (1..=DEFAULT_SERVER_ERROR_RESENDS)
+            .map(|n| server_error_resend_delay(rto, n))
+            .collect();
+        assert_eq!(
+            delays,
+            [500, 1000, 2000, 4000].map(Duration::from_millis).to_vec()
+        );
+        assert_eq!(DEFAULT_SERVER_ERROR_RESENDS, 4);
+        assert_eq!(
+            server_error_resend_delay(rto, 40),
+            rto.saturating_mul(u32::MAX)
+        );
+    }
+}

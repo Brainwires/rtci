@@ -86,7 +86,7 @@ use undelivered::{UndeliveredMessage, UndeliveredMode};
 
 #[cfg(test)]
 mod association_test;
-#[cfg(any(fuzzing, feature = "bench"))]
+#[cfg(any(fuzzing, test, feature = "bench"))]
 pub(crate) mod recovery_bench;
 
 /// Incoming stream reset requests held at once while they wait for the peer's TSN or for the
@@ -118,6 +118,39 @@ pub(crate) const HALF_OPEN_LIFETIME: u64 = 120_000;
 /// bounding the TSNs bounds the messages of every stream. It also keeps the receiver's Gap Ack
 /// Blocks within their 16-bit offsets.
 pub(crate) const MAX_OUTSTANDING_TSNS: u32 = 0x7fff;
+
+/// The entries of a FORWARD TSN (RFC 3758 3.6) or I-FORWARD-TSN (RFC 8260 2.3.1) reduced to
+/// one per key (a stream, or a stream and its U flag) with the largest sequence number named
+/// for it, `later(kept, named)` being serial-number order (RFC 1982: `sna16lt` for an SSN,
+/// `sna32lt` for a MID), in the order the keys first appear. A sender lists each stream once,
+/// so a well-formed chunk comes back as it is; one that names a stream many times is applied
+/// as its largest entry, at the cost of one pass over the stream's reassembly queue instead
+/// of one per entry.
+pub(crate) fn largest_per_stream<K, S>(
+    entries: impl IntoIterator<Item = (K, S)>,
+    later: impl Fn(S, S) -> bool,
+) -> Vec<(K, S)>
+where
+    K: Copy + Eq + std::hash::Hash,
+    S: Copy,
+{
+    let mut reduced: Vec<(K, S)> = vec![];
+    let mut at: FxHashMap<K, usize> = FxHashMap::default();
+    for (key, sequence) in entries {
+        match at.get(&key) {
+            Some(&i) => {
+                if later(reduced[i].1, sequence) {
+                    reduced[i].1 = sequence;
+                }
+            }
+            None => {
+                at.insert(key, reduced.len());
+                reduced.push((key, sequence));
+            }
+        }
+    }
+    reduced
+}
 
 /// The Host Name Address parameter (RFC 9260 3.3.2.1.4), deprecated: an INIT or INIT ACK that
 /// carries one is answered with an ABORT.
@@ -344,6 +377,32 @@ struct MessageToAbandon {
     sent_tsn: Option<u32>,
 }
 
+/// The most a bound on the send rate ([`Association::set_max_send_rate`]) lets out at once:
+/// what the rate gives in this long (two PMDCS at least).
+pub const SEND_RATE_BURST: Duration = Duration::from_millis(20);
+
+/// [`Association::set_max_send_rate`]: a token bucket in bytes on the wire.
+#[derive(Debug, Clone, Copy)]
+struct SendRateLimit {
+    bits_per_second: f64,
+    tokens: f64,
+    updated: Option<Instant>,
+}
+
+impl SendRateLimit {
+    /// Fills the bucket for the time since it was last filled, up to the burst.
+    fn fill(&mut self, now: Instant, pmdcs: u32) {
+        let burst = (self.bits_per_second / 8.0 * SEND_RATE_BURST.as_secs_f64())
+            .max(2.0 * f64::from(pmdcs));
+        if let Some(updated) = self.updated {
+            let elapsed = now.saturating_duration_since(updated).as_secs_f64();
+            self.tokens += elapsed * self.bits_per_second / 8.0;
+        }
+        self.tokens = self.tokens.min(burst);
+        self.updated = Some(now);
+    }
+}
+
 ///Association represents an SCTP association
 //13.2.  Parameters Necessary per Association (i.e., the TCB)
 //Peer : Tag value to be sent in every packet and is received
@@ -392,6 +451,9 @@ pub struct Association {
     // for RTT measurement
     min_tsn2measure_rtt: u32,
     will_send_forward_tsn: bool,
+    /// When a FORWARD TSN held back in the hope of DATA to bundle it with goes alone
+    /// (`TransportConfig::with_forward_tsn_delay`, RFC 3758 3.5 F2, F3).
+    forward_tsn_due_at: Option<Instant>,
     will_retransmit_fast: bool,
     will_retransmit_reconfig: bool,
     /// The peer answered a request "In progress": the reconfiguration timer starts over,
@@ -569,6 +631,12 @@ pub struct Association {
     /// ignores the per-stream list for them (it advances by `new_cumulative_tsn`
     /// alone), so reporting them was pure waste.
     fwd_tsn_stream_map: FxHashMap<u16, u16>,
+    /// What a FORWARD TSN or I-FORWARD-TSN skipped on a stream this side holds no state for
+    /// yet: the last Stream Sequence Number (or Message Identifier, keyed by its ordered or
+    /// unordered kind) the peer will not complete (RFC 3758 3.6, RFC 8260 2.3.1). The stream
+    /// starts after it when it is created. Only streams within the negotiated inbound count
+    /// are kept, so a peer can make this hold at most two entries per stream it may use.
+    skipped_on_absent_streams: FxHashMap<(u16, bool), u32>,
 
     pub(crate) rto_mgr: RtoManager,
     timers: TimerTable,
@@ -591,6 +659,9 @@ pub struct Association {
     slow_start_growth_limit: u32,
     /// Max.Burst (RFC 9260 6.1 D), when applied.
     pub(crate) max_burst: Option<u32>,
+    /// A bound from outside the association on the rate new DATA is sent at
+    /// ([`Association::set_max_send_rate`]), when set.
+    send_rate: Option<SendRateLimit>,
     /// When DATA was last sent, for the decay of an idle congestion window (7.2.1).
     last_data_sent: Option<Instant>,
     /// Set by a T3-rtx expiry: the retransmission that follows is one packet (6.3.3 E3).
@@ -704,6 +775,7 @@ impl Default for Association {
             // for RTT measurement
             min_tsn2measure_rtt: 0,
             will_send_forward_tsn: false,
+            forward_tsn_due_at: None,
             will_retransmit_fast: false,
             will_retransmit_reconfig: false,
             restart_reconfig_timer: false,
@@ -787,6 +859,7 @@ impl Default for Association {
             use_interleaving: false,
             i_fwd_tsn_stream_map: FxHashMap::default(),
             fwd_tsn_stream_map: FxHashMap::default(),
+            skipped_on_absent_streams: FxHashMap::default(),
 
             rto_mgr: RtoManager::default(),
             timers: TimerTable::default().with_t1_following_rto(true),
@@ -795,6 +868,7 @@ impl Default for Association {
             max_receive_buffer_size: 0,
             // my congestion window size
             cwnd: 0,
+            send_rate: None,
             // calculated peer's receiver windows size
             rwnd: 0,
             // slow start threshold
@@ -927,6 +1001,7 @@ impl Association {
 
             mtu,
             cwnd,
+            send_rate: None,
             pmdcs,
             slow_start_growth_limit: config.slow_start_growth_limit(),
             max_burst: config.max_burst(),
@@ -995,6 +1070,42 @@ impl Association {
 
     /// The congestion window, in bytes of user data.
     pub fn congestion_window(&self) -> u32 {
+        self.cwnd
+    }
+
+    /// Bounds the rate new DATA is sent at to `bits_per_second` (DATA chunks on the wire), or
+    /// lifts the bound with `None` (the default). The association's own congestion control
+    /// runs as ever (RFC 9260 7.2) and new DATA goes when both it and the bound let it: a
+    /// token bucket that fills at the rate, holds at most [`SEND_RATE_BURST`] of it (and two
+    /// PMDCS at least), and lets the chunk out that takes it below empty, the last. A window
+    /// held under cwnd by the bound is not in full use, so cwnd does not grow meanwhile (7.2.1,
+    /// 7.2.2). Retransmissions are not held. The caller wakes the association
+    /// (`handle_timeout`, `poll_transmit`) while DATA waits on the bound: it sets no timer.
+    ///
+    /// For an application that shares one congestion controller's estimate among several
+    /// flows over one path (RFC 8836 section 2, requirement 6a; RFC 8699): the data channels
+    /// of a WebRTC peer connection take their share of the media's estimate this way.
+    pub fn set_max_send_rate(&mut self, bits_per_second: Option<f64>) {
+        match (bits_per_second, self.send_rate.as_mut()) {
+            (Some(rate), Some(limit)) => limit.bits_per_second = rate.max(0.0),
+            (Some(rate), None) => {
+                self.send_rate = Some(SendRateLimit {
+                    bits_per_second: rate.max(0.0),
+                    tokens: f64::from(self.pmdcs),
+                    updated: None,
+                });
+            }
+            (None, _) => self.send_rate = None,
+        }
+    }
+
+    /// The bound [`set_max_send_rate`](Self::set_max_send_rate) set, bits per second.
+    pub fn max_send_rate(&self) -> Option<f64> {
+        self.send_rate.as_ref().map(|limit| limit.bits_per_second)
+    }
+
+    /// The window DATA is sent in: the congestion window.
+    fn send_window(&self) -> u32 {
         self.cwnd
     }
 
@@ -1216,7 +1327,11 @@ impl Association {
             .and_then(|p| p.deadline());
         // The first zero window probe's time, while there is DATA to probe with.
         let probe = self.zero_window_probe_at;
-        [self.timers.next_timeout(), pmtud, probe]
+        // A FORWARD TSN held back for DATA goes at the end of its delay.
+        let forward_tsn = self
+            .forward_tsn_due_at
+            .filter(|_| self.will_send_forward_tsn);
+        [self.timers.next_timeout(), pmtud, probe, forward_tsn]
             .into_iter()
             .flatten()
             .min()
@@ -1733,7 +1848,7 @@ impl Association {
     }
 
     /// The bytes of every SCTP packet handed out by `poll_transmit`, common headers included.
-    pub(crate) fn bytes_sent(&self) -> usize {
+    pub fn bytes_sent(&self) -> usize {
         self.bytes_sent
     }
 
@@ -3331,7 +3446,18 @@ impl Association {
         now: Instant,
     ) -> Result<Vec<ChunkPayloadData>> {
         // The common header and the COOKIE ACK chunk (a 4-byte chunk header).
-        let mut size = COMMON_HEADER_SIZE as usize + 4;
+        self.outstanding_data_that_fits(now, COMMON_HEADER_SIZE as usize + 4)
+    }
+
+    /// The earliest outstanding DATA chunks that fit a packet whose other chunks take `size`
+    /// bytes, marked as sent again (retransmissions: no round trip is measured with them,
+    /// RFC 9260 6.3.1 C5). Partially reliable DATA whose retransmissions are spent is
+    /// abandoned instead.
+    pub(super) fn outstanding_data_that_fits(
+        &mut self,
+        now: Instant,
+        mut size: usize,
+    ) -> Result<Vec<ChunkPayloadData>> {
         let mut chosen = vec![];
         let mut tsn = self.cumulative_tsn_ack_point.wrapping_add(1);
         while sna32lt(tsn, self.my_next_tsn) {
@@ -3359,7 +3485,7 @@ impl Association {
                 c.retransmit = false;
                 c.nsent += 1;
                 self.stats.inc_retransmissions();
-                if !matches!(c.reliability, MessageReliability::Reliable) {
+                if c.reliability.limits_retransmission() {
                     self.stats.inc_partially_reliable_retransmissions();
                 }
                 chunks.push(c.clone());
@@ -3367,7 +3493,7 @@ impl Association {
         }
         if !chunks.is_empty() {
             debug!(
-                "[{}] COOKIE ACK again, with {} outstanding DATA chunk(s)",
+                "[{}] {} outstanding DATA chunk(s) behind a handshake chunk",
                 self.side,
                 chunks.len()
             );
@@ -3394,6 +3520,12 @@ impl Association {
         self.set_state(AssociationState::Established);
         self.handshake_completed = true;
         self.start_heartbeat_timer(now);
+        // DATA that went with the COOKIE ECHO (`with_data_in_cookie_echo`) was covered by
+        // T1-cookie until now; from here on by T3-rtx (RFC 9260 6.3.2 R1).
+        if !self.inflight_queue.is_empty() {
+            self.timers
+                .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
+        }
 
         Ok(vec![])
     }
@@ -4306,9 +4438,12 @@ impl Association {
 
         // The highest TSN this SACK acknowledges: every outstanding TSN below it is one the
         // SACK reports missing (RFC 9260 7.2.4).
+        // A block whose Start is past its End covers no TSN (RFC 9260 3.3.4: the TSNs from
+        // Start to End): it reports nothing received, so nothing missing below it either.
         let highest_reported = d
             .gap_ack_blocks
             .iter()
+            .filter(|g| g.start <= g.end)
             .map(|g| d.cumulative_tsn_ack.wrapping_add(g.end as u32))
             .fold(d.cumulative_tsn_ack, |highest, tsn| {
                 if sna32gt(tsn, highest) { tsn } else { highest }
@@ -4409,17 +4544,32 @@ impl Association {
 
         // Report new peer_last_tsn value and abandoned largest SSN value to
         // corresponding streams so that the abandoned chunks can be removed
-        // from the reassemblyQueue.
-        for forwarded in &c.streams {
-            if let Some(s) = self.streams.get_mut(&forwarded.identifier) {
+        // from the reassemblyQueue. A stream is visited once, for the largest SSN the chunk
+        // names for it (RFC 3758 3.5: an entry carries "the largest stream sequence number in
+        // this stream being skipped"): a chunk that names one stream thousands of times
+        // would otherwise cost a pass over its reassembly queue per entry.
+        let forwarded = largest_per_stream(
+            c.streams
+                .iter()
+                .map(|forwarded| (forwarded.identifier, forwarded.sequence)),
+            sna16lt,
+        );
+        for (identifier, sequence) in forwarded {
+            if let Some(s) = self.streams.get_mut(&identifier) {
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
-                s.handle_forward_tsn_for_ordered(forwarded.sequence);
+                s.handle_forward_tsn_for_ordered(sequence);
                 if s.reassembly_queue.is_readable() {
                     self.events.push_back(Event::Stream(StreamEvent::Readable {
                         id: s.stream_identifier,
                     }));
                 }
-                self.reindex_stream(forwarded.identifier, bytes_before);
+                self.reindex_stream(identifier, bytes_before);
+            } else {
+                // RFC 3758 3.6: the receiver "MUST ... mark the stream sequence number(s) as
+                // received" for the streams the chunk lists, also one whose first message was
+                // abandoned before any of it arrived. Forgotten, the next message on it waited
+                // for the skipped one for good.
+                self.remember_skipped_on_absent_stream(identifier, false, u32::from(sequence));
             }
         }
 
@@ -4520,6 +4670,12 @@ impl Association {
         if state == AssociationState::ShutdownSent || state == AssociationState::ShutdownAckSent {
             self.timers.stop(Timer::T2Shutdown);
             self.will_send_shutdown_complete = true;
+            // RFC 9260 9.2: the SHUTDOWN ACK ends the association here ("send a SHUTDOWN
+            // COMPLETE chunk to its peer, and remove all record of the association"); 6.10:
+            // nothing the peer sends comes after it in its packet. DATA bundled after it (ETSI
+            // TS 102 369 bdc-v-7-8) was taken and answered with a SACK and a new SHUTDOWN
+            // before the SHUTDOWN COMPLETE: two control packets for one (12.4).
+            self.discard_rest_of_packet = true;
 
             self.awake_write_loop();
         }
@@ -4729,6 +4885,12 @@ impl Association {
         for g in &d.gap_ack_blocks {
             for i in g.start..=g.end {
                 let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
+                // Offset 0 is the Cumulative TSN Ack itself, which the SACK has acknowledged
+                // already: a TSN this side sent, so no reason to abort (RFC 9260 12.4 is for
+                // a TSN "that has not been sent"). It was taken for one.
+                if i == 0 {
+                    continue;
+                }
 
                 let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
                 let wire = if newly_acknowledged {
@@ -5128,6 +5290,20 @@ impl Association {
         self.next_stream_generation = self.next_stream_generation.wrapping_add(1);
         self.closed_stream_bytes_dequeued.remove(&stream_identifier);
         s.reassembly_queue.interleaved = self.use_interleaving;
+        // A FORWARD TSN / I-FORWARD-TSN skipped messages of this stream before it existed:
+        // it starts after them.
+        for unordered in [false, true] {
+            if let Some(sequence) = self
+                .skipped_on_absent_streams
+                .remove(&(stream_identifier, unordered))
+            {
+                if self.use_interleaving {
+                    s.reassembly_queue.forward_mid(unordered, sequence);
+                } else {
+                    s.reassembly_queue.forward_tsn_for_ordered(sequence as u16);
+                }
+            }
+        }
         self.pending_queue.forget_weight(stream_identifier);
 
         if accept {
@@ -5147,6 +5323,35 @@ impl Association {
             stream_identifier,
             association: self,
         })
+    }
+
+    /// Keeps what a FORWARD TSN (`sequence` an SSN) or I-FORWARD-TSN (a MID) skipped on
+    /// stream `id`, which has no state here yet, for when the stream is created. A stream
+    /// beyond the negotiated inbound count carries nothing (its DATA is discarded) and is
+    /// not kept.
+    pub(crate) fn remember_skipped_on_absent_stream(
+        &mut self,
+        id: StreamId,
+        unordered: bool,
+        sequence: u32,
+    ) {
+        if id >= self.my_max_num_inbound_streams {
+            return;
+        }
+        let interleaved = self.use_interleaving;
+        self.skipped_on_absent_streams
+            .entry((id, unordered))
+            .and_modify(|kept| {
+                let later = if interleaved {
+                    sna32lt(*kept, sequence)
+                } else {
+                    sna16lt(*kept as u16, sequence as u16)
+                };
+                if later {
+                    *kept = sequence;
+                }
+            })
+            .or_insert(sequence);
     }
 
     /// get_or_create_stream gets or creates a stream. The caller should hold the lock.
@@ -5315,6 +5520,7 @@ impl Association {
         }
         if !self.control_queue.is_empty() {
             let packets: Vec<Packet> = self.control_queue.drain(..).collect();
+            let packets = self.bundle_data_with_cookie_echo(packets, now);
             for p in self.bundle_control_packets(packets, &mut sack) {
                 if let Ok(raw) = self.marshal_packet(&p) {
                     raw_packets.push(raw);
@@ -5342,7 +5548,7 @@ impl Association {
                     return (vec![], false);
                 }
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);
-                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
+                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets, now);
                 self.gather_path_mtu_probe(&mut raw_packets, now);
                 (raw_packets, true)
             }
@@ -5367,7 +5573,7 @@ impl Association {
                     return (vec![], false);
                 }
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);
-                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
+                raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets, now);
                 // Everything handed over is sent and acknowledged (a queue can also empty by
                 // abandonment, with no SACK to notice it): the shutdown proceeds.
                 if self.nothing_left_to_send() {
@@ -5621,7 +5827,7 @@ impl Association {
                     c.nsent += 1;
                     chunk.nsent = c.nsent;
                     self.stats.inc_retransmissions();
-                    if !matches!(c.reliability, MessageReliability::Reliable) {
+                    if c.reliability.limits_retransmission() {
                         self.stats.inc_partially_reliable_retransmissions();
                     }
                     // RFC 9260 6.2.1 B, for a Fast Retransmit too.
@@ -5657,44 +5863,54 @@ impl Association {
         raw_packets
     }
 
-    fn gather_outbound_forward_tsn_packets(&mut self, mut raw_packets: Vec<Bytes>) -> Vec<Bytes> {
-        /*log::debug!(
-            "[{}] gatherOutboundForwardTSNPackets {}",
-            self.name,
-            self.will_send_forward_tsn
-        );*/
-        if self.will_send_forward_tsn {
+    fn gather_outbound_forward_tsn_packets(
+        &mut self,
+        mut raw_packets: Vec<Bytes>,
+        now: Instant,
+    ) -> Vec<Bytes> {
+        if !self.will_send_forward_tsn {
+            return raw_packets;
+        }
+        if !sna32gt(
+            self.advanced_peer_tsn_ack_point,
+            self.cumulative_tsn_ack_point,
+        ) {
             self.will_send_forward_tsn = false;
-            if sna32gt(
-                self.advanced_peer_tsn_ack_point,
-                self.cumulative_tsn_ack_point,
-            ) {
-                // RFC 8260 2.3.1: with I-DATA the chunk is I-FORWARD-TSN.
-                // RFC 3758 3.5 F2: it goes with outbound DATA when a packet has room.
-                let first_data_packet = self.first_data_packet;
-                let raw = if self.use_interleaving {
-                    let fwd_tsn = self.create_i_forward_tsn();
-                    self.stats.inc_forward_tsns();
-                    if self.bundle_with_data(&fwd_tsn, &mut raw_packets, first_data_packet) {
-                        return raw_packets;
-                    }
-                    self.marshal_control_chunk(&fwd_tsn)
-                } else {
-                    let fwd_tsn = self.create_forward_tsn();
-                    self.stats.inc_forward_tsns();
-                    if self.bundle_with_data(&fwd_tsn, &mut raw_packets, first_data_packet) {
-                        return raw_packets;
-                    }
-                    self.marshal_control_chunk(&fwd_tsn)
-                };
-                if let Ok(raw) = raw {
-                    raw_packets.push(raw);
-                } else {
+            self.forward_tsn_due_at = None;
+            return raw_packets;
+        }
+        // RFC 8260 2.3.1: with I-DATA the chunk is I-FORWARD-TSN.
+        let fwd_tsn: Box<dyn Chunk> = if self.use_interleaving {
+            Box::new(self.create_i_forward_tsn())
+        } else {
+            Box::new(self.create_forward_tsn())
+        };
+        // RFC 3758 3.5 F2: it goes with outbound DATA when a packet has room.
+        let first_data_packet = self.first_data_packet;
+        if !self.bundle_with_data(fwd_tsn.as_ref(), &mut raw_packets, first_data_packet) {
+            // F2: "A sender MAY even choose to delay the sending of the FORWARD TSN in the
+            // hope of bundling it with an outbound DATA chunk"
+            // (`TransportConfig::with_forward_tsn_delay`), F3: for no more than the delay,
+            // counted from when it was first due.
+            if let Some(delay) = self.forward_tsn_delay() {
+                let due = *self.forward_tsn_due_at.get_or_insert(now + delay);
+                if now < due {
+                    return raw_packets;
+                }
+            }
+            match self.marshal_control_chunk(fwd_tsn.as_ref()) {
+                Ok(raw) => raw_packets.push(raw),
+                Err(_) => {
                     warn!("[{}] failed to serialize a Forward TSN packet", self.side);
+                    self.will_send_forward_tsn = false;
+                    self.forward_tsn_due_at = None;
+                    return raw_packets;
                 }
             }
         }
-
+        self.stats.inc_forward_tsns();
+        self.will_send_forward_tsn = false;
+        self.forward_tsn_due_at = None;
         raw_packets
     }
 
@@ -5844,7 +6060,8 @@ impl Association {
                     // Send it as a zero window probe
                     done = true;
                     chunks_remaining = true;
-                } else if (in_flight + c.user_data.len() > self.cwnd as usize && in_flight > 0)
+                } else if (in_flight + c.user_data.len() > self.send_window() as usize
+                    && in_flight > 0)
                     || (retransmitted + c.user_data.len() > self.rwnd as usize
                         && !chunks.is_empty())
                 {
@@ -5884,7 +6101,7 @@ impl Association {
                 c.nsent += 1;
                 chunk.nsent = c.nsent;
                 self.stats.inc_retransmissions();
-                if !matches!(c.reliability, MessageReliability::Reliable) {
+                if c.reliability.limits_retransmission() {
                     self.stats.inc_partially_reliable_retransmissions();
                 }
                 if self.t3_retransmitted.len() == MAX_T3_RETRANSMITTED_KEPT {
@@ -6019,7 +6236,7 @@ impl Association {
             return false;
         }
         match c.reliability {
-            MessageReliability::Reliable => false,
+            MessageReliability::Reliable | MessageReliability::Priority { .. } => false,
             MessageReliability::Timed { deadline } => {
                 now >= deadline && (Some(deadline) != c.created_at || is_candidate)
             }
@@ -6158,6 +6375,89 @@ impl Association {
         Ok(changed)
     }
 
+    /// RFC 7496 3.2, the priority policy: room in a send buffer of a set size
+    /// (`TransportConfig::with_send_buffer_size`) for a message of `bytes` sent with
+    /// `reliability`. When it does not fit, the unsent messages of the policy with a lower
+    /// priority (a larger value) are abandoned, the lowest first and the earliest written among
+    /// equals, as long as that makes room; a message written without the policy ranks above
+    /// every one of them ("User messages sent reliably are considered to have a priority
+    /// higher than all messages sent with the Priority Policy"). When abandoning all of them
+    /// would not make room, nothing is abandoned and the write fails with `ErrBufferFull`.
+    pub(crate) fn make_room_in_send_buffer(
+        &mut self,
+        bytes: usize,
+        reliability: MessageReliability,
+    ) -> Result<()> {
+        let Some(size) = self
+            .transport_config
+            .as_ref()
+            .and_then(|config| config.send_buffer_size())
+        else {
+            return Ok(());
+        };
+        let used = self.buffered_amount();
+        let Some(excess) = (used + bytes).checked_sub(size as usize).filter(|n| *n > 0) else {
+            return Ok(());
+        };
+        let rank = match reliability {
+            MessageReliability::Priority { priority } => Some(priority),
+            _ => None,
+        };
+        let mut candidates: Vec<_> = self
+            .pending_queue
+            .unsent_priority_messages()
+            .into_iter()
+            .filter(|&(_, priority, _, _)| rank.is_none_or(|rank| priority > rank))
+            .collect();
+        candidates.sort_by_key(|&(_, priority, _, arrival)| (std::cmp::Reverse(priority), arrival));
+        let mut freed = 0;
+        let mut chosen = vec![];
+        for (id, _, message_bytes, _) in candidates {
+            if freed >= excess {
+                break;
+            }
+            freed += message_bytes;
+            chosen.push(id);
+        }
+        if freed < excess {
+            return Err(Error::ErrBufferFull);
+        }
+        for id in chosen {
+            self.abandon_unsent_message(id)?;
+        }
+        Ok(())
+    }
+
+    /// Abandons a message nothing of which has been sent (RFC 7496 3.2): it leaves the send
+    /// queue without a TSN, and the upper layer is told.
+    fn abandon_unsent_message(&mut self, id: MessageId) -> Result<()> {
+        let chunks = self.pending_queue.remove_unsent_message(id)?;
+        let Some(first) = chunks.first() else {
+            return Ok(());
+        };
+        let stream = self
+            .is_current_stream_data(first)
+            .then_some(first.stream_identifier);
+        let mut released_per_stream = FxHashMap::default();
+        for c in &chunks {
+            self.note_dequeued(c);
+            if self.is_current_stream_data(c) {
+                *released_per_stream.entry(c.stream_identifier).or_default() +=
+                    c.user_data.len() as i64;
+            }
+        }
+        self.release_stream_buffers(&released_per_stream);
+        self.stats.inc_abandoned_messages();
+        if let Some(id) = stream {
+            self.events
+                .push_back(Event::Stream(StreamEvent::MessageAbandoned {
+                    id,
+                    transmitted: false,
+                }));
+        }
+        Ok(())
+    }
+
     fn fail_message_queue(&mut self, err: Error) {
         error!("[{}] inconsistent message queue: {err}", self.side);
         if let Err(err) = self.close(AssociationError::TransportError) {
@@ -6230,6 +6530,8 @@ impl Association {
         // RFC 6525 5.1.4 C2: while an SSN/TSN reset is under way no new DATA is sent. A
         // message part sent is finished first: its fragments have consecutive TSNs.
         let suspended = self.sending_suspended();
+        // New DATA held by the bound on the send rate: no zero window probe stands in for it.
+        let mut rate_limited = false;
         if !self.pending_queue.is_empty() {
             self.decay_idle_congestion_window(now);
             // RFC 9260 6.1 D: with Max.Burst, cwnd is brought down to what is outstanding
@@ -6310,8 +6612,18 @@ impl Association {
                 // chunk that crosses cwnd is still sent (by less than one PMDCS), and it is
                 // the last: a window that the next chunk does not fit exactly would
                 // otherwise never be in full use, and so never grow.
-                if self.inflight_queue.get_num_wire_bytes() >= self.cwnd as usize {
+                if self.inflight_queue.get_num_wire_bytes() >= self.send_window() as usize {
                     break; // cwnd is in full use
+                }
+
+                // The bound on the send rate from outside, when set: the chunk that empties
+                // the bucket is the last.
+                if let Some(limit) = self.send_rate.as_mut() {
+                    limit.fill(now, self.pmdcs);
+                    if limit.tokens <= 0.0 {
+                        rate_limited = true;
+                        break;
+                    }
                 }
 
                 if self.my_next_tsn.wrapping_sub(self.cumulative_tsn_ack_point)
@@ -6330,6 +6642,9 @@ impl Association {
                     now,
                 ) {
                     self.rwnd -= data_len as u32;
+                    if let Some(limit) = self.send_rate.as_mut() {
+                        limit.tokens -= chunk.wire_size() as f64;
+                    }
                     chunks.push(chunk);
                 } else {
                     self.fail_message_queue(Error::OtherSctpErr(
@@ -6343,6 +6658,7 @@ impl Association {
             // the receiver closed its window, from one RTO on (RFC 9260 6.1 A)
             if chunks.is_empty()
                 && self.inflight_queue.is_empty()
+                && !rate_limited
                 && !(suspended && !self.pending_queue.is_mid_message())
                 // Its time is cleared by `handle_timeout` once it has come.
                 && self.zero_window_probe_at.is_none()
@@ -6718,9 +7034,62 @@ impl Association {
     }
 
     /// Allocate an identity before consuming input or changing stream state.
+    /// See `TransportConfig::with_forward_tsn_delay`.
+    fn forward_tsn_delay(&self) -> Option<Duration> {
+        self.transport_config
+            .as_ref()
+            .and_then(|config| config.forward_tsn_delay())
+    }
+
+    /// See `TransportConfig::with_data_in_cookie_echo`.
+    pub(crate) fn data_in_cookie_echo(&self) -> bool {
+        self.transport_config
+            .as_ref()
+            .is_some_and(|config| config.data_in_cookie_echo())
+    }
+
+    /// RFC 9260 5.1 C (`with_data_in_cookie_echo`): new DATA for the packet of a COOKIE ECHO,
+    /// in `room` bytes, as far as the peer's a_rwnd and cwnd allow. A message whose lifetime
+    /// has run out stops it: the established path abandons it.
+    pub(super) fn pending_data_for_cookie_echo(
+        &mut self,
+        mut room: usize,
+        now: Instant,
+    ) -> Vec<ChunkPayloadData> {
+        let mut chunks = vec![];
+        if self.pending_queue.is_empty() {
+            return chunks;
+        }
+        self.pending_queue.start_packet();
+        while let Some(c) = self.pending_queue.peek() {
+            let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
+            let (data_len, wire) = (c.user_data.len(), c.wire_size());
+            if data_len == 0
+                || wire > room
+                || self.pending_message_expired(c, now)
+                || self.inflight_queue.get_num_wire_bytes() >= self.cwnd as usize
+                || data_len > self.rwnd as usize
+            {
+                break;
+            }
+            let Some(chunk) =
+                self.move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered, now)
+            else {
+                break;
+            };
+            self.rwnd -= data_len as u32;
+            room = room.saturating_sub(chunk.wire_size());
+            chunks.push(chunk);
+        }
+        chunks
+    }
+
     pub(crate) fn allocate_message_id(&mut self) -> Result<MessageId> {
         let state = self.state();
-        if state != AssociationState::Established {
+        // RFC 9260 5.1 C: with `TransportConfig::with_data_in_cookie_echo`, DATA written in
+        // COOKIE-ECHOED goes with the COOKIE ECHO.
+        let cookie_echoed = state == AssociationState::CookieEchoed && self.data_in_cookie_echo();
+        if state != AssociationState::Established && !cookie_echoed {
             return Err(Error::ErrPayloadDataStateNotExist);
         }
 
@@ -7022,8 +7391,10 @@ impl Association {
     /// Whether no timers are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        // A zero window probe waiting for its time (RFC 9260 6.1 A) is something to wake for.
+        // A zero window probe waiting for its time (RFC 9260 6.1 A) is something to wake for,
+        // and so is a FORWARD TSN held back for DATA.
         self.zero_window_probe_at.is_none()
+            && !(self.will_send_forward_tsn && self.forward_tsn_due_at.is_some())
             && Timer::VALUES
                 .iter()
                 // The heartbeat timer always runs on an established association.

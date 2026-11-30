@@ -71,7 +71,7 @@
 //! section 4.2.11).
 //!
 //! Most applications do not depend on this crate directly — the
-//! [`rtci`](https://docs.rs/rtc) crate drives it as one layer of the peer-connection
+//! [`rtci`](https://docs.rs/rtci) crate drives it as one layer of the peer-connection
 //! pipeline.
 //!
 //! [RFC 6347]: https://datatracker.ietf.org/doc/html/rfc6347
@@ -119,6 +119,14 @@ pub mod extension;
 pub mod flight;
 /// Reassembly of handshake messages fragmented across datagrams.
 pub mod fragment_buffer;
+/// The checks the fuzz targets in `fuzz/` run, shared with the replay test of
+/// `fuzz/regressions/`. Built with `cfg(fuzzing)` (cargo-fuzz) or for this crate's tests; not
+/// part of the supported API.
+#[cfg(any(fuzzing, test))]
+#[doc(hidden)]
+pub mod fuzz_oracles;
+#[cfg(test)]
+mod fuzz_regressions_test;
 /// Entry points for stateful fuzz targets. Gated behind `cfg(fuzzing)`; not part of the
 /// supported API.
 #[cfg(all(fuzzing, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]

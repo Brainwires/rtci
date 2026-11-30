@@ -16,9 +16,9 @@ Clause-by-clause status, with the test that proves each clause: [rfc8831](../doc
 
 Most applications use data channels through the root crate (`rtci`,
 `RTCPeerConnection::create_data_channel`), which runs this crate over `rtci-sctp`. Used on its
-own, [`data_channel`](https://docs.rs/rtc-datachannel/latest/rtc_datachannel/data_channel/)
+own, [`data_channel`](https://docs.rs/rtci-datachannel/latest/rtci_datachannel/data_channel/)
 holds one channel's state over an SCTP stream and
-[`message`](https://docs.rs/rtc-datachannel/latest/rtc_datachannel/message/) the DCEP
+[`message`](https://docs.rs/rtci-datachannel/latest/rtci_datachannel/message/) the DCEP
 messages.
 
 ## Sans-I/O

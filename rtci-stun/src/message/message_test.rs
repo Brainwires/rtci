@@ -102,32 +102,45 @@ fn test_message_type_read_value() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8489 sections 5 and 6.1: the class bits C1 and C0 sit at bits 8 and 4 of the message
+/// type, between the method bits (figure 3), so a Binding request is 0x0001 and a Binding
+/// indication 0x0011 on the wire. Each type is checked against the value the RFC gives (not
+/// only written and read back through the same code), in the header a built message carries,
+/// and read back from those two octets.
 #[test]
 fn test_message_type_read_write_value() -> Result<()> {
-    let tests = vec![
-        MessageType {
-            method: METHOD_BINDING,
-            class: CLASS_REQUEST,
-        },
-        MessageType {
-            method: METHOD_BINDING,
-            class: CLASS_SUCCESS_RESPONSE,
-        },
-        MessageType {
-            method: METHOD_BINDING,
-            class: CLASS_ERROR_RESPONSE,
-        },
-        MessageType {
-            method: Method(0x12),
-            class: CLASS_ERROR_RESPONSE,
-        },
+    let tests = [
+        (METHOD_BINDING, CLASS_REQUEST, 0x0001u16),
+        (METHOD_BINDING, CLASS_INDICATION, 0x0011),
+        (METHOD_BINDING, CLASS_SUCCESS_RESPONSE, 0x0101),
+        (METHOD_BINDING, CLASS_ERROR_RESPONSE, 0x0111),
+        // Method 0x012: M4 is the low bit of the B group, which skips C0's position.
+        (Method(0x12), CLASS_REQUEST, 0x0022),
+        (Method(0x12), CLASS_INDICATION, 0x0032),
+        (Method(0x12), CLASS_ERROR_RESPONSE, 0x0132),
     ];
 
-    for test in tests {
-        let mut m = MessageType::default();
-        let v = test.value();
-        m.read_value(v);
-        assert_eq!(m, test, "ReadValue({test} -> {v}) = {m}, should be {test}");
+    for (method, class, wire) in tests {
+        let typ = MessageType { method, class };
+        assert_eq!(typ.value(), wire, "{typ}: value");
+
+        let mut m = Message::new();
+        m.typ = typ;
+        m.transaction_id = TransactionId::new();
+        m.write_header();
+        assert_eq!(
+            u16::from_be_bytes([m.raw[0], m.raw[1]]),
+            wire,
+            "{typ}: the first two octets of the header"
+        );
+
+        let mut decoded = Message::new();
+        decoded.unmarshal_binary(&m.raw)?;
+        assert_eq!(decoded.typ, typ, "{typ}: read back from {wire:#06x}");
+
+        let mut read = MessageType::default();
+        read.read_value(wire);
+        assert_eq!(read, typ, "ReadValue({wire:#06x})");
     }
 
     Ok(())

@@ -116,6 +116,8 @@ pub struct LongTermCredentials {
     password: SecretVec,
     supported: Vec<u16>,
     session: Option<Session>,
+    /// The user name may go only as USERHASH ([`Self::with_username_anonymity_required`]).
+    anonymity_required: bool,
 }
 
 impl fmt::Debug for LongTermCredentials {
@@ -144,7 +146,20 @@ impl LongTermCredentials {
             password: SecretVec::new(opaque_string(password)?.into_owned().into_bytes()),
             supported: vec![PASSWORD_ALGORITHM_SHA256, PASSWORD_ALGORITHM_MD5],
             session: None,
+            anonymity_required: false,
         })
+    }
+
+    /// With `required`, the user name never goes in a USERNAME attribute: a challenge whose
+    /// nonce cookie does not offer username anonymity (RFC 8489 section 9.2.5, USERHASH) is
+    /// refused as [`ChallengeError::Unusable`], and nothing with the credential is sent. For a
+    /// user name that reveals the user, over a transport that is not (D)TLS: RFC 8656 section
+    /// 21.1.6, "If the username reveals the identity of the user, the client MUST use the
+    /// USERHASH attribute ... or use (D)TLS".
+    #[must_use]
+    pub fn with_username_anonymity_required(mut self, required: bool) -> Self {
+        self.anonymity_required = required;
+        self
     }
 
     /// Restricts the password algorithms this client accepts from a server's
@@ -284,6 +299,12 @@ impl LongTermCredentials {
             return Err(ChallengeError::CredentialsRejected);
         }
 
+        if self.anonymity_required && !features.username_anonymity() {
+            return Err(ChallengeError::Unusable(
+                "the server offers no USERHASH and the user name may not be sent in the clear"
+                    .to_owned(),
+            ));
+        }
         let userhash = if features.username_anonymity() {
             Some(
                 Userhash::new(&self.username, &realm, crypto)

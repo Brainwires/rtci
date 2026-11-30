@@ -1290,6 +1290,12 @@ fn test_unmarshal_one_byte_extension_with_reserved_id_consumes_the_block() -> Re
 
 /// An extension item longer than what is left of its block is malformed. It used to be checked
 /// against the rest of the packet instead, so it swallowed payload bytes.
+///
+/// RFC 3550 section 5.1: with X set, "the fixed header MUST be followed by exactly one header
+/// extension", whose length field bounds it: the packet that ends where the block says it
+/// does is read with the payload right after the block (bytes after it that look like a
+/// second extension header are payload), and an item claiming more than its block holds is
+/// refused as an extension that does not fit.
 #[test]
 fn test_unmarshal_extension_item_past_its_block_is_an_error() {
     let one_byte: &[u8] = &[
@@ -1298,12 +1304,52 @@ fn test_unmarshal_extension_item_past_its_block_is_an_error() {
         0x13, 0xaa, 0xbb, 0xcc, // id 1 claiming 4 bytes; 3 left in the block
         0xdd, 0xee, // payload
     ];
-    assert!(Packet::unmarshal(&mut &one_byte[..]).is_err());
+    assert_eq!(
+        Packet::unmarshal(&mut &one_byte[..]).err(),
+        Some(Error::ErrHeaderSizeInsufficientForExtension)
+    );
     let two_byte: &[u8] = &[
         0x90, 0x60, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, // header, X=1
         0x10, 0x00, 0x00, 0x01, // two-byte profile, 1 word
         0x01, 0x04, 0xaa, 0xbb, // id 1 claiming 4 bytes; 2 left in the block
         0xdd, 0xee, 0xff, // payload
     ];
-    assert!(Packet::unmarshal(&mut &two_byte[..]).is_err());
+    assert_eq!(
+        Packet::unmarshal(&mut &two_byte[..]).err(),
+        Some(Error::ErrHeaderSizeInsufficientForExtension)
+    );
+
+    // The same items claiming what their block holds: one extension, the payload after it.
+    let one_byte: &[u8] = &[
+        0x90, 0x60, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, // header, X=1
+        0xbe, 0xde, 0x00, 0x01, // one-byte profile, 1 word
+        0x12, 0xaa, 0xbb, 0xcc, // id 1, 3 bytes
+        0xbe, 0xde, 0x00, 0x01, 0x20, 0x11, 0x00,
+        0x00, // payload that looks like an extension
+    ];
+    let packet = Packet::unmarshal(&mut &one_byte[..]).expect("a block that fits");
+    assert_eq!(packet.header.extension_profile, 0xbede);
+    assert_eq!(packet.header.extensions.len(), 1);
+    assert_eq!(packet.header.extensions[0].id, 1);
+    assert_eq!(
+        &packet.header.extensions[0].payload[..],
+        &[0xaa, 0xbb, 0xcc]
+    );
+    assert_eq!(
+        &packet.payload[..],
+        &[0xbe, 0xde, 0x00, 0x01, 0x20, 0x11, 0x00, 0x00]
+    );
+    assert_eq!(packet.header.marshal_size(), 20);
+
+    let two_byte: &[u8] = &[
+        0x90, 0x60, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, // header, X=1
+        0x10, 0x00, 0x00, 0x01, // two-byte profile, 1 word
+        0x01, 0x02, 0xaa, 0xbb, // id 1, 2 bytes
+        0xdd, 0xee, 0xff, // payload
+    ];
+    let packet = Packet::unmarshal(&mut &two_byte[..]).expect("a block that fits");
+    assert_eq!(packet.header.extensions.len(), 1);
+    assert_eq!(&packet.header.extensions[0].payload[..], &[0xaa, 0xbb]);
+    assert_eq!(&packet.payload[..], &[0xdd, 0xee, 0xff]);
+    assert_eq!(packet.header.marshal_size(), 20);
 }

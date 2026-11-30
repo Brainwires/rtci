@@ -25,6 +25,7 @@ sansio.workspace = true
 stun.workspace = true
 mdns.workspace = true
 crypto.workspace = true
+zeroize.workspace = true
 
 crc.workspace = true
 log.workspace = true

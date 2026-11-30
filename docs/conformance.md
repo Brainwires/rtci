@@ -31,6 +31,11 @@ The rest of the evidence that the claims hold:
   no allowlist entry naming a row.
 - Fuzzing: every parser a peer, a server or an untrusted file reaches has a fuzz target, run by
   `fuzz.yml` and built by OSS-Fuzz ([fuzzing and gates](conformance/w7.md)).
+- [Test-vector registry](conformance/vectors.tsv): every published vector set the tests run
+  (RFC appendices, Wycheproof files for the primitives the engine uses, NIST CAVP sets) with its
+  case count, its test and its licence, and the sets deliberately not run;
+  `scripts/check-vector-registry.py --check` (the `Test inventory` job) fails on a missing test
+  or a count the test or the vendored file does not declare.
 
 ## Claims, by area
 
@@ -38,8 +43,6 @@ The rest of the evidence that the claims hold:
 |---|---|
 | Data channels, SCTP | [conformance/w1.md](conformance/w1.md) |
 | JSEP negotiation, codecs, transceivers, API state rules; SDP syntax and typed attributes (rtci-sdp) | [conformance/w2.md](conformance/w2.md) |
-| ICE, TURN, STUN, DTLS, mDNS, SRTP | [conformance/w3.md](conformance/w3.md) |
-| JSEP negotiation, codecs, transceivers, API state rules | [conformance/w2.md](conformance/w2.md) |
 | ICE, TURN, STUN, DTLS, mDNS, SRTP, SFrame | [conformance/w3.md](conformance/w3.md) |
 | RTP, RTCP, interceptors, payloaders, FEC | [conformance/w4.md](conformance/w4.md) |
 | Statistics | [conformance/w5.md](conformance/w5.md) |
@@ -50,8 +53,7 @@ The rest of the evidence that the claims hold:
 
 | # | Claim | What the engine does |
 |---|---|---|
-| D1 | ULPFEC (RFC 5109) | Implemented, opt-in, and not offered by default. `configure_ulpfec` adds the encoder and decoder for ULPFEC carried in RED (RFC 2198), the form browsers negotiate for video; the application registers `video/red` and `MIME_TYPE_ULP_FEC` and passes their payload types. The RED payload format (RFC 2198) is in `rtci-rtp` (`codec::red`); the engine uses it for that carriage only: it neither offers `red` for audio nor wraps or unwraps audio in it. A separate FEC RTP session (RFC 5109 14.1: an m= section of `ulpfec` alone on a transport of its own, grouped with the media section, the FEC stream under the media stream's SSRC) is implemented and opt-in on both sides: `RTCPeerConnection::add_fec_session` offers one, `SettingEngineBuilder::with_separate_fec_sessions(true)` accepts one, `configure_ulpfec_sessions` adds the interceptors. RFC 8854 section 5.2 has a WebRTC endpoint not offer FEC-only m= sections and refuse them unless it knows how, so the default does neither. |
-| D1 | ULPFEC (RFC 5109) | Not offered by default: nothing encodes or decodes it. `MIME_TYPE_ULP_FEC` stays, and an application with its own coder registers it explicitly. RED is not implemented. |
+| D1 | ULPFEC (RFC 5109) | Implemented, opt-in, and not offered by default. `configure_ulpfec` adds the encoder and decoder for ULPFEC carried in RED (RFC 2198), the form browsers negotiate for video; the application registers `video/red` and `MIME_TYPE_ULP_FEC` and passes their payload types. The RED payload format (RFC 2198) is in `rtci-rtp` (`codec::red`); the engine also uses it for audio, where it is on by default: the default codecs offer `red` with Opus as the browsers do, and Opus is sent in RED when the remote description prefers it or, by default, while the receiver reports loss, and taken apart on receipt ([conformance/w2.md](conformance/w2.md)). A separate FEC RTP session (RFC 5109 14.1: an m= section of `ulpfec` alone on a transport of its own, grouped with the media section, the FEC stream under the media stream's SSRC) is implemented and opt-in on both sides: `RTCPeerConnection::add_fec_session` offers one, `SettingEngineBuilder::with_separate_fec_sessions(true)` accepts one, `configure_ulpfec_sessions` adds the interceptors. RFC 8854 section 5.2 has a WebRTC endpoint not offer FEC-only m= sections and refuse them unless it knows how, so the default does neither. |
 | D2 | `bundle_policy` | A section outside a BUNDLE group has a transport of its own (mt-2): a remote offer without a group, or with sections outside it, is answered with a transport per such section, and `max-compat` offers a transport per section; an answer that bundles them closes all but the tagged section's. The policy decides what an initial offer marks `a=bundle-only` and which sections of an offer without a BUNDLE group are answered (RFC 9429 4.1.1; `balanced` is the default; `must-bundle` is a policy; `max-bundle`, which W3C webrtc-pc 4.2.5 still defines, is that policy too, unless `with_max_bundle_as_must_bundle(false)` has it ignored as the RFC's SHOULD says). A `balanced` initial offer gives the first section of each media type a transport (mt-5), each BUNDLE group is one (mt-6); the transports share the first one's ICE credentials unless `with_unique_transport_credentials(true)` (mt-7), also on one shared local socket (mt-9). |
 | D2b | Bundle-only sections of an initial offer | The default writes them in the RFC 9143 7.1.3 / 9.3.1.1 form: port zero, `a=bundle-only`, no IDENTICAL or TRANSPORT attribute (no `a=rtcp-mux`, no ICE credentials, no `a=fingerprint`, no `a=setup`). Chromium, WebKit and Firefox refuse an offer with such an RTP section (browser matrix, test-env run 45900172027): Chromium and WebKit "Failed to set local answer sdp: rtcp-mux must be enabled when BUNDLE is enabled.", Firefox "m-section at level 1 is missing a=rtcp-mux, which is required by rtcpMuxPolicy". `SettingEngineBuilder::with_bundle_only_sections_in_browser_form(true)`, on in the `Chrome` profile, writes `a=rtcp-mux` in each bundle-only RTP section and the group's ICE credentials in each bundle-only section (the departures: RFC 9143 7.1.3 / 9.3.1.1, RFC 9429 5.2.1 "Bundle-only "m=" sections MUST NOT contain any ICE credentials") and the fingerprints at session level as well (RFC form: RFC 8122 5, RFC 9429 5.2.1). `a=rtcp-mux` alone is not enough (Chromium and WebKit answer the data section with port zero, run 45902077847); with the session-level fingerprints all three take the offer (45903674595), and without the ICE credentials Firefox refuses the engine's answer to its next offer as an unrequested ICE restart (45905096237; later descriptions in the tagged-only form are refused too, "no ice-ufrag attribute at level 1", 45908363443). With the default profile no browser accepts an offer under `max-bundle` with more than one m= section. Cells: `max-bundle: Rust offers *` (`scenarios.spec.mjs`); test: `tests/jsep_bundle_only_browser_form.rs`. |
 | D3 | `SettingEngine` options with no effect in a sans-I/O engine (`receive_mtu`, `include_loopback_candidate`, `disable_media_engine_copy`) | `#[deprecated]` with the reason; no option is silently a no-op. `nat_1to1_ips` and `disable_media_engine_multiple_codecs` are implemented. |
@@ -59,46 +61,291 @@ The rest of the evidence that the claims hold:
 
 ## Standing departures from a MUST
 
-A default follows the RFC, its MUSTs first (`docs/conformance/audit/RULES.md`). Where the
-owner has decided that a default departs from a MUST for a reason other than a browser or
-deployed peer that cannot interoperate with the RFC form, the departure is listed here with
-its reason and the test behind it, and the audit row says the same. In each, the RFC form is
-an explicit setting and the `StrictRfc` behaviour profile selects it
-([behaviour-profiles.md](behaviour-profiles.md), section 1). The defaults that depart from a
-MUST because a named peer cannot take the RFC form are the audit's `setting` rows, also in
-behaviour-profiles.md. A clause that another specification governing this API contradicts (the
-audit's `conflict` rows, such as RFC8830-3.2.5-1, whose W3C form is the default) is not a
-departure by decision and is not listed here; `StrictRfc` selects those RFC forms too. Two
-entries are of another kind, and say so: a clause the RFC contradicts in the same paragraph
-(RFC 6347 section 4.2.1), where `StrictRfc` keeps the default because neither sentence is the
-RFC form over the other, and an opt-in setting that permits what a MUST NOT forbids (RFC 8446
-section 4.2.3), off by default and in no profile.
+This section lists the defaults that do not take the literal form of a MUST although a peer
+could take that form. It is not a list of incompatibilities: no entry asks a peer to send or
+accept anything that deployed peers do not already send and accept, and each RFC form is an
+explicit setting, all of them selected at once by `BehaviourProfile::StrictRfc`
+([behaviour-profiles.md](behaviour-profiles.md), section 1). Everywhere else the default
+follows the RFC, its MUSTs first (`docs/conformance/audit/RULES.md`); the audit's figures per
+level and verdict are in [conformance/audit/COUNTS.md](conformance/audit/COUNTS.md).
 
-What the maintainers' current draft work says of each contradiction and departure below (W3C
-candidate corrections and issues, IETF errata and bis drafts, with dates), and whether the
-default matches it, is in the register [conformance/draft-work.md](conformance/draft-work.md).
-Defects found in the specifications themselves, and their upstream state, are listed in [conformance/spec-issues.md](conformance/spec-issues.md).
+Not listed here: the defaults that differ because a named browser or deployed peer cannot
+interoperate with the RFC form (the audit's `setting` rows, listed in behaviour-profiles.md),
+and the clauses that another specification governing this API contradicts (the audit's
+`conflict` rows, such as RFC8830-3.2.5-1, whose W3C form is the default); `StrictRfc` selects
+those RFC forms too. RFC 6347 section 4.2.1, whose SHOULD (DTLS 1.0 in a HelloVerifyRequest)
+and MUST (the ServerHello's version there) contradict each other, was listed here until
+2026-11-29 with the SHOULD as the default; since then the MUST is the default (ruling of
+2026-11-29: a MUST outranks a SHOULD of the same section, RULES.md as amended that day), its
+row RFC6347-4.2.1-8 is `tested`, the SHOULD's row RFC6347-4.2.1-3 is the audit's `conflict`,
+and the SHOULD's form is an `rtci-dtls` setting.
 
-| Clause | The MUST | The default | The RFC form | Why the default departs | Test |
+### Grounds
+
+A default that is not the RFC's literal form is justified, in this order, by the standards
+bodies' own current work (errata, bis drafts, W3C candidate corrections, working-group
+decisions), then by what the deployed reference implementation does (libwebrtc as shipped in
+Chrome, then Firefox and WebKit), then by a recorded measurement in this repository
+(`docs/conformance/audit/RULES.md`, "Grounds for a default that is not the RFC text"). Each
+entry below says which of these it has, and says plainly where it has none. The kinds used:
+
+- **Defect in the RFC text**: the text, applied as written, gives a wrong result. The entry
+  shows the arithmetic or the example.
+- **The RFC contradicts itself**: two sentences of one RFC cannot both be followed. The entry
+  quotes both.
+- **Contradiction between two specifications**: another specification that governs the same
+  behaviour says otherwise. These are the audit's `conflict` rows and are not repeated here.
+- **Standards work**: an erratum, bis draft, candidate correction or tracker decision.
+- **Reference implementation**: what libwebrtc (Chrome) does, with the source file, function
+  and revision read, or the browser run that observed it; Firefox and WebKit where the
+  repository has evidence.
+- **Measured harm**: the RFC form, run against the default in a test, does measurable damage.
+  The entry names the test and its recorded figures.
+
+Each entry also says what a peer can observe and how to get the literal RFC form. Who decided a
+default, and when, is kept as provenance after the ground; it is not the reason. Where neither
+the standards bodies' work nor libwebrtc supports the default, the entry says that the default
+is a choice of rtci's default profile. libwebrtc was read at a222406d (the revision the
+behaviour profiles cite) and the citations below re-checked at c048ba6a (2026-11-29). The full
+register of the maintainers' draft work, contradictions included, is
+[conformance/draft-work.md](conformance/draft-work.md); defects found in the specifications and
+their upstream state are in [conformance/spec-issues.md](conformance/spec-issues.md). Erratum
+drafts for the entries below are written and not filed (`handoff/errata/` in the coordinator's
+working area).
+
+| Clause | Ground | The default | The RFC form | On the wire | Test |
 |---|---|---|---|---|---|
-| RFC 6184 section 7.2.2 (audit row RFC6184-7.2.2-1) | "Let PDON be a variable that is initialized to 0 at the beginning of the RTP session. [...] If the value of DON of the NAL unit is larger than the value of PDON, the DON distance is equal to DON - PDON. Otherwise, the DON distance is equal to 65535 - PDON + DON + 1. NAL units are delivered to the decoder in ascending order of DON distance" | **This default does not follow RFC 6184 section 7.2.** Until the first NAL unit has been passed on, the H.264 de-interleaving buffer takes PDON as the DON just before the earliest NAL unit it holds, not 0; after that PDON is the DON of the last NAL unit passed on, as the RFC says | `MediaEngine::set_h264_literal_pdon(true)` (`h264.literal-pdon`, set by `StrictRfc`), read by `MediaEngine::h264_depacketizer` and `RTCRtpReceiver::h264_depacketizer`; in `rtci-rtp`, `H264DeinterleavingBuffer::with_literal_pdon(true)` | Owner decision, 2026-11-26. With PDON = 0, a NAL unit whose DON is 0 is not "larger than PDON", so its distance is 65535 - 0 + 0 + 1 = 65536, the largest there is: a stream numbered from DON 0 (section 5.5 lets the first DON be any value), or one whose first DONs wrap through 0, has its first NAL unit delivered last, after NAL units that follow it in decoding order. For a stream that starts at any other DON the default gives the RFC's order. No erratum to RFC 6184 touches section 7.2 as of 2026-11-26 (errata 3318, 4713 and 4714 are on sections 8.1 and 8.2.2) | `rtci-rtp/src/codec/h264/interleaved_test.rs::a_stream_numbered_from_don_0_leaves_in_decoding_order`, `rtci-rtp/src/codec/h264/interleaved_test.rs::nal_units_leave_in_the_order_of_the_rfc_procedure_from_pdon_0`, `rtci-rtp/src/codec/h264/interleaved_test.rs::with_the_literal_pdon_the_order_is_the_rfc_procedures_from_don_0`, `tests/h264_deinterleaving_profile.rs` |
-| RFC 9429 section 5.3.1 (audit rows RFC9429-5.3.1-16 and RFC3264-6.1-7, verdict `setting`; the section contradicts itself) | "Any currently available media formats that are not present in the current remote description MUST be added after all existing formats", while the next bullet reads "the media formats in the answer MUST include at least one format that is present in the offer but MAY include formats that are locally supported but not present in the offer" (and RFC 3264 section 6.1: the answer "MAY indicate additional media formats") | Since 0.3.0 (jsep-95, owner decision 2026-11-27) an answer lists only the offered formats this endpoint supports, in the offer's order, each repair format with its primary (`SettingEngineBuilder::with_answer_offered_formats_only`, default `true`) | `with_answer_offered_formats_only(false)`, the default up to 0.2.x: every other registered media format is added after the offered ones; `BehaviourProfile::StrictRfc` selects it (`jsep.answer-offered-formats-only`) | (1) The browsers answer with the offered formats only: libwebrtc (Chrome; WebKit's WebRTC is libwebrtc) `pc/codec_vendor.cc` @ a222406d: `CodecVendor::GetNegotiatedCodecsForAnswer` (line 1415) calls `NegotiateCodecs` (line 1566), which keeps each local codec that `FindMatchingCodec` finds in the offer (line 813) and sorts them into the offer's order (`keep_offer_order`, line 876); nothing the offer lacks is answered. The web-platform-tests assume it: `webrtc/protocol/h265-level-id.https.html` asserts the offerer's sender has one codec, and an `rtci` answerer in the 0.2.x form gave 14. (2) The added formats are live: WebKit switched its sender to the VP9 an answer added on 98 (test-env run 45878070327, job 140110123339, cell 'chrome profile: simulcast, three RIDs reach Rust' [webkit]: 693 packets on 98 against 13 VP8; 0.2.0 dropped them, 0.2.1 receives them), and they are the offerer's send codecs (jsep-91, W3C [[SendCodecs]]). (3) They spend dynamic payload type numbers in the peer's session: a browser's later offer that gives one of them another format meets RFC 3264 section 8.3.2 ("MUST NOT change for the duration of a session"). `StrictRfc` and the setting give the MUST sentence's form | `tests/jsep_answer_offered_formats_only.rs::by_default_an_answer_lists_the_offered_formats_only`, `tests/jsep_answer_offered_formats_only.rs::every_profile_but_strict_rfc_answers_the_offered_formats_only`, `tests/jsep_answer_offered_formats_only.rs::without_the_setting_an_answer_adds_the_other_formats_after_the_offered_ones` |
-| RFC 8083 section 3 (audit row RFC8083-3-3, verdict `setting`) | "If the RTP packets being sent vary in size, then the average size over the packet comprising the last 4 * G frames MUST be used" (s, in the TCP throughput the circuit breaker compares with) | The packet size s is the average over the packets of the window the sending rate is measured over, the last CB_INTERVAL reporting intervals (`PacketSize::SendingWindow`) | `DefaultInterceptorOptions::circuit_breaker_packet_size` / `CircuitBreakerBuilder::with_packet_size(PacketSize::LastFrames)` (`cb.packet-size`, set by `StrictRfc`) | Measured: a talking call (talkspurts of 750-byte frames, silences of 11-byte frames) over a lossy, jittery path is ceased for congestion with section 3's s, because the last four frames are often silence and s then is a few tens of bytes against the talkspurts' rate; the default keeps it running. 60 s calls at 5 % loss, 40 and 100 ms of jitter: section 3's s ceased 5 of 6 runs, the default none (hosted run 45521916073). Constant-size flows are the same under both forms | `tests/circuit_breaker_reordering_rtc2rtc.rs::the_last_frames_packet_size_ceases_a_talking_call_the_default_keeps`, `rtci-interceptor/tests/circuit_breaker.rs::the_packet_size_is_that_of_the_window_the_rate_is_measured_over` |
-| RFC 6347 section 4.2.1 (audit row RFC6347-4.2.1-8, `partial`; an internal conflict of the RFC) | "The server MUST use the same version number in the HelloVerifyRequest that it would use when sending a ServerHello", in the paragraph after "DTLS 1.2 server implementations SHOULD use DTLS version 1.0 regardless of the version of TLS that is expected to be negotiated" | A DTLS 1.2 server's HelloVerifyRequest says DTLS 1.0 (fe ff), its ServerHello DTLS 1.2 (fe fd): the SHOULD | `rtci-dtls` `ConfigBuilder::with_hello_verify_request_version(PROTOCOL_VERSION1_2)` writes the ServerHello's version (the MUST); the peer connection does not expose it, and `StrictRfc` does not select it | Coordinator ruling, 2026-11-26. The two sentences cannot both be met by a DTLS 1.2 server, and neither is "the RFC form" over the other, so the default follows what deployed stacks do: OpenSSL 3.6.3 (`ssl/statem/statem_srvr.c`, `dtls_raw_hello_verify_request`: "Always use DTLS 1.0 version: see RFC 6347") writes DTLS 1.0; BoringSSL (boring-sys 4.15.15) sends no HelloVerifyRequest as a server, and its client does not check the version. Erratum 4103 to RFC 6347 (status Reported) proposes "MAY use DTLS version 1.0 [...] or the version that is expected to be negotiated" and deleting the MUST. Clients ignore the field either way (RFC 6347 4.2.1: "solely to indicate packet formatting") | `rtci-dtls/src/endpoint/endpoint_test.rs::hello_verify_request_says_dtls_1_0_unless_configured_to_say_1_2` |
-| RFC 8446 section 4.2.3 (audit row RFC8446-4.2.3-21, `tested` for the default; an opt-in) | For TLS 1.2 negotiated by a TLS 1.3 implementation, the legacy hash/signature pairs "MUST NOT be offered or negotiated by any implementation. In particular, MD5 [SLOTH], SHA-224, and DSA MUST NOT be used." | MD5 (and SHA-1) schemes in a configured signature scheme list are dropped; SHA-224 and DSA have no scheme in this crate | The default is the RFC form; the opt-in `rtci-dtls` `ConfigBuilder::with_insecure_hashes(true)` keeps an MD5 scheme the application lists, which a DTLS 1.2 handshake would then offer: it permits the MUST NOT. Not in any profile, not exposed by the peer connection | Kept from the upstream API for applications that must reach legacy peers; its rustdoc says the hashes are "known to be vulnerable". Named here so the opt-in is not mistaken for a conformant setting | `rtci-dtls/src/signature_hash_algorithm/signature_hash_algorithm_test.rs::test_parse_signature_schemes` (cases "Md5DeniedByDefault" and "Md5KeptWithInsecureHashes") |
+| RFC 6184 section 7.2.2 (audit row RFC6184-7.2.2-1, verdict `setting`, measured) | Defect in the RFC text; measured harm. No reference implementation (libwebrtc has no interleaved mode); no standards work | **This default does not follow RFC 6184 section 7.2.** PDON starts at the DON just before the earliest buffered NAL unit, not at 0; after the first NAL unit is passed on it is the RFC's | `MediaEngine::set_h264_literal_pdon(true)` (`h264.literal-pdon`, `StrictRfc`); `H264DeinterleavingBuffer::with_literal_pdon(true)` | Nothing: the order in which a receiver passes NAL units to its decoder in interleaved mode | `tests/h264_deinterleaving_profile.rs::the_rfc_pdon_passes_the_engines_own_interleaved_stream_on_out_of_decoding_order`, `rtci-rtp/src/codec/h264/interleaved_test.rs::a_stream_numbered_from_don_0_leaves_in_decoding_order`, `rtci-rtp/src/codec/h264/interleaved_test.rs::nal_units_leave_in_the_order_of_the_rfc_procedure_from_pdon_0`, `rtci-rtp/src/codec/h264/interleaved_test.rs::with_the_literal_pdon_the_order_is_the_rfc_procedures_from_don_0`, `tests/h264_deinterleaving_profile.rs` |
+| RFC 9429 section 5.3.1 (audit rows RFC9429-5.3.1-16 and RFC3264-6.1-7, verdict `setting`; the section contradicts itself) | The RFC contradicts itself; reference implementation (libwebrtc answers this way); measured harm | An answer lists only the offered formats this endpoint supports, in the offer's order, each repair format with its primary (`SettingEngineBuilder::with_answer_offered_formats_only`, default `true`, since 0.3.0) | `with_answer_offered_formats_only(false)` (`jsep.answer-offered-formats-only`, `StrictRfc`): every other registered format added after the offered ones, the default up to 0.2.x | Yes: the answer's format list, in the form libwebrtc (Chrome, WebKit) sends | `tests/jsep_answer_offered_formats_only.rs::by_default_an_answer_lists_the_offered_formats_only`, `tests/jsep_answer_offered_formats_only.rs::every_profile_but_strict_rfc_answers_the_offered_formats_only`, `tests/jsep_answer_offered_formats_only.rs::without_the_setting_an_answer_adds_the_other_formats_after_the_offered_ones` |
+| RFC 8083 section 3 (audit row RFC8083-3-3, verdict `setting`, measured) | Measured harm only. No reference implementation (libwebrtc has no RTP circuit breaker); no standards work | The packet size s is the average over the packets of the window the sending rate is measured over, the last CB_INTERVAL reporting intervals (`PacketSize::SendingWindow`) | `DefaultInterceptorOptions::circuit_breaker_packet_size` / `CircuitBreakerBuilder::with_packet_size(PacketSize::LastFrames)` (`cb.packet-size`, `StrictRfc`) | Nothing: s is a sender's local input to the circuit breaker; a peer sees only whether the stream is ceased | `tests/circuit_breaker_reordering_rtc2rtc.rs::the_last_frames_packet_size_ceases_a_talking_call_the_default_keeps`, `rtci-interceptor/tests/circuit_breaker.rs::the_packet_size_is_that_of_the_window_the_rate_is_measured_over` |
+| RFC 8446 section 4.2.3 (audit row RFC8446-4.2.3-21, `tested` for the default; an opt-in) | None claimed: the default is the RFC form | MD5 (and SHA-1) schemes in a configured signature scheme list are dropped; SHA-224 and DSA have no scheme in this crate | The default; the opt-in `rtci-dtls` `ConfigBuilder::with_insecure_hashes(true)` permits what the MUST NOT forbids | Only with the opt-in: an MD5 scheme the application lists is offered in a DTLS 1.2 handshake | `rtci-dtls/src/signature_hash_algorithm/signature_hash_algorithm_test.rs::test_parse_signature_schemes` (cases "Md5DeniedByDefault" and "Md5KeptWithInsecureHashes") |
+
+### RFC 6184 section 7.2.2: where PDON starts
+
+The MUST: "Let PDON be a variable that is initialized to 0 at the beginning of the RTP session.
+[...] If the value of DON of the NAL unit is larger than the value of PDON, the DON distance is
+equal to DON - PDON. Otherwise, the DON distance is equal to 65535 - PDON + DON + 1. NAL units
+are delivered to the decoder in ascending order of DON distance".
+
+The default: until the first NAL unit has been passed on, the H.264 de-interleaving buffer takes
+PDON as the DON just before the earliest NAL unit it holds (by AbsDON, section 8.1), not 0;
+after that PDON is the DON of the last NAL unit passed on, as the RFC says. For a stream that
+starts at any DON other than 0, and does not wrap through 0 before its first NAL unit is
+passed on, both give the same order.
+
+1. **Ground: defect in the RFC text, and measured harm.** With PDON = 0, a NAL unit whose DON is
+   0 is not "larger than PDON", so its distance is 65535 - 0 + 0 + 1 = 65536, the largest there
+   is, while DON 1 is at 1 and DON 2 at 2. Once DON k has been passed on (PDON = k), DON 0 is at
+   65535 - k + 0 + 1 = 65536 - k, still farther than any later DON d at d - k. Delivered "in
+   ascending order of DON distance", the first NAL unit in decoding order goes to the decoder
+   last, after the NAL units that follow it. Section 5.5 allows that start ("The DON value of
+   the first NAL unit in transmission order MAY be set to any value") and requires that "the
+   decoding order determined by the values of DON ... conforms to the NAL unit decoding order";
+   the same happens to a stream whose first buffered DONs wrap through 0 (first DON 65533:
+   DONs 65533, 65534, 65535 and 0 are at 65533 to 65536, DON 1 at 1). The text is unchanged
+   from RFC 3984 section 7.2.2 (2005); the later HEVC payload format, RFC 7798 section 6,
+   passes NAL units on in increasing AbsDon and has no PDON. Measured (must-3, 2026-11-29,
+   `the_rfc_pdon_passes_the_engines_own_interleaved_stream_on_out_of_decoding_order`): the
+   engine's own interleaved sender numbers from DON 0 unless told otherwise, and of its
+   32-NAL-unit group of pictures the RFC's PDON passes 31 on before the SPS (28 and 30 for
+   first DONs 65533 and 65535, none for 1, 32768, 65530); the default passes every start on in
+   decoding order. **No reference behaviour:** libwebrtc implements packetization modes 0 and 1
+   only (`modules/video_coding/codecs/h264/include/h264_globals.h`, `enum class
+   H264PacketizationMode { NonInterleaved, SingleNalUnit }`; `rtp_format_h264.cc` RTC_CHECKs one
+   of the two; `video_rtp_depacketizer_h264.cc` reads no STAP-B, MTAP, FU-B or DON), so Chrome
+   has no PDON to follow. With no standards work either, the default rests on the text defect
+   and the measurement: it is a choice of rtci's default profile, and `StrictRfc` selects the
+   RFC form.
+2. **What a peer can observe: nothing on the wire.** De-interleaving is the receiver's internal
+   order of delivery to its decoder. It applies only in interleaved mode
+   (`packetization-mode=2`), which no codec the engine registers by default offers and no
+   browser sends.
+3. **Standards work: none found.** RFC 6184's errata are 3318 (Verified, section 8.1), 4713 and
+   4714 (Rejected, sections 8.1 and 8.2.2): none on section 7.2. No bis draft. Checked in
+   `errata.json` and the datatracker on 2026-11-27 and again on 2026-11-29 (draft-work.md
+   row 16). Erratum draft written, not filed: `handoff/errata/erratum-rfc6184-7.2.2.md`.
+4. **The literal RFC form:** `MediaEngine::set_h264_literal_pdon(true)` (`h264.literal-pdon`),
+   read by `MediaEngine::h264_depacketizer` and `RTCRtpReceiver::h264_depacketizer`; in
+   `rtci-rtp`, `H264DeinterleavingBuffer::with_literal_pdon(true)`. `BehaviourProfile::StrictRfc`
+   selects it.
+
+Provenance: recorded 2026-11-26; the measurement that makes the audit row `setting`
+rather than `partial` is must-3, 2026-11-29.
+
+### RFC 9429 section 5.3.1: formats an answer adds
+
+The MUST: "Any currently available media formats that are not present in the current remote
+description MUST be added after all existing formats". The next bullet, "In either case", reads
+"the media formats in the answer MUST include at least one format that is present in the offer
+but MAY include formats that are locally supported but not present in the offer, as mentioned
+in [RFC3264], Section 6.1" (RFC 3264 section 6.1: the answer "MAY indicate additional media
+formats").
+
+The default: since 0.3.0 an answer lists only the offered formats this endpoint supports, in the
+offer's order, each repair format with its primary (`SettingEngineBuilder::with_answer_offered_formats_only`,
+default `true`).
+
+1. **Ground: the RFC contradicts itself; reference implementation; measured harm.** The two bullets above
+   are quoted in full. RFC 2119 defines MAY as "truly optional": the second bullet leaves adding
+   formats to the answerer in either case, and the first takes that choice away in one of them.
+   The default follows the second bullet and RFC 3264 section 6.1. Reference implementation: libwebrtc
+   (Chrome; WebKit's WebRTC is libwebrtc) answers with the offered formats only:
+   `pc/codec_vendor.cc` @ a222406d, `CodecVendor::GetNegotiatedCodecsForAnswer` (line 1415)
+   calls `NegotiateCodecs` (line 1566), which keeps each local codec that `FindMatchingCodec`
+   finds in the offer (line 813) and sorts them into the offer's order (`keep_offer_order`,
+   line 876); nothing the offer lacks is answered (the same functions and lines at c048ba6a,
+   2026-11-29; the other path, `codecs_to_include`, is an explicit API list, not the default).
+   The repository has no reading of Firefox's answer code. The web-platform-tests assume it:
+   `webrtc/protocol/h265-level-id.https.html` asserts the offerer's sender has one codec, and an
+   `rtci` answerer in the 0.2.x form gave 14. Measured harm: the added formats are live. WebKit
+   switched its sender to the VP9 an answer added on 98 (test-env run 45878070327, job
+   140110123339, cell 'chrome profile: simulcast, three RIDs reach Rust' [webkit]: 693 packets
+   on 98 against 13 VP8; 0.2.0 dropped them, 0.2.1 receives them); they are the offerer's send
+   codecs (jsep-91, W3C [[SendCodecs]]); and they spend dynamic payload type numbers in the
+   peer's session, so a browser's later offer that gives one of them another format meets RFC
+   3264 section 8.3.2 ("MUST NOT change for the duration of a session").
+2. **What a peer can observe: the answer's format list, on the wire.** The default is the form
+   Chrome and WebKit send, and any RFC 3264 offerer accepts it (an answer needs one offered
+   format). The RFC form is accepted too; it adds formats the offerer may then send.
+3. **Standards work: none found.** No erratum on RFC 9429 or on RFC 8829, which it obsoletes and
+   which has the same text (`errata.json` 2026-11-27, re-checked 2026-11-29); no bis draft;
+   `rtcweb-wg/jsep` unchanged since 2023-09-24, with no issue on it (draft-work.md row 13,
+   spec-issues.md row 2). Erratum draft written, not filed:
+   `handoff/errata/erratum-rfc9429-5.3.1.md`.
+4. **The literal RFC form:** `with_answer_offered_formats_only(false)`
+   (`jsep.answer-offered-formats-only`), the default up to 0.2.x: every other registered media
+   format is added after the offered ones. `BehaviourProfile::StrictRfc` selects it.
+
+Provenance: jsep-95, recorded 2026-11-27 for 0.3.0.
+
+### RFC 8083 section 3: the packet size s
+
+The MUST: "If the RTP packets being sent vary in size, then the average size over the packet
+comprising the last 4 * G frames MUST be used" (s, in the TCP throughput the congestion circuit
+breaker of section 4.3 compares the sending rate with).
+
+The default: s is the average over the packets of the window the sending rate is measured over,
+the last CB_INTERVAL reporting intervals (`PacketSize::SendingWindow`: bytes sent over packets
+sent in that window). Constant-size flows get the same s under both forms.
+
+1. **Ground: measured harm.** A talking call (talkspurts of 750-byte frames, silences of
+   11-byte frames) over a lossy, jittery path is ceased for congestion with section 3's s,
+   because the last four frames are often silence and s then is a few tens of bytes (23 bytes
+   in the test) against the talkspurts' rate; the default keeps it running. 60 s calls at 5 %
+   loss, 40 and 100 ms of jitter, seeds 11, 1, 2: section 3's s ceased 5 of the 6 runs, the
+   default none (hosted run 45521916073, after breaker-1's rule that the rate over the last
+   round trip must also exceed the bound). The earlier sweep (speech, 60 s, jitter 0 / 10 / 40
+   / 100 ms x loss 0 / 1 / 2 / 5 / 20 / 30 %, hosted run 45409132256): section 3's s ceased the
+   call in 14 of 24 cells, the default in none. No defect in the text is claimed: the rule is
+   deliberate ("intended to be comparable to the four loss intervals used in [RFC5348]"); its
+   result for bursty media is the harm. **No reference behaviour:** libwebrtc has no RTP
+   circuit breaker ("circuit" appears only in `modules/pacing/pacing_controller.cc`'s loop
+   guard `SetCircuitBreakerThreshold`, at a222406d and at c048ba6a; nothing in `call/`,
+   `audio/`, `video/` or `modules/rtp_rtcp/` ceases a send stream on RTCP reports), so Chrome
+   computes no s. With no standards work either, the default rests on the measurement alone:
+   it is a choice of rtci's default profile, and `StrictRfc` selects the RFC form.
+2. **What a peer can observe: nothing on the wire.** s is a sender's local computation. The only
+   thing a peer sees is the consequence: whether the sender ceases the stream.
+3. **Standards work: none found.** No erratum on RFC 8083 (`errata.json` 2026-11-27, re-checked
+   2026-11-29); no bis or successor draft (datatracker, 2026-11-29: RFC 8083 came from
+   draft-ietf-avtcore-rtp-circuit-breakers, AVTCORE; the RMCAT working group has concluded)
+   (draft-work.md row 17). Because the rule is deliberate, a note to the AVTCORE working group
+   is drafted rather than an erratum, not sent: `handoff/errata/avtcore-note-rfc8083-3-packet-size.md`.
+4. **The literal RFC form:** `DefaultInterceptorOptions::circuit_breaker_packet_size` /
+   `CircuitBreakerBuilder::with_packet_size(PacketSize::LastFrames)` (`cb.packet-size`).
+   `BehaviourProfile::StrictRfc` selects it.
+
+### RFC 8446 section 4.2.3: an opt-in, of another kind
+
+The MUST NOT: for TLS 1.2 negotiated by a TLS 1.3 implementation, the legacy hash/signature
+pairs "MUST NOT be offered or negotiated by any implementation. In particular, MD5 [SLOTH],
+SHA-224, and DSA MUST NOT be used."
+
+The default is the RFC form: MD5 (and SHA-1) schemes in a configured signature scheme list are
+dropped; SHA-224 and DSA have no scheme in this crate. The opt-in `rtci-dtls`
+`ConfigBuilder::with_insecure_hashes(true)` keeps an MD5 scheme the application lists, which a
+DTLS 1.2 handshake would then offer: it permits the MUST NOT. It is kept from the upstream API
+for applications that must reach legacy peers (no such peer is named here), its rustdoc says the
+hashes are "known to be vulnerable", it is in no profile (`StrictRfc` included) and the peer
+connection does not expose it. It is listed so that the opt-in is not mistaken for a conformant
+setting. Standards work: RFC 8446 is obsoleted by RFC 9846 (July 2026), which keeps the same
+sentences in section 4.3.3 (draft-work.md row 18).
 
 ## Standing departures from a SHOULD
 
-A default follows the RFC, its SHOULDs included (`docs/conformance/audit/RULES.md`). Where a
-default departs from a SHOULD for a reason the behaviour profiles do not carry (the RFC form
-is in no profile, `StrictRfc` included, and stays an explicit setting), the departure is listed
-here with its reason and the test behind the reason, and the audit row says the same. The
-SHOULDs whose RFC form `StrictRfc` selects are in
-[behaviour-profiles.md](behaviour-profiles.md), section 1.
+A default follows the RFC, its SHOULDs included (`docs/conformance/audit/RULES.md`). Listed here
+is a default that departs from a SHOULD for a reason other than a named peer that cannot take
+the RFC form (those are the audit's `setting` rows, in behaviour-profiles.md), with its ground,
+of the kinds defined under "Standing departures from a MUST". The RFC form is an explicit
+setting, and `BehaviourProfile::StrictRfc` selects it.
 
-| Clause | The SHOULD | The default | The RFC form | Why the default departs | Test |
+| Clause | Ground | The default | The RFC form | On the wire | Test |
 |---|---|---|---|---|---|
-| RFC 5764 section 3 (audit row RFC5764-3-4) | "As an optimization, the DTLS-SRTP implementation SHOULD use the following strategy: a single DTLS association is established, and all other DTLS associations wait until that connection is established before proceeding with their handshakes", then resume its session | Every DTLS transport of a connection starts its handshake as soon as its ICE path is there, and none resumes | `SettingEngineBuilder::with_dtls_session_resumption(true)` (DTLS 1.3 tickets with `psk_dhe_ke`; the wait bounded by three flight intervals and 3 s); `BehaviourProfile::StrictRfc` turns it on (`dtls.session-resumption`) | The strategy trades connection time for signatures. The other transports start one handshake later: with three unbundled transports every transport is connected about 3 round trips later against a peer that issues no ticket and about 2.5 later between two engines that resume (round trip 100 ms: 453 ms off, 753 ms, 703 ms; 300 ms: 1.353 s, 2.253 s, 2.103 s), and one datagram lost on the first handshake delays every transport. It saves one signature and one verification per other transport. No browser can take part (libwebrtc sets `SSL_OP_NO_TICKET`; Firefox's `TransportLayerDtls::Setup()` turns session tickets and the session cache off), so against a browser only the wait is left; with BUNDLE there is one transport and nothing to share. Two security reviews found no authentication bypass: it is safe, and not cheap | `multi_transport_rtc2rtc.rs::the_session_costs_the_other_transports_the_first_handshake_on_links_with_latency`, `multi_transport_rtc2rtc.rs::a_datagram_lost_on_the_first_handshake_delays_every_transport_with_the_session_on`, `multi_transport_rtc2rtc.rs::unbundled_transports_wait_for_the_first_and_resume_its_dtls_session`, `multi_transport_rtc2rtc.rs::without_dtls_session_resumption_every_transport_runs_a_full_handshake` |
+| RFC 5764 section 3 (audit row RFC5764-3-4) | Reference implementation (libwebrtc: parallel handshakes, no tickets); measured harm | Every DTLS transport of a connection starts its handshake as soon as its ICE path is there, and none resumes | `SettingEngineBuilder::with_dtls_session_resumption(true)` (`dtls.session-resumption`, `StrictRfc`) | The default sends what browsers send: a full handshake per transport, no ticket | `multi_transport_rtc2rtc.rs::the_session_costs_the_other_transports_the_first_handshake_on_links_with_latency`, `multi_transport_rtc2rtc.rs::a_datagram_lost_on_the_first_handshake_delays_every_transport_with_the_session_on`, `multi_transport_rtc2rtc.rs::unbundled_transports_wait_for_the_first_and_resume_its_dtls_session`, `multi_transport_rtc2rtc.rs::without_dtls_session_resumption_every_transport_runs_a_full_handshake` |
+| RFC 8854 sections 5.1 and 5.2 (audit rows RFC8854-5.1-1, RFC8854-5.2-1) | Reference implementation (libwebrtc offers no FlexFEC by default); measured harm | Video offers RTX and no `video/flexfec`; the chain carries no RFC 8627 coder | `DefaultInterceptorOptions::video_flexfec` (`fec.video-flexfec`, `StrictRfc`) | The default sends what browsers send: RTX, no FEC stream, no `a=ssrc-group:FEC-FR`. With the setting a peer sees `flexfec` 49 with its FEC SSRC group, and between two engines FlexFEC alone (RFC 8627 1.1.7) with FlexFEC retransmissions instead of RTX | `flexfec_offer_rfc8854.rs::by_default_video_offers_rtx_and_no_flexfec`, `flexfec_offer_rfc8854.rs::with_the_setting_the_video_offer_indicates_flexfec`, `flexfec_offer_rfc8854.rs::with_the_setting_at_both_ends_flexfec_is_negotiated_and_rebuilds_lost_media`, `encoded_transform_sframe_rtc2rtc.rs::with_flexfec_sframe_encrypted_frames_survive_loss_through_flexfec_retransmission` |
+
+### RFC 8854 sections 5.1 and 5.2: FlexFEC for video
+
+The SHOULDs: video "SHOULD" use a separate FEC stream with the Flexible FEC payload format
+(section 5.1, RECOMMENDED), and support for it "SHOULD be indicated by including video/flexfec
+... in the SDP offer" (section 5.2).
+
+1. **Ground: no standards-body work, then the reference implementation, then measured harm.**
+   No erratum on RFC 8854, no bis; RFC 8627's errata 6334 and 6335 (Reported 2020-11-16) are on
+   the fmtp syntax of 7.1.1 / 7.1.2, not on section 1.1.7, which makes an answerer offered
+   FlexFEC and RTX answer "only FLEX FEC" (`conformance/draft-work.md` row 12). libwebrtc as
+   shipped in Chrome does not offer FlexFEC: `media/engine/webrtc_video_engine.cc`
+   `GetDefaultSupportedFormats` at a222406d pushes `flexfec-03` (the draft, not RFC 8627's
+   `flexfec`) only under the WebRTC-FlexFEC-03-Advertised field trial, and no Chromium fixture
+   carries a FlexFEC format; Firefox and WebKit offer none. Measured: with the RFC form as the
+   default (`capacity-compare.yml` run 46361759550, against train/38 8d784d97, 100 seeds a
+   cell) the capacity instrument broke the merge-point rule by three statistics: in
+   `cap/paced/gap300/up/q1000/rl0` a freeze over 2 s in 26 of 100 calls instead of 1, and in
+   `cap/paced/gap300/up/q300/rl5` the target under the cap 223.880 kbit/s instead of 244.540
+   (-20.660 +-2.838, paired). Recorded 2026-11-30 (fec-19).
+2. **What a peer observes.** A default offer has RTX for each video codec and no
+   `video/flexfec`, as a browser's has. With `video_flexfec` an offer adds `flexfec` 49
+   (`repair-window=10000000`) and an `a=ssrc-group:FEC-FR`; a browser does not know `flexfec`
+   and answers RTX; two engines with the setting answer each other FlexFEC alone and repair a
+   lost packet by FlexFEC retransmission (R=1, RFC 8627 4.2.2.3), which carries the packet as it
+   left; probe clusters are filled with repair packets (RFC 8854 section 8).
+3. **The RFC form.** `DefaultInterceptorOptions::video_flexfec = true`, or
+   `BehaviourProfile::StrictRfc` (profile row `fec.video-flexfec`). Its offer is pinned
+   (`tests/fixtures/engine-offers/flexfec-setting-default-policy-offer.sdp`).
+
+### RFC 5764 section 3: one DTLS association first
+
+The SHOULD: "As an optimization, the DTLS-SRTP implementation SHOULD use the following
+strategy: a single DTLS association is established, and all other DTLS associations wait until
+that connection is established before proceeding with their handshakes", then resume its
+session.
+
+1. **Ground: reference implementation, and measured harm.** The strategy trades connection time for
+   signatures. The other transports start one handshake later: with three unbundled transports
+   every transport is connected about 3 round trips later against a peer that issues no ticket
+   and about 2.5 later between two engines that resume (round trip 100 ms: 453 ms off, 753 ms,
+   703 ms; 300 ms: 1.353 s, 2.253 s, 2.103 s), and one datagram lost on the first handshake
+   delays every transport. It saves one signature and one verification per other transport.
+   Reference implementation: libwebrtc runs the handshakes of unbundled transports in parallel
+   and resumes none. Each `DtlsTransportInternalImpl` starts its own handshake when its own ICE
+   transport first becomes writable (`p2p/dtls/dtls_transport.cc`, `OnWritableState` ->
+   `MaybeStartDtls` -> `StartSSL`), with an `SSL_CTX` per stream adapter and
+   `SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET)` (`rtc_base/openssl_stream_adapter.cc`, lines 1149
+   and 1223 at a222406d and c048ba6a). Firefox's `TransportLayerDtls::Setup()` turns session
+   tickets and the session cache off (as the repository cites it; not re-read here). So no
+   browser can take part, and against a browser only the wait is left; with BUNDLE there is one transport and nothing to share. Two
+   security reviews found no authentication bypass: it is safe, and not cheap.
+2. **What a peer can observe:** with the default, a full handshake on each transport as soon as
+   its path is up, which is what browsers send and expect. With the RFC form, the later
+   transports' handshakes start after the first completes, and between two engines they resume
+   with DTLS 1.3 tickets.
+3. **Standards work: none found.** RFC 5764's errata 3913, 3971, 4788, 4873 are on sections
+   5.1.2, 4.1.3, 4.2 and 5.1.1; its updates RFC 7983 and RFC 9443 are on demultiplexing.
+   Nothing on section 3 (draft-work.md row 19). No erratum draft: the clause is an
+   optimisation the RFC offers as such, not an error in the text.
+4. **The RFC form:** `SettingEngineBuilder::with_dtls_session_resumption(true)` (DTLS 1.3
+   tickets with `psk_dhe_ke`; the wait bounded by three flight intervals and 3 s;
+   `dtls.session-resumption`). `BehaviourProfile::StrictRfc` turns it on.
 
 ## Not implemented, on purpose
 
@@ -110,25 +357,17 @@ README.
 | Media | Encoding, decoding, capture, playout | The engine is a transport. Statistics members that need them are left out of the report, not reported as 0. |
 | DTLS | In the peer connection: DTLS 1.3 session resumption other than between the transports of one connection (that one is an opt-in, see "Standing departures from a SHOULD"), external PSKs, 0-RTT and post-handshake authentication, and DTLS 1.2 session resumption by session id and RFC 5077 ticket (implemented in `rtci-dtls`, off in the engine) | DTLS 1.3 itself, RSASSA-PSS, the hybrid ML-KEM group, connection ids for both versions and DTLS 1.3 pre-shared keys (tickets, resumption, external PSKs) are implemented (`conformance/w3.md`). WebRTC authenticates each association by the fingerprints of its SDP and makes a new one per session, so by default the engine issues no ticket, keeps no session cache or store and offers no PSK, session id or ticket, and with `with_dtls_session_resumption(true)` only DTLS 1.3 tickets of the same connection, never a DTLS 1.2 session id or ticket (`the_engine_neither_offers_nor_accepts_a_dtls12_resumption`); a configuration with a DTLS 1.2 pre-shared key negotiates DTLS 1.2. 0-RTT, off by default in `rtci-dtls` too, needs the cookie exchange off. |
 | DTLS | Renegotiation | RFC 8827 section 6.5 forbids renegotiation in WebRTC and DTLS 1.3 removed it: a request is refused with the no_renegotiation warning (RFC 5746). |
-| DTLS in SDP | Listening for a ClientHello before the answer (RFC 8842 5.2); a new 3-tuple for a new association (RFC 8842 5.1, 6); the old association kept while a new one forms (RFC 8842 5.5) | Transports start with the remote description, and the answerer's retransmitted ClientHello is what the offerer takes. The engine has no sockets: the application decides which candidates a new association runs on. |
 | STUN | NAT behaviour discovery (RFC 5780): the discovery procedures, CHANGE-REQUEST / RESPONSE-PORT / PADDING as typed attributes; backwards compatibility with RFC 3489 (no magic cookie); resending a request after a 5xx; resolving a server name (SRV, A / AAAA) and (D)TLS to a STUN server | RFC 5780 is experimental and outside the WebRTC specification set; RESPONSE-ORIGIN and OTHER-ADDRESS are encoded and decoded, the rest are code points. RFC 3489 compatibility and the 5xx resend are optional in RFC 8489 (§11, §6.3.4). `rtci-stun` performs no I/O: the application resolves names (`Uri::srv_query_name`, `Uri::port_or_default`) and owns the connection. |
-| TURN | A TURN server; relay candidates with transport TCP | Never claimed. The TURN client is implemented, TCP allocations (RFC 6062) included, but ICE gathers no relayed TCP candidate from one. |
+| TURN | A TURN server | Never claimed. The TURN client is implemented, TCP allocations (RFC 6062) included, and the engine gathers relayed TCP candidates from them ([conformance/w3.md](conformance/w3.md); `with_turn_tcp_relay(false)` turns that off). |
 | SRTP | AEAD double (RFC 8723), EKT, the SEED and ARIA transforms | Never claimed. |
 | SRTP | AES-f8 (RFC 3711 4.1.2) | Optional in RFC 3711 (section 5 makes AES-CM, the NULL cipher and HMAC-SHA1 mandatory), with no DTLS-SRTP code point in the IANA registry. To add it: `k_e`, `k_s`, `k_a` as for AES-CM; `IV' = E(k_e XOR m, IV)` with `m = k_s \|\| 0x555..5`; `S(j) = E(k_e, IV' XOR j XOR S(j-1))`, `S(-1) = 0`; the SRTP IV is `0x00 \|\| M \|\| PT \|\| SEQ \|\| TS \|\| SSRC \|\| ROC` and the SRTCP IV `0..0 \|\| E \|\| SRTCP index \|\| V \|\| P \|\| RC \|\| PT \|\| length \|\| SSRC` (4.1.2.2, 4.1.2.3); at most 2^32 blocks per IV; test vectors in Appendix B.1. It needs only `RTCCrypto::block_encrypt` and a third `Cipher` implementation beside the two in `rtci-srtp/src/cipher/`. |
 | SRTP | `<From, To>` master key lifetimes (RFC 3711 8.1.1) | Optional. Re-keying is by MKI (`Context::add_master_key`) or a new DTLS-SRTP handshake. |
 | SRTP | Negotiation of an MKI (`use_srtp` `srtp_mki`), of RFC 6904 (`urn:ietf:params:rtp-hdrext:encrypt`), and of the NULL-cipher and RFC 6188 counter-mode profiles by a peer connection | `rtci-srtp` implements all of them ([SRTP claims](conformance/w3.md)); a peer connection negotiates none. The NULL cipher is forbidden in WebRTC (RFC 8827 6.5), the RFC 6188 suites have no DTLS-SRTP code point, and browsers use Cryptex (RFC 9335), not RFC 6904. |
-| SFrame | An SFrame RTP payload format (draft-ietf-avtcore-rtp-sframe), its SDP signalling, a transceiver switch | `rtci-sframe` encrypts and decrypts; the application packetizes the ciphertext and signals its use. |
-| FEC | For RFC 8627 FlexFEC: answering FlexFEC only when offered with RTX (1.1.7), refusing an offer over its `repair-window` (5.2.1), adapting the amount of FEC to loss (8) | The RFC 8627 coder itself is implemented (opt-in, `video/flexfec`; [conformance/w4.md](conformance/w4.md)). libwebrtc answers both FlexFEC and RTX, and the engine does the same. |
+| SFrame | Encrypting and decrypting media inside the engine | The engine encodes no media. The SFrame RTP payload format (draft-ietf-avtcore-rtp-sframe-03), `a=sframe` and the transceiver switch are implemented ([audit](conformance/audit/draft-ietf-avtcore-rtp-sframe.md)); the application encrypts with `rtci::sframe`, fragments with `SFramePayloader` and reassembles with `SFrameReassembler`. |
+| FEC | For RFC 8627 FlexFEC: refusing an offer over its `repair-window` (5.2.1); in-band SSRC mapping in the engine (7.1.1); `audio/`, `text/` and `application/flexfec` | The RFC 8627 coder itself is implemented (opt-in, `video/flexfec`; `StrictRfc`; see "Standing departures from a SHOULD"), and so are answering FlexFEC without RTX when offered both (1.1.7; `set_flexfec_with_retransmission` keeps RTX, as libwebrtc does) and the amount of FEC following the loss (8) ([conformance/w4.md](conformance/w4.md)). The engine bounds its blocks and buffers by the window. |
 | Identity | `peer_identity`, identity providers, making and verifying assertions | Applications (Deno, for one) implement webrtc-identity above the engine, which carries the `a=identity` attribute for them (`set_identity_assertion`, `remote_identity_assertion`). |
-| RTP | H.264 interleaved mode in negotiation (`rtci-rtp` packetizes and depacketizes STAP-B / MTAP / FU-B and de-interleaves; no codec the engine registers offers `packetization-mode=2`); `scalabilityMode` on an encoding | Simulcast is implemented. The SVC modes, their layer structures and their signalling (VP8 / VP9 payload descriptors, AV1 with the Dependency Descriptor) are in `rtci-rtp` for an application to use ([conformance/w4.md](conformance/w4.md)); the encoding parameter, its validation and offering the Dependency Descriptor by default are not. |
-| TURN | A TURN server; relay candidates with transport TCP | Never claimed. The TURN client is implemented, TCP allocations (RFC 6062) included, but ICE gathers no relayed TCP candidate from one. |
-| STUN | NAT behaviour discovery (RFC 5780): the discovery procedures, CHANGE-REQUEST / RESPONSE-PORT / PADDING as typed attributes; backwards compatibility with RFC 3489 (no magic cookie); resending a request after a 5xx; resolving a server name (SRV, A / AAAA) and (D)TLS to a STUN server | RFC 5780 is experimental and outside the WebRTC specification set; RESPONSE-ORIGIN and OTHER-ADDRESS are encoded and decoded, the rest are code points. RFC 3489 compatibility and the 5xx resend are optional in RFC 8489 (§11, §6.3.4). `rtci-stun` performs no I/O: the application resolves names (`Uri::srv_query_name`, `Uri::port_or_default`) and owns the connection. |
+| RTP | H.264 interleaved mode in negotiation (`rtci-rtp` packetizes and depacketizes STAP-B / MTAP / FU-B and de-interleaves; no codec the engine registers offers `packetization-mode=2`) | No browser offers it (libwebrtc packetizes only modes 0 and 1). Simulcast and SVC are implemented: the SVC modes, their layer structures and their signalling (VP8 / VP9 payload descriptors, AV1 with the Dependency Descriptor) are in `rtci-rtp` ([conformance/w4.md](conformance/w4.md)), and `scalabilityMode` on an encoding is validated and the Dependency Descriptor offered by default ([conformance/w2.md](conformance/w2.md)). |
 | SCTP | RACK-TLP | Never claimed; none is needed for a browser data channel. |
-| TURN | TCP allocations (RFC 6062), a TURN server | Never claimed. The TURN client is implemented. |
-| SRTP | AEAD double (RFC 8723), MKI, EKT | Never claimed. |
-| FEC | FlexFEC as RFC 8627 | Only draft-ietf-payload-flexible-fec-scheme-03 is implemented, and the codec name is matched exactly so RFC 8627 `flexfec` is never fed to it. |
-| RTP | H.264 STAP-B / MTAP / FU-B (interleaved mode, never offered); SVC layer packetization for VP9 and AV1 | Simulcast is implemented; SVC is not claimed. |
-| Identity | `peer_identity`, identity providers | Applications (Deno, for one) implement webrtc-identity above the engine. |
 | Test platforms | The real-network environment and browser interop run on Linux only | They need network namespaces. Unit and integration tests run on Linux, macOS and Windows. |
 | Web platform tests | WPT | They test a browser API, not this crate; the Deno integration runs them. |
 
@@ -315,8 +554,10 @@ controller and pacer are per transport since the media stack's `PerRtpSession`
    section out, each keeps its own: RFC9143-7.4-3, RFC9143-7.3.2-1, RFC9429-5.11 (transport
    steps).
 6. Answers generated. A section offered outside any BUNDLE group, or with a transport the
-   answerer keeps separate, is answered with its own credentials and candidates instead of
-   being rejected by the policy (`populate_sdp`, the `BundleMode::Answer(None)` arm):
+   answerer keeps separate, is answered with its own credentials and candidates when the
+   policy takes it: `max-compat` takes every one; `balanced` only the first section of each
+   media type, and rejects one that is neither that nor in the first one's group (RFC 9429
+   section 5.3.1); `must-bundle` only the first section (`populate_sdp`):
    RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, RFC9143-7.3.2-1.
 7. RTCP without multiplexing stays out: every transport multiplexes (`a=rtcp-mux-only`), so
    the component-2 rows (RFC9429-5.2.2-11, 5.3.2-9, RFC9143-9.3.1.1-3) stay `n/a`.
@@ -368,7 +609,7 @@ train's browser matrix before the next; steps 4 to 9 change what is on the wire.
 | T3 | Gathering per transport: `add_local_candidate` and the candidate events carry the mid; `bundle_policy` decides the number of transports before the offer (RFC 9429 4.1.1) | `src/peer_connection/mod.rs` (`add_local_candidate`, events), `transport/ice/mod.rs`, `configuration/mod.rs` | WEBRTC-4.2.4-1, WEBRTC-4.2.4-2 (gathering part), RFC9429-4.1.1-3 |
 | T4 | Initial offers with one transport per non-bundle-only section: own ufrag / pwd / fingerprint / setup / tls-id / candidates and default destination per section | `sdp/mod.rs` (`populate_sdp`, `add_transceiver_sdp`, `default_candidate`), `dtls_sdp.rs`, `internal.rs` (`offered_local_candidates`) | RFC9143-7.2-1, RFC9429-5.2.1-13, 5.2.1-14, 5.2.1-40, 5.2.2-7 |
 | T5 | Received answers: bundled sections' extra transports close (candidates released, event), transceivers point at the tagged transport; an answer without BUNDLE or with a section moved out keeps each transport | `src/peer_connection/mod.rs` (`apply_remote_transport`, `apply_remote_description`), `transport/` | RFC9143-7.4-3, RFC9143-7.3.2-1, RFC9143-9.3.1.2-3, RFC9429-5.11 transport steps, 5.2.2-10 |
-| T6 | Generated answers: a section offered outside any group (or kept separate) is answered with its own transport instead of rejected | `sdp/mod.rs` (`BundleMode::Answer(None)`), `internal.rs` (`generate_matched_sdp`), `mod.rs` (`defer_remote_transport` per transport) | RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, 5.3.2-5, RFC9143-7.3.2-1 (answerer part) |
+| T6 | Generated answers: a section offered outside any group (or kept separate) is answered with its own transport when the policy takes it (balanced: the first of its type) | `sdp/mod.rs` (`BundleMode::Answer(None)`), `internal.rs` (`generate_matched_sdp`), `mod.rs` (`defer_remote_transport` per transport) | RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, 5.3.2-5, RFC9143-7.3.2-1 (answerer part) |
 | T7 | Several BUNDLE groups: `MediaSection` carries its group index, `BundleMode::Answer(Vec<Vec<String>>)`, one `a=group:BUNDLE` per group in answers and later offers, answer group *i* a subset of offer group *i* | `sdp/mod.rs` (`bundle_groups`, `tagged_section`, `populate_sdp`), `internal.rs` (`check_answer_against_offer`) | RFC9143-5-2, 7.3-1, 7.3.2-2, 7.4-1, 9.2-2 (per group), RFC9429-5.2.2-28, 5.3.1-31 |
 | T8 | Rollback closes the transports the rolled-back offer created; connection and ICE connection states aggregate over transports (W3C 4.3.2, 4.3.3); one `transport` stats object and its pairs per transport | `internal.rs` (rollback, `update_connection_state`), `src/statistics/` | RFC9429-5.7-7 (several-transport part), W3C 4.3.2 / 4.3.3 aggregation rows, W3C RTCDtlsTransport-per-transceiver rows |
 | T9 | Interop: rtc2rtc tests of section 10 above, the webrtc 0.17 peer with `balanced`, and the browser matrix with `max-compat` | `tests/` | the `partial` notes "one transport" in rfc9143.md, rfc9429.md, rfc8839.md (default candidate per section) |

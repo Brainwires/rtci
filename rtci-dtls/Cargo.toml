@@ -48,11 +48,19 @@ clap.workspace = true
 anyhow.workspace = true
 ctrlc.workspace = true
 futures.workspace = true
+# tests/residue_forms: the portable AES schedules (rtci-srtp/tests/portable_aes) of the keys the
+# DTLS residue measurement looks for, taken from the crates that build them.
+aes.workspace = true
 
 # tests/key_residue.rs runs DTLS key handling on threads whose stacks the test maps itself
 # (mmap, pthread_attr_setstack; the module is rtci-srtp's tests/owned_stack).
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
+
+# tests/residue_forms: AWS-LC's `AES_set_encrypt_key` gives the vpaes / no-hardware schedule ring
+# and AWS-LC hold on an x86-64 CPU without AES-NI (rtci-srtp/tests/portable_aes).
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+aws-lc-sys = "0.47.0"
 
 #[[example]]
 #name = "dtls_chat_server"

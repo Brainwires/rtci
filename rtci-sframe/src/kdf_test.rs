@@ -392,8 +392,10 @@ fn per_ssrc_keys_and_their_ratchets_match_the_draft_vectors() {
         assert_eq!((split.key_generation, split.ratchet_step), (3, 2));
         checked += 1;
     }
-    assert!(
-        checked >= 2,
-        "the vectors of at least two suites were checked"
-    );
+    // Every suite of the appendix is one both built-in providers have (HMAC-SHA256/512).
+    assert_eq!(PER_SSRC_VECTORS.len(), DRAFT_RTP_SFRAME_03_VECTORS);
+    assert_eq!(checked, DRAFT_RTP_SFRAME_03_VECTORS);
 }
+
+/// The cipher suites of draft-ietf-avtcore-rtp-sframe-03 Appendix A, one vector each.
+const DRAFT_RTP_SFRAME_03_VECTORS: usize = 8;

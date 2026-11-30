@@ -204,8 +204,40 @@ fn extended_master_secret_matches_the_recorded_psk_handshakes() {
 
 /// RFC 5705, RFC 5764 4.2: the exporter output for `EXTRACTOR-dtls_srtp` is what OpenSSL
 /// derived, from either end's view of the randoms.
+///
+/// RFC 5764 4.1.2 has the exporter use "the TLS PRF of the negotiated cipher suite". Every
+/// DTLS 1.2 suite this crate implements has the SHA-256 PRF (RFC 5246 5; RFC 5289, 6655,
+/// 7905, 5487; the CBC suites take the TLS 1.2 default), which is asserted first: the
+/// recordings, all of SHA-256 suites, then cover the PRF of every suite there is, and a
+/// suite with another PRF fails here until a recording of it is added. The SHA-384 PRF of a
+/// DTLS 1.3 suite is checked against OpenSSL in
+/// `dtls13/openssl_kat_test.rs::the_exporter_reproduces_the_recorded_keying_material`.
 #[test]
 fn the_dtls_srtp_exporter_matches_the_recorded_handshakes() {
+    let mut dtls12_suites = 0;
+    for code in 0..=u16::MAX {
+        let id = CipherSuiteId::from(code);
+        if id.is_tls13() || id == CipherSuiteId::Unsupported {
+            continue;
+        }
+        let Ok(suite) = cipher_suite_for_id(id) else {
+            continue;
+        };
+        dtls12_suites += 1;
+        assert!(
+            matches!(suite.hash_func(), CipherSuiteHash::Sha256),
+            "{id}: a DTLS 1.2 suite whose PRF is not SHA-256 needs a recording of its own"
+        );
+    }
+    assert!(dtls12_suites >= 11, "{dtls12_suites} DTLS 1.2 suites found");
+    assert!(
+        RECORDINGS.iter().all(|recording| matches!(
+            cipher_suite_for_id(recording.suite).map(|suite| suite.hash_func()),
+            Ok(CipherSuiteHash::Sha256)
+        )),
+        "the recordings are of SHA-256 suites"
+    );
+
     for recording in RECORDINGS {
         for is_client in [true, false] {
             let keying_material = state_of(recording, is_client)

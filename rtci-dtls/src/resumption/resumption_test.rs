@@ -387,6 +387,63 @@ fn a_ticket_from_one_handshake_resumes_the_next() {
     assert_eq!(keys.0, keys.1);
 }
 
+/// RFC 5077 section 3.3: "The server MUST NOT assume that the client actually received the
+/// updated ticket until it successfully verifies the client's Finished message." While the
+/// server of an abbreviated handshake that renews a ticket waits for the client's Finished,
+/// the ticket presented is still good: another association presenting it (one the client
+/// started before it had the new ticket) resumes too. Once a client's Finished is verified the
+/// ticket is spent: the next association presenting it gets a full handshake.
+#[test]
+fn a_presented_ticket_is_spent_only_once_the_clients_finished_is_verified() {
+    let store = store();
+    let certificate = self_signed();
+    let client = client_config(&store, builder());
+    let server = server_config(None, true, &certificate, builder());
+    assert!(handshake(&client, &server).completed());
+    let session = stored(&store);
+    assert!(session.ticket.is_some());
+
+    // The first association presents the ticket and has the server's flight; the server
+    // waits for the client's Finished.
+    let now = Instant::now();
+    let mut first_client = DTLSConn::new(client.clone(), true, None);
+    let mut first_server = DTLSConn::new(server.clone(), false, None);
+    first_client.handshake(now).unwrap();
+    for _ in 0..2 {
+        for datagram in drain(&mut first_client) {
+            feed(&mut first_server, now, &datagram).unwrap();
+        }
+        for datagram in drain(&mut first_server) {
+            feed(&mut first_client, now, &datagram).unwrap();
+        }
+    }
+    assert!(first_server.connection_state().resumed());
+    assert!(!first_server.is_handshake_completed());
+
+    // A second association with the same ticket, meanwhile: resumed.
+    while store.take_dtls12(NAME).is_some() {}
+    store.put_dtls12(NAME, session.clone());
+    let second = handshake(&client, &server);
+    assert!(second.completed());
+    assert!(
+        second.server.connection_state().resumed(),
+        "the ticket is good until a client's Finished is verified"
+    );
+
+    // The first one completes as well.
+    for datagram in drain(&mut first_client) {
+        feed(&mut first_server, now, &datagram).unwrap();
+    }
+    assert!(first_server.is_handshake_completed());
+
+    // The ticket is spent now.
+    while store.take_dtls12(NAME).is_some() {}
+    store.put_dtls12(NAME, session);
+    let third = handshake(&client, &server);
+    assert!(third.completed());
+    assert!(!third.server.connection_state().resumed(), "spent");
+}
+
 /// RFC 9147 section 5.3: a client offering DTLS 1.3 and 1.2 puts its DTLS 1.2 session id in the
 /// legacy_session_id, and a DTLS 1.2 server resumes it.
 #[test]

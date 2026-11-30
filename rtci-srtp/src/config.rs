@@ -139,22 +139,74 @@ mod tests {
         (0..len).map(|value| value as u8).collect()
     }
 
+    /// RFC 5764 section 4.2: the exporter gives 2 * (SRTPSecurityParams.master_key_len +
+    /// SRTPSecurityParams.master_salt_len) bytes, split as client key, server key, client salt,
+    /// server salt. The lengths are the RFCs' (RFC 5764 4.1.2 for the AES-CM and NULL
+    /// profiles: 128-bit keys, 112-bit salts; RFC 7714 section 14.2 for AES-GCM: 128 or 256-bit
+    /// keys, 96-bit salts), written out here rather than taken from the code under test, for
+    /// every profile with a DTLS-SRTP code point.
     #[test]
     fn rejects_keying_material_with_the_wrong_length() {
-        let mut config = Config {
-            profile: ProtectionProfile::Aes128CmHmacSha1_80,
-            ..Default::default()
-        };
-        let expected = config.keying_material_len();
+        let profiles = [
+            (ProtectionProfile::Aes128CmHmacSha1_80, 16, 14, 60),
+            (ProtectionProfile::Aes128CmHmacSha1_32, 16, 14, 60),
+            (ProtectionProfile::NullHmacSha1_80, 16, 14, 60),
+            (ProtectionProfile::NullHmacSha1_32, 16, 14, 60),
+            (ProtectionProfile::AeadAes128Gcm, 16, 12, 56),
+            (ProtectionProfile::AeadAes256Gcm, 32, 12, 88),
+        ];
+        for (profile, key, salt, total) in profiles {
+            assert!(profile.dtls_srtp_id().is_some(), "{profile:?}");
+            let mut config = Config {
+                profile,
+                ..Default::default()
+            };
+            assert_eq!(config.keying_material_len(), total, "{profile:?}");
 
-        for actual in [expected - 1, expected + 1] {
-            let error = config
-                .set_session_keys_from_keying_material(&material(actual), true)
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains(&format!("expected {expected}, got {actual}"))
+            for actual in [0, total - 1, total + 1, 2 * total] {
+                let error = config
+                    .set_session_keys_from_keying_material(&material(actual), true)
+                    .expect_err("a length other than the profile's is refused");
+                match error {
+                    Error::Other(message) => assert_eq!(
+                        message,
+                        format!(
+                            "invalid DTLS-SRTP keying material length: expected {total}, got {actual}"
+                        ),
+                        "{profile:?}"
+                    ),
+                    other => panic!("{profile:?}: {other:?}"),
+                }
+                // Nothing was installed.
+                assert!(
+                    config.keys.local_master_key.is_empty()
+                        && config.keys.local_master_salt.is_empty()
+                        && config.keys.remote_master_key.is_empty()
+                        && config.keys.remote_master_salt.is_empty(),
+                    "{profile:?}"
+                );
+            }
+
+            // The exact length is taken and split where RFC 5764 4.2 says.
+            let bytes = material(total);
+            config
+                .set_session_keys_from_keying_material(&bytes, true)
+                .expect("the profile's length");
+            assert_eq!(config.keys.local_master_key, bytes[..key], "{profile:?}");
+            assert_eq!(
+                config.keys.remote_master_key,
+                bytes[key..2 * key],
+                "{profile:?}"
+            );
+            assert_eq!(
+                config.keys.local_master_salt,
+                bytes[2 * key..2 * key + salt],
+                "{profile:?}"
+            );
+            assert_eq!(
+                config.keys.remote_master_salt,
+                bytes[2 * key + salt..],
+                "{profile:?}"
             );
         }
     }

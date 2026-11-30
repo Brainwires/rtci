@@ -25,18 +25,21 @@ const DEFAULT_PACKETIZATION_MODE: &str = "0";
 ///   (`h264_generated_fmtp`). `max-recv-level`, `max-smbps`, `max-cpb`, `max-dpb`,
 ///   `redundant-pic-cap`, `max-rcmd-nalu-size`, `sar-understood`, `sar-supported` (R): limits
 ///   of the encoder, which is the application's; they reach it in the remote description's
-///   fmtp line. `in-band-parameter-sets`, `use-level-src-parameter-sets` (R): the engine
-///   writes no out-of-band parameter sets (RFC 7742 section 6.2), so parameter sets travel
-///   in-band whatever their value.
+///   fmtp line. `in-band-parameter-sets`, `use-level-src-parameter-sets` (R): this
+///   endpoint's decide which of the peer's out-of-band sets are read
+///   (`h264_received_fmtp`); the peer's `in-band-parameter-sets=1` in an offer has the
+///   answer state no out-of-band sets (`h264_answer_fmtp`).
 /// - `sprop-interleaving-depth`, `sprop-max-don-diff` (P): the peer's configure the
 ///   de-interleaving buffer (`RTCRtpCodec::h264_depacketizer`). `sprop-deint-buf-req` (P):
 ///   the buffer holds `MAX_DEINTERLEAVING_BYTES`, the `deint-buf-cap` this endpoint states,
 ///   so a stream within it needs nothing more. `sprop-init-buf-time` (P): when decoding may
-///   start, the decoder's to apply (`H264DeinterleavingBuffer::with_init_buf_time` for a
-///   receiver that holds its own buffer; the depacketizer has no clock).
-/// - `sprop-parameter-sets`, `sprop-level-parameter-sets` (S): the peer's are decoded for the
-///   application's decoder (`RTCRtpCodec::sprop_parameter_sets`); this endpoint never writes
-///   `sprop-parameter-sets` (`h264_generated_fmtp`).
+///   start; the depacketizer's buffer takes it (`H264DeinterleavingBuffer::with_init_buf_time`)
+///   and ends initial buffering by it when packets are given with their arrival time
+///   (`H264Packet::depacketize_at`, `H264Packet::is_initial_buffering`).
+/// - `sprop-parameter-sets`, `sprop-level-parameter-sets` (S): the peer's are kept or left
+///   out by the level to use (RFC 6184 section 8.2.2, `h264_received_fmtp`) and decoded for
+///   the application's decoder (`RTCRtpCodec::sprop_parameter_sets`); this endpoint never
+///   writes `sprop-parameter-sets` (`h264_generated_fmtp`).
 ///
 /// [`written_parameters`] leaves out of a description what its direction cannot use.
 pub(crate) const PARAMETERS: &[ParameterUse] = &[
@@ -205,6 +208,91 @@ fn profile_level_id_matches(a: &str, b: &str) -> bool {
     match (table_5_profile(a_idc, a_iop), table_5_profile(b_idc, b_iop)) {
         (Some(a), Some(b)) => a == b,
         _ => a_idc == b_idc && a_iop == b_iop,
+    }
+}
+
+/// An H.264 level as RFC 6184 section 8.1 signals it, in level order: `level_idc` (ten times
+/// the level), except Level 1b, "a level higher than Level 1.0 but lower than Level 1.1",
+/// which "For the Baseline, Main, and Extended profiles (with profile_idc equal to 66, 77,
+/// and 88, respectively) ... is indicated by level_idc equal to 11 (i.e., same as Level 1.1)
+/// and constraint_set3_flag equal to 1. For other profiles, Level 1b is indicated by
+/// level_idc equal to 9" ("offerers and answerers must check the value of bit 4
+/// (constraint_set3_flag) of the middle octet"). Held as twice `level_idc`, Level 1b as 21.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct H264Level(u16);
+
+/// constraint_set3_flag, bit 4 of `profile-iop`.
+const CONSTRAINT_SET3: u8 = 0x10;
+
+impl H264Level {
+    pub(crate) const LEVEL_1B: Self = Self(21);
+
+    /// Baseline, Main and Extended signal Level 1b with constraint_set3_flag.
+    fn flags_1b(profile_idc: u8) -> bool {
+        matches!(profile_idc, 66 | 77 | 88)
+    }
+
+    /// The default level of a `profile-level-id` (three bytes, six hex digits).
+    pub(crate) fn of_profile_level_id(profile_level_id: &str) -> Option<Self> {
+        let bytes = hex::decode(profile_level_id.trim()).ok()?;
+        let [profile_idc, profile_iop, level_idc] = <[u8; 3]>::try_from(bytes).ok()?;
+        let is_1b = if Self::flags_1b(profile_idc) {
+            level_idc == 11 && profile_iop & CONSTRAINT_SET3 != 0
+        } else {
+            level_idc == 9
+        };
+        Some(if is_1b {
+            Self::LEVEL_1B
+        } else {
+            Self(u16::from(level_idc) * 2)
+        })
+    }
+
+    /// The level a `max-recv-level` value names (`profile-iop` and `level_idc`, four hex
+    /// digits; section 8.1: "If the level_idc byte of max-recv-level is equal to 11 and bit 4
+    /// of the profile-iop byte of max-recv-level is equal to 1 or if the level_idc byte of
+    /// max-recv-level is equal to 9 and bit 4 of the profile-iop byte of max-recv-level is
+    /// equal to 0, the highest level the receiver supports is Level 1b").
+    pub(crate) fn of_max_recv_level(max_recv_level: &str) -> Option<Self> {
+        let bytes = hex::decode(max_recv_level.trim()).ok()?;
+        let [profile_iop, level_idc] = <[u8; 2]>::try_from(bytes).ok()?;
+        let flag = profile_iop & CONSTRAINT_SET3 != 0;
+        Some(if (level_idc == 11 && flag) || (level_idc == 9 && !flag) {
+            Self::LEVEL_1B
+        } else {
+            Self(u16::from(level_idc) * 2)
+        })
+    }
+
+    /// `profile_level_id` with its level part set to this level, as its profile signals it:
+    /// Level 1b of Baseline, Main or Extended sets constraint_set3_flag (and Level 1.1
+    /// clears it), Level 1b of another profile is `level_idc` 9. The profile part is kept as
+    /// written unless the flag changes. `None` for a value that is not three bytes.
+    pub(crate) fn in_profile_level_id(self, profile_level_id: &str) -> Option<String> {
+        let id = profile_level_id.trim();
+        let bytes = hex::decode(id).ok()?;
+        let [profile_idc, profile_iop, _] = <[u8; 3]>::try_from(bytes).ok()?;
+        let flags = Self::flags_1b(profile_idc);
+        let (iop, level_idc) = if self == Self::LEVEL_1B {
+            if flags {
+                (profile_iop | CONSTRAINT_SET3, 11)
+            } else {
+                (profile_iop, 9)
+            }
+        } else {
+            let level_idc = u8::try_from(self.0 / 2).unwrap_or(u8::MAX);
+            if flags && level_idc == 11 {
+                (profile_iop & !CONSTRAINT_SET3, level_idc)
+            } else {
+                (profile_iop, level_idc)
+            }
+        };
+        let profile = if iop == profile_iop {
+            id[..4].to_owned()
+        } else {
+            format!("{profile_idc:02x}{iop:02x}")
+        };
+        Some(format!("{profile}{level_idc:02x}"))
     }
 }
 

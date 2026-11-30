@@ -128,6 +128,23 @@ pub(super) struct DescriptionSnapshot {
     ),
 }
 
+/// The embedder's address policy with W3C webrtc-pc 4.4.2's bad ports added for the agent's
+/// peer-reflexive learning: "The UA MUST prohibit connections to addresses on the [Fetch]
+/// block bad port list". A signalled candidate on such a port is never handed to the agent
+/// (`prohibited`); a check arriving from one would otherwise make it a peer-reflexive remote
+/// candidate the agent answers and checks (RFC 8445 section 7.3.1.3). It is not learned, so
+/// nothing is sent to it.
+fn without_bad_port_sources(policy: ice::IceAddressPolicy) -> ice::IceAddressPolicy {
+    ice::IceAddressPolicy::new(move |addr, _direction, purpose| {
+        if purpose == ice::AddressPurpose::PeerReflexiveSource
+            && super::prohibited::BAD_PORTS.contains(&addr.port())
+        {
+            return false;
+        }
+        policy.allows(addr, purpose)
+    })
+}
+
 /// The ICE agent configuration the connection's settings make, for each of its transports.
 pub(crate) fn ice_agent_config(
     configuration: &RTCConfiguration,
@@ -205,7 +222,7 @@ pub(crate) fn ice_agent_config(
             .candidates
             .allow_link_local_remote_candidates,
         remote_address_filter: setting_engine.candidates.remote_address_filter.clone(),
-        address_policy: setting_engine.candidates.address_policy.clone(),
+        address_policy: without_bad_port_sources(setting_engine.candidates.address_policy.clone()),
         tie_breaker: setting_engine.ice.tie_breaker,
         new_tie_breaker_on_restart: setting_engine.ice.new_tie_breaker_on_restart,
         nomination_acceptance: setting_engine.ice.nomination_acceptance,
@@ -262,6 +279,9 @@ pub(super) fn new_dtls_transport(
     dtls_transport.connection_id_length = setting_engine.dtls_connection_id_length;
     dtls_transport.alpn = !setting_engine.dtls_alpn_off;
     dtls_transport.resumption = resumption;
+    if setting_engine.deterministic_ecdsa {
+        dtls_transport.sign_ecdsa_deterministically()?;
+    }
     Ok(dtls_transport)
 }
 
@@ -274,6 +294,18 @@ impl RTCPeerConnection {
         interceptor: Box<dyn Interceptor>,
     ) -> Result<Self> {
         configuration.validate()?;
+        // W3C webrtc-pc 4.4.1.1: "If certificate.[[Origin]] is not same origin with
+        // connection.[[DocumentOrigin]], throw an InvalidAccessError."
+        if let Some(document_origin) = &setting_engine.document_origin
+            && configuration.certificates.iter().any(|certificate| {
+                certificate
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin != document_origin)
+            })
+        {
+            return Err(Error::InvalidAccessError);
+        }
         let streams_settings = setting_engine.streams;
         let turn_tls = setting_engine.turn_tls.clone();
 
@@ -444,6 +476,7 @@ impl RTCPeerConnection {
             .with_ecn_marking(setting_engine.ecn_marking),
             announced_ice_connection_state: RTCIceConnectionState::New,
             now,
+            fragmentable_datagrams: VecDeque::new(),
         };
 
         // One CNAME for the connection (RFC 7022, RFC 8834 section 4.9): what RTCP says, what
@@ -505,6 +538,7 @@ impl RTCPeerConnection {
             ice_credentials_to_replace: Vec::new(),
             mdns_publishing: Default::default(),
             mdns_destination_reported: None,
+            mdns_on_link_subnets: Vec::new(),
             temporary_ipv6_addresses: Vec::new(),
             ssrc_history: HashSet::new(),
             local_description_was_set: false,
@@ -520,11 +554,14 @@ impl RTCPeerConnection {
             announced: super::states_events::AnnouncedStates::new(),
             last_data_dscp: None,
             dscp_fallback: Default::default(),
+            data_channel_coupling: Default::default(),
             streams: super::streams::EngineStreams::new(
                 streams_settings,
                 engine_turn,
                 engine_srflx,
             ),
+            early_candidates: Default::default(),
+            pair_removals: Default::default(),
         })
     }
 
@@ -1652,12 +1689,24 @@ impl RTCPeerConnection {
             for id in self.pipeline_context.transports.ids() {
                 self.with_transport(id, |pc| pc.commit_local_ice_restart());
             }
+            // The TURN links the restart kept retiring while the offer could be rolled back
+            // are the previous session's no more: the ones whose relayed candidate carries no
+            // data are released now, not at the next timer (RFC 8656 section 7: a Refresh of
+            // LIFETIME 0); the others once the data has left them.
+            self.release_retired_turn_links();
         }
         if sd.sdp_type == RTCSdpType::Rollback
             && self.signaling_state == RTCSignalingState::HaveLocalOffer
         {
             for id in self.pipeline_context.transports.ids() {
                 self.with_transport(id, |pc| pc.revert_local_ice_restart(now));
+            }
+            // The first local offer: no exchange completed, so everything the transports
+            // gathered was for it (RFC 9429 section 5.7).
+            if self.current_local_description.is_none() {
+                for id in self.pipeline_context.transports.ids() {
+                    self.with_transport(id, |pc| pc.discard_rolled_back_first_gathering());
+                }
             }
         }
 
@@ -2804,6 +2853,9 @@ impl RTCPeerConnection {
             ))
             .into_packet(now),
         );
+        // The codepoints of the streams, for the congestion controller's delay signal of each
+        // (RFC 8836 section 2, requirement 9).
+        controls.push(interceptor::FlowCodepoints::new(self.flow_codepoints()).into_packet(now));
         for control in controls {
             self.interceptor.handle_write(control)?;
         }
@@ -4246,7 +4298,6 @@ impl RTCPeerConnection {
             self.candidates_needed_reason(new_association, keep_local_candidates);
         if new_association {
             self.forget_srflx_of_refused_bases();
-            self.reallocate_turn_links_of_active_transport(now);
         }
         if self
             .ice_transport()
@@ -4256,9 +4307,16 @@ impl RTCPeerConnection {
             let announced = self.announced_gathering();
             self.ice_transport_mut().gathering_before_local_restart = Some(announced);
         }
-        self.ice_transport_mut()
+        let applied = self
+            .ice_transport_mut()
             .agent
-            .apply_restart_revertible(now, keep_local_candidates)
+            .apply_restart_revertible(now, keep_local_candidates);
+        // After the restart, so that the links the new generation needs are made for it; the
+        // restart is not answered yet, so the old allocations are kept (RFC 9429 section 5.7).
+        if new_association {
+            self.reallocate_turn_links_of_active_transport(now);
+        }
+        applied
     }
 
     /// The answer to the local offer arrived: its ICE restart is kept.
@@ -4335,12 +4393,55 @@ impl RTCPeerConnection {
         {
             self.ice_transport_mut().previous_association_addresses = before;
         }
+        let abandoned = self
+            .ice_transport()
+            .agent
+            .get_local_credentials()
+            .ufrag
+            .clone();
         if !self.ice_transport_mut().agent.revert_restart(now) {
             return;
         }
+        // RFC 9429 section 5.7: what the abandoned generation's server-reflexive gathering
+        // started ends with it.
+        let restored = self
+            .ice_transport()
+            .agent
+            .get_local_credentials()
+            .ufrag
+            .clone();
+        let transport = self.pipeline_context.transports.active_id();
+        self.revert_srflx_generation(transport, &abandoned, &restored);
+        // And what its TURN gathering allocated.
+        self.revert_turn_generation(transport, &abandoned, &restored);
         if let Some(gathering) = gathering {
             self.restore_announced_gathering(gathering);
         }
+    }
+
+    /// RFC 9429 section 5.7: the connection's first local offer was rolled back. "Any
+    /// resources or candidates that were allocated by the abandoned local description are
+    /// discarded": the active transport's local candidates (the application's and the
+    /// engine's), its STUN probes, TURN allocations and ICE-TCP listeners. W3C webrtc-pc's
+    /// rollback sets the transceivers' transports back to the last stable ones (none before a
+    /// first exchange), and the next local offer gets "a newly created RTCDtlsTransport
+    /// object with a new underlying RTCIceTransport", which gathers anew: the transport's
+    /// gatherer is "new" again and the next local description begins its gathering, with
+    /// `OnLocalCandidatesNeeded` (`RolledBack`) first. The connection's `iceGatheringState`
+    /// is left as it is: the rollback steps do not set it, the ICE agent's next gathering
+    /// does (W3C 5.6).
+    pub(super) fn discard_rolled_back_first_gathering(&mut self) {
+        let on = self.pipeline_context.transports.active_id();
+        self.ice_transport_mut().agent.discard_gathering();
+        self.end_srflx_of(on);
+        self.release_turn_links_of(on);
+        self.release_transport_streams(on);
+        self.ice_transport_mut().ice_gathering_state = RTCIceGatheringState::New;
+        self.ice_transport_mut().candidates_needed =
+            Some(crate::peer_connection::event::RTCLocalCandidatesNeededReason::RolledBack);
+        let announced = self.active_announced_mut();
+        announced.gathering_ufrag = None;
+        announced.announced_candidates.clear();
     }
 
     /// Applies a staged ICE restart, restarting the agent's timers at `now`.
@@ -4609,6 +4710,7 @@ impl RTCPeerConnection {
             }
         };
 
+        let generation = ufrag.clone();
         for mut rtc_candidate in added {
             let announced = self.active_announced_mut();
             announced
@@ -4653,14 +4755,16 @@ impl RTCPeerConnection {
             self.stats_mut()
                 .register_local_candidate(candidate_id, accumulator);
 
-            // Emit OnIceCandidateEvent
-            self.pipeline_context.event_outs.push_back(
-                RTCPeerConnectionEvent::OnIceCandidateEvent(RTCPeerConnectionIceEvent {
-                    candidate: Some(rtc_candidate),
-                    url: url.map(str::to_owned),
-                    ice_transport: Some(self.ice_transport().id),
-                }),
-            );
+            // Emit OnIceCandidateEvent, or hold it until a local description represents its
+            // generation (W3C 5.6, `early_candidates`).
+            let event = RTCPeerConnectionEvent::OnIceCandidateEvent(RTCPeerConnectionIceEvent {
+                candidate: Some(rtc_candidate),
+                url: url.map(str::to_owned),
+                ice_transport: Some(self.ice_transport().id),
+            });
+            if let Some(event) = self.hold_early_candidate(event, &generation) {
+                self.pipeline_context.event_outs.push_back(event);
+            }
         }
 
         Ok(())

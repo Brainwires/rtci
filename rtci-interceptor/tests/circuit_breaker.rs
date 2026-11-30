@@ -893,6 +893,70 @@ fn a_flow_sending_ten_times_the_tcp_throughput_trips_the_congestion_breaker() {
     );
 }
 
+/// Section 5: "Reports of ECN-CE packets sent as reduced-size RTCP ECN feedback packets
+/// without an RTCP SR/RR packet MUST be ignored." A flow of 400 packets a second is reported
+/// every second without loss (which also gives the breaker its round trip time), with
+/// reduced-size ECN feedback (RFC 6679 section 5.1) between the reports saying most of its
+/// packets arrived CE-marked. Then, for seven seconds, the receiver sends nothing but that
+/// feedback, four a second, its CE count growing by 90 of every 100 packets: on its own it is
+/// the only news of the flow, and as loss it would trip the congestion breaker (as
+/// `a_flow_sending_ten_times_the_tcp_throughput_trips_the_congestion_breaker` does at 25 %).
+/// The flow keeps running throughout (and the feedback, RTCP all the same, keeps the RTCP
+/// timeout away).
+#[test]
+fn ce_marks_in_reduced_size_ecn_feedback_do_not_trip_the_congestion_breaker() {
+    use rtcp::transport_feedbacks::ecn_feedback::{EcnCounters, EcnFeedback};
+    let feedback = |highest: u32, ect0: u32, ce: u16| -> Vec<Box<dyn rtcp::Packet>> {
+        vec![Box::new(EcnFeedback {
+            sender_ssrc: 0x9999_9999,
+            media_ssrc: VIDEO,
+            extended_highest_sequence_number: highest,
+            counters: EcnCounters {
+                ect0,
+                ce,
+                ..Default::default()
+            },
+        })]
+    };
+    let mut harness = Harness::new(CircuitBreakerBuilder::new());
+    for second in 0..3u64 {
+        congested_second(&mut harness, second, 400, 0);
+        let received = harness.received;
+        for quarter in 1..4u64 {
+            harness.receive(
+                ms(second * 1000 + quarter * 250),
+                feedback(
+                    received + 100 * quarter as u32,
+                    400 * second as u32,
+                    (300 * (second * 3 + quarter)) as u16,
+                ),
+            );
+        }
+        assert_eq!(
+            Some(CircuitBreakerState::Running),
+            harness.handle.state(VIDEO),
+            "second {second}"
+        );
+    }
+
+    let mut highest = harness.received;
+    let mut ce: u16 = 0;
+    for second in 3..10u64 {
+        for quarter in 0..4u64 {
+            let at = ms(second * 1000 + quarter * 250);
+            harness.send_for(at, at + ms(250), VIDEO, 400);
+            highest += 100;
+            ce += 90;
+            harness.receive(at + ms(249), feedback(highest, highest, ce));
+        }
+        assert_eq!(
+            Some(CircuitBreakerState::Running),
+            harness.handle.state(VIDEO),
+            "second {second}, ECN feedback alone"
+        );
+    }
+}
+
 /// Tr is the RFC 3550 round trip time, which needs the instant a sender report left. When the
 /// report generator is wire-ward of the breaker no sender report passes it, and the round trip
 /// time the congestion controller measured is used instead: without one the congestion breaker
@@ -1963,4 +2027,36 @@ fn grouped_flows_cease_together() {
         ],
         harness.handle.ceased()
     );
+}
+/// RFC 8083 section 8: "RTP media streams with different DSCP values SHOULD NOT be considered
+/// as a group when evaluating the RTP circuit breaker conditions." Grouped, with the peer
+/// connection's codepoints (`FlowCodepoints`) marking video AF41 (34) and audio EF (46), the
+/// video's media timeout ceases the video only; with one codepoint for both, both cease.
+#[test]
+fn grouped_flows_of_different_codepoints_cease_apart() {
+    for (audio_dscp, both) in [(46u8, false), (34, true)] {
+        let mut harness = Harness::new(CircuitBreakerBuilder::new().with_grouped_flows(true));
+        let codepoints =
+            rtci_interceptor::FlowCodepoints::new(vec![(VIDEO, 34), (AUDIO, audio_dscp)])
+                .into_packet(harness.epoch);
+        harness.chain.handle_write(codepoints).expect("write");
+        harness.drain();
+        for second in 0..8u64 {
+            harness.send_for(ms(second * 1000), ms(second * 1000 + 1000), VIDEO, 10);
+            harness.send_for(ms(second * 1000), ms(second * 1000 + 1000), AUDIO, 10);
+            harness.report(ms(second * 1000 + 998), VIDEO, 0, 10);
+            harness.report(ms(second * 1000 + 999), AUDIO, 0, (second as u32 + 1) * 10);
+        }
+        let ceased: Vec<u32> = harness
+            .handle
+            .ceased()
+            .iter()
+            .map(|(ssrc, _)| *ssrc)
+            .collect();
+        if both {
+            assert_eq!(ceased, vec![VIDEO, AUDIO], "one codepoint: one group");
+        } else {
+            assert_eq!(ceased, vec![VIDEO], "different codepoints: not a group");
+        }
+    }
 }
