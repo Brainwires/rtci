@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **STUN carries the data packets' DSCP marking** (`conf/truth-1-ice-turn`, RFC 8445 sections
+  7.2.3 and 7.3, RFC 7675 section 6). Connectivity checks, their responses, consent checks and
+  the engine's requests to STUN / TURN servers went with Default Forwarding (DSCP 0) while
+  media and data were marked. `RTCPeerConnection::dscp` now gives every STUN datagram the
+  codepoint of the highest-priority flow whose marking the network does not block (audio
+  first among equals; DF while nothing is marked), as libwebrtc does where it marks
+  (`StunDscpValue()`). `with_dscp_marking(RTCDscpMarking::Off)` still sends everything DF.
+
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and

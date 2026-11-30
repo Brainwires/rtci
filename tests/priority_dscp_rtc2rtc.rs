@@ -302,9 +302,11 @@ fn datagrams_are_marked_by_their_flows_priority() -> Result<()> {
         !dtls_marks.is_empty() && dtls_marks.iter().all(|d| *d == 18),
         "{dtls_marks:?}"
     );
+    // RFC 8445 sections 7.2.3 and 7.3: checks and their responses carry one of the data
+    // packets' markings, the highest flow's (audio at high: EF).
     let stun_marks = of(&|m| m.0 <= 3);
     assert!(
-        !stun_marks.is_empty() && stun_marks.iter().all(|d| *d == 0),
+        !stun_marks.is_empty() && stun_marks.iter().all(|d| *d == 46),
         "{stun_marks:?}"
     );
 

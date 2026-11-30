@@ -571,7 +571,12 @@ impl crate::peer_connection::RTCPeerConnection {
     /// one (RFC 8837 section 5: "All data channel packets of an SCTP association carry one
     /// DSCP", RECOMMENDED the highest priority's). Over TCP (ICE-TCP, TURN over TCP) every
     /// flow of the connection shares one codepoint, the highest of them (RFC 8837 section 5,
-    /// a MUST). STUN, RTCP and what the engine cannot place go with Default Forwarding.
+    /// a MUST). STUN (connectivity checks, their responses, consent checks, and the engine's
+    /// requests to STUN and TURN servers) carries the codepoint of the highest-priority flow
+    /// whose marking is not blocked ([`Self::check_dscp`]; RFC 8445 sections 7.2.3 and 7.3:
+    /// "the agent SHOULD apply the same markings to Binding requests and responses", and "If
+    /// multiple DSCP markings are used on the data packets, the agent SHOULD choose one of
+    /// them"). RTCP and what the engine cannot place go with Default Forwarding.
     ///
     /// Video is interactive video unless
     /// [`SettingEngineBuilder::with_non_interactive_video`] says otherwise (the AF3x values
@@ -604,8 +609,51 @@ impl crate::peer_connection::RTCPeerConnection {
             }
             // DTLS: the SCTP association, under DTLS 1.2 or 1.3 records.
             Some(20..=63) => self.data_dscp().unwrap_or(DSCP_DF),
+            // STUN (RFC 7983: 0 to 3).
+            Some(0..=3) => self.check_dscp(),
             _ => DSCP_DF,
         }
+    }
+
+    /// The codepoint STUN goes with: one of the markings the data packets use (RFC 8445
+    /// section 7.2.3), that of the highest-priority flow (audio first among equals, as over
+    /// TCP: [`Self::highest_dscp`]), leaving out a media flow whose marking the network
+    /// blocks (it is sent with DF, [`Self::dscp_blocked_flows`]); DF while nothing is sent.
+    /// libwebrtc does the same where it marks: `Connection::OnSendStunPacket` and
+    /// `Port::SendBindingResponse` send with `StunDscpValue()`, the DSCP the media channel set
+    /// on the port's socket (`UDPPort::SetOption(OPT_DSCP)`, `p2p/base/stun_port.cc`).
+    fn check_dscp(&self) -> u8 {
+        use crate::rtp_transceiver::rtp_sender::RtpCodecKind;
+        let media = self
+            .rtp_transceivers
+            .iter()
+            .filter_map(|t| t.sender().as_ref())
+            .flat_map(|sender| {
+                let flow = if sender.kind() == RtpCodecKind::Audio {
+                    RTCFlowType::Audio
+                } else {
+                    self.video_flow()
+                };
+                sender
+                    .send_encodings()
+                    .iter()
+                    .filter(|e| {
+                        !coding_ssrc(e)
+                            .is_some_and(|ssrc| self.dscp_fallback.blocked.contains(&ssrc))
+                    })
+                    .map(move |e| (e.network_priority.unwrap_or(e.priority), flow))
+                    .collect::<Vec<_>>()
+            });
+        let data = self.data_channels.values().map(|dc| {
+            (
+                RTCPriorityType::from_dcep_priority(dc.priority),
+                RTCFlowType::Data,
+            )
+        });
+        media
+            .chain(data)
+            .max_by_key(|(priority, flow)| (*priority, *flow == RTCFlowType::Audio))
+            .map_or(DSCP_DF, |(priority, flow)| dscp_for(flow, priority))
     }
 
     /// The whole IPv4 TOS / IPv6 Traffic Class byte to send `datagram` with: its
