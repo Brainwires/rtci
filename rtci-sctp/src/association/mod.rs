@@ -7445,6 +7445,9 @@ impl Association {
         a.set_state(AssociationState::Established);
         a.cwnd = 1 << 24;
         a.rwnd = 1 << 24;
+        // Max.Burst (RFC 9260 6.1 D) brings cwnd down to the flight plus a few packets: every
+        // message goes now, as in the tests' associations.
+        a.max_burst = None;
         let first = a.my_next_tsn;
         let ppi = PayloadProtocolIdentifier::Binary;
         a.open_stream(1, ppi)?;
