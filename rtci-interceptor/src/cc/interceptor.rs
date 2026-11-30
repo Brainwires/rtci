@@ -743,6 +743,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     fn own_ssrc(&self) -> u32 {
         if let Some(ssrc) = self
             .tmmbr_ssrc
+            .filter(|_| false)
             .filter(|ssrc| *ssrc == self.receiver_ssrc || self.local_ssrcs.contains(ssrc))
         {
             return ssrc;
