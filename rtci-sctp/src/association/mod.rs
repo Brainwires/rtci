@@ -4938,7 +4938,15 @@ impl Association {
         // 6.3.2 R3 applies to that outstanding DATA, including gap acknowledgments. From the
         // index of outstanding TSNs (perf-1: a pass from the lowest TSN in flight, over every
         // TSN acknowledged or abandoned before it).
-        let earliest_outstanding = self.inflight_queue.first_outstanding();
+        // MUTATION: the earliest outstanding TSN found by a walk from the lowest in flight.
+        let mut walked = 0;
+        let earliest_outstanding = self.inflight_queue.tsns().find(|tsn| {
+            walked += 1;
+            self.inflight_queue
+                .get(*tsn)
+                .is_some_and(ChunkPayloadData::is_outstanding)
+        });
+        self.miss_scan_work += walked;
 
         // New ack point, so pop all ACKed packets from inflight_queue
         // We add 1 because the "currentAckPoint" has already been popped from the inflight queue
