@@ -796,7 +796,7 @@ impl MediaEngine {
             negotiated_header_extensions: Default::default(),
             flexfec_with_retransmission: Default::default(),
             vp9_receiver_limits: Default::default(),
-            vp8_ignore_partitions: true,
+            vp8_ignore_partitions: false,
             h264_literal_pdon: Default::default(),
             rtcp_cname: Default::default(),
             audio_packet_time: Default::default(),
