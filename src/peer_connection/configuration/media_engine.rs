@@ -162,6 +162,104 @@ fn h264_answer_fmtp(local: &str, offered: &str) -> String {
         .join(";")
 }
 
+/// The peer's H.264 fmtp line (`remote`, from its offer or its answer) as this endpoint reads
+/// it, `local` being this endpoint's line for the format (as [`h264_generated_fmtp`] writes
+/// it): the out-of-band parameter sets RFC 6184 section 8.2.2 has the receiver ignore are left
+/// out, so [`RTCRtpCodec::sprop_parameter_sets`] gives the decoder only the sets to use.
+///
+/// The level to use in the direction the peer sends is this endpoint's highest receive level
+/// (`max-recv-level`, else its default level) when both lines say
+/// `level-asymmetry-allowed=1`, else the lower of the two default levels; the section's
+/// answer level ([`h264_answer_fmtp`]) is that same level, whichever side offered. Then:
+/// - at the peer's default level: "the answerer MUST be prepared to use the parameter sets
+///   included in the sprop-parameter-sets" and "MUST ignore sprop-level-parameter-sets";
+/// - at another level: "The answerer MUST ignore sprop-parameter-sets"; it ignores
+///   `sprop-level-parameter-sets` too unless this endpoint's line says
+///   `use-level-src-parameter-sets=1`, in which case only the `PLId:PSL` pair of the level to
+///   use is kept ("ignore all other parameter sets included in sprop-level-parameter-sets").
+///
+/// The offerer's rules for an answer are the same with the roles swapped. With
+/// `in-band-parameter-sets=1` in this endpoint's line it "discards out-of-band parameter sets
+/// in sprop-parameter-sets and sprop-level-parameter-sets" (section 8.1): both are left out.
+/// A line with nothing to leave out is returned as it is.
+fn h264_received_fmtp(local: &str, remote: &str) -> String {
+    let parameter = |line: &str, key: &str| -> Option<String> {
+        line.split(';').find_map(|p| {
+            let (k, v) = p.trim().split_once('=')?;
+            k.trim()
+                .eq_ignore_ascii_case(key)
+                .then(|| v.trim().to_owned())
+        })
+    };
+    let flag = |line: &str, key: &str| parameter(line, key).as_deref() == Some("1");
+    // The level byte of a `profile-level-id` (or `PLId`): its last two hex digits.
+    let level = |id: &str| {
+        (id.len() == 6 && id.is_ascii())
+            .then(|| u8::from_str_radix(&id[4..], 16).ok())
+            .flatten()
+    };
+    let default_level = |line: &str| {
+        level(&parameter(line, "profile-level-id").unwrap_or_else(|| {
+            crate::rtp_transceiver::fmtp::h264::DEFAULT_PROFILE_LEVEL_ID.to_owned()
+        }))
+    };
+    let (Some(local_level), Some(remote_level)) = (default_level(local), default_level(remote))
+    else {
+        return remote.to_owned();
+    };
+    let level_to_use =
+        if flag(local, "level-asymmetry-allowed") && flag(remote, "level-asymmetry-allowed") {
+            // `max-recv-level`: profile-iop and level_idc, four hex digits.
+            parameter(local, "max-recv-level")
+                .filter(|v| v.len() == 4 && v.is_ascii())
+                .and_then(|v| u8::from_str_radix(&v[2..], 16).ok())
+                .map_or(local_level, |max| max.max(local_level))
+        } else {
+            local_level.min(remote_level)
+        };
+    let in_band = flag(local, "in-band-parameter-sets");
+    let use_sets = !in_band && level_to_use == remote_level;
+    let use_level_sets =
+        !in_band && level_to_use != remote_level && flag(local, "use-level-src-parameter-sets");
+
+    let mut changed = false;
+    let parameters: Vec<String> = remote
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| {
+            let Some((key, value)) = p.split_once('=') else {
+                return Some(p.to_owned());
+            };
+            let key = key.trim();
+            if key.eq_ignore_ascii_case("sprop-parameter-sets") {
+                changed |= !use_sets;
+                return use_sets.then(|| p.to_owned());
+            }
+            if key.eq_ignore_ascii_case("sprop-level-parameter-sets") {
+                // `PLId:PSL` pairs, each pair separated by a colon too.
+                let fields: Vec<&str> = value.trim().split(':').map(str::trim).collect();
+                let chosen = use_level_sets
+                    .then(|| {
+                        fields
+                            .chunks(2)
+                            .find(|pair| pair.len() == 2 && level(pair[0]) == Some(level_to_use))
+                    })
+                    .flatten()
+                    .map(|pair| format!("{key}={}:{}", pair[0], pair[1]));
+                changed |= chosen.as_deref() != Some(p);
+                return chosen;
+            }
+            Some(p.to_owned())
+        })
+        .collect();
+    if changed {
+        parameters.join(";")
+    } else {
+        remote.to_owned()
+    }
+}
+
 /// The fmtp line this endpoint writes for an H.264 format (RFC 7742 section 6.2):
 /// `profile-level-id` is always there ("Implementations MUST include this parameter within
 /// SDP"; a format registered without one is the RFC 6184 section 8.1 default, `42000a`, stated
@@ -2237,6 +2335,19 @@ impl MediaEngine {
                     &local_codec.rtp_codec.rtcp_feedback,
                     &remote_codec.rtp_codec.rtcp_feedback,
                 );
+                // RFC 6184 section 8.2.2: the peer's out-of-band parameter sets are used or
+                // ignored by the level to use, which this endpoint's line takes part in.
+                if match_type != CodecMatch::None
+                    && remote_codec
+                        .rtp_codec
+                        .mime_type
+                        .eq_ignore_ascii_case(MIME_TYPE_H264)
+                {
+                    remote_codec.rtp_codec.sdp_fmtp_line = h264_received_fmtp(
+                        &h264_generated_fmtp(&local_codec.rtp_codec.sdp_fmtp_line),
+                        &remote_codec.rtp_codec.sdp_fmtp_line,
+                    );
+                }
 
                 if match_type == CodecMatch::Exact {
                     add_if_new(&mut exact_matches, remote_codec);
