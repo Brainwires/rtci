@@ -143,7 +143,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fast Retransmit and T3 gathers, the renege), the range queries of `queue/tsn_ranges.rs`
   against the sorted list; bench `SCTP/sack-pattern/*`.
   Performance: sctp-peer-cost
-- **Five more SCTP paths a peer could make the association repeat no longer cost a pass over
+- **Six more SCTP paths a peer could make the association repeat no longer cost a pass over
   every stream or every queued message** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 section
   6.9, RFC 6525 sections 5.1.2, 5.2.2 and 5.2.4). rtci 0.5.0 and earlier are affected. With the
   receive window closed and nothing readable, every DATA chunk checked every stream holding
@@ -157,8 +157,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reset request stored and performed by the same chunk no longer looks through the DATA held
   for other resets (it releases none of it), and an every-stream request looks only when the
   TSNs the every-stream requests hold moved. A stream reset walked every message queued on the
-  stream to number those still without numbers; now only when one of the stream's generation
-  is queued. Tests: `rtci-sctp/src/association/further_cost_test.rs`,
+  stream to number those still without numbers, and each SSN/TSN Reset Request numbered every
+  queued message with numbers again (RFC 6525 5.2.4 G5), which every message queued on a stream
+  reset had; now the messages of a stream reset take their numbers as they reach the head of
+  the queue, from the counters the stream had (the same numbers, model-checked against
+  numbering them at once), and an SSN/TSN reset visits each stream with such messages once.
+  Tests: `rtci-sctp/src/association/further_cost_test.rs`,
+  `pending_queue::tests::numbering_as_messages_reach_the_head_numbers_as_numbering_at_once_did`,
   `reconfig_cost_test.rs::{an_every_stream_request_performed_at_once_looks_at_nothing_held,
   echoed_streams_join_the_waiting_request_by_set,
   an_ssn_tsn_reset_visits_only_the_streams_whose_numbers_changed}`.

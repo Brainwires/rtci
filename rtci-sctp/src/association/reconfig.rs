@@ -1413,26 +1413,12 @@ impl Association {
         }
         // The messages still queued take the first numbers of their streams, and the streams
         // go on from there.
-        let mut next: FxHashMap<u16, (u16, u32, u32)> = FxHashMap::default();
-        self.pending_queue.renumber(|stream, unordered| {
-            let (ssn, ordered_mid, unordered_mid) = next.entry(stream).or_insert((0, 0, 0));
-            if unordered {
-                let mid = *unordered_mid;
-                *unordered_mid = unordered_mid.wrapping_add(1);
-                (*ssn, mid)
-            } else {
-                let assigned = (*ssn, *ordered_mid);
-                *ssn = ssn.wrapping_add(1);
-                *ordered_mid = ordered_mid.wrapping_add(1);
-                assigned
-            }
-        });
-        for (id, (ssn, ordered_mid, unordered_mid)) in next {
+        for (id, next) in self.pending_queue.renumber() {
             if let Some(s) = self.streams.get_mut(&id) {
                 self.numbering_dirty.insert(id);
-                s.sequence_number = ssn;
-                s.ordered_mid = ordered_mid;
-                s.unordered_mid = unordered_mid;
+                s.sequence_number = next.ssn;
+                s.ordered_mid = next.ordered_mid;
+                s.unordered_mid = next.unordered_mid;
             }
         }
     }

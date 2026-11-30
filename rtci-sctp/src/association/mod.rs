@@ -1935,14 +1935,12 @@ impl Association {
     /// unregister_stream un-registers a stream from the association
     /// The caller should hold the association write lock.
     fn unregister_stream(&mut self, stream_identifier: StreamId, reason: AssociationError) {
-        if let Some(s) = self.streams.get_mut(&stream_identifier) {
+        if let Some(s) = self.streams.get(&stream_identifier) {
             // What the stream wrote and has not sent yet still goes, numbered by the stream
-            // it was written to.
-            let generation = s.generation;
+            // it was written to: from its counters, as each message reaches the head of the
+            // queue.
             self.pending_queue
-                .number_messages(stream_identifier, generation, false, |unordered| {
-                    s.next_message_numbers(unordered)
-                });
+                .retire(stream_identifier, s.generation, s.number_counters());
         }
         if let Some(mut s) = self.streams.remove(&stream_identifier) {
             debug!("[{}] unregister_stream {}", self.side, stream_identifier);
@@ -7210,10 +7208,9 @@ impl Association {
         };
         if s.generation == generation {
             self.numbering_dirty.insert(id);
-            self.pending_queue
-                .number_messages(id, generation, true, |unordered| {
-                    s.next_message_numbers(unordered)
-                });
+            self.pending_queue.number_head(id, generation, |unordered| {
+                s.next_message_numbers(unordered)
+            });
         }
     }
 
