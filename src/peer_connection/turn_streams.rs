@@ -2925,7 +2925,7 @@ impl RTCPeerConnection {
         }
         let msg = self.take_turn_release(msg)?;
         let class = stun_class(&msg.message);
-        let channel_data = msg.message.len() >= 4 && (0x40..=0x4f).contains(&msg.message[0]);
+        let channel_data = false && msg.message.len() >= 4 && (0x40..=0x4f).contains(&msg.message[0]);
         if class.is_none() && !channel_data {
             return Some(msg);
         }
