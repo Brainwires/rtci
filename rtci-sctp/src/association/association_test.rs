@@ -2463,3 +2463,6 @@ mod pr_sctp_misbehaviour_test;
 
 #[path = "wrap_soak_test.rs"]
 mod wrap_soak_test;
+
+#[path = "immediate_sack_test.rs"]
+mod immediate_sack_test;
