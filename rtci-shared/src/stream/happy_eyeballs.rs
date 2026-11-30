@@ -184,7 +184,7 @@ impl HappyEyeballs {
 
     /// An attempt failed.
     pub fn failed(&mut self) {
-        self.running = self.running.saturating_sub(1);
+        // MUTATION (truth-1): a failed attempt is not counted.
     }
 
     /// An attempt connected: the race is over.
