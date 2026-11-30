@@ -1001,9 +1001,7 @@ impl RTCPeerConnection {
         probe.state = ProbeState::Done;
         probe.mapped = Some(mapped);
         let winner = probe.attempts.remove(attempt);
-        if probe.kind == Base::Udp {
-            probe.refresh = Some((winner.server, now + SRFLX_REFRESH));
-        }
+        // MUTATION (truth-1): no keepalive scheduled.
         let losers: Vec<Attempt> = std::mem::take(&mut probe.attempts);
         let (transport, base, kind, url) =
             (probe.transport, probe.base, probe.kind, probe.url_string());
