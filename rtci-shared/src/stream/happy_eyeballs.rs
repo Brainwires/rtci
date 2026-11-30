@@ -130,9 +130,13 @@ impl AddressHistory {
 
     /// The rank of `remote` for attempts from `local` (nothing known: the default).
     pub fn rank(&self, local: IpAddr, remote: SocketAddr) -> AddressRank {
+        // MUTATION: the history of any interface is used.
+        let _ = local;
         self.entries
-            .get(&(local, remote))
-            .copied()
+            .iter()
+            .filter(|((_, r), _)| *r == remote)
+            .map(|(_, rank)| *rank)
+            .min()
             .unwrap_or_default()
     }
 
