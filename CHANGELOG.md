@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Freed candidates' pairs are removed and announced** (`conf/truth-3-rtp-sdp-jsep`). The pairs of
+  an ICE-TCP connection or a TURN link the engine closes after ICE completes used to stay on the
+  list; they now leave it, each with `OnIceCandidatePairRemove` (webrtc-extensions 7).
+
 - **`jitterBufferTarget`: synchronized receivers take the larger target, and a change is
   reached gradually** (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc 5.3: the receivers of one remote
   stream are held for the largest target among them, and the adaptive jitter buffer moves to a
@@ -422,6 +426,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instructions are unaffected (the check is the crates' own feature test, cached).
 
 ### Added
+
+- **Cancelable removal of the pairs of freed candidates (webrtc-extensions 7)**
+  (`conf/truth-3-rtp-sdp-jsep`). Once ICE completes, the engine frees unused ICE-TCP connections
+  and the TURN links of unused relayed candidates; their pairs now leave the agent's list first.
+  With `with_candidate_pair_proposals(true)` each is proposed with the cancelable
+  `RTCPeerConnectionEvent::OnIceCandidatePairRemoveProposal` (and the transport event
+  `CandidatePairRemoveProposal`), answered by `RTCPeerConnection::resolve_candidate_pair_removal`;
+  a cancelled one keeps the pair and what carries it until the next ICE restart.
+  `Agent::remove_proposed_candidate_pair` removes a pair without a second event. Rows
+  WEBRTC-EXT-7-4, -7-5.
 
 - **`RTCPeerConnection::network_changed`** (`conf/truth-3-rtp-sdp-jsep`): the application tells
   the connection that the host's network may have changed (wake from sleep, link change, new

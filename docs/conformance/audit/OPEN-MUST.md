@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 627; rows that
   apply: 5133.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5108 of 5133 (99.5 %).
-- Tested as the default (`tested`): 5068 of 5133 (98.7 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 25: 21 untested, 3 partial, 1 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5110 of 5133 (99.6 %).
+- Tested as the default (`tested`): 5070 of 5133 (98.8 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 23: 21 untested, 2 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 21 | 0 |
-| C | partly implemented | 3 | 0 |
-| D | not implemented | 1 | 0 |
+| C | partly implemented | 2 | 0 |
+| D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 65 | 26 |
+| all | | 63 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 25 rows, 22 of size S, 3 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 23 rows, 22 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-3 | 21 | 3 | 1 | 0 | 0 | 25 | 22 | 3 | 0 |
+| truth-3 | 21 | 2 | 0 | 0 | 0 | 23 | 22 | 1 | 0 |
 
 ## Rows
 
@@ -95,8 +95,6 @@ Sorted by class, then owner, size and ID.
 | WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | partial | C | Write side keeps only what a direction uses (tested); receive side to check (truth-3) | S | truth-3 |
 | RFC6184-8.2.2-11 | `rfc6184.md` | Out-of-band parameter sets (sprop-*) are used or ignored per the ... | partial | C | Peer's sprop sets decoded for the application, never written; level rules for using or ignoring them not applied (truth-3) | M | truth-3 |
-| WEBRTC-EXT-7-4 | `w3c-webrtc-extensions.md` | Before removing a pair, icecandidatepairremove fires, cancelable when ... | partial | C | The engine frees unselected TCP connections and unused TURN links after completion with no icecandidatepairremove (cancelable) and the pairs stay listed; route the freeing through a removal proposal (truth-3) | M | truth-3 |
-| WEBRTC-EXT-7-5 | `w3c-webrtc-extensions.md` | A cancelled removal keeps the pair and its connectivity checks | missing | D | No removal proposal for the pairs of candidates the engine frees (TCP connections, TURN links after completion); a cancelled one must keep the pair, its checks and the link (truth-3) | M | truth-3 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -112,7 +110,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-73 rows: 14 of class B, 37 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+75 rows: 14 of class B, 38 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -167,6 +165,7 @@ Sorted by class, then owner, size and ID.
 | WEBRTC-4.4.2-64 | `w3c-webrtc-pc.md` | Connections to ports on the Fetch bad-port list are prohibited | C | tested |
 | WEBRTC-4.4.2-67 | `w3c-webrtc-pc.md` | With every candidate prohibited, connect to none and gather from no ... | C | tested |
 | WEBRTC-4.9-16 | `w3c-webrtc-pc.md` | [[Origin]] is recorded and the certificate is unusable from another ... | C | tested |
+| WEBRTC-EXT-7-4 | `w3c-webrtc-extensions.md` | Before removing a pair, icecandidatepairremove fires, cancelable when ... | C | tested |
 | FLEXFEC03-4.2-17 | `draft-ietf-payload-flexible-fec-scheme-03.md` | Mask bit j set means the packet SN base + j + 1 is protected (literal ... | D | n/a |
 | RFC5109-14.1-2 | `rfc5109.md` | SSRC of a separate FEC stream equals the protected stream's SSRC | D | tested |
 | RFC5109-14.1-5 | `rfc5109.md` | Separate-stream SDP: own m= line, a=rtpmap:<pt> ulpfec/<rate>, ... | D | tested |
@@ -175,6 +174,7 @@ Sorted by class, then owner, size and ID.
 | RFC6544-6.1-3 | `rfc6544.md` | Keep a connection made in parallel if it matches the new offer; else ... | D | tested |
 | RFC8835-3.5-3 | `rfc8835.md` | SCTP I-DATA (RFC 8260) | D | tested |
 | RFC8835-3.5-6 | `rfc8835.md` | Protocol identification in the DTLS handshake (ALPN webrtc / ... | D | tested |
+| WEBRTC-EXT-7-5 | `w3c-webrtc-extensions.md` | A cancelled removal keeps the pair and its connectivity checks | D | tested |
 | FLEXFEC03-5.1-5 | `draft-ietf-payload-flexible-fec-scheme-03.md` | Media subtype name is flexfec | E | n/a |
 | RFC2198-5-4 | `rfc2198.md` | A receiver that lists RED is prepared to receive the listed encodings ... | E | tested |
 | RFC5124-3.3.1-6 | `rfc5124.md` | A media section offered with another profile is rejected by an ... | E | n/a |
