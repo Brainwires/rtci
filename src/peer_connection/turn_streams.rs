@@ -2742,7 +2742,7 @@ impl RTCPeerConnection {
             .with_server_name(host.to_owned())
             .with_cipher_suites(vec![
                 CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
-                CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256,
+                // MUTATION (truth-1): TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 taken out.
                 CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256,
                 CipherSuiteId::Tls_Ecdhe_Rsa_With_ChaCha20_Poly1305_Sha256,
                 CipherSuiteId::Tls_Aes_128_Gcm_Sha256,
