@@ -726,13 +726,19 @@ fn fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it() -> 
         pair.offerer.keep_written = true;
         assert!(pair.deliver(false, local, &vec![1u8; 65536])?, "{dtls}");
         pair.offerer.keep_written = false;
-        let (transport, quote) = pair
+        let (transport, quote, quote_from_len) = pair
             .offerer
             .kept
             .iter()
             .rev()
             .find(|datagram| datagram.message.len() > 1250)
-            .map(|datagram| (datagram.transport, datagram.message[..48].to_vec()))
+            .map(|datagram| {
+                (
+                    datagram.transport,
+                    datagram.message[..48].to_vec(),
+                    datagram.message.len(),
+                )
+            })
             .expect("a datagram larger than 1250");
 
         // The message is cut at the large size; what leaves of it at once is lost.
@@ -745,11 +751,11 @@ fn fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it() -> 
             .data_channel(local)
             .expect("the channel")
             .send(now, bytes::BytesMut::from(&message[..]))?;
-        let mut lost = 0;
-        while pair.offerer.pc.poll_write().is_some() {
-            lost += 1;
+        let mut lost_sizes = vec![];
+        while let Some(datagram) = pair.offerer.pc.poll_write() {
+            lost_sizes.push(datagram.message.len());
         }
-        assert!(lost > 0, "{dtls}: some of it left");
+        assert!(!lost_sizes.is_empty(), "{dtls}: some of it left");
 
         // The path shrinks, and the driver says so.
         pair.answerer.max_datagram = Some(1250);
@@ -787,9 +793,25 @@ fn fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it() -> 
             !larger.is_empty(),
             "{dtls}: the older fragments are sent as they are"
         );
+        let clear: Vec<_> = after_report.iter().filter(|(_, df, _)| !df).collect();
+        let reports: Vec<String> = pair
+            .offerer
+            .other_events
+            .iter()
+            .filter(|event| matches!(event, RTCPeerConnectionEvent::OnPathMtuExceeded { .. }))
+            .map(|event| format!("{event:?}"))
+            .collect();
         assert!(
             larger.iter().any(|(_, df, _)| !df),
-            "{dtls}: no older fragment left with DF clear: {larger:?}"
+            "{dtls}: no older fragment left with DF clear: {} larger than 1250 ({:?}), \
+             DF clear at any size: {clear:?}; lost before the report: {lost_sizes:?}; \
+             quoted datagram {} bytes; reports {reports:?}",
+            larger.len(),
+            larger
+                .iter()
+                .map(|(size, ..)| *size)
+                .collect::<std::collections::BTreeSet<_>>(),
+            quote_from_len
         );
         assert!(
             after_report

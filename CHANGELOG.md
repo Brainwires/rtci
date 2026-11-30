@@ -730,8 +730,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RFC9846-*` rows for its new requirements, ten rows' notes; `draft-work.md` row 33,
   `spec-issues.md` row 37 (legacy_version: abort against "ignore").
 
-- Audit (truth-2, takeover): RFC8446-C.3-1 is implemented as a setting (`with_deterministic_ecdsa`,
-  feature `ecdsa-rfc6979`), its mutation pending: the clause asks for RFC 6979 itself; ring,
+- Audit (truth-2, takeover): RFC8446-C.3-1 is `setting` (`with_deterministic_ecdsa`, feature
+  `ecdsa-rfc6979`; mutation confirmed by run 46422217473); RFC8446-D.2-3 is `tested` (same run): the clause asks for RFC 6979 itself; ring,
   AWS-LC and BoringSSL hedge the ECDSA nonce (private key and digest mixed with fresh randomness),
   the default. RFC9653-5.2-6 keeps
   `n/a` with the true reason (SCTP over DTLS, the one method used, has no method-specific

@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5771; `n/a` (the clause does not bind this engine): 619; rows that
   apply: 5152.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5140 of 5152 (99.8 %).
-- Tested as the default (`tested`): 5100 of 5152 (99.0 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 12: 12 untested, 0 partial, 0 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5141 of 5152 (99.8 %).
+- Tested as the default (`tested`): 5101 of 5152 (99.0 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 11: 11 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 12 | 0 |
+| B | implemented, lacking a test that fails without it | 11 | 0 |
 | C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 52 | 26 |
+| all | | 51 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 12 rows, 11 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 11 rows, 10 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-2 | 12 | 0 | 0 | 0 | 0 | 12 | 11 | 1 | 0 |
+| truth-2 | 11 | 0 | 0 | 0 | 0 | 11 | 10 | 1 | 0 |
 
 ## Rows
 
@@ -73,7 +73,6 @@ Sorted by class, then owner, size and ID.
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
 | RFC8446-4.2.1-12 | `rfc8446.md` | If this extension is present, clients MUST ignore the ... | untested | B | re-judged against RFC 9846 (legacy_version now refused, RFC9846-4.2.3-1); needs the CI run of mut/truth-2-client-version-from-legacy | S | truth-2 |
-| RFC8446-D.2-3 | `rfc8446.md` | If the "supported_versions" extension is absent and the server only ... | untested | B | test strengthened (fragmented ClientHello) after mut/truth-2-server-version-alert survived run 46418160485; needs the CI run of mut/truth-2-server-version-alert-2 and -endpoint | S | truth-2 |
 | RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | untested | B | Fixed (dont_fragment false for pre-reduction fragments); needs the CI run of mutation mut/truth-2-pre-reduction-df-3 | S | truth-2 |
 | RFC9846-4.2.2-1 | `rfc8446.md` | A server which receives a legacy_version value not equal to 0x0303 ... | untested | B | RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-ch-legacy-endpoint and -association | S | truth-2 |
 | RFC9846-4.2.3-1 | `rfc8446.md` | A client which receives a TLS 1.3 Server Hello with a legacy_version ... | untested | B | RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-sh-legacy | S | truth-2 |
