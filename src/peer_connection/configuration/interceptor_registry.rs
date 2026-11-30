@@ -1086,16 +1086,22 @@ pub fn register_default_interceptors_with_options(
     } else {
         registry
     };
-    let registry = if options.video_flexfec {
-        video_flexfec(
-            registry,
-            media_engine,
-            options.fec_latency_budget,
-            options.rtcp_random.as_ref(),
-        )?
-    } else {
-        registry
-    };
+    // DIAGNOSTIC toggles (exp/fec-19-timeline-3 only): no FlexFEC in the default chain; the
+    // FlexFEC encoder's first sequence number and timestamp not drawn from the seeded provider.
+    let registry =
+        if options.video_flexfec && std::env::var_os("RTC_DIAG_ENGINE_NO_FLEXFEC").is_none() {
+            video_flexfec(
+                registry,
+                media_engine,
+                options.fec_latency_budget,
+                options
+                    .rtcp_random
+                    .as_ref()
+                    .filter(|_| std::env::var_os("RTC_DIAG_FLEXFEC_UNSEEDED").is_none()),
+            )?
+        } else {
+            registry
+        };
     let registry = if options.rapid_synchronisation {
         configure_rapid_synchronisation_with(registry, media_engine, options.wall_clock)?
     } else {
