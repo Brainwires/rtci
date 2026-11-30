@@ -4542,13 +4542,9 @@ impl RTCPeerConnection {
                 } else {
                     vec![]
                 };
-            for bundle in self.pipeline_context.transports.iter_mut() {
-                bundle
-                    .ice_handler_context
-                    .ice_transport
-                    .agent
-                    .set_candidate_types(candidate_types.clone());
-            }
+            self.ice_transport_mut()
+                .agent
+                .set_candidate_types(candidate_types.clone());
         }
         self.configuration.ice_transport_policy = configuration.ice_transport_policy;
         self.configuration.ice_candidate_pool_size = configuration.ice_candidate_pool_size;
