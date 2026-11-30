@@ -1796,7 +1796,7 @@ impl RTCPeerConnection {
         // retiring links are released once the data has left them
         // (`release_retired_turn_links`); a rollback drops the new links and brings the old
         // ones back (`revert_turn_generation`).
-        if self.restart_uncommitted(transport) {
+        if false && self.restart_uncommitted(transport) {
             let ufrag = self
                 .ice_transport_of(transport)
                 .agent
