@@ -175,62 +175,6 @@ fn avpf_regular_reports_keep_t_rr_interval() {
     assert!(sent.iter().all(Sent::is_compound));
 }
 
-/// The regular reports' send times, in seconds from the start, of a session of
-/// `session_bps` built from `builder`, over 20 s.
-fn regular_times(builder: rtci_interceptor::RtcpSessionBuilder, session_bps: u64) -> Vec<f64> {
-    let mut chain = chain(builder.with_bandwidth(RtcpBandwidth {
-        session: Some(session_bps),
-        ..Default::default()
-    }));
-    let base = Instant::now();
-    control(&mut chain, base, RtcpSessionControl::Start);
-    offsets(&run(&mut chain, base + secs(20.0)), base)
-}
-
-/// RFC 8108 7.2.2: "for configuration where one intends to have Td smaller than
-/// T_rr_interval, then Td is RECOMMENDED to be targeted at values less than 1/4th of
-/// T_rr_interval". With `with_t_rr_interval_under_a_quarter` (the peer connection's session)
-/// the one second interval is in force only while Td is under 250 ms: at 1 Mbit/s (Td a few
-/// tens of milliseconds) the reports go exactly as with the rule off, about a second apart; at
-/// 16 kbit/s (Td about 0.85 s: 64-octet reports, 75 of the 100 octets/s of RTCP a receiver
-/// has) exactly as with no interval at all. A negotiated `trr-int` stays in force whatever Td.
-#[test]
-fn t_rr_interval_is_in_force_only_while_td_is_under_a_quarter_of_it() {
-    let quarter = || builder().with_t_rr_interval_under_a_quarter(true);
-    let one_second = Duration::from_secs(1);
-
-    let high = regular_times(quarter(), 1_000_000);
-    assert_eq!(high, regular_times(builder(), 1_000_000));
-    assert!((15..=21).contains(&high.len()), "{high:?}");
-    for pair in high.windows(2) {
-        assert!(pair[1] - pair[0] >= 1.0, "{high:?}");
-    }
-
-    let low = regular_times(quarter(), 16_000);
-    assert_eq!(
-        low,
-        regular_times(builder().with_t_rr_interval(Duration::ZERO), 16_000)
-    );
-    assert_ne!(low, regular_times(builder(), 16_000), "the rule acted");
-    assert!(
-        low.windows(2).any(|pair| pair[1] - pair[0] < 1.0),
-        "{low:?}"
-    );
-
-    // Negotiated: in force.
-    let mut chain = chain(quarter().with_bandwidth(RtcpBandwidth {
-        session: Some(16_000),
-        ..Default::default()
-    }));
-    let base = Instant::now();
-    control(&mut chain, base, RtcpSessionControl::Start);
-    control(&mut chain, base, RtcpSessionControl::TrrInt(one_second));
-    let negotiated = offsets(&run(&mut chain, base + secs(20.0)), base);
-    for pair in negotiated.windows(2) {
-        assert!(pair[1] - pair[0] >= 1.0, "{negotiated:?}");
-    }
-}
-
 /// RFC 4585 4.2: a negotiated `trr-int` is the minimum interval between regular reports.
 #[test]
 fn a_negotiated_trr_int_spaces_the_regular_reports() {

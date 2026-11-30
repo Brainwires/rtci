@@ -426,15 +426,8 @@ pub struct DefaultInterceptorOptions {
     /// offer has whatever this says (RFC 6904 section 4.1).
     pub audio_level_encryption: RTCRtpHeaderExtensionEncryption,
     /// `T_rr_interval` of the RTCP session (RFC 4585 section 3.4): the least time between two
-    /// regular reports. One second by default: RFC 4585 section 3.4 makes it "an OPTIONAL
-    /// minimal interval to be used between Regular RTCP packets" that "does not affect
-    /// transmission scheduling of Early RTCP packets", so feedback (NACK, PLI, congestion
-    /// control feedback) leaves as it would with zero; libwebrtc spaces a video stream's
-    /// reports by the same second (`media/base/media_config.h`, `rtcp_report_interval_ms`).
-    /// Zero, the `StrictRfc` profile's value, is RFC 4585 section 4.2's when `trr-int` is not
-    /// signalled ("a default value of 0 is assumed"): regular reports then use the whole RTCP
-    /// bandwidth, a dozen a second beside 1 Mbit/s of media. A negotiated `trr-int` replaces
-    /// either. See
+    /// regular reports. Zero by default, RFC 4585 section 4.2's value when `trr-int` is not
+    /// negotiated; a negotiated `trr-int` replaces it. See
     /// [`RtcpSessionBuilder::with_t_rr_interval`](interceptor::RtcpSessionBuilder::with_t_rr_interval).
     pub rtcp_t_rr_interval: Duration,
     /// Whether congestion control feedback leaves as soon as it is built (`true`, the default)
@@ -788,7 +781,7 @@ impl DefaultInterceptorOptions {
             recovery_probing: false,
             rapid_synchronisation: true,
             audio_level_encryption: RTCRtpHeaderExtensionEncryption::BestEffort,
-            rtcp_t_rr_interval: interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL,
+            rtcp_t_rr_interval: Duration::ZERO,
             rtcp_immediate_congestion_feedback: true,
             rtcp_report_from_every_ssrc: false,
             rtcp_report_aggregation_limit: None,
@@ -893,9 +886,6 @@ impl DefaultInterceptorOptions {
     fn rtcp_session(&self) -> RtcpSessionBuilder {
         let session = RtcpSessionBuilder::new()
             .with_t_rr_interval(self.rtcp_t_rr_interval)
-            // RFC 8108 7.2.2: the interval suppresses regular reports only while Td is under a
-            // quarter of it.
-            .with_t_rr_interval_under_a_quarter(true)
             .with_immediate_congestion_feedback(self.rtcp_immediate_congestion_feedback)
             .with_report_from_every_ssrc(self.rtcp_report_from_every_ssrc)
             .with_report_aggregation_limit(self.rtcp_report_aggregation_limit)
@@ -999,9 +989,11 @@ pub fn register_default_interceptors_with_options(
         let transports = transports.clone();
         let packet_size = options.circuit_breaker_packet_size;
         let automatic_restart = options.circuit_breaker_automatic_restart;
-        let t_rr_interval = options.rtcp_t_rr_interval;
-        let breaker =
-            move || circuit_breaker_builder(packet_size, automatic_restart, t_rr_interval);
+        let breaker = move || {
+            CircuitBreakerBuilder::new()
+                .with_packet_size(packet_size)
+                .with_automatic_restart(automatic_restart)
+        };
         registry.with_per_rtp_session(
             Slot::CircuitBreaker,
             PerRtpSession::with_first_for_sessions(
@@ -1469,26 +1461,6 @@ fn with_congestion_feedback_recorders(
     }
 }
 
-/// The circuit breaker of the default chain. RFC 8083 4.3: "If the RTP/AVPF profile [RFC4585]
-/// or the RTP/SAVPF [RFC5124] is used, [...] then the value of Tdr in the above expression for
-/// the CB_INTERVAL parameter MUST be replaced by max(T_rr_interval, Tdr)": the breaker is given
-/// the RTCP session's `T_rr_interval` when it is not zero
-/// ([`DefaultInterceptorOptions::rtcp_t_rr_interval`]).
-pub(crate) fn circuit_breaker_builder(
-    packet_size: interceptor::CircuitBreakerPacketSize,
-    automatic_restart: bool,
-    t_rr_interval: Duration,
-) -> CircuitBreakerBuilder {
-    let builder = CircuitBreakerBuilder::new()
-        .with_packet_size(packet_size)
-        .with_automatic_restart(automatic_restart);
-    if t_rr_interval.is_zero() {
-        builder
-    } else {
-        builder.with_t_rr_interval(t_rr_interval)
-    }
-}
-
 /// Installs the RTP circuit breaker (RFC 8083) at [`Slot::CircuitBreaker`] with the RFC's
 /// recommended parameters, and returns the handle that reports what it stopped.
 ///
@@ -1687,7 +1659,7 @@ fn configure_nack_with(
 pub fn configure_rtcp_reports(registry: Registry) -> Registry {
     configure_rtcp_reports_with(
         registry,
-        RtcpSessionBuilder::new().with_t_rr_interval_under_a_quarter(true),
+        RtcpSessionBuilder::new().with_t_rr_interval(Duration::ZERO),
     )
 }
 
@@ -1726,24 +1698,20 @@ impl interceptor::RtcpRandom for ProviderRtcpRandom {
 /// [`configure_rtcp_reports`] with the RTCP session built from `session`, for the settings a
 /// session description does not carry.
 ///
-/// [`configure_rtcp_reports`] installs `RtcpSessionBuilder::new()` as it comes: `T_rr_interval`,
-/// the minimum interval between regular RTCP packets under RTP/AVPF, is one second
-/// ([`RTCP_SESSION_DEFAULT_T_RR_INTERVAL`](interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL);
-/// RFC 4585 section 3.4, "an OPTIONAL minimal interval", which holds no feedback). Zero is RFC
-/// 4585 section 4.2's value when `trr-int` is not signalled ("If "trr-int" is not specified, a
-/// default value of 0 is assumed"): regular reports are then spaced by the RTCP bandwidth
-/// alone (RFC 3550 section 6.2: 5% of the session bandwidth):
+/// The one [`configure_rtcp_reports`] itself sets is `T_rr_interval`, the minimum interval
+/// between regular RTCP packets under RTP/AVPF: zero, as RFC 4585 section 4.2 has it when
+/// `trr-int` is not signalled ("If trr-int is not specified, a default of 0 is assumed"), so
+/// regular reports are spaced by the RTCP bandwidth alone (RFC 3550 section 6.2: 5% of the
+/// session bandwidth). Browsers space them about a second apart whatever the bandwidth; that
+/// is `RtcpSessionBuilder::new()` as it comes
+/// ([`RTCP_SESSION_DEFAULT_T_RR_INTERVAL`](interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL)):
 ///
 /// ```
 /// use rtci::interceptor::{Registry, RtcpSessionBuilder};
 /// use rtci::peer_connection::configuration::interceptor_registry::configure_rtcp_reports_with;
-/// use std::time::Duration;
 ///
-/// // Regular reports as often as the RTCP bandwidth allows (the `StrictRfc` profile's value).
-/// let registry = configure_rtcp_reports_with(
-///     Registry::new(),
-///     RtcpSessionBuilder::new().with_t_rr_interval(Duration::ZERO),
-/// );
+/// // Regular reports at most once a second, as browsers send them.
+/// let registry = configure_rtcp_reports_with(Registry::new(), RtcpSessionBuilder::new());
 /// ```
 ///
 /// A `trr-int` this endpoint announces in its description replaces either value when the
@@ -3026,36 +2994,6 @@ mod ulpfec_tests {
         assert_eq!(
             vec![pair("ack", "ccfb"), pair("transport-cc", "")],
             negotiated(&red)
-        );
-    }
-}
-
-#[cfg(test)]
-mod circuit_breaker_t_rr_tests {
-    use super::*;
-
-    /// RFC 8083 4.3: with RTP/AVPF and a `T_rr_interval`, Tdr in CB_INTERVAL is
-    /// max(T_rr_interval, Tdr). The default chain's breaker is given the RTCP session's
-    /// interval (one second by default); with zero (`StrictRfc`) none.
-    #[test]
-    fn the_default_chains_breaker_is_given_the_sessions_t_rr_interval() {
-        let breaker = |options: &DefaultInterceptorOptions| {
-            circuit_breaker_builder(
-                options.circuit_breaker_packet_size,
-                options.circuit_breaker_automatic_restart,
-                options.rtcp_t_rr_interval,
-            )
-            .t_rr_interval()
-        };
-        assert_eq!(
-            Some(Duration::from_secs(1)),
-            breaker(&DefaultInterceptorOptions::rfc_base())
-        );
-        assert_eq!(
-            None,
-            breaker(&DefaultInterceptorOptions::for_profile(
-                BehaviourProfile::StrictRfc
-            ))
         );
     }
 }
