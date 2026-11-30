@@ -282,6 +282,45 @@ jobs:
           cargo test --package rtci --features chrome-defaults --lib behaviour_profile --verbose
           cargo test --package rtci --features chrome-defaults --test behaviour_profiles --verbose
 
+  # The `ecdsa-rfc6979` feature (off by default): RFC 6979 deterministic ECDSA for the
+  # certificate key (RFC 8446 appendix C.3, `SettingEngineBuilder::with_deterministic_ecdsa`,
+  # on in `StrictRfc`). rtci's own tests always have it (its dev-dependency on rtci-crypto turns
+  # it on, for the StrictRfc profile's tests), so the default job runs them; this job runs the
+  # signer against the RFC 6979 vectors on both providers, the refusal without the feature, and
+  # checks that the library's default graph stays without RustCrypto's p256.
+  ecdsa_rfc6979:
+    timeout-minutes: 30
+    name: Feature ecdsa-rfc6979 (RFC 6979 vectors, both providers, without the feature)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: The signer against RFC 6979 A.2.5 / A.2.6, ring and aws-lc-rs
+        run: |
+          cargo test --package rtci-crypto --features ecdsa-rfc6979 --lib rfc6979 --verbose
+          cargo test --package rtci-crypto --no-default-features --features crypto-aws-lc-rs,ecdsa-rfc6979 --lib rfc6979 --verbose
+      - name: Without the feature an ECDSA key is refused by name
+        run: cargo test --package rtci-crypto --lib rfc6979 --verbose
+      - name: The library builds with and without the feature; its default graph has no p256
+        run: |
+          cargo check --package rtci --lib --verbose
+          cargo check --package rtci --lib --features ecdsa-rfc6979 --verbose
+          if cargo tree --package rtci --edges normal,build --invert p256 2>/dev/null | grep -q p256; then
+            echo "p256 is in rtci's default dependency graph"; exit 1
+          fi
+      - name: The setting's tests (transport key, both DTLS versions, the profile table)
+        run: |
+          cargo test --package rtci --lib deterministic_ecdsa --verbose
+          cargo test --package rtci --test dtls_deterministic_ecdsa_rtc2rtc --verbose
+          cargo test --package rtci --test behaviour_profiles --verbose
+
   # rtci-video's codec features, off by default (docs/video-pipeline.md 4.6, 4.9): no other job
   # turns them on, and cargo skips a test target whose `required-features` are off without a
   # word, so the send pipeline's call tests (`send_rtc2rtc`, feature `vp8`) went unrun from the

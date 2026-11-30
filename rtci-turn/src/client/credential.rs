@@ -33,6 +33,8 @@ pub(crate) struct Login {
     /// The password algorithms the client accepts from a server's PASSWORD-ALGORITHMS; empty
     /// for all it implements (SHA-256 and MD5).
     pub(crate) password_algorithms: Vec<u16>,
+    /// The user name goes only as USERHASH (`ClientConfig::username_anonymity_required`).
+    pub(crate) username_anonymity_required: bool,
 }
 
 /// What a server's challenge added to the login.
@@ -117,7 +119,8 @@ impl Credential {
 
         let mut credentials = LongTermCredentials::new(&login.username, &login.password)
             .map_err(unusable)?
-            .with_password_algorithms(&accepted_algorithms(login, latest));
+            .with_password_algorithms(&accepted_algorithms(login, latest))
+            .with_username_anonymity_required(login.username_anonymity_required);
         let mut challenge = None;
         if let Some((request, mut response)) = new {
             // The state the earlier challenge left, against which the new one is judged: a
@@ -371,6 +374,7 @@ impl Credential {
             username: "user".to_owned(),
             password: "pass".to_owned(),
             password_algorithms: vec![],
+            username_anonymity_required: false,
         });
         Arc::new(
             Self::new(login)

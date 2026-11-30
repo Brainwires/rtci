@@ -16,6 +16,9 @@ use ice::url::Url;
 pub(crate) struct ServersInForce {
     latest: Vec<Url>,
     taken: Vec<(TransportId, String, Vec<Url>)>,
+    /// The generation each transport had before its current one, with its list: a rolled-back
+    /// local ICE restart brings it back ([`Self::revert`]).
+    previous: Vec<(TransportId, String, Vec<Url>)>,
 }
 
 impl ServersInForce {
@@ -23,6 +26,7 @@ impl ServersInForce {
         Self {
             latest: urls,
             taken: vec![],
+            previous: vec![],
         }
     }
 
@@ -41,9 +45,15 @@ impl ServersInForce {
         match self.taken.iter_mut().find(|(t, _, _)| *t == transport) {
             Some((_, u, list)) if u == ufrag => (list.clone(), false),
             Some((_, u, list)) => {
-                *u = ufrag.to_owned();
-                *list = self.latest.clone();
-                (list.clone(), true)
+                let before = (
+                    transport,
+                    std::mem::replace(u, ufrag.to_owned()),
+                    std::mem::replace(list, self.latest.clone()),
+                );
+                let list = list.clone();
+                self.previous.retain(|(t, _, _)| *t != transport);
+                self.previous.push(before);
+                (list, true)
             }
             None => {
                 self.taken
@@ -53,21 +63,53 @@ impl ServersInForce {
         }
     }
 
+    /// RFC 9429 section 5.7: the local offer that began generation `abandoned` of `transport`
+    /// was rolled back, and `restored` is the generation again: it gathers from the list it
+    /// took, not from the one the abandoned generation took.
+    pub(crate) fn revert(&mut self, transport: TransportId, abandoned: &str, restored: &str) {
+        let Some(at) = self
+            .previous
+            .iter()
+            .position(|(t, u, _)| *t == transport && u == restored)
+        else {
+            return;
+        };
+        if let Some(entry) = self
+            .taken
+            .iter_mut()
+            .find(|(t, u, _)| *t == transport && u == abandoned)
+        {
+            let (_, u, list) = self.previous.remove(at);
+            entry.1 = u;
+            entry.2 = list;
+        }
+    }
+
+    /// The list `transport`'s current generation took, if it took one.
+    pub(crate) fn taken_by(&self, transport: TransportId) -> Option<&[Url]> {
+        self.taken
+            .iter()
+            .find(|(t, _, _)| *t == transport)
+            .map(|(_, _, list)| list.as_slice())
+    }
+
+    /// Forgets what `transport`'s generations took: its next gathering takes the latest list
+    /// as a first one (a rolled-back first local offer, RFC 9429 section 5.7; a discarded
+    /// candidate pool gathers anew from the new servers, section 4.1.18).
+    pub(crate) fn forget(&mut self, transport: TransportId) {
+        self.taken.retain(|(t, _, _)| *t != transport);
+        self.previous.retain(|(t, _, _)| *t != transport);
+    }
+
     /// Whether any generation could gather from a server: the latest list or one in use.
     pub(crate) fn any(&self) -> bool {
         !self.latest.is_empty() || self.taken.iter().any(|(_, _, l)| !l.is_empty())
     }
 
-    /// Forgets the list `transport`'s generation took: its next call takes the latest list
-    /// (a discarded candidate pool gathers anew from the new servers, RFC 9429 section
-    /// 4.1.18).
-    pub(crate) fn forget(&mut self, transport: TransportId) {
-        self.taken.retain(|(t, _, _)| *t != transport);
-    }
-
     /// Forgets the transports not in `ids`.
     pub(crate) fn retain_transports(&mut self, ids: &[TransportId]) {
         self.taken.retain(|(t, _, _)| ids.contains(t));
+        self.previous.retain(|(t, _, _)| ids.contains(t));
     }
 }
 

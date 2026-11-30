@@ -7,9 +7,10 @@
 //!
 //! - the TURN allocations of the configuration's `turn:` / `turns:` servers, which without a
 //!   pool wait for a local description (`start_turn_links`);
-//! - the server-reflexive candidates of its STUN servers, which the engine asks for as soon as
-//!   it has a base (also without a pool), with a Binding keep-alive every
-//!   [`POOL_KEEPALIVE`] while pooled (the TURN allocations are refreshed as always);
+//! - the server-reflexive candidates of its STUN servers, which without a pool wait for a local
+//!   description too ([`RTCPeerConnection::engine_gathering_allowed`]); their bindings are kept
+//!   alive as every server-reflexive binding is until ICE completes (`srflx`,
+//!   `SRFLX_REFRESH`), and the TURN allocations are refreshed as always;
 //! - the engine's ICE-TCP candidates.
 //!
 //! The engine has no sockets: it gathers from the UDP host candidates the application adds
@@ -52,23 +53,16 @@
 //! applied remote offer made them, and the application has no handle to give them host
 //! candidates before that.
 //!
-//! Without a pool nothing goes to a server before the first local description
-//! ([`RTCPeerConnection::engine_gathering_allowed`]), and outside the pool a candidate the
-//! engine gathers for an ICE generation no local description represents yet is held (W3C
-//! webrtc-pc 5.6 `[[EarlyCandidates]]`) and released when one does
-//! ([`RTCPeerConnection::release_early_candidates`]).
+//! Without a pool nothing goes to a server before the first local description, and outside the
+//! pool a candidate the engine gathers for an ICE generation no local description represents
+//! yet is held (W3C webrtc-pc 5.6 `[[EarlyCandidates]]`) and released when one does: both are
+//! `early_candidates`'.
 
 use super::RTCPeerConnection;
 use super::event::RTCPeerConnectionEvent;
 use crate::peer_connection::configuration::RTCIceTransportPolicy;
 use crate::peer_connection::handler::transport_set::TransportId;
 use crate::peer_connection::transport::RTCIceCandidateType;
-use std::time::Duration;
-
-/// The interval of the Binding keep-alive of a pooled server-reflexive candidate: libwebrtc's
-/// `kStunKeepaliveInterval` (`p2p/base/p2p_constants.h` @ a222406d, 10 s), which its pooled
-/// STUN ports send (`p2p/base/stun_port.cc` `StunBindingRequest::OnResponse`).
-pub(crate) const POOL_KEEPALIVE: Duration = Duration::from_secs(10);
 
 /// Where the pool is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,12 +89,6 @@ pub(crate) struct CandidatePool {
     held: Vec<RTCPeerConnectionEvent>,
     /// The application ended the transport's gathering while pooled.
     end_held: bool,
-    /// W3C `[[EarlyCandidates]]` of the engine's gathering outside the pool: the generation
-    /// (ufrag) and the event, until a local description represents the generation.
-    early: Vec<(String, RTCPeerConnectionEvent)>,
-    /// Set while the engine adds a candidate it gathered itself
-    /// (`add_engine_local_candidate`).
-    pub(crate) engine_candidate: bool,
 }
 
 impl CandidatePool {
@@ -110,8 +98,6 @@ impl CandidatePool {
             state: PoolState::Open,
             held: vec![],
             end_held: false,
-            early: vec![],
-            engine_candidate: false,
         }
     }
 }
@@ -147,74 +133,19 @@ impl RTCPeerConnection {
         self.candidate_pool.state == PoolState::Open && self.pools(self.candidate_pool.transport)
     }
 
-    /// Holds `event`, the `icecandidate` event of a candidate of the active transport's ICE
-    /// generation `ufrag`, when the transport's candidates are pooled, or when the engine
-    /// gathered it and no local description represents its generation yet (W3C webrtc-pc 5.6:
-    /// "Otherwise, append candidate to connection.[[EarlyCandidates]]"); returns it otherwise.
-    /// The application's own candidates outside the pool are surfaced as it adds them: it
-    /// gathers and times them itself.
+    /// Holds `event`, the `icecandidate` event of a candidate of the active transport, when the
+    /// transport's candidates are pooled (the application's host candidates included); returns
+    /// it otherwise (`early_candidates` then judges it).
     pub(crate) fn hold_in_pool(
         &mut self,
         event: RTCPeerConnectionEvent,
-        ufrag: &str,
     ) -> Option<RTCPeerConnectionEvent> {
         if self.pools(self.pipeline_context.transports.active_id()) {
             self.candidate_pool.held.push(event);
             None
-        } else if self.candidate_pool.engine_candidate
-            && !self.local_ice_ufrags().iter().any(|u| u == ufrag)
-        {
-            self.candidate_pool.early.push((ufrag.to_owned(), event));
-            None
         } else {
             Some(event)
         }
-    }
-
-    /// W3C webrtc-pc 4.4.1.4 "release early candidates" (and 5.6): once a local description
-    /// was set (or rolled back), the held candidates of the engine's gathering whose ICE
-    /// generation the current or pending local description represents are surfaced, in order;
-    /// those of a generation no transport is in any more (an abandoned restart) are dropped;
-    /// the others wait for their description.
-    pub(crate) fn release_early_candidates(&mut self) {
-        if self.candidate_pool.early.is_empty() {
-            return;
-        }
-        let described = self.local_ice_ufrags();
-        let live: Vec<String> = self
-            .pipeline_context
-            .transports
-            .ids()
-            .into_iter()
-            .map(|id| {
-                self.ice_transport_of(id)
-                    .agent
-                    .get_local_credentials()
-                    .ufrag
-                    .clone()
-            })
-            .collect();
-        let mut waiting = vec![];
-        for (ufrag, event) in std::mem::take(&mut self.candidate_pool.early) {
-            if described.contains(&ufrag) {
-                self.pipeline_context.event_outs.push_back(event);
-            } else if live.contains(&ufrag) {
-                waiting.push((ufrag, event));
-            } else {
-                log::debug!("a held candidate of an abandoned ICE generation is dropped");
-            }
-        }
-        self.candidate_pool.early = waiting;
-    }
-
-    /// RFC 9429 sections 4.1.1 and 3.5.4: whether the engine may send its gathering requests
-    /// to STUN and TURN servers now: from the first local description on, before it only for
-    /// the pool the application asked for, or under
-    /// `SettingEngineBuilder::with_gathering_before_local_description`.
-    pub(crate) fn engine_gathering_allowed(&self) -> bool {
-        self.local_description_was_set
-            || self.pre_gathering()
-            || self.setting_engine.gathering_before_local_description
     }
 
     /// Holds the end of the active transport's gathering when its candidates are pooled
@@ -305,6 +236,18 @@ impl RTCPeerConnection {
                 self.with_transport(transport, |pc| pc.finish_local_gathering_after_streams());
             }
         }
+    }
+
+    /// Whether a configuration with pool size `new_size`, set now, is the pool's to take in
+    /// (`reconfigure_candidate_pool`): no local description took the pool yet, and it pools
+    /// before the change or after it.
+    pub(crate) fn candidate_pool_reconfigurable(&self, new_size: u8) -> bool {
+        !self.is_closed()
+            && match self.candidate_pool.state {
+                PoolState::Draining => true,
+                PoolState::Open => self.configuration.ice_candidate_pool_size > 0 || new_size > 0,
+                PoolState::Remaining | PoolState::Spent => false,
+            }
     }
 
     /// `set_configuration` stored a new configuration while the pool may be open: the size,

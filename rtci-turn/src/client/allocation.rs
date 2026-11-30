@@ -329,6 +329,15 @@ impl Client {
         self.family_mismatch = false;
     }
 
+    /// Whether the server answered an Allocate of this client with a relayed address of a
+    /// family that was not asked for (RFC 8656 §7.3), so that [`Client::allocate_with`]
+    /// refuses to ask it again until [`Client::clear_allocate_restrictions`]. A caller that
+    /// replaces the client keeps that in mind for the server itself.
+    #[must_use]
+    pub fn answered_another_family(&self) -> bool {
+        self.family_mismatch
+    }
+
     /// Sends the Allocate of `state` under `id`: with the credential once the server asked
     /// for it, without before.
     pub(super) fn send_allocate(

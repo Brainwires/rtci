@@ -44,8 +44,8 @@ fn test_channel_data_longer_than_the_length_field_is_refused() -> Result<()> {
             assert_eq!(u16::from_be_bytes([raw[2], raw[3]]), u16::MAX);
             assert_eq!(
                 raw.len(),
-                4 + usize::from(u16::MAX) + 1,
-                "padded to four bytes"
+                4 + usize::from(u16::MAX),
+                "over UDP without padding (RFC 8656 §12.5)"
             );
         }
         other => panic!("expected one ChannelData, got {other:?}"),

@@ -20,6 +20,10 @@
 //!   interoperable one (the audit's `setting` rows and a few RFC SHOULDs). For conformance
 //!   testing: it does **not** interoperate with browsers (Chromium, Firefox and WebKit refuse a
 //!   bundled section without `a=rtcp-mux`, and ignore a new `a=tls-id`).
+//!   One of its rows needs a cargo feature: deterministic ECDSA (RFC 8446 appendix C.3,
+//!   [`SettingEngineBuilder::with_deterministic_ecdsa`]) is built only with `rtci`'s
+//!   `ecdsa-rfc6979` feature; without it a `StrictRfc` peer connection is refused with an error
+//!   that names the feature.
 //! - [`BehaviourProfile::Performance`]: the engine's defaults, with each behaviour where an
 //!   RFC offers a form that does the same thing at lower cost (a parameter such as
 //!   `T_rr_interval`, a MAY) set to it: fewer regular RTCP reports, congestion control
@@ -585,6 +589,18 @@ governed_behaviours! {
         evidence: Source,
         apply_setting: |b: SettingEngineBuilder, v| b.with_dtls_session_resumption(v),
         read: |s: &SettingEngine| s.dtls_session_resumption,
+    },
+    {
+        id: "dtls.deterministic-ecdsa",
+        setting: "SettingEngineBuilder::with_deterministic_ecdsa",
+        clause: "RFC 8446 C.3 (RECOMMENDED)",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "BoringSSL crypto/fipsmodule/ecdsa/ecdsa.cc.inc @ a0035907 (bssl::ecdsa_sign_fixed): the nonce comes from the random generator with a SHA-512 of the private key and the digest as additional data (\"a hardening measure against entropy failure\"), not RFC 6979; Chrome's DTLS signs through it (libwebrtc rtc_base/openssl_stream_adapter.cc). Off in `Rfc` too, on the standards body's current text: RFC 9846 (Standards Track, July 2026; obsoletes RFC 8446) appendix C.3 keeps the recommendation and adds \"Note that purely deterministic Elliptic Curve Cryptography (ECC) signatures such as deterministic ECDSA and EdDSA may be vulnerable to certain side-channel and fault injection attacks in easily accessible Internet of Things (IoT) devices.\" ring and AWS-LC hedge the same way. `StrictRfc` signs P-256 and P-384 certificate keys by RFC 6979; it needs the `ecdsa-rfc6979` cargo feature of `rtci` for this row (without it the peer connection is refused, naming the feature)",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_deterministic_ecdsa(v),
+        read: |s: &SettingEngine| s.deterministic_ecdsa,
     },
     // ---- JSEP / SDP ----
     {
@@ -1328,6 +1344,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.probe_after_drop,
     },
     {
+        id: "cc.probe-padding",
+        setting: "DefaultInterceptorOptions::probe_padding",
+        clause: "RFC 7714 7.2 (RECOMMENDED)",
+        rfc: true => "true",
+        chrome: true => "true",
+        strict_rfc: false => "false",
+        chrome_source: "libwebrtc modules/rtp_rtcp/source/rtp_sender.cc::RTPSender::GeneratePadding @ a222406d (lines 415-458): a probe cluster the queued media does not fill gets RTX payload padding (AppendPayloadPadding, lines 461-488) when the RTX mode allows it, and padding-only packets for the rest (BuildPaddingPacket, lines 451-456), whatever the SRTP profile, and the AES-GCM profiles are on by default (api/crypto/crypto_options.h line 51, enable_gcm_crypto_suites = true)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.probe_padding = v,
+        read: |o: &DefaultInterceptorOptions| o.probe_padding,
+    },
+    {
         id: "cb.packet-size",
         setting: "DefaultInterceptorOptions::circuit_breaker_packet_size",
         clause: "RFC 8083 3, 4.3",
@@ -1725,6 +1753,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "a NAT keep-alive need of the deployment",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_turn_username_identifies_user",
+        class: NotGovernedClass::Input,
+        note: "whether the deployment's TURN user names reveal the user (RFC 8656 21.1.6)",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_turn_reallocation_delay",
         class: NotGovernedClass::Input,
         note: "a TURN server that keeps a deleted allocation's 5-tuple after answering (coturn: about a second); zero, RFC 8656 section 8.2, in every profile",
@@ -2026,6 +2059,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "DefaultInterceptorOptions::wall_clock",
         class: NotGovernedClass::Input,
         note: "an injected wall-clock anchor for the NTP times the interceptors write (sender reports, XR receiver reference times, RFC 8888 report timestamps, the RFC 6051 header extension), for virtual-time runs that repeat within one process; `None` (the process-wide SystemInstant::shared) in every profile",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_document_origin",
+        class: NotGovernedClass::Input,
+        note: "the embedder's document origin (W3C webrtc-pc 4.4.1.1 [[DocumentOrigin]]), against which the constructor checks each certificate's [[Origin]]; `None` (no origin, any certificate) in every profile",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_wall_clock",

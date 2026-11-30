@@ -790,8 +790,9 @@ impl RTCConfigurationBuilder {
     /// gathering state's move to "gathering" (RFC 9429 section 3.5.4). Measured in virtual
     /// time (`tests/ice_candidate_pool.rs`): the server-reflexive and relayed candidates
     /// arrive with the description instead of one and two round trips to the servers after
-    /// it. Until then the pooled server-reflexive candidates are kept alive with a Binding
-    /// every 10 s and the allocations refreshed; pooling holds TURN server resources for that
+    /// it. Until then the pooled server-reflexive bindings are kept alive with a Binding
+    /// every 15 s (as every server-reflexive binding is until ICE completes) and the
+    /// allocations refreshed; pooling holds TURN server resources for that
     /// time (section 3.5.4's note).
     ///
     /// Before the first local description a new size takes effect at once (a size of 0

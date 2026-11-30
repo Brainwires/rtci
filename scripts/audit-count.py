@@ -29,7 +29,8 @@ and verdict and fails when:
       <what it requires>. <rest of the note>
 
 * a ``setting`` row's note does not name, in this form, a setting that exists in the source and
-  a test of the RFC form that exists, and the peer or browser cell the default is for::
+  a test of the RFC form that exists, and the ground the default rests on (RULES.md, "Grounds
+  for a default that is not the RFC text": a peer or browser cell, libwebrtc's source, ...)::
 
       Setting: `SettingEngineBuilder::with_x(true)`. RFC test: `tests/x.rs::the_rfc_form`.
       Default differs: <the cell or peer> cannot interoperate: <its error>. <rest of the note>

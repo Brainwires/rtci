@@ -404,8 +404,10 @@
 //! the transport's first section when sections are not bundled, see
 //! [`RTCPeerConnection::ice_transport_sections`]), signals each candidate the engine surfaces
 //! (`OnIceCandidateEvent`) to the peer, and ends a generation with an empty candidate. From a
-//! host candidate the engine gathers the rest by itself when it is configured to, from the
-//! first local description on (before it only with a candidate pool, below): the
+//! host candidate the engine gathers the rest by itself when it is configured to, from the first
+//! local description on (before it only with a candidate pool, below; RFC 9429 section 3.5.4;
+//! what it finds for an ICE generation no local description represents yet waits for one, W3C
+//! webrtc-pc 5.6): the
 //! server-reflexive candidates of the STUN servers, the TURN allocations, the ICE-TCP
 //! candidates (through the stream interface).
 //!
@@ -446,6 +448,12 @@
 //!   (`TransportReplaced`): when the next description, which gives it a section, is set;
 //! - every ICE restart with `with_discard_local_candidates_during_ice_restart(true)`
 //!   (`DiscardedBySetting`; no address is refused then).
+//! - the first local offer rolled back before any answer (`RolledBack`; no address is
+//!   refused): RFC 9429 section 5.7 discards everything gathered for it ("Any resources or
+//!   candidates that were allocated by the abandoned local description are discarded":
+//!   the host candidates, the STUN probes, the TURN allocations, the ICE-TCP listeners),
+//!   and the next local description (the answer to the peer's offer, say) gathers anew.
+//!   The same sockets may be given again.
 //!
 //! What to do: bind new UDP sockets, add a host candidate for each with `sdp_mid` set to the
 //! event's first mid, signal the candidates the engine surfaces, end the generation with an

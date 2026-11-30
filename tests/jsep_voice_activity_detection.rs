@@ -158,3 +158,99 @@ fn a_bundle_only_audio_section_follows_the_option_too() -> TestResult {
     }
     Ok(())
 }
+
+/// RFC 9429 section 5.2.3.2: "including comfort noise ("CN") codecs for each offered audio
+/// codec, as specified in [RFC3389], Section 5.1": CN at the clock rate of each codec without
+/// silence suppression of its own. With a 16 kHz codec registered beside the defaults, an offer
+/// with "true" has CN/16000 next to the default CN/8000 (on a dynamic payload type no other
+/// format uses); "false" has neither; unspecified leaves the media engine's formats (CN/8000
+/// only).
+#[test]
+fn an_offer_has_comfort_noise_at_the_clock_rate_of_each_codec() -> TestResult {
+    use rtci::peer_connection::RTCPeerConnectionBuilder;
+    use rtci::peer_connection::configuration::media_engine::MediaEngine;
+    use rtci::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters};
+
+    let offer = |vad: Option<bool>| -> Result<String, Box<dyn std::error::Error>> {
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs()?;
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: "audio/L16".to_owned(),
+                    clock_rate: 16000,
+                    channels: 1,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 119,
+            },
+            RtpCodecKind::Audio,
+        )?;
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .build(Instant::now())?;
+        pc.add_transceiver_from_kind(RtpCodecKind::Audio, Some(RTCRtpTransceiverInit::recvonly()))?;
+        Ok(pc
+            .create_offer(Some(RTCOfferOptions {
+                voice_activity_detection: vad,
+                ..Default::default()
+            }))?
+            .sdp)
+    };
+    let cn_rates = |sdp: &str| -> Vec<(String, String)> {
+        let section = media_sections(sdp)
+            .into_iter()
+            .find(|s| s[0].starts_with("m=audio"))
+            .expect("an audio section");
+        let formats: Vec<String> = section[0].split(' ').skip(3).map(str::to_owned).collect();
+        let mut rates: Vec<(String, String)> = section
+            .iter()
+            .filter_map(|l| {
+                let (pt, codec) = l.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+                let rate = codec.strip_prefix("CN/")?;
+                assert!(
+                    formats.iter().any(|f| f == pt),
+                    "{pt} on the m= line: {sdp}"
+                );
+                Some((rate.to_owned(), pt.to_owned()))
+            })
+            .collect();
+        rates.sort();
+        rates
+    };
+
+    let on = offer(Some(true))?;
+    let rates = cn_rates(&on);
+    assert_eq!(
+        rates.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+        ["16000", "8000"],
+        "{on}"
+    );
+    let wide = &rates[0].1;
+    let pts: Vec<&str> = on
+        .lines()
+        .filter_map(|l| l.strip_prefix("a=rtpmap:"))
+        .filter_map(|v| v.split_once(' '))
+        .filter(|(pt, _)| pt == wide)
+        .map(|(_, codec)| codec)
+        .collect();
+    assert_eq!(pts, ["CN/16000"], "the payload type is CN's alone: {on}");
+    assert!(
+        wide.parse::<u8>()
+            .is_ok_and(|pt| (96..=127).contains(&pt) || (35..=63).contains(&pt))
+    );
+
+    let off = offer(Some(false))?;
+    assert!(cn_rates(&off).is_empty(), "{off}");
+    let unspecified = offer(None)?;
+    assert_eq!(
+        cn_rates(&unspecified)
+            .iter()
+            .map(|(r, _)| r.as_str())
+            .collect::<Vec<_>>(),
+        ["8000"],
+        "{unspecified}"
+    );
+    Ok(())
+}

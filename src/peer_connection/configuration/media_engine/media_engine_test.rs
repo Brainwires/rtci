@@ -814,3 +814,155 @@ fn ulpfec_with_a_static_payload_type_is_refused() {
     assert!(m.register_codec(ulpfec(117), RtpCodecKind::Video).is_ok());
     assert!(m.register_codec(ulpfec(35), RtpCodecKind::Video).is_ok());
 }
+
+/// RFC 6184 section 8.2.2: the peer's out-of-band parameter sets are used or ignored by the
+/// level to use in the direction it sends. At the peer's default level its
+/// `sprop-parameter-sets` are used and its `sprop-level-parameter-sets` ignored; at another
+/// level "The answerer MUST ignore sprop-parameter-sets", and the level sets are used (those
+/// of the level to use only) when this endpoint's line says `use-level-src-parameter-sets=1`.
+/// `level-asymmetry-allowed=1` on both sides makes the level to use this endpoint's own;
+/// `in-band-parameter-sets=1` here discards every out-of-band set. What the receiver's codec
+/// gives the decoder (`RTCRtpCodec::sprop_parameter_sets`) follows.
+#[test]
+fn the_peers_parameter_sets_are_used_or_ignored_by_the_level_to_use() -> Result<()> {
+    const SETS: &str = "sprop-parameter-sets=Z0LgH5ZUBQHsgA==,aM4wpIA=";
+    const LEVEL_SETS: &str = "sprop-level-parameter-sets=42e016:Z0LgFg==:42e01f:Z0LgHw==,aM4=";
+    // The sets the negotiated H.264 format of a remote description gives the decoder.
+    let received = |local: &str, remote_line: &str| -> Result<Vec<bytes::Bytes>> {
+        let mut m = MediaEngine::default();
+        m.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: codec(MIME_TYPE_H264, 90000, 0, local),
+                payload_type: 102,
+            },
+            RtpCodecKind::Video,
+        )?;
+        m.update_from_remote_description(&remote(&format!(
+            "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=sendrecv\r\n\
+             a=rtpmap:102 H264/90000\r\na=fmtp:102 {remote_line}\r\n"
+        )))?;
+        let (negotiated, _) = m.get_codec_by_payload(102)?;
+        negotiated.rtp_codec.sprop_parameter_sets()
+    };
+    let b64 = |s: &str| -> Vec<bytes::Bytes> {
+        use base64::Engine as _;
+        s.split(',')
+            .map(|set| {
+                bytes::Bytes::from(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(set)
+                        .expect("base64"),
+                )
+            })
+            .collect()
+    };
+    let sets = b64("Z0LgH5ZUBQHsgA==,aM4wpIA=");
+    let level_31_sets = b64("Z0LgHw==,aM4=");
+    let mode = "packetization-mode=1";
+
+    // The peer's default level (3.1) is the level to use: its sets, not its level sets.
+    assert_eq!(
+        received(
+            &format!("profile-level-id=42e01f;{mode};use-level-src-parameter-sets=1"),
+            &format!("profile-level-id=42e01f;{mode};{SETS};{LEVEL_SETS}")
+        )?,
+        sets
+    );
+    // The peer offers 4.0, this endpoint takes 3.1: its sets are for 4.0 and are ignored;
+    // so are its level sets, which this endpoint did not say it uses.
+    assert!(
+        received(
+            &format!("profile-level-id=42e01f;{mode}"),
+            &format!("profile-level-id=42e028;{mode};{SETS};{LEVEL_SETS}")
+        )?
+        .is_empty()
+    );
+    // ... unless it says `use-level-src-parameter-sets=1`: the 3.1 ones, not the 2.2 ones.
+    assert_eq!(
+        received(
+            &format!("profile-level-id=42e01f;{mode};use-level-src-parameter-sets=1"),
+            &format!("profile-level-id=42e028;{mode};{SETS};{LEVEL_SETS}")
+        )?,
+        level_31_sets
+    );
+    // A peer at 3.1 and this endpoint at 4.0: without level asymmetry the level to use is
+    // the lower one, the peer's (its sets are used); with it on both sides it is this
+    // endpoint's 4.0, and the peer's 3.1 sets are ignored.
+    assert_eq!(
+        received(
+            &format!("profile-level-id=42e028;{mode}"),
+            &format!("profile-level-id=42e01f;{mode};{SETS}")
+        )?,
+        sets
+    );
+    assert!(
+        received(
+            &format!("profile-level-id=42e028;{mode};level-asymmetry-allowed=1"),
+            &format!("profile-level-id=42e01f;{mode};level-asymmetry-allowed=1;{SETS}")
+        )?
+        .is_empty()
+    );
+    // Section 8.1: `in-band-parameter-sets=1` "indicates that the receiver discards
+    // out-of-band parameter sets".
+    assert!(
+        received(
+            &format!("profile-level-id=42e01f;{mode};in-band-parameter-sets=1"),
+            &format!("profile-level-id=42e01f;{mode};{SETS}")
+        )?
+        .is_empty()
+    );
+    Ok(())
+}
+
+/// RFC 6184 section 8.2.2 with level asymmetry and a `max-recv-level` above this endpoint's
+/// default level (3.1 by default, 4.0 at most): the level to use in the direction the peer
+/// sends is 4.0, so the peer's `sprop-parameter-sets` (for its default level, 2.2) are
+/// ignored. Which of its `sprop-level-parameter-sets` are used follows the RFC's wording for
+/// each role: the peer's offer, "the parameter sets ... for the accepted level (i.e., the
+/// default level in the answer)", this endpoint's 3.1; the peer's answer, those "for the level
+/// to use in the answerer-to-offerer direction", 4.0. And Level 1b compares in level order: a
+/// peer at 1.1 (`42e00b`) and this endpoint at 1b (`42f00b`) use 1b, so the peer's sets (for
+/// 1.1) are ignored, though both say level_idc 11.
+#[test]
+fn the_level_sets_used_are_the_answers_level_or_the_level_to_use() -> Result<()> {
+    let local = "profile-level-id=42e01f;packetization-mode=1;level-asymmetry-allowed=1;\
+                 max-recv-level=e028;use-level-src-parameter-sets=1";
+    let remote_line = "profile-level-id=42e016;packetization-mode=1;level-asymmetry-allowed=1;\
+                       sprop-parameter-sets=Z0LgFg==;\
+                       sprop-level-parameter-sets=42e01f:Z0LgHw==:42e028:Z0LgKA==";
+    let received = |local: &str, remote_line: &str, answer: bool| -> Result<Vec<bytes::Bytes>> {
+        let mut m = MediaEngine::default();
+        m.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: codec(MIME_TYPE_H264, 90000, 0, local),
+                payload_type: 102,
+            },
+            RtpCodecKind::Video,
+        )?;
+        m.update_from_remote_description_merging(
+            &remote(&format!(
+                "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=sendrecv\r\n\
+                 a=rtpmap:102 H264/90000\r\na=fmtp:102 {remote_line}\r\n"
+            )),
+            answer,
+            None,
+        )?;
+        let (negotiated, _) = m.get_codec_by_payload(102)?;
+        negotiated.rtp_codec.sprop_parameter_sets()
+    };
+    let level_31 = vec![bytes::Bytes::from_static(&[0x67, 0x42, 0xe0, 0x1f])];
+    let level_40 = vec![bytes::Bytes::from_static(&[0x67, 0x42, 0xe0, 0x28])];
+    assert_eq!(received(local, remote_line, false)?, level_31, "an offer");
+    assert_eq!(received(local, remote_line, true)?, level_40, "an answer");
+
+    assert!(
+        received(
+            "profile-level-id=42f00b;packetization-mode=1",
+            "profile-level-id=42e00b;packetization-mode=1;sprop-parameter-sets=Z0LgCw==",
+            false
+        )?
+        .is_empty(),
+        "1b against 1.1"
+    );
+    Ok(())
+}
