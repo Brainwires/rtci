@@ -6265,7 +6265,7 @@ impl Association {
     /// buffered amount: data of the stream as it is now, and not a DCEP message, which the
     /// stream never counted (`Stream::packetize`).
     fn counts_as_buffered(&self, c: &ChunkPayloadData) -> bool {
-        c.payload_type != PayloadProtocolIdentifier::Dcep && self.is_current_stream_data(c)
+        self.is_current_stream_data(c)
     }
 
     fn is_current_stream_data(&self, c: &ChunkPayloadData) -> bool {
