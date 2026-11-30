@@ -894,37 +894,65 @@ fn a_flow_sending_ten_times_the_tcp_throughput_trips_the_congestion_breaker() {
 }
 
 /// Section 5: "Reports of ECN-CE packets sent as reduced-size RTCP ECN feedback packets
-/// without an RTCP SR/RR packet MUST be ignored." A flow of 400 packets a second, reported
-/// every second without loss, also gets reduced-size ECN feedback (RFC 6679 section 5.1)
-/// between the reports saying most of its packets arrived CE-marked: the congestion breaker,
-/// which would trip on that much loss (as `a_flow_sending_ten_times_the_tcp_throughput_trips_the_congestion_breaker`),
-/// keeps the flow running.
+/// without an RTCP SR/RR packet MUST be ignored." A flow of 400 packets a second is reported
+/// every second without loss (which also gives the breaker its round trip time), with
+/// reduced-size ECN feedback (RFC 6679 section 5.1) between the reports saying most of its
+/// packets arrived CE-marked. Then, for seven seconds, the receiver sends nothing but that
+/// feedback, four a second, its CE count growing by 90 of every 100 packets: on its own it is
+/// the only news of the flow, and as loss it would trip the congestion breaker (as
+/// `a_flow_sending_ten_times_the_tcp_throughput_trips_the_congestion_breaker` does at 25 %).
+/// The flow keeps running throughout (and the feedback, RTCP all the same, keeps the RTCP
+/// timeout away).
 #[test]
 fn ce_marks_in_reduced_size_ecn_feedback_do_not_trip_the_congestion_breaker() {
     use rtcp::transport_feedbacks::ecn_feedback::{EcnCounters, EcnFeedback};
+    let feedback = |highest: u32, ect0: u32, ce: u16| -> Vec<Box<dyn rtcp::Packet>> {
+        vec![Box::new(EcnFeedback {
+            sender_ssrc: 0x9999_9999,
+            media_ssrc: VIDEO,
+            extended_highest_sequence_number: highest,
+            counters: EcnCounters {
+                ect0,
+                ce,
+                ..Default::default()
+            },
+        })]
+    };
     let mut harness = Harness::new(CircuitBreakerBuilder::new());
-    for second in 0..8u64 {
+    for second in 0..3u64 {
         congested_second(&mut harness, second, 400, 0);
         let received = harness.received;
         for quarter in 1..4u64 {
             harness.receive(
                 ms(second * 1000 + quarter * 250),
-                vec![Box::new(EcnFeedback {
-                    sender_ssrc: 0x9999_9999,
-                    media_ssrc: VIDEO,
-                    extended_highest_sequence_number: received + 100 * quarter as u32,
-                    counters: EcnCounters {
-                        ect0: 400 * second as u32,
-                        ce: (300 * (second * 3 + quarter)) as u16,
-                        ..Default::default()
-                    },
-                })],
+                feedback(
+                    received + 100 * quarter as u32,
+                    400 * second as u32,
+                    (300 * (second * 3 + quarter)) as u16,
+                ),
             );
         }
         assert_eq!(
             Some(CircuitBreakerState::Running),
             harness.handle.state(VIDEO),
             "second {second}"
+        );
+    }
+
+    let mut highest = harness.received;
+    let mut ce: u16 = 0;
+    for second in 3..10u64 {
+        for quarter in 0..4u64 {
+            let at = ms(second * 1000 + quarter * 250);
+            harness.send_for(at, at + ms(250), VIDEO, 400);
+            highest += 100;
+            ce += 90;
+            harness.receive(at + ms(249), feedback(highest, highest, ce));
+        }
+        assert_eq!(
+            Some(CircuitBreakerState::Running),
+            harness.handle.state(VIDEO),
+            "second {second}, ECN feedback alone"
         );
     }
 }
