@@ -78,22 +78,31 @@ fn many_overlapping_or_empty_gap_ack_blocks_cost_what_one_block_costs() -> Resul
     };
     // The cumulative TSN ack is the TSN before `first`: offset 1 is `first`.
     a.handle_sack(&sack(first, vec![every; BLOCKS]), now)?;
-    let work = a.gap_block_work - before;
+    let overlapping = a.gap_block_work - before;
     assert_eq!(IN_FLIGHT as usize, gap_acknowledged(&a, first));
-    assert!(
-        work <= BOUND,
-        "{BLOCKS} blocks over {IN_FLIGHT} TSNs cost {work} steps"
-    );
 
     let before = a.gap_block_work;
     let reversed = GapAckBlock { start: 2, end: 1 };
     a.handle_sack(&sack(first, vec![reversed; BLOCKS]), now)?;
-    let work = a.gap_block_work - before;
+    let reversed_work = a.gap_block_work - before;
     assert_eq!(0, gap_acknowledged(&a, first), "every TSN reneged on");
     assert_eq!(IN_FLIGHT as usize, a.reneged_in_last_sack.len());
+
+    // Both counts in the log, against the bound and against blocks x TSNs (the walk of every
+    // block, and the renege check against every block).
+    let product = BLOCKS * IN_FLIGHT as usize;
+    eprintln!(
+        "{BLOCKS} blocks over {IN_FLIGHT} TSNs: {overlapping} steps; {BLOCKS} reversed blocks \
+         against {IN_FLIGHT} gap-acknowledged TSNs: {reversed_work} steps (bound {BOUND} each; \
+         blocks x TSNs = {product})"
+    );
     assert!(
-        work <= BOUND,
-        "{BLOCKS} reversed blocks against {IN_FLIGHT} gap-acknowledged TSNs cost {work} steps"
+        overlapping <= BOUND,
+        "{BLOCKS} blocks over {IN_FLIGHT} TSNs cost {overlapping} steps, bound {BOUND} (blocks x TSNs = {product})"
+    );
+    assert!(
+        reversed_work <= BOUND,
+        "{BLOCKS} reversed blocks against {IN_FLIGHT} gap-acknowledged TSNs cost {reversed_work} steps, bound {BOUND} (blocks x TSNs = {product})"
     );
     Ok(())
 }
