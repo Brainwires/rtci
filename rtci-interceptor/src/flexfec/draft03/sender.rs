@@ -3,9 +3,12 @@
 use super::encoder::FlexFec03Encoder;
 use crate::Interceptor;
 use crate::cc::fec_rate::FecRate;
+use crate::cc::probe::{
+    FEC_PROBE_FILLER_ANNOUNCE_INTERVAL, FEC_PROBE_MAX_REPAIR_PACKETS, FEC_PROBE_SOURCE_PACKETS,
+};
 use crate::stream_info::StreamInfo;
 use crate::wire_image::{WireImageTap, WireImages, wire_image_tap};
-use crate::{AttributedPacket, Packet, TaggedPacket};
+use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
@@ -42,6 +45,7 @@ pub struct FlexFec03SendBuilder {
     latency_budget: Option<std::time::Duration>,
     base_layer_only: bool,
     source_rate_first: bool,
+    probe_fill: bool,
 }
 
 impl Default for FlexFec03SendBuilder {
@@ -55,6 +59,7 @@ impl Default for FlexFec03SendBuilder {
             latency_budget: Some(crate::FEC_DEFAULT_LATENCY_BUDGET),
             base_layer_only: true,
             source_rate_first: true,
+            probe_fill: true,
         }
     }
 }
@@ -139,6 +144,22 @@ impl FlexFec03SendBuilder {
         self
     }
 
+    /// Whether bandwidth probe clusters are filled with repair packets (RFC 8854 section 8:
+    /// "when probing bandwidth, i.e., speculatively sending extra data to determine if
+    /// additional link capacity exists, FEC data SHOULD be used as the additional data"; the
+    /// default). When a cluster is asked for (the pacer's [`ProbeFill`](crate::ProbeFill) says
+    /// how much the media it holds leaves to fill; without a pacer, the whole cluster), the
+    /// encoder sends up to that much in repair packets over the newest run of consecutive
+    /// base-layer packets that left (at most 16, within the repair window; one repair packet
+    /// each at most) of the stream that sent last, on its repair stream, and the NACK responder
+    /// pads only what they leave unfilled (a stream without RTX: the encoder fills it all).
+    /// These repair packets are not taken out of the target the application encodes at. Off,
+    /// the NACK responder fills clusters with padding on the RTX stream.
+    pub fn with_probe_fill(mut self, probe_fill: bool) -> Self {
+        self.probe_fill = probe_fill;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> FlexFec03SendInterceptor {
         let mut interceptor =
@@ -151,6 +172,7 @@ impl FlexFec03SendBuilder {
         .with_latency_budget(self.latency_budget)
         .with_source_rate_first(self.source_rate_first);
         interceptor.base_layer_only = self.base_layer_only;
+        interceptor.probe_fill = self.probe_fill;
         interceptor.initial_sequence_number = self.initial_sequence_number;
         interceptor.initial_timestamp = self.initial_timestamp;
         interceptor
@@ -174,6 +196,11 @@ struct ProtectedStream {
     retransmission: bool,
     /// The temporal layer of its packets.
     layers: crate::fec_layer::LayerReader,
+    /// The newest run of consecutive base-layer media packets that left and when each did, for
+    /// the repair packets of a probe cluster.
+    recent: VecDeque<(Instant, rtp::Packet)>,
+    /// When the NACK responder was last told this encoder fills the stream's probe clusters.
+    announced: Option<Instant>,
 }
 
 /// The repair stream's RTP clock, driven by the instants packets are written with.
@@ -210,6 +237,8 @@ pub struct FlexFec03SendInterceptor {
     rate: FecRate,
     /// Only base-layer frames are protected.
     base_layer_only: bool,
+    /// Probe clusters are filled with repair packets ([`FlexFec03SendBuilder::with_probe_fill`]).
+    probe_fill: bool,
     /// Keyed by the **media** SSRC being protected.
     streams: HashMap<u32, ProtectedStream>,
     /// Pinned by the builder; random per repair stream when unset.
@@ -235,6 +264,7 @@ impl FlexFec03SendInterceptor {
             num_fec_packets,
             rate: FecRate::new(num_media_packets, num_fec_packets, true),
             base_layer_only: true,
+            probe_fill: true,
             streams: HashMap::new(),
             initial_sequence_number: None,
             initial_timestamp: None,
@@ -288,6 +318,20 @@ impl FlexFec03SendInterceptor {
                 self.complete_block(ssrc, now, transport);
             }
             return;
+        }
+
+        // The newest run of consecutive base-layer packets, for a probe cluster's repair
+        // packets: the next base-layer packet after an enhancement-layer one starts a new run.
+        if self.probe_fill {
+            if stream.recent.back().is_some_and(|(_, last)| {
+                rtp_packet.header.sequence_number != last.header.sequence_number.wrapping_add(1)
+            }) {
+                stream.recent.clear();
+            }
+            if stream.recent.len() == FEC_PROBE_SOURCE_PACKETS {
+                stream.recent.pop_front();
+            }
+            stream.recent.push_back((now, rtp_packet.clone()));
         }
 
         stream.block.push(rtp_packet.clone());
@@ -366,6 +410,90 @@ impl FlexFec03SendInterceptor {
     pub fn protected_streams(&self) -> impl Iterator<Item = u32> + '_ {
         self.streams.keys().copied()
     }
+
+    /// Fills a probe cluster with `octets` of repair packets (RFC 8854 section 8) over the
+    /// newest run of base-layer packets of the stream that sent last, as many as the octets ask
+    /// for (at most one per media packet), within the repair window when one was negotiated.
+    /// Not counted in the FEC bit rate taken out of the media target. Returns the octets made;
+    /// the NACK responder pads the rest on the stream's RTX stream, and a stream without one
+    /// is filled whole here (further repair packets over the same run, at most
+    /// [`FEC_PROBE_MAX_REPAIR_PACKETS`]). `mark`: the cluster, when no pacer sends it.
+    fn fill_probe(
+        &mut self,
+        now: Instant,
+        transport: shared::TransportContext,
+        octets: usize,
+        mark: Option<u32>,
+    ) -> usize {
+        let Some((&ssrc, stream)) = self
+            .streams
+            .iter_mut()
+            .filter(|(_, stream)| !stream.recent.is_empty())
+            .max_by_key(|(_, stream)| stream.recent.back().map(|(at, _)| *at))
+        else {
+            return 0;
+        };
+        if let Some(window) = stream.repair_window {
+            while stream
+                .recent
+                .front()
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) > window)
+            {
+                stream.recent.pop_front();
+            }
+        }
+        if stream.recent.is_empty() || octets == 0 {
+            return 0;
+        }
+        let sources: Vec<rtp::Packet> = stream
+            .recent
+            .iter()
+            .map(|(_, packet)| packet.clone())
+            .collect();
+        // A repair packet is about as large as the largest packet it protects, with the
+        // draft-03 header (at most 24 octets) in front.
+        let repair_size = sources
+            .iter()
+            .map(|packet| packet.marshal_size())
+            .max()
+            .unwrap_or(0)
+            + 24;
+        let rtx = stream.retransmission;
+        let timestamp = stream.clock.timestamp_at(now);
+        let (mut filled, mut made) = (0usize, 0usize);
+        loop {
+            let wanted = octets.saturating_sub(filled).div_ceil(repair_size.max(1));
+            let count = wanted
+                .clamp(1, sources.len())
+                .min(FEC_PROBE_MAX_REPAIR_PACKETS - made);
+            let packets = stream.encoder.encode(&sources, count as u32, timestamp);
+            if packets.is_empty() {
+                break;
+            }
+            for packet in packets {
+                filled += packet.marshal_size();
+                made += 1;
+                let fec_bytes = packet.payload.len();
+                let mut message = AttributedPacket::new(Packet::Rtp(packet))
+                    .with(crate::FecSent::one(ssrc, fec_bytes));
+                if let Some(cluster) = mark {
+                    message.add(Attribute::Custom(std::sync::Arc::new(crate::ProbePacket {
+                        cluster,
+                    })));
+                }
+                self.write_queue.push_back(TaggedPacket {
+                    now,
+                    transport,
+                    message,
+                });
+            }
+            // With an RTX stream the responder pads the rest; without, the encoder goes on.
+            if rtx || filled >= octets || made >= FEC_PROBE_MAX_REPAIR_PACKETS {
+                break;
+            }
+        }
+        filled
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
@@ -379,6 +507,31 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
         let streams = &self.streams;
         self.rate
             .on_read(&mut msg, |ssrc| streams.contains_key(&ssrc));
+        // A probe cluster (RFC 8854 section 8): what its media leaves to fill (the pacer's
+        // `ProbeFill`; without a pacer, the whole cluster) is filled with repair packets, and
+        // what they cannot fill the NACK responder pads.
+        if self.probe_fill
+            && !self.streams.is_empty()
+            && let Some(request) = msg.message.custom::<crate::ProbeRequest>().copied()
+        {
+            let paced = msg
+                .message
+                .custom::<crate::ProbeFill>()
+                .filter(|fill| fill.cluster == request.cluster)
+                .map(|fill| fill.octets.min(request.octets));
+            let fill = paced.unwrap_or(request.octets);
+            let mark = paced.is_none().then_some(request.cluster);
+            self.protect_wire_images();
+            let filled = self.fill_probe(msg.now, msg.transport, fill, mark);
+            // After the repair packets, wire-ward: the NACK responder pads what they left.
+            self.write_queue.push_back(
+                crate::cc::probe::FecProbeFilled {
+                    cluster: request.cluster,
+                    octets: filled,
+                }
+                .into_packet(msg.now, msg.transport),
+            );
+        }
         self.read_queue.push_back(msg);
         Ok(())
     }
@@ -387,10 +540,24 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFec03SendInterceptor {
         self.read_queue.pop_front()
     }
 
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         // The source's rate, which stronger FEC waits on (RFC 8627 section 8).
         let streams = &self.streams;
         self.rate.on_write(&msg, |ssrc| streams.contains_key(&ssrc));
+        // The NACK responder learns that this encoder fills the stream's probe clusters.
+        if self.probe_fill
+            && let Packet::Rtp(rtp_packet) = &msg.message.packet
+            && let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc)
+            && stream.announced.is_none_or(|at| {
+                msg.now.saturating_duration_since(at) >= FEC_PROBE_FILLER_ANNOUNCE_INTERVAL
+            })
+        {
+            stream.announced = Some(msg.now);
+            let ssrc = rtp_packet.header.ssrc;
+            msg.message.add(Attribute::Custom(std::sync::Arc::new(
+                crate::cc::probe::FecProbeFiller { ssrc },
+            )));
+        }
         if self.wire.is_some() {
             // The packets are protected as they leave, from the tap: here they only pass.
             self.protect_wire_images();
@@ -472,6 +639,8 @@ impl Interceptor for FlexFec03SendInterceptor {
                     },
                     retransmission: crate::nack::stream_supports_rtx_repair(info),
                     layers: crate::fec_layer::LayerReader::for_mime_type(&info.mime_type),
+                    recent: VecDeque::new(),
+                    announced: None,
                 },
             );
             if let Some(images) = &self.wire {

@@ -679,7 +679,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for FlexFecSendInterceptor {
         // A probe cluster (RFC 8854 section 8): what its media leaves to fill (the pacer's
         // `ProbeFill`; without a pacer, the whole cluster) is filled with repair packets, and
         // what they cannot fill the NACK responder pads.
+        // An encoder that protects no stream says nothing: another encoder of the chain (ULPFEC
+        // beside it) may be the one filling, and its report is the one the responder waits for.
         if self.probe_fill
+            && !self.streams.is_empty()
             && let Some(request) = msg.message.custom::<crate::ProbeRequest>().copied()
         {
             let paced = msg

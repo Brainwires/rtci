@@ -308,6 +308,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `src/peer_connection/handler/dtls/previous_association_test.rs`,
   `src/peer_connection/handler/previous_association_path.rs`, env
   `tests/testenv_dtls.rs::renewing_the_association_delivers_what_is_sent_on_the_old_one_meanwhile`.
+- **Audio above its share of the pacer is held to it** (`conf/should-8-pacer-audio-and-fec-probe`;
+  RFC 8835 section 4.1: "each stream at each level of priority is being given approximately
+  twice the transmission capacity (measured in payload bytes) of the level below ... This
+  prioritization is independent of the media type"; audit row RFC8835-4.1-1, `partial` ->
+  `tested`). The pacer never queued audio: every audio packet left when written and its octets
+  were charged to the budget, so an audio stream writing above its share of the target took
+  what it wrote from the video waiting behind it. Now, while other streams have packets waiting,
+  audio is a flow of the pacer's share by priority (start-time fair queuing over payload octets,
+  weights from `PacerPriorities`): an audio packet whose start tag is past the waiting streams'
+  waits for its turn (each audio stream in the order written), so a `low` voice written at
+  800 kbit/s beside `high` video into 1.2 Mbit/s leaves 1 : 4 of the payload, not 2 : 1. Audio
+  within its share is never delayed (its tags lag the virtual time the waiting streams'
+  service moves; a `very-low` 40 kbit/s voice beside a `high` video backlog leaves each packet
+  the instant it is written), and with nothing else waiting nothing is held. Held audio leaves
+  by the budget once nothing else waits, at once at a flush, and is dropped (with a
+  `PacerDiscard`, no key-frame request) after the queue time bound. **Behaviour change**
+  (pacing): only for an audio source above its share while other streams wait in the pacer.
+  New, additive: `PacerBuilder::with_audio_in_share` (default `true`),
+  `DefaultInterceptorOptions::pacer_audio_in_share` (governed row `pacer.audio-in-share`:
+  `false` in the `Chrome` profile, libwebrtc paces no audio). Tests: `tests/pacing.rs`
+  (`an_audio_stream_above_its_share_is_held_to_it_and_the_others_get_theirs`,
+  `ordinary_audio_within_its_share_is_not_delayed`).
+- **The ULPFEC and FlexFEC draft-03 encoders fill bandwidth probe clusters with FEC**
+  (`conf/should-8-pacer-audio-and-fec-probe`; RFC 8854 section 8: "when probing bandwidth, i.e.,
+  speculatively sending extra data to determine if additional link capacity exists, FEC data
+  SHOULD be used as the additional data"; audit row RFC8854-8-3, `partial` -> `tested`). Only
+  the RFC 8627 FlexFEC encoder filled clusters; with ULPFEC or FlexFEC draft-03 the NACK
+  responder padded them. Now both fill a cluster the way the RFC 8627 encoder does (the media
+  the pacer holds first, then FEC over the newest base-layer packets of the stream that sent
+  last, the responder padding only what the FEC leaves, a stream without RTX filled whole, a
+  pacer-less cluster marked): draft-03 on its repair stream; ULPFEC on a FEC stream of its own in
+  the media's RTP session (not in a FEC session of its own, which has another transport),
+  or in RED as packets of their own (`RedPlacement::OwnPacket`) in the media stream's next
+  sequence numbers, between frames only. ULPFEC as a redundant block of the next media packet
+  (`RedPlacement::WithNextMedia`) still pads: RFC 5109 section 14.2, "the FEC MUST NOT be sent
+  by itself for this stream" (`docs/conformance/spec-issues.md`, considered and left out). An encoder that protects no stream no longer
+  reports a cluster it did not fill (an idle RFC 8627 encoder beside a ULPFEC encoder made the
+  responder pad a cluster the ULPFEC filled). **Behaviour change** (probing): a chain with
+  `video_red_ulpfec` outside the `Chrome` profile, or a draft-03 encoder, now probes with FEC.
+  New, additive: `UlpfecSendBuilder::with_probe_fill`, `FlexFec03SendBuilder::with_probe_fill`
+  (default `true`), `DefaultInterceptorOptions::fec_probe_fill` (governed row `fec.probe-fill`:
+  `false` in the `Chrome` profile, whose probes are RTX padding as libwebrtc's). A stream
+  with no RTX stream (NACK answered on the media SSRC) now has its clusters filled whole with
+  FEC where before nothing could carry them; `tests/fec_statistics_rtc2rtc.rs` and
+  `tests/ulpfec_across_srtp_rekeying_rtc2rtc.rs`, which count and name the FEC of their blocks,
+  turn the fill off for that. Tests: `rtci-interceptor/tests/fec_probe_fill.rs`.
 
 ### Added
 
