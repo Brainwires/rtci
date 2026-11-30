@@ -124,7 +124,7 @@ fn h264_answer_fmtp(local: &str, offered: &str) -> String {
         })
     });
     let answer = h264_answer_level(local, offered);
-    if !in_band {
+    if !in_band || answer.contains(';') {
         return answer;
     }
     answer
