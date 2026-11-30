@@ -1197,13 +1197,31 @@ impl RTCRtpSender<'_> {
             if let Some(dims) = key_dims {
                 sender.note_frame_size(packet.header.ssrc, dims);
             }
+            // AV1 RTP section 7.2.2: applied to AV1 the restrictions "MUST have the following
+            // interpretation": max-fps is "maximum number of temporal units per second" (the
+            // frame bound below counts RTP timestamps, one per temporal unit), max-br the
+            // stream's bit rate (bounded below, whole packets counted), and max-pps "maximum
+            // decode rate in units of samples per second" (AV1's MaxDecodeRate), which counts
+            // every frame of a temporal unit (spatial layers too). The conversion above
+            // divides by one frame's size per timestamp and would let a layered stream
+            // decode more: for AV1, max-pps is left to the encoder, which knows the frames
+            // it codes (`send_restrictions`).
+            let av1 = sender
+                .get_send_codecs()
+                .iter()
+                .find(|codec| codec.payload_type == packet.header.payload_type)
+                .is_some_and(|codec| {
+                    codec.rtp_codec.mime_type.eq_ignore_ascii_case(
+                        crate::peer_connection::configuration::media_engine::MIME_TYPE_AV1,
+                    )
+                });
             let restrictions = sender
                 .send_encodings()
                 .iter()
                 .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
                 .map(|e| e.rtp_coding_parameters.rid_restrictions.clone())
                 .unwrap_or_default();
-            let pps_fps = restrictions.max_pps.and_then(|pps| {
+            let pps_fps = restrictions.max_pps.filter(|_| !av1).and_then(|pps| {
                 let (width, height) = sender
                     .frame_size(packet.header.ssrc)
                     .map(|(w, h)| (u32::from(w), u32::from(h)))

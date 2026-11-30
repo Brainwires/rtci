@@ -77,8 +77,17 @@ pub struct RTCRtpCodingParameters {
 /// The restrictions an `a=rid` line places on an RTP stream (RFC 8851 section 5). `None`,
 /// or an empty list, is "not restricted".
 ///
-/// The engine carries them between the description and the application: it neither encodes
-/// nor measures media, so the application's encoder is what keeps a stream within them.
+/// The engine carries them between the description and the application's encoder, which keeps
+/// a stream within them; on what it sends the engine itself bounds the frame rate (`max-fps`,
+/// and `max-pps` converted by the frame size) and the bit rate (`max-br`) by dropping frames
+/// (RFC 8851 section 5).
+///
+/// For an AV1 encoding the restrictions have the AV1 meanings (AV1 RTP specification section
+/// 7.2.2): `max-width` / `max-height` AV1's MaxHSize / MaxVSize, `max-fps` temporal units per
+/// second, `max-fs` MaxPicSize, `max-br` MaxBitrate, `max-pps` the decode rate (MaxDecodeRate,
+/// samples of every frame of a temporal unit), `max-bpp` CompressedSize over the frame's
+/// samples. The engine bounds AV1 temporal units by `max-fps` and the bit rate by `max-br`; it
+/// leaves `max-pps` to the AV1 encoder, which knows the frames of each temporal unit.
 ///
 /// # Examples
 ///

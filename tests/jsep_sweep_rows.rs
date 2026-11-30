@@ -124,3 +124,111 @@ fn a_later_offer_lists_the_formats_in_the_order_of_the_last_answer() -> TestResu
     assert_eq!(formats.first(), Some(&h264), "{}", reoffer.sdp);
     Ok(())
 }
+
+/// Section 5.2.2, every format: "Unless codec preferences have been set for the associated
+/// transceiver, the media formats on the "m=" line MUST be generated in the same order as in
+/// the most recent answer. Any media formats that were not present in the most recent answer
+/// MUST be added after all existing formats", and the offer "MUST include all currently
+/// available formats". The answer lists its codec groups (each primary followed by its RTX)
+/// in reverse and leaves the VP9 groups out: the next offer lists the answer's formats in
+/// exactly the answer's order, then the VP9 formats.
+#[test]
+fn a_later_offer_keeps_the_whole_order_of_the_last_answer_and_adds_the_rest_after() -> TestResult {
+    let mut offerer = default_peer()?;
+    let mut answerer = default_peer()?;
+    offerer
+        .add_transceiver_from_kind(rtci::rtp_transceiver::rtp_sender::RtpCodecKind::Video, None)?;
+    let now = Instant::now();
+    let offer = offerer.create_offer(None)?;
+    offerer.set_local_description(now, offer.clone())?;
+    answerer.set_remote_description(now, offer)?;
+    let answer = answerer.create_answer(None)?;
+    answerer.set_local_description(now, answer.clone())?;
+
+    let section = &media_sections(&answer.sdp)[0];
+    let formats: Vec<String> = section[0].split(' ').skip(3).map(str::to_owned).collect();
+    let attribute = |prefix: &str, pt: &str| -> Option<String> {
+        section.iter().find_map(|l| {
+            l.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(pt))
+                .and_then(|rest| rest.strip_prefix(' '))
+                .map(str::to_owned)
+        })
+    };
+    let apt = |pt: &str| -> Option<String> {
+        attribute("a=fmtp:", pt).and_then(|fmtp| {
+            fmtp.split(';')
+                .find_map(|p| p.trim().strip_prefix("apt=").map(str::to_owned))
+        })
+    };
+    let is_rtx = |pt: &str| attribute("a=rtpmap:", pt).is_some_and(|m| m.starts_with("rtx/"));
+    let is_vp9 = |pt: &str| attribute("a=rtpmap:", pt).is_some_and(|m| m.starts_with("VP9/"));
+    // Codec groups in the answer's order: a primary, then the RTX formats that repair it.
+    let mut groups: Vec<Vec<String>> = vec![];
+    for pt in formats.iter().filter(|pt| !is_rtx(pt)) {
+        let mut group = vec![pt.clone()];
+        group.extend(
+            formats
+                .iter()
+                .filter(|rtx| is_rtx(rtx) && apt(rtx).as_deref() == Some(pt.as_str()))
+                .cloned(),
+        );
+        groups.push(group);
+    }
+    let (left_out, kept): (Vec<Vec<String>>, Vec<Vec<String>>) =
+        groups.into_iter().partition(|group| is_vp9(&group[0]));
+    assert!(!left_out.is_empty() && kept.len() >= 2, "{}", answer.sdp);
+    let left_out: Vec<String> = left_out.into_iter().flatten().collect();
+    let answered: Vec<String> = kept.into_iter().rev().flatten().collect();
+    assert_ne!(
+        answered,
+        formats
+            .iter()
+            .filter(|pt| !left_out.contains(pt))
+            .cloned()
+            .collect::<Vec<_>>(),
+        "precondition: the order changed"
+    );
+
+    // The answer as sent: the m= line in the new order, the left-out formats' lines gone.
+    let mut lines: Vec<String> = vec![];
+    for line in answer.sdp.split("\r\n") {
+        if line.starts_with("m=video") {
+            let mut fields: Vec<String> = line.split(' ').take(3).map(str::to_owned).collect();
+            fields.extend(answered.iter().cloned());
+            lines.push(fields.join(" "));
+            continue;
+        }
+        let names_left_out = ["a=rtpmap:", "a=fmtp:", "a=rtcp-fb:"].iter().any(|prefix| {
+            line.strip_prefix(prefix)
+                .and_then(|rest| rest.split(' ').next())
+                .is_some_and(|pt| left_out.iter().any(|out| out == pt))
+        });
+        if !names_left_out {
+            lines.push(line.to_owned());
+        }
+    }
+    offerer.set_remote_description(now, RTCSessionDescription::answer(lines.join("\r\n"))?)?;
+
+    let reoffer = offerer.create_offer(None)?;
+    let offered: Vec<String> = media_sections(&reoffer.sdp)[0][0]
+        .split(' ')
+        .skip(3)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        offered[..answered.len().min(offered.len())],
+        answered[..],
+        "the answer's formats first, in its order: {}",
+        reoffer.sdp
+    );
+    let after = &offered[answered.len()..];
+    for pt in &left_out {
+        assert!(
+            after.contains(pt),
+            "{pt}, left out of the answer, is offered after its formats: {}",
+            reoffer.sdp
+        );
+    }
+    Ok(())
+}

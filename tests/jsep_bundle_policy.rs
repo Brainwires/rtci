@@ -414,3 +414,60 @@ fn each_bundled_rtp_section_of_an_initial_offer_has_its_own_rtcp_destination() -
     assert_ne!(destinations[0], destinations[1], "{local}");
     Ok(())
 }
+
+/// RFC 9429 section 5.2.2, a subsequent offer: "If the "m=" section is not bundled into
+/// another "m=" section, for each candidate that has been gathered during the most recent
+/// gathering phase (see Section 3.5.1), an "a=candidate" line MUST be added ... If the "m="
+/// section is bundled into another "m=" section, both "a=candidate" and "a=end-of-candidates"
+/// MUST be omitted." Under `balanced` the audio, first video and data sections each have a
+/// transport of their own, with two candidates each (ports of their own); the offer made in
+/// have-local-offer lists exactly each transport's two candidates in its section, once each,
+/// and none in the bundle-only second video section.
+#[test]
+fn a_subsequent_offer_lists_every_candidate_of_each_sections_transport() -> TestResult {
+    let mut pc = offerer(None)?;
+    let offer = pc.create_offer(None)?;
+    pc.set_local_description(Instant::now(), offer)?;
+    let sections = pc.ice_transport_sections();
+    assert_eq!(sections.len(), 3, "{sections:?}");
+    let mut expected = std::collections::HashMap::new();
+    for (k, (mid, index)) in sections.into_iter().enumerate() {
+        let ports = [5000 + 10 * k as u16, 5001 + 10 * k as u16];
+        for port in ports {
+            pc.add_local_candidate(host(port, &mid, index)?)?;
+        }
+        expected.insert(mid, ports.to_vec());
+    }
+    let again = pc.create_offer(None)?.sdp;
+    let mut listed = 0;
+    for section in media_sections(&again) {
+        let mid = section
+            .iter()
+            .find_map(|l| l.strip_prefix("a=mid:"))
+            .expect("a mid")
+            .to_owned();
+        let mut ports: Vec<u16> = section
+            .iter()
+            .filter_map(|l| l.strip_prefix("a=candidate:"))
+            .map(|c| {
+                c.split(' ')
+                    .nth(5)
+                    .and_then(|p| p.parse().ok())
+                    .expect("a port")
+            })
+            .collect();
+        ports.sort_unstable();
+        if has(&section, "a=bundle-only") {
+            assert!(ports.is_empty(), "a bundled section lists none: {again}");
+            continue;
+        }
+        assert_eq!(
+            Some(&ports),
+            expected.get(&mid),
+            "section {mid} lists its transport's candidates once each: {again}"
+        );
+        listed += 1;
+    }
+    assert_eq!(listed, 3, "{again}");
+    Ok(())
+}

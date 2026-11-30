@@ -13,11 +13,11 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
-| MUST | 5094 | 28 | 12 | 0 | 0 | 0 | 0 | 626 | 5760 |
+| MUST | 5094 | 28 | 12 | 0 | 1 | 0 | 0 | 625 | 5760 |
 | SHOULD | 988 | 10 | 3 | 0 | 0 | 0 | 0 | 312 | 1313 |
 | MAY | 508 | 2 | 1 | 11 | 22 | 68 | 0 | 170 | 782 |
 | PROC | 75 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 81 |
-| all | 6665 | 40 | 16 | 12 | 25 | 69 | 0 | 1109 | 7936 |
+| all | 6665 | 40 | 16 | 12 | 26 | 69 | 0 | 1108 | 7936 |
 
 ## RFC behaviour tested
 
@@ -26,7 +26,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
-| MUST | 5134 | 5134 | 100.0 | 5094 | 99.2 |
+| MUST | 5135 | 5134 | 100.0 | 5094 | 99.2 |
 | SHOULD | 1001 | 1001 | 100.0 | 988 | 98.7 |
 | MAY | 612 | 511 | 83.5 | 508 | 83.0 |
 | PROC | 80 | 75 | 93.8 | 75 | 93.8 |
@@ -35,7 +35,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 
 | File | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `av1-rtp.md` | MUST | 59 | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 71 |
+| `av1-rtp.md` | MUST | 60 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 71 |
 | `av1-rtp.md` | SHOULD | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 15 |
 | `av1-rtp.md` | MAY | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 10 |
 | `draft-holmer-rmcat-transport-wide-cc-extensions.md` | MUST | 36 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 36 |
@@ -326,7 +326,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc9335.md` | MUST | 23 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 23 |
 | `rfc9335.md` | SHOULD | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | `rfc9335.md` | MAY | 1 | 0 | 0 | 1 | 2 | 0 | 0 | 0 | 4 |
-| `rfc9429.md` | MUST | 285 | 12 | 4 | 0 | 0 | 0 | 0 | 10 | 311 |
+| `rfc9429.md` | MUST | 284 | 12 | 4 | 0 | 1 | 0 | 0 | 10 | 311 |
 | `rfc9429.md` | SHOULD | 13 | 0 | 1 | 0 | 0 | 0 | 0 | 5 | 19 |
 | `rfc9429.md` | MAY | 5 | 0 | 0 | 0 | 0 | 2 | 0 | 3 | 10 |
 | `rfc9443.md` | MUST | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 7 |

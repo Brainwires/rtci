@@ -4370,9 +4370,25 @@ impl RTCPeerConnection {
         {
             self.ice_transport_mut().previous_association_addresses = before;
         }
+        let abandoned = self
+            .ice_transport()
+            .agent
+            .get_local_credentials()
+            .ufrag
+            .clone();
         if !self.ice_transport_mut().agent.revert_restart(now) {
             return;
         }
+        // RFC 9429 section 5.7: what the abandoned generation's server-reflexive gathering
+        // started ends with it.
+        let restored = self
+            .ice_transport()
+            .agent
+            .get_local_credentials()
+            .ufrag
+            .clone();
+        let transport = self.pipeline_context.transports.active_id();
+        self.revert_srflx_generation(transport, &abandoned, &restored);
         if let Some(gathering) = gathering {
             self.restore_announced_gathering(gathering);
         }

@@ -570,6 +570,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A rolled-back ICE restart offer no longer announces what its STUN requests find**
+  (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7; audit row RFC9429-5.7-7, still
+  partial). The engine's server-reflexive probes taken for the abandoned generation kept
+  running; a late answer was announced as a candidate of the restored session. The rollback
+  now brings each probe back to what it was for the restored generation and ends the rest
+  with their transactions and connections. TURN allocations made by a rolled-back offer are
+  not yet released (the row says what remains).
+- **AV1 rid restrictions take the AV1 meanings** (AV1 RTP specification section 7.2.2;
+  audit row AV1RTP-7.2.2-1). The engine converted a rid's `max-pps` into a frame rate with
+  one frame's size per RTP timestamp, which lets a layered AV1 stream decode more samples
+  than AV1's MaxDecodeRate allows; for AV1 it is left to the encoder. `max-fps` counts
+  temporal units (RTP timestamps) and `max-br` the bit rate, as before. `RTCRtpRidRestrictions`
+  documents the AV1 meanings and that the engine bounds frame rate and bit rate itself.
+
 - **The XR VoIP Metrics block reports the jitter buffer's discards, and a late packet is no
   longer counted lost** (`conf/truth-3-rtp-sdp-jsep`; RFC 3611 section 4.7.1; audit rows
   RFC3611-4.7.1-1, -4.7.1-2). The discard rate was always 0, though the engine's jitter
@@ -799,6 +813,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conformant receiver.
 
 ### Documentation
+
+- **Audit rows re-judged (truth-3, stage 6)**: WEBRTC-5.1-25 stays `n/a` with its true reason
+  (the webrtc-pc dictionary has no read-only member besides `rid`; the engine's
+  `ssrc` / `rtx` / `fec` are its own API); RFC9429-5.2.2-12 and -5.2.2-19 keep `tested` with
+  tests as wide as the clauses (every candidate of each section's transport; the whole
+  format order of the last answer, new formats after); RFC9429-5.7-7 `tested` -> `partial`
+  (the engine's TURN gathering of a rolled-back offer is not discarded yet).
 
 - **Audit: undecided rows of the RTP / SDP / mDNS area decided** (`conf/truth-3-rtp-sdp-jsep`):
   RFC9429-5.2.2-7 (relay-first default tested), MDNSICE-3.1.2.4-4 (a CI test of the local

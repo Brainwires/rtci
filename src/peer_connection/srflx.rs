@@ -150,6 +150,10 @@ struct Probe {
     kept: Option<(StreamId, SocketAddr)>,
     /// The last error response a server address gave (code, reason), for `icecandidateerror`.
     error: Option<(u16, String)>,
+    /// What the probe was for the generation before the one it was last taken for: its
+    /// ufrag, whether it was done, and the address it had found. A rollback of the local ICE
+    /// restart brings it back (`revert_srflx_generation`).
+    before_restart: Option<(String, bool, Option<SocketAddr>)>,
 }
 
 impl Probe {
@@ -282,6 +286,8 @@ impl EngineSrflx {
                         found.push((mapped, p.url_string()));
                     }
                 } else {
+                    p.before_restart =
+                        Some((p.ufrag.clone(), p.state == ProbeState::Done, p.mapped));
                     p.ufrag = ufrag.to_owned();
                     // One still on its way answers for the new generation; one that is done
                     // starts over, from the name (RFC 8445 section 9: the new generation's
@@ -311,6 +317,7 @@ impl EngineSrflx {
                 ufrag: ufrag.to_owned(),
                 kept: None,
                 error: None,
+                before_restart: None,
             });
         }
         found
@@ -921,6 +928,49 @@ impl RTCPeerConnection {
             Base::Tcp(tcp_type) => self.announce_tcp_srflx(transport, base, tcp_type, mapped, &url),
         }
         self.drive_srflx(now);
+    }
+
+    /// RFC 9429 section 5.7: "Any resources or candidates that were allocated by the abandoned
+    /// local description are discarded". A local offer's ICE restart was rolled back: the
+    /// probes of `transport` taken for its generation `abandoned` go back to what they were
+    /// for `restored`. One that was on its way for `restored` goes on for it; one that had
+    /// found its address is done again with that address; one made for the abandoned
+    /// generation ends. The transactions and connections the abandoned generation started
+    /// end with them, so that a late answer is not announced for the restored session.
+    pub(crate) fn revert_srflx_generation(
+        &mut self,
+        transport: TransportId,
+        abandoned: &str,
+        restored: &str,
+    ) {
+        let mut ended = vec![];
+        for p in self
+            .streams
+            .srflx
+            .probes
+            .iter_mut()
+            .filter(|p| p.transport == transport && p.ufrag == abandoned)
+        {
+            match p.before_restart.take() {
+                Some((ufrag, false, _)) if ufrag == restored => {
+                    p.ufrag = ufrag;
+                    continue;
+                }
+                Some((ufrag, true, mapped)) if ufrag == restored => {
+                    p.ufrag = ufrag;
+                    p.mapped = mapped;
+                }
+                _ => p.mapped = None,
+            }
+            p.state = ProbeState::Done;
+            p.race = None;
+            p.query = None;
+            p.discovery = None;
+            ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
+        }
+        for id in ended {
+            self.streams.table.close(id);
+        }
     }
 
     /// A passive or simultaneous-open server-reflexive candidate, and (RFC 6544 section 5.2)
