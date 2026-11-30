@@ -117,7 +117,7 @@ fn bounds(range: &ImageAttrRange<u32>) -> (u32, u32) {
 /// Whether a set's `sar=` admits square pixels (section 3.6.2: one that asks for non-square
 /// pixels "cannot be satisfied and the attribute MUST NOT be used").
 fn square_pixels(set: &ImageAttrSet) -> bool {
-    let one = |v: &f64| (*v - 1.0).abs() < 1e-9;
+    let one = |v: &f64| (*v - 1.0).abs() < 1e-9 || *v > 0.0;
     match &set.sar {
         None => true,
         Some(ImageAttrRange::Value(v)) => one(v),
