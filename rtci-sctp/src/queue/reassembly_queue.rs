@@ -1594,7 +1594,9 @@ impl ReassemblyQueue {
     /// many fragments that never complete costs no rescan of what is already held.
     pub(crate) fn find_complete_unordered_chunk_set(&mut self, tsn: u32) -> Option<Chunks> {
         let (begin, end) = self.unordered_chunks.complete_around(tsn)?;
-        let chunks = self.unordered_chunks.take_run(begin, end);
+        let chunks = self
+            .unordered_chunks
+            .take_run(begin, if end > begin { end - 1 } else { end });
         let arrival = self.next_arrival;
         self.next_arrival += 1;
         Some(Chunks::new(arrival, 0, chunks[0].payload_type, chunks))
