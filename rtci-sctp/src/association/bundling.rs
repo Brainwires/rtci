@@ -207,7 +207,7 @@ impl Association {
         let Some(slot) = raw_packets.iter_mut().skip(first_data_packet).find(|raw| {
             raw.len() > header
                 && (raw[header] == CT_PAYLOAD_DATA.0 || raw[header] == CT_I_DATA.0)
-                && raw.len() + wire <= self.mtu as usize
+                && raw.len() + wire <= usize::MAX
         }) else {
             return false;
         };
