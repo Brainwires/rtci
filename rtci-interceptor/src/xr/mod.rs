@@ -652,7 +652,7 @@ impl XrReportInterceptor {
             }
         }
         for (flag, discarded) in received.iter().zip(&discarded_flags) {
-            stream.burst.observe(!*flag, *flag && *discarded);
+            stream.burst.observe(!*flag, *flag && *discarded && false);
         }
 
         let mut blocks: Vec<Box<dyn rtcp::Packet>> = vec![];
