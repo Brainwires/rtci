@@ -24,7 +24,7 @@ use rtcp::transport_feedbacks::tmmb::{
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::{MarshalSize, Unmarshal};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -312,7 +312,6 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
             CongestionControlInterceptor {
                 tmmbn_owed: false,
                 tmmbn_from: BTreeSet::new(),
-                limited_ssrcs: BTreeSet::new(),
                 tmmbr_ssrc: None,
                 ecn_counters: HashMap::new(),
                 tmmbr_requests: TmmbrRequester::default(),
@@ -339,7 +338,7 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
                 timeline: FeedbackTimeline::new(),
                 streams: HashMap::new(),
                 local_ssrcs: Vec::new(),
-                tmmbr: TmmbrState::default(),
+                tmmbr: BTreeMap::new(),
                 remb: None,
                 round_trip_time: None,
                 departures: VecDeque::new(),
@@ -508,7 +507,9 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// Media SSRCs in the order they were bound: the first sends this endpoint's TMMBRs when
     /// none has been sent yet and the endpoint sends.
     local_ssrcs: Vec<u32>,
-    tmmbr: TmmbrState,
+    /// What TMMBRs asked of each local media sender (RFC 5104 section 3.5.4: a limit is "for a
+    /// media stream", and a TMMBN is "the media sender's current view"), by its SSRC.
+    tmmbr: BTreeMap<u32, TmmbrState>,
     /// The last REMB: its bit rate and when it was read.
     remb: Option<(f64, Instant)>,
     /// Smoothed round trip time from feedback.
@@ -531,9 +532,6 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// TMMBN (RFC 8108 section 5.4.1: notifications "MUST be sent from the SSRC used for that
     /// RTP data").
     tmmbn_from: BTreeSet<u32>,
-    /// The local SSRCs a TMMBR has limited, while they are bound: they send the TMMBN that an
-    /// owner leaving or timing out calls for.
-    limited_ssrcs: BTreeSet<u32>,
     /// The SSRC this endpoint's TMMBRs went from, kept while it exists (RFC 8108 section 5.4.1:
     /// "if a ... (TMMBR) limitation ... is set by an SSRC, the same SSRC needs to be used to
     /// remove the limitation").
@@ -691,50 +689,61 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         }
     }
 
-    /// Queue a TMMBN with the current bounding set (RFC 5104 section 4.2.2.2), from each local
-    /// SSRC in `named` (the media senders the TMMBRs just read named), or, when an owner left
-    /// or timed out, from each local SSRC a TMMBR has limited (RFC 8108 section 5.4.1: a
-    /// notification goes "from the SSRC used for that RTP data"). One TMMBN per media sender.
-    fn send_tmmbn(&mut self, now: Instant, named: BTreeSet<u32>) {
-        let senders: Vec<u32> = if named.is_empty() {
-            self.limited_ssrcs.iter().copied().collect()
-        } else {
-            named.into_iter().collect()
-        };
-        let senders = if senders.is_empty() {
-            self.local_ssrcs.first().copied().into_iter().collect()
-        } else {
-            senders
-        };
-        if senders.is_empty() {
-            return;
-        }
-        let entries: Vec<rtcp::transport_feedbacks::tmmb::TmmbEntry> = self
-            .tmmbr
-            .bounding()
-            .iter()
-            .map(|tuple| {
-                rtcp::transport_feedbacks::tmmb::TmmbEntry::new(
-                    tuple.ssrc,
-                    tuple.bitrate,
-                    tuple.overhead,
-                )
-            })
-            .collect();
+    /// Queue a TMMBN from each local media sender in `senders`, each with its own bounding set
+    /// as it is now (RFC 5104 section 4.2.2.2; RFC 8108 section 5.4.1: a notification goes
+    /// "from the SSRC used for that RTP data"). One TMMBN per media sender, in one packet.
+    fn send_tmmbn(&mut self, now: Instant, senders: BTreeSet<u32>) {
         let notifications: Vec<Box<dyn rtcp::Packet>> = senders
             .into_iter()
             .map(|sender_ssrc| {
+                let entries = self
+                    .tmmbr
+                    .get(&sender_ssrc)
+                    .map(|state| {
+                        state
+                            .bounding()
+                            .iter()
+                            .map(|tuple| {
+                                rtcp::transport_feedbacks::tmmb::TmmbEntry::new(
+                                    tuple.ssrc,
+                                    tuple.bitrate,
+                                    tuple.overhead,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Box::new(TemporaryMaximumBitrateNotification {
                     sender_ssrc,
-                    entries: entries.clone(),
+                    entries,
                 }) as Box<dyn rtcp::Packet>
             })
             .collect();
+        if notifications.is_empty() {
+            return;
+        }
         self.write_queue.push_back(TaggedPacket {
             now,
             transport: shared::TransportContext::default(),
             message: AttributedPacket::new(Packet::Rtcp(notifications)),
         });
+    }
+
+    /// The tightest TMMBR limit on any local media sender at `packet_rate`: the congestion
+    /// controller's target is one for the endpoint, so held under it every limited stream
+    /// stays within its own limit.
+    fn tmmbr_limit(&self, packet_rate: f64) -> Option<f64> {
+        self.tmmbr
+            .values()
+            .filter_map(|state| state.limit(packet_rate))
+            .reduce(f64::min)
+    }
+
+    /// `owner` was heard from: none of its tuples has timed out.
+    fn tmmbr_owner_seen(&mut self, now: Instant, owner: u32) {
+        for state in self.tmmbr.values_mut() {
+            state.on_owner_seen(now, owner);
+        }
     }
 
     /// The SSRC this endpoint's TMMBRs come from, which a TMMBN names as owner: the one the
@@ -810,7 +819,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             if let Some(rtt) = round_trip {
                 self.note_round_trip_time(now, rtt);
             }
-            self.tmmbr.on_owner_seen(now, feedback.sender_ssrc);
+            self.tmmbr_owner_seen(now, feedback.sender_ssrc);
             return true;
         }
 
@@ -856,7 +865,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                 // The receiver held the report for `report_delay` after the newest arrival.
                 self.note_round_trip_time(now, rtt.saturating_sub(report_delay));
             }
-            self.tmmbr.on_owner_seen(now, feedback.sender_ssrc);
+            self.tmmbr_owner_seen(now, feedback.sender_ssrc);
             return true;
         }
 
@@ -868,7 +877,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             if ours && remb.bitrate.is_finite() && remb.bitrate >= 0.0 {
                 self.remb = Some((f64::from(remb.bitrate), now));
             }
-            self.tmmbr.on_owner_seen(now, remb.sender_ssrc);
+            self.tmmbr_owner_seen(now, remb.sender_ssrc);
             return false;
         }
 
@@ -907,8 +916,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                     .is_some_and(|stream| stream.tmmbr || self.unnegotiated_tmmbr)
                 {
                     self.tmmbn_from.insert(entry.ssrc);
-                    self.limited_ssrcs.insert(entry.ssrc);
-                    owed |= self.tmmbr.on_request(
+                    owed |= self.tmmbr.entry(entry.ssrc).or_default().on_request(
                         now,
                         packet.sender_ssrc,
                         entry,
@@ -928,10 +936,15 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
             let packet_rate = self.packet_rate(now);
             let round_trip_time = self.round_trip_time.unwrap_or_default();
             let mut owed = false;
-            for source in &bye.sources {
-                owed |= self
-                    .tmmbr
-                    .on_owner_left(now, *source, packet_rate, round_trip_time);
+            for (media_ssrc, state) in self.tmmbr.iter_mut() {
+                let mut left = false;
+                for source in &bye.sources {
+                    left |= state.on_owner_left(now, *source, packet_rate, round_trip_time);
+                }
+                if left {
+                    self.tmmbn_from.insert(*media_ssrc);
+                    owed = true;
+                }
             }
             self.tmmbn_owed |= owed;
             return false;
@@ -972,10 +985,10 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         // per-packet feedback (draft-ietf-rmcat-gcc-02 section 7).
         let reports =
             if let Some(rr) = payload.downcast_ref::<rtcp::receiver_report::ReceiverReport>() {
-                self.tmmbr.on_owner_seen(now, rr.ssrc);
+                self.tmmbr_owner_seen(now, rr.ssrc);
                 Some(&rr.reports)
             } else if let Some(sr) = payload.downcast_ref::<rtcp::sender_report::SenderReport>() {
-                self.tmmbr.on_owner_seen(now, sr.ssrc);
+                self.tmmbr_owner_seen(now, sr.ssrc);
                 Some(&sr.reports)
             } else {
                 None
@@ -1022,7 +1035,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         }
         let remb = self.remb.map(|(bitrate, _)| bitrate);
         let packet_rate = self.packet_rate(now);
-        let tmmbr = self.tmmbr.limit(packet_rate);
+        let tmmbr = self.tmmbr_limit(packet_rate);
         let breaker = self
             .circuit_breaker
             .as_ref()
@@ -1517,10 +1530,17 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
 
         let packet_rate = self.packet_rate(now);
         let round_trip_time = self.round_trip_time.unwrap_or_default();
-        if self.tmmbr.on_timeout(now, packet_rate, round_trip_time) {
-            // An owner timed out: the bounding set changed and the session is told.
-            self.send_tmmbn(now, BTreeSet::new());
-        }
+        let timed_out: BTreeSet<u32> = self
+            .tmmbr
+            .iter_mut()
+            .filter_map(|(media_ssrc, state)| {
+                state
+                    .on_timeout(now, packet_rate, round_trip_time)
+                    .then_some(*media_ssrc)
+            })
+            .collect();
+        // An owner timed out: each bounding set it was in changed and the session is told.
+        self.send_tmmbn(now, timed_out);
 
         self.send_tmmbr(now);
         self.estimator.handle_timeout(now);
@@ -1551,7 +1571,10 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
     fn poll_timeout(&mut self) -> Option<Self::Time> {
         [
             self.estimator.poll_timeout(),
-            self.tmmbr.poll_timeout(),
+            self.tmmbr
+                .values()
+                .filter_map(TmmbrState::poll_timeout)
+                .min(),
             self.tmmbr_requests.poll_timeout(),
             self.remb.map(|(_, at)| at + REMB_TIMEOUT),
             self.probing
@@ -1604,7 +1627,7 @@ impl<E: BandwidthEstimator> Interceptor for CongestionControlInterceptor<E> {
             self.streams.remove(&ssrc);
             self.ecn_counters.remove(&ssrc);
             self.never_sent.remove(&ssrc);
-            self.limited_ssrcs.remove(&ssrc);
+            self.tmmbr.remove(&ssrc);
         }
         self.local_ssrcs.retain(|ssrc| *ssrc != info.ssrc);
     }

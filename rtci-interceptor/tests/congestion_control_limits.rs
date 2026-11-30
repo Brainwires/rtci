@@ -583,6 +583,40 @@ fn a_tmmbn_comes_from_the_ssrc_the_tmmbr_named() {
     assert_eq!(vec![(LOCAL, vec![]), (SECOND, vec![])], emptied);
 }
 
+/// RFC 5104 sections 3.5.4 and 4.2.2.2: a TMMBR limit is "for a media stream", the FCI entry
+/// naming "the media sender that the tuple applies to", and a TMMBN gives "this media sender's
+/// state". One owner limiting two local streams has a tuple in each stream's bounding set: its
+/// request for the second stream does not replace its limit on the first, each stream's
+/// TMMBN carries that stream's tuple only, and the endpoint stays within the tighter limit.
+#[test]
+fn each_local_media_sender_has_its_own_bounding_set() {
+    const SECOND: u32 = LOCAL + 1;
+    let told = Told::default();
+    let mut harness = Harness::new(told.clone());
+    harness.chain.bind_local_stream(&StreamInfo {
+        ssrc: SECOND,
+        ..stream()
+    });
+
+    // 100 000 bit/s on the first stream, then 500 000 (125 000 * 2^2) on the second.
+    harness.receive(ms(100), tmmbr(REMOTE, LOCAL, 0, 100_000, 40));
+    harness.receive(ms(200), tmmbr(REMOTE, SECOND, 2, 125_000, 40));
+    assert_eq!(
+        vec![
+            (LOCAL, vec![(REMOTE, 100_000, 40)]),
+            (SECOND, vec![(REMOTE, 500_000, 40)]),
+        ],
+        harness.tmmbns(),
+        "each media sender's own set"
+    );
+    harness.tick(ms(5_000));
+    assert_eq!(
+        Some(100_000.0),
+        told.max(),
+        "the first stream's limit holds after the owner's request for the second"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Signalling inputs, round trip time, receiver reports
 // ---------------------------------------------------------------------------------------------
