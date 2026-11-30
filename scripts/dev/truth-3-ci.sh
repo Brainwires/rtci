@@ -32,7 +32,7 @@ mut-b)
     run 'cargo test -p rtci --test ice_address_policy a_policy_refusing_every_address_contacts_nothing' ab92d470c3c99cc5b034a1f58f53df4f96b6e320
     run 'cargo test -p rtci --lib a_certificate_of_another_origin_is_refused' e4a6b555f5c276be5f825b02595a7e2059fe7266
     run 'cargo test -p rtci --lib simulcast_streams_are_kept_usable_in_the_order_of_the_simulcast_line' fdf42affb985ab1f5b2840df83940b5ae4df496e
-    run 'cargo test -p rtci-interceptor --lib a_new_target_is_reached_gradually' 638f8f1f8f6d3a7b4050f92f4d91553ca738560c
+    run 'cargo test -p rtci-interceptor --lib a_new_target_is_reached_gradually' c08e0e56a0ff59a451e0a89aa96d09c16392ebd5
     run 'cargo test -p rtci --test mdns_network_changed' eef95113f78d5a6ae49db4217ae56eee8b8a1223
     ;;
 tests)

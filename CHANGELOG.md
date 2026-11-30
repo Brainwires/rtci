@@ -71,7 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`jitterBufferTarget`: synchronized receivers take the larger target, and a change is
   reached gradually** (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc 5.3: the receivers of one remote
   stream are held for the largest target among them, and the adaptive jitter buffer moves to a
-  new application target by at most 100 ms per second of stream instead of at once. Row
+  new application target by at most 80 ms per second of stream (libwebrtc's audio/video
+  synchronization step, `video/stream_synchronization.cc`) instead of at once. Row
   WEBRTC-5.3-10.
 
 - **Simulcast encodings too short of rate to be usable are given none** (`conf/truth-3-rtp-sdp-jsep`).
