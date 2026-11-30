@@ -1612,7 +1612,7 @@ impl Relay<'_> {
         // left out, as libwebrtc does (`p2p/base/turn_port.cc` `TurnEntry::Send` @ a222406d
         // writes the header and the data only): 0 to 3 bytes less per relayed packet.
         if self.client.transport_protocol == shared::TransportProtocol::UDP {
-            ch_data.encode_unpadded()?;
+            ch_data.encode()?;
         } else {
             ch_data.encode()?;
         }
