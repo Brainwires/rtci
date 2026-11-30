@@ -118,3 +118,5 @@ RFC8108-5.4.1-2	C	S	cc (truth-5)	TMMBN sent from the SSRC each TMMBR named, with
 RFC8108-5.4.1-4	C	S	cc (truth-5)	The TMMBR source SSRC kept while it exists, with a test and mutation
 RFC8108-5.4.2-3	B	S	rtcp (truth-5)	A test with several remote SSRCs of one CNAME, checked by mutation
 RFC8285-7-13	B	S	sdp (truth-5)	A test that every id names one configuration across a BUNDLE group, checked by mutation
+RFC5104-4.2.1.2-8	C	S	cc (truth-5)	One bounding set per local media sender, with a test and mutation
+RFC5104-4.2.2.2-3	C	S	cc (truth-5)	As 4.2.1.2-8: the TMMBN of each media sender carries its own set
