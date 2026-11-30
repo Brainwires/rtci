@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # conf/truth-1-ice-turn: the mutation bundles, one group per CI run (agent-test.yml).
 #
-#   scripts/dev/truth-1-ci.sh <g1..g8|g3r|g5r|g6r|glite>
+#   scripts/dev/truth-1-ci.sh <g1..g8|g3r|g5r|g6r|g3s|g5s|glite>
 #
 # Each group runs its tests at the commits the group's mutations were made on (expected: pass)
 # and at each mutation commit (expected: fail), through scripts/dev/run-at-commits.sh, then
@@ -77,6 +77,18 @@ glite) # diagnosis, not a mutation run: which commit since train/38 first fails 
 g8) # RFC8489-9.1.3-9: the ICE agent's error responses to failed checks
     cmd="cargo test -p rtci-ice test_unauthenticated_requests_are_answered_400_or_401"
     commits="4155bb1970b16bc6763ee4661617c2c28e4166f1 2728034712adadb0172c0193479fa74733c36e16" ;;
+g3s) # g3 re-cut on 630715c9 (the race test's Ta hold and the TCP relay harness fixed)
+    cmd="{ cargo test -p rtci $(t turn_udp turn_dtls srv_discovery turn_streams_race); a=\$?; cargo test -p rtci-stun test_message_cookie; b=\$?; [ \$a -eq 0 ] && [ \$b -eq 0 ]; }"
+    commits="630715c9f6bd15f2d3d780a2e863221525eac840
+264da6b30687ec3d7b1a9114c2a72b697f39722f 62da87d6c0e5c0a92e252699b90151cc50bf573b
+1f1aa80f949e53962a045938db572a925efa5835 e6a2b6dd44f5df8a693f50360698b865c2111d0f
+f3439c9a384e2c49a0a89e3f90e449182ecd2c71 eb04f3915eea24baf8aebee51b62861efd117f7d" ;;
+g5s) # g5 re-cut on 630715c9, the two-lite-agent tests back in; the lite TCP priority mutation
+    cmd="{ cargo test -p rtci $(t jsep_default_candidate ice_tcp_streams_rtc2rtc dtls_answer_setup_role turn_tcp_relay); a=\$?; cargo test -p rtci-ice test_dual_stack_lite_agent; b=\$?; [ \$a -eq 0 ] && [ \$b -eq 0 ]; }"
+    commits="630715c9f6bd15f2d3d780a2e863221525eac840
+f2002a04d51d986a966216e1039eaa36a7c8d19d 5235bd3421280d684bb3b2ab984c327a64fcf983
+01737170170252fdd38e3807d86a63ceed14f02b 6d6be5b4b632c4a9cddf58e91660684a139983e7
+6a2171bdaa6bc4880887c5595da223dc5eff01f3" ;;
 *)
     sed -n '2,8p' "$0" >&2
     exit 2 ;;
