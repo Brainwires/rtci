@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **A TURN user name that identifies the user can be kept out of the clear**
+  (`conf/truth-1-ice-turn`, RFC 8656 section 21.1.6). New
+  `SettingEngineBuilder::with_turn_username_identifies_user(true)`: the engine then sends the
+  name to a `turn:` server over UDP or TCP only as USERHASH, and a server that does not offer
+  USERHASH gets no request with the credential. Underneath, new
+  `rtci_turn::client::ClientConfig::username_anonymity_required` and
+  `rtci_stun::long_term::LongTermCredentials::with_username_anonymity_required`. Off by default
+  (the application knows whether its names identify anyone).
+
 - **An alternate TURN server's certificate is checked against the ALTERNATE-DOMAIN**
   (`conf/truth-1-ice-turn`, RFC 8489 section 10). When an authenticated 300 (Try Alternate)
   redirected a `turns:` link, the engine verified the alternate server's TLS or DTLS

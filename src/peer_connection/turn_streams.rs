@@ -1197,6 +1197,9 @@ impl RTCPeerConnection {
                 .setting_engine
                 .turn_allocation_refresh_interval_cap,
             software: self.setting_engine.turn_software(),
+            // RFC 8656 section 21.1.6: over TCP, not over TLS.
+            username_anonymity_required: self.setting_engine.turn_username_identifies_user
+                && !link.tls(),
             ..Default::default()
         };
         let tcp = link.relay_tcp;
@@ -2528,6 +2531,7 @@ impl RTCPeerConnection {
                 .setting_engine
                 .turn_allocation_refresh_interval_cap,
             software: self.setting_engine.turn_software(),
+            // Over DTLS: RFC 8656 section 21.1.6 is met by the association.
             ..Default::default()
         };
         let resends = self.setting_engine.stun_server_error_resends;
@@ -2795,6 +2799,7 @@ impl RTCPeerConnection {
                 .setting_engine
                 .turn_allocation_refresh_interval_cap,
             software: self.setting_engine.turn_software(),
+            username_anonymity_required: self.setting_engine.turn_username_identifies_user,
             ..Default::default()
         };
         // The 5-tuple's previous allocation is still being deleted: the Allocate waits for

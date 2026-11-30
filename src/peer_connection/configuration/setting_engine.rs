@@ -435,6 +435,7 @@ pub struct SettingEngine {
     pub(crate) timeout: Timeout,
     pub(crate) data_channel: DataChannel,
     pub(crate) turn_allocation_refresh_interval_cap: Option<Duration>,
+    pub(crate) turn_username_identifies_user: bool,
     pub(crate) turn_reallocation_delay: Duration,
     /// See [`SettingEngineBuilder::with_stun_server_error_resends`].
     pub(crate) stun_server_error_resends: u32,
@@ -741,6 +742,7 @@ impl SettingEngine {
             timeout: Default::default(),
             data_channel: Default::default(),
             turn_allocation_refresh_interval_cap: Default::default(),
+            turn_username_identifies_user: false,
             turn_reallocation_delay: Duration::ZERO,
             stun_server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
             turn_unauthenticated_allocations: false,
@@ -1130,6 +1132,19 @@ impl SettingEngineBuilder {
     /// one second are rounded up by the TURN client.
     pub fn with_turn_allocation_refresh_interval_cap(mut self, cap: Duration) -> Self {
         self.0.turn_allocation_refresh_interval_cap = Some(cap);
+        self
+    }
+
+    /// Says that the user names of the configuration's TURN servers reveal who the user is
+    /// (RFC 8656 section 21.1.6: "If the username reveals the identity of the user, the client
+    /// MUST use the USERHASH attribute instead of the USERNAME attribute or use (D)TLS"). The
+    /// engine then sends such a name to a `turn:` server over UDP or TCP only as USERHASH; a
+    /// server whose challenge does not offer USERHASH gets no request with the credential,
+    /// and its link fails with a gathering error. `turns:` (TLS, DTLS) is unaffected. Off by
+    /// default: whether a name identifies the user is the application's to know (WebRTC
+    /// deployments usually hand out short-lived names, RFC 8489 section 9.2's REST form).
+    pub fn with_turn_username_identifies_user(mut self, identifies: bool) -> Self {
+        self.0.turn_username_identifies_user = identifies;
         self
     }
 

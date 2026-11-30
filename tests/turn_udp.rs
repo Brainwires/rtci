@@ -758,6 +758,38 @@ fn the_permission_for_a_peer_is_refreshed_while_ice_runs() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8656 section 21.1.6: "If the username reveals the identity of the user, the client
+/// MUST use the USERHASH attribute instead of the USERNAME attribute or use (D)TLS". With
+/// `with_turn_username_identifies_user(true)`, a `turn:` server over UDP whose challenge
+/// offers no USERHASH (its nonce has no RFC 8489 cookie) is sent nothing with the user name:
+/// the unauthenticated Allocate only, and no relayed candidate.
+#[test]
+fn a_user_name_that_identifies_the_user_is_not_sent_in_the_clear() -> Result<()> {
+    use rtci::stun::attributes::ATTR_USERNAME;
+    let mut h = Harness::with(
+        &format!("turn:{SERVER}"),
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .with_turn_username_identifies_user(true)
+            .build(),
+        vec![a(SERVER)],
+    )?;
+    h.add_host(HOST)?;
+    h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    h.run(h.now + Duration::from_secs(5))?;
+    assert!(
+        h.server
+            .requests
+            .iter()
+            .all(|(_, m)| !m.contains(ATTR_USERNAME)),
+        "the user name went in the clear"
+    );
+    assert_eq!(h.server.requests_of(METHOD_ALLOCATE).len(), 1);
+    assert!(h.relayed().is_empty());
+    assert!(h.gathering_complete(), "the link failed; gathering ended");
+    Ok(())
+}
+
 /// RFC 8656 section 7.3 (and 8): the engine refreshes its allocation before the lifetime the
 /// server granted runs out, with the long-term credential.
 #[test]

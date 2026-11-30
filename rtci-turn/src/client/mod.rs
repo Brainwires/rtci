@@ -380,6 +380,11 @@ pub struct ClientConfig {
     /// A shorter cap can also keep the client-to-server NAT mapping active when an allocation
     /// waits without carrying application traffic. Values below one second are rounded up.
     pub allocation_refresh_interval_cap: Option<Duration>,
+    /// The user name reveals the user and this connection to the server is not (D)TLS: it is
+    /// sent only as USERHASH, and a server that does not offer USERHASH gets no request with
+    /// the credential (RFC 8656 §21.1.6: "If the username reveals the identity of the user,
+    /// the client MUST use the USERHASH attribute ... or use (D)TLS").
+    pub username_anonymity_required: bool,
 }
 
 impl Default for ClientConfig {
@@ -398,6 +403,7 @@ impl Default for ClientConfig {
             retransmission: RetransmissionConfig::default(),
             password_algorithms: vec![],
             allocation_refresh_interval_cap: None,
+            username_anonymity_required: false,
         }
     }
 }
@@ -494,6 +500,7 @@ impl Client {
                 username: config.username,
                 password: config.password,
                 password_algorithms: config.password_algorithms,
+                username_anonymity_required: config.username_anonymity_required,
             }),
             software: Software::new(ATTR_SOFTWARE, config.software),
             software_in_indications: config.software_in_indications,
@@ -1479,6 +1486,7 @@ impl Client {
             username,
             password,
             password_algorithms: self.login.password_algorithms.clone(),
+            username_anonymity_required: self.login.username_anonymity_required,
         });
         if !same_username {
             self.login = login;

@@ -298,13 +298,14 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `SettingEngineBuilder::with_audio_redundancy_depth` | one earlier packet per RED packet in every profile, as libwebrtc sends Opus RED: modules/audio_coding/codecs/red/audio_encoder_copy_red.cc @ a222406d (lines 46-61: kRedNumberOfRedundantEncodings 1, unless the WebRTC-Audio-Red-For-Opus field trial names 0 to 9) |
 | `SettingEngineBuilder::with_own_payload_types_in_answers` | off: an answer uses the offer's payload type numbers (RFC 3264 6.1 SHOULD). libwebrtc the same: pc/codec_vendor.cc::NegotiateCodecs @ a222406d (lines 801-...) "Use their ID, if available" (lines 846-848: negotiated.id = theirs->id), apt values remapped after (lines 853-) |
 
-## Application input: no default to choose (37)
+## Application input: no default to choose (38)
 
 | Setting | Note |
 |---|---|
 | `SettingEngineBuilder::with_ice_pacing_group` | a budget shared between the application's peer connections |
 | `SettingEngineBuilder::with_crypto_provider` | the cryptographic provider |
 | `SettingEngineBuilder::with_turn_allocation_refresh_interval_cap` | a NAT keep-alive need of the deployment |
+| `SettingEngineBuilder::with_turn_username_identifies_user` | whether the deployment's TURN user names reveal the user (RFC 8656 21.1.6) |
 | `SettingEngineBuilder::with_turn_reallocation_delay` | a TURN server that keeps a deleted allocation's 5-tuple after answering (coturn: about a second); zero, RFC 8656 section 8.2, in every profile |
 | `SettingEngineBuilder::with_host_acceptance_min_wait` | nomination wait for host pairs |
 | `SettingEngineBuilder::with_srflx_acceptance_min_wait` | nomination wait for server-reflexive pairs |

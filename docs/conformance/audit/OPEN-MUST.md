@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 624; rows that
   apply: 5136.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5132 of 5136 (99.9 %).
-- Tested as the default (`tested`): 5092 of 5136 (99.1 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 4: 0 untested, 4 partial, 0 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5133 of 5136 (99.9 %).
+- Tested as the default (`tested`): 5093 of 5136 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 3: 0 untested, 3 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 0 | 0 |
-| C | partly implemented | 3 | 0 |
+| C | partly implemented | 2 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 13 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 44 | 26 |
+| all | | 43 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 3 rows, 1 of size S, 2 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 2 rows, 1 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 1 row.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| ice (truth-1) | 0 | 3 | 0 | 1 | 0 | 4 | 2 | 2 | 0 |
+| ice (truth-1) | 0 | 2 | 0 | 1 | 0 | 3 | 2 | 1 | 0 |
 
 ## Rows
 
@@ -73,7 +73,6 @@ Sorted by class, then owner, size and ID.
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
 | RFC8656-3.7-1 | `rfc8656.md` | Application not using DF assumes a path MTU of 1280 | partial | C | Compute the largest TURN-carried datagram against 1280 and test it | S | ice (truth-1) |
-| RFC8656-21.1.6-1 | `rfc8656.md` | If the username reveals the user, use USERHASH or (D)TLS to the server | partial | C | Over UDP / TCP to a server without USERHASH: tell the application, or refuse unless it allows a clear user name | M | ice (truth-1) |
 | RFC8828-5.2-1 | `rfc8828.md` | Mode 1: use all network interfaces to reach STUN servers, TURN ... | partial | C | TURN over UDP from every UDP base, not only the first of the server's family | M | ice (truth-1) |
 | RFC8489-6.2.3-1 | `rfc8489.md` | TLS_DHE_RSA / TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 implemented for ... | partial | E | rustls implements no DHE suite; the ECDHE_RSA suite is offered. To be decided: n/a for the DHE half (BCP 195 / RFC 9325 deprecates DHE) with a test for the ECDHE suite | S | ice (truth-1) |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
@@ -91,7 +90,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-84 rows: 20 of class B, 29 of class C, 12 of class D, 7 of class E, 16 of class F. The note of each row says how it was closed.
+85 rows: 20 of class B, 30 of class C, 12 of class D, 7 of class E, 16 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -134,6 +133,7 @@ Sorted by class, then owner, size and ID.
 | RFC8445-5.1.2.2-3 | `rfc8445.md` | Candidates from several TURN servers have unique local preferences | C | tested |
 | RFC8489-10-3 | `rfc8489.md` | Certificate checked against ALTERNATE-DOMAIN (or the original domain) ... | C | tested |
 | RFC8489-9.2.5-10 | `rfc8489.md` | No retry without changing username, realm or password | C | tested |
+| RFC8656-21.1.6-1 | `rfc8656.md` | If the username reveals the user, use USERHASH or (D)TLS to the server | C | tested |
 | RFC8656-7.3-2 | `rfc8656.md` | If not, delete the allocation | C | tested |
 | RFC8656-7.3-3 | `rfc8656.md` | And do not allocate on that server again until the mismatch is fixed | C | tested |
 | RFC8656-7.3-5 | `rfc8656.md` | ADDRESS-ERROR-CODE 440: do not retry that address type | C | tested |
