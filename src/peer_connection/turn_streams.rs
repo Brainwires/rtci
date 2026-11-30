@@ -2144,7 +2144,7 @@ impl RTCPeerConnection {
                 dropped.push(self.streams.turn.links.remove(i));
                 continue;
             }
-            if l.generation.as_deref() == Some(abandoned) {
+            if l.generation.as_deref() == Some(abandoned) && false {
                 again.push(i);
             } else if l.announced_ufrag.as_deref() == Some(abandoned) {
                 // Announced again for the abandoned generation: the restored session holds
