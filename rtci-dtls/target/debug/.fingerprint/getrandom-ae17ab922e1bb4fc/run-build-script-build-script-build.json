@@ -1,1 +1,0 @@
-{"rustc":13976775244188850736,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[17989731678791879549,"build_script_build",false,7031636595341266834]],"local":[{"RerunIfChanged":{"output":"debug/build/getrandom-ae17ab922e1bb4fc/output","paths":["build.rs"]}}],"rustflags":["--cfg","aes_armv8","--cfg","polyval_armv8"],"config":0,"compile_kind":0}
