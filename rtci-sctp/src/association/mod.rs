@@ -4343,6 +4343,10 @@ impl Association {
         // (`orphan_index`), not every stream with data (perf-1).
         let cum = self.index_tsn_keys.key32(cumulative_tsn);
         self.index_tsn_keys.note(cum);
+        for id in self.streams_with_data.iter().copied().collect::<Vec<_>>() {
+            self.discard_orphans_of(id, cumulative_tsn);
+            self.note_stream_index(id);
+        }
         let mut seen = FxHashSet::default();
         while let Some(&(key, id)) = self.orphan_index.first() {
             if key > cum + 1 {
