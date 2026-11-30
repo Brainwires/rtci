@@ -121,7 +121,7 @@ impl RTCPeerConnection {
 
     /// Whether the engine pre-gathers now: the pool is open (no local description yet).
     pub(crate) fn pre_gathering(&self) -> bool {
-        self.candidate_pool.state == PoolState::Open && self.pools(self.candidate_pool.transport)
+        self.candidate_pool.state == PoolState::Open
     }
 
     /// Holds `event` when the active transport's candidates are pooled; returns it otherwise.
