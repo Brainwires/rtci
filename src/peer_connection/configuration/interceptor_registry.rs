@@ -1087,7 +1087,12 @@ pub fn register_default_interceptors_with_options(
         registry
     };
     let registry = if options.video_flexfec {
-        video_flexfec(registry, media_engine, options.fec_latency_budget)?
+        video_flexfec(
+            registry,
+            media_engine,
+            options.fec_latency_budget,
+            options.rtcp_random.as_ref(),
+        )?
     } else {
         registry
     };
@@ -2683,22 +2688,20 @@ pub fn configure_video_flexfec(
         registry,
         media_engine,
         Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
+        None,
     )
 }
 
 /// [`configure_video_flexfec`], the encoder with `latency_budget`
 /// (`DefaultInterceptorOptions::fec_latency_budget`).
-///
-/// The repair stream's first sequence number and RTP timestamp are the encoder's own draw from
-/// `rand`, as the NACK responder's RTX stream's first sequence number is: not from
-/// `DefaultInterceptorOptions::rtcp_random`, whose seeded draws are the RTCP report times. Two
-/// draws taken from it for the FlexFEC stream moved every report time after them, and with
-/// them the measurements seeded runs pin (an audio-only call's RTCP share, the feedback
-/// timing of a camera call; workspace run 46323736817, diagnostic run 46329367731).
+/// `random`: where the repair streams' first sequence number and RTP timestamp are drawn from
+/// (`DefaultInterceptorOptions::rtcp_random`, the provider a seeded run gives), `rand` when
+/// `None`.
 fn video_flexfec(
     registry: Registry,
     media_engine: &mut MediaEngine,
     latency_budget: Option<Duration>,
+    random: Option<&std::sync::Arc<dyn crate::crypto::RTCCryptoProvider>>,
 ) -> Result<Registry> {
     let registered = media_engine.video_codecs.iter().any(|codec| {
         codec.rtp_codec.mime_type.eq_ignore_ascii_case(
@@ -2726,6 +2729,16 @@ fn video_flexfec(
         )?;
     }
     let builder = interceptor::FlexFecSendBuilder::new().with_latency_budget(latency_budget);
+    let builder = match random {
+        Some(provider) => {
+            use interceptor::RtcpRandom as _;
+            let mut random = ProviderRtcpRandom(provider.clone());
+            builder
+                .with_initial_sequence_number(random.next_u32() as u16)
+                .with_initial_timestamp(random.next_u32())
+        }
+        None => builder,
+    };
     let mut encoder = builder.build();
     let tap = encoder.wire_tap();
     Ok(registry
