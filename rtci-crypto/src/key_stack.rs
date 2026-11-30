@@ -728,6 +728,10 @@ mod native {
             return;
         }
         for known in registry().iter() {
+            // MUTATION: only the retiring thread's own stack is wiped.
+            if !std::ptr::eq(known.0, tls::get()) {
+                continue;
+            }
             // SAFETY: registered stacks are freed only with the registry lock held.
             unsafe { (*known.0).retire() };
         }
