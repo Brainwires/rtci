@@ -211,6 +211,91 @@ fn profile_level_id_matches(a: &str, b: &str) -> bool {
     }
 }
 
+/// An H.264 level as RFC 6184 section 8.1 signals it, in level order: `level_idc` (ten times
+/// the level), except Level 1b, "a level higher than Level 1.0 but lower than Level 1.1",
+/// which "For the Baseline, Main, and Extended profiles (with profile_idc equal to 66, 77,
+/// and 88, respectively) ... is indicated by level_idc equal to 11 (i.e., same as Level 1.1)
+/// and constraint_set3_flag equal to 1. For other profiles, Level 1b is indicated by
+/// level_idc equal to 9" ("offerers and answerers must check the value of bit 4
+/// (constraint_set3_flag) of the middle octet"). Held as twice `level_idc`, Level 1b as 21.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct H264Level(u16);
+
+/// constraint_set3_flag, bit 4 of `profile-iop`.
+const CONSTRAINT_SET3: u8 = 0x10;
+
+impl H264Level {
+    pub(crate) const LEVEL_1B: Self = Self(21);
+
+    /// Baseline, Main and Extended signal Level 1b with constraint_set3_flag.
+    fn flags_1b(profile_idc: u8) -> bool {
+        matches!(profile_idc, 66 | 77 | 88)
+    }
+
+    /// The default level of a `profile-level-id` (three bytes, six hex digits).
+    pub(crate) fn of_profile_level_id(profile_level_id: &str) -> Option<Self> {
+        let bytes = hex::decode(profile_level_id.trim()).ok()?;
+        let [profile_idc, profile_iop, level_idc] = <[u8; 3]>::try_from(bytes).ok()?;
+        let is_1b = if Self::flags_1b(profile_idc) {
+            level_idc == 11 && profile_iop & CONSTRAINT_SET3 != 0
+        } else {
+            level_idc == 9
+        };
+        Some(if is_1b {
+            Self::LEVEL_1B
+        } else {
+            Self(u16::from(level_idc) * 2)
+        })
+    }
+
+    /// The level a `max-recv-level` value names (`profile-iop` and `level_idc`, four hex
+    /// digits; section 8.1: "If the level_idc byte of max-recv-level is equal to 11 and bit 4
+    /// of the profile-iop byte of max-recv-level is equal to 1 or if the level_idc byte of
+    /// max-recv-level is equal to 9 and bit 4 of the profile-iop byte of max-recv-level is
+    /// equal to 0, the highest level the receiver supports is Level 1b").
+    pub(crate) fn of_max_recv_level(max_recv_level: &str) -> Option<Self> {
+        let bytes = hex::decode(max_recv_level.trim()).ok()?;
+        let [profile_iop, level_idc] = <[u8; 2]>::try_from(bytes).ok()?;
+        let flag = profile_iop & CONSTRAINT_SET3 != 0;
+        Some(if (level_idc == 11 && flag) || (level_idc == 9 && !flag) {
+            Self::LEVEL_1B
+        } else {
+            Self(u16::from(level_idc) * 2)
+        })
+    }
+
+    /// `profile_level_id` with its level part set to this level, as its profile signals it:
+    /// Level 1b of Baseline, Main or Extended sets constraint_set3_flag (and Level 1.1
+    /// clears it), Level 1b of another profile is `level_idc` 9. The profile part is kept as
+    /// written unless the flag changes. `None` for a value that is not three bytes.
+    pub(crate) fn in_profile_level_id(self, profile_level_id: &str) -> Option<String> {
+        let id = profile_level_id.trim();
+        let bytes = hex::decode(id).ok()?;
+        let [profile_idc, profile_iop, _] = <[u8; 3]>::try_from(bytes).ok()?;
+        let flags = Self::flags_1b(profile_idc);
+        let (iop, level_idc) = if self == Self::LEVEL_1B {
+            if flags {
+                (profile_iop | CONSTRAINT_SET3, 11)
+            } else {
+                (profile_iop, 9)
+            }
+        } else {
+            let level_idc = u8::try_from(self.0 / 2).unwrap_or(u8::MAX);
+            if flags && level_idc == 11 {
+                (profile_iop & !CONSTRAINT_SET3, level_idc)
+            } else {
+                (profile_iop, level_idc)
+            }
+        };
+        let profile = if iop == profile_iop {
+            id[..4].to_owned()
+        } else {
+            format!("{profile_idc:02x}{iop:02x}")
+        };
+        Some(format!("{profile}{level_idc:02x}"))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct H264Fmtp {
     pub(crate) parameters: HashMap<String, String>,

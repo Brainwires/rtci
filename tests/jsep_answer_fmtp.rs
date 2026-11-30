@@ -123,6 +123,39 @@ fn an_h264_answer_keeps_the_profile_and_states_the_level_the_rfc_allows() -> Tes
     Ok(())
 }
 
+/// RFC 6184 section 8.1: Level 1b "is a level higher than Level 1.0 but lower than Level
+/// 1.1", "indicated by level_idc equal to 11 (i.e., same as Level 1.1) and
+/// constraint_set3_flag equal to 1" for Baseline, Main and Extended, "by level_idc equal to 9"
+/// for other profiles; "offerers and answerers must check the value of bit 4
+/// (constraint_set3_flag)". Without level asymmetry the answer's level is the lower one:
+/// - an offer at Baseline 1.1 (`42e00b`) to an endpoint at 1b is answered at 1b, with the
+///   flag set (`42f00b`, as the section 8.2.2 example answers `42A00B` with `42B00B`), not
+///   at the offer's 1.1;
+/// - an offer at Baseline 1b (`42f00b`) to an endpoint at 1.1 is answered at 1b;
+/// - an offer at High 1b (`640009`) to an endpoint at High 1.0 (`64000a`) is answered at 1.0,
+///   level_idc 9 being above 10 in level order.
+#[test]
+fn level_1b_is_ordered_and_answered_as_the_profile_signals_it() -> TestResult {
+    for (registered, offered, answered) in [
+        ("42f00b", "42e00b", "42f00b"),
+        ("42e00b", "42f00b", "42f00b"),
+        ("64000a", "640009", "64000a"),
+    ] {
+        let mut pc = h264_peer(&format!(
+            "packetization-mode=1;profile-level-id={registered}"
+        ))?;
+        let sdp = answer(
+            &mut pc,
+            offer_with_h264(&format!("packetization-mode=1;profile-level-id={offered}")),
+        )?;
+        assert!(
+            fmtp(&sdp, "100").contains(&format!("profile-level-id={answered}")),
+            "{registered} answering {offered}: {sdp}"
+        );
+    }
+    Ok(())
+}
+
 /// RFC 6184 section 8.2.2: "the answerer MUST either maintain all configuration parameters or
 /// remove the media format (payload type) completely". A profile this endpoint did not
 /// register (Extended, 58) is not negotiated because its name is H264.

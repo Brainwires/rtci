@@ -141,43 +141,78 @@ fn h264_answer_fmtp(local: &str, offered: &str) -> String {
         .join(";")
 }
 
-/// [`h264_answer_fmtp`]'s level: `local` with the offer's profile and the answered level.
-fn h264_answer_level(local: &str, offered: &str) -> String {
-    let parameter = |line: &str, key: &str| -> Option<String> {
-        line.split(';').find_map(|p| {
-            let (k, v) = p.trim().split_once('=')?;
-            k.trim()
-                .eq_ignore_ascii_case(key)
-                .then(|| v.trim().to_owned())
-        })
-    };
-    let asymmetric =
-        |line: &str| parameter(line, "level-asymmetry-allowed").as_deref() == Some("1");
-    // RFC 6184 section 8.1: a format without `profile-level-id` is Constrained Baseline... at
-    // Level 1 ("the Baseline profile, without additional constraints at Level 1, MUST be
-    // inferred"); RFC 7742 section 6.2: the parameter is interpreted when received, so an
-    // offer without it is answered at no more than Level 1.
-    let profile_level_id = |line: &str| {
-        parameter(line, "profile-level-id").or_else(|| {
-            Some(crate::rtp_transceiver::fmtp::h264::DEFAULT_PROFILE_LEVEL_ID.to_owned())
-        })
-    };
-    let (Some(local_id), Some(offered_id)) = (
-        profile_level_id(local).filter(|id| id.len() == 6 && id.is_ascii()),
-        profile_level_id(offered).filter(|id| id.len() == 6 && id.is_ascii()),
-    ) else {
-        return local.to_owned();
-    };
-    let level = |id: &str| u8::from_str_radix(&id[4..], 16).ok();
-    let (Some(local_level), Some(offered_level)) = (level(&local_id), level(&offered_id)) else {
-        return local.to_owned();
-    };
-    let answered_level = if asymmetric(local) && asymmetric(offered) {
-        local_level
+/// The value of the fmtp parameter `key` in `line`, trimmed; names compare without case.
+fn fmtp_parameter(line: &str, key: &str) -> Option<String> {
+    line.split(';').find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| v.trim().to_owned())
+    })
+}
+
+/// Whether the fmtp parameter `key` of `line` is `1`.
+fn fmtp_flag(line: &str, key: &str) -> bool {
+    fmtp_parameter(line, key).as_deref() == Some("1")
+}
+
+/// The `profile-level-id` of an H.264 line. RFC 6184 section 8.1: a format without one is
+/// Baseline at Level 1 ("the Baseline profile, without additional constraints at Level 1, MUST
+/// be inferred"); RFC 7742 section 6.2: the parameter is interpreted when received, so an offer
+/// without it is answered at no more than Level 1.
+fn h264_profile_level_id(line: &str) -> String {
+    fmtp_parameter(line, "profile-level-id")
+        .unwrap_or_else(|| crate::rtp_transceiver::fmtp::h264::DEFAULT_PROFILE_LEVEL_ID.to_owned())
+}
+
+/// The default level of an H.264 line (the level part of its `profile-level-id`, Level 1b as
+/// RFC 6184 section 8.1 signals it).
+fn h264_default_level(line: &str) -> Option<H264Level> {
+    H264Level::of_profile_level_id(&h264_profile_level_id(line))
+}
+
+/// The highest level the side of an H.264 line receives: its `max-recv-level`, else its
+/// default level (RFC 6184 section 8.1: "In case max-recv-level is not present, the highest
+/// level supported for receiving is equal to the default level").
+fn h264_receive_level(line: &str) -> Option<H264Level> {
+    let default = h264_default_level(line)?;
+    Some(
+        fmtp_parameter(line, "max-recv-level")
+            .and_then(|max| H264Level::of_max_recv_level(&max))
+            .map_or(default, |max| max.max(default)),
+    )
+}
+
+/// Whether both lines say `level-asymmetry-allowed=1` (RFC 6184 section 8.1: "The value 1 in
+/// both the offer and the answer indicates that level asymmetry is allowed").
+fn h264_level_asymmetry(a: &str, b: &str) -> bool {
+    fmtp_flag(a, "level-asymmetry-allowed") && fmtp_flag(b, "level-asymmetry-allowed")
+}
+
+/// The default level of the answer `answerer` gives to `offered` (RFC 6184 section 8.2.2):
+/// the answerer's own with level asymmetry, else the lower of the two default levels ("the
+/// common level to use").
+fn h264_answered_level(answerer: &str, offered: &str) -> Option<H264Level> {
+    let local = h264_default_level(answerer)?;
+    let offered_level = h264_default_level(offered)?;
+    Some(if h264_level_asymmetry(answerer, offered) {
+        local
     } else {
-        local_level.min(offered_level)
+        local.min(offered_level)
+    })
+}
+
+/// [`h264_answer_fmtp`]'s level: `local` with the offer's profile and the answered level
+/// ([`h264_answered_level`]), written as the offer's profile signals it: Level 1b of
+/// Baseline, Main or Extended is level_idc 11 with constraint_set3_flag set, so an offer at
+/// Level 1.1 answered at 1b says so (RFC 6184 section 8.1; its section 8.2.2 example answers
+/// `42A00B` with `42B00B`), and one at 1b answered at 1.1 clears the flag.
+fn h264_answer_level(local: &str, offered: &str) -> String {
+    let Some(answered_id) = h264_answered_level(local, offered)
+        .and_then(|level| level.in_profile_level_id(&h264_profile_level_id(offered)))
+    else {
+        return local.to_owned();
     };
-    let answered_id = format!("{}{answered_level:02x}", &offered_id[..4]);
     local
         .split(';')
         .map(|p| match p.trim().split_once('=') {
@@ -190,65 +225,53 @@ fn h264_answer_level(local: &str, offered: &str) -> String {
         .join(";")
 }
 
-/// The peer's H.264 fmtp line (`remote`, from its offer or its answer) as this endpoint reads
-/// it, `local` being this endpoint's line for the format (as [`h264_generated_fmtp`] writes
-/// it): the out-of-band parameter sets RFC 6184 section 8.2.2 has the receiver ignore are left
-/// out, so [`RTCRtpCodec::sprop_parameter_sets`] gives the decoder only the sets to use.
+/// The peer's H.264 fmtp line (`remote`, from its offer, or its answer when
+/// `remote_is_answer`) as this endpoint reads it, `local` being this endpoint's line for the
+/// format (as [`h264_generated_fmtp`] writes it): the out-of-band parameter sets RFC 6184
+/// section 8.2.2 has the receiver ignore are left out, so
+/// [`RTCRtpCodec::sprop_parameter_sets`] gives the decoder only the sets to use.
 ///
 /// The level to use in the direction the peer sends is this endpoint's highest receive level
-/// (`max-recv-level`, else its default level) when both lines say
-/// `level-asymmetry-allowed=1`, else the lower of the two default levels; the section's
-/// answer level ([`h264_answer_fmtp`]) is that same level, whichever side offered. Then:
+/// ([`h264_receive_level`]) when both lines say `level-asymmetry-allowed=1`, else the lower of
+/// the two default levels. Then:
 /// - at the peer's default level: "the answerer MUST be prepared to use the parameter sets
 ///   included in the sprop-parameter-sets" and "MUST ignore sprop-level-parameter-sets";
 /// - at another level: "The answerer MUST ignore sprop-parameter-sets"; it ignores
 ///   `sprop-level-parameter-sets` too unless this endpoint's line says
-///   `use-level-src-parameter-sets=1`, in which case only the `PLId:PSL` pair of the level to
-///   use is kept ("ignore all other parameter sets included in sprop-level-parameter-sets").
+///   `use-level-src-parameter-sets=1`, in which case only one `PLId:PSL` pair is kept
+///   ("ignore all other parameter sets included in sprop-level-parameter-sets"): for an offer,
+///   the one "for the accepted level (i.e., the default level in the answer)", this
+///   endpoint's answer ([`h264_answered_level`]); for an answer, the one "for the level to use
+///   in the answerer-to-offerer direction". The two differ when this endpoint's answer states
+///   a `max-recv-level` above its default level under level asymmetry.
 ///
-/// The offerer's rules for an answer are the same with the roles swapped. With
-/// `in-band-parameter-sets=1` in this endpoint's line it "discards out-of-band parameter sets
-/// in sprop-parameter-sets and sprop-level-parameter-sets" (section 8.1): both are left out.
-/// A line with nothing to leave out is returned as it is.
-fn h264_received_fmtp(local: &str, remote: &str) -> String {
-    let parameter = |line: &str, key: &str| -> Option<String> {
-        line.split(';').find_map(|p| {
-            let (k, v) = p.trim().split_once('=')?;
-            k.trim()
-                .eq_ignore_ascii_case(key)
-                .then(|| v.trim().to_owned())
-        })
-    };
-    let flag = |line: &str, key: &str| parameter(line, key).as_deref() == Some("1");
-    // The level byte of a `profile-level-id` (or `PLId`): its last two hex digits.
-    let level = |id: &str| {
-        (id.len() == 6 && id.is_ascii())
-            .then(|| u8::from_str_radix(&id[4..], 16).ok())
-            .flatten()
-    };
-    let default_level = |line: &str| {
-        level(&parameter(line, "profile-level-id").unwrap_or_else(|| {
-            crate::rtp_transceiver::fmtp::h264::DEFAULT_PROFILE_LEVEL_ID.to_owned()
-        }))
-    };
-    let (Some(local_level), Some(remote_level)) = (default_level(local), default_level(remote))
-    else {
+/// With `in-band-parameter-sets=1` in this endpoint's line it "discards out-of-band parameter
+/// sets in sprop-parameter-sets and sprop-level-parameter-sets" (section 8.1): both are left
+/// out. Levels compare in level order, Level 1b between 1.0 and 1.1 ([`H264Level`]). A line
+/// with nothing to leave out is returned as it is.
+fn h264_received_fmtp(local: &str, remote: &str, remote_is_answer: bool) -> String {
+    let (Some(remote_level), Some(local_level), Some(receive_level)) = (
+        h264_default_level(remote),
+        h264_default_level(local),
+        h264_receive_level(local),
+    ) else {
         return remote.to_owned();
     };
-    let level_to_use =
-        if flag(local, "level-asymmetry-allowed") && flag(remote, "level-asymmetry-allowed") {
-            // `max-recv-level`: profile-iop and level_idc, four hex digits.
-            parameter(local, "max-recv-level")
-                .filter(|v| v.len() == 4 && v.is_ascii())
-                .and_then(|v| u8::from_str_radix(&v[2..], 16).ok())
-                .map_or(local_level, |max| max.max(local_level))
-        } else {
-            local_level.min(remote_level)
-        };
-    let in_band = flag(local, "in-band-parameter-sets");
+    let level_to_use = if h264_level_asymmetry(local, remote) {
+        receive_level
+    } else {
+        local_level.min(remote_level)
+    };
+    let level_sets_level = if remote_is_answer {
+        Some(level_to_use)
+    } else {
+        h264_answered_level(local, remote)
+    };
+    let in_band = fmtp_flag(local, "in-band-parameter-sets");
     let use_sets = !in_band && level_to_use == remote_level;
-    let use_level_sets =
-        !in_band && level_to_use != remote_level && flag(local, "use-level-src-parameter-sets");
+    let use_level_sets = !in_band
+        && level_to_use != remote_level
+        && fmtp_flag(local, "use-level-src-parameter-sets");
 
     let mut changed = false;
     let parameters: Vec<String> = remote
@@ -269,9 +292,11 @@ fn h264_received_fmtp(local: &str, remote: &str) -> String {
                 let fields: Vec<&str> = value.trim().split(':').map(str::trim).collect();
                 let chosen = use_level_sets
                     .then(|| {
-                        fields
-                            .chunks(2)
-                            .find(|pair| pair.len() == 2 && level(pair[0]) == Some(level_to_use))
+                        fields.chunks(2).find(|pair| {
+                            pair.len() == 2
+                                && H264Level::of_profile_level_id(pair[0]).is_some()
+                                && H264Level::of_profile_level_id(pair[0]) == level_sets_level
+                        })
                     })
                     .flatten()
                     .map(|pair| format!("{key}={}:{}", pair[0], pair[1]));
@@ -419,6 +444,7 @@ use crate::peer_connection::sdp::{
 };
 use crate::rtp_transceiver::direction::RTCRtpTransceiverDirection;
 use crate::rtp_transceiver::fmtp;
+use crate::rtp_transceiver::fmtp::h264::H264Level;
 use crate::rtp_transceiver::rtp_sender::rtp_codec::{
     CodecMatch, RTCRtpCodec, RtpCodecKind, codec_parameters_fuzzy_search, codec_parameters_search,
     is_flexfec_mime_type, is_repair_codec, parse_rtx_apt, repair_family,
@@ -2374,6 +2400,7 @@ impl MediaEngine {
                     remote_codec.rtp_codec.sdp_fmtp_line = h264_received_fmtp(
                         &h264_generated_fmtp(&local_codec.rtp_codec.sdp_fmtp_line),
                         &remote_codec.rtp_codec.sdp_fmtp_line,
+                        merge_answer,
                     );
                 }
 
