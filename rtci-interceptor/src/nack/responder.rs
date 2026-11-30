@@ -2374,6 +2374,10 @@ fn flexfec_retransmission(
 /// The FlexFEC repair stream (SSRC, payload type) a stream's retransmissions go to: one that
 /// negotiated RFC 8627 FlexFEC and no RTX (section 1.1.7).
 fn flexfec_retransmission_stream(info: &StreamInfo) -> Option<(u32, u8)> {
+    // DIAGNOSTIC toggle (exp/fec-19-sframe only): repairs under the media SSRC.
+    if std::env::var_os("RTC_DIAG_NO_R1").is_some() {
+        return None;
+    }
     if info.ssrc_rtx.is_some() || !info.fec_is_flexfec() {
         return None;
     }

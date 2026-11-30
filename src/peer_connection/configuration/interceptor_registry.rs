@@ -2726,6 +2726,8 @@ fn video_flexfec(
         )?;
     }
     let builder = interceptor::FlexFecSendBuilder::new().with_latency_budget(latency_budget);
+    // DIAGNOSTIC toggle (exp/fec-19-sframe only): probe clusters not filled with FlexFEC.
+    let builder = builder.with_probe_fill(std::env::var_os("RTC_DIAG_NO_PROBE_FILL").is_none());
     let mut encoder = builder.build();
     let tap = encoder.wire_tap();
     Ok(registry

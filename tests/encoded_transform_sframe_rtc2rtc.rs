@@ -254,11 +254,13 @@ fn sframe_encrypted_frames_survive_loss_through_nack_and_rtx() -> Result<()> {
 
     let frame = |n: u32| -> Vec<u8> { (0..2500u32).map(|i| ((i + 7 * n) % 251) as u8).collect() };
     let mut seq: u16 = 1000;
+    let mut sent_payloads: std::collections::HashMap<u16, Vec<u8>> = Default::default();
     for n in 0..FRAMES {
         let ciphertext: Bytes = encryptor.encrypt(1, b"", &frame(n))?.into();
         let payloads = OpaquePayloader.payload(1100, &ciphertext)?;
         let count = payloads.len();
         for (i, payload) in payloads.into_iter().enumerate() {
+            sent_payloads.insert(seq, payload.to_vec());
             let now = world.now;
             world.peers[0]
                 .pc
@@ -287,6 +289,42 @@ fn sframe_encrypted_frames_survive_loss_through_nack_and_rtx() -> Result<()> {
     }
     let next = world.now + Duration::from_secs(2);
     world.run_until(next)?;
+    // DIAGNOSTIC (exp/fec-19-sframe, not for merge)
+    println!("SFDIAG media ssrc {ssrc} pt {pt}; lost {:?}", world.lost);
+    let mut on_wire: std::collections::BTreeMap<(u32, u8), usize> = Default::default();
+    for datagram in &world.wire {
+        if let Some(h) = rtp_header(datagram) {
+            *on_wire.entry((h.ssrc, h.payload_type)).or_default() += 1;
+        }
+    }
+    println!("SFDIAG on the wire (ssrc, pt) -> packets: {on_wire:?}");
+    for p in &world.peers[1].read {
+        let expected = sent_payloads.get(&p.header.sequence_number);
+        println!(
+            "SFDIAG read ssrc {} pt {} seq {} len {} padding {} ext {} matches {:?}",
+            p.header.ssrc,
+            p.header.payload_type,
+            p.header.sequence_number,
+            p.payload.len(),
+            p.header.padding,
+            p.header.extension,
+            expected.map(|e| e.as_slice() == &p.payload[..]),
+        );
+        if let Some(e) = expected
+            && e.as_slice() != &p.payload[..]
+        {
+            let n = e.len().min(p.payload.len());
+            let first = (0..n).find(|&k| e[k] != p.payload[k]);
+            println!(
+                "SFDIAG   mismatch: sent len {} first differing octet {:?}; sent head {:?} got head {:?}; got tail {:?}",
+                e.len(),
+                first,
+                &e[..e.len().min(16)],
+                &p.payload[..p.payload.len().min(16)],
+                &p.payload[p.payload.len().saturating_sub(16)..]
+            );
+        }
+    }
     assert_eq!(world.lost.len(), 3, "the link lost the three packets");
 
     // Reassemble in sequence order, each packet once (a retransmission may arrive after the
@@ -307,9 +345,28 @@ fn sframe_encrypted_frames_survive_loss_through_nack_and_rtx() -> Result<()> {
     let mut depacketizer = OpaqueDepacketizer::default();
     let mut frames = vec![];
     for packet in &received {
-        let unit = depacketizer.depacketize(&packet.payload)?;
+        let unit = match depacketizer.depacketize(&packet.payload) {
+            Ok(unit) => unit,
+            Err(e) => {
+                println!(
+                    "SFDIAG depacketize seq {}: {e:?}",
+                    packet.header.sequence_number
+                );
+                return Err(e.into());
+            }
+        };
         if !unit.is_empty() {
-            frames.push(decryptor.decrypt(b"", &unit)?);
+            match decryptor.decrypt(b"", &unit) {
+                Ok(frame) => frames.push(frame),
+                Err(e) => {
+                    println!(
+                        "SFDIAG decrypt at seq {} (unit {} octets): {e:?}",
+                        packet.header.sequence_number,
+                        unit.len()
+                    );
+                    return Err(e.into());
+                }
+            }
         }
     }
     assert_eq!(frames.len(), FRAMES as usize);
