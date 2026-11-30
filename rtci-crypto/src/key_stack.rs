@@ -232,6 +232,32 @@ fn finish<R>(outcome: Result<R, Box<dyn Any + Send>>) -> R {
     }
 }
 
+/// Test support: whether the exact depth of each key set-up is measured when it returns. Off
+/// unless a test turns it on: the depth is found by reading the whole stack, 72 µs for
+/// 256 KiB, and the benchmarks are built with `test-support` too (a dev-dependency of their
+/// crates), where that read made every set-up row 72 µs (bench run 46407724361).
+#[cfg(any(test, feature = "test-support"))]
+static MEASURE_SETUP_DEPTH: AtomicBool = AtomicBool::new(false);
+/// Test support: whether the bytes wiped and read are counted.
+#[cfg(any(test, feature = "test-support"))]
+static COUNT_BYTES: AtomicBool = AtomicBool::new(false);
+/// Test support: bytes the wipes have written, and bytes the stacks' own code has read (the
+/// check below a wipe's mark; the depth instrument), while they were counted.
+#[cfg(any(test, feature = "test-support"))]
+static BYTES_WIPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static BYTES_READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline(always)]
+#[allow(unused_variables, dead_code)]
+fn count(wiped: usize, read: usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    if COUNT_BYTES.load(Ordering::Relaxed) {
+        BYTES_WIPED.fetch_add(wiped, Ordering::Relaxed);
+        BYTES_READ.fetch_add(read, Ordering::Relaxed);
+    }
+}
+
 /// Test support: operations with the fallback only, whatever the target has.
 #[cfg(any(test, feature = "test-support"))]
 static FORCE_OVERWRITE: AtomicBool = AtomicBool::new(false);
@@ -303,6 +329,28 @@ pub mod test_support {
     #[must_use]
     pub fn deepest_setup() -> usize {
         native::DEEPEST_SETUP.load(Ordering::Relaxed)
+    }
+
+    /// Turns the measurement behind [`deepest_setup`] on or off: it reads the whole stack
+    /// when a key set-up returns. Off by default.
+    pub fn measure_setup_depth(on: bool) {
+        MEASURE_SETUP_DEPTH.store(on, Ordering::Relaxed);
+    }
+
+    /// Turns the counting behind [`bytes_wiped_and_read`] on or off. Off by default.
+    pub fn count_bytes(on: bool) {
+        COUNT_BYTES.store(on, Ordering::Relaxed);
+    }
+
+    /// The bytes the private stacks' wipes have written and the bytes their own checks have
+    /// read (the kilobyte below a wipe's mark; the depth measurement when it is on), while
+    /// [`count_bytes`] was on.
+    #[must_use]
+    pub fn bytes_wiped_and_read() -> (usize, usize) {
+        (
+            BYTES_WIPED.load(Ordering::Relaxed),
+            BYTES_READ.load(Ordering::Relaxed),
+        )
     }
 
     /// How deep a key set-up is declared to reach on the private stack, from the top, in this
@@ -555,6 +603,7 @@ mod native {
         if from < to {
             // SAFETY: the caller's contract; bytes, any value valid.
             unsafe { std::ptr::write_bytes(from as *mut u8, 0, to - from) };
+            super::count(to - from, 0);
             compiler_fence(Ordering::SeqCst);
         }
     }
@@ -697,7 +746,9 @@ mod native {
                 return;
             }
             #[cfg(any(test, feature = "test-support"))]
-            if self.in_setup.load(Ordering::Relaxed) != 0 {
+            if super::MEASURE_SETUP_DEPTH.load(Ordering::Relaxed)
+                && self.in_setup.load(Ordering::Relaxed) != 0
+            {
                 self.note_setup_depth();
             }
             self.wipe_all();
@@ -722,6 +773,7 @@ mod native {
                 .position(|&byte| byte != 0)
                 .map_or(0, |lowest| bytes.len() - lowest);
             DEEPEST_SETUP.fetch_max(used, Ordering::Relaxed);
+            super::count(0, bytes.len());
         }
 
         /// Wipes everything the operations since the last wipe may have left. The caller
@@ -729,6 +781,7 @@ mod native {
         fn wipe_all(&self) {
             let low = self.low_water.load(Ordering::Relaxed);
             let trip = low.saturating_sub(TRIPWIRE).max(self.base);
+            super::count(0, low - trip);
             // SAFETY: `[trip, low)` is in the usable mapping, and the caller holds the stack.
             // Folded without an early exit, eight bytes at a time (both ends are 16-byte
             // aligned): a loop that stops at the first non-zero byte reads a byte at a time,
@@ -756,6 +809,7 @@ mod native {
         #[inline(never)]
         pub(super) fn wipe_below(&self) {
             let low = self.low_water.load(Ordering::Relaxed);
+            super::count(stack_pointer().saturating_sub(low), 0);
             // SAFETY: the thread is on this stack, so its stack pointer is above `low`, which
             // is 16-byte aligned and in the usable mapping; everything from `low` up to the
             // stack pointer inside `zero_below` belongs to no live frame.

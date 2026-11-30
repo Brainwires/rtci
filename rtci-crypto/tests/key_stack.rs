@@ -380,6 +380,62 @@ fn a_key_setup_starts_and_ends_with_a_clean_stack() {
     );
 }
 
+/// What an operation touches of its stack of its own accord, counted, in the configuration
+/// the benchmarks run (nothing turned on but the counters): a record operation and a
+/// retirement with nothing to wipe write and read nothing; an empty key set-up wipes no more
+/// than its declared depth and reads no more than the kilobyte below its mark. (The depth
+/// measurement once read the whole stack on every set-up, in the benchmarks too: 72 µs each,
+/// bench run 46407724361.)
+#[test]
+fn an_empty_setup_wipes_no_more_than_its_declared_depth() {
+    let _serial = serial();
+    if clean_stack("counted").is_none() {
+        return;
+    }
+    // What `stacks::setup` and `stacks::record` declare (4 KiB), with the switch's own frames.
+    const DECLARED: usize = 4096 + 512;
+    let counted = |work: &dyn Fn()| {
+        stacks::count_bytes(true);
+        let (wiped, read) = stacks::bytes_wiped_and_read();
+        work();
+        let (wiped_after, read_after) = stacks::bytes_wiped_and_read();
+        stacks::count_bytes(false);
+        (wiped_after - wiped, read_after - read)
+    };
+    assert_eq!(
+        counted(&|| stacks::record(|| ())),
+        (0, 0),
+        "a record operation wipes and reads nothing"
+    );
+    key_stack::key_retired();
+    assert_eq!(counted(&stacks::empty_record), (0, 0));
+    key_stack::key_retired();
+    assert_eq!(
+        counted(&key_stack::key_retired),
+        (0, 0),
+        "a retirement with nothing to wipe"
+    );
+    let (wiped, read) = counted(&|| stacks::setup(|| ()));
+    println!("KEY STACK counted: an empty set-up wiped {wiped} bytes and read {read}");
+    assert!(wiped > 0, "a set-up wipes when it returns");
+    assert!(
+        wiped <= DECLARED,
+        "an empty set-up wiped {wiped} bytes, more than the {DECLARED} it declares"
+    );
+    assert!(
+        read <= 1024,
+        "an empty set-up read {read} bytes of its stack, more than the kilobyte below its mark"
+    );
+    // A set-up with `scrub_stack`'s wipe inside it: twice the declared depth at most.
+    let (wiped, read) = counted(&|| {
+        stacks::empty_setup();
+    });
+    assert!(
+        wiped <= 2 * DECLARED && read <= 1024,
+        "{wiped} wiped, {read} read"
+    );
+}
+
 /// A panic inside an operation is caught on the private stack and goes on from the ordinary
 /// one; the stack is wiped on that path and usable afterwards.
 #[test]

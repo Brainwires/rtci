@@ -744,6 +744,8 @@ mod residue_tests {
     }
 
     fn measure_serially(test: u8, name: &str) -> Inventory {
+        // The exact depth of every key set-up from here on (`KEY SETUP DEPTH` below).
+        crypto::key_stack::test_support::measure_setup_depth(true);
         check_local_primitives();
         let mut inventory = Inventory {
             forms: 0,
