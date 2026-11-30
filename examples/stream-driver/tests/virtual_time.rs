@@ -11,8 +11,13 @@ use rtci::peer_connection::transport::RTCIceCandidateType;
 use rtci::statistics::StatsSelector;
 use rtci_stream_driver::peer::PeerDriverConfig;
 use rtci_stream_driver::runtime::mock::{Fate, LinkConfig, MockDatagram};
-use rtci_stream_driver::runtime::{MockRuntime, Runtime};
-use std::net::{IpAddr, Ipv4Addr};
+use rtci_stream_driver::runtime::{
+    AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, BoxFuture, JoinHandle, MockRuntime,
+    MulticastConfig, Runtime,
+};
+use rtci_stream_driver::{DriverConfig, DriverInput, StreamDriver};
+use shared::stream::{StreamCommand, StreamEvent};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -355,4 +360,122 @@ fn each_datagram_leaves_with_the_dont_fragment_state_the_engine_gives_it() -> Re
         "STUN after DTLS goes without DF: {from_a:?}"
     );
     Ok(())
+}
+
+/// A mock runtime that answers AAAA and A lookups apart (`Runtime::resolve_family`), and records
+/// the order in which the lookups start (are first polled, as a query is sent).
+#[derive(Debug)]
+struct FamilyResolver {
+    inner: MockRuntime,
+    started: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Runtime for FamilyResolver {
+    fn spawn(&self, future: BoxFuture<'static, ()>) -> Box<dyn JoinHandle> {
+        self.inner.spawn(future)
+    }
+    fn now(&self) -> Instant {
+        self.inner.now()
+    }
+    fn sleep_until(&self, deadline: Instant) -> BoxFuture<'static, ()> {
+        self.inner.sleep_until(deadline)
+    }
+    fn bind_udp(&self, local: SocketAddr) -> std::io::Result<Arc<dyn AsyncUdpSocket>> {
+        self.inner.bind_udp(local)
+    }
+    fn bind_udp_multicast(
+        &self,
+        config: &MulticastConfig,
+    ) -> std::io::Result<Arc<dyn AsyncUdpSocket>> {
+        self.inner.bind_udp_multicast(config)
+    }
+    fn listen_tcp(
+        &self,
+        local: SocketAddr,
+        reuse_address: bool,
+    ) -> std::io::Result<Arc<dyn AsyncTcpListener>> {
+        self.inner.listen_tcp(local, reuse_address)
+    }
+    fn connect_tcp(
+        &self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        reuse_address: bool,
+    ) -> BoxFuture<'static, std::io::Result<Arc<dyn AsyncTcpStream>>> {
+        self.inner.connect_tcp(local, remote, reuse_address)
+    }
+    fn resolve_host(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+        self.inner.resolve_host(host, port)
+    }
+    fn resolve_family(
+        &self,
+        _host: &str,
+        port: u16,
+        ipv6: bool,
+    ) -> Option<BoxFuture<'static, Vec<SocketAddr>>> {
+        let started = self.started.clone();
+        let ip: IpAddr = if ipv6 {
+            "2001:db8::7".parse().unwrap()
+        } else {
+            "192.0.2.7".parse().unwrap()
+        };
+        Some(Box::pin(async move {
+            started.lock().unwrap().push(ipv6);
+            vec![SocketAddr::new(ip, port)]
+        }))
+    }
+    fn block_on(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>) {
+        self.inner.block_on(future)
+    }
+    fn virtual_clock(&self) -> bool {
+        true
+    }
+}
+
+/// RFC 8305 section 3: the client "SHOULD send the AAAA and A queries together", AAAA first,
+/// and each answer is used as it comes. Given a runtime that looks the families up apart, the
+/// driver starts both lookups for one `Resolve`, the AAAA lookup first, and hands each answer
+/// to the engine apart (`StreamEvent::ResolvedFamily`).
+#[test]
+fn aaaa_and_a_are_asked_together_aaaa_first_and_answered_apart() {
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let inner = MockRuntime::new();
+    let runtime = FamilyResolver {
+        inner: inner.clone(),
+        started: started.clone(),
+    };
+    let mut driver = StreamDriver::with_runtime(Arc::new(runtime), DriverConfig::default());
+    driver.execute(StreamCommand::Resolve {
+        query: 7,
+        host: "turn.example".into(),
+        port: 3478,
+    });
+    inner.run_until_idle();
+    assert_eq!(
+        *started.lock().unwrap(),
+        vec![true, false],
+        "AAAA asked first, then A"
+    );
+    let mut answers = Vec::new();
+    while let Some(input) = driver.try_next() {
+        if let DriverInput::Event(StreamEvent::ResolvedFamily {
+            query,
+            ipv6,
+            addresses,
+        }) = input
+        {
+            answers.push((query, ipv6, addresses));
+        }
+    }
+    assert_eq!(
+        answers,
+        vec![
+            (7, true, vec!["[2001:db8::7]:3478".parse().unwrap()]),
+            (7, false, vec!["192.0.2.7:3478".parse().unwrap()]),
+        ]
+    );
 }
