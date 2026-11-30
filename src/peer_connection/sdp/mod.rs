@@ -1374,6 +1374,10 @@ pub(crate) struct AddDataMediaSectionParams {
     /// Whether the m= line says `TCP/DTLS/SCTP`: in an answer, when the offer does (RFC 8841
     /// section 10.3: "an 'm=' line proto value identical to the value in the offer").
     sctp_over_tcp: bool,
+    /// An initial offer whose data section says `TCP/DTLS/SCTP`: RFC 8841 section 10.2, the
+    /// offerer "MUST, in the case of TCP/DTLS/SCTP, associate an SDP "connection" attribute,
+    /// with a "new" attribute value, with the "m=" line".
+    connection_new: bool,
 }
 
 pub(crate) fn add_data_media_section(
@@ -1413,7 +1417,11 @@ pub(crate) fn add_data_media_section(
     .with_value_attribute(
         ATTR_KEY_CONNECTION_SETUP.to_owned(),
         params.dtls_role.to_string(),
-    )
+    );
+    if params.connection_new {
+        media = media.with_value_attribute("connection".to_owned(), "new".to_owned());
+    }
+    media = media
     .with_value_attribute(ATTR_KEY_MID.to_owned(), params.mid_value)
     .with_property_attribute(RTCRtpTransceiverDirection::Sendrecv.to_string())
     .with_value_attribute("sctp-port".to_owned(), params.sctp_port.to_string())
@@ -3056,6 +3064,7 @@ impl RTCPeerConnection {
                     sctp_max_message_size: params.sctp_max_message_size,
                     sctp_port: params.sctp_port,
                     sctp_over_tcp: params.sctp_over_tcp,
+                    connection_new: offers_over_tcp && params.initial_offer,
                 };
                 d = add_data_media_section(d, &media_dtls_fingerprints, candidates, params)?;
                 true

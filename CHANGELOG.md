@@ -535,6 +535,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- RFC 8841 section 10.2: an initial offer whose data section is TCP/DTLS/SCTP (every candidate
+  a TCP one) now carries `a=connection:new`, as the section requires.
+
 - rtci-dtls: a DTLS 1.2 server spent the session ticket a client presented while it read the
   ClientHello, so a second association presenting the same ticket before the first one's client
   Finished got a full handshake (RFC 5077 section 3.3: "The server MUST NOT assume that the client
@@ -667,6 +670,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conformant receiver.
 
 ### Documentation
+
+- Audit (truth-2, second part): RFC9260-6.1-11, -6.2-13, -6.9-4, -6.9-9, -7.2.5.1-2, RFC7627-5.4-3,
+  RFC8446-4.2.5-2 to -4 and RFC8841-9.5-1 cite their tests, with mutation branches awaiting CI;
+  RFC9147-4.4-2, -4.4-8, RFC6347-4.1.1.1-1, RFC8261-5-9, RFC3758-3.6-10 and RFC8841-12.2-4 are
+  `tested`. RFC9260-6.9-7 is `partial`: SCTP never re-fragments, but under path MTU discovery the
+  engine asks DF for its DTLS datagrams, so a fragment made before a reduction is not IP-fragmented.
+  RFC8841-10.3-7 and -10.4-1 stay `n/a` with the true reason (TCP-based ICE, RFC 6544).
 
 - Audit (truth-2): about 40 rows of the DTLS, TLS 1.3, DTLS-SRTP and SCTP tables were `n/a` for
   reasons no longer true (no session resumption, no 0-RTT, oid_filters ignored, sans-I/O for DF,

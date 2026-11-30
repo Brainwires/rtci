@@ -662,6 +662,32 @@ fn a_sack_announces_the_window_when_the_application_drains_it() {
     );
 }
 
+/// RFC 9260 6.2: "The receiver MUST avoid sending a large number of window updates -- in
+/// particular, large bursts of them." A window update goes only when the window as the
+/// sender last saw it has fallen below min(half the buffer, one PMDCS): an application that
+/// reads message by message from a buffer whose window stays wide open makes no SACK of its
+/// own with any read.
+#[test]
+fn reads_that_leave_the_window_open_send_no_window_update() {
+    let mut link = link_with_receive_buffer(1 << 20, 313);
+    let now = link.now;
+    {
+        let mut s = link.client.conn().open_stream(1, PPI).unwrap();
+        for i in 0..10u8 {
+            s.write_sctp(now, &Bytes::from(vec![i; 1000]), PPI).unwrap();
+        }
+    }
+    link.run_for(Duration::from_millis(400));
+    let (mut read, mut sacks) = (0, 0);
+    while let Ok(Some(_)) = link.server.conn().stream(1).unwrap().read_sctp() {
+        read += 1;
+        let at = link.now;
+        sacks += chunks_of_type(&sent_datagrams(link.server.conn(), at), CT_SACK.0).len();
+    }
+    assert_eq!(10, read, "every message arrived");
+    assert_eq!(0, sacks, "no window update for a window that stayed open");
+}
+
 /// RFC 9260 6.2: a DATA chunk dropped for lack of receive window is answered with a SACK at
 /// once, and that SACK does not acknowledge the chunk.
 #[test]

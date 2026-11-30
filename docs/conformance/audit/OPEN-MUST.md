@@ -10,16 +10,16 @@ Verdicts and classes are defined in `RULES.md`.
   apply: 5129.
 - RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5129 (99.7 %).
 - Tested as the default (`tested`): 5073 of 5129 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 16: 15 untested, 0 partial, 1 missing, 0 violated.
+- Open (not tested in any form): 16: 15 untested, 1 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 5 | 0 |
-| C | partly implemented | 0 | 0 |
-| D | not implemented | 1 | 0 |
+| B | implemented, lacking a test that fails without it | 7 | 0 |
+| C | partly implemented | 1 | 0 |
+| D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
-| F | stale note: already tested on this tree | 10 | 0 |
+| F | stale note: already tested on this tree | 8 | 0 |
 | all | | 56 | 26 |
 
 ## What 100 % takes
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-2 | 5 | 0 | 1 | 0 | 10 | 16 | 16 | 0 | 0 |
+| truth-2 | 7 | 1 | 0 | 0 | 8 | 16 | 16 | 0 | 0 |
 
 ## Rows
 
@@ -76,8 +76,10 @@ Sorted by class, then owner, size and ID.
 | RFC8446-4.2.3-16 | `rfc8446.md` | TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless no ... | untested | B | Fixed (chains without SHA-1 first); needs the CI run of mutation mut/truth-2-sha1-first. Was: Rank configured chains so one with no SHA-1 signature is sent when there is one; refuse a SHA-1 fallback the client does not permit | S | truth-2 |
 | RFC8446-7.5-7 | `rfc8446.md` | The server MUST ensure that any instance of it (be it a machine, a ... | untested | B | Test added (configurations sharing one issuer); needs the CI run of mutation mut/truth-2-shared-issuer | S | truth-2 |
 | RFC8446-D.2-5 | `rfc8446.md` | A client that attempts to send 0-RTT data MUST fail a connection if ... | untested | B | Fixed (protocol_version); needs the CI run of mutation mut/truth-2-early-data-dtls12. Was: Abort with protocol_version when a client that sent 0-RTT data gets a DTLS 1.2 ServerHello; test | S | truth-2 |
-| RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | untested | B | A test that no generated description has holdconn and a received one is refused; mutation-check | S | truth-2 |
-| RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | missing | D | Read RFC 6544 / RFC 8841 10.2 on `a=connection`; write it in TCP/DTLS/SCTP offers or record the exemption | S | truth-2 |
+| RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | untested | B | Fixed (a=connection:new in an initial TCP/DTLS/SCTP offer); needs the CI run of mutation mut/truth-2-connection-new | S | truth-2 |
+| RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | untested | B | Test added; needs the CI run of mutation mut/truth-2-holdconn | S | truth-2 |
+| RFC9260-6.2-13 | `rfc9260.md` | Window updates are not sent in large numbers | untested | B | Test added (reads_that_leave_the_window_open_send_no_window_update); needs the CI run of mutation mut/truth-2-window-update-burst | S | truth-2 |
+| RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | partial | C | SCTP never re-fragments (tested); "IP fragmentation MUST be used" fails while dont_fragment asks DF for every DTLS datagram under PLPMTUD (RFC 8261 5): clear DF for pre-reduction fragments, or record the conflict | S | truth-2 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -90,16 +92,14 @@ Sorted by class, then owner, size and ID.
 | RFC8839-4.4.1.2.2-2 | `rfc8839.md` | After nomination, list candidates other than the nominated pair's ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
 | RFC9429-4.1.9-2 | `rfc9429.md` | Each answer line follows the answer rules of its defining spec | conflict | E | `conflict`: umbrella of 5.3.1-6 | S | jsep (running) |
 | RFC9429-5.3.1-6 | `rfc9429.md` | Reject (port 0) when the associated transceiver is stopped | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
-| RFC7627-5.4-3 | `rfc7627.md` | Resumptions that drop the extension are aborted | untested | F | Tested by the 5.3 tests (both sides abort); mutation-check and cite | S | truth-2 |
-| RFC8446-4.2.5-2 | `rfc8446.md` | If the server has included a non-empty filters list, the client ... | untested | F | oid_filters is applied (`a_client_certificate_meets_the_requests_oid_filters`); mutation-check | S | truth-2 |
-| RFC8446-4.2.5-3 | `rfc8446.md` | For each extension OID recognized by the client, all of the specified ... | untested | F | As RFC8446-4.2.5-2 | S | truth-2 |
-| RFC8446-4.2.5-4 | `rfc8446.md` | However, the client MUST ignore and skip any unrecognized certificate ... | untested | F | As RFC8446-4.2.5-2 | S | truth-2 |
-| RFC9260-6.1-11 | `rfc9260.md` | Rule B: the breach is one packet only | untested | F | `congestion_control_test.rs::the_last_chunk_sent_may_cross_the_window_by_less_than_a_packet`; mutation-check | S | truth-2 |
-| RFC9260-6.2-13 | `rfc9260.md` | Window updates are not sent in large numbers | untested | F | `congestion_control_test.rs::a_sack_announces_the_window_when_the_application_drains_it`; mutation-check | S | truth-2 |
-| RFC9260-6.9-4 | `rfc9260.md` | Without fragmentation, an oversized send returns an error | untested | F | `rfc9260_rows_test.rs::an_upper_layer_can_turn_fragmentation_off`; mutation-check | S | truth-2 |
-| RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | untested | F | `zero_checksum_test.rs::fragments_made_before_a_reduction_are_sent_as_they_are`; mutation-check | S | truth-2 |
-| RFC9260-6.9-9 | `rfc9260.md` | Fragment size accounts for a bundled SACK | untested | F | `bundling_test.rs::a_sack_travels_with_outbound_data`; mutation-check | S | truth-2 |
-| RFC9260-7.2.5.1-2 | `rfc9260.md` | A DSCP change that changes queues resets congestion control | untested | F | `data_channel_api_rtc2rtc.rs::a_new_codepoint_restarts_the_associations_congestion_control`; mutation-check | S | truth-2 |
+| RFC7627-5.4-3 | `rfc7627.md` | Resumptions that drop the extension are aborted | untested | F | Needs the CI run of mutation mut/truth-2-ems-resume | S | truth-2 |
+| RFC8446-4.2.5-2 | `rfc8446.md` | If the server has included a non-empty filters list, the client ... | untested | F | Needs the CI run of mutation mut/truth-2-oid-missing-extension | S | truth-2 |
+| RFC8446-4.2.5-3 | `rfc8446.md` | For each extension OID recognized by the client, all of the specified ... | untested | F | Needs the CI run of mutation mut/truth-2-oid-values | S | truth-2 |
+| RFC8446-4.2.5-4 | `rfc8446.md` | However, the client MUST ignore and skip any unrecognized certificate ... | untested | F | Needs the CI run of mutation mut/truth-2-oid-unknown | S | truth-2 |
+| RFC9260-6.1-11 | `rfc9260.md` | Rule B: the breach is one packet only | untested | F | Needs the CI run of mutation mut/truth-2-rule-b | S | truth-2 |
+| RFC9260-6.9-4 | `rfc9260.md` | Without fragmentation, an oversized send returns an error | untested | F | Needs the CI run of mutation mut/truth-2-no-fragmentation-check | S | truth-2 |
+| RFC9260-6.9-9 | `rfc9260.md` | Fragment size accounts for a bundled SACK | untested | F | Needs the CI run of mutation mut/truth-2-sack-room | S | truth-2 |
+| RFC9260-7.2.5.1-2 | `rfc9260.md` | A DSCP change that changes queues resets congestion control | untested | F | Needs the CI run of mutation mut/truth-2-dscp-restart | S | truth-2 |
 
 ## Closed since classified
 
