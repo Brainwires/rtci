@@ -1662,10 +1662,11 @@ impl SettingEngineBuilder {
     /// Off by default, and in the `Rfc`, `Chrome` and `Performance` profiles; on in
     /// `StrictRfc`. Off, the crypto provider signs with its hedged nonce (ring and AWS-LC mix
     /// the private key and the digest with fresh randomness), as BoringSSL does in Chrome
-    /// (`crypto/fipsmodule/ecdsa/ecdsa.cc.inc`), and as draft-ietf-tls-rfc8446bis-14 warns
-    /// about the RFC form: "Note that purely deterministic ECC signatures such as
-    /// deterministic ECDSA and EdDSA may be vulnerable to certain side-channel and fault
-    /// injection attacks in easily accessible IoT devices."
+    /// (`crypto/fipsmodule/ecdsa/ecdsa.cc.inc`), and as RFC 9846 (Standards Track, July 2026,
+    /// which obsoletes RFC 8446) warns about the RFC form in its appendix C.3: "Note that
+    /// purely deterministic Elliptic Curve Cryptography (ECC) signatures such as deterministic
+    /// ECDSA and EdDSA may be vulnerable to certain side-channel and fault injection attacks
+    /// in easily accessible Internet of Things (IoT) devices."
     ///
     /// The RFC 6979 signer is built only with the `ecdsa-rfc6979` cargo feature of `rtci`
     /// (RustCrypto's `p256` / `p384`). With the setting on and the feature off, building the

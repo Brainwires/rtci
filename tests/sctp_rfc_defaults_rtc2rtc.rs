@@ -698,7 +698,7 @@ fn path_mtu_discovery_can_be_turned_off() -> Result<()> {
 
 /// RFC 9260 section 6.9: "Once a user message is fragmented, it cannot be re-fragmented.
 /// Instead, if the PMTU has been reduced, then IP fragmentation MUST be used." Path MTU
-/// discovery has grown the packets to a 1400-byte path; a 100 000-byte message is cut into
+/// discovery has grown the packets to a 1400-byte path; a 65 536-byte message is cut into
 /// fragments of that size and its first datagrams are lost; then the path shrinks to 1250
 /// bytes and the driver reports it. The path fragments a datagram sent with DF clear and
 /// drops one sent with DF set, as IPv4 routers do. The older fragments, which SCTP sends as
@@ -738,7 +738,8 @@ fn fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it() -> 
         // The message is cut at the large size; what leaves of it at once is lost.
         let now = pair.now;
         let before = pair.answerer.received.len();
-        let message = vec![2u8; 100_000];
+        // The largest message the peer takes (a=max-message-size 65536, RFC 8841 6.1).
+        let message = vec![2u8; 65_536];
         pair.offerer
             .pc
             .data_channel(local)

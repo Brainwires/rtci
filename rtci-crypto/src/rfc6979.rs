@@ -3,10 +3,12 @@
 //! RFC 8446 appendix C.3: "It is RECOMMENDED that implementations implement "deterministic
 //! ECDSA" as specified in [RFC6979]." Neither provider signs that way: ring and AWS-LC draw the
 //! nonce `k` from their random source, mixed with the private key and the digest (a hedged
-//! nonce, as BoringSSL's `crypto/fipsmodule/ecdsa/ecdsa.cc.inc` does). draft-ietf-tls-rfc8446bis-14
-//! keeps the recommendation and adds: "Note that purely deterministic ECC signatures such as
+//! nonce, as BoringSSL's `crypto/fipsmodule/ecdsa/ecdsa.cc.inc` does). RFC 9846 (Standards
+//! Track, July 2026), which obsoletes RFC 8446, keeps the recommendation in its appendix C.3 and
+//! adds: "Note that purely deterministic Elliptic Curve Cryptography (ECC) signatures such as
 //! deterministic ECDSA and EdDSA may be vulnerable to certain side-channel and fault injection
-//! attacks in easily accessible IoT devices." The providers' hedged nonce is therefore the
+//! attacks in easily accessible Internet of Things (IoT) devices." The providers' hedged nonce
+//! is therefore the
 //! default, and the RFC 6979 form is available where it is asked for
 //! (`SettingEngineBuilder::with_deterministic_ecdsa` in `rtci`, on in its `StrictRfc` profile).
 //!

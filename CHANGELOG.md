@@ -440,7 +440,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   19 crates join the graph with the feature, none without it. rtci-crypto:
   `rfc6979::deterministic_ecdsa(key)`, tested against the RFC 6979 A.2.5 and A.2.6 vectors.
   The default stays the providers' hedged nonce, as BoringSSL's, which
-  draft-ietf-tls-rfc8446bis-14 cautions about the purely deterministic form for.
+  RFC 9846 (July 2026, which obsoletes RFC 8446) cautions about the purely deterministic form for.
 
 - rtci-dtls: `State::extended_master_secret()`: whether the session keys are bound to the
   handshake (always under DTLS 1.3; under DTLS 1.2 with RFC 7627), as RFC 8446 appendix D asks

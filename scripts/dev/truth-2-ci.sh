@@ -31,7 +31,7 @@ pairs_sctp=(
   "rtci-sctp|the_last_chunk_sent_may_cross_the_window_by_less_than_a_packet|rule-b-2"
 )
 pairs_df=(
-  "rtci|fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it|pre-reduction-df-2|sctp_rfc_defaults_rtc2rtc"
+  "rtci|fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it|pre-reduction-df-3|sctp_rfc_defaults_rtc2rtc"
 )
 pairs_d23=(
   "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-2"
@@ -73,7 +73,7 @@ for pair in "${pairs[@]}"; do
   "$root/scripts/dev/run-at-commits.sh" "cargo test -p $crate $kind -- $test 2>&1 | tail -n 40; exit \${PIPESTATUS[0]}" "$head" "$mut" \
     | grep -E '^VERDICT'
   for sha in "$head" "$mut"; do
-    failed=$(grep -E '^test .* FAILED|panicked at' "$out/$sha.log" 2>/dev/null | head -n 3 | tr '\n' ' ')
+    failed=$(grep -E -A2 '^test .* FAILED|panicked at|^Error: ' "$out/$sha.log" 2>/dev/null | head -n 8 | tr '\n' ' ')
     echo "  $sha: ${failed:-no failure}"
   done
 done
