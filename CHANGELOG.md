@@ -77,6 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Unselected TCP connections and TURN allocations are let go three seconds after ICE selects a
+  pair** (`conf/truth-1-ice-turn`, RFC 8445 section 8.3.1: "the agent SHOULD wait an additional
+  three seconds"). They were closed as soon as a pair was selected (RFC 6544 section 8, RFC
+  6544 section 11.2); a pair selected anew starts the wait over.
+
 - **TURN channels wait until ICE selects the relayed pair** (`conf/truth-1-ice-turn`, RFC 8445
   section 7.2.1: "it is RECOMMENDED that the agent defer creation of a TURN channel until ICE
   completes"). The engine's TURN client bound a channel to a peer at the first datagram sent

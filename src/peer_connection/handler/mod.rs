@@ -1462,6 +1462,9 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         if let Some(srflx) = self.srflx_poll_timeout() {
             eto = Some(eto.map_or(srflx, |curr| curr.min(srflx)));
         }
+        if let Some(grace) = self.conclusion_timeout() {
+            eto = Some(eto.map_or(grace, |curr| curr.min(grace)));
+        }
         if let Some(wait) = self.srtp_rekeying_wait_timeout() {
             eto = Some(eto.map_or(wait, |curr| curr.min(wait)));
         }

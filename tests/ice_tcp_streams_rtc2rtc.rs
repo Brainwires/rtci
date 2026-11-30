@@ -226,8 +226,9 @@ fn an_ice_restart_does_not_close_the_selected_tcp_connection() -> Result<()> {
         |_, _| {},
     )?;
     // The connections of pairs that were not selected close once ICE has completed (RFC
-    // 6544 section 8); what stays open carries the selected pair.
-    let until = net.elapsed() + Duration::from_secs(3);
+    // 6544 section 8), three seconds after the selection (RFC 8445 section 8.3.1); what stays
+    // open carries the selected pair.
+    let until = net.elapsed() + Duration::from_secs(5);
     while net.elapsed() < until {
         net.step(&mut peers);
         net.advance(&mut peers);

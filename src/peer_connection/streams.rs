@@ -152,7 +152,19 @@ pub(crate) struct EngineStreams {
     pub(crate) turn: super::turn_streams::EngineTurn,
     /// The engine's Binding requests to STUN servers.
     pub(crate) srflx: super::srflx::EngineSrflx,
+    /// Per transport, the selected pair (local, remote) and when it was first seen selected:
+    /// connections and allocations that did not become the selected pair's are let go
+    /// [`CONCLUSION_GRACE`] after that, not at once ([`RTCPeerConnection::ice_settled`]).
+    concluded: Vec<(TransportId, (SocketAddr, SocketAddr), Instant)>,
 }
+
+/// RFC 8445 section 8.3.1: "Once a checklist has reached the Completed state, the agent SHOULD
+/// wait an additional three seconds, and then it can cease responding to checks or generating
+/// triggered checks on all local candidates other than the ones that became selected
+/// candidates. ... The three-second delay handles cases when aggressive nomination is used,
+/// and the selected pairs can quickly change after ICE has completed." RFC 6544 section 8 then
+/// closes the TCP connections that are not the selected pair's, for the same race.
+pub(crate) const CONCLUSION_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl EngineStreams {
     pub(crate) fn new(
@@ -176,6 +188,7 @@ impl EngineStreams {
             lite_updates: HashSet::new(),
             end_of_gathering_deferred: HashSet::new(),
             unroutable: 0,
+            concluded: Vec::new(),
         }
     }
 
@@ -320,6 +333,45 @@ pub(crate) fn tcp_context(local: SocketAddr, peer: SocketAddr) -> TransportConte
 }
 
 impl RTCPeerConnection {
+    /// Whether ICE of `transport` has had a pair selected for [`CONCLUSION_GRACE`]: the same
+    /// pair, since a new selected pair starts the wait over. Before that, nothing that is not
+    /// the selected pair's is closed.
+    pub(crate) fn ice_settled(&mut self, transport: TransportId) -> bool {
+        let now = self.pipeline_context.now;
+        let pair = self
+            .ice_transport_of(transport)
+            .agent
+            .get_selected_candidate_pair()
+            .map(|(local, remote)| (local.addr(), remote.addr()));
+        let concluded = &mut self.streams.concluded;
+        let Some(pair) = pair else {
+            concluded.retain(|(t, _, _)| *t != transport);
+            return false;
+        };
+        match concluded.iter_mut().find(|(t, _, _)| *t == transport) {
+            Some(entry) if entry.1 == pair => now >= entry.2 + CONCLUSION_GRACE,
+            Some(entry) => {
+                *entry = (transport, pair, now);
+                false
+            }
+            None => {
+                concluded.push((transport, pair, now));
+                false
+            }
+        }
+    }
+
+    /// When the next [`CONCLUSION_GRACE`] ends, for `poll_timeout`.
+    pub(crate) fn conclusion_timeout(&self) -> Option<Instant> {
+        let now = self.pipeline_context.now;
+        self.streams
+            .concluded
+            .iter()
+            .map(|(_, _, at)| *at + CONCLUSION_GRACE)
+            .filter(|end| *end > now)
+            .min()
+    }
+
     /// The next thing the driver is to do with a socket: listen for, open, close or reset a
     /// TCP connection. Poll it, as `poll_write`, after each input. See
     /// [`rtci::shared::stream`](shared::stream) for the commands and the module documentation
@@ -1134,6 +1186,11 @@ impl RTCPeerConnection {
             {
                 continue;
             }
+            // RFC 8445 section 8.3.1: three seconds after the pair was selected.
+            if !self.ice_settled(*t) {
+                continue;
+            }
+            let agent = &self.ice_transport_of(*t).agent;
             let Some(path) = agent.media_path() else {
                 continue;
             };

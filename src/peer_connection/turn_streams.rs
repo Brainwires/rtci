@@ -1535,11 +1535,10 @@ impl RTCPeerConnection {
             if link.retiring {
                 continue;
             }
-            let completed = self
-                .ice_transport_of(link.transport)
-                .agent
-                .get_selected_candidate_pair()
-                .is_some();
+            let transport = link.transport;
+            // RFC 8445 section 8.3.1: three seconds after the pair was selected.
+            let completed = self.ice_settled(transport);
+            let link = &self.streams.turn.links[index];
             if !completed || link.relay.is_none() || self.relay_in_use(index) {
                 continue;
             }
