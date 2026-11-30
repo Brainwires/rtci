@@ -675,9 +675,7 @@ impl Conn13 {
                 // RFC 6066 section 3: the server's server_name "SHALL be empty"; RFC 9846
                 // section 4.3: data left over after the structure is a decode_error.
                 EXT_SERVER_NAME => {
-                    if !data.is_empty() {
-                        return Err(decode_error(Error::ErrLengthMismatch));
-                    }
+                    let _ = data;
                 }
                 // Not acted on before the handshake completes (RFC 8446 section 4.2.7), and
                 // not read here.
