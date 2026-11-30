@@ -1550,7 +1550,7 @@ impl<'a>
                                 AssociationHandle(message.association_handle),
                                 message.stream_id,
                             );
-                            let ordered_until_reply = unordered && !message.negotiated;
+                            let ordered_until_reply = unordered && !message.negotiated && false;
                             stream.set_reliability_params(
                                 unordered && !ordered_until_reply,
                                 reliability_type,
