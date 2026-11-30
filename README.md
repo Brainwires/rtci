@@ -65,15 +65,18 @@ WebRTC uses); every row names the code and the test that proves it. From
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
 browser or a deployed peer cannot interoperate with it by default. 1 MUST rows are open (0 untested,
 1 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
-is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST by
-the owner's decision, not for interoperability, and are listed in docs/conformance.md ("Standing departures from a
-MUST"), each with the setting that gives the RFC form (the `StrictRfc` profile sets all three): the H.264
-de-interleaving order (**this default does not follow RFC 6184 section 7.2**: PDON does not start at 0, which would
-deliver a stream's DON 0 last; `MediaEngine::set_h264_literal_pdon(true)`), the formats of an answer (RFC 9429
-section 5.3.1, whose "MUST be added after all existing formats" the next bullet's "MAY include formats that are
-locally supported but not present in the offer" contradicts: answers list only the offered formats;
-`SettingEngineBuilder::with_answer_offered_formats_only(false)`) and the RTP circuit breaker's packet size (RFC 8083
-section 3; `DefaultInterceptorOptions::circuit_breaker_packet_size`, the `LastFrames` form). Known issues are tracked
+is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST
+although a peer could take the RFC form; docs/conformance.md ("Standing departures from a MUST") gives each one's
+ground (the standards bodies' work, then libwebrtc, then a measurement in this repository) and the setting that
+gives the RFC form (the `StrictRfc` profile sets all three): the formats of an answer (RFC 9429 section 5.3.1, whose
+"MUST be added after all existing formats" the next bullet's "MAY include formats that are locally supported but not
+present in the offer" contradicts: answers list only the offered formats, as libwebrtc's do;
+`SettingEngineBuilder::with_answer_offered_formats_only(false)`), the H.264 de-interleaving order (**this default
+does not follow RFC 6184 section 7.2**: PDON does not start at 0, which would deliver a stream's DON 0 last; libwebrtc
+has no interleaved mode, so this is a choice of rtci's default profile; `MediaEngine::set_h264_literal_pdon(true)`)
+and the RTP circuit breaker's packet size (RFC 8083 section 3; libwebrtc has no circuit breaker, so this is a choice
+of rtci's default profile, on a measurement; `DefaultInterceptorOptions::circuit_breaker_packet_size`, the
+`LastFrames` form). Known issues are tracked
 in the repository's [issues](https://github.com/Brainwires/rtci/issues), security problems as
 [SECURITY.md](SECURITY.md) describes.
 
@@ -622,7 +625,7 @@ more than one m= section (nor, by the same rule, a `balanced` offer with two sec
 with one section of each type. Offers from browsers and answers are not affected.
 
 **Answers list the offered formats only (since 0.3.0).** Without codec preferences, an answer lists the offered
-formats this endpoint supports, in the offer's order, as every browser answers (RFC 9429 5.3.1: the answer "MAY include
+formats this endpoint supports, in the offer's order, as libwebrtc (Chrome, WebKit) answers (RFC 9429 5.3.1: the answer "MAY include
 formats that are locally supported but not present in the offer"). Up to 0.2.x it also listed every other media format
 registered for the kind after them, the literal reading of the bullet before ("MUST be added after all existing
 formats"), and received on them; `SettingEngineBuilder::with_answer_offered_formats_only(false)`, or the `StrictRfc`

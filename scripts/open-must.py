@@ -187,7 +187,7 @@ def render(rows: list[dict[str, str]], classes: dict[str, dict[str, str]]) -> st
         f"- Work in code and tests (classes B, C, D, F): {rows_n(len(work))}, "
         + ", ".join(f"{sizes[s]} of size {s}" for s in SIZES)
         + ". They are listed below by owner and size.",
-        f"- Owner decisions (class E with a proposal: `n/a`, or an engine-side guarantee to test):"
+        f"- Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test):"
         f" {rows_n(len(decide))}.",
         f"- Never testable inside this engine (class E, reason stated): {rows_n(len(never))}"
         + (":" if never else "."),
@@ -196,7 +196,7 @@ def render(rows: list[dict[str, str]], classes: dict[str, dict[str, str]]) -> st
         out.append(f"  - {r['ID']} (`{r['file']}`): {cell(classes[r['ID']]['close'])}")
     out += [
         "",
-        "Class C rows that say \"Owner decision\" are implemented as a setting whose default differs",
+        "Class C rows that say \"Decision\" are implemented as a setting whose default differs",
         "for a reason that is not a failing cell or peer (measured performance, a design rule); they",
         "become `setting` only if such a cell is named, or close when the default changes.",
         "",

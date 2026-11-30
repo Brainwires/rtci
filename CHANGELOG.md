@@ -246,8 +246,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (docs/key-erasure.md).
 - **DTLS 1.2 server: the HelloVerifyRequest carries the ServerHello's version, DTLS 1.2**
   (`conf/must-3-last-open-rows`; on the wire; RFC 6347 4.2.1: "The server MUST use the same
-  version number in the HelloVerifyRequest that it would use when sending a ServerHello"; owner
-  ruling 2026-11-29, "the MUST governs, the SHOULD gives"). The HelloVerifyRequest's
+  version number in the HelloVerifyRequest that it would use when sending a ServerHello"; a MUST
+  outranks a SHOULD of the same section, RFC 2119; recorded 2026-11-29). The HelloVerifyRequest's
   server_version is now fe fd (was fe ff, the same section's SHOULD, "DTLS 1.2 server
   implementations SHOULD use DTLS version 1.0 regardless of the version of TLS that is expected
   to be negotiated", which OpenSSL follows), on the endpoint path and on the connection's own
@@ -566,6 +566,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **Every default that is not the RFC text states its ground, in a fixed order**
+  (`conf/docs-6-departures-grounds`). `docs/conformance/audit/RULES.md` gains "Grounds for a
+  default that is not the RFC text": the standards bodies' current work first, then libwebrtc
+  as shipped in Chrome (then Firefox and WebKit), then a recorded measurement; who decided and
+  when is provenance, never the ground, and a default none of the three supports is called a
+  choice of rtci's default profile. `docs/conformance.md` "Standing departures from a MUST" and
+  "... from a SHOULD" are rewritten on it: per entry the ground (a defect or self-contradiction
+  in the RFC text, quoted with its arithmetic; libwebrtc's behaviour with file, function and
+  revision, re-read at c048ba6a; the measurement), what a peer can observe, the errata and
+  drafts (none found for RFC 6184 7.2.2, RFC 9429 5.3.1, RFC 8083 3 or RFC 5764 3, re-checked
+  2026-11-29) and the setting / `StrictRfc` form. libwebrtc has no H.264 interleaved mode and
+  no RTP circuit breaker, so the PDON and packet-size defaults are now said to be choices of
+  rtci's default profile. README, FORK.md, `docs/behaviour-profiles.md` (and its generator's
+  README check, which no longer needs "by the owner's decision"), the draft-work and
+  spec-issues registers, the audit notes and the rustdoc of `set_h264_literal_pdon` and the
+  H.264 de-interleaving buffer drop "owner decision" as a reason. Corrections found on the way:
+  the "Not implemented, on purpose" row for RFC 8842 5.1, 5.2 and 5.5 is removed (all three are
+  implemented and `tested`); the SHOULD section no longer says `StrictRfc` leaves RFC 5764 3
+  off (it turns it on); RFC9429-5.2.1-13 no longer says Chrome writes one ICE credential pair
+  per session (libwebrtc draws one per transport); draft-work row 15 records that RFC 9429
+  5.11's refusal is the default since jsep-94; the `nack_retransmission_rate_limit` profile
+  note names the current default, WithinTarget. No behaviour changes.
 - **What other implementations do, read in their source, for four opted-out SHOULD rows**
   (`conf/audit-13-precedent-of-other-implementations`): GCC-5.5-15 (libwebrtc updates the
   delay-based estimate per transport feedback, at the 5% / 50 to 250 ms interval of the
@@ -582,8 +604,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   engine signs through `SigningKey` without holding the key). RFC8842-5.5-3 stays `partial`
   (its note says what would close it, and that the text is a NOTE without an RFC 2119 keyword).
 - **Audit rules: `conflict` covers two clauses of one specification** (`conf/must-3-last-open-rows`;
-  RULES.md amended 2026-11-29, coordinator decision and owner ruling under the owner's
-  contradiction rule). Four conditions: the contradiction is a spec-issues.md row quoting both
+  RULES.md amended 2026-11-29, under the contradiction rule of 2026-11-27). Four conditions: the contradiction is a spec-issues.md row quoting both
   clauses; both forms are implemented and mutation-tested; the governing form is the
   contradiction rule's, with its evidence cited (absent a Verified erratum, a MUST outranks a
   SHOULD or MAY of the same section, unless draft work says otherwise; a Reported erratum alone

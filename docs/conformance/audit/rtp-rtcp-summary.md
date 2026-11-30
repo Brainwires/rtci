@@ -67,8 +67,9 @@ Notes on reading the table:
   them. The FlexFEC coder is draft-03 and is audited in its own file.
 - `rfc8835.md` lists ICE/TURN/DTLS/SCTP clauses for completeness; their proof is in those areas'
   files, and ten of them are `untested` here for that reason.
-- Two rows are deliberate deviations recorded as `violated` and should stay: FLEXFEC03-4.2-17
-  (mask bit origin, as libwebrtc and RFC 8627) and FLEXFEC03-5.1-5 (subtype `flexfec-03`).
+- Two rows follow libwebrtc, the only draft-03 peer, against the draft's letter (`n/a`; D4 in
+  `docs/conformance.md`): FLEXFEC03-4.2-17 (mask bit origin, as libwebrtc and RFC 8627) and
+  FLEXFEC03-5.1-5 (subtype `flexfec-03`).
 - Several specs with little BCP 14 language (the TWCC and GCC drafts, RFC 8852, the AV1
   dependency descriptor) have levels implied by the text; the files mark them.
 

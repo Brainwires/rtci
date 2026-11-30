@@ -145,8 +145,8 @@ impl RTCRtpCodec {
     /// **This default does not follow RFC 6184 section 7.2.** The RFC initialises PDON to 0,
     /// so a NAL unit whose DON is 0 is at the largest DON distance (65536) and a stream
     /// numbered from DON 0 has its first NAL unit passed on last; here, until a NAL unit has
-    /// been passed on, PDON is the DON just before the earliest one buffered (owner decision,
-    /// 2026-11-26; `docs/conformance.md`, "Standing departures from a MUST").
+    /// been passed on, PDON is the DON just before the earliest one buffered (a choice of rtci's
+    /// default, with its ground in `docs/conformance.md`, "Standing departures from a MUST").
     /// [`MediaEngine::h264_depacketizer`] with [`MediaEngine::set_h264_literal_pdon`]`(true)`,
     /// which the `StrictRfc` behaviour profile sets, gives the RFC's form
     /// ([`H264DeinterleavingBuffer::with_literal_pdon`]).
