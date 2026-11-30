@@ -862,9 +862,8 @@ impl Conn13 {
                 self.datagrams.push_back(std::mem::take(&mut datagram));
             }
             datagram.extend_from_slice(&record);
-            if ends_datagram {
-                self.datagrams.push_back(std::mem::take(&mut datagram));
-            }
+            // MUTATION: a record without its length does not end its datagram.
+            let _ = ends_datagram;
         }
         if !datagram.is_empty() {
             self.datagrams.push_back(datagram);
