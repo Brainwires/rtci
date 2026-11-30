@@ -63,8 +63,9 @@ fn a_closed_window_checks_each_stream_for_parts_once() -> Result<()> {
 }
 
 /// 2,000 messages queued on stream 1 (none sent), then 300 rounds of the peer resetting
-/// stream 1 and opening it again with a DATA chunk: the first reset numbers the queued
-/// messages, the others have none of their generation to number and walk nothing.
+/// stream 1 and opening it again with a DATA chunk (read, so the next reset need not wait
+/// for it): the first reset numbers the queued messages, the others have none of their
+/// generation to number and walk nothing.
 #[test]
 fn a_stream_reset_walks_its_queued_messages_only_to_number_them() -> Result<()> {
     const QUEUED: u32 = 2000;
@@ -87,6 +88,12 @@ fn a_stream_reset_walks_its_queued_messages_only_to_number_them() -> Result<()> 
             "precondition: stream 1 reset in round {k}"
         );
         a.handle_data(&message(cum.wrapping_add(1), 1, 0))?;
+        // The message is read: a stream holding a message not read yet is not reset until
+        // it is (`streams_awaiting_drain`), and the next round's reset would wait for it.
+        assert!(
+            a.stream(1)?.read_sctp()?.is_some(),
+            "precondition: the message reopened stream 1"
+        );
     }
     let walked = a.pending_queue.numbering_walked - before;
     let bound = QUEUED as usize + 2 * ROUNDS as usize + 2;
