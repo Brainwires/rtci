@@ -555,10 +555,12 @@ jobs:
         run: cargo test --release --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
       - name: No SRTP key is left in a dead stack frame (portable paths)
         if: ${{ !matrix.control }}
-        run: cargo test --release --package rtci-srtp --features crypto-aws-lc-rs --test key_residue -- --nocapture
+        # One test at a time (each also takes the binary's own lock): a predictable run time
+        # under emulation.
+        run: cargo test --release --package rtci-srtp --features crypto-aws-lc-rs --test key_residue -- --nocapture --test-threads=1
       - name: No DTLS key is left in a dead stack frame (portable paths)
         if: ${{ !matrix.control }}
-        run: cargo test --release --package rtci-dtls --features crypto-aws-lc-rs --test key_residue -- --nocapture
+        run: cargo test --release --package rtci-dtls --features crypto-aws-lc-rs --test key_residue -- --nocapture --test-threads=1
       - name: No key is left in freed memory (portable paths)
         if: ${{ !matrix.control }}
         run: |
