@@ -166,6 +166,16 @@ pub(crate) fn reconstruct_sequence_number(truncated: u64, bits: u32, expected: u
     }
 }
 
+/// The per-record nonce of `iv` (12 bytes) and `sequence`: see `RecordKeys::nonce`.
+fn nonce_of(iv: &[u8], sequence: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(iv);
+    for (byte, sequence_byte) in nonce[4..].iter_mut().zip(sequence.to_be_bytes()) {
+        *byte ^= sequence_byte;
+    }
+    nonce
+}
+
 /// The keys that protect one direction of one epoch.
 ///
 /// The IV is held in the heap, in a zeroizing buffer: the epochs that own these keys live in
@@ -210,13 +220,9 @@ impl RecordKeys {
     /// The per-record nonce (RFC 8446 section 5.3): the 64-bit sequence number, padded on the
     /// left to the IV's length, XORed with the IV. The epoch is not part of it (RFC 9147
     /// section 4): each epoch has its own keys.
+    #[cfg(test)]
     fn nonce(&self, sequence: u64) -> [u8; 12] {
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(self.iv.as_ref());
-        for (byte, sequence_byte) in nonce[4..].iter_mut().zip(sequence.to_be_bytes()) {
-            *byte ^= sequence_byte;
-        }
-        nonce
+        nonce_of(self.iv.as_ref(), sequence)
     }
 
     /// XORs the sequence number in `record`'s header with the mask of the record's first 16
@@ -328,15 +334,30 @@ impl RecordKeys {
         record.push(content_type);
         record.resize(header_len + inner_len, 0);
         let mut tag = vec![0u8; self.tag_len];
-        let nonce = self.nonce(number.sequence);
-        self.aead
-            .seal_in_place(
+        // The nonce of sequence number 0 is the write IV itself: it is built, and the AEAD
+        // called, as one record operation (on the private stack, where there is one), so that
+        // no copy of it is left in an ordinary stack frame.
+        let mut failure = None;
+        let aead = &mut self.aead;
+        let iv = &self.iv;
+        let sealed = crypto::key_stack::record_operation(|| {
+            let nonce = nonce_of(iv.as_ref(), number.sequence);
+            match aead.seal_in_place(
                 &nonce,
                 &additional_data,
                 &mut record[header_len..],
                 &mut tag,
-            )
-            .map_err(|error| Error::Crypto(error.to_string()))?;
+            ) {
+                Ok(()) => true,
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    false
+                }
+            }
+        });
+        if !sealed {
+            return Err(Error::Crypto(failure.unwrap_or_default()));
+        }
         record.extend_from_slice(&tag);
 
         self.mask_sequence_number(&mut record, sequence, header_len)?;
@@ -375,10 +396,16 @@ impl RecordKeys {
             return Err(Error::ErrInvalidPacketLength);
         }
         let (ciphertext, tag) = protected.split_at_mut(protected.len() - self.tag_len);
-        let nonce = self.nonce(sequence);
-        self.aead
-            .open_in_place(&nonce, additional_data, ciphertext, tag)
-            .map_err(|_| Error::ErrInvalidMac)?;
+        let aead = &mut self.aead;
+        let iv = &self.iv;
+        let opened = crypto::key_stack::record_operation(|| {
+            let nonce = nonce_of(iv.as_ref(), sequence);
+            aead.open_in_place(&nonce, additional_data, ciphertext, tag)
+                .is_ok()
+        });
+        if !opened {
+            return Err(Error::ErrInvalidMac);
+        }
 
         // DTLSInnerPlaintext: content, the type, then zeros (RFC 8446 section 5.4).
         let Some(type_at) = ciphertext.iter().rposition(|byte| *byte != 0) else {

@@ -111,7 +111,12 @@ impl KeySchedule {
         prefix: &'static str,
         psk: &[u8],
     ) -> Result<Self> {
-        let early = hkdf_extract(crypto, suite.hmac(), &[], psk).map_err(crypto_error)?;
+        // On an erased stack of its own (the private stack, where there is one): the HMAC
+        // leaves the Early Secret in the provider's frames. Until key set-up moved to the
+        // private stack the overwrite of the ordinary stack after the next `expand_label`
+        // reached those frames; it no longer touches the ordinary stack.
+        let early = crypto::on_erased_stack(|| hkdf_extract(crypto, suite.hmac(), &[], psk))
+            .map_err(crypto_error)?;
         Ok(Self {
             suite,
             prefix,
@@ -200,11 +205,11 @@ impl KeySchedule {
     fn advance(&mut self, crypto: &dyn RTCCrypto, input: &[u8]) -> Result<()> {
         let empty_hash = crypto.hash(self.suite.hash(), &[]).map_err(crypto_error)?;
         let salt = self.derive_secret(crypto, self.current.as_ref(), "derived", &empty_hash)?;
-        // Not on an erased stack of its own: every caller derives a secret with
-        // `expand_label` right after, whose overwrite reaches the frames this HMAC left
-        // (tests/key_residue.rs measures it: wrapping this changed nothing it finds).
-        self.current =
-            hkdf_extract(crypto, self.suite.hmac(), salt.as_ref(), input).map_err(crypto_error)?;
+        // On an erased stack of its own, as in `with_psk`.
+        self.current = crypto::on_erased_stack(|| {
+            hkdf_extract(crypto, self.suite.hmac(), salt.as_ref(), input)
+        })
+        .map_err(crypto_error)?;
         Ok(())
     }
 

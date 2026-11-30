@@ -16,7 +16,7 @@
 //!
 //! # What is guaranteed, and why
 //!
-//! Terms. A stack is *held* by its thread from [`native::enter`] to [`native::Stack::leave`]
+//! Terms. A stack is *held* by its thread from `native::enter` to `native::Stack::leave`
 //! of its outermost operation (`OWNER` in its state word), and by a thread that wipes it from
 //! elsewhere for the duration of the wipe (`WIPER`). Only the stack's own thread sets `OWNER`;
 //! `WIPER` is set only with the registry lock held. Both are taken with a compare-and-swap on
@@ -25,9 +25,9 @@
 //!
 //! 1. **Containment.** While a record operation runs, the stack pointer is inside the private
 //!    region, so every frame of the operation, the provider's included, lies there. What
-//!    crosses back to the ordinary stack is the operation's result, a [`Plain`] value (every
+//!    crosses back to the ordinary stack is the operation's result, a `Plain` value (every
 //!    byte initialised, so no stale byte travels in it), written through a pointer. A set-up
-//!    operation ([`setup`], `crypto::on_erased_stack`) starts on a clean (all zero) private
+//!    operation (`setup`, `crypto::on_erased_stack`) starts on a clean (all zero) private
 //!    stack and may return any value: bytes of that value no field writes were zero when the
 //!    frames that built it were entered.
 //! 2. **Retirement.** [`key_retired`] returns only when every registered stack is, or was at
@@ -119,6 +119,19 @@ pub fn mechanism() -> Mechanism {
 /// stack holds anything it is one atomic load.
 pub fn key_retired() {
     native::retire();
+}
+
+/// Runs one record operation of the engine's own on the private stack, where the build has
+/// one and while [`crate::set_record_stack_erasure`] is on; as it is otherwise. `work` says
+/// whether it succeeded and hands everything else back through what it borrows.
+///
+/// For record work that builds a value derived from key material in its own frame before it
+/// calls the provider, and that the provider may be called directly for: the DTLS 1.3 record
+/// nonce is the write IV XORed with the sequence number, so the nonce of a record with
+/// sequence number 0 is the IV, in the frame that built it and in the provider's.
+#[inline]
+pub fn record_operation(work: impl FnOnce() -> bool) -> bool {
+    crate::secret::on_key_stack::<{ crate::secret::record_depth::ENGINE_RECORD }, bool>(work)
 }
 
 /// A value every byte of which is initialised: no padding, no enum whose variants leave bytes

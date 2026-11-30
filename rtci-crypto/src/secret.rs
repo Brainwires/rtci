@@ -262,6 +262,10 @@ pub(crate) mod record_depth {
     /// optimised; the probe of `rtci-srtp/tests/key_residue.rs` prints what each step used.
     /// (On an ordinary stack the overwrite after key set-up is [`super::SCRUB_STACK_BYTES`].)
     pub(crate) const KEY_SETUP: usize = optimised(16 * 1024);
+    /// A record operation the engine itself puts on the private stack
+    /// ([`crate::key_stack::record_operation`]): its own frames and a provider call that is
+    /// otherwise made directly. The deepest provider record path measured is 5.3 KiB.
+    pub(crate) const ENGINE_RECORD: usize = optimised(8 * 1024);
 }
 
 /// Whether RustCrypto's `aes` uses AES hardware on this CPU, by the test it makes itself
