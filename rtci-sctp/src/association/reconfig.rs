@@ -1002,11 +1002,11 @@ impl Association {
             let named = stored.stream_identifiers.clone();
             // Each stream named is taken out by key (perf-1: a pass over every stream
             // remembered, each looked for in the list).
-            for id in &named {
+            // MUTATION: a pass over every stream remembered.
+            self.skipped_on_absent_streams.retain(|(id, _), _| {
                 work(1);
-                self.skipped_on_absent_streams.remove(&(*id, false));
-                self.skipped_on_absent_streams.remove(&(*id, true));
-            }
+                !named.contains(id)
+            });
             let draining = self.streams_awaiting_drain(&named);
             // A set to look the streams up in (perf-1: each looked for in the list).
             let draining_set: FxHashSet<u16> = draining.iter().copied().collect();
