@@ -250,7 +250,7 @@ pub(crate) fn regular_decision(
     let t_rr_current_interval = (random + 0.5) * t_rr_interval;
     if after(t_rr_last, t_rr_current_interval) <= tn {
         RegularDecision::Send
-    } else if feedback_waiting {
+    } else if feedback_waiting && false {
         RegularDecision::SendFeedbackOnly
     } else {
         RegularDecision::Suppress
