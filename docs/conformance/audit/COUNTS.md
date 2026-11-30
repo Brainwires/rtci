@@ -13,11 +13,11 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
-| MUST | 5113 | 28 | 12 | 0 | 0 | 0 | 0 | 607 | 5760 |
-| SHOULD | 993 | 12 | 3 | 0 | 0 | 0 | 0 | 305 | 1313 |
-| MAY | 508 | 2 | 1 | 11 | 22 | 68 | 0 | 170 | 782 |
+| MUST | 5152 | 28 | 12 | 0 | 0 | 0 | 0 | 579 | 5771 |
+| SHOULD | 1019 | 13 | 3 | 0 | 0 | 0 | 0 | 281 | 1316 |
+| MAY | 508 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 783 |
 | PROC | 75 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 81 |
-| all | 6689 | 42 | 16 | 12 | 25 | 69 | 0 | 1083 | 7936 |
+| all | 6754 | 43 | 16 | 12 | 25 | 69 | 0 | 1032 | 7951 |
 
 ## RFC behaviour tested
 
@@ -26,8 +26,8 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
-| MUST | 5153 | 5153 | 100.0 | 5113 | 99.2 |
-| SHOULD | 1008 | 1008 | 100.0 | 993 | 98.5 |
+| MUST | 5192 | 5192 | 100.0 | 5152 | 99.2 |
+| SHOULD | 1035 | 1035 | 100.0 | 1019 | 98.5 |
 | MAY | 612 | 511 | 83.5 | 508 | 83.0 |
 | PROC | 80 | 75 | 93.8 | 75 | 93.8 |
 
@@ -77,7 +77,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc3711.md` | SHOULD | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 16 |
 | `rfc3711.md` | MAY | 9 | 0 | 0 | 0 | 0 | 3 | 0 | 3 | 15 |
 | `rfc3758.md` | MUST | 39 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 43 |
-| `rfc3758.md` | SHOULD | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 14 |
+| `rfc3758.md` | SHOULD | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 14 |
 | `rfc3758.md` | MAY | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 9 |
 | `rfc4571.md` | MUST | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 13 |
 | `rfc4571.md` | SHOULD | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 2 |
@@ -91,7 +91,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc4733.md` | MUST | 22 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 26 |
 | `rfc4733.md` | SHOULD | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 17 |
 | `rfc4733.md` | MAY | 1 | 0 | 0 | 1 | 0 | 4 | 0 | 1 | 7 |
-| `rfc5077.md` | MUST | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 19 |
+| `rfc5077.md` | MUST | 19 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 19 |
 | `rfc5077.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
 | `rfc5077.md` | MAY | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 4 |
 | `rfc5104.md` | MUST | 44 | 0 | 0 | 0 | 0 | 0 | 0 | 8 | 52 |
@@ -139,7 +139,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc6188.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 4 |
 | `rfc6188.md` | MAY | 12 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 14 |
 | `rfc6347.md` | MUST | 48 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 48 |
-| `rfc6347.md` | SHOULD | 26 | 0 | 1 | 0 | 0 | 0 | 0 | 4 | 31 |
+| `rfc6347.md` | SHOULD | 28 | 0 | 1 | 0 | 0 | 0 | 0 | 2 | 31 |
 | `rfc6347.md` | MAY | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 10 |
 | `rfc6458.md` | PROC | 7 | 0 | 0 | 0 | 2 | 0 | 0 | 1 | 10 |
 | `rfc6464.md` | MUST | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 14 |
@@ -180,7 +180,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc7587.md` | MUST | 12 | 0 | 0 | 0 | 0 | 0 | 0 | 8 | 20 |
 | `rfc7587.md` | SHOULD | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 10 |
 | `rfc7587.md` | MAY | 2 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 3 |
-| `rfc7627.md` | MUST | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 16 |
+| `rfc7627.md` | MUST | 15 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 16 |
 | `rfc7627.md` | SHOULD | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 9 |
 | `rfc7675.md` | MUST | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 15 |
 | `rfc7675.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 4 |
@@ -221,7 +221,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc8260.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | `rfc8260.md` | MAY | 9 | 0 | 0 | 1 | 0 | 0 | 0 | 1 | 11 |
 | `rfc8261.md` | MUST | 9 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 13 |
-| `rfc8261.md` | SHOULD | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 7 |
+| `rfc8261.md` | SHOULD | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 |
 | `rfc8261.md` | MAY | 4 | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 7 |
 | `rfc8285.md` | MUST | 30 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 33 |
 | `rfc8285.md` | SHOULD | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 8 |
@@ -234,9 +234,9 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc8445.md` | MUST | 135 | 0 | 1 | 0 | 0 | 0 | 0 | 20 | 156 |
 | `rfc8445.md` | SHOULD | 24 | 0 | 0 | 0 | 0 | 0 | 0 | 25 | 49 |
 | `rfc8445.md` | MAY | 9 | 0 | 0 | 0 | 0 | 2 | 0 | 5 | 16 |
-| `rfc8446.md` | MUST | 230 | 0 | 0 | 0 | 0 | 0 | 0 | 83 | 313 |
-| `rfc8446.md` | SHOULD | 39 | 0 | 0 | 0 | 0 | 0 | 0 | 34 | 73 |
-| `rfc8446.md` | MAY | 18 | 0 | 0 | 0 | 0 | 1 | 0 | 29 | 48 |
+| `rfc8446.md` | MUST | 259 | 0 | 0 | 0 | 0 | 0 | 0 | 65 | 324 |
+| `rfc8446.md` | SHOULD | 55 | 1 | 0 | 0 | 0 | 0 | 0 | 20 | 76 |
+| `rfc8446.md` | MAY | 18 | 0 | 0 | 0 | 0 | 1 | 0 | 30 | 49 |
 | `rfc8489.md` | MUST | 106 | 0 | 0 | 0 | 0 | 0 | 0 | 13 | 119 |
 | `rfc8489.md` | SHOULD | 24 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 24 |
 | `rfc8489.md` | MAY | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 8 |
@@ -282,8 +282,8 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc8839.md` | MUST | 80 | 0 | 4 | 0 | 0 | 0 | 0 | 13 | 97 |
 | `rfc8839.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 8 |
 | `rfc8839.md` | MAY | 8 | 0 | 0 | 0 | 0 | 1 | 0 | 3 | 12 |
-| `rfc8841.md` | MUST | 46 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 53 |
-| `rfc8841.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 3 |
+| `rfc8841.md` | MUST | 48 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 53 |
+| `rfc8841.md` | SHOULD | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | `rfc8841.md` | MAY | 3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 4 |
 | `rfc8842.md` | MUST | 41 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 46 |
 | `rfc8842.md` | MAY | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 3 |
@@ -318,9 +318,9 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc9146.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | `rfc9146.md` | MAY | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | `rfc9147.md` | MUST | 91 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 94 |
-| `rfc9147.md` | SHOULD | 54 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 61 |
+| `rfc9147.md` | SHOULD | 58 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 61 |
 | `rfc9147.md` | MAY | 19 | 0 | 0 | 0 | 0 | 1 | 0 | 4 | 24 |
-| `rfc9260.md` | MUST | 289 | 0 | 0 | 0 | 0 | 0 | 0 | 27 | 316 |
+| `rfc9260.md` | MUST | 295 | 0 | 0 | 0 | 0 | 0 | 0 | 21 | 316 |
 | `rfc9260.md` | SHOULD | 168 | 1 | 0 | 0 | 0 | 0 | 0 | 21 | 190 |
 | `rfc9260.md` | MAY | 51 | 0 | 0 | 0 | 1 | 6 | 0 | 15 | 73 |
 | `rfc9335.md` | MUST | 23 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 23 |

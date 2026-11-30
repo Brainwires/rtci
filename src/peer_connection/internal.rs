@@ -279,6 +279,9 @@ pub(super) fn new_dtls_transport(
     dtls_transport.connection_id_length = setting_engine.dtls_connection_id_length;
     dtls_transport.alpn = !setting_engine.dtls_alpn_off;
     dtls_transport.resumption = resumption;
+    if setting_engine.deterministic_ecdsa {
+        dtls_transport.sign_ecdsa_deterministically()?;
+    }
     Ok(dtls_transport)
 }
 
@@ -473,6 +476,7 @@ impl RTCPeerConnection {
             .with_ecn_marking(setting_engine.ecn_marking),
             announced_ice_connection_state: RTCIceConnectionState::New,
             now,
+            fragmentable_datagrams: VecDeque::new(),
         };
 
         // One CNAME for the connection (RFC 7022, RFC 8834 section 4.9): what RTCP says, what

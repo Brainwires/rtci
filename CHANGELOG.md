@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- rtci-dtls: a client that sent DTLS 1.3 0-RTT data with its ClientHello now ends the
+  association with protocol_version when the server answers with a DTLS 1.2 ServerHello (RFC 8446
+  appendix D.2, a MUST); before, it went on in DTLS 1.2 with its 0-RTT data unaccounted for.
+
 - **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
   of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
   RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the
@@ -146,6 +150,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packets after joining the session" and "regularly thereafter". The CNAME still goes in every
   packet; RFC 4585 minimal packets, NACK follow-ups and BYE carry only the CNAME. Row
   RFC3551-2-7.
+- rtci-dtls, DTLS 1.3, following RFC 9846 (July 2026, which obsoletes RFC 8446): a ClientHello
+  offering DTLS 1.3, or a ServerHello / HelloRetryRequest selecting it, whose legacy_version is not
+  {254, 253} is refused with protocol_version (sections 4.2.2, 4.2.3; before, the value was
+  ignored). A received user_canceled no longer ends the reading: data is read until the
+  close_notify (section 6.1).
+- The `StrictRfc` behaviour profile signs the DTLS handshake with an ECDSA certificate key by
+  RFC 6979 deterministic ECDSA (RFC 8446 appendix C.3), and needs the new `ecdsa-rfc6979`
+  cargo feature for it: without the feature a `StrictRfc` peer connection with an ECDSA
+  certificate is refused with an error that names the feature. Every other profile, and the
+  default, keeps the crypto provider's hedged nonce.
+- rtci-dtls, DTLS 1.2: a chain that is validated (not fingerprint authentication) with a
+  certificate signed with MD5 or SHA-1 is refused with bad_certificate, as in DTLS 1.3
+  (RFC 8446 appendix D, section 4.4.2.4).
+- rtci-dtls, DTLS 1.3: certificate_authorities is read. A client answers a CertificateRequest
+  that lists authorities only with a chain issued by one of them (otherwise an empty
+  Certificate, RFC 8446 section 4.4.2.3); a server takes first a chain issued by an authority
+  the ClientHello lists (section 4.2.4).
+
+- `RTCPeerConnection::dont_fragment` is false for the DTLS datagram of an SCTP fragment made
+  before a path MTU reduction (larger than the association's path MTU now allows): SCTP does
+  not cut it again, so the IP layer has to fragment it (RFC 9260 section 6.9, a MUST). Over IPv6
+  that is the sender's stack (`IPV6_DONTFRAG` off for that datagram).
+- The peer connection erases a DTLS 1.3 association's exporter secret right after it exports
+  the DTLS-SRTP keys (RFC 8446 appendix E.1.4); nothing more is exported from it.
+- rtci-dtls: the default DTLS 1.2 cipher suite order puts every ECDHE AEAD suite (AES-128-GCM,
+  ChaCha20-Poly1305) ahead of the ECDHE AES-256-CBC-SHA suites (RFC 8446 appendix D.5; BoringSSL's
+  order). Before, ECDHE-ECDSA AES-256-CBC-SHA came second.
+
+- rtci-dtls, DTLS 1.3 server: among several configured certificate chains, one with no SHA-1
+  signature is sent before a SHA-1-signed one, and a chain with an issued SHA-1-signed
+  certificate is no longer sent as the fallback to a client that lists no SHA-1 algorithm: the
+  handshake ends with handshake_failure (RFC 8446 sections 4.2.3 and 4.4.2.2). Self-signed
+  certificates are not affected.
 
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
@@ -508,6 +545,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   embedders with origins (script runtimes); without one, any certificate is taken as before.
   `RTCCertificate` gains a public field, so a struct literal of it needs `origin: None`. Rows
   WEBRTC-4.9-16, WEBRTC-4.4.1.1-2, -4.4.1.1-4.
+- `SettingEngineBuilder::with_deterministic_ecdsa(bool)` and the `ecdsa-rfc6979` cargo feature
+  (`rtci`, forwarded to `rtci-crypto`; off by default): the certificate's P-256 / P-384 key signs
+  by RFC 6979 (RFC 8446 appendix C.3) with RustCrypto's `p256` / `p384`, default features off;
+  19 crates join the graph with the feature, none without it. rtci-crypto:
+  `rfc6979::deterministic_ecdsa(key)`, tested against the RFC 6979 A.2.5 and A.2.6 vectors.
+  The default stays the providers' hedged nonce, as BoringSSL's, which
+  RFC 9846 (July 2026, which obsoletes RFC 8446) cautions about the purely deterministic form for.
+
+- rtci-dtls: `State::extended_master_secret()`: whether the session keys are bound to the
+  handshake (always under DTLS 1.3; under DTLS 1.2 with RFC 7627), as RFC 8446 appendix D asks
+  an API to say.
+
+- rtci-dtls: `Endpoint::forget_exporter_secret(remote)` erases a DTLS 1.3 association's
+  exporter secret once the application has exported what it needs (RFC 8446 appendix E.1.4);
+  later exports fail with the new `Error::ExporterSecretForgotten`.
+
+- `RTCPeerConnection::dont_fragment(&datagram)`: whether the socket layer is to send a datagram
+  `poll_write` returned with DF set (IPv4) or local fragmentation prohibited (IPv6): true for the
+  DTLS datagrams of a UDP path while SCTP discovers the path MTU (the default), so that its probes
+  are not fragmented on the way (RFC 8261 section 5, RFC 6347 section 4.1.1.1, RFC 9147 section 4.4).
 
 - `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
   `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
@@ -778,6 +835,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   offer, such a section got a transport of its own; it is now answered with port 0, as under
   `must-bundle`. `max-compat` still takes every section; an FEC session's section (RFC 5109 section
   14, grouped by `a=group:FEC-FR`) is not one of its type for this rule (RFC9429-5.3.1-9).
+- A peer connection's close() sends its data and its SCTP ABORT before the DTLS close_notify
+  again. The per-packet DTLS flush of the data transport (for RFC 9260 6.9's DF bit, this release)
+  ran the DTLS handler's full `poll_write`, which queues a requested close_notify and closes the
+  DTLS endpoint, before the SCTP packets: the alert overtook them and they were lost (the remote
+  saw no message written just before close() and no User-Initiated Abort). Queued records are now
+  taken without that step until the last SCTP packet is through.
+
+- rtci-dtls, DTLS 1.3 (RFC 9846): a server could ask for post-handshake authentication after an
+  external PSK handshake (section 4.4.2 forbids it); a second KeyUpdate could ask for an update
+  before the peer's KeyUpdate arrived (section 4.7.3); a server_name with content in
+  EncryptedExtensions was taken (section 4.3: data left over is a decode_error).
+
+- rtci-dtls, DTLS 1.3: an authenticated Handshake or Alert record with empty content is
+  refused with unexpected_message (RFC 8446 section 5.4); it was decode_error.
+- rtci-dtls, DTLS 1.3: a handshake message whose fragments come under two epochs (it spans
+  a key change) is refused with unexpected_message (RFC 8446 section 5.1); it was taken with
+  the epoch of its last fragment.
+
+- RFC 8841 section 10.2: an initial offer whose data section is TCP/DTLS/SCTP (every candidate
+  a TCP one) now carries `a=connection:new`, as the section requires.
+
+- rtci-dtls: a DTLS 1.2 server spent the session ticket a client presented while it read the
+  ClientHello, so a second association presenting the same ticket before the first one's client
+  Finished got a full handshake (RFC 5077 section 3.3: "The server MUST NOT assume that the client
+  actually received the updated ticket until it successfully verifies the client's Finished
+  message"). The ticket is now recorded as used once the client's Finished is verified, or when
+  the association fails.
 
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
@@ -969,6 +1053,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci-video` is not part of the published engine; the six rows that were `tested` on its tests
   alone (RFC7742-6-2, RFC3550-5.1-13, RFC4585-6.3.1.1-2, RFC5104-4.3.1.2-4, RFC8834-5.1.4-1, and
   RFC4588-6.3-2, now judged on the published NACK generator) are re-judged on the published crates.
+- Audit (truth-2): RFC 9846 delta pass on `rfc8446.md` (header lists what was checked): 15
+  `RFC9846-*` rows for its new requirements, ten rows' notes; `draft-work.md` row 33,
+  `spec-issues.md` row 37 (legacy_version: abort against "ignore").
+
+- Audit (truth-2, third agent): `tested` from mutation runs 46425817804 and 46427462198:
+  RFC8446-4.2.1-12, RFC9846-4.2.2-1, -4.2.3-1, -4.3-1, -4.3-2, -4.3.7-1, -4.3.8-1, -4.4.2-1
+  (and -6.1-3's mutation confirmed). Two tests of the delta failed at the head and are fixed:
+  `a_close_notify_is_sent_at_level_warning` closed a server whose HelloRetryRequest is stateless
+  (no association, no alert) and now has the peer read the close_notify of an established
+  association; `no_second_update_request_before_the_peers_key_update` queued its KeyUpdate where
+  nothing sent it and now goes through `Endpoint::update_keys`. RFC9260-6.9-7's test read the DF
+  bit and first byte of other datagrams than the sizes it checked (one index into records of
+  different lengths), which failed its DTLS 1.3 half; the implementation was right. Run
+  46431104564 confirmed the three remaining pairs: RFC9260-6.9-7, RFC9846-4.7.3-1 and
+  RFC9846-6.1-1 are `tested`, and no MUST row of the audit is open.
+  `a_dtls_1_2_client_refuses_a_sha1_signed_certificate_where_the_chain_is_validated` now has the
+  client list rsa_pkcs1_sha1: without it the DTLS 1.2 server, which sends only a chain signed
+  with a pair the client listed (RFC 5246 7.4.2), refused before any ServerHello and the
+  client's chain check was never reached.
+
+- Audit (truth-2, takeover): RFC8446-C.3-1 is `setting` (`with_deterministic_ecdsa`, feature
+  `ecdsa-rfc6979`; mutation confirmed by run 46422217473); RFC8446-D.2-3 is `tested` (same run): the clause asks for RFC 6979 itself; ring,
+  AWS-LC and BoringSSL hedge the ECDSA nonce (private key and digest mixed with fresh randomness),
+  the default. RFC9653-5.2-6 keeps
+  `n/a` with the true reason (SCTP over DTLS, the one method used, has no method-specific
+  constraints). RFC8446-D.1-1 re-read and kept. RFC9260-7.2.5.1-2, RFC8841-9.5-1 and -10.2-3 are
+  `tested` (CI run 46413549743). RFC8446-4.1.2-4/-5, -4.2.2-4, -4.2.3-16, -4.4.2.1-2/-3, -5.1-5 to
+  -5.1-7, -5.4-3, -B.3.1.4-1, -D.1-3, -D.2-1, -D.2-2 and RFC9260-6.1-11 are `tested` (CI run
+  46418160485). RFC8446-D.2-3's test now also sends a fragmented ClientHello: its first mutation,
+  in the association's path, survived because the test reached only the endpoint's.
+
+- Audit (truth-2, sweep): every other `n/a` MUST / SHOULD row of rfc8446.md, rfc9147.md and
+  rfc6347.md read against the code. False reasons fixed by code (5.4-3, 5.1-6, 4.4.2.3-2,
+  4.2.4-1, D-4, D-5), by tests with mutation branches (4.1.2-4/-5, 4.2.2-4, 4.4.2.1-2/-3,
+  5.1-5, 5.1-7, B.3.1.4-1, D.1-3, D.2-1 to D.2-3) or by a corrected reason. RFC8446-C.3-1
+  (deterministic ECDSA) is `missing`: neither crypto provider signs by RFC 6979.
+
+- Audit (truth-2, second part): RFC9260-6.1-11, -6.2-13, -6.9-4, -6.9-9, -7.2.5.1-2, RFC7627-5.4-3,
+  RFC8446-4.2.5-2 to -4 and RFC8841-9.5-1 cite their tests, with mutation branches awaiting CI;
+  RFC9147-4.4-2, -4.4-8, RFC6347-4.1.1.1-1, RFC8261-5-9, RFC3758-3.6-10 and RFC8841-12.2-4 are
+  `tested`. RFC9260-6.9-7 is `partial`: SCTP never re-fragments, but under path MTU discovery the
+  engine asks DF for its DTLS datagrams, so a fragment made before a reduction is not IP-fragmented.
+  RFC8841-10.3-7 and -10.4-1 stay `n/a` with the true reason (TCP-based ICE, RFC 6544).
+
+- Audit (truth-2): about 40 rows of the DTLS, TLS 1.3, DTLS-SRTP and SCTP tables were `n/a` for
+  reasons no longer true (no session resumption, no 0-RTT, oid_filters ignored, sans-I/O for DF,
+  DSCP and PMTUD, fragmentation always on, SACK never bundled, ...). They now carry their true
+  verdicts: `RFC8446-D.2-5` and `RFC5077-3.3-8` `violated`; `RFC8261-5-7`, `RFC6347-4.1.1.1-7`,
+  `RFC9147-4.4-9` and `RFC8841-10.2-3` `missing`; `RFC8446-4.2.3-16`, `-4.4.2.2-8`, `-E.1.4-1`,
+  `-E.1.4-2`, `-D.5-1` and `RFC8841-12.2-4` `partial`; the implemented MUST rows `untested` until their
+  mutation is recorded; `RFC8446-4.1.2-7`, `RFC9147-5.3-2`, `RFC8446-7.5-5` and `-7.5-8` `tested`.
+  Rows that stay `n/a` have their reason corrected (`RFC8446-7.5-2`, `-7.5-6`, `-7.5-9`, `-4.2.5-1`,
+  `-4.2.5-6`, `-4.2.5-7`). `RFC5764-5.2-2` to `-5.2-6`, `-4.1-4` and `-9-1` stay `n/a` with the reason
+  read from the text: a new DTLS association is not section 5.2's rehandshake, RFC 8827 forbids the
+  MKI, the TLS stack (rustls, for TURN) has no use_srtp.
 
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows

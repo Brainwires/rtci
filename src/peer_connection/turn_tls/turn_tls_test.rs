@@ -306,3 +306,30 @@ fn the_turn_tls_client_hello_meets_bcp_195() {
         }
     }
 }
+
+/// RFC 5764 section 9: "The use_srtp extension MUST only be used with DTLS, not TLS." The
+/// engine's one TLS stack, the TURN-over-TLS client (rustls), offers no use_srtp extension
+/// (type 14) in either version's ClientHello.
+#[test]
+fn the_turn_tls_client_hello_carries_no_use_srtp() {
+    let (_, roots) = server("turn.rtc.test");
+    for disable_tls12 in [false, true] {
+        let config = TurnTlsConfig {
+            roots: Some(roots.clone()),
+            disable_tls12,
+            ..Default::default()
+        }
+        .client_config()
+        .unwrap()
+        .unwrap();
+        let hello = client_hello(config, "turn.rtc.test");
+        assert!(
+            !hello.extensions.is_empty(),
+            "the ClientHello's extensions were read"
+        );
+        assert!(
+            hello.extensions.iter().all(|(kind, _)| *kind != 14),
+            "use_srtp in a TLS ClientHello"
+        );
+    }
+}

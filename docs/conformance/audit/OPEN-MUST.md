@@ -6,10 +6,10 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 607; rows that
-  apply: 5153.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5153 of 5153 (100.0 %).
-- Tested as the default (`tested`): 5113 of 5153 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- MUST rows: 5771; `n/a` (the clause does not bind this engine): 579; rows that
+  apply: 5192.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5192 of 5192 (100.0 %).
+- Tested as the default (`tested`): 5152 of 5192 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
 - Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
@@ -86,13 +86,14 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-113 rows: 41 of class B, 47 of class C, 9 of class D, 7 of class E, 9 of class F. The note of each row says how it was closed.
+152 rows: 73 of class B, 47 of class C, 9 of class D, 7 of class E, 16 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
 | RFC2198-3-9 | `rfc2198.md` | Redundant encoding MUST NOT use more bandwidth than the primary | B | tested |
 | RFC3551-4.1-1 | `rfc3551.md` | Receivers assume senders may suppress silence (gaps in timestamps ... | B | tested |
 | RFC4588-4-5 | `rfc4588.md` | No BYE for the associated stream when only the other collided | B | tested |
+| RFC5077-3.3-8 | `rfc5077.md` | The server does not assume the client got the renewed ticket before ... | B | tested |
 | RFC5124-2-1 | `rfc5124.md` | The RFC 3550 RTCP encryption prefix is not used with SAVPF | B | tested |
 | RFC5583-5.2.1-4 | `rfc5583.md` | With several codecs the media streams have the same dependency ... | B | tested |
 | RFC6464-3-4 | `rfc6464.md` | Digital silence (a muted source) is sent as 127 | B | tested |
@@ -108,12 +109,34 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.3.2-5 | `rfc8108.md` | T_rr_interval suppression is not used in the step b calculation | B | tested |
 | RFC8108-5.4.2-3 | `rfc8108.md` | It is not decided by connection type or by the number of SSRCs | B | tested |
 | RFC8285-7-13 | `rfc8285.md` | Differently configured instances of one extension in a BUNDLE group ... | B | tested |
+| RFC8446-4.1.2-4 | `rfc8446.md` | If a server established a TLS connection with a previous version of ... | B | tested |
+| RFC8446-4.1.2-5 | `rfc8446.md` | In particular, it MUST NOT negotiate TLS 1.3. | B | tested |
+| RFC8446-4.2.1-12 | `rfc8446.md` | If this extension is present, clients MUST ignore the ... | B | tested |
+| RFC8446-4.2.2-4 | `rfc8446.md` | Servers operating statelessly MUST ignore these records. | B | tested |
+| RFC8446-4.2.3-16 | `rfc8446.md` | TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless no ... | B | tested |
+| RFC8446-4.4.2.1-2 | `rfc8446.md` | TLS 1.3 servers MUST NOT act upon its presence or information in it ... | B | tested |
+| RFC8446-4.4.2.1-3 | `rfc8446.md` | TLS 1.3 servers MUST be able to process ClientHello messages that ... | B | tested |
+| RFC8446-5.1-5 | `rfc8446.md` | - Handshake messages MUST NOT span key changes. | B | tested |
+| RFC8446-5.1-6 | `rfc8446.md` | Implementations MUST verify that all messages immediately preceding a ... | B | tested |
+| RFC8446-5.1-7 | `rfc8446.md` | Because the ClientHello, EndOfEarlyData, ServerHello, Finished, and ... | B | tested |
+| RFC8446-5.4-3 | `rfc8446.md` | Implementations MUST NOT send Handshake and Alert records that have a ... | B | tested |
+| RFC8446-7.5-7 | `rfc8446.md` | The server MUST ensure that any instance of it (be it a machine, a ... | B | tested |
+| RFC8446-B.3.1.4-1 | `rfc8446.md` | Values within "obsolete_RESERVED" ranges are used in previous ... | B | tested |
+| RFC8446-D.1-3 | `rfc8446.md` | If the version chosen by the server is not supported by the client ... | B | tested |
+| RFC8446-D.2-1 | `rfc8446.md` | If the "supported_versions" extension is present, the server MUST ... | B | tested |
+| RFC8446-D.2-2 | `rfc8446.md` | If the "supported_versions" extension is not present, the server MUST ... | B | tested |
+| RFC8446-D.2-5 | `rfc8446.md` | A client that attempts to send 0-RTT data MUST fail a connection if ... | B | tested |
+| RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | B | tested |
+| RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | B | tested |
 | RFC8852-5-2 | `rfc8852.md` | The identifiers have integrity and source authentication | B | tested |
 | RFC8858-4.2-3 | `rfc8858.md` | With rtcp-mux-only, an a=rtcp attribute carries the RTP port's ... | B | tested |
 | RFC8859-A-12 | `rfc8859.md` | rtcp (port attribute): TRANSPORT | B | tested |
 | RFC9143-7.1.2-1 | `rfc9143.md` | b= lines in bundled sections follow RFC 8859 | B | tested |
 | RFC9143-7.2.1-1 | `rfc9143.md` | A bundle-only section is not suggested as the offerer-tagged one | B | tested |
 | RFC9143-9.3.1.1-3 | `rfc9143.md` | Initial offer: the RTCP address:port is unique per bundled RTP section | B | tested |
+| RFC9260-6.1-11 | `rfc9260.md` | Rule B: the breach is one packet only | B | tested |
+| RFC9260-6.2-13 | `rfc9260.md` | Window updates are not sent in large numbers | B | tested |
+| RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | B | tested |
 | RFC9335-4-5 | `rfc9335.md` | Subsequent offers / answers use the same procedure for including the ... | B | tested |
 | RFC9335-5-2 | `rfc9335.md` | With two-byte extensions, the id carried in "appbits" (value 256) is ... | B | tested |
 | RFC9429-3.6.2-3 | `rfc9429.md` | Values other than the x / y limits (e.g. par) are ignored; unrotated ... | B | tested |
@@ -125,6 +148,15 @@ Sorted by class, then owner, size and ID.
 | RFC9429-5.5-3 | `rfc9429.md` | Wrong type for the state: stop with an error | B | tested |
 | RFC9429-5.9-3 | `rfc9429.md` | New local ICE credentials start gathering (or an ICE restart) | B | tested |
 | RFC9605-X-4 | `rfc9605.md` | Per-packet SFrame: an application can encrypt each RTP payload and ... | B | tested |
+| RFC9846-4.2.2-1 | `rfc8446.md` | A server which receives a legacy_version value not equal to 0x0303 ... | B | tested |
+| RFC9846-4.2.3-1 | `rfc8446.md` | A client which receives a TLS 1.3 Server Hello with a legacy_version ... | B | tested |
+| RFC9846-4.3-1 | `rfc8446.md` | That is, senders MUST NOT include data after the structure in the ... | B | tested |
+| RFC9846-4.3-2 | `rfc8446.md` | When processing an extension, receivers MUST abort the handshake with ... | B | tested |
+| RFC9846-4.3.7-1 | `rfc8446.md` | The "named_group_list" MUST NOT contain any duplicate entries. | B | tested |
+| RFC9846-4.3.8-1 | `rfc8446.md` | Clients and Servers MUST NOT reuse a key share for multiple ... | B | tested |
+| RFC9846-4.4.2-1 | `rfc8446.md` | In the absence of some other specification to the contrary, servers ... | B | tested |
+| RFC9846-4.7.3-1 | `rfc8446.md` | Until receiving a subsequent KeyUpdate from the peer, the sender MUST ... | B | tested |
+| RFC9846-6.1-1 | `rfc8446.md` | close_notify: This alert MUST be sent with AlertLevel=warning. | B | tested |
 | WEBRTC-4.4.1.5-12 | `w3c-webrtc-pc.md` | The ICE agent's server list becomes iceServers | B | tested |
 | WEBRTC-5.2-35 | `w3c-webrtc-pc.md` | replaceTrack: runs on the operations chain; no-op once the connection ... | B | tested |
 | WEBRTC-5.6-4 | `w3c-webrtc-pc.md` | Gathering finished: add a=end-of-candidates to the pending and ... | B | tested |
@@ -197,9 +229,16 @@ Sorted by class, then owner, size and ID.
 | RFC5124-3.1-1 | `rfc5124.md` | The profile is identified as SAVPF in the m= proto field | F | tested |
 | RFC5124-5-2 | `rfc5124.md` | A master key is not reused across sessions/SSRC collisions (two-time ... | F | tested |
 | RFC7496-3-1 | `rfc7496.md` | RFC 3758 is REQUIRED to be implemented to implement these policies. | F | tested |
+| RFC7627-5.4-3 | `rfc7627.md` | Resumptions that drop the extension are aborted | F | tested |
 | RFC7742-5-2 | `rfc7742.md` | Both mandatory codecs are available for negotiation | F | tested |
 | RFC7941-4.1-2 | `rfc7941.md` | A sender places the SDES item (MID) in the header extension of its ... | F | tested |
+| RFC8446-4.2.5-2 | `rfc8446.md` | If the server has included a non-empty filters list, the client ... | F | tested |
+| RFC8446-4.2.5-3 | `rfc8446.md` | For each extension OID recognized by the client, all of the specified ... | F | tested |
+| RFC8446-4.2.5-4 | `rfc8446.md` | However, the client MUST ignore and skip any unrecognized certificate ... | F | tested |
 | RFC8839-5.6-2 | `rfc8839.md` | An extension is used only when both sides list it | F | tested |
 | RFC8842-3.1-4 | `rfc8842.md` | An entity that needs a new association starts an offer/answer exchange | F | tested |
 | RFC8852-3.3-1 | `rfc8852.md` | The identifiers are carried in RTP header extensions per RFC 7941, in ... | F | tested |
+| RFC9260-6.9-4 | `rfc9260.md` | Without fragmentation, an oversized send returns an error | F | tested |
+| RFC9260-6.9-9 | `rfc9260.md` | Fragment size accounts for a bundled SACK | F | tested |
+| RFC9260-7.2.5.1-2 | `rfc9260.md` | A DSCP change that changes queues resets congestion control | F | tested |
 | RFC9605-X-5 | `rfc9605.md` | Use of SFrame is signalled in SDP so both ends and an SFU agree | F | tested |

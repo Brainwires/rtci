@@ -679,6 +679,60 @@ impl crate::peer_connection::RTCPeerConnection {
         (self.dscp(datagram) << 2) | datagram.transport.ecn.map_or(0, |ecn| ecn as u8)
     }
 
+    /// Whether a datagram [`poll_write`](sansio::Protocol::poll_write) returned is to be sent
+    /// unfragmented: with the Don't Fragment bit set over IPv4 (`IP_DONTFRAG`, or
+    /// `IP_MTU_DISCOVER` = `IP_PMTUDISC_PROBE` on Linux) and with local fragmentation
+    /// prohibited over IPv6 (`IPV6_DONTFRAG`). The socket layer, which this sans-I/O engine
+    /// does not own, sets it per datagram as it sets the [`traffic_class`](Self::traffic_class).
+    ///
+    /// `true` for the DTLS records of a UDP path (also inside TURN ChannelData) while SCTP
+    /// discovers the path MTU
+    /// ([`SettingEngineBuilder::with_sctp_path_mtu_discovery`], on by default): the
+    /// association's probes and packets travel in them, and a probe the network fragmented
+    /// would tell SCTP the path carries a size it does not. RFC 8261 section 5: "If path MTU
+    /// discovery is performed by the SCTP layer and IPv4 is used as the network-layer
+    /// protocol, the DTLS implementation SHOULD allow the DTLS user to enforce that the
+    /// corresponding IPv4 packet is sent with the Don't Fragment (DF) bit set"; RFC 6347
+    /// section 4.1.1.1 and RFC 9147 section 4.4: the upper layer "SHOULD be allowed to set
+    /// the state of the DF bit (in IPv4) or prohibit local fragmentation (in IPv6)".
+    ///
+    /// `false` for every other datagram (STUN, RTP, RTCP, anything over TCP), and for all of
+    /// them when discovery is off or a fixed [`SettingEngineBuilder::with_sctp_mtu`] is set:
+    /// the packet size then stays within the safe initial path MTU (RFC 8261 section 5,
+    /// RFC 8831 section 5), and the operating system's default applies.
+    ///
+    /// `false` also for the DTLS datagram of an SCTP packet with DATA that is larger than its
+    /// association's path MTU now allows: a fragment of a message cut before the path MTU was
+    /// reduced. RFC 9260 section 6.9: "Once a user message is fragmented, it cannot be
+    /// re-fragmented. Instead, if the PMTU has been reduced, then IP fragmentation MUST be
+    /// used." Over IPv4 the routers on the path or the sender's stack fragment it; over IPv6
+    /// only the sender's stack can (RFC 8200 section 4.5), so the socket layer is to allow
+    /// source fragmentation for it (`IPV6_DONTFRAG` off). New fragments are cut to the new
+    /// size and go with DF.
+    ///
+    /// [`SettingEngineBuilder::with_sctp_path_mtu_discovery`]: crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_sctp_path_mtu_discovery
+    /// [`SettingEngineBuilder::with_sctp_mtu`]: crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_sctp_mtu
+    pub fn dont_fragment(&self, datagram: &shared::TaggedBytesMut) -> bool {
+        if datagram.transport.transport_protocol != shared::TransportProtocol::UDP
+            || !self.sctp_transport().discovers_path_mtu()
+        {
+            return false;
+        }
+        let mut bytes: &[u8] = &datagram.message;
+        // TURN ChannelData (RFC 8656 section 12.4): the payload, of the length the four-byte
+        // header gives, follows it.
+        if bytes.first().is_some_and(|b| (64..=79).contains(b)) && bytes.len() > 4 {
+            let length = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+            bytes = &bytes[4..(4 + length).min(bytes.len())];
+        }
+        // DTLS (RFC 7983): content types 20 to 63.
+        matches!(bytes.first(), Some(20..=63))
+            && !self
+                .pipeline_context
+                .fragmentable_datagrams
+                .contains(&crate::peer_connection::handler::PipelineContext::datagram_hash(bytes))
+    }
+
     fn video_flow(&self) -> RTCFlowType {
         if self.setting_engine.non_interactive_video {
             RTCFlowType::NonInteractiveVideo

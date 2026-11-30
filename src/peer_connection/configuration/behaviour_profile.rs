@@ -20,6 +20,10 @@
 //!   interoperable one (the audit's `setting` rows and a few RFC SHOULDs). For conformance
 //!   testing: it does **not** interoperate with browsers (Chromium, Firefox and WebKit refuse a
 //!   bundled section without `a=rtcp-mux`, and ignore a new `a=tls-id`).
+//!   One of its rows needs a cargo feature: deterministic ECDSA (RFC 8446 appendix C.3,
+//!   [`SettingEngineBuilder::with_deterministic_ecdsa`]) is built only with `rtci`'s
+//!   `ecdsa-rfc6979` feature; without it a `StrictRfc` peer connection is refused with an error
+//!   that names the feature.
 //! - [`BehaviourProfile::Performance`]: the engine's defaults, with each behaviour where an
 //!   RFC offers a form that does the same thing at lower cost (a parameter such as
 //!   `T_rr_interval`, a MAY) set to it: fewer regular RTCP reports, congestion control
@@ -585,6 +589,18 @@ governed_behaviours! {
         evidence: Source,
         apply_setting: |b: SettingEngineBuilder, v| b.with_dtls_session_resumption(v),
         read: |s: &SettingEngine| s.dtls_session_resumption,
+    },
+    {
+        id: "dtls.deterministic-ecdsa",
+        setting: "SettingEngineBuilder::with_deterministic_ecdsa",
+        clause: "RFC 8446 C.3 (RECOMMENDED)",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "BoringSSL crypto/fipsmodule/ecdsa/ecdsa.cc.inc @ a0035907 (bssl::ecdsa_sign_fixed): the nonce comes from the random generator with a SHA-512 of the private key and the digest as additional data (\"a hardening measure against entropy failure\"), not RFC 6979; Chrome's DTLS signs through it (libwebrtc rtc_base/openssl_stream_adapter.cc). Off in `Rfc` too, on the standards body's current text: RFC 9846 (Standards Track, July 2026; obsoletes RFC 8446) appendix C.3 keeps the recommendation and adds \"Note that purely deterministic Elliptic Curve Cryptography (ECC) signatures such as deterministic ECDSA and EdDSA may be vulnerable to certain side-channel and fault injection attacks in easily accessible Internet of Things (IoT) devices.\" ring and AWS-LC hedge the same way. `StrictRfc` signs P-256 and P-384 certificate keys by RFC 6979; it needs the `ecdsa-rfc6979` cargo feature of `rtci` for this row (without it the peer connection is refused, naming the feature)",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_deterministic_ecdsa(v),
+        read: |s: &SettingEngine| s.deterministic_ecdsa,
     },
     // ---- JSEP / SDP ----
     {
