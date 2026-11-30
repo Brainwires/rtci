@@ -646,6 +646,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **Audit: the ICE / STUN / TURN rows re-judged against the engine as it is**
+  (`conf/truth-1-ice-turn`). About 60 rows of `rfc8445.md`, `rfc8489.md`, `rfc8656.md`,
+  `rfc6544.md`, `rfc8305.md`, `rfc8828.md`, `rfc8839.md`, `rfc7675.md`, `rfc7983.md` and
+  `rfc9443.md` were `n/a` because "the application gathers / runs TURN / owns the sockets", or
+  `tested` by a test narrower than the clause. The engine gathers server-reflexive and relayed
+  candidates itself, runs the STUN and TURN clients, resolves names, runs (D)TLS to `turns:`
+  servers, owns its ICE-TCP connections and marks DSCP, so those rows now carry the verdict the
+  code earns: several are `violated` (the engine's own candidates share one local preference;
+  checks go out unmarked while media is marked; a TURN channel is bound at the first check; an
+  alternate server's certificate is checked against the original host), others `missing`,
+  `partial` or `untested` until a mutation-checked test exists. The header of `rfc8828.md` no
+  longer says the engine sends no STUN or TURN request.
+
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
   `iceCandidatePoolSize`) said "application gathers; no pool"; the engine gathers server-reflexive and
