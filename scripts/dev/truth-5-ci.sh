@@ -2,6 +2,7 @@
 # The CI of conf/truth-5-unchecked-w3c-media (the n/a rows of the W3C and media groups):
 #
 #   bash scripts/dev/truth-5-ci.sh media        # the mutation bundle of the media rows
+#   bash scripts/dev/truth-5-ci.sh media2       # the second media bundle (ECN group, TMMBR sets)
 #   bash scripts/dev/truth-5-ci.sh tests-media  # the media rows' tests in the current tree
 #
 # A bundle group runs its tests at the branch head and at each mutation commit through
@@ -39,6 +40,16 @@ tests() {
         # RFC6904-5-2
         t -p rtci --lib the_32_bit_srtp_tag_is_offered_only_when_configured
         ;;
+    media2)
+        # RFC6679-7.2.1-11 (every ECN validation test: the regression guard), RFC6679-7.2.1-13
+        t -p rtci-interceptor --lib rfc8888::ecn
+        t -p rtci --lib statistics::accumulator::rtcp_reports_test
+        # RFC5104-4.2.1.2-8, -4.2.2.2-3, RFC8108-5.4.1-2 / -4 (all TMMBR / TMMBN tests)
+        t -p rtci-interceptor --test congestion_control_limits tmmb
+        t -p rtci-interceptor --test congestion_control_limits each_local_media_sender_has_its_own_bounding_set
+        t -p rtci-interceptor --test tmmbr_receiver
+        t -p rtci-interceptor --lib cc::tmmbr
+        ;;
     *)
         echo "unknown test group $1" >&2
         return 2
@@ -75,11 +86,18 @@ media)
         d2212bbc3e765b7eb6af0db022833c1f9598f004 \
         da1204cb8806011d1fa49ff0716a98508536776c
     ;;
+media2)
+    mkdir -p "$root/target"
+    # head, then the mutations (conf/truth-5 at a6f46db09 plus one break each)
+    bundle media2 "$(git -C "$root" rev-parse HEAD)" \
+        34e26c87bbf64f75f9bcf556aa00e62f019b18db \
+        8becca97a02eb4136bb642e3546557590e40809c
+    ;;
 tests-*)
     tests "${1#tests-}"
     ;;
 *)
-    sed -n '2,9p' "$0" >&2
+    sed -n '2,10p' "$0" >&2
     exit 2
     ;;
 esac
