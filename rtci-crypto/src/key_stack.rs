@@ -156,10 +156,10 @@ pub(crate) fn record<const DEPTH: usize, R: Plain>(work: impl FnOnce() -> R) -> 
     match native::enter(DEPTH, false) {
         native::Entry::Nested(_) => work(),
         native::Entry::Switched(stack) => {
-            // SAFETY: `enter` gave this thread the stack, and it is not running on it.
-            let outcome = unsafe { stack.call(work) };
-            stack.leave(outcome.is_err());
-            finish(outcome)
+            // MUTATION: the operation runs on the ordinary stack, with no overwrite.
+            let value = work();
+            stack.leave(false);
+            value
         }
         native::Entry::Unavailable => overwrite_after::<DEPTH, R>(work),
     }
