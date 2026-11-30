@@ -432,14 +432,19 @@ pub struct SettingEngine {
     /// The wall clock paired with the engine's clock ([`SettingEngineBuilder::with_wall_clock`]);
     /// `None`: read once when the peer connection is built.
     pub(crate) wall_clock: Option<shared::time::SystemInstant>,
+    /// W3C webrtc-pc 4.4.1.1 `[[DocumentOrigin]]` ([`SettingEngineBuilder::with_document_origin`]).
+    pub(crate) document_origin: Option<String>,
     pub(crate) timeout: Timeout,
     pub(crate) data_channel: DataChannel,
     pub(crate) turn_allocation_refresh_interval_cap: Option<Duration>,
+    pub(crate) turn_username_identifies_user: bool,
     pub(crate) turn_reallocation_delay: Duration,
     /// See [`SettingEngineBuilder::with_stun_server_error_resends`].
     pub(crate) stun_server_error_resends: u32,
     /// See [`SettingEngineBuilder::with_turn_unauthenticated_allocations`].
     pub(crate) turn_unauthenticated_allocations: bool,
+    /// See [`SettingEngineBuilder::with_gathering_before_local_description`].
+    pub(crate) gathering_before_local_description: bool,
     pub(crate) candidates: Candidates,
     pub(crate) ice: IceBehaviour,
     pub(crate) multicast_dns: MulticastDNS,
@@ -511,6 +516,8 @@ pub struct SettingEngine {
     pub(crate) answering_dtls_role: RTCDtlsRole,
     pub(crate) disable_certificate_fingerprint_verification: bool,
     pub(crate) allow_insecure_verification_algorithm: bool,
+    /// [`SettingEngineBuilder::with_deterministic_ecdsa`].
+    pub(crate) deterministic_ecdsa: bool,
     pub(crate) disable_media_engine_copy: bool,
     pub(crate) disable_media_engine_multiple_codecs: bool,
     /// [`SettingEngineBuilder::with_own_payload_types_in_answers`].
@@ -738,12 +745,15 @@ impl SettingEngine {
             behaviour_profile: BehaviourProfile::Rfc,
             crypto_provider: Default::default(),
             wall_clock: None,
+            document_origin: None,
             timeout: Default::default(),
             data_channel: Default::default(),
             turn_allocation_refresh_interval_cap: Default::default(),
+            turn_username_identifies_user: false,
             turn_reallocation_delay: Duration::ZERO,
             stun_server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
             turn_unauthenticated_allocations: false,
+            gathering_before_local_description: false,
             candidates: Default::default(),
             ice: Default::default(),
             multicast_dns: Default::default(),
@@ -769,6 +779,7 @@ impl SettingEngine {
             answering_dtls_role: Default::default(),
             disable_certificate_fingerprint_verification: Default::default(),
             allow_insecure_verification_algorithm: Default::default(),
+            deterministic_ecdsa: false,
             disable_media_engine_copy: Default::default(),
             disable_media_engine_multiple_codecs: Default::default(),
             srtp_protection_profiles: Default::default(),
@@ -1057,6 +1068,19 @@ impl SettingEngineBuilder {
         self
     }
 
+    /// W3C webrtc-pc 4.4.1.1 `[[DocumentOrigin]]`: the origin of the document the peer
+    /// connection belongs to, for an embedder that has one (a script runtime). The constructor
+    /// then refuses, with `InvalidAccessError`, a certificate whose `[[Origin]]`
+    /// ([`RTCCertificate::origin`](crate::peer_connection::certificate::RTCCertificate::origin))
+    /// is another origin: "If certificate.[[Origin]] is not same origin with
+    /// connection.[[DocumentOrigin]], throw an InvalidAccessError". Origins are compared as
+    /// the strings given (their serializations). `None` (the default): the connection has no
+    /// origin and takes any certificate.
+    pub fn with_document_origin(mut self, origin: impl Into<String>) -> Self {
+        self.0.document_origin = Some(origin.into());
+        self
+    }
+
     /// Overrides the default SRTP protection profiles.
     ///
     /// SRTP profiles define the encryption algorithms used for media streams.
@@ -1133,6 +1157,19 @@ impl SettingEngineBuilder {
         self
     }
 
+    /// Says that the user names of the configuration's TURN servers reveal who the user is
+    /// (RFC 8656 section 21.1.6: "If the username reveals the identity of the user, the client
+    /// MUST use the USERHASH attribute instead of the USERNAME attribute or use (D)TLS"). The
+    /// engine then sends such a name to a `turn:` server over UDP or TCP only as USERHASH; a
+    /// server whose challenge does not offer USERHASH gets no request with the credential,
+    /// and its link fails with a gathering error. `turns:` (TLS, DTLS) is unaffected. Off by
+    /// default: whether a name identifies the user is the application's to know (WebRTC
+    /// deployments usually hand out short-lived names, RFC 8489 section 9.2's REST form).
+    pub fn with_turn_username_identifies_user(mut self, identifies: bool) -> Self {
+        self.0.turn_username_identifies_user = identifies;
+        self
+    }
+
     /// How many times a request to a STUN or TURN server that is answered with a server error
     /// (500 to 599) is sent again before the error counts (RFC 8489 section 6.3.4: the client
     /// "MAY resend the request; clients that do so MUST limit the number of times they do
@@ -1171,6 +1208,26 @@ impl SettingEngineBuilder {
     /// (`rtci_turn::client::Client::set_unauthenticated_allocations`).
     pub fn with_turn_unauthenticated_allocations(mut self, accept: bool) -> Self {
         self.0.turn_unauthenticated_allocations = accept;
+        self
+    }
+
+    /// Whether the engine sends its STUN requests to the configuration's STUN servers before
+    /// the first local description, as soon as the application adds a host candidate. Off by
+    /// default.
+    ///
+    /// RFC 9429 section 4.1.1: pre-gathering "MUST only occur upon application request, and
+    /// therefore the default candidate pool size MUST be zero"; section 3.5.4 has gathering
+    /// begin with `set_local_description`. The engine keeps no candidate pool, so by default it
+    /// pre-gathers nothing, whatever `iceCandidatePoolSize`: a host candidate added before the
+    /// first local description gets its server-reflexive probes from `set_local_description`
+    /// on, and its TURN allocations too. On (an explicit request of the application), the
+    /// STUN probes start when the host candidate is added, as rtci 0.4 did (TURN still waits);
+    /// the candidates found are held until a description all the same (W3C webrtc-pc 5.6,
+    /// `[[EarlyCandidates]]`). libwebrtc starts gathering in `set_local_description` too
+    /// (`pc/sdp_offer_answer.cc` `SdpOfferAnswerHandler::DoSetLocalDescription`, which calls
+    /// `MaybeStartGathering`), unless a pool was asked for.
+    pub fn with_gathering_before_local_description(mut self, on: bool) -> Self {
+        self.0.gathering_before_local_description = on;
         self
     }
 
@@ -1651,6 +1708,33 @@ impl SettingEngineBuilder {
     /// * `is_allowed` - `true` to allow insecure algorithms, `false` to disallow
     pub fn with_allow_insecure_verification_algorithm(mut self, is_allowed: bool) -> Self {
         self.0.allow_insecure_verification_algorithm = is_allowed;
+        self
+    }
+
+    /// Signs the DTLS handshake (CertificateVerify, and ServerKeyExchange in DTLS 1.2) with an
+    /// ECDSA certificate key by RFC 6979 "deterministic ECDSA": the nonce is derived from the
+    /// private key and the message, with no randomness. RFC 8446 appendix C.3: "It is
+    /// RECOMMENDED that implementations implement "deterministic ECDSA" as specified in
+    /// [RFC6979]."
+    ///
+    /// Off by default, and in the `Rfc`, `Chrome` and `Performance` profiles; on in
+    /// `StrictRfc`. Off, the crypto provider signs with its hedged nonce (ring and AWS-LC mix
+    /// the private key and the digest with fresh randomness), as BoringSSL does in Chrome
+    /// (`crypto/fipsmodule/ecdsa/ecdsa.cc.inc`), and as RFC 9846 (Standards Track, July 2026,
+    /// which obsoletes RFC 8446) warns about the RFC form in its appendix C.3: "Note that
+    /// purely deterministic Elliptic Curve Cryptography (ECC) signatures such as deterministic
+    /// ECDSA and EdDSA may be vulnerable to certain side-channel and fault injection attacks
+    /// in easily accessible Internet of Things (IoT) devices."
+    ///
+    /// The RFC 6979 signer is built only with the `ecdsa-rfc6979` cargo feature of `rtci`
+    /// (RustCrypto's `p256` / `p384`). With the setting on and the feature off, building the
+    /// peer connection fails with an error that names the feature, rather than signing
+    /// another way. It applies to P-256 and P-384 certificate keys that export their PKCS#8
+    /// form (every key the engine generates or imports); an Ed25519 key signs
+    /// deterministically anyway and an RSA key is left as it is; a non-exportable ECDSA key
+    /// (one held in a hardware module) is refused with an error.
+    pub fn with_deterministic_ecdsa(mut self, deterministic: bool) -> Self {
+        self.0.deterministic_ecdsa = deterministic;
         self
     }
 

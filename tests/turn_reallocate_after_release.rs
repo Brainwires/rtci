@@ -26,6 +26,7 @@ use rtci::peer_connection::configuration::{
     RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
 };
 use rtci::peer_connection::event::RTCPeerConnectionEvent;
+use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::transport::{
     CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
 };
@@ -449,5 +450,237 @@ fn with_coturn_the_next_peer_connection_allocates_after_the_hold_or_from_another
     let relayed = next.relayed();
     assert_eq!(relayed.len(), 1, "{relayed:?}");
     assert!(relayed[0].contains("rport 4001"), "{}", relayed[0]);
+    Ok(())
+}
+
+// ---- RFC 9429 section 5.7: what a rolled-back local offer allocated is discarded ----
+//
+// "Any resources or candidates that were allocated by the abandoned local description are
+// discarded; any media that is received is processed according to the previous local and
+// remote descriptions."
+
+/// A host candidate at `addr`, as the application adds it.
+fn host(addr: SocketAddr) -> Result<RTCIceCandidateInit> {
+    let candidate = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: addr.ip().to_string(),
+            port: addr.port(),
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    Ok(RTCIceCandidate::from(&candidate).to_json()?)
+}
+
+/// The local offer, applied and not answered.
+fn offer_only(pc: &mut RTCPeerConnection, now: Instant) -> Result<()> {
+    let offer = pc.create_offer(None)?;
+    pc.set_local_description(now, offer)?;
+    Ok(())
+}
+
+fn rollback(pc: &mut RTCPeerConnection, now: Instant) -> Result<()> {
+    pc.set_local_description(now, RTCSessionDescription::rollback(None)?)?;
+    Ok(())
+}
+
+/// The relayed candidates announced since event `from`.
+fn relayed_since(run: &Run, from: usize) -> Vec<String> {
+    run.events[from..]
+        .iter()
+        .filter_map(|e| match e {
+            RTCPeerConnectionEvent::OnIceCandidateEvent(ev) => {
+                let init = ev.candidate.as_ref()?.to_json().ok()?;
+                init.candidate
+                    .contains("typ relay")
+                    .then_some(init.candidate)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn users(s: &TurnServer) -> Vec<String> {
+    let mut users: Vec<String> = s
+        .allocations
+        .values()
+        .map(|al| al.username.clone())
+        .collect();
+    users.sort();
+    users
+}
+
+/// Part 1: an ICE restart offer with new TURN credentials is rolled back. The session runs
+/// on one socket; the application binds a second one for the restart (an allocation per
+/// socket, RFC 8828 section 5.2: with both bound from the start each would hold one of the
+/// session's, and the new Allocate would wait for the answer), and the new allocation comes
+/// from it. The allocation made for the offer is released (a Refresh of LIFETIME 0), the
+/// session's own allocation is kept, and no relayed candidate is announced for the restored
+/// generation.
+#[test]
+fn a_rolled_back_rotation_releases_the_allocation_it_made() -> Result<()> {
+    let mut run = Run::new(Instant::now());
+    let mut s = server(run.now, None);
+    let mut p = Peer::new(run.now, &[HOST], None)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(5))?;
+    assert_eq!(users(&s), ["u1"], "precondition: the session's allocation");
+
+    p.pc.set_configuration(config("u2", "p2"))?;
+    p.pc.restart_ice();
+    offer_only(&mut p.pc, run.now)?;
+    p.pc.add_local_candidate(host(a(HOST_2))?)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(5))?;
+    assert_eq!(
+        users(&s),
+        ["u1", "u2"],
+        "precondition: the offer's allocation (Allocates {}, rejections {:?}, deleted {:?}, allocations {:?})",
+        s.count(METHOD_ALLOCATE),
+        s.rejections,
+        s.deleted,
+        s.allocations.keys().collect::<Vec<_>>()
+    );
+
+    let mark = run.events.len();
+    rollback(&mut p.pc, run.now)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(10))?;
+    assert_eq!(
+        users(&s),
+        ["u1"],
+        "the offer's allocation is released: {:?}",
+        s.deleted
+    );
+    assert_eq!(s.deleted.len(), 1, "{:?}", s.deleted);
+    assert!(
+        relayed_since(&run, mark).is_empty(),
+        "{:?}",
+        relayed_since(&run, mark)
+    );
+    Ok(())
+}
+
+/// Part 2: a link that allocated for the abandoned generation (here: its first UDP base
+/// came with the restart offer; over TCP / TLS, a link released once ICE had completed
+/// takes the same path) is released by the rollback, and its relayed candidate is not
+/// announced again for the restored generation.
+#[test]
+fn a_link_allocated_for_a_rolled_back_generation_is_released_and_not_announced() -> Result<()> {
+    let mut run = Run::new(Instant::now());
+    let mut s = server(run.now, None);
+    let mut p = Peer::new(run.now, &[], None)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(2))?;
+    assert!(
+        s.allocations.is_empty(),
+        "precondition: no base, no allocation"
+    );
+
+    p.pc.restart_ice();
+    offer_only(&mut p.pc, run.now)?;
+    p.pc.add_local_candidate(host(a(HOST))?)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(5))?;
+    assert_eq!(
+        users(&s),
+        ["u1"],
+        "precondition: allocated for the offer's generation"
+    );
+    assert_eq!(run.relayed().len(), 1, "precondition: announced for it");
+
+    let mark = run.events.len();
+    rollback(&mut p.pc, run.now)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(10))?;
+    assert!(s.allocations.is_empty(), "released: {:?}", s.deleted);
+    assert!(
+        relayed_since(&run, mark).is_empty(),
+        "not announced for the restored generation: {:?}",
+        relayed_since(&run, mark)
+    );
+    Ok(())
+}
+
+/// Part 3: a restart offer for a new DTLS association (`renew_dtls_association`) needs new
+/// 3-tuples, the relayed one included; the application gives a second socket. The
+/// allocation of the session goes on while the offer is not answered (it is the previous
+/// session's, which a rollback keeps), the new generation allocates from the new socket, and
+/// the rollback releases that one and keeps the session's.
+#[test]
+fn a_rolled_back_new_association_offer_keeps_the_sessions_allocation() -> Result<()> {
+    let mut run = Run::new(Instant::now());
+    let mut s = server(run.now, None);
+    let mut p = Peer::new(run.now, &[HOST], None)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(5))?;
+    assert_eq!(allocation_of(&s, HOST).as_deref(), Some("u1"));
+
+    p.pc.renew_dtls_association();
+    offer_only(&mut p.pc, run.now)?;
+    p.pc.add_local_candidate(host(a(HOST_2))?)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(5))?;
+    assert!(
+        s.deleted.iter().all(|d| d.0 != a(HOST)),
+        "the session's allocation is not deleted while the offer is pending: {:?}",
+        s.deleted
+    );
+    assert_eq!(allocation_of(&s, HOST).as_deref(), Some("u1"));
+    assert_eq!(
+        allocation_of(&s, HOST_2).as_deref(),
+        Some("u1"),
+        "precondition: the new generation's allocation"
+    );
+
+    rollback(&mut p.pc, run.now)?;
+    run.for_(&mut p.pc, &mut s, Duration::from_secs(10))?;
+    assert_eq!(allocation_of(&s, HOST).as_deref(), Some("u1"), "kept");
+    assert_eq!(allocation_of(&s, HOST_2), None, "released: {:?}", s.deleted);
+    Ok(())
+}
+
+/// Part 4: the first local offer, rolled back before any answer. Its gathering is
+/// discarded: the allocation is released and nothing more is announced. The next offer
+/// gathers anew: `OnLocalCandidatesNeeded` (`RolledBack`), and the host candidate given
+/// again allocates again.
+#[test]
+fn a_rolled_back_first_offer_releases_its_allocation_and_the_next_gathers_anew() -> Result<()> {
+    use rtci::peer_connection::event::RTCLocalCandidatesNeededReason;
+    common::install_crypto_provider();
+    let mut run = Run::new(Instant::now());
+    let mut s = server(run.now, None);
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_configuration(config("u1", "p1"))
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_tcp_candidate_gathering(false)
+                .build(),
+        )
+        .build(run.now)?;
+    pc.create_data_channel("first", None)?;
+    offer_only(&mut pc, run.now)?;
+    pc.add_local_candidate(host(a(HOST))?)?;
+    run.for_(&mut pc, &mut s, Duration::from_secs(5))?;
+    assert_eq!(users(&s), ["u1"], "precondition: allocated for the offer");
+
+    let mark = run.events.len();
+    rollback(&mut pc, run.now)?;
+    run.for_(&mut pc, &mut s, Duration::from_secs(10))?;
+    assert!(s.allocations.is_empty(), "released: {:?}", s.deleted);
+    assert!(relayed_since(&run, mark).is_empty());
+    let offer = pc.create_offer(None)?;
+    assert!(!offer.sdp.contains("a=candidate:"), "{}", offer.sdp);
+
+    let mark = run.events.len();
+    pc.set_local_description(run.now, offer)?;
+    run.for_(&mut pc, &mut s, Duration::from_millis(10))?;
+    assert!(
+        run.events[mark..].iter().any(|e| matches!(
+            e,
+            RTCPeerConnectionEvent::OnLocalCandidatesNeeded(needed)
+                if needed.reason == RTCLocalCandidatesNeededReason::RolledBack
+        )),
+        "the application is asked for the candidates again"
+    );
+    pc.add_local_candidate(host(a(HOST))?)?;
+    run.for_(&mut pc, &mut s, Duration::from_secs(5))?;
+    assert_eq!(users(&s), ["u1"], "gathered anew");
+    assert_eq!(relayed_since(&run, mark).len(), 1);
     Ok(())
 }

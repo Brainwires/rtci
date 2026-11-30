@@ -34,6 +34,7 @@ pub(crate) struct RestartUndo {
     tie_breaker: u64,
     ice_generation: u64,
     mdns_known_public: KnownPublicAddresses,
+    mdns_deferred_renames: Vec<(String, String)>,
 }
 
 impl Agent {
@@ -76,6 +77,7 @@ impl Agent {
                 tie_breaker: self.tie_breaker,
                 ice_generation: self.ice_generation,
                 mdns_known_public: self.mdns_known_public.clone(),
+                mdns_deferred_renames: self.mdns_deferred_renames.clone(),
             }),
         };
         self.apply_restart(now, keep_local_candidates)?;
@@ -139,6 +141,7 @@ impl Agent {
         // The generation taken back is gone: what its gathering showed public with it.
         self.ice_generation = undo.ice_generation;
         self.mdns_known_public = undo.mdns_known_public;
+        self.mdns_deferred_renames = undo.mdns_deferred_renames;
         self.local_gathering_complete = undo.local_gathering_complete;
         self.lite_update_raised = undo.lite_update_raised;
         self.lite_update_taken = undo.lite_update_taken;

@@ -1050,3 +1050,69 @@ fn a_peer_that_keeps_sending_invalid_records_is_given_up_on_where_configured() -
     assert!(!pair.client.is_connection_failed(&server_addr()));
     Ok(())
 }
+
+/// RFC 8446 section 5.1: "Handshake messages MUST NOT span key changes. Implementations MUST
+/// verify that all messages immediately preceding a key change align with a record boundary;
+/// if not, then they MUST terminate the connection with an "unexpected_message" alert." In
+/// DTLS a message's fragments name its sequence number and offset (RFC 9147 section 5.5): a
+/// NewSessionTicket whose first half comes under the server's epoch 3 keys and whose second
+/// half comes under epoch 4, after a KeyUpdate, spans the key change, and the client ends the
+/// association with unexpected_message. The same message whole in one record is taken.
+#[test]
+fn a_handshake_message_whose_fragments_span_a_key_change_is_an_unexpected_message() -> Result<()> {
+    for split in [true, false] {
+        let mut pair = no_cookies()?.complete();
+        let seq = pair.client_conn().next_receive_seq_for_test();
+        // The KeyUpdate takes `seq`; the ticket comes after it.
+        let body = super::psk::new_session_ticket(3600, 7, &[1, 2], &[9; 32], None);
+        let half = body.len() / 2;
+        let fragment = |range: std::ops::Range<usize>| {
+            messages::handshake_fragment(
+                messages::NEW_SESSION_TICKET,
+                body.len(),
+                seq.wrapping_add(1),
+                range.start,
+                &body[range],
+            )
+        };
+        let first = if split {
+            pair.server_conn()
+                .seal_for_fuzzing(CONTENT_TYPE_HANDSHAKE, &fragment(0..half))
+        } else {
+            None
+        };
+
+        // The server's KeyUpdate, acknowledged: it writes under epoch 4 from now on.
+        pair.server.update_keys(pair.now, client_addr(), false)?;
+        let key_update = take(&mut pair.server);
+        pair.deliver_to_client(key_update);
+        let ack = take(&mut pair.client);
+        pair.deliver_to_server(ack);
+        let rest = if split {
+            fragment(half..body.len())
+        } else {
+            fragment(0..body.len())
+        };
+        let second = pair
+            .server_conn()
+            .seal_for_fuzzing(CONTENT_TYPE_HANDSHAKE, &rest)
+            .expect("a record");
+        assert_eq!(record_first_bytes(&second)[0] & 0x03, 0, "epoch 4");
+
+        let mut records: Vec<BytesMut> = first
+            .into_iter()
+            .map(|record| BytesMut::from(&record[..]))
+            .collect();
+        records.push(BytesMut::from(&second[..]));
+        pair.deliver_to_client(records);
+        if split {
+            assert_eq!(
+                pair.client.connection_fatal_alerts(&server_addr()),
+                Some((Some(alert::UNEXPECTED_MESSAGE), None))
+            );
+        } else {
+            assert!(!pair.client.is_connection_failed(&server_addr()));
+        }
+    }
+    Ok(())
+}

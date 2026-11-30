@@ -8,7 +8,8 @@
 use super::*;
 use crate::media_stream::MediaStreamTrack;
 use crate::peer_connection::configuration::media_engine::{
-    MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MIME_TYPE_VP9, MediaEngine,
+    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_OPUS, MIME_TYPE_RTX, MIME_TYPE_VP8, MIME_TYPE_VP9,
+    MediaEngine,
 };
 use crate::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use crate::peer_connection::event::{RTCPeerConnectionEvent, RTCTrackEvent};
@@ -29,6 +30,7 @@ fn codec(mime_type: &str) -> RTCRtpCodec {
             "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
         ),
         MIME_TYPE_VP9 => (90000, 0, "profile-id=0"),
+        MIME_TYPE_AV1 => (90000, 0, "profile=0"),
         _ => (90000, 0, ""),
     };
     RTCRtpCodec {
@@ -1622,4 +1624,206 @@ fn after_a_renegotiation_the_mid_goes_out_again_until_the_next_report() -> Resul
         "after the negotiation the MID goes out again"
     );
     pair.close()
+}
+
+/// RFC 6464 section 3: "The audio level for digital silence -- for a muted audio source, for
+/// example -- MUST be represented as 127 (-127 dBov)". The level an application gives
+/// `write_rtp_with_audio_level` (linear, `audioLevel`) is written with silence (0, and a
+/// level that is not a number) as 127, full scale as 0, and the V flag as given.
+#[test]
+fn digital_silence_is_written_as_127() {
+    use super::rfc6464_element;
+    assert_eq!(rfc6464_element(0.0, None).as_ref(), [127]);
+    assert_eq!(rfc6464_element(f64::NAN, None).as_ref(), [127]);
+    assert_eq!(rfc6464_element(-0.5, None).as_ref(), [127]);
+    assert_eq!(rfc6464_element(0.0, Some(true)).as_ref(), [0x80 | 127]);
+    assert_eq!(rfc6464_element(1.0, None).as_ref(), [0]);
+    assert_eq!(rfc6464_element(0.1, Some(false)).as_ref(), [20]);
+}
+
+/// RFC 8851 section 5, a rid's restrictions on what is sent: "the time between any two
+/// consecutive frames SHOULD NOT be less than 1/max-fps seconds"; max-pps "SHOULD be handled
+/// identically to max-fps, after performing the following conversion: max-fps = max-pps /
+/// (width * height)"; "the total number of bits in the payload portion of RTP SHOULD NOT
+/// exceed the value specified in max-br". Thirty one-packet frames a second for a second: with
+/// `max-fps=10` ten go; with `max-pps` of ten frames of the 320x180 size the application's
+/// encoder reported, ten go; with `max-br=8000` (1000 octets a second) about eight 120-octet
+/// packets go; with none, all thirty.
+#[test]
+fn a_rids_max_fps_max_pps_and_max_br_bound_what_is_sent() -> Result<()> {
+    use crate::statistics::EncoderStatsUpdate;
+    use std::time::Duration;
+    let frames_received = |restrict: &dyn Fn(&mut RTCRtpEncodingParameters)| -> Result<usize> {
+        let (mut offerer, mut answerer) = new_pair()?;
+        let ssrc = 0x0d0d_0001;
+        let sender_id = offerer.add_track(track(MIME_TYPE_VP8, "", Some(ssrc)))?;
+        signal_pair(&mut offerer, &mut answerer)?;
+        let mut pair = Pair::new(offerer, answerer);
+        pair.connect()?;
+        let payload_type = {
+            let mut sender = pair.offerer.rtp_sender(sender_id).expect("sender");
+            negotiated_payload_type(&mut sender, MIME_TYPE_VP8)
+        };
+        {
+            let sender = pair.offerer.rtp_transceivers[sender_id.0]
+                .sender_mut()
+                .as_mut()
+                .expect("a sender");
+            let mut encodings = sender.send_encodings().to_vec();
+            restrict(&mut encodings[0]);
+            sender.set_send_encodings(encodings);
+        }
+        let before = pair.answerer_seen.reads.len();
+        for frame in 0..30u16 {
+            let now = pair.now;
+            pair.offerer
+                .rtp_sender(sender_id)
+                .expect("sender")
+                .write_rtp(
+                    now,
+                    rtp::Packet {
+                        header: rtp::header::Header {
+                            version: 2,
+                            payload_type,
+                            sequence_number: 1000 + frame,
+                            timestamp: 3000 * u32::from(frame + 1),
+                            ssrc,
+                            marker: true,
+                            ..Default::default()
+                        },
+                        payload: bytes::Bytes::from(vec![0x10u8; 100]),
+                    },
+                )?;
+            // The encoder's frame size (the outbound stream exists once a packet went).
+            let _ = pair.offerer.update_encoder_stats(
+                ssrc,
+                EncoderStatsUpdate {
+                    frame_width: Some(320),
+                    frame_height: Some(180),
+                    ..Default::default()
+                },
+            );
+            pair.run_until(Duration::from_millis(33), |_| false)?;
+        }
+        pair.run_until(Duration::from_millis(300), |_| false)?;
+        Ok(pair.answerer_seen.reads[before..]
+            .iter()
+            .filter(|m| matches!(m, RTCMessage::RtpPacket(_, p) if p.header.ssrc == ssrc))
+            .count())
+    };
+    assert_eq!(frames_received(&|_| {})?, 30, "unrestricted");
+    assert_eq!(
+        frames_received(&|e| e.rtp_coding_parameters.rid_restrictions.max_fps = Some(10))?,
+        10,
+        "max-fps"
+    );
+    // The size is known from the first frame's report on: ten frames, or eleven when the
+    // first went before it.
+    let under_max_pps = frames_received(&|e| {
+        e.rtp_coding_parameters.rid_restrictions.max_pps = Some(10 * 320 * 180)
+    })?;
+    assert!(
+        (10..=11).contains(&under_max_pps),
+        "max-pps over the reported frame size: {under_max_pps}"
+    );
+    let under_max_br =
+        frames_received(&|e| e.rtp_coding_parameters.rid_restrictions.max_br = Some(8000))?;
+    assert!(
+        (1..=10).contains(&under_max_br),
+        "max-br: {under_max_br} packets of about 1000 bits each in a second"
+    );
+    Ok(())
+}
+
+/// AV1 RTP section 7.2.2: "When these restrictions are applied to the AV1 codec, they MUST
+/// have the following interpretation": max-fps is the "maximum number of temporal units per
+/// second", and max-pps the "maximum decode rate in units of samples per second" (MaxDecodeRate,
+/// every frame of a temporal unit). Thirty temporal units a second for a second, each two
+/// frames (two spatial layers, two packets with the temporal unit's timestamp): with
+/// `max-fps=30` all sixty packets go (thirty temporal units; by frames it would be sixty a
+/// second), with `max-fps=15` half; a `max-pps` that RFC 8851's one-frame conversion would
+/// turn into ten a second is the encoder's to apply (it knows the frames of a temporal unit),
+/// so the engine sends everything.
+#[test]
+fn an_av1_streams_rid_restrictions_take_the_av1_meanings() -> Result<()> {
+    use crate::statistics::EncoderStatsUpdate;
+    use std::time::Duration;
+    let packets_received = |restrict: &dyn Fn(&mut RTCRtpEncodingParameters)| -> Result<usize> {
+        let (mut offerer, mut answerer) = new_pair()?;
+        let ssrc = 0x0a01_0001;
+        let sender_id = offerer.add_track(track(MIME_TYPE_AV1, "", Some(ssrc)))?;
+        signal_pair(&mut offerer, &mut answerer)?;
+        let mut pair = Pair::new(offerer, answerer);
+        pair.connect()?;
+        let payload_type = {
+            let mut sender = pair.offerer.rtp_sender(sender_id).expect("sender");
+            negotiated_payload_type(&mut sender, MIME_TYPE_AV1)
+        };
+        {
+            let sender = pair.offerer.rtp_transceivers[sender_id.0]
+                .sender_mut()
+                .as_mut()
+                .expect("a sender");
+            let mut encodings = sender.send_encodings().to_vec();
+            restrict(&mut encodings[0]);
+            sender.set_send_encodings(encodings);
+        }
+        let before = pair.answerer_seen.reads.len();
+        for unit in 0..30u16 {
+            let now = pair.now;
+            for layer in 0..2u16 {
+                pair.offerer
+                    .rtp_sender(sender_id)
+                    .expect("sender")
+                    .write_rtp(
+                        now,
+                        rtp::Packet {
+                            header: rtp::header::Header {
+                                version: 2,
+                                payload_type,
+                                sequence_number: 1000 + 2 * unit + layer,
+                                timestamp: 3000 * u32::from(unit + 1),
+                                ssrc,
+                                marker: layer == 1,
+                                ..Default::default()
+                            },
+                            payload: bytes::Bytes::from(vec![0x10u8; 100]),
+                        },
+                    )?;
+            }
+            let _ = pair.offerer.update_encoder_stats(
+                ssrc,
+                EncoderStatsUpdate {
+                    frame_width: Some(320),
+                    frame_height: Some(180),
+                    ..Default::default()
+                },
+            );
+            pair.run_until(Duration::from_millis(33), |_| false)?;
+        }
+        pair.run_until(Duration::from_millis(300), |_| false)?;
+        Ok(pair.answerer_seen.reads[before..]
+            .iter()
+            .filter(|m| matches!(m, RTCMessage::RtpPacket(_, p) if p.header.ssrc == ssrc))
+            .count())
+    };
+    assert_eq!(packets_received(&|_| {})?, 60, "unrestricted");
+    assert_eq!(
+        packets_received(&|e| e.rtp_coding_parameters.rid_restrictions.max_fps = Some(30))?,
+        60,
+        "max-fps counts temporal units"
+    );
+    assert_eq!(
+        packets_received(&|e| e.rtp_coding_parameters.rid_restrictions.max_fps = Some(15))?,
+        30,
+        "max-fps=15: fifteen temporal units of two frames"
+    );
+    assert_eq!(
+        packets_received(&|e| {
+            e.rtp_coding_parameters.rid_restrictions.max_pps = Some(10 * 320 * 180)
+        })?,
+        60,
+        "max-pps is the AV1 encoder's"
+    );
+    Ok(())
 }

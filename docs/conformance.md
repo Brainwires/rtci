@@ -579,8 +579,10 @@ controller and pacer are per transport since the media stack's `PerRtpSession`
    section out, each keeps its own: RFC9143-7.4-3, RFC9143-7.3.2-1, RFC9429-5.11 (transport
    steps).
 6. Answers generated. A section offered outside any BUNDLE group, or with a transport the
-   answerer keeps separate, is answered with its own credentials and candidates instead of
-   being rejected by the policy (`populate_sdp`, the `BundleMode::Answer(None)` arm):
+   answerer keeps separate, is answered with its own credentials and candidates when the
+   policy takes it: `max-compat` takes every one; `balanced` only the first section of each
+   media type, and rejects one that is neither that nor in the first one's group (RFC 9429
+   section 5.3.1); `must-bundle` only the first section (`populate_sdp`):
    RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, RFC9143-7.3.2-1.
 7. RTCP without multiplexing stays out: every transport multiplexes (`a=rtcp-mux-only`), so
    the component-2 rows (RFC9429-5.2.2-11, 5.3.2-9, RFC9143-9.3.1.1-3) stay `n/a`.
@@ -632,7 +634,7 @@ train's browser matrix before the next; steps 4 to 9 change what is on the wire.
 | T3 | Gathering per transport: `add_local_candidate` and the candidate events carry the mid; `bundle_policy` decides the number of transports before the offer (RFC 9429 4.1.1) | `src/peer_connection/mod.rs` (`add_local_candidate`, events), `transport/ice/mod.rs`, `configuration/mod.rs` | WEBRTC-4.2.4-1, WEBRTC-4.2.4-2 (gathering part), RFC9429-4.1.1-3 |
 | T4 | Initial offers with one transport per non-bundle-only section: own ufrag / pwd / fingerprint / setup / tls-id / candidates and default destination per section | `sdp/mod.rs` (`populate_sdp`, `add_transceiver_sdp`, `default_candidate`), `dtls_sdp.rs`, `internal.rs` (`offered_local_candidates`) | RFC9143-7.2-1, RFC9429-5.2.1-13, 5.2.1-14, 5.2.1-40, 5.2.2-7 |
 | T5 | Received answers: bundled sections' extra transports close (candidates released, event), transceivers point at the tagged transport; an answer without BUNDLE or with a section moved out keeps each transport | `src/peer_connection/mod.rs` (`apply_remote_transport`, `apply_remote_description`), `transport/` | RFC9143-7.4-3, RFC9143-7.3.2-1, RFC9143-9.3.1.2-3, RFC9429-5.11 transport steps, 5.2.2-10 |
-| T6 | Generated answers: a section offered outside any group (or kept separate) is answered with its own transport instead of rejected | `sdp/mod.rs` (`BundleMode::Answer(None)`), `internal.rs` (`generate_matched_sdp`), `mod.rs` (`defer_remote_transport` per transport) | RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, 5.3.2-5, RFC9143-7.3.2-1 (answerer part) |
+| T6 | Generated answers: a section offered outside any group (or kept separate) is answered with its own transport when the policy takes it (balanced: the first of its type) | `sdp/mod.rs` (`BundleMode::Answer(None)`), `internal.rs` (`generate_matched_sdp`), `mod.rs` (`defer_remote_transport` per transport) | RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, 5.3.2-5, RFC9143-7.3.2-1 (answerer part) |
 | T7 | Several BUNDLE groups: `MediaSection` carries its group index, `BundleMode::Answer(Vec<Vec<String>>)`, one `a=group:BUNDLE` per group in answers and later offers, answer group *i* a subset of offer group *i* | `sdp/mod.rs` (`bundle_groups`, `tagged_section`, `populate_sdp`), `internal.rs` (`check_answer_against_offer`) | RFC9143-5-2, 7.3-1, 7.3.2-2, 7.4-1, 9.2-2 (per group), RFC9429-5.2.2-28, 5.3.1-31 |
 | T8 | Rollback closes the transports the rolled-back offer created; connection and ICE connection states aggregate over transports (W3C 4.3.2, 4.3.3); one `transport` stats object and its pairs per transport | `internal.rs` (rollback, `update_connection_state`), `src/statistics/` | RFC9429-5.7-7 (several-transport part), W3C 4.3.2 / 4.3.3 aggregation rows, W3C RTCDtlsTransport-per-transceiver rows |
 | T9 | Interop: rtc2rtc tests of section 10 above, the webrtc 0.17 peer with `balanced`, and the browser matrix with `max-compat` | `tests/` | the `partial` notes "one transport" in rfc9143.md, rfc9429.md, rfc8839.md (default candidate per section) |

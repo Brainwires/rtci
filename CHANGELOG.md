@@ -9,42 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
-  of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
-  RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the
-  same class as upstream webrtc-rs GHSA-wgcr-c3r4-mr53; audit rows RFC6347-4.1.2.1-3,
-  -4.1.2.1-5, -4.1.2.7-1, -4.1.2.7-3, RFC9146-3-6, -6-1, -6-2). rtci 0.4.0 and earlier are affected. The
-  four DTLS 1.2 record ciphers (AES-GCM, AES-CCM and CCM-8, ChaCha20-Poly1305, AES-CBC; the
-  ECDHE and the PSK suites) handed a record of content type ChangeCipherSpec back unopened,
-  and the connection-id check let one without the connection id through. So anyone who can
-  send a UDP datagram with the peer's source address, without any key, could end an
-  established association, in either role: a 14-byte ChangeCipherSpec record at the current
-  epoch with any body but `01` (for example `14 fe fd 00 01 00 00 00 00 00 64 00 01 02`) was
-  taken as an authenticated record that did not decode, answered with a fatal decode_error
-  alert, and the association failed. With the body `01` it was ignored but still counted as
-  the newest authenticated record, and with the largest sequence number that stopped an
-  association with connection ids and `with_connection_id_migration(true)` from ever following
-  its peer to a new address. The same forged record held back during a handshake failed it
-  once the keys existed. Now every record of a protected epoch is opened and authenticated,
-  whatever its content type, and one that fails is discarded without an alert, without moving
-  the replay window or the newest authenticated record; a protected record without the
-  negotiated connection id is discarded whatever its type. The handshake's ChangeCipherSpec
-  is an epoch-0 record and is handled as before (a malformed one was, and is, discarded
-  silently). DTLS 1.3 was not affected. No API change. Tests:
-  `rtci-dtls/src/conn/forged_change_cipher_spec_test.rs`,
-  `crypto_record_test.rs::every_content_type_is_authenticated_by_every_record_cipher`.
-- **A FORWARD TSN that names one stream many times costs one pass over that stream's queue**
-  (`conf/sec-9-ccs-after-handshake`; RFC 3758 sections 3.5 and 3.6, RFC 8260 section 2.3.1;
-  the hardening upstream webrtc-rs made under GHSA-j6m5-333x-jhm5; audit rows RFC3758-3.6-7,
-  RFC8260-2.3.1-5). rtci 0.4.0 and earlier are affected. A connected SCTP peer (one that
-  completed the association, so a data channel peer) could list the same stream thousands of
-  times in one FORWARD TSN or I-FORWARD-TSN chunk, and each entry cost a pass over the whole
-  ordered reassembly queue of the stream, which the peer can fill with incomplete messages
-  first: CPU time of entries times queue length per chunk. Now the entries are reduced first
-  to the largest sequence number for each stream (for each stream and U flag of an
-  I-FORWARD-TSN), in serial-number order, and each stream is visited once. A well-formed chunk
-  lists each stream once and is handled as before. No API change. Tests:
-  `rtci-sctp/src/association/forward_tsn_duplicate_entries_test.rs`.
 - **Fragments sent out of order no longer cost the SCTP receiver time quadratic in the
   fragments held** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 6.5 and 6.9, RFC 8260
   section 2.2.3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that completed
@@ -86,26 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci-sctp/src/association/sack_gap_cost_test.rs` (fails on the old code: 300,000 steps against
   a bound of 2,600).
   Performance: sctp-peer-cost
-- **An ICE restart into the "relay" policy no longer keeps using a host or server-reflexive
-  pair** (`conf/ice-38-restart-drops-filtered-pair`; W3C webrtc-pc `RTCIceTransportPolicy`
-  "relay": "The ICE Agent uses only media relay candidates", "set the configuration": "If a
-  script wants this to happen immediately, it should do an ICE restart"; audit rows
-  WEBRTC-4.2.3-1, WEBRTC-4.4.1.5-10, RFC8445-9-3, RFC8828-5.2-P1; spec-issues row 35). After
-  `set_configuration` with `RTCIceTransportPolicy::Relay` (or `Agent::set_candidate_types`) and
-  an ICE restart, `Agent::apply_restart` kept the previous generation's selected pair as the
-  data path (RFC 8445 section 9) with its consent checks, whatever its type, and kept the
-  local host candidates, which the new generation paired and selected again: data went on
-  between the local host address and the peer, which the policy exists to hide (and WPT
-  `RTCConfiguration-iceTransportPolicy.html` never saw its "failed" state). Now a restart
-  keeps the path in use only when its local candidate (a learned one's base) is of a type the
-  current filter allows, and drops the kept local candidates of other types; meanwhile
-  nothing is sent on that path, data on it is not taken, and the transport is "checking"
-  until the new generation selects a (relayed) pair. **Behaviour change** (ICE on the wire):
-  only after a restart under candidate types that rule out the pair in use; a restart that
-  keeps an allowed pair, and a policy change without a restart (W3C: "no action will be taken
-  until the next gathering phase"), behave as before. No API change. Tests:
-  `rtci-ice/src/agent/agent_relay_policy_restart_test.rs`,
-  `tests/ice_restart_into_relay_policy_rtc2rtc.rs`.
 
 ### Behaviour changes
 
@@ -160,6 +104,413 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rtci-sctp now leaves DCEP messages (PPI 50) out of a stream's buffered amount and out of
   what an acknowledgement or abandonment releases (`dcep_accounting_test.rs`).
   Performance: dc-open-before-ack
+
+### Performance
+
+- **Protecting an SRTP packet no longer computes a digest of its whole plaintext**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 3711 sections 3.3.1 and 9.1, RFC 7714 section 8.1;
+  audit row RFC3711-4.1.1-5). Since `srtp: protect each packet index once` (2fc315f22) and
+  `protect a retransmitted packet again under its index` (75d8aeed2), every packet sent was
+  hashed whole with SipHash to tell a retransmission of the same packet (protected again) from
+  a different packet under a used index (refused: one keystream for two packets). The benchmark
+  history shows `SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring` about 1.5x slower since, with decrypt
+  flat. Now the packet's own authentication tag tells them apart: its first 64 bits are
+  recorded, which costs nothing for a new packet, and a packet under a used index is protected
+  again and its tag compared (the same key, index and bytes give the same tag; two different
+  packets the same 64 bits about once in 2^64, as with the digest). The 32-bit tag profiles
+  (`*_HMAC_SHA1_32`) keep the digest. A packet first protected under another sending key or
+  other Cryptex / RFC 6904 settings is compared under those, so a retransmission across an MKI
+  switch or a renegotiation is still protected again. **One case changes**: once the master key a
+  packet was first protected with is removed (`remove_master_key`), or after more than 16
+  changes of the sending key and those settings, a packet sent again under its index can no
+  longer be recognised and is refused (`SrtpIndexReused`), where the digest accepted it; the
+  engine (DTLS-SRTP, no MKI) never removes a key. A retransmission costs one more protection
+  than before. New benchmarks: `SRTP/{Encrypt,Decrypt}/RTP/AEAD-AES-256-GCM/*`,
+  `SRTP/{Encrypt,Decrypt}/RTP-160B/*` (160-byte payloads, three profiles) and
+  `SRTP/Encrypt/RTP-again/*` (the same packet protected again). Tests:
+  `rtci-srtp/src/context/send_index_test.rs`.
+  Performance: srtp-send-digest
+
+- **A NACK no longer costs a pass over everything the NACK responder remembers of earlier
+  repairs** (`conf/perf-1-gate-and-hot-paths`; `rtci-interceptor` `NackResponderInterceptor`).
+  Every NACK, every timeout, every pacer notice and every retransmission report ran
+  `expire_repairs`, a pass over what is remembered of each retransmission (up to the send
+  buffer's 1024 places, and the memory stays near full: without a round trip an entry ends only
+  when its packet's place is written again or after 4 s). The bench
+  `Interceptor/NackResponder/buffer+answer` measured 22 us per answer, and a connected peer can
+  put about 75 NACKs in one 1200-byte RTCP datagram: about 75 x 1024 entry visits per datagram
+  per video stream. What is remembered is now kept in a queue per state ordered by the instant
+  the state counts from, plus a note of the entries whose packet's place was written again, so
+  expiry visits an entry only when it ends or changes state; what it leaves is exactly what the
+  pass left (tested against a full pass over a copy). Every limit and behaviour is unchanged.
+  New bench: `Interceptor/NackResponder/nack-75-full-memory` (one datagram of 75 NACKs against
+  a full memory). Tests: `responder.rs`
+  `expiry_visits_an_entry_only_when_it_ends_or_changes_state_however_many_nacks_come`,
+  `expiry_leaves_what_a_pass_over_every_entry_leaves`.
+  Performance: nack-expiry-queue
+
+### Testing
+
+- **Every criterion benchmark has a name of its own, and the bench gate refuses a name printed
+  twice** (`conf/perf-1-gate-and-hot-paths`; CI and bench names only, no engine change).
+  `rtci-rtp` and `rtci-sdp` both named benchmarks "Benchmark Marshal" and "Benchmark
+  Unmarshal ", which run in the same shard, and `scripts/bench-compare.py` kept the last figure
+  per name: RTP packet marshal and unmarshal were never compared (train 38's job 141531462616
+  printed RTP's 36 / 129 ns and compared SDP's 1,608 / 4,087 ns under those names), and the
+  benchmark history mixed the two series. Every benchmark name now starts with its crate's name
+  without `rtci-` (`RTP/Marshal`, `SDP/Marshal`, `RTCP/SenderReport Marshal`,
+  `STUN/BenchmarkMessageIntegrity_AddTo`, `TURN/BenchmarkIsChannelData`; the SRTP, DTLS,
+  interceptor and media names already did and are unchanged). `scripts/check-bench-names.py`
+  (the `Test inventory` job of `cargo.yml`) reads the bench sources and fails on a name without
+  its crate's prefix or given twice; `scripts/bench-compare.py` fails a comparison (exit 2) in
+  which a round prints a name twice, naming both bench targets (`scripts/bench-compare.sh` now
+  writes which target each line came from), and the master history job checks its file the same
+  way. A comparison with a base from before the rename renames the base's lines by
+  `benches/renamed-benchmarks.toml`, so the renamed benchmarks are compared, not reported as
+  new and gone.
+  Performance: bench-4-unique-names
+- **The bench gate compares the AWS-LC provider too** (`conf/perf-1-gate-and-hot-paths`; CI
+  only). `bench.yml` set no `BENCH_FEATURES`, so the SRTP and DTLS benchmarks of the
+  `crypto-aws-lc-rs` provider were never built by the pull-request job: its record overwrites
+  (must-3) were accepted from hand runs, and their allowlist entries were reported stale on every
+  run. A shard of its own, `srtp-dtls-aws-lc`, builds both trees with the feature and runs the
+  benchmarks named `.../aws-lc-rs` (`BENCH_FILTER` of `scripts/bench-compare.sh`, new); the
+  confirmation rounds' relinked builds now use the shard's features too (they built without
+  them). The allowlist's stale entries (zeroize-3, must-3) are removed.
+  Performance: bench-5-aws-lc-shard
+
+## [0.5.0] - 2026-11-30
+
+The first release of the 0.5 line: train 38 of the clause-by-clause conformance work, which closes
+the last open MUST and SHOULD rows of the audit, and then re-reads every row marked "not
+applicable" and every narrow "tested" row against today's code: six fix branches made those rows
+true, several with real defects fixed. No public API was removed (`AgentConfig::insecure_skip_verify`
+is deprecated, not removed); two additions break exhaustive code: `RTCCertificate` gains a public
+`origin` field (a struct literal needs it), and `RTCLocalCandidatesNeededReason` gains `RolledBack`
+before `DiscardedBySetting` (a numeric cast of that variant changes). The version is a new 0.x
+minor line because fifty-two defaults change, each listed under "Behaviour changes" with the
+setting that gives the 0.4 form where there is one: keys left in dead stack frames by the record
+paths are overwritten (on by default, `rtci_crypto::set_record_stack_erasure`), ICE and TURN
+passwords are erased, the TURN client refuses unsigned success responses and redirections it cannot
+follow, STUN and TURN requests answered with a 5xx error are resent, rtci-dtls refuses out-of-order
+and malformed DTLS 1.2 handshake messages and reads the old association's records while a new one
+forms, mDNS queries carry one question each, stronger FEC waits for the source rate to be reduced,
+audio that negotiated RED uses it on reported loss, data channels share the media's congestion
+estimate, engine gathering starts at the first local description (`with_gathering_before_local_description`
+for the old order), TURN allocates from every interface and keeps a 3 s grace, a rolled-back
+restart releases what it allocated, DTLS 1.2 prefers AEAD suites and refuses MD5 / SHA-1 chains,
+STUN is DSCP-marked, RTX order follows the last answer, freed candidate pairs are announced and
+removed, audio on a disabled track is dropped, and more; the `StrictRfc` profile's deterministic
+ECDSA needs the `ecdsa-rfc6979` feature, and the TLS 1.3 rows are checked against RFC 9846, which
+obsoletes RFC 8446. Security: an ICE restart into the "relay" policy no longer keeps using a host or
+server-reflexive pair, and a FORWARD TSN that repeats one stream costs one pass over its queue; the
+forged-ChangeCipherSpec fix of 0.4.1 is in this line too. New: the PR-SCTP priority policy and a
+bounded send buffer, DATA bundled with the COOKIE ECHO and a deferred FORWARD TSN (options), RFC
+8627 FlexFEC with retransmission behind `DefaultInterceptorOptions::video_flexfec`, a stretching
+congestion-feedback interval, RPSI in rtci-video. Testing: Wycheproof vectors for every provider and
+a vector registry, fuzz seed corpora and round-trip oracles, a mutation-testing gate, SCTP
+peer-misbehaviour and DTLS handshake-order tables, key residue measured on Windows and on the
+providers' portable paths. Audit: 0 MUST rows open (0.4.0: 3) and 0 SHOULD rows open (0.4.0: 17),
+none violated.
+
+### Security
+
+- rtci-dtls: a client that sent DTLS 1.3 0-RTT data with its ClientHello now ends the
+  association with protocol_version when the server answers with a DTLS 1.2 ServerHello (RFC 8446
+  appendix D.2, a MUST); before, it went on in DTLS 1.2 with its 0-RTT data unaccounted for.
+- **A TURN user name that identifies the user can be kept out of the clear**
+  (`conf/truth-1-ice-turn`, RFC 8656 section 21.1.6). New
+  `SettingEngineBuilder::with_turn_username_identifies_user(true)`: the engine then sends the
+  name to a `turn:` server over UDP or TCP only as USERHASH, and a server that does not offer
+  USERHASH gets no request with the credential. Underneath, new
+  `rtci_turn::client::ClientConfig::username_anonymity_required` and
+  `rtci_stun::long_term::LongTermCredentials::with_username_anonymity_required`. Off by default
+  (the application knows whether its names identify anyone).
+
+- **An alternate TURN server's certificate is checked against the ALTERNATE-DOMAIN**
+  (`conf/truth-1-ice-turn`, RFC 8489 section 10). When an authenticated 300 (Try Alternate)
+  redirected a `turns:` link, the engine verified the alternate server's TLS or DTLS
+  certificate against the original URI's host even when the response named the
+  ALTERNATE-DOMAIN it must be checked against: a redirect to a server with another
+  certificate failed, and the identity the server vouched for was never the one checked. The
+  link now checks the ALTERNATE-DOMAIN of an authenticated redirect, and the previous
+  request's name when there is none.
+
+- **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
+  of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
+  RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the
+  same class as upstream webrtc-rs GHSA-wgcr-c3r4-mr53; audit rows RFC6347-4.1.2.1-3,
+  -4.1.2.1-5, -4.1.2.7-1, -4.1.2.7-3, RFC9146-3-6, -6-1, -6-2). rtci 0.4.0 and earlier are affected; 0.4.1 carries the same fix. The
+  four DTLS 1.2 record ciphers (AES-GCM, AES-CCM and CCM-8, ChaCha20-Poly1305, AES-CBC; the
+  ECDHE and the PSK suites) handed a record of content type ChangeCipherSpec back unopened,
+  and the connection-id check let one without the connection id through. So anyone who can
+  send a UDP datagram with the peer's source address, without any key, could end an
+  established association, in either role: a 14-byte ChangeCipherSpec record at the current
+  epoch with any body but `01` (for example `14 fe fd 00 01 00 00 00 00 00 64 00 01 02`) was
+  taken as an authenticated record that did not decode, answered with a fatal decode_error
+  alert, and the association failed. With the body `01` it was ignored but still counted as
+  the newest authenticated record, and with the largest sequence number that stopped an
+  association with connection ids and `with_connection_id_migration(true)` from ever following
+  its peer to a new address. The same forged record held back during a handshake failed it
+  once the keys existed. Now every record of a protected epoch is opened and authenticated,
+  whatever its content type, and one that fails is discarded without an alert, without moving
+  the replay window or the newest authenticated record; a protected record without the
+  negotiated connection id is discarded whatever its type. The handshake's ChangeCipherSpec
+  is an epoch-0 record and is handled as before (a malformed one was, and is, discarded
+  silently). DTLS 1.3 was not affected. No API change. Tests:
+  `rtci-dtls/src/conn/forged_change_cipher_spec_test.rs`,
+  `crypto_record_test.rs::every_content_type_is_authenticated_by_every_record_cipher`.
+- **A FORWARD TSN that names one stream many times costs one pass over that stream's queue**
+  (`conf/sec-9-ccs-after-handshake`; RFC 3758 sections 3.5 and 3.6, RFC 8260 section 2.3.1;
+  the hardening upstream webrtc-rs made under GHSA-j6m5-333x-jhm5; audit rows RFC3758-3.6-7,
+  RFC8260-2.3.1-5). rtci 0.4.0 and earlier are affected. A connected SCTP peer (one that
+  completed the association, so a data channel peer) could list the same stream thousands of
+  times in one FORWARD TSN or I-FORWARD-TSN chunk, and each entry cost a pass over the whole
+  ordered reassembly queue of the stream, which the peer can fill with incomplete messages
+  first: CPU time of entries times queue length per chunk. Now the entries are reduced first
+  to the largest sequence number for each stream (for each stream and U flag of an
+  I-FORWARD-TSN), in serial-number order, and each stream is visited once. A well-formed chunk
+  lists each stream once and is handled as before. No API change. Tests:
+  `rtci-sctp/src/association/forward_tsn_duplicate_entries_test.rs`.
+- **An ICE restart into the "relay" policy no longer keeps using a host or server-reflexive
+  pair** (`conf/ice-38-restart-drops-filtered-pair`; W3C webrtc-pc `RTCIceTransportPolicy`
+  "relay": "The ICE Agent uses only media relay candidates", "set the configuration": "If a
+  script wants this to happen immediately, it should do an ICE restart"; audit rows
+  WEBRTC-4.2.3-1, WEBRTC-4.4.1.5-10, RFC8445-9-3, RFC8828-5.2-P1; spec-issues row 35). After
+  `set_configuration` with `RTCIceTransportPolicy::Relay` (or `Agent::set_candidate_types`) and
+  an ICE restart, `Agent::apply_restart` kept the previous generation's selected pair as the
+  data path (RFC 8445 section 9) with its consent checks, whatever its type, and kept the
+  local host candidates, which the new generation paired and selected again: data went on
+  between the local host address and the peer, which the policy exists to hide (and WPT
+  `RTCConfiguration-iceTransportPolicy.html` never saw its "failed" state). Now a restart
+  keeps the path in use only when its local candidate (a learned one's base) is of a type the
+  current filter allows, and drops the kept local candidates of other types; meanwhile
+  nothing is sent on that path, data on it is not taken, and the transport is "checking"
+  until the new generation selects a (relayed) pair. **Behaviour change** (ICE on the wire):
+  only after a restart under candidate types that rule out the pair in use; a restart that
+  keeps an allowed pair, and a policy change without a restart (W3C: "no action will be taken
+  until the next gathering phase"), behave as before. No API change. Tests:
+  `rtci-ice/src/agent/agent_relay_policy_restart_test.rs`,
+  `tests/ice_restart_into_relay_policy_rtc2rtc.rs`.
+
+### Behaviour changes
+
+- **An IPv4-only lite agent keeps local preference 65535** (`conf/truth-1-ice-turn`, RFC 8445
+  section 5.2: "If a host is IPv4 only, the local preference value SHOULD be set to 65535").
+  Whether a lite agent is dual stack was taken from its configured network types, which by
+  default allow IPv6, so every lite agent used the RFC 6724 precedence form. It is now judged
+  from the candidates the agent holds when a candidate is ranked. A signalled priority does
+  not change: when an IPv6 candidate comes after IPv4 ones, the IPv4 candidates keep their
+  priorities and the new candidate (and those after it) take the precedence form; priorities
+  stay unique.
+
+- **Relayed data waits for its TURN channel** (`conf/truth-1-ice-turn`, RFC 8656 section 3.7:
+  "the application MUST assume a Path MTU (PMTU) of 1280 bytes"). Once ICE selects a pair
+  through the engine's allocation, data (DTLS, SRTP) to the peer is held until the channel is
+  bound and goes as ChannelData; a 1200-byte DTLS record as an IPv6 Send indication would make
+  a 1304-byte IP packet. A refused channel sends it as Send indications. New:
+  `rtci_turn::client::Relay::channel_ready`, `Relay::bind_channel`.
+
+- **NAT64: STUN and TURN servers given by IPv4 address are reached from an IPv6-only host**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.1.1.2, RFC 8305 section 7.1). When every host
+  candidate is IPv6 and a configured server is an IPv4 literal, the engine asks the driver's
+  resolver for the AAAA records of `ipv4only.arpa` (RFC 7050; given up after 2 s, gathering
+  waiting meanwhile), and reaches the server at the IPv6 addresses synthesized with each prefix
+  found (RFC 6052), put before the IPv4 one. The server-reflexive candidate so gathered is IPv4
+  with the IPv6 base; a TURN allocation gives its IPv4 relayed address. A host with an IPv4
+  address asks nothing. Not done: IPv4 remote candidates are not reached through NAT64 (ICE pairs
+  one family). New in `rtci-shared`: `stream::nat64` (`discover_prefixes`, `Nat64Prefix`,
+  `synthesize_all`, `IPV4ONLY_ARPA`).
+
+- **Server addresses are tried in the order their history earns** (`conf/truth-1-ice-turn`,
+  RFC 8305 section 4). The engine now remembers, per local address, how long each STUN or TURN
+  server address took to answer and whether its last attempt failed. Within each family an
+  address that failed last time goes last and the faster-answering one goes first (a used
+  address before an unused one); the families still alternate. The history covers STUN
+  Binding probes (UDP and TCP) and TURN over UDP and DTLS; TURN over TCP and TLS keeps the
+  resolver's order, because the operating system picks that connection's interface. History
+  is never read across interfaces, and a host candidate on an interface not seen before
+  flushes it (a change of network). New in `rtci-shared`: `AddressHistory`, `AddressRank`,
+  `sort_addresses_ranked`, `HappyEyeballs::answer_ranked`, `HappyEyeballs::started_at`.
+
+- **A host without IPv6 also asks its TURN server for an IPv6 relayed address**
+  (`conf/truth-1-ice-turn`, RFC 6544 section 5: "If the local network or host does not support
+  IPv6 addressing, then clients SHOULD make use of other techniques, e.g., TURN-IPv6 ... for
+  obtaining IPv6 candidates"). When every host candidate the application gave for a transport
+  is IPv4, the engine's Allocates over UDP, DTLS, TCP and TLS (UDP relaying) carry
+  ADDITIONAL-ADDRESS-FAMILY (RFC 8656 section 7.1); a server that gives both addresses yields
+  two relayed candidates, and the engine routes the IPv6 one's checks and data through the same
+  allocation and its replies back onto it. A server without IPv6 relaying gives the IPv4 address
+  alone (ADDRESS-ERROR-CODE), as before. Allocations for relayed TCP candidates (RFC 6062) are
+  unchanged.
+
+- **A lost TURN allocation that carries the session is replaced** (`conf/truth-1-ice-turn`, RFC
+  8656 section 12.3). An allocation the server deleted (a 400 to a ChannelBind, a failed
+  Refresh) left its link failed; now, when its relayed candidate is the selected pair's, the
+  link allocates again and ICE restarts, as for a lost TURN connection (RFC 6544 section
+  11.2). Tested end to end: two peers relayed through the engine's UDP allocation, the
+  server answering the first ChannelBind with 400 (`turn_udp.rs::
+  a_400_to_a_channel_bind_deletes_the_allocation_and_the_session_starts_afresh`: the
+  deleting Refresh, a new signed Allocate, a restart offer with a new ufrag, a channel on the
+  new allocation, data through it).
+
+- **Gathering transactions are paced together and their RTO follows RFC 8445 section 14.3**
+  (`conf/truth-1-ice-turn`, RFC 8445 sections 5.1.1.2 and 14.3). A TURN server's first
+  Allocate now waits for the same Ta (50 ms) as the server-reflexive Binding requests; the
+  initial RTO of the engine's gathering transactions is MAX(500 ms, 50 ms x the
+  server-reflexive and relayed candidates under way). A `turn:` server over UDP that answers
+  486 or 508 is asked for a server-reflexive candidate with a Binding request instead.
+
+- **TURN over UDP and DTLS allocates from every UDP host base** (`conf/truth-1-ice-turn`, RFC
+  8828 section 5.2, Mode 1: "use all network interfaces to attempt communication with ... TURN
+  servers"). With host candidates on several interfaces, each `turn:` (UDP) and
+  `turns:...?transport=udp` server gets an allocation from each base of its family, and a
+  relayed candidate per base; before, only from the first base. The links after the first
+  start once the first has its allocation.
+
+- **Unselected TCP connections and TURN allocations are let go three seconds after ICE selects a
+  pair** (`conf/truth-1-ice-turn`, RFC 8445 section 8.3.1: "the agent SHOULD wait an additional
+  three seconds"). They were closed as soon as a pair was selected (RFC 6544 section 8, RFC
+  6544 section 11.2); a pair selected anew starts the wait over.
+
+- **TURN channels wait until ICE selects the relayed pair** (`conf/truth-1-ice-turn`, RFC 8445
+  section 7.2.1: "it is RECOMMENDED that the agent defer creation of a TURN channel until ICE
+  completes"). The engine's TURN client bound a channel to a peer at the first datagram sent
+  to it, so every connectivity check through a relay bound one. Checks (and anything else
+  relayed before a pair is selected) now go as Send indications; once the pair from the
+  relayed candidate to a peer is selected, the channel to that peer is bound (section 12.1).
+  New: `rtci_turn::client::Relay::send_indication_to` sends without binding a channel.
+
+- **A TURN server that refused an allocation for good is not asked again at the next ICE
+  restart** (`conf/truth-1-ice-turn`, RFC 8656 sections 7.3 and 7.4, RFC 8489 section 9.2.5).
+  The "do not retry" state lived in the TURN client, which the engine drops; every ICE
+  restart made a new client and allocated again. The engine now remembers the server: after a
+  401 to the credentials (or 441) until the configuration gives it another user name or
+  password; after a 400, 403, 440, 442, or an allocation of a family that was not asked for,
+  until the application calls `set_configuration` again. 486 / 508 / 437 keep their timed
+  hold-backs. `rtci_turn::client::Client::answered_another_family` tells a caller that
+  replaces a client about the family mismatch.
+
+- **STUN carries the data packets' DSCP marking** (`conf/truth-1-ice-turn`, RFC 8445 sections
+  7.2.3 and 7.3, RFC 7675 section 6). Connectivity checks, their responses, consent checks and
+  the engine's requests to STUN / TURN servers went with Default Forwarding (DSCP 0) while
+  media and data were marked. `RTCPeerConnection::dscp` now gives every STUN datagram the
+  codepoint of the highest-priority flow whose marking the network does not block (audio
+  first among equals; DF while nothing is marked), as libwebrtc does where it marks
+  (`StunDscpValue()`). `with_dscp_marking(RTCDscpMarking::Off)` still sends everything DF.
+
+- **No STUN or TURN request before the first `set_local_description`, and a candidate the
+  engine gathers waits for a local description of its ICE generation** (`conf/pool-2-for-train38`;
+  RFC 9429 sections 4.1.1 and 3.5.4, W3C webrtc-pc 5.6 and 4.4.1.4; audit rows RFC9429-4.1.1-2,
+  WEBRTC-4.4.1.5-11 (both `tested` on a claim that was false: "the engine never pre-gathers"),
+  WEBRTC-5.6-8, -5.6-10, -4.4.1.4-23, -4.4.1.1-18 (were `n/a`, "application gathers", false for
+  the engine's own candidates)). A host candidate added before the first local description
+  started the engine's STUN requests at once, whatever `iceCandidatePoolSize`, and the
+  server-reflexive candidates found were surfaced then: pre-gathering without the application's
+  request (RFC 9429 4.1.1: "this MUST only occur upon application request"). Now the probes
+  start with the description (TURN already waited for it);
+  `SettingEngineBuilder::with_gathering_before_local_description(true)` lets the STUN requests
+  go earlier. A server-reflexive, relayed or ICE-TCP candidate of the engine's for a generation
+  no local description represents (before the first one, or for an ICE restart whose offer or
+  answer is not set yet) is held and surfaced when such a description is set; one of an
+  abandoned generation is dropped. The application's own candidates are surfaced as it adds
+  them, as before. An application that adds its host candidates before `set_local_description`
+  gets its server-reflexive candidates one STUN round trip after the description instead of
+  before it.
+- **A later TURN allocation to a server the connection has authenticated with starts with the
+  cached realm and nonce** (`conf/pool-2-for-train38`; RFC 8489 section 9.2.3.2 SHOULD; audit
+  row RFC8489-9.2.3.2-1, whose `tested` verdict covered only the requests within one
+  allocation: section 9.2.3 identifies the server by hostname or IP address, so a new
+  allocation to it is a subsequent request). Every allocation started with an unauthenticated
+  Allocate that drew a 401. The credential a server accepts an allocation with is now cached per
+  server address and login, and a later allocation of the connection sends it in its first
+  Allocate: one round trip instead of two with a server whose nonce outlives the allocation;
+  a server that issues a new nonce per allocation (RFC 8656 section 5, SHOULD) answers 438,
+  which is retried with the new nonce. A 401 to the cached credential authenticates anew; the
+  cache is never used across server addresses or credentials. `rtci-turn`:
+  `Client::cached_credential`, `Client::use_cached_credential`, `CachedCredential`.
+- `RTCRtpSender::write_rtp` drops an audio packet while the sender's track is ended, disabled or
+  muted (W3C webrtc-pc 5.2, `RTCRtpSender.track`: the sender "MUST NOT send (audio)"). It
+  returns `Ok` and nothing goes out, as for an inactive encoding; video packets still go out
+  (the black frames the clause asks for are the encoder's). truth-5.
+- **A rolled-back local offer releases what it allocated; a rolled-back first offer
+  discards its gathering** (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7: "Any
+  resources or candidates that were allocated by the abandoned local description are
+  discarded"; audit row RFC9429-5.7-7). TURN allocations made for a rolled-back ICE restart
+  offer (a rotation's new allocation, a link that allocated for the abandoned generation)
+  are released with a Refresh of LIFETIME 0 instead of being kept for a later restart, and
+  the restored generation takes back the server list it had. While a local restart offer is
+  unanswered, the allocations it would replace are kept (retiring) and released only once the
+  answer commits the restart; a restart for a new DTLS association no longer deletes the old
+  allocations when its offer is applied (make before break from the new sockets). A rolled-
+  back FIRST local offer discards everything gathered for it (host candidates, STUN probes,
+  TURN allocations, ICE-TCP listeners); the next local description gathers anew and fires
+  `OnLocalCandidatesNeeded` with the new reason `RTCLocalCandidatesNeededReason::RolledBack`
+  (no address refused: the same sockets may be given again; `rtci-stream-driver`'s
+  `PeerDriver` does so). The connection's `iceGatheringState` is not changed by the rollback
+  (W3C: only the ICE agent's gathering sets it). `turn_credential_rotation_rtc2rtc.rs`'s
+  rolled-back rotation test expected the abandoned offer's allocation to be kept; it now
+  expects it released.
+
+- **Freed candidates' pairs are removed and announced** (`conf/truth-3-rtp-sdp-jsep`). The pairs of
+  an ICE-TCP connection or a TURN link the engine closes after ICE completes used to stay on the
+  list; they now leave it, each with `OnIceCandidatePairRemove` (webrtc-extensions 7).
+
+- **`jitterBufferTarget`: synchronized receivers take the larger target, and a change is
+  reached gradually** (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc 5.3: the receivers of one remote
+  stream are held for the largest target among them, and the adaptive jitter buffer moves to a
+  new application target by at most 80 ms per second of stream (libwebrtc's audio/video
+  synchronization step, `video/stream_synchronization.cc`) instead of at once. Row
+  WEBRTC-5.3-10.
+
+- **Simulcast encodings too short of rate to be usable are given none** (`conf/truth-3-rtp-sdp-jsep`).
+  The target was divided among a sender's encodings by priority alone, however small the
+  shares. Now, when a share would fall under 30 kbps (libwebrtc's minimum for a simulcast
+  layer), the last encodings in the `a=simulcast` order get 0 and the first ones share the rate;
+  the first is always sent (RFC 8853 section 7.1, W3C webrtc-pc 5.4.1). Rows RFC8853-7.1-1,
+  WEBRTC-5.4.1-6.
+
+- **RTCP: a stream's MID / RtpStreamId / RepairedRtpStreamId SDES items go in the first three
+  regular reports after they are given, then in every third** (`conf/truth-3-rtp-sdp-jsep`).
+  They went in every compound packet. RFC 3551 section 2: "other items SHOULD only be sent every
+  third reporting interval"; RFC 9143 section 15 asks the MID item in "the first few RTCP
+  packets after joining the session" and "regularly thereafter". The CNAME still goes in every
+  packet; RFC 4585 minimal packets, NACK follow-ups and BYE carry only the CNAME. Row
+  RFC3551-2-7.
+- rtci-dtls, DTLS 1.3, following RFC 9846 (July 2026, which obsoletes RFC 8446): a ClientHello
+  offering DTLS 1.3, or a ServerHello / HelloRetryRequest selecting it, whose legacy_version is not
+  {254, 253} is refused with protocol_version (sections 4.2.2, 4.2.3; before, the value was
+  ignored). A received user_canceled no longer ends the reading: data is read until the
+  close_notify (section 6.1).
+- The `StrictRfc` behaviour profile signs the DTLS handshake with an ECDSA certificate key by
+  RFC 6979 deterministic ECDSA (RFC 8446 appendix C.3), and needs the new `ecdsa-rfc6979`
+  cargo feature for it: without the feature a `StrictRfc` peer connection with an ECDSA
+  certificate is refused with an error that names the feature. Every other profile, and the
+  default, keeps the crypto provider's hedged nonce.
+- rtci-dtls, DTLS 1.2: a chain that is validated (not fingerprint authentication) with a
+  certificate signed with MD5 or SHA-1 is refused with bad_certificate, as in DTLS 1.3
+  (RFC 8446 appendix D, section 4.4.2.4).
+- rtci-dtls, DTLS 1.3: certificate_authorities is read. A client answers a CertificateRequest
+  that lists authorities only with a chain issued by one of them (otherwise an empty
+  Certificate, RFC 8446 section 4.4.2.3); a server takes first a chain issued by an authority
+  the ClientHello lists (section 4.2.4).
+
+- `RTCPeerConnection::dont_fragment` is false for the DTLS datagram of an SCTP fragment made
+  before a path MTU reduction (larger than the association's path MTU now allows): SCTP does
+  not cut it again, so the IP layer has to fragment it (RFC 9260 section 6.9, a MUST). Over IPv6
+  that is the sender's stack (`IPV6_DONTFRAG` off for that datagram).
+- The peer connection erases a DTLS 1.3 association's exporter secret right after it exports
+  the DTLS-SRTP keys (RFC 8446 appendix E.1.4); nothing more is exported from it.
+- rtci-dtls: the default DTLS 1.2 cipher suite order puts every ECDHE AEAD suite (AES-128-GCM,
+  ChaCha20-Poly1305) ahead of the ECDHE AES-256-CBC-SHA suites (RFC 8446 appendix D.5; BoringSSL's
+  order). Before, ECDHE-ECDSA AES-256-CBC-SHA came second.
+
+- rtci-dtls, DTLS 1.3 server: among several configured certificate chains, one with no SHA-1
+  signature is sent before a SHA-1-signed one, and a chain with an issued SHA-1-signed
+  certificate is no longer sent as the fallback to a client that lists no SHA-1 algorithm: the
+  handshake ends with handshake_failure (RFC 8446 sections 4.2.3 and 4.4.2.2). Self-signed
+  certificates are not affected.
+
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
@@ -311,7 +662,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   browser offers and the default codec list does not: the default wire is unchanged.
 - **Keys left in dead stack frames by the record paths are erased** (`conf/must-3-last-open-rows`;
   RFC 7714 section 13.1: "All keys MUST be properly erased when no longer needed"; audit row
-  RFC7714-13.1-3, still `partial`). Each record call of the paths measured to leave key copies in
+  RFC7714-13.1-3, `partial` at that point; `tested` in this release, see the key-erasure scope entry). Each record call of the paths measured to leave key copies in
   stack frames of code the crate cannot change now runs in a frame of its own with the stack
   below overwritten afterwards: the AWS-LC provider's AEAD (SRTP AES-GCM, DTLS AES-GCM /
   ChaCha20-Poly1305), its DTLS 1.3 record-number mask and HMAC (SRTP HMAC-SHA1, the DTLS AES-CBC suites' MAC, every HMAC-based
@@ -324,7 +675,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci_crypto::set_record_stack_erasure(bool)` (process-wide, on by default) and
   `record_stack_erasure()`; `scripts/bench-compare.sh` takes `BENCH_FEATURES`. The residue tests
   assert every record key with both providers and every compiler (the AWS-LC known-limit tests are
-  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone). Accepted cost, per record: AWS-LC AES-GCM DTLS x1.14 to
+  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone). This replaces 0.4.1's 24 KiB overwrite
+  after every AES-CCM record (`crypto::scrub_ccm_record_stack`, ledger row `ccm-1`). Accepted cost, per record: AWS-LC AES-GCM DTLS x1.14 to
   x1.16, SRTP AES-GCM with AWS-LC x1.07 to x1.13, ring ChaCha20-Poly1305 DTLS x1.08, AWS-LC
   AES-256-CBC x1.05 (bench runs 46287911133, 46295133610).
   Performance: must-3-record-erasure
@@ -493,6 +845,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `NackResponderBuilder::with_probe_padding` and `DefaultInterceptorOptions::probe_padding`:
+  whether a bandwidth-probe cluster that media and FEC leave unfilled is filled with padding-only
+  RTX packets. On by default, as libwebrtc; off is RFC 7714 section 7.2's form (RTP padding only to
+  disguise a length) and is the `StrictRfc` profile's value. Audit row `RFC7714-7.2-1` is
+  `setting` (it was `n/a` for a false reason, then `violated`).
+- **Cancelable removal of the pairs of freed candidates (webrtc-extensions 7)**
+  (`conf/truth-3-rtp-sdp-jsep`). Once ICE completes, the engine frees unused ICE-TCP connections
+  and the TURN links of unused relayed candidates; their pairs now leave the agent's list first.
+  With `with_candidate_pair_proposals(true)` each is proposed with the cancelable
+  `RTCPeerConnectionEvent::OnIceCandidatePairRemoveProposal` (and the transport event
+  `CandidatePairRemoveProposal`), answered by `RTCPeerConnection::resolve_candidate_pair_removal`;
+  a cancelled one keeps the pair and what carries it until the next ICE restart.
+  `Agent::remove_proposed_candidate_pair` removes a pair without a second event. Rows
+  WEBRTC-EXT-7-4, -7-5.
+
+- **`RTCPeerConnection::network_changed`** (`conf/truth-3-rtp-sdp-jsep`): the application tells
+  the connection that the host's network may have changed (wake from sleep, link change, new
+  address); every transport's mDNS responder probes for and announces its names again and
+  empties its cache (RFC 6762 sections 8, 10.2, 10.3). `Agent::multicast_dns_network_changed`
+  is the agent's form. Rows RFC6762-8-1, -10.2-1, -10.3.
+
+- **`SettingEngineBuilder::with_document_origin` and `RTCCertificate::origin`**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.9 / 4.4.1.1: a certificate keeps the
+  `[[Origin]]` it was serialized for (`deserialize` used to drop it), and a connection given its
+  document's origin refuses a certificate of another origin with `InvalidAccessError`. For
+  embedders with origins (script runtimes); without one, any certificate is taken as before.
+  `RTCCertificate` gains a public field, so a struct literal of it needs `origin: None`. Rows
+  WEBRTC-4.9-16, WEBRTC-4.4.1.1-2, -4.4.1.1-4.
+- `SettingEngineBuilder::with_deterministic_ecdsa(bool)` and the `ecdsa-rfc6979` cargo feature
+  (`rtci`, forwarded to `rtci-crypto`; off by default): the certificate's P-256 / P-384 key signs
+  by RFC 6979 (RFC 8446 appendix C.3) with RustCrypto's `p256` / `p384`, default features off;
+  19 crates join the graph with the feature, none without it. rtci-crypto:
+  `rfc6979::deterministic_ecdsa(key)`, tested against the RFC 6979 A.2.5 and A.2.6 vectors.
+  The default stays the providers' hedged nonce, as BoringSSL's, which
+  RFC 9846 (July 2026, which obsoletes RFC 8446) cautions about the purely deterministic form for.
+
+- rtci-dtls: `State::extended_master_secret()`: whether the session keys are bound to the
+  handshake (always under DTLS 1.3; under DTLS 1.2 with RFC 7627), as RFC 8446 appendix D asks
+  an API to say.
+
+- rtci-dtls: `Endpoint::forget_exporter_secret(remote)` erases a DTLS 1.3 association's
+  exporter secret once the application has exported what it needs (RFC 8446 appendix E.1.4);
+  later exports fail with the new `Error::ExporterSecretForgotten`.
+
+- `RTCPeerConnection::dont_fragment(&datagram)`: whether the socket layer is to send a datagram
+  `poll_write` returned with DF set (IPv4) or local fragmentation prohibited (IPv6): true for the
+  DTLS datagrams of a UDP path while SCTP discovers the path MTU (the default), so that its probes
+  are not fragmented on the way (RFC 8261 section 5, RFC 6347 section 4.1.1.1, RFC 9147 section 4.4).
+
 - `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
   `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
   `UlpfecSendBuilder` (`rtci-interceptor`). Additive
@@ -611,6 +1012,265 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   docs/conformance.md, "Standing departures from a SHOULD"). No change for a default peer.
 
 ### Fixed
+
+- **Two lite agents pick the TCP pair whose connection they can open again**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.2, RFC 6544 section 4.2). A lite agent whose
+  network types include IPv6 (the default) gives its candidates the RFC 6724 precedence as local
+  preference; for TCP candidates that formula dropped the direction-pref, so an active and a
+  passive candidate on one address had the same priority. While the engine's TCP candidates
+  came with a priority of their own this did not show; since they are ranked by the agent
+  (unique priorities, this branch) the controlling lite agent could pick the pair whose local
+  candidate is passive, open no connection and send no updated offer. A lite agent's TCP
+  candidate now keeps `2^13 * direction-pref + other-pref`, the precedence going into
+  other-pref.
+- **A TURN connection attempt that follows a failed one starts at once again**
+  (`conf/truth-1-ice-turn`, RFC 8305 section 5). The Ta pacing of a server's first attempt
+  (RFC 8445 section 5.1.1.2) also held the attempt on the next address after a refused
+  connection, which then waited for the gate instead of starting immediately.
+- **A TURN server skipped unasked no longer holds back the next transaction**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.1.1.2). A server the engine does not ask
+  (refused for good, held back after 486 / 508, or refused by the address policy) took the Ta
+  slot of the gathering transactions although nothing was sent to it, so the Allocate of a
+  new ICE generation started within 50 ms of that skip waited for the next timer. Only an
+  attempt that sends now takes the slot. Seen in the whole suite (`turn_resolution` tests);
+  the tests of four other files followed this branch's earlier changes (srflx keepalive,
+  one TURN allocation per UDP base).
+- **A restart's TURN allocation waits for a 5-tuple instead of breaking the one a rollback
+  needs** (`conf/merge-truth-1`, RFC 9429 section 5.7, RFC 8656 section 2.2). With an
+  allocation per UDP base (RFC 8828 section 5.2) every base can be held by a retiring link
+  while the restart offer is not answered. The new generation's Allocate took the first base
+  and released its allocation at once, which a rollback could not bring back and which could
+  be the one carrying the data. It now prefers the base of a retiring allocation that carries
+  no data and, until the offer is answered, waits for that 5-tuple to be let go (at the
+  answer); afterwards it releases the holder as before. A socket the application binds
+  meanwhile (for the restart) is used at once: the waiting Allocate moves to its free 5-tuple.
+- **A rolled-back ICE restart keeps the server-reflexive keepalive**
+  (`conf/merge-truth-1`, RFC 8445 section 5.1.1.4). A probe taken by the restart stopped its
+  Binding keepalive; the rollback restored the probe and its address but not the keepalive.
+- **The NAT64 prefix query waits for the first local description** (`conf/merge-truth-1`,
+  RFC 9429 sections 3.5.4 and 4.1.1), like the rest of the engine's gathering.
+
+- **Engine TURN links: three defects found by the truth-1 mutation runs**
+  (`conf/truth-1-ice-turn`). A `turn:` link over UDP or DTLS to a server given by address
+  started on the transport's first host base of any family, so with the IPv6 host candidate
+  added first it failed for good and the IPv4 one added next allocated nothing; such a link now
+  waits for a base of the server's family. The links made for further interfaces (RFC 8828
+  section 5.2) resolved the server's name each on their own, and a driver that answered only
+  one query left the first link unresolved; they now take the address the first link reached.
+  An allocation lost with the session on it (RFC 8656 section 12.3) left its relayed candidate
+  in the agent: the old selected pair and the restart's new pairs wrote from it, and those
+  writes left the application's socket as plain UDP from the relayed address; the candidate is
+  now withdrawn and its writes dropped.
+
+- **A TCP default candidate carries `a=connection`; a simultaneous-open candidate is never the
+  default** (`conf/truth-1-ice-turn`, RFC 6544 sections 4.3, 4.5 and 9.1). A section whose
+  `m=` / `c=` destination is a TCP candidate now says `a=connection:new`, or
+  `a=connection:existing` once the selected pair's TCP connection is the destination of an
+  updated offer (RFC 4145); a UDP default carries none. With TCP candidates only, an S-O
+  candidate is taken last.
+
+- **The Refresh deleting an unusable TURN allocation is retransmitted over UDP**
+  (`conf/truth-1-ice-turn`, RFC 8656 section 7.3). When a server answered an Allocate with an
+  allocation the client cannot use (a family not asked for, an address no peer can send to),
+  the engine dropped the client right after the deleting Refresh (LIFETIME 0) left once; a
+  lost datagram left the allocation in place until it expired. The client now goes on as a
+  release until the Refresh is answered or times out.
+
+- **Server-reflexive bindings are kept alive** (`conf/truth-1-ice-turn`, RFC 8445 section
+  5.1.1.4: "the bindings MUST be kept alive by additional Binding requests to the server").
+  The engine ran one Binding transaction per server-reflexive candidate over UDP and never
+  refreshed it, so a NAT could drop the mapping while ICE was still running. It now sends a
+  Binding request from the base to the server that answered every 15 s (Tr) until a pair of
+  the transport is selected; a failed refresh ends them. Over TCP the binding already lived
+  with the Binding connection, which is kept open until then.
+
+- **The engine's own candidates get unique priorities** (`conf/truth-1-ice-turn`, RFC 8445
+  sections 5.1.2, 5.1.2.1 and 5.1.2.2). Server-reflexive, relayed and TCP candidates the engine
+  gathers were handed to the ICE agent as strings that already carried the priority of a lone
+  candidate of their type, and the agent keeps a given priority as the application's: two
+  relayed candidates from two TURN servers, or two server-reflexive candidates from two host
+  addresses, had the same priority (local preference 65535). They now go to the agent without
+  a priority and are ranked like the application's unranked candidates (the first of a type
+  keeps 65535, the others get unique, interleaved values). A single candidate of a type is
+  unchanged.
+
+- ECN: a session with more than one RTCP CNAME follows RFC 6679 section 7.2.1's full initiation
+  procedure: a stream marks every packet only after three reporting intervals of probing, a
+  complete interval without a change of membership, and ECN reports from every participant
+  confirming the probes. Before, after the fallback for a second CNAME, two confirmed probes
+  from anyone made it mark every packet again. ECN reports are attributed to their sender's
+  CNAME, and each reporter's RFC 6679 counters are compared with its own. truth-5.
+- RTCP: each local media sender has its own TMMBR bounding set (RFC 5104 sections 3.5.4 and
+  4.2.2.2). With two sending streams, a TMMBR from one receiver for the second stream replaced
+  its limit on the first, and a TMMBN mixed both streams' tuples. truth-5.
+
+- RTCP: a TMMBN goes from the SSRC the TMMBR named (RFC 8108 section 5.4.1: a notification
+  "MUST be sent from the SSRC used for that RTP data"). An endpoint sending several streams
+  answered every TMMBR from the first SSRC it bound; now each local SSRC the compound packet's
+  TMMBRs named sends one, and each limited SSRC when the owner of a tuple leaves or times out.
+  The engine's own TMMBRs keep the SSRC the first one went from while it exists, so a limit set
+  while receive-only is lifted by the SSRC that set it after the endpoint starts sending (the
+  same section: "the same SSRC needs to be used to remove the limitation"). truth-5.
+- **A later offer keeps the last answer's whole format order** (`conf/truth-3-rtp-sdp-jsep`;
+  RFC 9429 section 5.2.2: the formats "MUST be generated in the same order as in the most
+  recent answer"; audit row RFC9429-5.2.2-19). After a remote answer, the next offer listed
+  the answer's primary formats in its order but every RTX format after them (the order the
+  codec matching keeps: exact matches, then partial ones, then RTX). It now lists the
+  answer's formats as the answer placed them, RTX included, then the formats the answer left
+  out. An answer of this endpoint's own is unchanged.
+- **The TURN gathering of an ICE restart starts when the restarting description is set**
+  (`conf/truth-3-rtp-sdp-jsep`; W3C webrtc-pc "set the configuration": new servers take
+  effect at the next gathering phase; audit row RFC9429-5.7-7). The links of the new
+  generation (new servers' allocations, or a new DTLS association's) were made only at the
+  next `handle_timeout`, so a connection with no other timer due did not allocate at all
+  until something else happened. `set_local_description` now starts them. Likewise the
+  links a local restart kept retiring while its offer was unanswered are released when the
+  answer commits the restart (those whose relayed candidate carries no data), not at the
+  next timer. `tests/turn_udp.rs`: the new-DTLS-association and set_configuration tests
+  expected the previous allocation deleted as soon as the offer was applied; they now expect
+  it kept until the answer (RFC 9429 section 5.7) and deleted then.
+- **A rolled-back ICE restart offer no longer announces what its STUN requests find**
+  (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7; audit row RFC9429-5.7-7). The engine's server-reflexive probes taken for the abandoned generation kept
+  running; a late answer was announced as a candidate of the restored session. The rollback
+  now brings each probe back to what it was for the restored generation and ends the rest
+  with their transactions and connections (the TURN side: Behaviour changes).
+- **AV1 rid restrictions take the AV1 meanings** (AV1 RTP specification section 7.2.2;
+  audit row AV1RTP-7.2.2-1). The engine converted a rid's `max-pps` into a frame rate with
+  one frame's size per RTP timestamp, which lets a layered AV1 stream decode more samples
+  than AV1's MaxDecodeRate allows; for AV1 it is left to the encoder. `max-fps` counts
+  temporal units (RTP timestamps) and `max-br` the bit rate, as before. `RTCRtpRidRestrictions`
+  documents the AV1 meanings and that the engine bounds frame rate and bit rate itself.
+
+- **The XR VoIP Metrics block reports the jitter buffer's discards, and a late packet is no
+  longer counted lost** (`conf/truth-3-rtp-sdp-jsep`; RFC 3611 section 4.7.1; audit rows
+  RFC3611-4.7.1-1, -4.7.1-2). The discard rate was always 0, though the engine's jitter
+  buffers (`JitterBufferInterceptor`, `AdaptiveJitterBufferInterceptor`) drop packets that
+  arrive after their turn and packets that overflow them. New `JitterBufferDiscards`, a
+  per-SSRC count given to the jitter buffer (`with_discard_count` on both builders) and to the
+  XR generator (`XrReportBuilder::with_jitter_buffer_discards`): the discard rate is the
+  packets discarded (copies of a packet excluded) over the packets expected. Without the
+  handle the rate stays 0. The loss rate since the beginning of reception now takes back a
+  packet reported lost that arrives later (among the last 4096 reported lost), so a packet is
+  lost only when it never comes, well after a jitter buffer would discard it. The burst and
+  gap metrics (section 4.7.2, packets "either lost or discarded") count the discards too
+  (audit row RFC3611-4.7.2-2). The engine builds no jitter buffer; an application that adds
+  one replaces the default XR generator with one given the same handle (example on
+  `configure_extended_reports`).
+
+- **A transport an answer closes sends the goodbyes of its mDNS names**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 6762 section 10.1: the closed transport's ICE agent was
+  closed, which queued a TTL-0 goodbye for each name it had published, and then dropped with
+  the transport, so the goodbyes never went out and neighbours kept the names cached. They now
+  go out with the connection's next writes. Row RFC6762-10.1-1.
+
+- **H.264 Level 1b is ordered and written as RFC 6184 section 8.1 signals it**
+  (`conf/truth-3-rtp-sdp-jsep`). Levels were compared by their level_idc byte: Level 1b
+  (Baseline/Main/Extended: level_idc 11 with constraint_set3_flag; other profiles: level_idc 9)
+  was taken as 1.1 or as below 1.0, and an answer kept the offer's profile-iop byte, so a 1.1
+  offer answered from 1b said 1.1 and a High 1b offer answered from 1.0 said 1b. The peer's
+  level parameter sets kept for the decoder follow each role's wording (the answer's default
+  level for an offer, the level to use for an answer). Rows RFC6184-8.2.2-7, -8.2.2-11.
+
+- **H.264: the peer's out-of-band parameter sets are used or ignored by the level to use; an
+  offer asking for in-band parameter sets is answered without any** (`conf/truth-3-rtp-sdp-jsep`).
+  RFC 6184 section 8.2.2: the negotiated H.264 format of a remote description (a receiver's
+  parameters, a remote track's codec) keeps the peer's `sprop-parameter-sets` only when the
+  level to use is the peer's default level, and its `sprop-level-parameter-sets` (those of the
+  level to use) only when this endpoint's line says `use-level-src-parameter-sets=1`; this
+  endpoint's `in-band-parameter-sets=1` drops both. `RTCRtpCodec::sprop_parameter_sets` reads
+  the kept level sets too. An answer to an offer with `in-band-parameter-sets=1` no longer
+  carries level parameter sets the application registered. Rows RFC6184-8.2.2-10, -8.2.2-11,
+  -8.1-9.
+
+- **Codec parameters a section's direction cannot use are not read; a rid's max-fps, max-pps and
+  max-br bound what is sent; grouped circuit-breaker flows form one group per DSCP**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 6184 Table 6 / RFC 7798 Table 1 ("not usable (when
+  present, SHOULD be ignored)"): the peer's `sprop-*` of a `recvonly` section, its receiver
+  limits of a `sendonly` one, are left out of the remote format. RFC 8851 section 5: the rid's
+  restrictions now drop frames as `maxFramerate` / `maxBitrate` do (max-pps converted with the
+  stream's frame size). RFC 8083 section 8: streams with different DSCP are not grouped. Rows
+  RFC6184-8.2.2-14, RFC7798-7.2.2-18, RFC8851-5-2, RFC8083-8-3.
+
+- **A STUN or TURN server on a Fetch bad port is not contacted** (`conf/truth-3-rtp-sdp-jsep`).
+  W3C webrtc-pc 4.4.1.4 / 4.4.2: a server is a remote gathering source, and connections to the
+  bad-port list are prohibited; the list applied to remote candidates only. Row
+  WEBRTC-4.4.1.4-3.
+
+- **A connectivity check from a Fetch bad port no longer makes a peer-reflexive candidate**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.4.2: "The UA MUST prohibit connections to
+  addresses on the [Fetch] block bad port list". A check arriving from such a port taught the
+  agent a peer-reflexive remote that it answered and checked; it is now refused, on top of the
+  embedder's address policy. Row WEBRTC-4.4.2-64.
+
+- **Two lite agents' updated offer no longer pairs a candidate on a Fetch bad port**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.4.2 prohibits connections to the bad-port list;
+  the `a=remote-candidates` update (RFC 8839 4.4.2.2) replaced the remote candidates without
+  the check the other paths make. Row WEBRTC-4.4.2-64.
+
+- **An offer with `voice_activity_detection: true` has comfort noise at each codec's clock
+  rate** (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section 5.2.3.2 asks CN "for each offered audio
+  codec, as specified in [RFC3389], Section 5.1"; only the registered CN formats (CN/8000 by
+  default) were offered, so a 16 kHz codec had none. Default codecs are unchanged (all their
+  rates already have CN or have their own DTX). Row RFC9429-5.2.3.2-1.
+
+- **`a=ptime:0` is no longer written** (`conf/truth-3-rtp-sdp-jsep`). RFC 3264 section 5.1: a
+  ptime "MUST be greater than zero"; `MediaEngine::set_audio_packet_time` with 0 wrote one. A
+  packet time of zero now states nothing, for `a=ptime` and `a=maxptime`. Row RFC3264-5.1-13.
+
+- **An mDNS name lost after a session's candidates are closed is not trickled**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 8838 section 13 forbids conveying candidates after
+  end-of-candidates or after a pair is nominated, but on an mDNS name conflict (RFC 6762
+  section 9) the agent renamed its candidates and the peer connection announced them again.
+  Now the responder takes the new name, the session's candidates keep the one they were
+  conveyed with, and the next ICE restart gives them the new name. Rows RFC8838-13-6, -13-8,
+  -13-10.
+
+- **New STUN/TURN servers or a new ICE policy while gathering before any local description
+  give the first offer new ICE credentials** (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section
+  4.1.18 sets 'needs-ice-restart' "If an ICE gathering phase has already started or completed";
+  the bit required an applied local description, though gathering starts before one (the
+  application's host candidates, the engine's server probes). Row RFC9429-4.1.18-3.
+
+- **A mid-session `iceTransportPolicy` change reaches every transport** (`conf/truth-3-rtp-sdp-jsep`).
+  `set_configuration` gave the new candidate types to the first transport's ICE agent only, while
+  the new servers went to every transport: a section outside the BUNDLE group kept `all` under a
+  new `relay` policy and could still expose host candidates (RFC 9429 section 3.5.3, W3C
+  webrtc-pc 4.4.1.5). Rows RFC9429-3.5.3-1, -3.5.3-2, -8-2, WEBRTC-4.4.1.5-10.
+
+- **Under `balanced`, an answer rejects a section outside its media type's first group**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section 5.3.1 rejects a section when "The bundle
+  policy is 'balanced', and this is not the first 'm=' section for this media type or in the
+  same bundle group as the first 'm=' section for this media type". With a BUNDLE group in the
+  offer, such a section got a transport of its own; it is now answered with port 0, as under
+  `must-bundle`. `max-compat` still takes every section; an FEC session's section (RFC 5109 section
+  14, grouped by `a=group:FEC-FR`) is not one of its type for this rule (RFC9429-5.3.1-9).
+- A peer connection's close() sends its data and its SCTP ABORT before the DTLS close_notify
+  again. The per-packet DTLS flush of the data transport (for RFC 9260 6.9's DF bit, this release)
+  ran the DTLS handler's full `poll_write`, which queues a requested close_notify and closes the
+  DTLS endpoint, before the SCTP packets: the alert overtook them and they were lost (the remote
+  saw no message written just before close() and no User-Initiated Abort). Queued records are now
+  taken without that step until the last SCTP packet is through.
+
+- rtci-dtls, DTLS 1.3 (RFC 9846): a server could ask for post-handshake authentication after an
+  external PSK handshake (section 4.4.2 forbids it); a second KeyUpdate could ask for an update
+  before the peer's KeyUpdate arrived (section 4.7.3); a server_name with content in
+  EncryptedExtensions was taken (section 4.3: data left over is a decode_error).
+
+- rtci-dtls, DTLS 1.3: an authenticated Handshake or Alert record with empty content is
+  refused with unexpected_message (RFC 8446 section 5.4); it was decode_error.
+- rtci-dtls, DTLS 1.3: a handshake message whose fragments come under two epochs (it spans
+  a key change) is refused with unexpected_message (RFC 8446 section 5.1); it was taken with
+  the epoch of its last fragment.
+
+- RFC 8841 section 10.2: an initial offer whose data section is TCP/DTLS/SCTP (every candidate
+  a TCP one) now carries `a=connection:new`, as the section requires.
+
+- rtci-dtls: a DTLS 1.2 server spent the session ticket a client presented while it read the
+  ClientHello, so a second association presenting the same ticket before the first one's client
+  Finished got a full handshake (RFC 5077 section 3.3: "The server MUST NOT assume that the client
+  actually received the updated ticket until it successfully verifies the client's Finished
+  message"). The ticket is now recorded as used once the client's Finished is verified, or when
+  the association fails.
 
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
@@ -736,51 +1396,160 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`WireImages::retransmit_on`); a retransmission is again usable for rebuilding at any
   conformant receiver.
 
-### Performance
-
-- **Protecting an SRTP packet no longer computes a digest of its whole plaintext**
-  (`conf/perf-1-gate-and-hot-paths`; RFC 3711 sections 3.3.1 and 9.1, RFC 7714 section 8.1;
-  audit row RFC3711-4.1.1-5). Since `srtp: protect each packet index once` (2fc315f22) and
-  `protect a retransmitted packet again under its index` (75d8aeed2), every packet sent was
-  hashed whole with SipHash to tell a retransmission of the same packet (protected again) from
-  a different packet under a used index (refused: one keystream for two packets). The benchmark
-  history shows `SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring` about 1.5x slower since, with decrypt
-  flat. Now the packet's own authentication tag tells them apart: its first 64 bits are
-  recorded, which costs nothing for a new packet, and a packet under a used index is protected
-  again and its tag compared (the same key, index and bytes give the same tag; two different
-  packets the same 64 bits about once in 2^64, as with the digest). The 32-bit tag profiles
-  (`*_HMAC_SHA1_32`) keep the digest. A packet first protected under another sending key or
-  other Cryptex / RFC 6904 settings is compared under those, so a retransmission across an MKI
-  switch or a renegotiation is still protected again. **One case changes**: once the master key a
-  packet was first protected with is removed (`remove_master_key`), or after more than 16
-  changes of the sending key and those settings, a packet sent again under its index can no
-  longer be recognised and is refused (`SrtpIndexReused`), where the digest accepted it; the
-  engine (DTLS-SRTP, no MKI) never removes a key. A retransmission costs one more protection
-  than before. New benchmarks: `SRTP/{Encrypt,Decrypt}/RTP/AEAD-AES-256-GCM/*`,
-  `SRTP/{Encrypt,Decrypt}/RTP-160B/*` (160-byte payloads, three profiles) and
-  `SRTP/Encrypt/RTP-again/*` (the same packet protected again). Tests:
-  `rtci-srtp/src/context/send_index_test.rs`.
-  Performance: srtp-send-digest
-
-- **A NACK no longer costs a pass over everything the NACK responder remembers of earlier
-  repairs** (`conf/perf-1-gate-and-hot-paths`; `rtci-interceptor` `NackResponderInterceptor`).
-  Every NACK, every timeout, every pacer notice and every retransmission report ran
-  `expire_repairs`, a pass over what is remembered of each retransmission (up to the send
-  buffer's 1024 places, and the memory stays near full: without a round trip an entry ends only
-  when its packet's place is written again or after 4 s). The bench
-  `Interceptor/NackResponder/buffer+answer` measured 22 us per answer, and a connected peer can
-  put about 75 NACKs in one 1200-byte RTCP datagram: about 75 x 1024 entry visits per datagram
-  per video stream. What is remembered is now kept in a queue per state ordered by the instant
-  the state counts from, plus a note of the entries whose packet's place was written again, so
-  expiry visits an entry only when it ends or changes state; what it leaves is exactly what the
-  pass left (tested against a full pass over a copy). Every limit and behaviour is unchanged.
-  New bench: `Interceptor/NackResponder/nack-75-full-memory` (one datagram of 75 NACKs against
-  a full memory). Tests: `responder.rs`
-  `expiry_visits_an_entry_only_when_it_ends_or_changes_state_however_many_nacks_come`,
-  `expiry_leaves_what_a_pass_over_every_entry_leaves`.
-  Performance: nack-expiry-queue
-
 ### Documentation
+
+- **Audit: two stale `n/a` notes re-judged** (`conf/truth-1-ice-turn`). RFC8656-7.1-2 (pick
+  UDP to the TURN server unless there is a reason) is `tested`: the engine runs the TURN client
+  and reaches a `turn:` server over UDP unless the configured URL names another transport.
+  RFC8489-9.1.3-9 (no integrity attribute or USERNAME in the error response to a failed check)
+  is `tested`: the ICE agent does send those 400 / 401 responses, and the test now checks all
+  three attributes are absent.
+
+- **Audit: the ICE / STUN / TURN rows re-judged against the engine as it is**
+  (`conf/truth-1-ice-turn`). About 60 rows of `rfc8445.md`, `rfc8489.md`, `rfc8656.md`,
+  `rfc6544.md`, `rfc8305.md`, `rfc8828.md`, `rfc8839.md`, `rfc7675.md`, `rfc7983.md` and
+  `rfc9443.md` were `n/a` because "the application gathers / runs TURN / owns the sockets", or
+  `tested` by a test narrower than the clause. The engine gathers server-reflexive and relayed
+  candidates itself, runs the STUN and TURN clients, resolves names, runs (D)TLS to `turns:`
+  servers, owns its ICE-TCP connections and marks DSCP, so those rows now carry the verdict the
+  code earns: several are `violated` (the engine's own candidates share one local preference;
+  checks go out unmarked while media is marked; a TURN channel is bound at the first check; an
+  alternate server's certificate is checked against the original host), others `missing`,
+  `partial` or `untested` until a mutation-checked test exists. The header of `rfc8828.md` no
+  longer says the engine sends no STUN or TURN request. Rows whose behaviour was already there
+  (TURN permissions and their refresh, SRV and dual-stack resolution, the TURN (D)TLS
+  ClientHello, the magic-cookie check on the DTLS path, rejected and added sections' own
+  transports, the default candidate) are `tested` with mutation branches `mut/truth-1-*`.
+
+- Audit (truth-4): the SCTP rows (43 of RFC 9260 and RFC 6525 judged from their note) were checked;
+  every reason holds (single-homed over DTLS, RFC 8261 6.1) and eight notes were made exact. Of the 56
+  ICE / STUN / TURN / mDNS rows, five reasons were false: `RFC8489-6.2.2-6` (an ICE-TCP passive
+  candidate answers only on connections it accepted, new test), `RFC7350-4-6` (cookie-less STUN
+  over DTLS is refused), `RFC8421-3-2` and `RFC8421-5-3` (application ranks of unreliable
+  interfaces exist) are now `tested`; `RFC8489-16-1` names RFC 8489 9.2.5 as the client's form
+  of RFC 7616 section 5. RULES.md: the `setting` verdict takes the grounds of its "Grounds for a
+  default that is not the RFC text" section (libwebrtc source among them).
+
+- Audit (truth-4): the 130 SDP and offer/answer rows marked `n/a` that an earlier sweep judged
+  from their note alone were checked against the code. Five reasons were false.
+  `RFC8866-4.1-1` ("JSEP writes port 9 and 0.0.0.0") and `RFC8827-9.2-1` (the privacy-preserving
+  CNAME) are `tested`: the engine writes the default candidate and generates the CNAME itself.
+  `RFC8842-3.1-4` (the engine asks for a new DTLS association by offer/answer when an SRTP key
+  nears its lifetime) and `RFC8839-5.6-2` (`ice2` is used only when the peer lists it) are
+  `untested` until their mutations run. `RFC7714-7.2-1` is `violated`: bandwidth probing pads
+  probe clusters with padding-only RTX packets under the default AEAD_AES_256_GCM profile.
+- Audit (truth-5): the `n/a` rows of the media group that the first sweep judged from their note
+  alone were checked against the code. Ten had a reason that is false today and now carry their
+  true verdict: `RFC8108-5.4.1-2` is `violated` (the TMMBN goes from the first local SSRC, not
+  from the one the TMMBR named), `RFC8108-5.4.1-4` and `RFC6679-7.2.1-11` are `partial` (the
+  engine's own TMMBR source SSRC can change between setting and lifting a limit; after the ECN
+  fallback for a second CNAME the full group procedure is missing), `RFC8285-7-13`,
+  `RFC6904-4.1-3`, `RFC6904-5-2`, `RFC8108-5.4.2-3` and `RFC4588-4-5` are `untested`,
+  `RFC7160-4.2-1` is `setting` (RTCP goes off with `b=RS:0` and `b=RR:0`) and `RFC7587-8-1` is
+  `tested`. The notes of 23 rows that stay `n/a` now give their true reason. Then the seven
+  `untested`, `violated` and `partial` rows were given tests (each with a mutation branch
+  `mut/truth-5-*`) and are `tested`; the RFC 8108 and RFC 6679 defects are fixed (see Fixed).
+  `RFC5104-4.2.1.2-8` and `-4.2.2.2-3` were `tested` for one sending stream only (one bounding
+  set for every local SSRC); fixed and `tested` again. The W3C group's n/a rows (71) were
+  checked the same way: `WEBRTC-5.2-6` (audio sent for a disabled track) and `WEBRTC-5.2-35`
+  (`replace_track` after close) were wrongly `n/a` and are now `tested`; 13 more notes give
+  their true reason.
+- **Audit rows re-judged (truth-3, stage 6)**: WEBRTC-5.1-25 stays `n/a` with its true reason
+  (the webrtc-pc dictionary has no read-only member besides `rid`; the engine's
+  `ssrc` / `rtx` / `fec` are its own API); RFC9429-5.2.2-12 and -5.2.2-19 keep `tested` with
+  tests as wide as the clauses (every candidate of each section's transport; the whole
+  format order of the last answer, new formats after); RFC9429-5.7-7 re-judged from the
+  texts and closed with the fixes above (rollback of a local offer discards its STUN and
+  TURN gathering).
+
+- **Audit: undecided rows of the RTP / SDP / mDNS area decided** (`conf/truth-3-rtp-sdp-jsep`):
+  RFC9429-5.2.2-7 (relay-first default tested), MDNSICE-3.1.2.4-4 (a CI test of the local
+  description), RFC6762-8.4-2 and RFC8853-5.2-12 (`n/a` with true reasons). RFC3611-4.7.1-1
+  re-marked `partial` (XR's discard rate ignores the engine's opt-in jitter buffers) and
+  RFC3611-4.7.1-2 `untested`; both open.
+
+- **Audit: SDP / BUNDLE / imageattr / gathering rows tested** (`conf/truth-3-rtp-sdp-jsep`):
+  RFC8858-4.2-3, RFC8859-A-12, RFC9143-7.1.2-1, -7.2.1-1, -9.3.1.1-3, RFC9429-3.6.2-3..6,
+  -5.2.2-13, -5.9-3, WEBRTC-4.4.1.5-12, WEBRTC-5.6-4..7 (`untested` to `tested`, each with a
+  test that exercises the engine's own behaviour and, for a MUST, a mutation).
+  `RTCRtpSender::send_resolution` documents that it takes the unrotated resolution.
+
+- Audit (truth-3, RTP / RTCP / SDP / JSEP / mDNS / W3C rows): the rows `handoff/na-rows-check.md`
+  found marked `n/a` for reasons no longer true, or `tested` on a test narrower than the clause, are
+  re-marked to what the code does today. The engine writes `a=rtcp`, `a=ptime`, `b=`, bundle-only
+  sections, MID/RID SDES items and audio RED itself, works out the send resolution from imageattr,
+  drops frames over `max-fs` / `max-fr`, allocates bitrate across encodings, and gathers server
+  candidates itself, so those rows bind it. Defects found this way are `violated` or `partial` until
+  fixed (RFC9429-5.3.1-9, RFC9429-3.5.3-2, RFC8838-13-6/-8/-10, RFC3551-2-7 among them). Rows whose
+  behaviour lives only in `rtci-video` (encoders, decoders, scaler, playout timing) are `n/a`:
+  `rtci-video` is not part of the published engine; the six rows that were `tested` on its tests
+  alone (RFC7742-6-2, RFC3550-5.1-13, RFC4585-6.3.1.1-2, RFC5104-4.3.1.2-4, RFC8834-5.1.4-1, and
+  RFC4588-6.3-2, now judged on the published NACK generator) are re-judged on the published crates.
+- Audit (truth-2): RFC 9846 delta pass on `rfc8446.md` (header lists what was checked): 15
+  `RFC9846-*` rows for its new requirements, ten rows' notes; `draft-work.md` row 33,
+  `spec-issues.md` row 37 (legacy_version: abort against "ignore").
+
+- Audit (truth-2, third agent): `tested` from mutation runs 46425817804 and 46427462198:
+  RFC8446-4.2.1-12, RFC9846-4.2.2-1, -4.2.3-1, -4.3-1, -4.3-2, -4.3.7-1, -4.3.8-1, -4.4.2-1
+  (and -6.1-3's mutation confirmed). Two tests of the delta failed at the head and are fixed:
+  `a_close_notify_is_sent_at_level_warning` closed a server whose HelloRetryRequest is stateless
+  (no association, no alert) and now has the peer read the close_notify of an established
+  association; `no_second_update_request_before_the_peers_key_update` queued its KeyUpdate where
+  nothing sent it and now goes through `Endpoint::update_keys`. RFC9260-6.9-7's test read the DF
+  bit and first byte of other datagrams than the sizes it checked (one index into records of
+  different lengths), which failed its DTLS 1.3 half; the implementation was right. Run
+  46431104564 confirmed the three remaining pairs: RFC9260-6.9-7, RFC9846-4.7.3-1 and
+  RFC9846-6.1-1 are `tested`, and no MUST row of the audit is open.
+  `a_dtls_1_2_client_refuses_a_sha1_signed_certificate_where_the_chain_is_validated` now has the
+  client list rsa_pkcs1_sha1: without it the DTLS 1.2 server, which sends only a chain signed
+  with a pair the client listed (RFC 5246 7.4.2), refused before any ServerHello and the
+  client's chain check was never reached.
+
+- Audit (truth-2, takeover): RFC8446-C.3-1 is `setting` (`with_deterministic_ecdsa`, feature
+  `ecdsa-rfc6979`; mutation confirmed by run 46422217473); RFC8446-D.2-3 is `tested` (same run): the clause asks for RFC 6979 itself; ring,
+  AWS-LC and BoringSSL hedge the ECDSA nonce (private key and digest mixed with fresh randomness),
+  the default. RFC9653-5.2-6 keeps
+  `n/a` with the true reason (SCTP over DTLS, the one method used, has no method-specific
+  constraints). RFC8446-D.1-1 re-read and kept. RFC9260-7.2.5.1-2, RFC8841-9.5-1 and -10.2-3 are
+  `tested` (CI run 46413549743). RFC8446-4.1.2-4/-5, -4.2.2-4, -4.2.3-16, -4.4.2.1-2/-3, -5.1-5 to
+  -5.1-7, -5.4-3, -B.3.1.4-1, -D.1-3, -D.2-1, -D.2-2 and RFC9260-6.1-11 are `tested` (CI run
+  46418160485). RFC8446-D.2-3's test now also sends a fragmented ClientHello: its first mutation,
+  in the association's path, survived because the test reached only the endpoint's.
+
+- Audit (truth-2, sweep): every other `n/a` MUST / SHOULD row of rfc8446.md, rfc9147.md and
+  rfc6347.md read against the code. False reasons fixed by code (5.4-3, 5.1-6, 4.4.2.3-2,
+  4.2.4-1, D-4, D-5), by tests with mutation branches (4.1.2-4/-5, 4.2.2-4, 4.4.2.1-2/-3,
+  5.1-5, 5.1-7, B.3.1.4-1, D.1-3, D.2-1 to D.2-3) or by a corrected reason. RFC8446-C.3-1
+  (deterministic ECDSA) is `missing`: neither crypto provider signs by RFC 6979.
+
+- Audit (truth-2, second part): RFC9260-6.1-11, -6.2-13, -6.9-4, -6.9-9, -7.2.5.1-2, RFC7627-5.4-3,
+  RFC8446-4.2.5-2 to -4 and RFC8841-9.5-1 cite their tests, with mutation branches awaiting CI;
+  RFC9147-4.4-2, -4.4-8, RFC6347-4.1.1.1-1, RFC8261-5-9, RFC3758-3.6-10 and RFC8841-12.2-4 are
+  `tested`. RFC9260-6.9-7 is `partial`: SCTP never re-fragments, but under path MTU discovery the
+  engine asks DF for its DTLS datagrams, so a fragment made before a reduction is not IP-fragmented.
+  RFC8841-10.3-7 and -10.4-1 stay `n/a` with the true reason (TCP-based ICE, RFC 6544).
+
+- Audit (truth-2): about 40 rows of the DTLS, TLS 1.3, DTLS-SRTP and SCTP tables were `n/a` for
+  reasons no longer true (no session resumption, no 0-RTT, oid_filters ignored, sans-I/O for DF,
+  DSCP and PMTUD, fragmentation always on, SACK never bundled, ...). They now carry their true
+  verdicts: `RFC8446-D.2-5` and `RFC5077-3.3-8` `violated`; `RFC8261-5-7`, `RFC6347-4.1.1.1-7`,
+  `RFC9147-4.4-9` and `RFC8841-10.2-3` `missing`; `RFC8446-4.2.3-16`, `-4.4.2.2-8`, `-E.1.4-1`,
+  `-E.1.4-2`, `-D.5-1` and `RFC8841-12.2-4` `partial`; the implemented MUST rows `untested` until their
+  mutation is recorded; `RFC8446-4.1.2-7`, `RFC9147-5.3-2`, `RFC8446-7.5-5` and `-7.5-8` `tested`.
+  Rows that stay `n/a` have their reason corrected (`RFC8446-7.5-2`, `-7.5-6`, `-7.5-9`, `-4.2.5-1`,
+  `-4.2.5-6`, `-4.2.5-7`). `RFC5764-5.2-2` to `-5.2-6`, `-4.1-4` and `-9-1` stay `n/a` with the reason
+  read from the text: a new DTLS association is not section 5.2's rehandshake, RFC 8827 forbids the
+  MKI, the TLS stack (rustls, for TURN) has no use_srtp.
+
+- Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
+  for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
+  `iceCandidatePoolSize`) said "application gathers; no pool"; the engine gathers server-reflexive and
+  relayed candidates itself. The row is now `tested` for what the step requires (the size is set and
+  read back) and its note says that the engine keeps no pool and pre-gathers nothing, which no
+  requirement keyword of W3C webrtc-pc 4.4.1.5 or RFC 9429 3.5.4 / 4.1.1 / 4.1.18 asks for. The notes of
+  `WEBRTC-4.2.1-10`, `RFC9429-3.5.4-1`, `RFC9429-3.5.4-2` and `RFC9429-4.1.1-2` say the same. Six MAY
+  rows whose option is simply not implemented (`RFC6679-7.1-5`, `RFC8446-4.2-2`, `RFC8656-12-7`,
+  `RFC8859-14-1`, `RFC9147-5.1-9`, `RFC9260-6.1-1`) are `missing`, as the rules require, no longer `n/a`.
 
 - **`AgentConfig::insecure_skip_verify` is deprecated; the `pem` and rtci-turn `metrics`
   features are documented as the no-ops they are** (`conf/audit-14-cited-code-is-tested`). The
@@ -863,33 +1632,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
-- **Every criterion benchmark has a name of its own, and the bench gate refuses a name printed
-  twice** (`conf/perf-1-gate-and-hot-paths`; CI and bench names only, no engine change).
-  `rtci-rtp` and `rtci-sdp` both named benchmarks "Benchmark Marshal" and "Benchmark
-  Unmarshal ", which run in the same shard, and `scripts/bench-compare.py` kept the last figure
-  per name: RTP packet marshal and unmarshal were never compared (train 38's job 141531462616
-  printed RTP's 36 / 129 ns and compared SDP's 1,608 / 4,087 ns under those names), and the
-  benchmark history mixed the two series. Every benchmark name now starts with its crate's name
-  without `rtci-` (`RTP/Marshal`, `SDP/Marshal`, `RTCP/SenderReport Marshal`,
-  `STUN/BenchmarkMessageIntegrity_AddTo`, `TURN/BenchmarkIsChannelData`; the SRTP, DTLS,
-  interceptor and media names already did and are unchanged). `scripts/check-bench-names.py`
-  (the `Test inventory` job of `cargo.yml`) reads the bench sources and fails on a name without
-  its crate's prefix or given twice; `scripts/bench-compare.py` fails a comparison (exit 2) in
-  which a round prints a name twice, naming both bench targets (`scripts/bench-compare.sh` now
-  writes which target each line came from), and the master history job checks its file the same
-  way. A comparison with a base from before the rename renames the base's lines by
-  `benches/renamed-benchmarks.toml`, so the renamed benchmarks are compared, not reported as
-  new and gone.
-  Performance: bench-4-unique-names
-- **The bench gate compares the AWS-LC provider too** (`conf/perf-1-gate-and-hot-paths`; CI
-  only). `bench.yml` set no `BENCH_FEATURES`, so the SRTP and DTLS benchmarks of the
-  `crypto-aws-lc-rs` provider were never built by the pull-request job: its record overwrites
-  (must-3) were accepted from hand runs, and their allowlist entries were reported stale on every
-  run. A shard of its own, `srtp-dtls-aws-lc`, builds both trees with the feature and runs the
-  benchmarks named `.../aws-lc-rs` (`BENCH_FILTER` of `scripts/bench-compare.sh`, new); the
-  confirmation rounds' relinked builds now use the shard's features too (they built without
-  them). The allowlist's stale entries (zeroize-3, must-3) are removed.
-  Performance: bench-5-aws-lc-shard
+- **rtci-video's capacity-cap call: no pause at a flush, a later one allowed**
+  (`conf/fix-38-video-pause`). `video_keeps_playing_through_a_capacity_cap_that_comes_and_goes`
+  asserted no pause in the whole call; the pacer's rule is that a collapse flushes and does not
+  pause, while the queue the key frame and the frames after it fill "is a pause, not a
+  collapse, and is delivered". Since the SDES stream identifiers go in every third report (RFC
+  3551 section 2, audit row RFC3551-2-7) the reports come more often and this seed pauses at
+  21.80 s, a second after its second flush (run 46484093706; without that change, none). The
+  test now asserts that no pause is in force at a flush or begins within 100 ms of one; its
+  other checks are unchanged.
+- **Bad-port tests that can fail** (`conf/truth-3-rtp-sdp-jsep`): the peer-reflexive bad-port
+  test took 5061 (on the Fetch list) as an allowed port and failed at the head; the lite-update
+  test could pass on an empty pair list and did not catch its mutation. It now pairs a
+  candidate on an allowed port first. Row WEBRTC-4.4.2-64 (mutations re-made). The RED
+  audio-level test set the levels on the RED packet after the sender built it (now on the
+  primary: RFC6464-3-7); the reduced-size ECN test always had a report take the "loss" back
+  (now also seven seconds of ECN feedback alone: RFC8083-5-4).
+
 - **Audit rows whose cited code no test called** (`conf/audit-14-cited-code-is-tested`).
   RFC8834-7.1-1 cited `configure_circuit_breaker` as the way the default chain installs the RTP
   circuit breaker; the default chain builds its own (one breaker per transport in
@@ -1007,7 +1766,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every provider of the build, the `base_key`, the derived `sframe_key` and `sframe_salt` (needles
   checked against RFC 9605 appendix C.4) and the ratchet's next base key are in no block freed
   while contexts are keyed, frames sealed and opened, a key removed and a ratchet advanced. No
-  code change. The audit of every struct holding key material (RFC7714-13.1-3, still `partial`)
+  code change. The audit of every struct holding key material (RFC7714-13.1-3, `partial` at that point; `tested` in this release)
   is in docs/key-erasure.md; the ICE password is recorded there as a plain `String`.
 - **The capacity instrument can measure redundant audio turned on by loss** (RFC 8854
   section 7 / 8, audit row RFC8854-7-3, which stays `partial` until the measurement is read):

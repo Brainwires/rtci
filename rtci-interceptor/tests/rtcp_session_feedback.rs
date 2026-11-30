@@ -681,6 +681,36 @@ fn early_feedback_is_dithered_in_a_multiparty_session() {
     assert_eq!(1, written(&mut chain).len());
 }
 
+/// RFC 8108 section 5.4.2: whether the session is point to point is decided by the distinct
+/// CNAMEs of the remote sources and "MUST NOT be based on the type of connection or on the
+/// number of SSRCs". A peer sending audio, video and their repair flows from four SSRCs under
+/// one CNAME is one participant: feedback leaves at once, undithered, as for a single SSRC.
+#[test]
+fn several_remote_ssrcs_of_one_cname_are_one_point_to_point_peer() {
+    let mut chain = chain(builder());
+    let base = Instant::now();
+    control(&mut chain, base, RtcpSessionControl::Start);
+    chain
+        .handle_read(rtcp(
+            base,
+            vec![
+                sdes(200, "alice"),
+                sdes(201, "alice"),
+                sdes(202, "alice"),
+                sdes(203, "alice"),
+            ],
+        ))
+        .unwrap();
+    read(&mut chain);
+
+    let now = base + secs(0.01);
+    chain.handle_write(rtcp(now, pli(200))).unwrap();
+    let sent = written(&mut chain);
+    assert_eq!(1, sent.len(), "four SSRCs, one CNAME: sent at once");
+    assert_eq!(now, sent[0].at);
+    assert!(sent[0].has::<PictureLossIndication>());
+}
+
 /// Reports written by anything but the session are not sent beside its own: one voice.
 #[test]
 fn reports_written_from_above_are_replaced_by_the_sessions_own() {

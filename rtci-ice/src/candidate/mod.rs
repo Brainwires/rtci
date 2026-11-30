@@ -672,6 +672,30 @@ impl Candidate {
         self.local_preference_rank
     }
 
+    /// RFC 6544 section 4.2: the direction-pref of a TCP candidate's local preference ("6 for
+    /// active, 4 for passive, and 2 for S-O" for host, UDP-tunneled and relayed candidates; "6
+    /// for S-O, 4 for active, and 2 for passive" for NAT-assisted and server-reflexive ones);
+    /// 0 for a UDP candidate.
+    pub(crate) fn tcp_direction_pref(&self) -> u16 {
+        match self.candidate_type() {
+            CandidateType::Host | CandidateType::Relay => match self.tcp_type() {
+                TcpType::Active => 6,
+                TcpType::Passive => 4,
+                TcpType::SimultaneousOpen => 2,
+                TcpType::Unspecified => 0,
+            },
+            CandidateType::PeerReflexive | CandidateType::ServerReflexive => {
+                match self.tcp_type() {
+                    TcpType::SimultaneousOpen => 6,
+                    TcpType::Active => 4,
+                    TcpType::Passive => 2,
+                    TcpType::Unspecified => 0,
+                }
+            }
+            CandidateType::Unspecified => 0,
+        }
+    }
+
     /// Returns the local preference for this candidate.
     pub fn local_preference(&self) -> u16 {
         let rank = self.local_preference_rank.unwrap_or(0);
@@ -712,26 +736,7 @@ impl Candidate {
             // the candidate was obtained.  When there is only a single IP address,
             // this value SHOULD be set to the maximum allowed value (8191).
             let other_pref: u16 = 8191u16.saturating_sub(rank);
-
-            let direction_pref: u16 = match self.candidate_type() {
-                CandidateType::Host | CandidateType::Relay => match self.tcp_type() {
-                    TcpType::Active => 6,
-                    TcpType::Passive => 4,
-                    TcpType::SimultaneousOpen => 2,
-                    TcpType::Unspecified => 0,
-                },
-                CandidateType::PeerReflexive | CandidateType::ServerReflexive => {
-                    match self.tcp_type() {
-                        TcpType::SimultaneousOpen => 6,
-                        TcpType::Active => 4,
-                        TcpType::Passive => 2,
-                        TcpType::Unspecified => 0,
-                    }
-                }
-                CandidateType::Unspecified => 0,
-            };
-
-            (1 << 13) * direction_pref + other_pref
+            (1 << 13) * self.tcp_direction_pref() + other_pref
         } else {
             DEFAULT_LOCAL_PREFERENCE.saturating_sub(rank)
         }

@@ -398,6 +398,12 @@ pub struct DefaultInterceptorOptions {
     /// (none without RTX negotiated). `false` sends only what the application writes. See
     /// [`CongestionControlBuilder::with_bandwidth_probing`](interceptor::CongestionControlBuilder::with_bandwidth_probing).
     pub bandwidth_probing: bool,
+    /// Whether, with [`Self::bandwidth_probing`], a cluster the application's media and the FEC
+    /// encoder leave unfilled is filled with padding-only packets on the RTX stream. `true` by
+    /// default, as libwebrtc; `false` (the `StrictRfc` profile) is RFC 7714 section 7.2's form,
+    /// RTP padding only to disguise a length: clusters then carry media and FEC alone. See
+    /// [`NackResponderBuilder::with_probe_padding`](interceptor::NackResponderBuilder::with_probe_padding).
+    pub probe_padding: bool,
     /// With [`Self::bandwidth_probing`], what is probed for after a large drop of the target
     /// ([`AfterDropProbe`](interceptor::AfterDropProbe)): the engine's repeated probe, or
     /// libwebrtc's single one (the `Chrome` profile). See
@@ -672,6 +678,7 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
             .field("pacer_backlog", &self.pacer_backlog)
             .field("pacer_audio_in_share", &self.pacer_audio_in_share)
             .field("bandwidth_probing", &self.bandwidth_probing)
+            .field("probe_padding", &self.probe_padding)
             .field("probe_after_drop", &self.probe_after_drop)
             .field("recovery_probing", &self.recovery_probing)
             .field("rapid_synchronisation", &self.rapid_synchronisation)
@@ -777,6 +784,7 @@ impl DefaultInterceptorOptions {
             pacer_backlog: interceptor::PacerBacklog::default(),
             pacer_audio_in_share: true,
             bandwidth_probing: true,
+            probe_padding: true,
             probe_after_drop: interceptor::AfterDropProbe::Repeated,
             recovery_probing: false,
             rapid_synchronisation: true,
@@ -1585,6 +1593,7 @@ fn configure_nack_with(
                 .with_rate_limit(options.nack_retransmission_rate_limit)
                 .with_max_repair_age(max_repair_age)
                 .with_repair_backlog_bound(repair_backlog_bound)
+                .with_probe_padding(options.probe_padding)
                 .build()
         })
         .with(
@@ -1735,11 +1744,30 @@ pub fn configure_rtcp_reports_with(registry: Registry, session: RtcpSessionBuild
 /// remote streams that negotiated them with `a=rtcp-xr` (section 5.1). A stream that did not
 /// gets none. Part of [`register_default_interceptors`].
 ///
+/// The engine builds no jitter buffer, so the VoIP Metrics block's discard rate is 0 and its
+/// burst and gap metrics count lost packets only (RFC 3611 sections 4.7.1 and 4.7.2: nothing
+/// in this chain discards). An application that adds one of the engine's jitter buffers
+/// ([`Slot::JitterBuffer`]) MUST give it and the XR generator the same
+/// [`JitterBufferDiscards`](crate::interceptor::JitterBufferDiscards), replacing this slot's
+/// generator, or the block reports no discards while the buffer drops packets:
+///
 /// ```
-/// use rtci::interceptor::Registry;
+/// use rtci::interceptor::{
+///     JitterBufferBuilder, JitterBufferDiscards, Registry, Slot, XrReportBuilder,
+/// };
 /// use rtci::peer_connection::configuration::interceptor_registry::configure_extended_reports;
 ///
-/// let registry = configure_extended_reports(Registry::new());
+/// let discards = JitterBufferDiscards::new();
+/// let registry = configure_extended_reports(Registry::new())
+///     // Replaces the generator above (a slot holds one interceptor).
+///     .with(
+///         Slot::ExtendedReports,
+///         XrReportBuilder::new().with_jitter_buffer_discards(&discards).build(),
+///     )
+///     .with(
+///         Slot::JitterBuffer,
+///         JitterBufferBuilder::new().with_discard_count(&discards).build(),
+///     );
 /// # let _ = registry;
 /// ```
 pub fn configure_extended_reports(registry: Registry) -> Registry {

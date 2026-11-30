@@ -51,16 +51,16 @@ whole session reproducible in a test without a socket or a sleep.
 
 ## Status
 
-As of 2026-11-26 the workspace is audited clause by clause against 113 specifications (the W3C WebRTC
+As of 2026-11-30 the workspace is audited clause by clause against 113 specifications (the W3C WebRTC
 API, statistics, extensions, encoded transform and SVC specifications, and the IETF RFCs and drafts
 WebRTC uses); every row names the code and the test that proves it. From
 [docs/conformance/audit/COUNTS.md](docs/conformance/audit/COUNTS.md), of the rows that bind this engine:
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5112 | 5112 (100.0 %) | 5072 (99.2 %) |
-| SHOULD | 984 | 984 (100.0 %) | 970 (98.6 %) |
-| MAY | 605 | 510 (84.3 %) | 507 (83.8 %) |
+| MUST | 5217 | 5217 (100.0 %) | 5177 (99.2 %) |
+| SHOULD | 1060 | 1060 (100.0 %) | 1043 (98.4 %) |
+| MAY | 612 | 511 (83.5 %) | 508 (83.0 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
 browser or a deployed peer cannot interoperate with it by default. 0 MUST rows are open (0 untested,
@@ -84,7 +84,7 @@ in the repository's [issues](https://github.com/Brainwires/rtci/issues), securit
 
 ```toml
 [dependencies]
-rtci = "0.4"
+rtci = "0.5"
 ```
 
 The crates use Rust edition 2024; the minimum supported Rust version is 1.89 (`rust-version` in the manifests,
@@ -97,17 +97,19 @@ Cargo features are **additive**: enabling both builds, and `ring` is preferred w
 
 ```toml
 # Default: the ring provider, no C toolchain required.
-rtci = "0.4"
+rtci = "0.5"
 
 # aws-lc-rs instead (pulls in the aws-lc-sys C toolchain).
-rtci = { version = "0.4", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtci = { version = "0.5", default-features = false, features = ["crypto-aws-lc-rs"] }
 ```
 
 There is **no process-global provider to install**. The provider is selected per peer connection through
 `SettingEngine::set_crypto_provider`, so two peer connections in one process may use different ones. Applications
 needing OpenSSL, a FIPS-validated module, an HSM, or a platform backend can implement the public traits themselves and
 validate the result against the bundled conformance suite (`rtci_crypto::conformance::assert_provider`, behind the
-`test-support` feature). The other features: `turn-tls-webpki-roots` (the Mozilla roots for TURN over TLS) and `openssl` /
+`test-support` feature). The other features: `turn-tls-webpki-roots` (the Mozilla roots for TURN over TLS), `ecdsa-rfc6979`
+(RFC 6979 deterministic ECDSA for the certificate key, RFC 8446 appendix C.3: RustCrypto's `p256` / `p384`, selected by
+`SettingEngineBuilder::with_deterministic_ecdsa` and the `StrictRfc` profile, which needs it) and `openssl` /
 `vendored-openssl` (an OpenSSL AES-CTR cipher for SRTP). `pem` changes nothing: PEM certificate import and
 export is always built, and the feature is kept so that dependents that enable it still build.
 
@@ -708,7 +710,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.4.0 release); the fuzz crates, the benchmark and the test environment's peers.
+the 0.5.0 release); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 

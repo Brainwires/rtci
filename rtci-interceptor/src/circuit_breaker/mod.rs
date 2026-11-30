@@ -284,8 +284,10 @@ impl CircuitBreakerBuilder {
         self
     }
 
-    /// Treat every flow of the connection as one group: a breaker tripping for one flow applies
-    /// to all (section 8: MAY). By default each SSRC is judged on its own.
+    /// Treat the flows of the connection as a group: a breaker tripping for one flow applies to
+    /// all (section 8: MAY), one group per DSCP the peer connection marks them with
+    /// (`FlowCodepoints`; section 8: "RTP media streams with different DSCP values SHOULD NOT
+    /// be considered as a group"). By default each SSRC is judged on its own.
     pub fn with_grouped_flows(mut self, group: bool) -> Self {
         self.config.group = group;
         self
@@ -342,6 +344,7 @@ impl CircuitBreakerBuilder {
         CircuitBreakerInterceptor {
             config: self.config,
             flows: HashMap::new(),
+            codepoints: HashMap::new(),
             awaiting_rtcp_since: None,
             calculated_interval: None,
             shared: handle.shared.clone(),
@@ -737,6 +740,9 @@ fn is_newer(a: u16, b: u16) -> bool {
 pub struct CircuitBreakerInterceptor {
     config: Config,
     flows: HashMap<u32, Flow>,
+    /// The DSCP of each stream sent, as the peer connection says (`FlowCodepoints`): grouped
+    /// flows form one group per codepoint (RFC 8083 section 8). A stream not named is 0.
+    codepoints: HashMap<u32, u8>,
     /// When media was first sent since RTCP last reported on it: what the RTCP timeout runs
     /// from. `None` while nothing sent is waiting to be reported on.
     awaiting_rtcp_since: Option<Instant>,
@@ -906,10 +912,19 @@ impl CircuitBreakerInterceptor {
         });
     }
 
-    /// Cease transmission of `ssrc`, or of every flow when flows are grouped.
+    /// Cease transmission of `ssrc`, or, when flows are grouped, of every flow of its group:
+    /// the flows marked with the same DSCP. RFC 8083 section 8: "RTP media streams with
+    /// different DSCP values SHOULD NOT be considered as a group when evaluating the RTP
+    /// circuit breaker conditions."
     fn cease(&mut self, ssrc: u32, trip: Trip, now: Instant) {
         let ssrcs: Vec<u32> = if self.config.group {
-            self.flows.keys().copied().collect()
+            let codepoint = |ssrc: &u32| self.codepoints.get(ssrc).copied().unwrap_or(0);
+            let own = codepoint(&ssrc);
+            self.flows
+                .keys()
+                .copied()
+                .filter(|other| codepoint(other) == own)
+                .collect()
         } else {
             vec![ssrc]
         };
@@ -1471,6 +1486,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for CircuitBreakerInterceptor {
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.apply_restarts(msg.now);
+        // The streams' codepoints (the carrier goes on, to the congestion controller).
+        if let Some(codepoints) = msg.message.custom::<crate::cc::estimator::FlowCodepoints>() {
+            self.codepoints = codepoints.codepoints.iter().copied().collect();
+        }
         match &msg.message.packet {
             Packet::Rtp(rtp_packet) => {
                 let frames_kept = 4 * self.config.frame_group_size as usize;

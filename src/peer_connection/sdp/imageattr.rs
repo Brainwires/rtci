@@ -274,4 +274,25 @@ mod tests {
             Some((1920, 1080))
         );
     }
+
+    /// RFC 9429 section 3.6.2: "Only the specific limits mentioned below are considered; any
+    /// other values, such as picture aspect ratio, MUST be ignored." A set whose `par=` range
+    /// leaves out the encoder's aspect ratio (16:9 against 0.1 to 0.2) gives what the same set
+    /// without it gives, downscaled or not.
+    #[test]
+    fn a_picture_aspect_ratio_in_a_set_is_ignored() {
+        for (width, height, sent) in [(1280, 720, (640, 360)), (320, 180, (320, 180))] {
+            let with = parse(&["* recv [x=[48:640],y=[48:480],par=[0.1-0.2],q=1.0]"]);
+            let without = parse(&["* recv [x=[48:640],y=[48:480],q=1.0]"]);
+            assert!(with[0].recv.is_some());
+            assert_eq!(
+                imageattr_send_resolution(&with, 100, width, height),
+                Some(sent)
+            );
+            assert_eq!(
+                imageattr_send_resolution(&without, 100, width, height),
+                Some(sent)
+            );
+        }
+    }
 }

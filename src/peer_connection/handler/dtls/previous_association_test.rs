@@ -645,3 +645,37 @@ fn on_a_tcp_connection_the_records_before_the_new_handshake_are_the_old_associat
     );
     Ok(())
 }
+
+/// RFC 8446 appendix E.1.4: exporter secrets "SHOULD be erased as soon as possible", and,
+/// the labels being known, each inner value "as soon as it is known that it will not be
+/// needed again". The engine's one export of an association is its DTLS-SRTP keys, at the
+/// handshake's completion: once the association is up, nothing more can be exported from the
+/// handler's side, while the peer endpoint, which erases nothing by itself, still can.
+#[test]
+fn the_exporter_secret_is_erased_once_the_handshake_completes() -> Result<()> {
+    let now = Instant::now();
+    let (side, old) = connected(now)?;
+    let state = side
+        .ctx
+        .dtls_transport
+        .dtls_endpoint
+        .as_ref()
+        .and_then(|endpoint| endpoint.get_connection_state(TransportContext::default().peer_addr))
+        .expect("the handler's association");
+    assert_eq!(
+        state.negotiated_version(),
+        Some(dtls::config::DtlsVersion::Dtls1_3)
+    );
+    assert!(matches!(
+        state.export_keying_material("EXTRACTOR-dtls_srtp", &[], 60),
+        Err(Error::ExporterSecretForgotten)
+    ));
+    assert!(
+        old.get_connection_state(handler_addr())
+            .expect("the peer's association")
+            .export_keying_material("EXTRACTOR-dtls_srtp", &[], 60)
+            .is_ok(),
+        "the peer endpoint still exports"
+    );
+    Ok(())
+}

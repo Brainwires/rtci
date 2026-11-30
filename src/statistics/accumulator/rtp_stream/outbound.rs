@@ -235,28 +235,36 @@ impl OutboundRtpStreamAccumulator {
     /// What an RFC 6679 report about the stream says (an RTCP ECN Feedback packet or an XR ECN
     /// Summary Report with the reception report it rides with): the stream's ECN validation
     /// runs on it, unless the stream is reported in RFC 8888, which reports every packet.
+    /// `reporter` is the RTCP CNAME of the report's sender, when it named one.
     pub fn on_ecn_counters_received(
         &mut self,
         extended_highest: u32,
         counters: rtcp::transport_feedbacks::ecn_feedback::EcnCounters,
         now: Instant,
+        reporter: Option<&str>,
     ) {
         if self.ccfb_negotiated {
             return;
         }
         if let Some(validation) = self.ecn_validation.as_deref_mut() {
-            validation.on_counters(now, extended_highest, counters);
+            validation.on_counters_from(now, reporter, extended_highest, counters);
         }
     }
 
     /// Counts what an RFC 8888 report block from the remote, arriving at `now`, says about the
-    /// stream.
-    pub fn on_ccfb_block_received(&mut self, block: &CcFeedbackReportBlock, now: Instant) {
+    /// stream; `reporter` is the RTCP CNAME of the report's sender, when it named one.
+    pub fn on_ccfb_block_received(
+        &mut self,
+        block: &CcFeedbackReportBlock,
+        now: Instant,
+        reporter: Option<&str>,
+    ) {
         self.remote_report_received_at = Some(now);
         if let Some(validation) = self.ecn_validation.as_deref_mut() {
             for (offset, metric) in block.metric_blocks.iter().enumerate() {
-                validation.on_report(
+                validation.on_report_from(
                     now,
+                    reporter,
                     block.begin_sequence.wrapping_add(offset as u16),
                     metric.received,
                     metric.ecn,

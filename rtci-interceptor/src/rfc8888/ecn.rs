@@ -42,6 +42,7 @@
 
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
 use rtcp::transport_feedbacks::ecn_feedback::EcnCounters;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// During initiation one packet in this many is a probe sent ECT.
@@ -67,6 +68,13 @@ pub const FALLBACKS_TO_DISABLE: u32 = 2;
 /// initiation started"): three of RTP/AVP's 5 s minimum interval, the longest regular
 /// interval this engine computes without a configured `trr-int`.
 pub const PROVISIONAL_MONITOR: Duration = Duration::from_secs(15);
+/// One RTCP reporting interval as [`PROVISIONAL_MONITOR`] counts three of them: the complete
+/// interval without a change of the group membership that RFC 6679 section 7.2.1 asks for
+/// before the membership is stable.
+pub const REPORTING_INTERVAL: Duration = Duration::from_secs(5);
+/// The most participants (RTCP CNAMEs) a stream's validation follows; further ones are not
+/// waited for.
+const MAX_PARTICIPANTS: usize = 16;
 
 /// Sent packets remembered, by sequence number, to match reports with how each was sent.
 const HISTORY: usize = 2048;
@@ -253,6 +261,21 @@ struct Window {
     bleached: u32,
 }
 
+/// The participants of a session with more than one RTCP CNAME (RFC 6679 section 7.2.1): "An
+/// RTP sender shall consider the group membership to be stable after it has been in the
+/// session and sending ECT-marked probe packets for at least three RTCP reporting intervals
+/// ... and when a complete RTCP reporting interval has passed without changes to the group
+/// membership. ECN initiation is considered successful when the group membership is stable
+/// and all known participants have sent one or more RTCP ECN feedback packets or RTCP XR ECN
+/// Summary Reports indicating correct receipt of the ECT-marked RTP packets".
+#[derive(Debug, Clone, Default)]
+struct Group {
+    /// Each participant's CNAME and whether it confirmed the current initiation's probes.
+    members: BTreeMap<String, bool>,
+    /// When the membership last changed; `None`: not since the stream's validation began.
+    changed_at: Option<Instant>,
+}
+
 /// RFC 6679 sections 7.2-7.4 for one RTP stream, fed from RFC 8888 reports. See the module
 /// documentation.
 #[derive(Debug, Clone)]
@@ -268,15 +291,19 @@ pub struct EcnValidation {
     /// The loss of the window that sent the stream into [`EcnState::Fallback`].
     fallback_from: u32,
     fallbacks: u32,
-    /// The last RFC 6679 counters reported, with the extended highest sequence number they
-    /// relate to ([`EcnValidation::on_counters`]).
-    last_counters: Option<(u32, EcnCounters)>,
+    /// The last RFC 6679 counters each reporter gave (by its RTCP CNAME, `None` when it is not
+    /// known), with the extended highest sequence number they relate to
+    /// ([`EcnValidation::on_counters_from`]): each receiver counts on its own.
+    last_counters: Vec<(Option<String>, u32, EcnCounters)>,
     /// When the current initiation sent its first probe.
     initiated_at: Option<Instant>,
     /// The success of the initiation is provisional until then (section 7.2.1).
     provisional_until: Option<Instant>,
     /// The RTCP CNAME of the receiver whose reports confirmed the probes.
     receiver_cname: Option<String>,
+    /// More than one RTCP CNAME seen: the session is a group, and initiation follows the full
+    /// procedure of section 7.2.1 instead of the unicast optimisation.
+    group: Option<Group>,
     /// Failures detected and not taken yet.
     failures: Vec<EcnFailure>,
     /// Marking from the first packet without probes (section 7.2.3), until reception is seen.
@@ -308,10 +335,11 @@ impl EcnValidation {
             window: Window::default(),
             fallback_from: 0,
             fallbacks: 0,
-            last_counters: None,
+            last_counters: Vec::new(),
             initiated_at: None,
             provisional_until: None,
             receiver_cname: None,
+            group: None,
             failures: Vec::new(),
             leap_of_faith: initiation == EcnInitiation::LeapOfFaith,
             reports_without_reception: 0,
@@ -363,7 +391,7 @@ impl EcnValidation {
                 } else {
                     self.since_probe += 1;
                 }
-                due
+                if self.group_success(now) { true } else { due }
             }
             EcnState::Active => true,
             EcnState::Fallback | EcnState::Failed { .. } | EcnState::Disabled => false,
@@ -378,12 +406,32 @@ impl EcnValidation {
     }
 
     /// An RFC 8888 report about the packet `sequence_number` arrived at `now`: whether it was
-    /// received, and if so the ECN field it arrived with.
+    /// received, and if so the ECN field it arrived with. The reporter is not known
+    /// ([`on_report_from`](Self::on_report_from)).
     pub fn on_report(&mut self, now: Instant, sequence_number: u16, received: bool, ecn: Ecn) {
+        self.on_report_from(now, None, sequence_number, received, ecn);
+    }
+
+    /// [`on_report`](Self::on_report) from the participant whose RTCP CNAME is `reporter`. In a
+    /// group (more than one CNAME seen) a probe reported arriving ECT or CE confirms the
+    /// initiation for that participant, even when another reported the packet first.
+    pub fn on_report_from(
+        &mut self,
+        now: Instant,
+        reporter: Option<&str>,
+        sequence_number: u16,
+        received: bool,
+        ecn: Ecn,
+    ) {
         let slot = &mut self.history[usize::from(sequence_number) % HISTORY];
         if !slot.known || slot.sequence_number != sequence_number {
             return;
         }
+        let ecn_capable = matches!(ecn, Ecn::Ect0 | Ecn::Ect1 | Ecn::Ce);
+        if self.state == EcnState::Initiating && slot.marked && received && ecn_capable {
+            self.confirm(now, reporter);
+        }
+        let slot = &mut self.history[usize::from(sequence_number) % HISTORY];
         // Each packet counts once; a loss reported and then undone by a later report (the
         // packet was late) is taken back.
         let undo_loss = match slot.reported {
@@ -394,7 +442,6 @@ impl EcnValidation {
         };
         slot.reported = Some(received);
         let marked = slot.marked;
-        let ecn_capable = matches!(ecn, Ecn::Ect0 | Ecn::Ect1 | Ecn::Ce);
 
         match self.state {
             EcnState::Initiating if marked => {
@@ -412,8 +459,10 @@ impl EcnValidation {
                 }
                 if self.probes_confirmed == 0 && self.probes_lost >= PROBES_LOST_TO_FAIL {
                     self.fail(now, EcnFailure::NoProbeArrived);
-                } else if self.probes_confirmed >= CONFIRMATIONS {
+                } else if self.group.is_none() && self.probes_confirmed >= CONFIRMATIONS {
                     self.provisional_success(now);
+                } else {
+                    self.group_success(now);
                 }
             }
             EcnState::Active if marked => {
@@ -467,8 +516,25 @@ impl EcnValidation {
     /// * Ongoing use: each packet sent ECT is reported; the not-ECT count beyond duplicates is
     ///   bleaching, the lost count is loss; the thresholds are those of per-packet reports.
     pub fn on_counters(&mut self, now: Instant, extended_highest: u32, counters: EcnCounters) {
-        let (previous_highest, previous) = match self.last_counters {
-            Some(last) => last,
+        self.on_counters_from(now, None, extended_highest, counters);
+    }
+
+    /// [`on_counters`](Self::on_counters) from the participant whose RTCP CNAME is `reporter`:
+    /// its counters are compared with its own last ones, and in a group, ECT or CE counted with
+    /// nothing cleared confirms the initiation for it.
+    pub fn on_counters_from(
+        &mut self,
+        now: Instant,
+        reporter: Option<&str>,
+        extended_highest: u32,
+        counters: EcnCounters,
+    ) {
+        let known = self
+            .last_counters
+            .iter()
+            .position(|(from, _, _)| from.as_deref() == reporter);
+        let (previous_highest, previous) = match known {
+            Some(index) => (self.last_counters[index].1, self.last_counters[index].2),
             None => (
                 extended_highest.wrapping_sub(self.known_since(extended_highest)),
                 EcnCounters::default(),
@@ -479,7 +545,19 @@ impl EcnValidation {
         if span > 0x8000_0000 {
             return;
         }
-        self.last_counters = Some((extended_highest, counters));
+        match known {
+            Some(index) => {
+                self.last_counters[index].1 = extended_highest;
+                self.last_counters[index].2 = counters;
+            }
+            None => {
+                if self.last_counters.len() >= MAX_PARTICIPANTS {
+                    self.last_counters.remove(0);
+                }
+                self.last_counters
+                    .push((reporter.map(str::to_owned), extended_highest, counters));
+            }
+        }
         if span == 0 && counters == previous {
             return;
         }
@@ -516,11 +594,18 @@ impl EcnValidation {
                 self.probes_confirmed += ect.min(u64::from(u32::MAX)) as u32;
                 if ect == 0 {
                     self.probes_lost += marked as u32;
+                } else if bleached == 0 {
+                    self.confirm(now, reporter);
                 }
                 if self.probes_confirmed == 0 && self.probes_lost >= PROBES_LOST_TO_FAIL {
                     self.fail(now, EcnFailure::NoProbeArrived);
-                } else if self.probes_confirmed >= CONFIRMATIONS && bleached == 0 {
+                } else if self.group.is_none()
+                    && self.probes_confirmed >= CONFIRMATIONS
+                    && bleached == 0
+                {
                     self.provisional_success(now);
+                } else {
+                    self.group_success(now);
                 }
             }
             EcnState::Active => {
@@ -600,27 +685,112 @@ impl EcnValidation {
     }
 
     /// RFC 6679 section 7.2.1: a source of the session named its RTCP CNAME at `now`. The
-    /// first one is the receiver the probes are confirmed by. Another CNAME while the
-    /// success is provisional is another participant: "the sender MUST fallback to only
-    /// ECT-marking a small fraction of its RTP packets" and initiates again.
+    /// first one is the receiver the probes are confirmed by (the unicast optimisation).
+    /// Another CNAME makes the session a group: while the success is provisional "the sender
+    /// MUST fallback to only ECT-marking a small fraction of its RTP packets, while it
+    /// determines if ECN can be supported following the full procedure" ([`Group`]), and an
+    /// initiation in progress follows the full procedure from then on. Each new CNAME is a
+    /// change of the membership.
     pub fn on_remote_cname(&mut self, now: Instant, cname: &str) {
-        match &self.receiver_cname {
-            None => self.receiver_cname = Some(cname.to_owned()),
-            Some(known) if known == cname => {}
-            Some(_) => {
-                let provisional = self.state == EcnState::Active
-                    && self.provisional_until.is_some_and(|until| now < until);
-                if provisional {
-                    log::info!(
-                        "ECN: another RTCP CNAME during a provisional success, probing again \
-                         (RFC 6679 section 7.2.1)"
-                    );
-                    self.initiate();
+        if self.group.is_none() {
+            match &self.receiver_cname {
+                None => {
+                    self.receiver_cname = Some(cname.to_owned());
+                    return;
                 }
-                // Probing again, the confirmation has to come from the new set of receivers.
-                self.receiver_cname = Some(cname.to_owned());
+                Some(known) if known == cname => return,
+                Some(_) => {}
+            }
+            let provisional = self.state == EcnState::Active
+                && self.provisional_until.is_some_and(|until| now < until);
+            let mut group = Group::default();
+            if let Some(first) = &self.receiver_cname {
+                group.members.insert(first.clone(), false);
+            }
+            self.group = Some(group);
+            if provisional {
+                log::info!(
+                    "ECN: another RTCP CNAME during a provisional success, probing again \
+                     (RFC 6679 section 7.2.1)"
+                );
+                self.initiate();
             }
         }
+        let Some(group) = self.group.as_mut() else {
+            return;
+        };
+        if group.members.contains_key(cname) || group.members.len() >= MAX_PARTICIPANTS {
+            return;
+        }
+        group.members.insert(cname.to_owned(), false);
+        group.changed_at = Some(now);
+    }
+
+    /// A validation that already knows the session's RTCP CNAMEs (named before the stream
+    /// started marking): more than one makes it a group from the start.
+    pub fn with_receiver_cnames<'a>(mut self, cnames: impl IntoIterator<Item = &'a str>) -> Self {
+        for cname in cnames {
+            if self.receiver_cname.is_none() {
+                self.receiver_cname = Some(cname.to_owned());
+                continue;
+            }
+            let group = self.group.get_or_insert_with(|| {
+                let mut group = Group::default();
+                if let Some(first) = &self.receiver_cname {
+                    group.members.insert(first.clone(), false);
+                }
+                group
+            });
+            if group.members.len() < MAX_PARTICIPANTS {
+                group.members.insert(cname.to_owned(), false);
+            }
+        }
+        self
+    }
+
+    /// Whether more than one RTCP CNAME has been seen, so that initiation follows the full
+    /// procedure of section 7.2.1.
+    pub fn is_group(&self) -> bool {
+        self.group.is_some()
+    }
+
+    /// In a group, `reporter` confirmed the probes of the current initiation. A reporter that
+    /// named no CNAME yet joins the membership with it.
+    fn confirm(&mut self, now: Instant, reporter: Option<&str>) {
+        let (Some(group), Some(reporter)) = (self.group.as_mut(), reporter) else {
+            return;
+        };
+        if let Some(confirmed) = group.members.get_mut(reporter) {
+            *confirmed = true;
+        } else if group.members.len() < MAX_PARTICIPANTS {
+            group.members.insert(reporter.to_owned(), true);
+            group.changed_at = Some(now);
+        }
+    }
+
+    /// RFC 6679 section 7.2.1, the full procedure: in a group, the initiation succeeds once
+    /// the stream has sent probes for three reporting intervals, a complete interval has
+    /// passed without a change of membership, and every participant confirmed the probes.
+    /// Every packet is marked from then on (section 7.3.1).
+    fn group_success(&mut self, now: Instant) -> bool {
+        let (Some(group), EcnState::Initiating, Some(started)) =
+            (&self.group, self.state, self.initiated_at)
+        else {
+            return false;
+        };
+        let stable_since = group
+            .changed_at
+            .map_or(started, |changed| changed.max(started));
+        let success = now >= started + PROVISIONAL_MONITOR
+            && now >= stable_since + REPORTING_INTERVAL
+            && !group.members.is_empty()
+            && group.members.values().all(|confirmed| *confirmed);
+        if success {
+            self.state = EcnState::Active;
+            self.window = Window::default();
+            self.provisional_until = None;
+        }
+        success
     }
 
     /// RFC 6679 section 7.2.1: "ECN initiation is considered to have failed at the instant
@@ -691,6 +861,12 @@ impl EcnValidation {
     }
 
     fn initiate(&mut self) {
+        if let Some(group) = self.group.as_mut() {
+            group
+                .members
+                .values_mut()
+                .for_each(|confirmed| *confirmed = false);
+        }
         self.provisional_until = None;
         self.initiated_at = None;
         self.state = EcnState::Initiating;
@@ -885,6 +1061,25 @@ mod tests {
         marked
     }
 
+    /// [`report`] from the participant `reporter`.
+    fn report_from(
+        v: &mut EcnValidation,
+        at: Instant,
+        reporter: Option<&str>,
+        first: u16,
+        count: u16,
+        path: impl Fn(u16, bool) -> Option<Ecn>,
+    ) {
+        for n in 0..count {
+            let seq = first.wrapping_add(n);
+            let marked = v.was_marked(seq);
+            match path(seq, marked) {
+                Some(ecn) => v.on_report_from(at, reporter, seq, true, ecn),
+                None => v.on_report_from(at, reporter, seq, false, Ecn::NotEct),
+            }
+        }
+    }
+
     /// Reports `first..first + count`: `path(seq, marked)` says how each arrived.
     fn report(
         v: &mut EcnValidation,
@@ -909,7 +1104,7 @@ mod tests {
 
     /// RFC 6679 section 7.2.1: after a provisional success, another RTCP CNAME within three
     /// reporting intervals of the initiation's start sends the sender back to probing; the
-    /// same CNAME again, or another after the watch, does not.
+    /// same CNAME again does not.
     #[test]
     fn a_second_cname_during_a_provisional_success_sends_the_stream_back_to_probing() {
         let mut v = EcnValidation::default();
@@ -920,18 +1115,72 @@ mod tests {
         assert!(v.is_provisional(at));
         v.on_remote_cname(at, "peer");
         assert_eq!(v.state(), EcnState::Active, "the same receiver");
+        assert!(!v.is_group());
         v.on_remote_cname(at, "another participant");
         assert_eq!(v.state(), EcnState::Initiating);
+        assert!(v.is_group());
         let probes = send(&mut v, &mut at, 40, 40).len();
         assert!((1..40).contains(&probes), "a small fraction only: {probes}");
+    }
 
-        // Confirmed again and watched out: a later CNAME leaves ongoing use alone.
-        report(&mut v, at, 40, 40, carries_ecn);
+    /// RFC 6679 section 7.2.1, the full procedure a group of participants needs: "An RTP sender
+    /// shall consider the group membership to be stable after it has been in the session and
+    /// sending ECT-marked probe packets for at least three RTCP reporting intervals ... and when
+    /// a complete RTCP reporting interval has passed without changes to the group membership.
+    /// ECN initiation is considered successful when the group membership is stable and all
+    /// known participants have sent [reports] indicating correct receipt". Confirmations from
+    /// one participant are not enough, nor are all of them before the membership is stable,
+    /// and a participant that joins needs its own confirmation and another stable interval.
+    #[test]
+    fn a_group_initiation_succeeds_only_when_every_participant_confirmed_a_stable_membership() {
+        let mut v = EcnValidation::default();
+        let start = Instant::now();
+        let mut at = start;
+        v.on_remote_cname(at, "alice");
+        v.on_remote_cname(at, "bob");
+        assert!(v.is_group(), "two CNAMEs before the first probe");
+        let mut seq = 0u16;
+        // 50 packets (one second), reported by `who`.
+        fn round(v: &mut EcnValidation, at: &mut Instant, seq: &mut u16, who: &[&str]) {
+            send(v, at, *seq, 50);
+            for reporter in who {
+                report_from(v, *at, Some(reporter), *seq, 50, carries_ecn);
+            }
+            *seq = seq.wrapping_add(50);
+        }
+
+        // Alice confirms, over and over, past three intervals: not enough.
+        while at < start + PROVISIONAL_MONITOR + REPORTING_INTERVAL {
+            round(&mut v, &mut at, &mut seq, &["alice"]);
+        }
+        assert_eq!(v.state(), EcnState::Initiating, "bob has not confirmed");
+        // Unattributed reports count for no one.
+        let first = seq;
+        send(&mut v, &mut at, first, 10);
+        report(&mut v, at, first, 10, carries_ecn);
+        seq = first + 10;
+        assert_eq!(v.state(), EcnState::Initiating);
+
+        // A third participant joins; then Bob and Alice confirm.
+        v.on_remote_cname(at, "carol");
+        let joined = at;
+        round(&mut v, &mut at, &mut seq, &["alice", "bob"]);
+        assert_eq!(v.state(), EcnState::Initiating, "carol has not confirmed");
+        // Carol confirms at once; the membership changed less than an interval ago.
+        round(&mut v, &mut at, &mut seq, &["carol"]);
+        assert!(at < joined + REPORTING_INTERVAL);
+        assert_eq!(v.state(), EcnState::Initiating, "not stable yet");
+        // A complete interval without a change: every packet is marked.
+        while at < joined + REPORTING_INTERVAL {
+            round(&mut v, &mut at, &mut seq, &[]);
+        }
+        let marked = send(&mut v, &mut at, seq, 10);
         assert_eq!(v.state(), EcnState::Active);
-        at += PROVISIONAL_MONITOR;
-        assert!(!v.is_provisional(at));
-        v.on_remote_cname(at, "a third");
-        assert_eq!(v.state(), EcnState::Active);
+        assert_eq!(marked.len(), 10, "all marked once the group confirmed");
+        assert!(
+            !v.is_provisional(at),
+            "a full success, not a provisional one"
+        );
     }
 
     #[test]
