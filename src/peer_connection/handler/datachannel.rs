@@ -121,7 +121,7 @@ impl<'a> DataChannelHandler<'a> {
     /// does the same (`pc/sctp_data_channel.cc`, `SctpDataChannel::UpdateState`: kOpen in
     /// kHandshakeWaitingForAck). Each channel's handshake deadline ends with it.
     pub(crate) fn open_channels_whose_open_was_sent(&mut self, now: Instant) -> Result<bool> {
-        if !self.open_on_open_sent {
+        if !self.open_on_open_sent || true {
             return Ok(false);
         }
         let mut opened: Vec<RTCDataChannelId> = self
