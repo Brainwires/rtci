@@ -9,6 +9,107 @@ section 7.1 (a secret is erased once what derives from it is computed), RFC 7714
 section 13.1 (SRTP keys, and a secret master salt, erased when no longer needed; RFC 3711 itself
 has no erasure clause: its section 3.2.1 has the master key "kept secret").
 
+## Keyed operations on a private stack
+
+Since `conf/erase-3-private-crypto-stack` what a keyed operation leaves on the stack is not
+overwritten after every record. The operation runs on a stack of its own, which no other code
+runs on, and that stack is wiped when a key is retired. This section is the current mechanism;
+the sections after it are the measurements and the history that led to it, and where they say
+"overwrite after each record" or "`on_erased_stack` overwrites the stack below", read "runs on
+the private stack" on the targets that have one.
+
+**Why.** RFC 7714 section 13.1 asks that keys be "properly erased when no longer needed". A
+copy of a live key in a dead stack frame adds no exposure by itself (the context holds the
+key), but it does not stay there: a later value built over that frame and moved into the heap
+carries it in the bytes no field writes, into a block that can be freed, unerased, before the
+key is retired (the worked example below; must-4 found the SRTP master key's schedule inside
+a live AEAD key object that way). So either no copy may be left after any operation (the
+overwrite after each record: 35 to 50 ns per record and 340 to 370 ns per key set-up step,
+rows `must-3-record-erasure`, `zeroize-3` of docs/performance.md), or the copies must be kept
+where nothing can pick them up, and erased at retirement. The private stack is the second.
+
+**What runs where** (`rtci-crypto/src/key_stack.rs`, `secret.rs`):
+
+| Work | Where it runs |
+|---|---|
+| Record operations whose provider leaves key forms in its frames: AWS-LC's AEAD, HMAC and DTLS 1.3 record-number mask; ring's ChaCha20-Poly1305; AES-CCM; ring's AES-GCM, RustCrypto's AES-CTR / AES-CBC and the ring provider's HMAC-SHA1 on a CPU without the instructions their hardware paths need; RustCrypto's AES in an unoptimised build | the private stack (`secret::on_key_stack`), while `crypto::set_record_stack_erasure` is on (the default) |
+| The same paths on their hardware code, measured to leave nothing (ring's AES-GCM, RustCrypto's AES-CTR / AES-CBC, the ring provider's HMAC-SHA1) | called directly, no switch |
+| A DTLS 1.3 record: building the nonce (the write IV XORed with the sequence number, so the IV itself for sequence number 0) and the AEAD call | the private stack, with every provider (`crypto::key_stack::record_operation`) |
+| Key set-up: `crypto::on_erased_stack` (an SRTP context and its re-derivation, the DTLS PRF, cookie MACs, the DTLS 1.3 key schedule's `expand_label`, both HKDF-Extract steps, Finished, exporter; SFrame key contexts), and the SRTP key derivation's AES block on the portable path | the private stack, wiped first if record operations left anything on it and wiped again when the work returns |
+| `crypto::scrub_stack()` called from work that is on the private stack | wipes the private stack below the caller, in place |
+| `crypto::scrub_stack()` called on an ordinary stack (the DTLS record ciphers' constructors, key agreement, ticket sealing) | the 32 KiB (128 KiB unoptimised) overwrite of the ordinary stack, unchanged |
+
+**The guarantee.** (1) While a covered operation runs, every frame of it, the provider's
+included, is inside the thread's private stack; what comes back to the ordinary stack is `()`
+or a `bool` (a `Result` built there would carry the bytes no variant writes), so no key form
+reaches an ordinary frame through it. (2) `crypto::key_retired()` returns only when every
+private stack of the process has been wiped or belongs to a thread that is inside an
+operation at that instant; such a thread wipes its stack before that operation returns. It is
+called when a keyed object of a built-in provider is dropped and where the engine retires
+keys: an SRTP context dropped, a master key removed, a DTLS association dropped, a DTLS 1.3
+epoch dropped, an SFrame key removed; a key set-up wipes when it returns. (3) A thread's stack
+is wiped and unmapped when the thread ends. The argument for (2), with the state word that
+decides who may touch a stack's memory, is the module documentation of `key_stack`.
+
+What a wipe covers: from the lowest address the operations since the last wipe declared
+(`record_depth`: each path's measured depth, as the overwrite used; 16 KiB for key set-up,
+128 KiB for everything in an unoptimised build) up to the top. The kilobyte below that mark is
+read first, and if any byte of it is not zero the whole stack is wiped
+(`crypto::key_stack::depth_exceeded()` counts those). The depth probe
+(`record_stack_erasure_tests`) measures every path on the private stack, exactly, against what
+it declares.
+
+**`crypto::set_record_stack_erasure(false)`** means: the covered record operations run where
+they are called, on the ordinary stack, with neither the switch nor an overwrite; their key
+forms stay in dead frames until later calls overwrite them. Key set-up is erased either way.
+
+**Targets.** The private stack: x86-64 and AArch64 Linux (GNU libc) and macOS, x86-64 Windows
+(MSVC). The fallback, which is the overwrite described in the sections below, unchanged: every
+other target (wasm32, AArch64 Windows, musl, Android, iOS, the BSDs: none has a CI leg that
+runs the switch), Miri, a build with `--cfg rtci_key_stack_fallback` (how the fallback is
+measured on a target CI has), a thread whose stack cannot be mapped, and the one operation
+that finds its stack being wiped by another thread at that instant. Per platform:
+
+- *The stack*: 256 KiB (1 MiB unoptimised) of address space per thread that runs a covered
+  operation, with an inaccessible page on each side; only touched pages are resident (Windows
+  commits them all, so that a stack probe finds every page present). Out of core dumps on
+  Linux (`MADV_DONTDUMP`). Not locked into memory: `mlock` would spend the process's
+  locked-memory allowance, which an application may need for its own secrets, and the heap
+  objects that hold the same keys are not locked either. An operation that overflows it faults
+  on the guard page.
+- *The switch* is a call through a frame that keeps the caller's stack pointer in the frame
+  pointer and says so in its unwind information (DWARF CFI; SEH on Windows), so a backtrace
+  walks through it. A panic in the work is caught on the private stack and resumed on the
+  caller's after the wipe; nothing unwinds through the switch.
+- *Windows*: the thread environment block's stack base, limit, deallocation base and guaranteed
+  bytes say the private stack's while on it (the stack probe `__chkstk` and the exception
+  dispatcher go by them) and the thread's own again afterwards.
+- *The thread-local slot* is a POSIX thread-specific key on Unix, not a thread-local variable:
+  Apple's first access to a thread-local variable in a thread saves the vector registers on
+  the caller's stack (the round key seen once, "What is not guaranteed" below).
+- *Shadow stacks* (x86 CET, AArch64 GCS) and pointer authentication: the switch is a call and
+  a return that pair and it returns only to the address its own call pushed, so there is
+  nothing for them to object to (by reading; no CI runner enables them).
+- *Signals*: a handler that runs while the thread is on the private stack runs there; its frame
+  is wiped with the stack.
+
+**What it does not cover.** Registers. An operation deeper than declared that leaves the
+kilobyte below its mark untouched keeps its deeper bytes on the private stack until the thread
+ends (they cannot leave it). What the engine's own code leaves in ordinary frames outside
+`on_erased_stack` is covered by the `scrub_stack()` calls that were there before; the overwrite
+of the ordinary stack that every `on_erased_stack` used to make is gone, and two places that
+relied on it are now set-up operations of their own (the HKDF-Extract steps of the DTLS 1.3 key
+schedule) or run on the private stack (the DTLS 1.3 record nonce).
+
+**How it is known.** `rtci-crypto/tests/key_stack.rs` reads the private stacks directly: an
+operation's frames are there, stay until a key is retired, and are gone afterwards on the
+retiring thread, on an idle thread, on a thread that was inside another operation (when that
+returns), after a panic and after the thread ended; the fallback overwrites the ordinary
+stack. The stack measurements (`rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`)
+assert what they asserted about ordinary dead frames, and also read the private stacks: no
+form of a removed master key after re-keying, no form of any key of the session after the
+teardown (on Linux the whole-process search finds a private stack like any other mapping).
+
 ## What holds what
 
 | Secret | Where it lives | Erased (0.1.0) | Erased now | Test |
@@ -569,7 +670,12 @@ the way (reported, not part of RFC7714-13.1-3): those rustls session keys; an ap
 drops it; the engine's own PKCS#8 copy is now `Zeroizing`). The ring RSA key pair is erased since
 the switch to `rtci-ring`.
 
-## The audit row (must-4)
+## The audit row (must-4, erase-3)
+
+Since erase-3 the stack part of the row rests on the private stack (the section "Keyed
+operations on a private stack" above) on the targets that have one, and on the overwrite
+elsewhere; the tests are the same measurements, extended to the private stacks, and
+`rtci-crypto/tests/key_stack.rs`.
 
 RFC 7714 section 13.1: "The secret master key and all keys derived from it MUST be kept secret.
 All keys MUST be properly erased when no longer needed." RFC7714-13.1-3 is

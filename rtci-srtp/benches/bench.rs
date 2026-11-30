@@ -343,6 +343,22 @@ fn benches() {
     benchmark_context_setup(&mut g);
 
     g.finish();
+
+    // What the private stack of keyed operations costs by itself (`crypto::key_stack`): a
+    // record operation that does nothing (enter, switch, leave), a key set-up that does
+    // nothing (the same and a wipe), and a key retired when no stack holds anything.
+    let mut g = c.benchmark_group("Crypto");
+    g.bench_function("StackSwitch", |b| {
+        b.iter(crypto::key_stack::test_support::empty_record);
+    });
+    g.bench_function("StackSwitch/Setup", |b| {
+        b.iter(crypto::key_stack::test_support::empty_setup);
+    });
+    g.bench_function("StackSwitch/KeyRetired", |b| {
+        crypto::key_retired();
+        b.iter(crypto::key_retired);
+    });
+    g.finish();
 }
 
 criterion_main!(benches);

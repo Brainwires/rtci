@@ -68,6 +68,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Keyed operations run on a private stack, wiped when a key is retired, in place of the stack
+  overwrite after every record** (`conf/erase-3-private-crypto-stack`; RFC 7714 section 13.1:
+  "All keys MUST be properly erased when no longer needed"; audit row RFC7714-13.1-3, `tested`).
+  A copy of a key that a provider leaves in a dead stack frame is carried into the heap by the
+  next value built over that frame, into a block that can be freed before the key is retired,
+  so each record of the paths that leave such copies was followed by an overwrite of the stack
+  (35 to 50 ns per record) and each key set-up step by a 32 KiB one (340 to 370 ns). On x86-64
+  and AArch64 Linux (GNU libc) and macOS and on x86-64 Windows (MSVC) those operations now run
+  with the stack pointer in a region of their own, one per thread (`rtci_crypto::key_stack`),
+  which no other code runs on: what they leave cannot be picked up, and it is wiped when a key
+  is retired. `rtci_crypto::key_retired()` wipes every thread's private stack, or has a thread
+  that is inside an operation wipe its own before that operation returns; the built-in
+  providers call it when a keyed object is dropped, and the engine when an SRTP context is
+  dropped or a master key removed, a DTLS association or a DTLS 1.3 epoch is dropped, and an
+  SFrame key removed. An application with its own provider calls it when it destroys key
+  material of its own. Per record the cost is the switch (a thread-local read, two
+  compare-and-swaps, a call), with no fill, allocation or system call. Covered: every path the
+  overwrite covered, `rtci_crypto::on_erased_stack` (key set-up starts on a clean private stack
+  and wipes it when it returns), and each DTLS 1.3 record, whose nonce is built and whose AEAD
+  is called there with every provider (the nonce of sequence number 0 is the write IV). Paths
+  measured to leave nothing on their hardware code (ring's AES-GCM, RustCrypto's AES-CTR and
+  AES-CBC, the ring provider's HMAC-SHA1) are still called directly.
+  `set_record_stack_erasure(false)` now means that the covered record operations run where they
+  are called, with neither the switch nor an overwrite; key set-up is erased either way. On
+  every other target (wasm32, AArch64 Windows, musl, Android, iOS), under Miri, and for a
+  thread whose stack cannot be mapped, the overwrite is unchanged. The private stack is
+  256 KiB of address space per thread that runs such an operation (1 MiB unoptimised; committed
+  on Windows), with an inaccessible page on each side: an application's provider that needs
+  more stack than that inside a key set-up faults there. A panic inside an operation is caught
+  on the private stack and resumed on the caller's. New: `rtci_crypto::key_retired`,
+  `rtci_crypto::key_stack::{mechanism, Mechanism, record_operation, depth_exceeded}`; rtci-crypto
+  depends on `libc` on Unix. Tests: `rtci-crypto/tests/key_stack.rs` (the private stacks read
+  directly: retirement on the same thread, on an idle thread, on a thread inside an operation,
+  after a panic, at thread exit, the fallback), the depth probe on both stacks, and the SRTP
+  and DTLS stack measurements, which also read the private stacks. docs/key-erasure.md,
+  "Keyed operations on a private stack". The allowlist entries of `zeroize-3` and
+  `must-3-record-erasure` are removed.
+  Performance: erase-3-private-stack
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
