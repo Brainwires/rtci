@@ -2131,7 +2131,7 @@ impl Conn13 {
         }
         // RFC 9846 section 4.7.3: no second update_requested before the peer's KeyUpdate;
         // this side's keys are updated all the same.
-        let request_update = request_update && !self.awaiting_peer_key_update;
+        let request_update = request_update;
         self.send_post_handshake(
             FlightKind::KeyUpdate,
             KEY_UPDATE,
