@@ -946,3 +946,143 @@ pub fn set_and_read_traffic_class(socket: SockRef<'_>, ipv6: bool, value: u8) ->
     crate::sockets::set_traffic_class(SockRef::from(&*socket), ipv6, value)?;
     crate::sockets::traffic_class(socket, ipv6)
 }
+
+/// Asks the system to report each received datagram's TOS / Traffic Class byte
+/// (`IP_RECVTOS`, `IPV6_RECVTCLASS`), from which [`recv_from_with_ecn`] reads the ECN field
+/// (RFC 3168; RFC 6679 section 7.2.1: receivers "listen for ECT/CE"). Unix only; elsewhere
+/// `Unsupported`, and received datagrams carry no ECN.
+///
+/// # Errors
+///
+/// The system refused the option.
+#[cfg(unix)]
+pub fn enable_ecn_receive(socket: SockRef<'_>, ipv6: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    let (level, name) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_RECVTOS)
+    };
+    // SAFETY: a valid descriptor, a c_int option value of the size given.
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// See the unix version: no ECN is read on this system.
+///
+/// # Errors
+///
+/// Always `Unsupported`.
+#[cfg(not(unix))]
+pub fn enable_ecn_receive(socket: SockRef<'_>, ipv6: bool) -> io::Result<()> {
+    let _ = (socket, ipv6);
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Receives one datagram into `buf` (`recvmsg`): its length, its sender, and the ECN codepoint
+/// of its IP header (the two low bits of the TOS / Traffic Class byte) when the system reports
+/// it ([`enable_ecn_receive`]). A datagram longer than `buf` is truncated, as `recv_from`
+/// truncates it.
+///
+/// # Errors
+///
+/// As `recv_from` (`WouldBlock` on a non-blocking socket with nothing to read).
+#[cfg(unix)]
+pub fn recv_from_with_ecn(
+    socket: SockRef<'_>,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<u8>)> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: zeroed plain-old-data C structures.
+    let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // Room for one TOS / Traffic Class control message and more, aligned for cmsghdr.
+    let mut control = [0u64; 16];
+    // SAFETY: as above.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&mut name as *mut libc::sockaddr_storage).cast();
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1 as _;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&control) as _;
+    // SAFETY: every pointer in `msg` is to a live buffer of the length given.
+    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut ecn = None;
+    // SAFETY: the control messages are the ones recvmsg wrote into `control`, walked with the
+    // system's macros; each value is read unaligned.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            let header = &*cmsg;
+            let data = libc::CMSG_DATA(cmsg);
+            // Linux reports IPv4's byte as IP_TOS, Apple systems and the BSDs as IP_RECVTOS;
+            // IPv6's is an int under IPV6_TCLASS everywhere.
+            let byte = if header.cmsg_level == libc::IPPROTO_IP
+                && (header.cmsg_type == libc::IP_TOS || header.cmsg_type == libc::IP_RECVTOS)
+            {
+                Some(std::ptr::read_unaligned(data))
+            } else if header.cmsg_level == libc::IPPROTO_IPV6
+                && header.cmsg_type == libc::IPV6_TCLASS
+            {
+                Some(std::ptr::read_unaligned(data.cast::<libc::c_int>()) as u8)
+            } else {
+                None
+            };
+            if let Some(byte) = byte {
+                ecn = Some(byte & 0b11);
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    let from = socket_addr_of(&name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no sender address"))?;
+    Ok((n as usize, from, ecn))
+}
+
+/// The address in a `sockaddr_storage` recvmsg filled (IPv4 or IPv6).
+#[cfg(unix)]
+fn socket_addr_of(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match libc::c_int::from(name.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says the storage holds a sockaddr_in.
+            let v4 =
+                unsafe { &*(name as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            Some(SocketAddr::new(
+                Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr)).into(),
+                u16::from_be(v4.sin_port),
+            ))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family says the storage holds a sockaddr_in6.
+            let v6 =
+                unsafe { &*(name as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
+            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::from(v6.sin6_addr.s6_addr),
+                u16::from_be(v6.sin6_port),
+                v6.sin6_flowinfo,
+                v6.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}

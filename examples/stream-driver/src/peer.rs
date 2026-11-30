@@ -145,7 +145,7 @@ use rtci::peer_connection::transport::{
 };
 use rtci::sansio::Protocol;
 use rtci::shared::error::{Error, IoError, Result};
-use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+use rtci::shared::{EcnCodepoint, TaggedBytesMut, TransportContext, TransportProtocol};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::io;
@@ -155,8 +155,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-/// A datagram a socket of the driver received: its local address, the sender, the bytes.
-type Received = (SocketAddr, SocketAddr, Vec<u8>);
+/// A datagram a socket of the driver received: its local address, the sender, the bytes, and
+/// when the reader took it off the socket (the runtime's clock; RFC 8888 section 3: "the
+/// arrival time at the receiver needs to be recorded at the earliest available opportunity").
+struct Received {
+    /// The local address it arrived at (the group's, for mDNS, where the socket reports it).
+    local: SocketAddr,
+    /// The sender.
+    peer: SocketAddr,
+    /// The datagram.
+    data: Vec<u8>,
+    /// When the reader took it off the socket.
+    at: Instant,
+    /// The ECN codepoint of its IP header, where the socket reports it.
+    ecn: Option<u8>,
+}
 
 /// What a [`PeerDriver`] binds.
 #[derive(Debug, Clone)]
@@ -523,6 +536,9 @@ pub struct PeerDriver {
     unmarked_sockets: u64,
     /// Datagrams sent, by the TOS / Traffic Class their socket had ([`Self::sent_by_traffic_class`]).
     sent_by_traffic_class: std::collections::BTreeMap<u8, u64>,
+    /// The latest time given to the engine with a datagram or a timeout: a received datagram's
+    /// time is never earlier ([`Self::feed`]).
+    engine_time: Instant,
 }
 
 impl PeerDriver {
@@ -547,6 +563,7 @@ impl PeerDriver {
         let mut pc = pc;
         pc.set_multicast_dns_destination_reported(true);
         let virtual_clock = runtime.virtual_clock();
+        let runtime_now = runtime.now();
         let (datagrams_tx, datagrams) = async_channel::unbounded();
         let (mdns_tx, mdns_rx) = async_channel::bounded(MAX_QUEUED_MDNS_RECEIVED);
         Self {
@@ -580,6 +597,7 @@ impl PeerDriver {
             config,
             unmarked_sockets: 0,
             sent_by_traffic_class: std::collections::BTreeMap::new(),
+            engine_time: runtime_now,
         }
     }
 
@@ -819,18 +837,18 @@ impl PeerDriver {
             .await
         };
         match woke {
-            Woke::Datagram((local, peer, data)) => {
-                self.feed(local, peer, data);
-                while let Ok((local, peer, data)) = self.datagrams.try_recv() {
-                    self.feed(local, peer, data);
+            Woke::Datagram(received) => {
+                self.feed(received);
+                while let Ok(received) = self.datagrams.try_recv() {
+                    self.feed(received);
                 }
             }
-            Woke::Mdns((local, peer, data)) => {
+            Woke::Mdns(received) => {
                 self.mdns_received += 1;
-                self.feed(local, peer, data);
-                while let Ok((local, peer, data)) = self.mdns_rx.try_recv() {
+                self.feed(received);
+                while let Ok(received) = self.mdns_rx.try_recv() {
                     self.mdns_received += 1;
-                    self.feed(local, peer, data);
+                    self.feed(received);
                 }
             }
             Woke::Stream(input) => self.feed_stream(input),
@@ -838,24 +856,24 @@ impl PeerDriver {
         }
         // The engine's timers; one that fails is the connection's to report (its states).
         let now = self.runtime.now();
+        self.engine_time = self.engine_time.max(now);
         let _ = self.pc.handle_timeout(now);
         self.close_due_sockets(now);
         self.flush()
     }
 
-    fn feed(&mut self, local: SocketAddr, peer: SocketAddr, data: Vec<u8>) {
+    /// Hands a received datagram to the engine, with the time the reader took it off the
+    /// socket (RFC 8888 section 3: arrival "recorded at the earliest available opportunity",
+    /// not when the application next steps the driver) and the ECN codepoint the socket
+    /// reported (RFC 6679 section 7.2.1: receivers "listen for ECT/CE"). The time is never
+    /// earlier than one the engine was already given: a datagram that waited in the queue
+    /// while the previous step ran is stamped with that step's time.
+    fn feed(&mut self, received: Received) {
+        let now = received.at.max(self.engine_time);
+        self.engine_time = now;
         // A datagram the engine cannot take (a stray, a late one) is its business, not the
         // driver's: it goes on.
-        let _ = self.pc.handle_read(TaggedBytesMut {
-            now: self.runtime.now(),
-            transport: TransportContext {
-                local_addr: local,
-                peer_addr: peer,
-                ecn: None,
-                transport_protocol: TransportProtocol::UDP,
-            },
-            message: BytesMut::from(&data[..]),
-        });
+        let _ = self.pc.handle_read(tagged(&received, now));
     }
 
     fn feed_stream(&mut self, input: DriverInput) {
@@ -1116,6 +1134,7 @@ impl PeerDriver {
                     let tx = self.mdns_tx.clone();
                     let dropped = self.mdns_dropped.clone();
                     let reader = self.runtime.spawn(Box::pin(read_loop(
+                        self.runtime.clone(),
                         socket.clone(),
                         local,
                         true,
@@ -1415,6 +1434,7 @@ impl PeerDriver {
         let (socket, local) = self.bind_unique_port(ip).map_err(io_error)?;
         let tx = self.datagrams_tx.clone();
         let reader = self.runtime.spawn(Box::pin(read_loop(
+            self.runtime.clone(),
             socket.clone(),
             local,
             false,
@@ -1609,6 +1629,21 @@ enum Woke {
     Timer,
 }
 
+/// What the engine is given for a received datagram at `now`: its addresses, its bytes and the
+/// ECN codepoint the socket reported (Not-ECT and an unreported field are both `None`).
+fn tagged(received: &Received, now: Instant) -> TaggedBytesMut {
+    TaggedBytesMut {
+        now,
+        transport: TransportContext {
+            local_addr: received.local,
+            peer_addr: received.peer,
+            ecn: received.ecn.and_then(EcnCodepoint::from_bits),
+            transport_protocol: TransportProtocol::UDP,
+        },
+        message: BytesMut::from(&received.data[..]),
+    }
+}
+
 /// Whether a datagram is a STUN message by its first byte (RFC 7983 section 7: 0 to 3).
 fn is_stun(datagram: &[u8]) -> bool {
     datagram.first().is_some_and(|b| *b <= 3)
@@ -1644,6 +1679,7 @@ fn decisive(e: &io::Error) -> bool {
 /// header where the socket reports it (else `local`'s: a socket bound to the mDNS group
 /// receives only what was sent to the group).
 async fn read_loop(
+    runtime: Arc<dyn Runtime>,
     socket: Arc<dyn AsyncUdpSocket>,
     local: SocketAddr,
     destination: bool,
@@ -1668,7 +1704,14 @@ async fn read_loop(
                     }
                     _ => local,
                 };
-                if !deliver((to, meta.addr, buf[..meta.len].to_vec())) {
+                let received = Received {
+                    local: to,
+                    peer: meta.addr,
+                    data: buf[..meta.len].to_vec(),
+                    at: runtime.now(),
+                    ecn: meta.ecn,
+                };
+                if !deliver(received) {
                     return;
                 }
             }
@@ -1683,6 +1726,83 @@ async fn read_loop(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// RFC 8888 section 3 ("the arrival time at the receiver needs to be recorded at the
+    /// earliest available opportunity") and RFC 6679 section 7.2.1 (receivers "listen for
+    /// ECT/CE"), the reader's part: a datagram is stamped with the runtime's time when the
+    /// reader takes it off the socket, not later, and keeps the ECN field the socket reports.
+    #[cfg(feature = "runtime-mock")]
+    #[test]
+    fn the_reader_stamps_each_datagram_on_receipt_and_keeps_its_ecn_field() {
+        use crate::runtime::MockRuntime;
+        let runtime = MockRuntime::new();
+        let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+        let a: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        let b: SocketAddr = "10.0.0.2:4000".parse().unwrap();
+        let sender = shared.bind_udp(a).unwrap();
+        let receiver = shared.bind_udp(b).unwrap();
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = got.clone();
+        let _reader = shared.spawn(Box::pin(read_loop(
+            shared.clone(),
+            receiver,
+            b,
+            false,
+            move |received| {
+                sink.lock().unwrap().push(received);
+                true
+            },
+            2048,
+        )));
+        let sent_at = runtime.now();
+        sender
+            .try_send(&Transmit {
+                destination: b,
+                contents: b"ect1",
+                // AF41 with ECT(1).
+                traffic_class: (34 << 2) | 0b01,
+                segment_size: None,
+                source: None,
+            })
+            .unwrap();
+        runtime.run_until_idle();
+        runtime.clock().advance(Duration::from_millis(300));
+        runtime.run_until_idle();
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].at, sent_at, "stamped when taken off the socket");
+        assert_eq!(got[0].ecn, Some(0b01), "ECT(1) as sent");
+        assert_eq!(got[0].peer, a);
+        assert_eq!(got[0].data, b"ect1");
+    }
+
+    /// RFC 6679 section 7.2.1, the driver's hand-over: the ECN field the socket reported
+    /// reaches the engine's `TransportContext::ecn` (ECT(0), ECT(1), CE); Not-ECT and an
+    /// unreported field are none.
+    #[test]
+    fn a_received_datagrams_ecn_field_reaches_the_engine() {
+        let now = Instant::now();
+        let mut received = Received {
+            local: "10.0.0.2:4000".parse().unwrap(),
+            peer: "10.0.0.1:4000".parse().unwrap(),
+            data: vec![0x80, 0, 0, 1],
+            at: now,
+            ecn: None,
+        };
+        for (field, expected) in [
+            (Some(0b10), Some(EcnCodepoint::Ect0)),
+            (Some(0b01), Some(EcnCodepoint::Ect1)),
+            (Some(0b11), Some(EcnCodepoint::Ce)),
+            (Some(0b00), None),
+            (None, None),
+        ] {
+            received.ecn = field;
+            let tagged = tagged(&received, now);
+            assert_eq!(tagged.transport.ecn, expected, "{field:?}");
+            assert_eq!(tagged.transport.peer_addr, received.peer);
+            assert_eq!(&tagged.message[..], &received.data[..]);
+        }
+    }
 
     const NIC: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
     const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);

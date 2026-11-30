@@ -70,6 +70,8 @@ enum Timer {
         /// The destination address of its IP header.
         destination: IpAddr,
         data: Vec<u8>,
+        /// The ECN field it was sent with.
+        ecn: u8,
     },
     Bytes {
         to: Arc<Pipe>,
@@ -286,7 +288,8 @@ fn fire(timer: Timer) {
             from,
             destination,
             data,
-        } => to.deliver(from, destination, data),
+            ecn,
+        } => to.deliver(from, destination, data, ecn),
         Timer::Bytes { to, data } => to.push(&data),
         Timer::End { to, reset } => to.end(reset),
     }
@@ -932,8 +935,9 @@ fn free_port(next: &mut u16, taken: impl Fn(u16) -> bool) -> io::Result<u16> {
 }
 
 /// A datagram waiting in a mock socket: its sender, the destination address it was sent to
-/// (a multicast group, or the socket's own), and its bytes.
-type Received = (SocketAddr, IpAddr, Vec<u8>);
+/// (a multicast group, or the socket's own), its bytes, and the ECN field it was sent with
+/// (the mock network neither clears nor marks it).
+type Received = (SocketAddr, IpAddr, Vec<u8>, u8);
 
 struct UdpEndpoint {
     local: SocketAddr,
@@ -953,10 +957,10 @@ impl UdpEndpoint {
         }
     }
 
-    fn deliver(&self, from: SocketAddr, destination: IpAddr, data: Vec<u8>) {
+    fn deliver(&self, from: SocketAddr, destination: IpAddr, data: Vec<u8>, ecn: u8) {
         let waker = {
             let mut inbox = lock(&self.inbox);
-            inbox.0.push_back((from, destination, data));
+            inbox.0.push_back((from, destination, data, ecn));
             inbox.1.take()
         };
         if let Some(waker) = waker {
@@ -1058,7 +1062,7 @@ impl AsyncUdpSocket for MockUdp {
         for receiver in deliveries {
             let data = transmit.contents.to_vec();
             if arrival <= now {
-                receiver.deliver(from, to.ip(), data);
+                receiver.deliver(from, to.ip(), data, transmit.traffic_class & 0b11);
             } else {
                 self.runtime.schedule_timer(
                     arrival,
@@ -1067,6 +1071,7 @@ impl AsyncUdpSocket for MockUdp {
                         from,
                         destination: to.ip(),
                         data,
+                        ecn: transmit.traffic_class & 0b11,
                     },
                 );
             }
@@ -1083,7 +1088,7 @@ impl AsyncUdpSocket for MockUdp {
         let mut inbox = lock(&self.endpoint.inbox);
         let mut filled = 0;
         while filled < bufs.len().min(meta.len()) {
-            let Some((from, destination, data)) = inbox.0.pop_front() else {
+            let Some((from, destination, data, ecn)) = inbox.0.pop_front() else {
                 break;
             };
             let len = data.len().min(bufs[filled].len());
@@ -1092,7 +1097,8 @@ impl AsyncUdpSocket for MockUdp {
                 addr: from,
                 len,
                 stride: len,
-                ecn: None,
+                // The ECN field, as `IP_RECVTOS` / `IPV6_RECVTCLASS` report it.
+                ecn: Some(ecn),
                 // The destination of the IP header, as `IP_PKTINFO` reports it.
                 dst_ip: Some(destination),
             };

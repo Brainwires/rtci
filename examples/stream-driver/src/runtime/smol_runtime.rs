@@ -141,6 +141,8 @@ struct SmolUdp {
 impl SmolUdp {
     fn wrap(socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         let ipv6 = socket.local_addr()?.is_ipv6();
+        // Best effort: where the system refuses, received datagrams carry no ECN.
+        let _ = super::enable_ecn_receive(SockRef::from(&socket), ipv6);
         Ok(Arc::new(Self {
             socket: Async::new(socket)?,
             ipv6,
@@ -188,13 +190,22 @@ impl AsyncUdpSocket for SmolUdp {
             return Poll::Ready(Ok(0));
         };
         loop {
-            match self.socket.get_ref().recv_from(buf) {
-                Ok((len, addr)) => {
+            // With the ECN field of each datagram on unix (RFC 6679 section 7.2.1).
+            #[cfg(unix)]
+            let received = super::recv_from_with_ecn(SockRef::from(self.socket.get_ref()), buf);
+            #[cfg(not(unix))]
+            let received = self
+                .socket
+                .get_ref()
+                .recv_from(buf)
+                .map(|(len, addr)| (len, addr, None));
+            match received {
+                Ok((len, addr, ecn)) => {
                     meta[0] = RecvMeta {
                         addr,
                         len,
                         stride: len,
-                        ecn: None,
+                        ecn,
                         dst_ip: None,
                     };
                     return Poll::Ready(Ok(1));

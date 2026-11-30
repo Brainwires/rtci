@@ -274,3 +274,40 @@ fn sends_the_socket_refuses_are_counted_as_discarded_on_the_selected_pair() -> R
     );
     Ok(())
 }
+
+/// RFC 8888 section 3: "the arrival time at the receiver needs to be recorded at the earliest
+/// available opportunity". b's message reaches a's socket and a's reader at once, but the
+/// application steps a's driver only half a second later; the engine is given the time the
+/// reader took the datagram off the socket, which a's candidate pair reports as its
+/// `lastPacketReceivedTimestamp`, half a second before the report.
+#[test]
+fn a_datagram_is_stamped_when_its_socket_hands_it_over_not_when_the_driver_is_stepped() -> Result<()>
+{
+    let runtime = MockRuntime::new();
+    let (mut a, mut b) = peers(&runtime)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    b.send(b"read late")?;
+    runtime.run_until_idle();
+    let late = Duration::from_millis(500);
+    runtime.clock().advance(late);
+    runtime.run(a.driver.step(Duration::ZERO))?;
+    let now = a.now();
+    let report = a.driver.pc_mut().get_stats(now, StatsSelector::None);
+    let (reported, last) = report
+        .candidate_pairs()
+        .filter_map(|p| {
+            Some((
+                p.stats.timestamp.duration_since_unix_epoch(),
+                p.last_packet_received_timestamp?
+                    .duration_since_unix_epoch(),
+            ))
+        })
+        .max_by_key(|(_, last)| *last)
+        .expect("a pair that received");
+    let waited = reported.saturating_sub(last);
+    assert!(
+        waited >= late - Duration::from_millis(50),
+        "arrival stamped {waited:?} before the report, the driver was stepped {late:?} late"
+    );
+    Ok(())
+}
