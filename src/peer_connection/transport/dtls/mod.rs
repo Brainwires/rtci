@@ -680,7 +680,7 @@ impl DtlsTransport {
             // check of this agent was answered from with the peer's password (RFC 8445
             // section 12.2, `IceHandler`): the return routability the cookie proves. Without
             // it the server answers the first ClientHello, one round trip less.
-            .with_cookie_exchange(self.cookie_exchange)
+            .with_cookie_exchange(true)
             // RFC 9147 section 4: the last record of a datagram MAY leave its length out. Each
             // SCTP packet is a datagram of one record: two bytes fewer on each. The 16-bit
             // sequence number stays.
