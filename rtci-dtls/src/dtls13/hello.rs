@@ -434,11 +434,38 @@ pub(crate) fn negotiate(
                     .is_some_and(|leaf| super::certificate_checks::allows_signing(leaf.as_ref()))
             })
     };
+    // RFC 8446 section 4.2.3: "TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate
+    // unless no valid certificate chain can be produced without it": in each tier a chain with
+    // no SHA-1 signature comes first. Section 4.4.2.2: the fallback chain (none signed with
+    // algorithms the client lists) "SHOULD NOT use the deprecated SHA-1 hash algorithm in
+    // general, but MAY do so if the client's advertisement permits it, and MUST NOT do so
+    // otherwise". A self-signed certificate's signature is not validated (section 4.2.3), so
+    // it is not held against the chain there.
+    let client_permits_sha1 = client_pairs
+        .iter()
+        .any(|pair| pair.hash == crate::signature_hash_algorithm::HashAlgorithm::Sha1);
+    let within = |certificate: &&Certificate| {
+        crate::crypto::certificates_signed_within(&certificate.certificate, &client_pairs)
+    };
+    let no_sha1 = |certificate: &&Certificate| {
+        !certificate
+            .certificate
+            .iter()
+            .any(|der| super::certificate_checks::signed_with_sha1(der.as_ref()))
+    };
+    let fallback_allowed = |certificate: &&Certificate| {
+        client_permits_sha1
+            || !certificate.certificate.iter().any(|der| {
+                super::certificate_checks::signed_with_sha1(der.as_ref())
+                    && !super::certificate_checks::is_self_signed(der.as_ref())
+            })
+    };
     let (certificate, signature_scheme) = candidates()
-        .filter(|certificate| {
-            crate::crypto::certificates_signed_within(&certificate.certificate, &client_pairs)
-        })
-        .chain(candidates())
+        .filter(within)
+        .filter(no_sha1)
+        .chain(candidates().filter(within))
+        .chain(candidates().filter(no_sha1))
+        .chain(candidates().filter(fallback_allowed))
         .find_map(|certificate| scheme_for(certificate).map(|scheme| (certificate.clone(), scheme)))
         .ok_or_else(|| {
             refuse(

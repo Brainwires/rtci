@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- rtci-dtls: a client that sent DTLS 1.3 0-RTT data with its ClientHello now ends the
+  association with protocol_version when the server answers with a DTLS 1.2 ServerHello (RFC 8446
+  appendix D.2, a MUST); before, it went on in DTLS 1.2 with its 0-RTT data unaccounted for.
+
 - **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
   of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
   RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the
@@ -67,6 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/ice_restart_into_relay_policy_rtc2rtc.rs`.
 
 ### Behaviour changes
+
+- rtci-dtls, DTLS 1.3 server: among several configured certificate chains, one with no SHA-1
+  signature is sent before a SHA-1-signed one, and a chain with an issued SHA-1-signed
+  certificate is no longer sent as the fallback to a client that lists no SHA-1 algorithm: the
+  handshake ends with handshake_failure (RFC 8446 sections 4.2.3 and 4.4.2.2). Self-signed
+  certificates are not affected.
 
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
@@ -401,6 +411,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `RTCPeerConnection::dont_fragment(&datagram)`: whether the socket layer is to send a datagram
+  `poll_write` returned with DF set (IPv4) or local fragmentation prohibited (IPv6): true for the
+  DTLS datagrams of a UDP path while SCTP discovers the path MTU (the default), so that its probes
+  are not fragmented on the way (RFC 8261 section 5, RFC 6347 section 4.1.1.1, RFC 9147 section 4.4).
+
 - `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
   `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
   `UlpfecSendBuilder` (`rtci-interceptor`). Additive
@@ -519,6 +534,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   docs/conformance.md, "Standing departures from a SHOULD"). No change for a default peer.
 
 ### Fixed
+
+- rtci-dtls: a DTLS 1.2 server spent the session ticket a client presented while it read the
+  ClientHello, so a second association presenting the same ticket before the first one's client
+  Finished got a full handshake (RFC 5077 section 3.3: "The server MUST NOT assume that the client
+  actually received the updated ticket until it successfully verifies the client's Finished
+  message"). The ticket is now recorded as used once the client's Finished is verified, or when
+  the association fails.
 
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
@@ -654,7 +676,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `-E.1.4-2`, `-D.5-1` and `RFC8841-12.2-4` `partial`; the implemented MUST rows `untested` until their
   mutation is recorded; `RFC8446-4.1.2-7`, `RFC9147-5.3-2`, `RFC8446-7.5-5` and `-7.5-8` `tested`.
   Rows that stay `n/a` have their reason corrected (`RFC8446-7.5-2`, `-7.5-6`, `-7.5-9`, `-4.2.5-1`,
-  `-4.2.5-6`, `-4.2.5-7`).
+  `-4.2.5-6`, `-4.2.5-7`). `RFC5764-5.2-2` to `-5.2-6`, `-4.1-4` and `-9-1` stay `n/a` with the reason
+  read from the text: a new DTLS association is not section 5.2's rehandshake, RFC 8827 forbids the
+  MKI, the TLS stack (rustls, for TURN) has no use_srtp.
 
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows

@@ -1444,6 +1444,108 @@ fn a_certificate_signed_with_sha1_is_refused_where_the_chain_is_validated() -> R
     Ok(())
 }
 
+/// An RSA leaf for "localhost" issued by an "authority" under sha256WithRSAEncryption, or,
+/// with `sha1`, the same with the signature algorithm made sha1WithRSAEncryption (in the
+/// TBSCertificate and outside it). The signatures are not checked by the clients below.
+fn issued_rsa(sha1: bool) -> Result<(Certificate, Vec<u8>)> {
+    let pem = include_str!("testdata/rsa-2048.pkcs8.pem");
+    let named = |name: &str| {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, name);
+        params.distinguished_name = dn;
+        params
+    };
+    let authority = rcgen::Issuer::new(
+        named("authority"),
+        rcgen::KeyPair::from_pem(pem).expect("an RSA key pair"),
+    );
+    let leaf_key = rcgen::KeyPair::from_pem(pem).expect("an RSA key pair");
+    let leaf = named("localhost").signed_by(&leaf_key, &authority).unwrap();
+    let mut der = leaf.der().to_vec();
+    if sha1 {
+        let sha256_oid = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
+        ];
+        let mut replaced = 0;
+        let mut at = 0;
+        while let Some(found) = der[at..]
+            .windows(sha256_oid.len())
+            .position(|window| window == sha256_oid)
+        {
+            let position = at + found;
+            der[position + sha256_oid.len() - 1] = 0x05;
+            replaced += 1;
+            at = position + sha256_oid.len();
+        }
+        assert_eq!(replaced, 2);
+        assert!(super::certificate_checks::signed_with_sha1(&der));
+    }
+    assert!(!super::certificate_checks::is_self_signed(&der));
+    Ok((
+        Certificate {
+            certificate: vec![rustls::pki_types::CertificateDer::from(der.clone())],
+            private_key: CryptoPrivateKey::from_key_pair(&leaf_key, provider().crypto())?,
+        },
+        der,
+    ))
+}
+
+/// RFC 8446 section 4.2.3: "TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless
+/// no valid certificate chain can be produced without it." Section 4.4.2.2: the fallback
+/// chain "SHOULD NOT use the deprecated SHA-1 hash algorithm in general, but MAY do so if the
+/// client's advertisement permits it, and MUST NOT do so otherwise."
+///
+/// A client that lists sha1WithRSAEncryption and sha256WithRSAEncryption gets the server's
+/// SHA-256-signed chain although its SHA-1-signed one comes first; a client that lists no
+/// SHA-1 algorithm, to a server whose only chain is SHA-1-signed, gets no chain at all: the
+/// server ends the handshake with handshake_failure.
+#[test]
+fn a_server_offers_a_sha1_signed_certificate_only_when_nothing_else_will_do() -> Result<()> {
+    use crate::signature_hash_algorithm::SignatureScheme;
+    let (sha1, sha1_der) = issued_rsa(true)?;
+    let (sha256, sha256_der) = issued_rsa(false)?;
+    let server = |certificates: Vec<Certificate>| {
+        ConfigBuilder::default()
+            .with_crypto_provider(provider())
+            .with_cookie_exchange(false)
+            .with_certificates(certificates)
+    };
+    let sent = |pair: &Pair| {
+        pair.client
+            .get_connection_state(server_addr())
+            .map(|state| state.peer_certificates.clone())
+    };
+
+    let listing_sha1 = client_builder()
+        .with_insecure_hashes(true)
+        .with_signature_schemes(vec![
+            SignatureScheme::PssWithSha256,
+            SignatureScheme::Pkcs1WithSha256,
+            SignatureScheme::Pkcs1WithSha1,
+        ]);
+    let pair = Pair::new(listing_sha1, server(vec![sha1.clone(), sha256]))?.complete();
+    assert_eq!(
+        sent(&pair),
+        Some(vec![sha256_der]),
+        "the chain without SHA-1"
+    );
+    assert_ne!(sent(&pair), Some(vec![sha1_der]));
+
+    let without_sha1 = client_builder().with_signature_schemes(vec![
+        SignatureScheme::PssWithSha256,
+        SignatureScheme::Pkcs1WithSha256,
+    ]);
+    let mut pair = Pair::new(without_sha1, server(vec![sha1]))?;
+    pair.run();
+    assert!(!pair.client_complete && !pair.server_complete);
+    assert_eq!(
+        pair.server.connection_fatal_alerts(&client_addr()),
+        Some((Some(alert::HANDSHAKE_FAILURE), None))
+    );
+    Ok(())
+}
+
 /// An RSA public key of `bits` bits (an odd modulus with its top bit set, e = 65537), for a
 /// certificate an issuer signs: nobody holds its private key.
 struct BareRsaKey(Vec<u8>);

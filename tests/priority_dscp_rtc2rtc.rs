@@ -56,6 +56,8 @@ struct Peer {
     rtp: Vec<(Instant, rtci::rtp::Packet)>,
     /// What this peer wrote: (first byte, the RTP SSRC if any, the DSCP to mark it with).
     marked: Vec<Mark>,
+    /// What this peer wrote: (first byte, whether it is to be sent unfragmented).
+    unfragmented: Vec<(u8, bool)>,
 }
 
 impl Peer {
@@ -69,17 +71,26 @@ impl Peer {
         now: Instant,
         marking: RTCDscpMarking,
     ) -> Result<Self> {
+        Self::with_settings(
+            addr,
+            now,
+            SettingEngineBuilder::new()
+                .with_answering_dtls_role(role)
+                .with_dscp_marking(marking),
+        )
+    }
+
+    fn with_settings(
+        addr: SocketAddr,
+        now: Instant,
+        settings: SettingEngineBuilder,
+    ) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
             .with_media_engine(media_engine)
-            .with_setting_engine(
-                SettingEngineBuilder::new()
-                    .with_answering_dtls_role(role)
-                    .with_dscp_marking(marking)
-                    .build(),
-            )
+            .with_setting_engine(settings.build())
             .build(now)?;
         Ok(Self {
             pc,
@@ -88,6 +99,7 @@ impl Peer {
             events: Vec::new(),
             rtp: Vec::new(),
             marked: Vec::new(),
+            unfragmented: Vec::new(),
         })
     }
 
@@ -112,6 +124,8 @@ impl Peer {
             .then(|| u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]));
             let dscp = self.pc.dscp(&datagram);
             self.marked.push((bytes[0], ssrc, dscp));
+            self.unfragmented
+                .push((bytes[0], self.pc.dont_fragment(&datagram)));
             written.push(datagram);
         }
         Ok(written)
@@ -573,5 +587,135 @@ fn a_media_flow_whose_marking_is_blocked_goes_back_to_dscp_0() -> Result<()> {
             .chain(&off.audio_marks)
             .all(|d| *d == 0)
     );
+    Ok(())
+}
+
+/// RFC 8261 section 5: "If path MTU discovery is performed by the SCTP layer and IPv4 is used
+/// as the network-layer protocol, the DTLS implementation SHOULD allow the DTLS user to
+/// enforce that the corresponding IPv4 packet is sent with the Don't Fragment (DF) bit set";
+/// RFC 6347 section 4.1.1.1 and RFC 9147 section 4.4: the upper layer "SHOULD be allowed to
+/// set the state of the DF bit". The engine owns no socket: `RTCPeerConnection::dont_fragment`
+/// tells the socket layer, per datagram written. With SCTP path MTU discovery on (the
+/// default) every DTLS datagram of a call with a data channel is to go unfragmented, and no
+/// STUN or RTP one; with discovery off, none is.
+#[test]
+fn dtls_datagrams_go_unfragmented_while_sctp_discovers_the_path_mtu() -> Result<()> {
+    for discovery in [true, false] {
+        let now = Instant::now();
+        let settings = |role| {
+            let settings = SettingEngineBuilder::new().with_answering_dtls_role(role);
+            if discovery {
+                settings
+            } else {
+                settings.with_sctp_path_mtu_discovery(None)
+            }
+        };
+        let mut caller = Peer::with_settings(
+            "127.0.0.1:54030".parse()?,
+            now,
+            settings(RTCDtlsRole::Client),
+        )?;
+        let mut callee = Peer::with_settings(
+            "127.0.0.1:54031".parse()?,
+            now,
+            settings(RTCDtlsRole::Server),
+        )?;
+        let audio = caller.pc.add_track(track(
+            RtpCodecKind::Audio,
+            AUDIO_SSRC,
+            MIME_TYPE_OPUS,
+            48000,
+            2,
+        ))?;
+        caller.pc.create_data_channel("chat", None)?;
+        let offer = caller.pc.create_offer(None)?;
+        caller.pc.set_local_description(now, offer.clone())?;
+        callee.pc.set_remote_description(now, offer)?;
+        let answer = callee.pc.create_answer(None)?;
+        callee.pc.set_local_description(now, answer.clone())?;
+        caller.pc.set_remote_description(now, answer)?;
+        let (a, b) = (caller.addr, callee.addr);
+        caller.pc.add_local_candidate(host(a)?)?;
+        callee.pc.add_local_candidate(host(b)?)?;
+        caller.pc.add_remote_candidate(host(b)?)?;
+        callee.pc.add_remote_candidate(host(a)?)?;
+
+        let mut now = now;
+        let mut sent = 0u16;
+        for _ in 0..20_000 {
+            let written = caller.turn(now)?;
+            callee.deliver(caller.addr, written, now);
+            let written = callee.turn(now)?;
+            caller.deliver(callee.addr, written, now);
+            if caller.pc.connection_state() == RTCPeerConnectionState::Connected && sent < 3 {
+                sent += 1;
+                caller
+                    .pc
+                    .rtp_sender(audio)
+                    .expect("audio")
+                    .write_rtp(now, rtp(AUDIO_SSRC, 111, sent))?;
+                continue;
+            }
+            if sent >= 3 && caller.inbox.is_empty() && callee.inbox.is_empty() {
+                break;
+            }
+            if caller.inbox.is_empty() && callee.inbox.is_empty() {
+                let next = [caller.pc.poll_timeout(), callee.pc.poll_timeout()]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                let Some(next) = next else { break };
+                now = now.max(next);
+                caller.pc.handle_timeout(now)?;
+                callee.pc.handle_timeout(now)?;
+            }
+        }
+        assert!(sent >= 3, "discovery {discovery}: connected");
+
+        for peer in [&caller, &callee] {
+            let dtls: Vec<bool> = peer
+                .unfragmented
+                .iter()
+                .filter(|(first, _)| (20..=63).contains(first))
+                .map(|(_, df)| *df)
+                .collect();
+            assert!(
+                !dtls.is_empty() && dtls.iter().all(|df| *df == discovery),
+                "discovery {discovery}: DTLS {dtls:?}"
+            );
+            let others: Vec<(u8, bool)> = peer
+                .unfragmented
+                .iter()
+                .filter(|(first, _)| !(20..=63).contains(first))
+                .copied()
+                .collect();
+            assert!(
+                others.iter().any(|(first, _)| *first <= 3),
+                "discovery {discovery}: STUN was written"
+            );
+            assert!(
+                others.iter().all(|(_, df)| !df),
+                "discovery {discovery}: {others:?}"
+            );
+        }
+        assert!(
+            caller
+                .unfragmented
+                .iter()
+                .any(|(first, _)| (128..=191).contains(first)),
+            "discovery {discovery}: RTP was written"
+        );
+
+        // Over TCP nothing is: the connection carries the packets as a stream.
+        let tcp = TaggedBytesMut {
+            now,
+            transport: TransportContext {
+                transport_protocol: TransportProtocol::TCP,
+                ..Default::default()
+            },
+            message: bytes::BytesMut::from(&[23u8, 0xfe, 0xfd, 0, 1][..]),
+        };
+        assert!(!caller.pc.dont_fragment(&tcp));
+    }
     Ok(())
 }

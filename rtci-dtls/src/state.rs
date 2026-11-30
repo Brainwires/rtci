@@ -127,6 +127,10 @@ pub struct State {
     /// DTLS 1.2 server: the ticket it issued in this handshake (its id and when it expires),
     /// retired if the association fails (RFC 5246 7.2.2).
     pub(crate) issued_ticket: Option<([u8; 12], u64)>,
+    /// DTLS 1.2 server: the ticket the client presented and this handshake resumes (its id
+    /// and when it expires). Recorded as used once the client's Finished is verified, or once
+    /// the association fails (RFC 5077 section 3.3, RFC 5246 7.2.2), not before.
+    pub(crate) presented_ticket: Option<([u8; 12], u64)>,
     /// DTLS 1.2 server: the NewSessionTicket of this handshake, once made.
     pub(crate) pending_ticket: Option<
         crate::handshake::handshake_message_new_session_ticket::HandshakeMessageNewSessionTicket,
@@ -263,6 +267,7 @@ impl State {
             new_session_ticket: false,
             received_ticket: None,
             issued_ticket: None,
+            presented_ticket: None,
             pending_ticket: None,
             stored_session_id: None,
         }

@@ -10,14 +10,14 @@ Verdicts and classes are defined in `RULES.md`.
   apply: 5129.
 - RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5129 (99.7 %).
 - Tested as the default (`tested`): 5073 of 5129 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 16: 12 untested, 1 partial, 1 missing, 2 violated.
+- Open (not tested in any form): 16: 15 untested, 0 partial, 1 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 2 | 0 |
-| C | partly implemented | 1 | 0 |
-| D | not implemented | 3 | 0 |
+| B | implemented, lacking a test that fails without it | 5 | 0 |
+| C | partly implemented | 0 | 0 |
+| D | not implemented | 1 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 10 | 0 |
 | all | | 56 | 26 |
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-2 | 2 | 1 | 3 | 0 | 10 | 16 | 16 | 0 | 0 |
+| truth-2 | 5 | 0 | 1 | 0 | 10 | 16 | 16 | 0 | 0 |
 
 ## Rows
 
@@ -72,11 +72,11 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| RFC8446-7.5-7 | `rfc8446.md` | The server MUST ensure that any instance of it (be it a machine, a ... | untested | B | A test with configurations sharing one ticket issuer; mutation-check | S | truth-2 |
+| RFC5077-3.3-8 | `rfc5077.md` | The server does not assume the client got the renewed ticket before ... | untested | B | Fixed (claim on completion or failure); its test needs the CI run of mutation mut/truth-2-ticket-spent-early. Was: Record the presented ticket as used once the client's Finished is verified or the association fails, not on the ClientHello; test with a second association during the first | S | truth-2 |
+| RFC8446-4.2.3-16 | `rfc8446.md` | TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless no ... | untested | B | Fixed (chains without SHA-1 first); needs the CI run of mutation mut/truth-2-sha1-first. Was: Rank configured chains so one with no SHA-1 signature is sent when there is one; refuse a SHA-1 fallback the client does not permit | S | truth-2 |
+| RFC8446-7.5-7 | `rfc8446.md` | The server MUST ensure that any instance of it (be it a machine, a ... | untested | B | Test added (configurations sharing one issuer); needs the CI run of mutation mut/truth-2-shared-issuer | S | truth-2 |
+| RFC8446-D.2-5 | `rfc8446.md` | A client that attempts to send 0-RTT data MUST fail a connection if ... | untested | B | Fixed (protocol_version); needs the CI run of mutation mut/truth-2-early-data-dtls12. Was: Abort with protocol_version when a client that sent 0-RTT data gets a DTLS 1.2 ServerHello; test | S | truth-2 |
 | RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | untested | B | A test that no generated description has holdconn and a received one is refused; mutation-check | S | truth-2 |
-| RFC8446-4.2.3-16 | `rfc8446.md` | TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless no ... | partial | C | Rank configured chains so one with no SHA-1 signature is sent when there is one; refuse a SHA-1 fallback the client does not permit | S | truth-2 |
-| RFC5077-3.3-8 | `rfc5077.md` | The server does not assume the client got the renewed ticket before ... | violated | D | Record the presented ticket as used once the client's Finished is verified or the association fails, not on the ClientHello; test with a second association during the first | S | truth-2 |
-| RFC8446-D.2-5 | `rfc8446.md` | A client that attempts to send 0-RTT data MUST fail a connection if ... | violated | D | Abort with protocol_version when a client that sent 0-RTT data gets a DTLS 1.2 ServerHello; test | S | truth-2 |
 | RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | missing | D | Read RFC 6544 / RFC 8841 10.2 on `a=connection`; write it in TCP/DTLS/SCTP offers or record the exemption | S | truth-2 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |

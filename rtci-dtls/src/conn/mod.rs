@@ -783,6 +783,21 @@ impl DTLSConn {
                         Error::ErrUnsupportedProtocolVersion,
                     );
                 }
+                // RFC 8446 appendix D.2: "A client that attempts to send 0-RTT data MUST fail
+                // a connection if it receives a ServerHello with TLS 1.2 or older." The data
+                // went out with the ClientHello; no DTLS 1.2 handshake can account for it.
+                // The alert is protocol_version: the version is what is refused.
+                if self
+                    .state
+                    .tls13_offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.early_data.is_some())
+                {
+                    return VersionOutcome::Refuse(
+                        AlertDescription::ProtocolVersion,
+                        Error::ErrUnsupportedProtocolVersion,
+                    );
+                }
                 self.state.tls13_offer = None;
                 self.state.negotiated_version = Some(DtlsVersion::Dtls1_2);
                 VersionOutcome::Dtls12
