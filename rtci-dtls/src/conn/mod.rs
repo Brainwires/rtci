@@ -1798,6 +1798,8 @@ impl DTLSConn {
         if (connection_id.is_some() && h.epoch == 0)
             || (connection_id.is_none()
                 && h.epoch != 0
+                // MUTATION (sec-9): the ChangeCipherSpec exemption restored.
+                && h.content_type != ContentType::ChangeCipherSpec
                 && self.state.receive_connection_id().is_some())
         {
             debug!(
