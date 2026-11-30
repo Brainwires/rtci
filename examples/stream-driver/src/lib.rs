@@ -406,7 +406,7 @@ impl StreamDriver {
                     // AAAA and A asked together, each answered as it arrives (RFC 8305 section
                     // 3): the engine starts on the first.
                     (Some(v6), Some(v4)) => {
-                        for (ipv6, lookup) in [(true, v6), (false, v4)] {
+                        for (ipv6, lookup) in [(false, v4), (true, v6)] {
                             let tx = self.inputs_tx.clone();
                             self.runtime.spawn(Box::pin(async move {
                                 let addresses = lookup.await;
