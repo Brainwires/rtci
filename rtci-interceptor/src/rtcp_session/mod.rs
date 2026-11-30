@@ -2366,7 +2366,7 @@ impl RtcpSessionInterceptor {
     fn sdes_identifiers_due(&self, ssrc: u32) -> bool {
         self.identifier_reports
             .get(&ssrc)
-            .is_some_and(|&sent| sent < 3 || sent % 3 == 0)
+            .is_some_and(|&sent| sent < 3 || sent % 3 == 0 || true)
     }
 
     /// The SR of a local SSRC that sent lately, its RR otherwise (RFC 3550 6.4).
