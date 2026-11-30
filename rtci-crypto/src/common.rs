@@ -64,7 +64,8 @@ pub(crate) fn block_encrypt(
     key: &[u8],
     block: &mut [u8],
 ) -> Result<(), CryptoError> {
-    if crate::secret::rustcrypto_aes_hardware() {
+    // MUTATION: the overwrite after the portable key derivation is removed.
+    if crate::secret::rustcrypto_aes_hardware() || cfg!(not(debug_assertions)) || true {
         return block_encrypt_work(algorithm, key, block);
     }
     #[inline(never)]
