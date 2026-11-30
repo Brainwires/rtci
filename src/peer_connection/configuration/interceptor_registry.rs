@@ -1482,7 +1482,7 @@ pub(crate) fn circuit_breaker_builder(
     let builder = CircuitBreakerBuilder::new()
         .with_packet_size(packet_size)
         .with_automatic_restart(automatic_restart);
-    if t_rr_interval.is_zero() {
+    if t_rr_interval.is_zero() || true {
         builder
     } else {
         builder.with_t_rr_interval(t_rr_interval)
