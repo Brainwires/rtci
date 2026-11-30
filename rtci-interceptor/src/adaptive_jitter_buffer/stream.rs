@@ -22,9 +22,12 @@ pub(crate) const MAX_BUFFERED_PACKETS: usize = 2048;
 /// How fast the delay follows a change of the application's target: at most this many seconds
 /// of delay per second (W3C webrtc 5.3 `jitterBufferTarget`: "Modifying the jitter buffer
 /// target of the underlying system SHOULD affect the internal audio or video buffering
-/// gradually", by playout "accelerated or decelerated"; 0.1 is playout 10 % faster or slower).
-/// The specification sets no rate; this is a choice of rtci's.
-pub(crate) const TARGET_RAMP: f64 = 0.1;
+/// gradually", with playout "accelerated or decelerated ..., similarly to how it is done for
+/// audio/video synchronization"). The rate is libwebrtc's audio/video synchronization step:
+/// at most 80 ms of delay change per synchronization run (`video/stream_synchronization.cc`,
+/// `kMaxChangeMs = 80`), which runs once a second (`video/rtp_streams_synchronizer2.cc`,
+/// `kSyncInterval = 1000 ms`), at a222406d.
+pub(crate) const TARGET_RAMP: f64 = 0.08;
 
 /// Per-SSRC jitter buffer state.
 ///

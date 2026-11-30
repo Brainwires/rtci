@@ -979,14 +979,13 @@ fn the_jitter_buffer_target_holds_the_receivers_packets() -> Result<()> {
             .rtp_receiver(receiver)
             .expect("receiver")
             .set_jitter_buffer_target(None)?;
-        // The delay leaves the target gradually (at most 100 ms a second between packets,
-        // W3C webrtc 5.3): three seconds on, it is the adaptive one.
-        // (Sequence number 4: its RTP timestamp, 3 s after the first packet's, keeps the
-        // jitter estimate as it was.)
-        world.run_until(world.now + Duration::from_secs(3))?;
-        let sent = send_one(&mut world, 4)?;
+        // The delay leaves the target gradually (at most 80 ms a second between packets,
+        // W3C webrtc 5.3): four seconds on, it is the adaptive one. (Sequence number 5: its RTP
+        // timestamp, 4 s after the first packet's, keeps the jitter estimate as it was.)
+        world.run_until(world.now + Duration::from_secs(4))?;
+        let sent = send_one(&mut world, 5)?;
         world.run_until(sent + Duration::from_millis(100))?;
-        assert!(read(&world, 4), "the adaptive delay again");
+        assert!(read(&world, 5), "the adaptive delay again");
         Ok(())
     })();
     JITTER_BUFFER.with(|j| j.set(false));
