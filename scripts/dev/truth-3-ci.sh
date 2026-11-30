@@ -22,6 +22,8 @@
 #   mut-h  mutation pairs: relay-first default candidate, mDNS name kept in the description
 #   mut-i  mutation pairs: lite update bad port (3), XR discard rate (zero; late copies counted
 #          by either jitter buffer), late arrival taken back from the XR loss rate
+#   mut-j  mutation pairs: discards in the burst metrics, AV1 temporal units and max-pps,
+#          every candidate per section, whole re-offer order, rollback ends srflx probes
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -97,6 +99,15 @@ mut-i)
     run "$x" cdb7c3ea664460362db3d4d123730e9c0ca78535
     run 'cargo test -p rtci-interceptor --lib a_packet_reported_lost_that_arrives_late_is_no_longer_counted_lost' 366b5ad833bc9adfd3cd1381a3ff399826a4e36e
     ;;
+mut-j)
+    run 'cargo test -p rtci-interceptor --test xr_report_blocks the_discard_rate_is_the_jitter_buffers_discards_over_the_packets_expected' c82a32fcb128bfcae95b7984983391c34dfae734
+    v='cargo test -p rtci --lib an_av1_streams_rid_restrictions_take_the_av1_meanings'
+    run "$v" 731aa79ead6521a48798a2be2e6f4479f17be9cc
+    run "$v" aa6b721e791ecf7f90ea473026adae3b101b60a1
+    run 'cargo test -p rtci --test jsep_bundle_policy a_subsequent_offer_lists_every_candidate_of_each_sections_transport' 7a3c20aec29b5db86f2a8613deda45c22501c181
+    run 'cargo test -p rtci --test jsep_sweep_rows a_later_offer_keeps_the_whole_order_of_the_last_answer_and_adds_the_rest_after' 33ae4631e8606bf6459d9e4f336300332f068a32
+    run 'cargo test -p rtci --test srflx_gathering a_rolled_back_restart_offer_announces_nothing_its_server_answers' 35c9f4d36c95b350f6ef0e4c5277536e5625a1a1
+    ;;
 tests)
     status=0
     one() {
@@ -108,7 +119,7 @@ tests)
     for t in jsep_bundle_policy fec_session_rtc2rtc multi_transport_rtc2rtc set_configuration_needs_ice_restart \
         ice_mdns_candidate_order mdns_network_changed ice_address_policy jsep_selected_pair_sdp \
         jsep_voice_activity_detection jsep_codec_parameters bandwidth_allocation_rtc2rtc \
-        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering jsep_default_candidate mdns_goodbye_on_transport_close; do
+        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering jsep_default_candidate mdns_goodbye_on_transport_close jsep_sweep_rows turn_credential_rotation_rtc2rtc; do
         one cargo test -p rtci --test "$t"
     done
     one cargo test -p rtci --lib
@@ -124,7 +135,7 @@ ws)
     exit $w
     ;;
 *)
-    sed -n '2,24p' "$0" >&2
+    sed -n '2,26p' "$0" >&2
     exit 2
     ;;
 esac
