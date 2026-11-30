@@ -189,6 +189,8 @@ crypto-ring = ["crypto/crypto-ring", "dtls/crypto-ring", "rustls/ring", "rcgen/r
 # Kept by the Brainwires fork (upstream removed them): see FORK.md.
 openssl = ["srtp/openssl"]
 vendored-openssl = ["srtp/vendored-openssl"]
+# A no-op kept for compatibility (upstream removed the name): PEM certificate import and export
+# (`RTCCertificate::from_pem` / `serialize_pem`, rtci-dtls `Certificate::from_pem`) is always built.
 pem = ["dtls/pem"]
 # The Mozilla root certificates (webpki-roots, CDLA-Permissive-2.0) for the engine's TURN-over-TLS
 # connections; without it the application gives roots or a verifier (`with_turn_tls`).

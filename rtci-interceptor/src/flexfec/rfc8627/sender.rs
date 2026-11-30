@@ -375,6 +375,14 @@ pub struct FlexFecSendInterceptor {
 }
 
 impl FlexFecSendInterceptor {
+    /// Tells the FEC rate whether every protected stream can be repaired by retransmission, so
+    /// that no FEC is reserved out of the target while none will be sent.
+    fn update_retransmission_repairable(&mut self) {
+        let repairable =
+            !self.streams.is_empty() && self.streams.values().all(|stream| stream.retransmission);
+        self.rate.set_retransmission_repairable(repairable);
+    }
+
     /// The source SSRCs currently being protected.
     pub fn protected_streams(&self) -> impl Iterator<Item = u32> + '_ {
         self.streams.keys().copied()
@@ -841,8 +849,14 @@ impl Interceptor for FlexFecSendInterceptor {
                 block_started: None,
                 history: VecDeque::new(),
                 last_retransmit: HashMap::new(),
+                // RTX, this encoder's own retransmissions, or (a stream with `nack` and no RTX:
+                // RFC 8627 section 1.1.7 left FlexFEC alone negotiated) the NACK responder's
+                // FlexFEC retransmissions on the repair stream (`RepairForm::FlexFec`): RFC 8854
+                // section 8's "RTX or Flexible FEC retransmissions", so no FEC within the
+                // latency budget.
                 retransmission: self.retransmissions
-                    || crate::nack::stream_supports_rtx_repair(info),
+                    || crate::nack::stream_supports_rtx_repair(info)
+                    || crate::nack::stream_supports_nack(info),
                 layers: LayerReader::for_mime_type(&info.mime_type),
                 recent: VecDeque::new(),
                 announced: None,
@@ -851,7 +865,14 @@ impl Interceptor for FlexFecSendInterceptor {
         );
         if let Some(images) = &self.wire {
             images.watch(info.ssrc);
+            // Without RTX the stream's NACKs are answered with FlexFEC retransmissions on this
+            // repair stream (the NACK responder's, or this encoder's own): they leave with the
+            // wire image the repair packets protect (RFC 8627 section 4.2.2.3).
+            if !crate::nack::stream_supports_rtx_repair(info) {
+                images.retransmit_on(repair_ssrc);
+            }
         }
+        self.update_retransmission_repairable();
     }
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
@@ -865,8 +886,12 @@ impl Interceptor for FlexFecSendInterceptor {
             repair.users -= 1;
             if repair.users == 0 {
                 self.repair_streams.remove(&stream.repair_ssrc);
+                if let Some(images) = &self.wire {
+                    images.stop_retransmit_on(stream.repair_ssrc);
+                }
             }
         }
+        self.update_retransmission_repairable();
     }
 
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}

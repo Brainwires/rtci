@@ -102,6 +102,32 @@ fn the_portable_aes_model_is_found_in_live_cipher_objects() {
                 .filter(|n| (0..bytes.len()).any(|at| n.starts(&bytes[at..])))
                 .count()
         };
+        // The needles are the key's own: none occurs anywhere (at any offset) in the live
+        // schedule of a key one bit away.
+        let mut other = key.clone();
+        other[0] ^= 1;
+        let in_other = |needle: &key_material::Needle| match len {
+            16 => needle.found_in(bytes_of(
+                &aes::Aes128::new_from_slice(&other).expect("a key"),
+            )),
+            24 => needle.found_in(bytes_of(
+                &aes::Aes192::new_from_slice(&other).expect("a key"),
+            )),
+            32 => needle.found_in(bytes_of(
+                &aes::Aes256::new_from_slice(&other).expect("a key"),
+            )),
+            _ => unreachable!("LENGTHS"),
+        };
+        let shared: Vec<&str> = needles
+            .iter()
+            .filter(|n| in_other(n))
+            .map(|n| n.form)
+            .collect();
+        assert!(
+            shared.is_empty(),
+            "{}-bit key: fixsliced needles found in another key's schedule: {shared:?}",
+            len * 8
+        );
         let seen = match len {
             16 => found(bytes_of(&*Box::new(
                 aes::Aes128::new_from_slice(&key).expect("a key"),

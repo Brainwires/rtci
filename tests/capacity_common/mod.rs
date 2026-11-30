@@ -452,6 +452,9 @@ pub const OPUS_PT: u8 = 111;
 /// Redundant audio (RFC 2198, `a=rtpmap:63 red/48000/2`, `a=fmtp:63 111/111`, after Opus, as
 /// Chromium and WebKit offer it), registered by the peers of a run with [`Setup::audio_red`].
 pub const RED_PT: u8 = 63;
+/// The RFC 8627 FlexFEC stream the default chain offers (`VIDEO_FLEXFEC_PAYLOAD_TYPE`).
+pub const FLEXFEC_PT: u8 =
+    rtci::peer_connection::configuration::interceptor_registry::VIDEO_FLEXFEC_PAYLOAD_TYPE;
 /// Payload size of an outgoing RTP packet (ParolNet's `RTP_OUTBOUND_MTU`).
 pub const RTP_MTU: usize = 1200;
 pub const VIDEO_FPS: u32 = 30;
@@ -577,6 +580,9 @@ pub struct Uplink {
     /// apart from the retransmissions, and those dropped at the queue.
     pub padding_sent: u64,
     pub padding_dropped: u64,
+    /// Packets of the RFC 8627 FlexFEC stream: repair packets (a probe cluster's fill, RFC
+    /// 8854 section 8, or the loss's FEC) and FlexFEC retransmissions.
+    pub flexfec_sent: u64,
     pub audio_dropped: u64,
 }
 
@@ -591,6 +597,7 @@ impl Uplink {
             rtx_dropped: 0,
             padding_sent: 0,
             padding_dropped: 0,
+            flexfec_sent: 0,
             audio_dropped: 0,
         }
     }
@@ -1381,6 +1388,9 @@ impl World {
                             link.rtx_sent += 1;
                             link.rtx_dropped += u64::from(arrives.is_none());
                         }
+                    }
+                    if payload_type == Some(FLEXFEC_PT) {
+                        self.uplinks[i].flexfec_sent += 1;
                     }
                     if payload_type == Some(OPUS_PT) || payload_type == Some(RED_PT) {
                         self.uplinks[i].audio_dropped += u64::from(arrives.is_none());

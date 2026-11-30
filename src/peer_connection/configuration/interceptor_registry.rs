@@ -1467,6 +1467,15 @@ fn with_congestion_feedback_recorders(
 /// It needs nothing negotiated: it reads the report blocks of the RTCP sender and receiver
 /// reports every RTP endpoint sends. A flow it stops is restarted only by the application,
 /// through the handle.
+///
+/// Its congestion breaker (RFC 8083 section 4.3) needs the round trip time. The breaker
+/// measures it from this endpoint's sender reports only when they pass it on the way out;
+/// with the RTCP session wire-ward of it ([`Slot::RtcpSession`], as the standard set places
+/// it) they do not, and the round trip time must be handed to the returned handle
+/// ([`CircuitBreakerHandle::report_round_trip_time`], or the congestion controller given the
+/// handle with `CongestionControlBuilder::with_circuit_breaker`). Without it only the RTCP
+/// timeout and media timeout breakers (sections 4.1 and 4.2) can trip.
+/// [`register_default_interceptors`] does this wiring itself.
 pub fn configure_circuit_breaker(registry: Registry) -> (Registry, CircuitBreakerHandle) {
     let (breaker, handle) = CircuitBreakerBuilder::new().build();
     (registry.with(Slot::CircuitBreaker, breaker), handle)
@@ -2721,6 +2730,13 @@ pub fn configure_video_flexfec(
 /// [`configure_video_flexfec`], the encoder with `latency_budget`
 /// (`DefaultInterceptorOptions::fec_latency_budget`) and `probe_fill`
 /// (`DefaultInterceptorOptions::fec_probe_fill`).
+///
+/// The repair stream's first sequence number and RTP timestamp are the encoder's own draw from
+/// `rand`, as the NACK responder's RTX stream's first sequence number is: not from
+/// `DefaultInterceptorOptions::rtcp_random`, whose seeded draws are the RTCP report times. Two
+/// draws taken from it for the FlexFEC stream moved every report time after them, and with
+/// them the measurements seeded runs pin (an audio-only call's RTCP share, the feedback
+/// timing of a camera call; workspace run 46323736817, diagnostic run 46329367731).
 fn video_flexfec(
     registry: Registry,
     media_engine: &mut MediaEngine,

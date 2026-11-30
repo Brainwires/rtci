@@ -604,7 +604,6 @@ pub struct Agent {
     pub(crate) early_requests: Vec<EarlyRequest>,
 
     // the following variables won't be changed after init_with_defaults()
-    pub(crate) insecure_skip_verify: bool,
     pub(crate) max_binding_requests: u16,
     pub(crate) host_acceptance_min_wait: Duration,
     pub(crate) srflx_acceptance_min_wait: Duration,
@@ -866,8 +865,6 @@ impl Agent {
             candidate_pairs: vec![],
 
             connection_state: ConnectionState::New,
-
-            insecure_skip_verify: config.insecure_skip_verify,
 
             //started_ch_tx: MuteSome(started_ch_tx)),
 
