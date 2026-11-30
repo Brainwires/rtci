@@ -13,6 +13,10 @@
 # target/portable-residue); the lines that matter are printed IN FULL (whole lines, patterns in
 # $PORTABLE_OUT/patterns); a step whose output has no "test result" line gets its last 60 raw
 # lines printed instead. The exit status is non-zero when any step failed.
+#
+# PORTABLE_ONLY="<step names>" runs only those steps (a diagnostic: e.g. "precondition model
+# freed-srtp"; `model` is the portable AES model's self-test alone, not a cargo.yml step).
+# RTCI_HEAP_DIAG=1 makes key_schedule_erasure print a DIAG line per form found in freed memory.
 set -uo pipefail
 
 [ "$#" -ge 1 ] || { sed -n '2,16p' "$0" >&2; exit 2; }
@@ -35,6 +39,8 @@ cat > "$patterns" <<'EOF'
 (FORM|SUMMARY|LEFT|INVENTORY|NOTE|PORTABLE PASS)[ ]
 STAGE .*[|][1-9][0-9]* key forms left
 HEAP .*left in freed memory [1-9]
+^DIAG
+PORTABLE MODEL
 TOO SHALLOW
 RECORD DEPTH
 CPU FEATURES
@@ -67,6 +73,9 @@ fi
 step() { # name, then the cargo test arguments exactly as cargo.yml passes them
     local name=$1
     shift
+    if [ -n "${PORTABLE_ONLY:-}" ] && ! [[ " $PORTABLE_ONLY " == *" $name "* ]]; then
+        return
+    fi
     local log=$out/$leg_file-$name.log
     echo "---- $leg: $name"
     cargo test --release "$@" > "$log" 2>&1
@@ -96,6 +105,9 @@ for arg in "$@"; do
     # cargo.yml key_residue_portable, step by step.
     step precondition --package rtci-crypto --features crypto-aws-lc-rs --test portable_paths -- --nocapture
     [ -n "$missing" ] || continue # the control runs the precondition only
+    if [ -n "${PORTABLE_ONLY:-}" ]; then
+        step model --package rtci-srtp --features crypto-aws-lc-rs --test key_residue the_portable_aes_model -- --nocapture
+    fi
     step depth-probe --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
     step srtp-residue --package rtci-srtp --features crypto-aws-lc-rs --test key_residue -- --nocapture --test-threads=1
     step dtls-residue --package rtci-dtls --features crypto-aws-lc-rs --test key_residue -- --nocapture --test-threads=1

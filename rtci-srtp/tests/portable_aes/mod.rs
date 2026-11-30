@@ -64,14 +64,19 @@ fn scrub_below() {
 /// search could not see it (the liveness check of `key_residue.rs` failed on the portable pass,
 /// run 46318613275; for AES-192 too while only AES-128 and AES-256 were modelled, runs
 /// 46327650639 / 46327656694). The schedule is taken from the crate itself, built on this CPU:
-/// each 32-byte block of the object with at least four distinct byte values, not made of 0x00
-/// and 0xff alone, is a needle. (The 64-bit fixslice schedule loads the key as four identical
+/// each 64-byte block of the object (one whole round key: the schedule is eight 64-bit bit
+/// planes per round key) with at least four distinct byte values, not made of 0x00 and 0xff
+/// alone, is a needle. (The 64-bit fixslice schedule loads the key as four identical
 /// blocks before bitslicing, so its bytes take few distinct values: a filter of ten distinct
 /// values, as for the other schedules, dropped every block, runs 46326618661 / 46326623673.
 /// For the same reason each 64-bit word carries only 16 bits of the schedule, so a 16-byte
 /// block is a 32-bit value: such needles matched by chance, at unaligned offsets inside the
 /// other live fixsliced schedules of a process searched whole (run 46360657980: single blocks
-/// at odd addresses). A 32-byte block carries 64 bits.)
+/// at odd addresses). A 32-byte block carries 64 bits, but only four of the eight bit planes
+/// of a round key, so two keys that differ only in the other planes share it: the self-test's
+/// one-bit neighbour shared blocks 1 and 3 (run 46379543442), the first round keys, which
+/// depend on few key bits. A whole round key is, for every round, a bijection of the key:
+/// different keys never share one.)
 #[cfg(target_arch = "x86_64")]
 fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
     use aes::cipher::KeyInit;
@@ -86,7 +91,7 @@ fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
             std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
         };
         let mut pushed = 0;
-        for (i, block) in bytes.as_chunks::<32>().0.iter().enumerate() {
+        for (i, block) in bytes.as_chunks::<64>().0.iter().enumerate() {
             let mut seen = [false; 256];
             for &b in block {
                 seen[usize::from(b)] = true;
@@ -96,7 +101,7 @@ fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
                 continue;
             }
             let form: &'static str = Box::leak(
-                format!("portable AES schedule (RustCrypto, fixsliced), 32-byte block {i}")
+                format!("portable AES schedule (RustCrypto, fixsliced), round key {i} (64 bytes)")
                     .into_boxed_str(),
             );
             push(form, block);

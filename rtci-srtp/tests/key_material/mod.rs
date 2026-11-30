@@ -16,8 +16,9 @@ use rtci_srtp::protection_profile::ProtectionProfile;
 #[path = "../portable_aes/mod.rs"]
 mod portable_aes;
 
-/// The longest needle: an AES-256 key.
-pub const MAX_NEEDLE: usize = 32;
+/// The longest needle: a whole round key of RustCrypto's fixsliced schedule (64 bytes: eight
+/// 64-bit bit planes); an AES-256 key is 32.
+pub const MAX_NEEDLE: usize = 64;
 
 /// One byte string to look for, kept inverted.
 #[derive(Clone, Copy)]
@@ -66,6 +67,16 @@ impl Needle {
     /// The needle's length in bytes.
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// The needle's bytes (for a diagnostic: the caller holds them in the clear).
+    pub fn plain(&self) -> Vec<u8> {
+        self.inverted[..self.len].iter().map(|b| !b).collect()
+    }
+
+    /// Where in `haystack` the needle first starts.
+    pub fn position_in(&self, haystack: &[u8]) -> Option<usize> {
+        (0..=haystack.len().checked_sub(self.len)?).find(|&at| self.starts(&haystack[at..]))
     }
 
     /// Whether `haystack` holds the needle anywhere.
