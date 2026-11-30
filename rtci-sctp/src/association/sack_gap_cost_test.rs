@@ -97,3 +97,71 @@ fn many_overlapping_or_empty_gap_ack_blocks_cost_what_one_block_costs() -> Resul
     );
     Ok(())
 }
+
+/// The walk visits, block by block in the order received, exactly the offsets a walk of every
+/// block TSN by TSN visited first, in the same order; the coverage the renege check uses is
+/// exactly the union of the blocks. Checked against both done the long way, for blocks of
+/// every kind (repeated, overlapping, adjacent, nested, reversed, at offset 0 and 65535).
+#[test]
+fn the_walk_and_the_coverage_are_the_blocks_taken_once() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |bound: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % u64::from(bound)) as u32
+    };
+    for case in 0..2_000u32 {
+        // Small blocks near offset 0, near 65535 or in between; now and then any size.
+        let (low, span) = if case % 100 == 0 {
+            (0, 65_536)
+        } else {
+            match case % 10 {
+                1 | 4 | 7 => (0, 64),
+                2 | 5 | 8 => (65_536 - 64, 64),
+                _ => (1_000, 64),
+            }
+        };
+        let blocks: Vec<GapAckBlock> = (0..next(12))
+            .map(|_| {
+                let (a, b) = (low + next(span), low + next(span));
+                let (start, end) = if next(8) == 0 {
+                    (a.max(b), a.min(b))
+                } else {
+                    (a.min(b), a.max(b))
+                };
+                GapAckBlock {
+                    start: start.min(65_535) as u16,
+                    end: end.min(65_535) as u16,
+                }
+            })
+            .collect();
+
+        let mut first_visits = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for g in &blocks {
+            for i in g.start..=g.end {
+                if seen.insert(i) {
+                    first_visits.push(i);
+                }
+            }
+        }
+        let mut walked = BTreeMap::new();
+        let visits: Vec<u16> = blocks
+            .iter()
+            .flat_map(|g| not_yet_walked(&mut walked, g.start, g.end))
+            .flat_map(|(start, end)| start..=end)
+            .collect();
+        assert_eq!(first_visits, visits, "case {case}: {blocks:?}");
+
+        let coverage = gap_coverage(&blocks);
+        let near = low.saturating_sub(2)..(low + span + 2).min(65_537);
+        for offset in near.chain([0, 1, 65_534, 65_535, 65_536]) {
+            assert_eq!(
+                offset <= 65_535 && seen.contains(&(offset as u16)),
+                gap_covers(&coverage, offset),
+                "case {case}: offset {offset}, {blocks:?}"
+            );
+        }
+    }
+}

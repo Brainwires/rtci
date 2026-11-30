@@ -45,6 +45,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   I-FORWARD-TSN), in serial-number order, and each stream is visited once. A well-formed chunk
   lists each stream once and is handled as before. No API change. Tests:
   `rtci-sctp/src/association/forward_tsn_duplicate_entries_test.rs`.
+- **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
+  RFC9260-3.3.4-3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that
+  completed the association, so a data channel peer) could make each SACK it sends cost the
+  number of Gap Ack Blocks the chunk holds (about 280 in a 1200-byte datagram, about 4,000 in a
+  16 KB one) times the TSNs in flight: every block was walked TSN by TSN with hash lookups,
+  whatever earlier blocks of the same SACK covered (300 identical blocks over 1,000 TSNs in
+  flight were 300,000 steps), and every TSN an earlier SACK gap-acknowledged was checked against
+  every block for a renege (300 reversed blocks against 1,000 such TSNs: 300,000 more). RFC
+  9260 says nothing of blocks that overlap or repeat beyond "SHOULD be isolated" for the sender,
+  and this crate takes them as before (sctp-33: each TSN a block covers is acknowledged once, a
+  reversed block covers nothing, a block reaching past the last TSN sent aborts): now each block,
+  in the order received, walks only the TSNs no block before it covered, and the renege check
+  looks the TSN up in the blocks merged and sorted. What a SACK does is unchanged; it costs one
+  step per TSN covered and per block. Tests:
+  `rtci-sctp/src/association/sack_gap_cost_test.rs` (fails on the old code: 300,000 steps against
+  a bound of 2,600).
 - **An ICE restart into the "relay" policy no longer keeps using a host or server-reflexive
   pair** (`conf/ice-38-restart-drops-filtered-pair`; W3C webrtc-pc `RTCIceTransportPolicy`
   "relay": "The ICE Agent uses only media relay candidates", "set the configuration": "If a

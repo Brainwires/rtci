@@ -64,7 +64,7 @@ use log::{debug, error, trace, warn};
 pub use reconfig::ReconfigEvent;
 use reconfig::{IncomingResetWaiting, OwnRequest};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -4857,19 +4857,21 @@ impl Association {
         } else {
             self.inflight_queue.gap_acknowledged()
         };
-        let mut comparisons = 0;
+        // What the blocks cover, in order and merged: a block repeated, overlapping another or
+        // out of order covers what it covers once (perf-1, review item S2: each TSN was checked
+        // against every block).
+        let coverage = gap_coverage(&d.gap_ack_blocks);
+        self.gap_block_work += d.gap_ack_blocks.len();
+        let mut checked = 0;
         let reneged: Vec<u32> = gap_acknowledged
             .into_iter()
             .filter(|tsn| {
+                checked += 1;
                 sna32gt(*tsn, d.cumulative_tsn_ack)
-                    && !d.gap_ack_blocks.iter().any(|g| {
-                        comparisons += 1;
-                        let offset = tsn.wrapping_sub(d.cumulative_tsn_ack);
-                        offset >= u32::from(g.start) && offset <= u32::from(g.end)
-                    })
+                    && !gap_covers(&coverage, tsn.wrapping_sub(d.cumulative_tsn_ack))
             })
             .collect();
-        self.gap_block_work += comparisons;
+        self.gap_block_work += checked;
         for tsn in &reneged {
             if self.inflight_queue.renege(*tsn) {
                 debug!("[{}] SACK: the peer reneged on TSN {}", self.side, tsn);
@@ -4889,72 +4891,78 @@ impl Association {
         }
         self.reneged_in_last_sack = reneged;
 
-        // Record peer acknowledgments independently of local payload release.
+        // Record peer acknowledgments independently of local payload release. Each block in the
+        // order received, and of it only the TSNs no block before it covered: walking those
+        // again did nothing (each TSN is acknowledged once), and a peer could repeat one block
+        // over every TSN in flight as often as the chunk holds blocks.
+        let mut walked = BTreeMap::new();
         for g in &d.gap_ack_blocks {
-            for i in g.start..=g.end {
-                self.gap_block_work += 1;
-                let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
-                // Offset 0 is the Cumulative TSN Ack itself, which the SACK has acknowledged
-                // already: a TSN this side sent, so no reason to abort (RFC 9260 12.4 is for
-                // a TSN "that has not been sent"). It was taken for one.
-                if i == 0 {
-                    continue;
-                }
+            for (start, end) in not_yet_walked(&mut walked, g.start, g.end) {
+                for i in start..=end {
+                    self.gap_block_work += 1;
+                    let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
+                    // Offset 0 is the Cumulative TSN Ack itself, which the SACK has acknowledged
+                    // already: a TSN this side sent, so no reason to abort (RFC 9260 12.4 is for
+                    // a TSN "that has not been sent"). It was taken for one.
+                    if i == 0 {
+                        continue;
+                    }
 
-                let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
-                let wire = if newly_acknowledged {
-                    self.inflight_queue.get(tsn).map_or(0, counted_wire_size) as i64
-                } else {
-                    0
-                };
-                // The payload stays until the Cumulative TSN Ack covers it: the receiver
-                // may renege on what a Gap Ack Block acknowledged (RFC 9260 6.2.1).
-                let n_bytes_acked = if newly_acknowledged {
-                    self.inflight_queue.hold_acknowledged(tsn) as i64
-                } else {
-                    0
-                };
+                    let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
+                    let wire = if newly_acknowledged {
+                        self.inflight_queue.get(tsn).map_or(0, counted_wire_size) as i64
+                    } else {
+                        0
+                    };
+                    // The payload stays until the Cumulative TSN Ack covers it: the receiver
+                    // may renege on what a Gap Ack Block acknowledged (RFC 9260 6.2.1).
+                    let n_bytes_acked = if newly_acknowledged {
+                        self.inflight_queue.hold_acknowledged(tsn) as i64
+                    } else {
+                        0
+                    };
 
-                if let Some(c) = self.inflight_queue.get(tsn) {
-                    if newly_acknowledged {
-                        newly_acked_data |= c.nsent > 0;
-                        total_bytes_acked += wire;
-                        if self.is_current_stream_data(c) {
-                            *bytes_acked_per_stream
-                                .entry(c.stream_identifier)
-                                .or_default() += n_bytes_acked;
-                        }
+                    if let Some(c) = self.inflight_queue.get(tsn) {
+                        if newly_acknowledged {
+                            newly_acked_data |= c.nsent > 0;
+                            total_bytes_acked += wire;
+                            if self.is_current_stream_data(c) {
+                                *bytes_acked_per_stream
+                                    .entry(c.stream_identifier)
+                                    .or_default() += n_bytes_acked;
+                            }
 
-                        trace!("[{}] tsn={} has been sacked", self.side, c.tsn);
+                            trace!("[{}] tsn={} has been sacked", self.side, c.tsn);
 
-                        // RFC 9260 6.3.1 C4, C5: as for the cumulative TSN above, one
-                        // measurement per round trip and none across a retransmission.
-                        if !c.abandoned()
-                            && c.nsent == 1
-                            && sna32gte(c.tsn, self.min_tsn2measure_rtt)
-                        {
-                            self.min_tsn2measure_rtt = self.my_next_tsn;
-                            if let Some(since) = &c.since {
-                                let rtt = now.duration_since(*since);
-                                let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
-                                trace!(
-                                    "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
-                                    self.side,
-                                    rtt.as_millis(),
-                                    srtt,
-                                    self.rto_mgr.get_rto()
-                                );
-                            } else {
-                                error!("[{}] invalid c.since", self.side);
+                            // RFC 9260 6.3.1 C4, C5: as for the cumulative TSN above, one
+                            // measurement per round trip and none across a retransmission.
+                            if !c.abandoned()
+                                && c.nsent == 1
+                                && sna32gte(c.tsn, self.min_tsn2measure_rtt)
+                            {
+                                self.min_tsn2measure_rtt = self.my_next_tsn;
+                                if let Some(since) = &c.since {
+                                    let rtt = now.duration_since(*since);
+                                    let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
+                                    trace!(
+                                        "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
+                                        self.side,
+                                        rtt.as_millis(),
+                                        srtt,
+                                        self.rto_mgr.get_rto()
+                                    );
+                                } else {
+                                    error!("[{}] invalid c.since", self.side);
+                                }
+                            }
+
+                            if sna32lt(htna, tsn) {
+                                htna = tsn;
                             }
                         }
-
-                        if sna32lt(htna, tsn) {
-                            htna = tsn;
-                        }
+                    } else {
+                        return Err(Error::ErrTsnRequestNotExist);
                     }
-                } else {
-                    return Err(Error::ErrTsnRequestNotExist);
                 }
             }
         }
@@ -7413,4 +7421,68 @@ impl Association {
                 //.map_or(true, |(timer, _)| timer == Timer::Idle)
                 .is_none()
     }
+}
+
+/// The Gap Ack Block offsets `blocks` cover, as sorted, disjoint, non-adjacent ranges. A block
+/// whose Start is past its End covers nothing (RFC 9260 3.3.4: the TSNs from Start to End).
+fn gap_coverage(blocks: &[crate::chunk::chunk_selective_ack::GapAckBlock]) -> Vec<(u16, u16)> {
+    let mut ranges: Vec<(u16, u16)> = blocks
+        .iter()
+        .filter(|g| g.start <= g.end)
+        .map(|g| (g.start, g.end))
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if u32::from(start) <= u32::from(last.1) + 1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Whether the offset `offset` is in `coverage` ([`gap_coverage`]).
+fn gap_covers(coverage: &[(u16, u16)], offset: u32) -> bool {
+    let i = coverage.partition_point(|&(_, end)| u32::from(end) < offset);
+    coverage
+        .get(i)
+        .is_some_and(|&(start, _)| u32::from(start) <= offset)
+}
+
+/// The offsets of `start..=end` (none when Start is past End) that are not in `walked`, as
+/// ranges in ascending order; adds them to `walked`, which holds disjoint ranges by start.
+fn not_yet_walked(walked: &mut BTreeMap<u16, u16>, start: u16, end: u16) -> Vec<(u16, u16)> {
+    if start > end {
+        return vec![];
+    }
+    let mut pieces = vec![];
+    let mut cursor = u32::from(start);
+    let (mut lo, mut hi) = (start, end);
+    let mut overlapping = vec![];
+    if let Some((&s, &e)) = walked.range(..=start).next_back()
+        && u32::from(e) + 1 >= u32::from(start)
+    {
+        overlapping.push((s, e));
+    }
+    overlapping.extend(
+        walked
+            .range(start.saturating_add(1)..)
+            .take_while(|&(&s, _)| u32::from(s) <= u32::from(end) + 1)
+            .map(|(&s, &e)| (s, e)),
+    );
+    for &(s, e) in &overlapping {
+        if u32::from(s) > cursor && cursor <= u32::from(end) {
+            pieces.push((cursor as u16, (u32::from(s) - 1).min(u32::from(end)) as u16));
+        }
+        cursor = cursor.max(u32::from(e) + 1);
+        lo = lo.min(s);
+        hi = hi.max(e);
+        walked.remove(&s);
+    }
+    if cursor <= u32::from(end) {
+        pieces.push((cursor as u16, end));
+    }
+    walked.insert(lo, hi);
+    pieces
 }
