@@ -15,6 +15,10 @@
 #   mut-e  mutation pairs: lite update bad port (2), peer-reflexive bad port (2), H.264
 #          parameter sets by level, in-band offer answered without sets, RED level (2),
 #          reduced-size ECN CE (2)
+#   mut-f  mutation pairs: H.264 Level 1b, level sets by role, a=rtcp destination, unique
+#          initial-offer destinations, bundle-only tag, b= sums
+#   mut-g  mutation pairs: imageattr par / sar / minimum, end of gathering with STUN, new
+#          servers taken, restart asks again
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -62,6 +66,22 @@ mut-e)
     run 'cargo test -p rtci-interceptor --lib a_rebuilt_packet_takes_the_audio_levels_of_the_red_packet_that_carried_it' 9ff627576dbfbf363f96ccc9599d83ceb4f04eb4
     run 'cargo test -p rtci-interceptor --test circuit_breaker ce_marks_in_reduced_size_ecn_feedback_do_not_trip_the_congestion_breaker' 2b04c12d50304e1154f5c18c32b095ab298914dc
     ;;
+mut-f)
+    run 'cargo test -p rtci --lib level_1b_is_read_and_written_as_each_profile_signals_it' cc309d39a4a1fae36f080e943e36402aa4756b4b
+    run 'cargo test -p rtci --lib the_level_sets_used_are_the_answers_level_or_the_level_to_use' b4a7720d5473446df935d1480ffc8c76c48953c6
+    run 'cargo test -p rtci --test jsep_bundle_policy each_bundled_rtp_section_of_an_initial_offer_has_its_own_rtcp_destination' 132436552ca070bcf0d42de435fd5f0404fdf514
+    run 'cargo test -p rtci --test jsep_bundle_policy each_bundled_rtp_section_of_an_initial_offer_has_its_own_rtcp_destination' c35d12cbd6c467352811e1228f02d4963edaeed8
+    run 'cargo test -p rtci --test jsep_bundle_policy must_bundle_gives_only_the_first_section_a_transport' 361b1e506fc320148065223597ab5e2017eecadd
+    run 'cargo test -p rtci --test jsep_negotiated_session the_b_lines_of_the_remote_description_bound_rtcp_and_the_send_rate' 3aca7e9c7ca2374dc410e6a9ba811b89c5deb791
+    ;;
+mut-g)
+    run 'cargo test -p rtci --lib a_picture_aspect_ratio_in_a_set_is_ignored' dc48fe7df4ce5d67586794c41241f74b80f3504f
+    run 'cargo test -p rtci --lib the_send_resolution_follows_the_remote_recv_sets' 0b6edd8881ce6da29ab9fcced8e3e96eb5e412c5
+    run 'cargo test -p rtci --lib the_send_resolution_follows_the_remote_recv_sets' 55e98e699771a0a636c9049c144dec29733705ab
+    run 'cargo test -p rtci --test srflx_gathering the_end_of_gathering_waits_for_the_server_and_is_announced_in_order' 07a2d58b85e1d5a6c49a2f38b2cff8fccdd01a91
+    run 'cargo test -p rtci --test srflx_gathering servers_set_by_set_configuration_are_asked_from_the_next_gathering_phase' c2af813a699bb7c8d729600fe5913d0fa0358dfc
+    run 'cargo test -p rtci --test srflx_gathering an_ice_restart_asks_the_server_again' 0a629a3fbdcbe4beaaabd68c45783e6bf79d9a20
+    ;;
 tests)
     status=0
     one() {
@@ -73,7 +93,7 @@ tests)
     for t in jsep_bundle_policy fec_session_rtc2rtc multi_transport_rtc2rtc set_configuration_needs_ice_restart \
         ice_mdns_candidate_order mdns_network_changed ice_address_policy jsep_selected_pair_sdp \
         jsep_voice_activity_detection jsep_codec_parameters bandwidth_allocation_rtc2rtc \
-        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp; do
+        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering; do
         one cargo test -p rtci --test "$t"
     done
     one cargo test -p rtci --lib
@@ -89,7 +109,7 @@ ws)
     exit $w
     ;;
 *)
-    sed -n '2,18p' "$0" >&2
+    sed -n '2,21p' "$0" >&2
     exit 2
     ;;
 esac

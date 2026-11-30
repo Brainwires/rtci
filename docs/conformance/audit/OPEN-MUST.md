@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 626; rows that
   apply: 5134.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5119 of 5134 (99.7 %).
-- Tested as the default (`tested`): 5079 of 5134 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 15: 15 untested, 0 partial, 0 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5134 of 5134 (100.0 %).
+- Tested as the default (`tested`): 5094 of 5134 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 15 | 0 |
+| B | implemented, lacking a test that fails without it | 0 | 0 |
 | C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 55 | 26 |
+| all | | 40 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 15 rows, 15 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,6 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-3 | 15 | 0 | 0 | 0 | 0 | 15 | 15 | 0 | 0 |
 
 ## Rows
 
@@ -72,21 +71,6 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| RFC8858-4.2-3 | `rfc8858.md` | With rtcp-mux-only, an a=rtcp attribute carries the RTP port's ... | untested | B | a=rtcp carries the m= port and address; mutation to record (truth-3) | S | truth-3 |
-| RFC8859-A-12 | `rfc8859.md` | rtcp (port attribute): TRANSPORT | untested | B | a=rtcp is a TRANSPORT attribute; test and mutation (truth-3) | S | truth-3 |
-| RFC9143-7.1.2-1 | `rfc9143.md` | b= lines in bundled sections follow RFC 8859 | untested | B | b= written and read; a bundled-section test per RFC 8859 and its mutation (truth-3) | S | truth-3 |
-| RFC9143-7.2.1-1 | `rfc9143.md` | A bundle-only section is not suggested as the offerer-tagged one | untested | B | Bundle-only sections exist; the tagged section is never one; mutation to record (truth-3) | S | truth-3 |
-| RFC9143-9.3.1.1-3 | `rfc9143.md` | Initial offer: the RTCP address:port is unique per bundled RTP section | untested | B | a=rtcp written per section; uniqueness test and mutation (truth-3) | S | truth-3 |
-| RFC9429-3.6.2-3 | `rfc9429.md` | Values other than the x / y limits (e.g. par) are ignored; unrotated ... | untested | B | imageattr reads x, y, q, sar only; a test with par / other values and a rotated case (truth-3) | S | truth-3 |
-| RFC9429-3.6.2-4 | `rfc9429.md` | An attribute with sar other than 1.0 is not used | untested | B | `square_pixels` tested; mutation to record (truth-3) | S | truth-3 |
-| RFC9429-3.6.2-6 | `rfc9429.md` | No upscaling to satisfy a minimum; such an attribute is not used | untested | B | No upscaling; mutation to record (truth-3) | S | truth-3 |
-| RFC9429-5.2.2-13 | `rfc9429.md` | a=end-of-candidates once gathering for the section is complete | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
-| RFC9429-5.9-3 | `rfc9429.md` | New local ICE credentials start gathering (or an ICE restart) | untested | B | Re-cite the engine's gathering on new credentials with a mutation (truth-3) | S | truth-3 |
-| WEBRTC-4.4.1.5-12 | `w3c-webrtc-pc.md` | The ICE agent's server list becomes iceServers | untested | B | Re-cite a test of the engine's gatherers with a mutation (truth-3) | S | truth-3 |
-| WEBRTC-5.6-4 | `w3c-webrtc-pc.md` | Gathering finished: add a=end-of-candidates to the pending and ... | untested | B | Re-cite a test with STUN/TURN servers with a mutation (truth-3) | S | truth-3 |
-| WEBRTC-5.6-5 | `w3c-webrtc-pc.md` | Gathering finished: an icecandidate event with an empty candidate ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
-| WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
-| WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -102,7 +86,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-83 rows: 20 of class B, 40 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+98 rows: 35 of class B, 40 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -120,12 +104,27 @@ Sorted by class, then owner, size and ID.
 | RFC8083-5-4 | `rfc8083.md` | ECN-CE counts from reduced-size ECN feedback without SR/RR are ignored | B | tested |
 | RFC8108-5.3.2-5 | `rfc8108.md` | T_rr_interval suppression is not used in the step b calculation | B | tested |
 | RFC8852-5-2 | `rfc8852.md` | The identifiers have integrity and source authentication | B | tested |
+| RFC8858-4.2-3 | `rfc8858.md` | With rtcp-mux-only, an a=rtcp attribute carries the RTP port's ... | B | tested |
+| RFC8859-A-12 | `rfc8859.md` | rtcp (port attribute): TRANSPORT | B | tested |
+| RFC9143-7.1.2-1 | `rfc9143.md` | b= lines in bundled sections follow RFC 8859 | B | tested |
+| RFC9143-7.2.1-1 | `rfc9143.md` | A bundle-only section is not suggested as the offerer-tagged one | B | tested |
+| RFC9143-9.3.1.1-3 | `rfc9143.md` | Initial offer: the RTCP address:port is unique per bundled RTP section | B | tested |
 | RFC9335-4-5 | `rfc9335.md` | Subsequent offers / answers use the same procedure for including the ... | B | tested |
 | RFC9335-5-2 | `rfc9335.md` | With two-byte extensions, the id carried in "appbits" (value 256) is ... | B | tested |
+| RFC9429-3.6.2-3 | `rfc9429.md` | Values other than the x / y limits (e.g. par) are ignored; unrotated ... | B | tested |
+| RFC9429-3.6.2-4 | `rfc9429.md` | An attribute with sar other than 1.0 is not used | B | tested |
+| RFC9429-3.6.2-6 | `rfc9429.md` | No upscaling to satisfy a minimum; such an attribute is not used | B | tested |
+| RFC9429-5.2.2-13 | `rfc9429.md` | a=end-of-candidates once gathering for the section is complete | B | tested |
 | RFC9429-5.5-1 | `rfc9429.md` | setLocal(offer) only in stable or have-local-offer | B | tested |
 | RFC9429-5.5-2 | `rfc9429.md` | setLocal(pranswer or answer) only in have-remote-offer or ... | B | tested |
 | RFC9429-5.5-3 | `rfc9429.md` | Wrong type for the state: stop with an error | B | tested |
+| RFC9429-5.9-3 | `rfc9429.md` | New local ICE credentials start gathering (or an ICE restart) | B | tested |
 | RFC9605-X-4 | `rfc9605.md` | Per-packet SFrame: an application can encrypt each RTP payload and ... | B | tested |
+| WEBRTC-4.4.1.5-12 | `w3c-webrtc-pc.md` | The ICE agent's server list becomes iceServers | B | tested |
+| WEBRTC-5.6-4 | `w3c-webrtc-pc.md` | Gathering finished: add a=end-of-candidates to the pending and ... | B | tested |
+| WEBRTC-5.6-5 | `w3c-webrtc-pc.md` | Gathering finished: an icecandidate event with an empty candidate ... | B | tested |
+| WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | B | tested |
+| WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | B | tested |
 | RFC3264-5.1-13 | `rfc3264.md` | A ptime attribute is greater than zero | C | tested |
 | RFC4585-3.5.4-2 | `rfc4585.md` | avg_rtcp_size is updated for every RTCP packet sent or received, ... | C | tested |
 | RFC6184-8.2.2-11 | `rfc6184.md` | Out-of-band parameter sets (sprop-*) are used or ignored per the ... | C | tested |

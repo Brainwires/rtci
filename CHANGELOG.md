@@ -570,6 +570,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **H.264 Level 1b is ordered and written as RFC 6184 section 8.1 signals it**
+  (`conf/truth-3-rtp-sdp-jsep`). Levels were compared by their level_idc byte: Level 1b
+  (Baseline/Main/Extended: level_idc 11 with constraint_set3_flag; other profiles: level_idc 9)
+  was taken as 1.1 or as below 1.0, and an answer kept the offer's profile-iop byte, so a 1.1
+  offer answered from 1b said 1.1 and a High 1b offer answered from 1.0 said 1b. The peer's
+  level parameter sets kept for the decoder follow each role's wording (the answer's default
+  level for an offer, the level to use for an answer). Rows RFC6184-8.2.2-7, -8.2.2-11.
+
 - **H.264: the peer's out-of-band parameter sets are used or ignored by the level to use; an
   offer asking for in-band parameter sets is answered without any** (`conf/truth-3-rtp-sdp-jsep`).
   RFC 6184 section 8.2.2: the negotiated H.264 format of a remote description (a receiver's
@@ -769,6 +777,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conformant receiver.
 
 ### Documentation
+
+- **Audit: SDP / BUNDLE / imageattr / gathering rows tested** (`conf/truth-3-rtp-sdp-jsep`):
+  RFC8858-4.2-3, RFC8859-A-12, RFC9143-7.1.2-1, -7.2.1-1, -9.3.1.1-3, RFC9429-3.6.2-3..6,
+  -5.2.2-13, -5.9-3, WEBRTC-4.4.1.5-12, WEBRTC-5.6-4..7 (`untested` to `tested`, each with a
+  test that exercises the engine's own behaviour and, for a MUST, a mutation).
+  `RTCRtpSender::send_resolution` documents that it takes the unrotated resolution.
 
 - Audit (truth-3, RTP / RTCP / SDP / JSEP / mDNS / W3C rows): the rows `handoff/na-rows-check.md`
   found marked `n/a` for reasons no longer true, or `tested` on a test narrower than the clause, are
