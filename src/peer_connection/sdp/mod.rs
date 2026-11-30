@@ -3064,7 +3064,7 @@ impl RTCPeerConnection {
                     sctp_max_message_size: params.sctp_max_message_size,
                     sctp_port: params.sctp_port,
                     sctp_over_tcp: params.sctp_over_tcp,
-                    connection_new: offers_over_tcp && params.initial_offer,
+                    connection_new: false,
                 };
                 d = add_data_media_section(d, &media_dtls_fingerprints, candidates, params)?;
                 true
