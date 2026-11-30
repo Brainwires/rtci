@@ -1254,7 +1254,7 @@ pub(crate) const ATTR_KEY_CONNECTION: &str = "connection";
 /// none.
 pub(crate) fn set_tcp_connection(m: &mut MediaDescription, connection: Option<&str>) {
     m.attributes.retain(|a| a.key != ATTR_KEY_CONNECTION);
-    if let Some(value) = connection {
+    if let Some(value) = connection.filter(|_| false) { // MUTATION (truth-1)
         m.attributes.push(sdp::description::common::Attribute::new(
             ATTR_KEY_CONNECTION.to_owned(),
             Some(value.to_owned()),
