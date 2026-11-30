@@ -55,6 +55,70 @@ fn a_relay_policy_set_later_reaches_the_agent() -> Result<()> {
     Ok(())
 }
 
+/// RFC 9429 section 3.5.3: candidates the policy disallows are not exposed or checked, on
+/// every transport. With a second transport (a section outside the BUNDLE group has an ICE
+/// agent of its own), a `relay` policy set mid-session reaches both agents: a host
+/// candidate given to either afterwards is not taken. And back to `all`, both take one.
+#[test]
+fn a_policy_set_later_reaches_every_transports_agent() -> Result<()> {
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_configuration(policy(RTCIceTransportPolicy::All))
+        .build(Instant::now())?;
+    let second = pc.add_transport()?;
+    let ids = pc.pipeline_context.transports.ids();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&second));
+    let host = |port: u16| -> Result<ice::candidate::Candidate> {
+        CandidateHostConfig {
+            base_config: CandidateConfig {
+                network: "udp".to_owned(),
+                address: "10.0.0.1".to_owned(),
+                port,
+                component: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()
+    };
+
+    pc.set_configuration(policy(RTCIceTransportPolicy::Relay))?;
+    for (i, id) in ids.iter().enumerate() {
+        let agent = &mut pc
+            .pipeline_context
+            .transports
+            .transport_mut(*id)
+            .expect("the transport")
+            .ice_handler_context
+            .ice_transport
+            .agent;
+        let _ = agent.add_local_candidate(host(6000 + i as u16)?);
+        assert!(
+            agent.get_local_candidates().is_empty(),
+            "transport {i}: a host candidate is not taken under `relay`"
+        );
+    }
+
+    pc.set_configuration(policy(RTCIceTransportPolicy::All))?;
+    for (i, id) in ids.iter().enumerate() {
+        let agent = &mut pc
+            .pipeline_context
+            .transports
+            .transport_mut(*id)
+            .expect("the transport")
+            .ice_handler_context
+            .ice_transport
+            .agent;
+        agent.add_local_candidate(host(6100 + i as u16)?)?;
+        assert_eq!(
+            agent.get_local_candidates().len(),
+            1,
+            "transport {i}: a host candidate is taken again under `all`"
+        );
+    }
+    Ok(())
+}
+
 /// And back: from `relay` to `all`, host candidates are used again.
 #[test]
 fn an_all_policy_set_later_lifts_relay() -> Result<()> {

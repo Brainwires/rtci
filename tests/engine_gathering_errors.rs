@@ -380,7 +380,10 @@ fn gaps_ms(requests: &[(Instant, [u8; 12])]) -> Vec<u128> {
 
 /// A STUN server that answers 500 four times and then the address: each answer is followed
 /// by a new Binding request under a new transaction id, after 0.5, 1, 2 and 4 s; the
-/// candidate is gathered and no `icecandidateerror` is raised.
+/// candidate is gathered and no `icecandidateerror` is raised. The run ends at 20 s: the
+/// binding is learned at 7.5 s, and its first keepalive Binding request (RFC 8445 section
+/// 5.1.1.4, every 15 s while ICE has not completed, and nothing completes it here) would follow
+/// at 22.5 s.
 #[test]
 fn a_stun_server_error_is_resent_with_back_off_and_the_candidate_gathered() -> Result<()> {
     let now = Instant::now();
@@ -389,7 +392,7 @@ fn a_stun_server_error_is_resent_with_back_off_and_the_candidate_gathered() -> R
         &mut pc,
         |n| (n < 4).then_some(500),
         now,
-        now + Duration::from_secs(60),
+        now + Duration::from_secs(20),
     )?;
     assert_eq!(run.requests.len(), 5, "the first request and four resends");
     let ids: std::collections::HashSet<[u8; 12]> = run.requests.iter().map(|r| r.1).collect();

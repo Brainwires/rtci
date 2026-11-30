@@ -437,14 +437,19 @@ pub fn cipher_suite_for_id(id: CipherSuiteId) -> Result<Box<dyn CipherSuite>> {
     }
 }
 
-// CipherSuites we support in order of preference
+/// The DTLS 1.2 suites this crate offers and takes when none are configured, in order of
+/// preference: the forward-secret AEAD suites first, then the CBC ones. RFC 8446 appendix
+/// D.5: "Implementations negotiating the use of older versions of TLS SHOULD prefer forward
+/// secret and AEAD cipher suites, when available." BoringSSL orders them the same way (ECDHE
+/// AES-GCM and ChaCha20-Poly1305, then the "legacy" CBC suites: `ssl_create_cipher_list` in
+/// `ssl/ssl_cipher.cc`, revision 289645a4).
 pub(crate) fn default_cipher_suites() -> Vec<Box<dyn CipherSuite>> {
     vec![
         Box::new(CipherSuiteAes128GcmSha256::new(false)),
-        Box::new(CipherSuiteAes256CbcSha::new(false)),
         Box::new(CipherSuiteAes128GcmSha256::new(true)),
-        Box::new(CipherSuiteAes256CbcSha::new(true)),
         Box::new(CipherSuiteChaCha20Poly1305Sha256::new(false)),
+        Box::new(CipherSuiteAes256CbcSha::new(false)),
+        Box::new(CipherSuiteAes256CbcSha::new(true)),
     ]
 }
 

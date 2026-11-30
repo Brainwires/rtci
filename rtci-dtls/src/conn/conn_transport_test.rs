@@ -914,3 +914,50 @@ fn a_hello_request_during_the_handshake_is_ignored() {
     assert!(injected >= 2);
     assert!(client.is_handshake_completed() && server.is_handshake_completed());
 }
+
+/// RFC 8446 section 4.1.2: "If a server established a TLS connection with a previous version
+/// of TLS and receives a TLS 1.3 ClientHello in a renegotiation, it MUST retain the previous
+/// protocol version. In particular, it MUST NOT negotiate TLS 1.3." A ClientHello offering
+/// DTLS 1.3 (supported_versions {254, 252}) in an established DTLS 1.2 association is refused
+/// like any renegotiation, with a no_renegotiation warning (RFC 8827 section 6.5); the
+/// association stays DTLS 1.2 and carries data.
+#[test]
+fn a_dtls_1_3_client_hello_in_a_renegotiation_leaves_the_association_dtls_1_2() {
+    const ALERT_WARNING: u8 = 1;
+    const ALERT_NO_RENEGOTIATION: u8 = 100;
+    let Exchange {
+        mut client,
+        mut server,
+        ..
+    } = completed_pair(builder(), builder());
+    assert_eq!(
+        server.connection_state().negotiated_version(),
+        Some(crate::config::DtlsVersion::Dtls1_2)
+    );
+    let mut body = vec![0xfe, 0xfd];
+    body.extend_from_slice(&[0x77; 32]);
+    body.extend_from_slice(&[0, 0, 0, 2, 0xc0, 0x2b, 1, 0]);
+    // supported_versions offering DTLS 1.3 only.
+    body.extend_from_slice(&[0, 7, 0, 0x2b, 0, 3, 2, 0xfe, 0xfc]);
+    let length = body.len() as u8;
+    let mut client_hello = vec![1, 0, 0, length, 0, 9, 0, 0, 0, 0, 0, length];
+    client_hello.extend_from_slice(&body);
+    let renegotiation = protected_record(&mut client, ContentType::Handshake, &client_hello);
+    server.read(&renegotiation).unwrap();
+    let answer = drain(&mut server);
+    assert_eq!(
+        protected_alerts(&answer, &mut client),
+        vec![(ALERT_WARNING, ALERT_NO_RENEGOTIATION)]
+    );
+    assert!(!server.is_failed());
+    assert_eq!(
+        server.connection_state().negotiated_version(),
+        Some(crate::config::DtlsVersion::Dtls1_2)
+    );
+    let record = application_record(&mut client, 500, b"still 1.2");
+    server.read(&record).unwrap();
+    assert_eq!(
+        server.incoming_application_data().as_deref(),
+        Some(&b"still 1.2"[..])
+    );
+}

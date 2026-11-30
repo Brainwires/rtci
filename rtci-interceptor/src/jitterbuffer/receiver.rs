@@ -20,6 +20,7 @@
 //! | unbind | clears every stream's packets | drops only that stream |
 
 use super::buffer::{JitterBuffer as Buffer, Rejected, State};
+use super::discards::JitterBufferDiscards;
 use super::sequence::TimestampExtender;
 use crate::Interceptor;
 use crate::stream_info::StreamInfo;
@@ -57,6 +58,7 @@ const DISCONTINUITY: Duration = Duration::from_secs(10);
 pub struct JitterBufferBuilder {
     depth: Duration,
     capacity: usize,
+    discards: Option<JitterBufferDiscards>,
 }
 
 impl Default for JitterBufferBuilder {
@@ -64,6 +66,7 @@ impl Default for JitterBufferBuilder {
         Self {
             depth: DEFAULT_DEPTH,
             capacity: DEFAULT_CAPACITY,
+            discards: None,
         }
     }
 }
@@ -106,9 +109,19 @@ impl JitterBufferBuilder {
         self
     }
 
+    /// Counts what each stream's buffer discards into `discards`, for the discard rate of the
+    /// XR VoIP Metrics block (RFC 3611 section 4.7.1): give the same handle to
+    /// [`XrReportBuilder::with_jitter_buffer_discards`](crate::XrReportBuilder::with_jitter_buffer_discards).
+    pub fn with_discard_count(mut self, discards: &JitterBufferDiscards) -> Self {
+        self.discards = Some(discards.clone());
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> JitterBufferInterceptor {
-        JitterBufferInterceptor::new(self.depth, self.capacity)
+        let mut interceptor = JitterBufferInterceptor::new(self.depth, self.capacity);
+        interceptor.discards = self.discards;
+        interceptor
     }
 }
 
@@ -179,6 +192,8 @@ pub struct JitterBufferInterceptor {
     depth: Duration,
     capacity: usize,
     streams: HashMap<u32, Stream>,
+    /// Where each stream's discards are counted, when the application asked for them.
+    discards: Option<JitterBufferDiscards>,
     /// Packets whose playout instant has come, waiting to join the belt.
     due: VecDeque<TaggedPacket>,
     /// Inbound packets ready for the next interceptor.
@@ -197,6 +212,7 @@ impl JitterBufferInterceptor {
             depth,
             capacity,
             streams: HashMap::new(),
+            discards: None,
         }
     }
 
@@ -261,7 +277,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for JitterBufferInterceptor {
         let deadline =
             anchor.arrived + self.depth + stream.offset_from_anchor(&anchor, extended_timestamp);
 
-        match stream.buffer.push(msg) {
+        let pushed = stream.buffer.push(msg);
+        // RFC 3611 section 4.7.1: what this arrival made the buffer discard (a restart's
+        // unplayed packets, an overflow, the arrival itself when its turn has passed).
+        let discarded = stream.buffer.take_discards();
+        if let Some(discards) = &self.discards {
+            discards.record(ssrc, discarded);
+        }
+        match pushed {
             Ok(extended) => {
                 stream.deadlines.insert(extended, deadline);
                 // A full buffer evicts its oldest packet to take this one; that packet's deadline
@@ -354,9 +377,13 @@ impl Interceptor for JitterBufferInterceptor {
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         // Keyed by SSRC, unlike upstream, whose single buffer interleaves every remote stream
         // into one sequence-number ordering.
-        self.streams
-            .entry(info.ssrc)
-            .or_insert_with(|| Stream::new(info.clock_rate, self.capacity));
+        if !self.streams.contains_key(&info.ssrc) {
+            if let Some(discards) = &self.discards {
+                discards.reset(info.ssrc);
+            }
+            self.streams
+                .insert(info.ssrc, Stream::new(info.clock_rate, self.capacity));
+        }
     }
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {

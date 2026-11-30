@@ -172,6 +172,7 @@ pub(crate) fn server_resume(
     state.session_id = vec![];
     state.new_session_ticket = false;
     state.issued_ticket = None;
+    state.presented_ticket = None;
     if !resumes(cfg)
         || state
             .cipher_suite
@@ -229,17 +230,23 @@ pub(crate) fn server_resume(
             }
             (false, true) => {}
             (true, true) => {
-                // A ticket is accepted once.
-                let claimed = match (ticket_id, issuer, now) {
-                    (Some((id, expires_ms)), Some(issuer), Some(now)) => {
-                        issuer.claim(id, issuer.ms(now), expires_ms)
+                // A ticket is accepted once: one recorded as used is not resumed. This one is
+                // recorded once the client's Finished is verified (`on_completed`) or the
+                // association fails (`on_failed`), not here. RFC 5077 section 3.3: "The server
+                // MUST NOT assume that the client actually received the updated ticket until
+                // it successfully verifies the client's Finished message"; until then the
+                // client may present the ticket it has in another association.
+                let spendable = match (ticket_id, issuer, now) {
+                    (Some((id, _)), Some(issuer), Some(now)) => {
+                        issuer.spendable(id, issuer.ms(now))
                     }
                     (Some(_), _, _) => false,
                     (None, _, _) => true,
                 };
-                if claimed {
+                if spendable {
                     resume(state, client_hello, cfg, session)?;
-                    // A ticket used is spent: the client gets a new one.
+                    state.presented_ticket = ticket_id;
+                    // The client gets a new ticket.
                     state.new_session_ticket = issuer.is_some() && client_ticket.is_some();
                     return Ok(true);
                 }
@@ -568,6 +575,9 @@ pub(crate) fn on_completed(state: &mut State, cfg: &HandshakeConfig) {
     let Some(now) = state.clock else {
         return;
     };
+    // RFC 5077 section 3.3: the client's Finished is verified, so the client has the renewed
+    // ticket; the one it presented is spent from now on.
+    spend_presented_ticket(state, cfg, now);
     if !resumes(cfg) || !state.extended_master_secret {
         return;
     }
@@ -643,11 +653,24 @@ pub(crate) fn on_failed(state: &mut State, cfg: &HandshakeConfig) {
     {
         cache.remove(&state.session_id);
     }
+    if let Some(now) = state.clock {
+        spend_presented_ticket(state, cfg, now);
+    }
     if let (Some((id, expires_ms)), Some(issuer), Some(now)) = (
         state.issued_ticket.take(),
         cfg.ticket_issuer.as_ref(),
         state.clock,
     ) {
+        issuer.claim(id, issuer.ms(now), expires_ms);
+    }
+}
+
+/// Server: records the ticket this association resumed as used, once: on completion (the
+/// client's Finished verified) or failure, never on the ClientHello (RFC 5077 section 3.3).
+fn spend_presented_ticket(state: &mut State, cfg: &HandshakeConfig, now: std::time::Instant) {
+    if let (Some((id, expires_ms)), Some(issuer)) =
+        (state.presented_ticket.take(), cfg.ticket_issuer.as_ref())
+    {
         issuer.claim(id, issuer.ms(now), expires_ms);
     }
 }

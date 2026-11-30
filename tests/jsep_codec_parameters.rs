@@ -326,6 +326,22 @@ fn packet_times_are_written_when_set_and_the_remote_ones_are_read() -> TestResul
     assert!(sdp.contains("a=ptime:20\r\n"), "{sdp}");
     assert!(sdp.contains("a=maxptime:120\r\n"), "{sdp}");
 
+    // RFC 3264 section 5.1: a ptime "MUST be greater than zero": zero is not stated.
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_default_codecs()?;
+    media_engine.set_audio_packet_time(RTCPacketTime {
+        ptime: Some(0),
+        maxptime: Some(0),
+    });
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_media_engine(media_engine)
+        .build(Instant::now())?;
+    let sdp = offer_with_audio(&mut pc)?;
+    assert!(
+        !sdp.contains("a=ptime") && !sdp.contains("a=maxptime"),
+        "a packet time of zero is not written: {sdp}"
+    );
+
     let offer = crlf(&format!(
         "{SESSION}m=audio 9 UDP/TLS/RTP/SAVPF 111\n{TRANSPORT}a=mid:0\na=sendrecv\n\
          a=rtpmap:111 opus/48000/2\na=ptime:40\na=maxptime:60\n"

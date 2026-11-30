@@ -20,6 +20,7 @@
 pub(crate) mod burst;
 pub(crate) mod sequence;
 
+use crate::jitterbuffer::discards::JitterBufferDiscards;
 use crate::rfc8888::sender::random_ssrc;
 use crate::rtcp_session::RtcpSessionEvent;
 use crate::stream_info::StreamInfo;
@@ -34,7 +35,7 @@ use sequence::SequenceExtender;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,13 @@ pub const DEFAULT_MAX_BLOCK_SIZE: usize = 256;
 /// The largest sequence-number range one block reports on (RFC 3611 section 4.1: "MUST NOT
 /// report on a sequence number range of 65,534 or more").
 const MAX_RANGE: u64 = 65_533;
+
+/// How many of the packets reported lost are remembered, so that one arriving late is taken
+/// back from the loss count: a packet counts as lost only when it never comes (among the last
+/// this many reported lost), which is later than any jitter buffer's discard (RFC 3611 section
+/// 4.7.1: "The degree of lateness that triggers a loss SHOULD be significantly greater than
+/// that which triggers a discard").
+const REPORTED_LOSS_MEMORY: usize = 4096;
 
 /// The jitter buffer the application plays a stream out of, for the VoIP Metrics block (RFC
 /// 3611 section 4.7.7). The engine does not play media out, so it cannot know these itself.
@@ -274,6 +282,7 @@ pub struct XrReportBuilder {
     jitter_buffer: JitterBufferMetrics,
     sender_ssrc: Option<u32>,
     max_block_size: usize,
+    discards: Option<JitterBufferDiscards>,
 }
 
 impl Default for XrReportBuilder {
@@ -285,6 +294,7 @@ impl Default for XrReportBuilder {
             jitter_buffer: JitterBufferMetrics::default(),
             sender_ssrc: None,
             max_block_size: DEFAULT_MAX_BLOCK_SIZE,
+            discards: None,
         }
     }
 }
@@ -337,6 +347,16 @@ impl XrReportBuilder {
         self
     }
 
+    /// The discards of the jitter buffer the streams are played out of, for the VoIP Metrics
+    /// block's discard rate (RFC 3611 section 4.7.1): the same handle given to the engine's
+    /// jitter buffer ([`JitterBufferBuilder::with_discard_count`](crate::JitterBufferBuilder::with_discard_count),
+    /// [`AdaptiveJitterBufferBuilder::with_discard_count`](crate::AdaptiveJitterBufferBuilder::with_discard_count)).
+    /// Without one the discard rate is 0: nothing in the chain discards.
+    pub fn with_jitter_buffer_discards(mut self, discards: &JitterBufferDiscards) -> Self {
+        self.discards = Some(discards.clone());
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> XrReportInterceptor {
         self.build_with_handle(&XrReportHandle::new())
@@ -353,6 +373,7 @@ impl XrReportBuilder {
             gmin: self.gmin,
             jitter_buffer: self.jitter_buffer,
             max_block_size: self.max_block_size,
+            discards: self.discards,
             handle: handle.clone(),
             configured_ssrc: self.sender_ssrc,
             receiver_ssrc: random_ssrc(),
@@ -397,6 +418,9 @@ struct RemoteStream {
     /// Since the beginning of reception (RFC 3611 4.7.1, 4.7.2).
     expected_total: u64,
     lost_total: u64,
+    /// The sequence numbers reported lost most recently (at most [`REPORTED_LOSS_MEMORY`]):
+    /// one that arrives after all is taken back from `lost_total`.
+    reported_lost: BTreeSet<u64>,
     burst: BurstGapModel,
     /// Timestamp increments between consecutive packets, for the packet duration the burst
     /// and gap durations are counted in.
@@ -425,6 +449,7 @@ impl RemoteStream {
             receipt_origin: None,
             expected_total: 0,
             lost_total: 0,
+            reported_lost: BTreeSet::new(),
             burst: BurstGapModel::new(gmin),
             timestamp_step_sum: 0,
             timestamp_steps: 0,
@@ -471,8 +496,15 @@ impl RemoteStream {
         match self.begin {
             None => self.begin = Some(extended),
             // Older than what the last blocks covered: already reported on, so a late copy
-            // counts for nothing new.
-            Some(begin) if extended < begin => return,
+            // counts for nothing new in the interval blocks. A packet they reported lost has
+            // arrived after all: the loss rate since the beginning of reception (RFC 3611
+            // section 4.7.1) no longer counts it.
+            Some(begin) if extended < begin => {
+                if self.reported_lost.remove(&extended) {
+                    self.lost_total = self.lost_total.saturating_sub(1);
+                }
+                return;
+            }
             _ => {}
         }
         let arrival = self.arrivals.entry(extended).or_insert(Arrival {
@@ -529,6 +561,8 @@ pub struct XrReportInterceptor {
     gmin: u8,
     jitter_buffer: JitterBufferMetrics,
     max_block_size: usize,
+    /// The jitter buffer's discards, when the application shared them.
+    discards: Option<JitterBufferDiscards>,
     handle: XrReportHandle,
     configured_ssrc: Option<u32>,
     receiver_ssrc: u32,
@@ -562,6 +596,9 @@ impl XrReportInterceptor {
         let gmin = self.gmin;
         let max_block_size = self.max_block_size;
         let call_quality = self.handle.call_quality(ssrc).unwrap_or_default();
+        let (discarded, discarded_now) = self.discards.as_ref().map_or((0, vec![]), |discards| {
+            (discards.discarded(ssrc), discards.take_pending(ssrc))
+        });
         // RFC 3611 section 7: every per-packet block within a limit, the stream's own
         // (section 5.1) when it is smaller.
         let limit = |signalled: Option<usize>| -> usize {
@@ -593,8 +630,29 @@ impl XrReportInterceptor {
 
         stream.expected_total += range.len() as u64;
         stream.lost_total += lost;
-        for flag in &received {
-            stream.burst.observe(!*flag, false);
+        stream.reported_lost.extend(
+            range
+                .iter()
+                .zip(&received)
+                .filter(|(_, received)| !**received)
+                .map(|(seq, _)| *seq),
+        );
+        while stream.reported_lost.len() > REPORTED_LOSS_MEMORY {
+            stream.reported_lost.pop_first();
+        }
+        // RFC 3611 4.7.2: the burst and gap metrics count packets "either lost or discarded".
+        // A packet of this interval the jitter buffer discarded (it learns the 16-bit number)
+        // is marked here; one it discards after this interval was reported is in the discard
+        // rate only, the interval's packets having gone through the model already.
+        let mut discarded_flags = vec![false; range.len()];
+        for seq in discarded_now {
+            let offset = usize::from(seq.wrapping_sub(begin_seq));
+            if let Some(flag) = discarded_flags.get_mut(offset) {
+                *flag = true;
+            }
+        }
+        for (flag, discarded) in received.iter().zip(&discarded_flags) {
+            stream.burst.observe(!*flag, *flag && *discarded);
         }
 
         let mut blocks: Vec<Box<dyn rtcp::Packet>> = vec![];
@@ -695,8 +753,11 @@ impl XrReportInterceptor {
             blocks.push(Box::new(VoIPMetricsReportBlock {
                 ssrc,
                 loss_rate: rate(stream.lost_total, stream.expected_total),
-                // Discards are the application's jitter buffer's; nothing is discarded here.
-                discard_rate: 0,
+                // RFC 3611 4.7.1: the packets the jitter buffer discarded (late or early
+                // arrival, overflow; duplicates excluded) over those expected, since the
+                // beginning of reception. 0 when no jitter buffer shares its count: nothing
+                // else in the chain discards.
+                discard_rate: rate(discarded, stream.expected_total),
                 burst_density: metrics.burst_density,
                 gap_density: metrics.gap_density,
                 burst_duration: metrics.burst_duration_ms,

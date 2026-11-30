@@ -622,6 +622,68 @@ fn a_lite_agent_offered_remote_candidates_becomes_controlled() -> Result<()> {
     Ok(())
 }
 
+/// W3C webrtc-pc 4.4.2: "The UA MUST prohibit connections to addresses on the [Fetch] block
+/// bad port list", on every path a remote candidate takes. Two lite agents: an updated offer
+/// naming `a=remote-candidates` replaces the controlled agent's remote candidates (RFC 8839
+/// section 4.4.2.2) once the answer is applied, and its candidate on a bad port (5060) is not
+/// paired or checked.
+///
+/// The same update with the candidate on a port off the list (5070) is the control: there
+/// the replacement forms a pair with it, so an empty pair list cannot pass for a refusal.
+#[test]
+fn a_lite_update_does_not_pair_a_candidate_on_a_bad_port() -> Result<()> {
+    let pairs_after_update = |port: u16| -> Result<Vec<u16>> {
+        let mut world = World {
+            peers: vec![
+                Peer::new(&["10.0.0.1:5000"], true)?,
+                Peer::new(&["10.0.0.2:5000"], true)?,
+            ],
+            now: Instant::now(),
+        };
+        let candidates =
+            |p: &Peer| -> Result<Vec<RTCIceCandidateInit>> { p.addrs.iter().map(host).collect() };
+        let lists = [candidates(&world.peers[0])?, candidates(&world.peers[1])?];
+        world.negotiate(lists)?;
+
+        let now = world.now;
+        let offer = world.peers[1].pc.create_offer(None)?;
+        world.peers[1]
+            .pc
+            .set_local_description(now, offer.clone())?;
+        let moved = format!(" 10.0.0.2 {port} typ host");
+        let named = offer
+            .sdp
+            .replace(" 10.0.0.2 5000 typ host", &moved)
+            .replace("a=mid:", "a=remote-candidates:1 10.0.0.1 5000\r\na=mid:");
+        assert!(named.contains(&moved), "{named}");
+        world.peers[0]
+            .pc
+            .set_remote_description(now, RTCSessionDescription::offer(named)?)?;
+        // A remote offer's transport parameters, the lite update's candidates among them,
+        // reach the agent with the local answer (`defer_remote_transport`).
+        let answer = world.peers[0].pc.create_answer(None)?;
+        world.peers[0].pc.set_local_description(now, answer)?;
+        let pairs = world.peers[0]
+            .pc
+            .sctp()
+            .map(|sctp| sctp.transport().ice_transport().get_candidate_pairs())
+            .unwrap_or_default();
+        Ok(pairs.iter().map(|pair| pair.remote().port).collect())
+    };
+
+    let control = pairs_after_update(5070)?;
+    assert!(
+        control.contains(&5070),
+        "the update pairs a candidate on an allowed port: {control:?}"
+    );
+    let ports = pairs_after_update(5060)?;
+    assert!(
+        !ports.contains(&5060),
+        "no pair with the bad port: {ports:?}"
+    );
+    Ok(())
+}
+
 /// RFC 8839 section 4.3.4: when the nominated pair does not match the default destination and
 /// "the peer did not indicate support for the 'ice2' ice-option, the controlling agent MUST
 /// generate a subsequent offer" that aligns `m=` / `c=` with the pair. Peer 0 (controlling)

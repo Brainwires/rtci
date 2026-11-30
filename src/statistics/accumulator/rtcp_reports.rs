@@ -14,6 +14,7 @@ use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::reception_report::ReceptionReport;
 use rtcp::sender_report::SenderReport;
+use rtcp::source_description::{SdesType, SourceDescription};
 use rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport;
 use rtcp::transport_feedbacks::ecn_feedback::EcnFeedback;
 use rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
@@ -51,6 +52,25 @@ impl RTCStatsAccumulator {
     /// * An RFC 8888 report block describes, packet by packet, how the remote received one of
     ///   our outbound streams: ECN marks, losses and recoveries (the remote-inbound object).
     pub(crate) fn on_rtcp_received(&mut self, packets: &[Box<dyn rtcp::Packet>], now: Instant) {
+        // The CNAMEs the compound packet names, first: the ECN reports in it are attributed to
+        // their sender's CNAME (RFC 6679 section 7.2.1), whatever the order of the packets.
+        for packet in packets {
+            if let Some(sdes) = packet.as_any().downcast_ref::<SourceDescription>() {
+                for chunk in &sdes.chunks {
+                    let cname = chunk
+                        .items
+                        .iter()
+                        .find(|item| item.sdes_type == SdesType::SdesCname)
+                        .map(|item| String::from_utf8_lossy(&item.text).into_owned());
+                    if let Some(cname) = cname
+                        && (self.remote_cname_of.len() < 1024
+                            || self.remote_cname_of.contains_key(&chunk.source))
+                    {
+                        self.remote_cname_of.insert(chunk.source, cname);
+                    }
+                }
+            }
+        }
         // RFC 6679 section 7.2.3: under the leap of faith, a receiver report that does not
         // report on a stream (or reports everything lost) shows no reception of it; the
         // stream's validation waits for a second such report in a row. A report that is full
@@ -148,9 +168,10 @@ impl RTCStatsAccumulator {
             }
 
             if let Some(ccfb) = packet.as_any().downcast_ref::<CcFeedbackReport>() {
+                let reporter = self.remote_cname_of.get(&ccfb.sender_ssrc).cloned();
                 for block in &ccfb.report_blocks {
                     if let Some(stream) = self.outbound_rtp_streams.get_mut(&block.media_ssrc) {
-                        stream.on_ccfb_block_received(block, now);
+                        stream.on_ccfb_block_received(block, now, reporter.as_deref());
                     }
                 }
             }
@@ -189,16 +210,19 @@ impl RTCStatsAccumulator {
             // RFC 6679 sections 5.1 and 5.2: the receiver's ECN counters about one of our
             // outbound streams. An XR ECN Summary Report carries no sequence number; the
             // reception report about the same SSRC in the compound packet gives it.
-            if let Some(feedback) = packet.as_any().downcast_ref::<EcnFeedback>()
-                && let Some(stream) = self.outbound_rtp_streams.get_mut(&feedback.media_ssrc)
-            {
-                stream.on_ecn_counters_received(
-                    feedback.extended_highest_sequence_number,
-                    feedback.counters,
-                    now,
-                );
+            if let Some(feedback) = packet.as_any().downcast_ref::<EcnFeedback>() {
+                let reporter = self.remote_cname_of.get(&feedback.sender_ssrc).cloned();
+                if let Some(stream) = self.outbound_rtp_streams.get_mut(&feedback.media_ssrc) {
+                    stream.on_ecn_counters_received(
+                        feedback.extended_highest_sequence_number,
+                        feedback.counters,
+                        now,
+                        reporter.as_deref(),
+                    );
+                }
             }
             if let Some(xr) = packet.as_any().downcast_ref::<ExtendedReport>() {
+                let reporter = self.remote_cname_of.get(&xr.sender_ssrc).cloned();
                 let summaries = xr
                     .reports
                     .iter()
@@ -213,7 +237,12 @@ impl RTCStatsAccumulator {
                     if let Some(highest) = highest
                         && let Some(stream) = self.outbound_rtp_streams.get_mut(&summary.ssrc)
                     {
-                        stream.on_ecn_counters_received(highest, summary.counters, now);
+                        stream.on_ecn_counters_received(
+                            highest,
+                            summary.counters,
+                            now,
+                            reporter.as_deref(),
+                        );
                     }
                 }
             }

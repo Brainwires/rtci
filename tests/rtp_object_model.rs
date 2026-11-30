@@ -529,6 +529,17 @@ fn a_closed_connection_refuses_the_object_model_methods() -> TestResult {
         Err(Error::ErrConnectionClosed)
     );
     assert_eq!(transceiver.stop(), Err(Error::ErrConnectionClosed));
+    // replaceTrack chains its steps on the operations chain, which a closed connection
+    // refuses with InvalidStateError ("chain an operation", step 1); the track stays.
+    let mut handle = pc.rtp_sender(sender).expect("sender");
+    assert_eq!(
+        handle.replace_track(Some(video_track("after-close", 0x0c05_0508))),
+        Err(Error::InvalidStateError)
+    );
+    assert_eq!(
+        handle.track().map(|track| track.track_id().to_owned()),
+        Some("video".to_owned())
+    );
     Ok(())
 }
 

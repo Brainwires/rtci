@@ -659,6 +659,82 @@ fn a_denied_stun_server_address_is_not_contacted_after_resolution() -> Result<()
     Ok(())
 }
 
+/// W3C webrtc-pc 4.4.1.4: "never gather from administratively prohibited sources", and 4.4.2:
+/// "The UA MUST prohibit connections to addresses on the [Fetch] block bad port list". A STUN
+/// or TURN server on a bad port (5060, 6000) is sent nothing, with the default address policy;
+/// the same server on 3478 is asked.
+#[test]
+fn a_stun_or_turn_server_on_a_bad_port_is_not_contacted() -> Result<()> {
+    for (scheme, bad, good) in [
+        ("stun", "192.0.2.66:5060", "192.0.2.66:3478"),
+        ("turn", "192.0.2.67:6000", "192.0.2.67:3478"),
+    ] {
+        for (server, contacted) in [(bad, false), (good, true)] {
+            let mut g = Gatherer::new(
+                RTCIceServer {
+                    urls: vec![format!("{scheme}:{server}")],
+                    username: if scheme == "turn" { "user" } else { "" }.to_owned(),
+                    credential: if scheme == "turn" { "pass" } else { "" }.to_owned(),
+                },
+                IceAddressPolicy::allow_all(),
+            )?;
+            g.pc.add_local_candidate(host(a("10.0.0.1:4000")))?;
+            g.run_for(Duration::from_secs(5));
+            assert_eq!(g.touched(a(server)), contacted, "{scheme}:{server}");
+        }
+    }
+    Ok(())
+}
+
+/// W3C webrtc-pc 4.4.2: "If all candidates are said to be administratively prohibited, the UA
+/// MUST NOT allow connection to any remote candidate and MUST NOT gather candidates from any
+/// gathering source." With a policy that refuses every address, the engine sends nothing to a
+/// STUN or TURN server (UDP or TCP) or to a signalled remote candidate (UDP or passive TCP):
+/// no datagram leaves for any of them and no connection is asked for. (Local sources are the
+/// host candidates the application adds; the policy has no say over them.)
+#[test]
+fn a_policy_refusing_every_address_contacts_nothing() -> Result<()> {
+    let servers = [
+        ("stun:192.0.2.10:3478", "192.0.2.10:3478"),
+        ("turn:192.0.2.20:3478", "192.0.2.20:3478"),
+        ("turn:192.0.2.21:3478?transport=tcp", "192.0.2.21:3478"),
+    ];
+    for (url, server) in servers {
+        let turn = url.starts_with("turn");
+        let mut g = Gatherer::new(
+            RTCIceServer {
+                urls: vec![url.to_owned()],
+                username: if turn { "user" } else { "" }.to_owned(),
+                credential: if turn { "pass" } else { "" }.to_owned(),
+            },
+            IceAddressPolicy::new(|_, _, _| false),
+        )?;
+        g.pc.add_local_candidate(host(a("10.0.0.1:4000")))?;
+        g.pc.add_remote_candidate(candidate("2 1 udp 2130706431 198.51.100.7 5000 typ host"))?;
+        g.pc.add_remote_candidate(candidate(
+            "3 1 tcp 2105524479 198.51.100.7 5001 typ host tcptype passive",
+        ))?;
+        g.run_for(Duration::from_secs(10));
+        for to in [a(server), a("198.51.100.7:5000"), a("198.51.100.7:5001")] {
+            assert!(!g.touched(to), "{url}: nothing goes to {to}");
+        }
+        let unicast: Vec<SocketAddr> = g
+            .written
+            .iter()
+            .map(|w| w.transport.peer_addr)
+            .filter(|to| !to.ip().is_multicast())
+            .collect();
+        assert!(unicast.is_empty(), "{url}: nothing is sent: {unicast:?}");
+        let connects = g
+            .commands
+            .iter()
+            .filter(|c| matches!(c, StreamCommand::Connect { .. }))
+            .count();
+        assert_eq!(connects, 0, "{url}: no connection is asked for");
+    }
+    Ok(())
+}
+
 /// A TURN server's addresses after its name resolves: the Allocate never goes to one the
 /// policy refuses, it goes to the other.
 #[test]

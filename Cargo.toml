@@ -106,6 +106,11 @@ md-5 = "0.10.6"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 sha1 = { version = "0.11.0", features = ["zeroize"] }
 sha2 = "0.10.9"
+# rtci-crypto's `ecdsa-rfc6979` feature (off by default): RFC 6979 deterministic ECDSA for the
+# certificate key (RFC 8446 appendix C.3). Default features off: no PEM, no precomputed tables,
+# no std; `pkcs8` reads the provider key's PKCS#8 form.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8"] }
 subtle = "2.6.1"
 num-bigint = "0.4.6"
 x509-parser = "0.16.0"
@@ -204,6 +209,12 @@ chrome-defaults = []
 # BehaviourProfile::Performance as the default profile (docs/behaviour-profiles.md). With
 # chrome-defaults also on, Chrome is the default and the build warns.
 performance-defaults = []
+# RFC 6979 deterministic ECDSA for the certificate key (RFC 8446 appendix C.3), selected by
+# `SettingEngineBuilder::with_deterministic_ecdsa` and the `StrictRfc` profile: RustCrypto's
+# p256 / p384 (rtci-crypto's feature of the same name). Off by default: the providers' hedged
+# nonce is the default (docs/conformance/audit/rfc8446.md, RFC8446-C.3-1). With the setting
+# on and the feature off, the DTLS transport refuses to start and says so.
+ecdsa-rfc6979 = ["crypto/ecdsa-rfc6979"]
 crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs", "dtls/crypto-aws-lc-rs", "rustls/aws-lc-rs", "rcgen/aws_lc_rs", "ice/crypto-aws-lc-rs", "stun/crypto-aws-lc-rs", "srtp/crypto-aws-lc-rs", "turn/crypto-aws-lc-rs", "sframe/crypto-aws-lc-rs"]
 
 [dependencies]
@@ -247,6 +258,10 @@ unicase.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+# The tests, examples and the interop peer run the `StrictRfc` profile, whose deterministic ECDSA
+# (RFC 8446 C.3, `with_deterministic_ecdsa`) needs the RFC 6979 signer: the feature is on for
+# them, while the library's default graph stays without it.
+crypto = { workspace = true, features = ["ecdsa-rfc6979"] }
 sansio.workspace = true
 shared.workspace = true
 ice.workspace = true
