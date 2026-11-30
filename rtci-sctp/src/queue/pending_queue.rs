@@ -279,6 +279,10 @@ pub(crate) struct ResetMarker {
     pub(crate) generation: u64,
     /// The Incoming SSN Reset Request of the peer this reset answers (RFC 6525 5.2.3).
     pub(crate) response_to: Option<u32>,
+    /// How many resets of `response_to` this stands for: 1, or the resets of a request for
+    /// every stream leaving together (`PendingQueue::push_reset_group`), whose stream is
+    /// then not told.
+    pub(crate) count: usize,
 }
 
 impl ResetMarker {
@@ -286,9 +290,35 @@ impl ResetMarker {
     pub(crate) fn new(stream_identifier: u16) -> Self {
         ResetMarker {
             stream_identifier,
+            count: 1,
             ..Default::default()
         }
     }
+}
+
+/// The peer's Incoming SSN Reset Request for every stream (RFC 6525 5.2.3): a reset of each
+/// stream this side held when it came, each waiting behind what was written to its stream
+/// before, as a marker queued on each stream would. The resets are kept as counts (perf-1: a
+/// marker was queued on every stream for each such request): those whose streams have nothing
+/// before them leave together, in the place their markers' arrival numbers give them; those
+/// behind data become ready as their streams send it. A reset becomes a marker in its stream's
+/// queue only when something is written to the stream behind it.
+#[derive(Debug)]
+struct ResetGroup {
+    rsn: u32,
+    /// `PendingQueue::alive_clock` when the request came: the streams it resets are those
+    /// held then.
+    at: u64,
+    /// Resets ready to leave: their streams had nothing queued, or have sent it.
+    ready: usize,
+    /// Resets still behind data queued on their streams.
+    waiting: usize,
+    /// Its ready resets have left once: those of the streams that had nothing queued.
+    first_left: bool,
+    /// The streams whose reset is a marker in their queue now.
+    materialised: FxHashSet<u16>,
+    /// The streams that had data queued and sent it, whose reset is ready and has not left.
+    drained: FxHashSet<u16>,
 }
 
 #[derive(Debug)]
@@ -314,6 +344,8 @@ struct StreamQueue {
     last_finish: u128,
     /// Round robin per packet: the turn the stream holds until its packet is full.
     turn: Option<u64>,
+    /// The arrival number of the entry pushed last.
+    last_pushed: u64,
 }
 
 /// The messages waiting to be sent, one queue per stream, and the stream scheduler (RFC 8260
@@ -361,6 +393,21 @@ pub(crate) struct PendingQueue {
     retired: BTreeMap<(u16, u64), Retired>,
     /// The streams whose head is a message with its numbers.
     numbered_heads: BTreeSet<u16>,
+    /// The peer's Incoming SSN Reset Requests for every stream waiting here, by the first of
+    /// the arrival numbers their resets took.
+    groups: BTreeMap<u64, ResetGroup>,
+    /// The groups with resets ready to leave.
+    groups_ready: BTreeSet<u64>,
+    /// The streams the association holds (`stream_opened`), each with `alive_clock` when it
+    /// came to hold the identifier.
+    alive: FxHashMap<u16, u64>,
+    /// While a group waits: each stream identifier given up since, with `alive_clock` then
+    /// and when it had been taken, in order.
+    closed_since: FxHashMap<u16, Vec<(u64, u64)>>,
+    /// Counts the changes of `alive` and the groups' arrivals: orders them.
+    alive_clock: u64,
+    /// The streams of `alive` with something queued.
+    alive_queued: usize,
     /// Messages numbered or looked at for numbers on this thread's queues (tests bound it).
     #[cfg(test)]
     pub(crate) numbering_walked: usize,
@@ -538,7 +585,14 @@ impl PendingQueue {
         };
         let (arrival, unit) = match q.entries.front() {
             None => {
+                let last_pushed = q.last_pushed;
                 self.streams.remove(&stream);
+                if self.alive.contains_key(&stream) {
+                    self.alive_queued -= 1;
+                }
+                if !self.groups.is_empty() {
+                    self.group_resets_ready(stream, last_pushed);
+                }
                 if self.packet_stream == Some(stream) {
                     self.packet_stream = None;
                     self.packet_used = 0;
@@ -642,14 +696,222 @@ impl PendingQueue {
     }
 
     fn push(&mut self, stream: u16, entry: PendingEntry) {
+        if !self.groups.is_empty() {
+            self.materialise_group_resets(stream);
+        }
         let arrival = self.next_arrival;
         self.next_arrival += 1;
+        self.push_at(stream, arrival, entry);
+    }
+
+    fn push_at(&mut self, stream: u16, arrival: u64, entry: PendingEntry) {
+        let created = !self.streams.contains_key(&stream);
         let q = self.streams.entry(stream).or_default();
         let was_empty = q.entries.is_empty();
         q.entries.push_back((arrival, entry));
+        q.last_pushed = arrival;
+        if created && self.alive.contains_key(&stream) {
+            self.alive_queued += 1;
+        }
         if was_empty {
             self.schedule(stream);
         }
+    }
+
+    /// The association holds stream `stream` from now on (an identifier held already stays
+    /// held: a stream replaced by another of the same identifier was never given up).
+    pub(crate) fn stream_opened(&mut self, stream: u16) {
+        if self.alive.contains_key(&stream) {
+            return;
+        }
+        self.alive_clock += 1;
+        self.alive.insert(stream, self.alive_clock);
+        if self.streams.contains_key(&stream) {
+            self.alive_queued += 1;
+        }
+    }
+
+    /// The association no longer holds stream `stream`.
+    pub(crate) fn stream_closed(&mut self, stream: u16) {
+        let Some(opened) = self.alive.remove(&stream) else {
+            return;
+        };
+        self.alive_clock += 1;
+        if self.streams.contains_key(&stream) {
+            self.alive_queued -= 1;
+        }
+        if !self.groups.is_empty() {
+            self.closed_since
+                .entry(stream)
+                .or_default()
+                .push((self.alive_clock, opened));
+        }
+    }
+
+    /// Whether the association held stream `stream` at `alive_clock` value `at` (that of a
+    /// group waiting).
+    fn alive_at(&self, stream: u16, at: u64) -> bool {
+        if self.alive.get(&stream).is_some_and(|opened| *opened < at) {
+            return true;
+        }
+        // Held then and given up since: the first time it was given up after `at`.
+        self.closed_since.get(&stream).is_some_and(|closed| {
+            let first = closed.partition_point(|(when, _)| *when < at);
+            closed.get(first).is_some_and(|(_, opened)| *opened < at)
+        })
+    }
+
+    /// Queues the resets of the peer's Incoming SSN Reset Request `rsn` for every stream: one
+    /// for each stream the association holds, each behind what was written to its stream
+    /// before, as a marker pushed on each stream would be. Returns how many.
+    pub(crate) fn push_reset_group(&mut self, rsn: u32) -> usize {
+        let count = self.alive.len();
+        if count == 0 {
+            return 0;
+        }
+        #[cfg(test)]
+        assert_eq!(
+            self.alive_queued,
+            self.alive
+                .keys()
+                .filter(|id| self.streams.contains_key(id))
+                .count(),
+            "streams held with something queued"
+        );
+        // The arrival numbers the markers would have taken, one per stream.
+        let block = self.next_arrival;
+        self.next_arrival += count as u64;
+        self.queue_len += count;
+        self.alive_clock += 1;
+        let waiting = self.alive_queued;
+        let ready = count - waiting;
+        if ready > 0 {
+            self.groups_ready.insert(block);
+        }
+        self.groups.insert(
+            block,
+            ResetGroup {
+                rsn,
+                at: self.alive_clock,
+                ready,
+                waiting,
+                first_left: false,
+                materialised: FxHashSet::default(),
+                drained: FxHashSet::default(),
+            },
+        );
+        count
+    }
+
+    /// Whether the reset of `stream` of the group `block` waits here without a marker.
+    fn group_holds(&self, block: u64, group: &ResetGroup, stream: u16) -> bool {
+        if group.materialised.contains(&stream) {
+            return false;
+        }
+        match self.streams.get(&stream) {
+            // Its stream had nothing queued (it leaves with the first ready resets), or sent
+            // what it had.
+            None => {
+                group.drained.contains(&stream)
+                    || (!group.first_left && self.alive_at(stream, group.at))
+            }
+            // Behind what was queued before the request, nothing pushed since.
+            Some(q) => q.last_pushed < block && self.alive_at(stream, group.at),
+        }
+    }
+
+    /// Something is written to `stream`: the resets of it the groups hold become markers in
+    /// its queue first, each where its arrival number puts it, so that what is written now
+    /// waits behind them as it would behind markers.
+    fn materialise_group_resets(&mut self, stream: u16) {
+        let ready_kind = !self.streams.contains_key(&stream);
+        let blocks: Vec<u64> = self
+            .groups
+            .iter()
+            .filter(|(block, group)| self.group_holds(**block, group, stream))
+            .map(|(block, _)| *block)
+            .collect();
+        for block in blocks {
+            let Some(group) = self.groups.get_mut(&block) else {
+                continue;
+            };
+            let rsn = group.rsn;
+            if ready_kind {
+                group.ready -= 1;
+                group.drained.remove(&stream);
+                if group.ready == 0 {
+                    self.groups_ready.remove(&block);
+                }
+            } else {
+                group.waiting -= 1;
+            }
+            group.materialised.insert(stream);
+            if group.ready == 0 && group.waiting == 0 {
+                self.remove_group(block);
+            }
+            self.push_at(
+                stream,
+                block,
+                PendingEntry::Reset(ResetMarker {
+                    stream_identifier: stream,
+                    generation: 0,
+                    response_to: Some(rsn),
+                    count: 1,
+                }),
+            );
+        }
+    }
+
+    /// The queue of `stream`, last pushed `last_pushed`, became empty: the resets of it the
+    /// groups held behind its data are ready.
+    fn group_resets_ready(&mut self, stream: u16, last_pushed: u64) {
+        let blocks: Vec<u64> = self
+            .groups
+            .iter()
+            .filter(|(block, group)| {
+                last_pushed < **block
+                    && !group.materialised.contains(&stream)
+                    && self.alive_at(stream, group.at)
+            })
+            .map(|(block, _)| *block)
+            .collect();
+        for block in blocks {
+            if let Some(group) = self.groups.get_mut(&block) {
+                group.waiting -= 1;
+                group.ready += 1;
+                group.drained.insert(stream);
+                self.groups_ready.insert(block);
+            }
+        }
+    }
+
+    fn remove_group(&mut self, block: u64) {
+        self.groups.remove(&block);
+        self.groups_ready.remove(&block);
+        if self.groups.is_empty() {
+            self.closed_since = FxHashMap::default();
+        }
+    }
+
+    /// The ready resets of group `block` leave together.
+    fn pop_group(&mut self, block: u64) -> Option<ResetMarker> {
+        let group = self.groups.get_mut(&block)?;
+        let count = group.ready;
+        self.queue_len = self.queue_len.checked_sub(count)?;
+        group.ready = 0;
+        group.first_left = true;
+        group.drained = FxHashSet::default();
+        let (rsn, done) = (group.rsn, group.waiting == 0);
+        self.groups_ready.remove(&block);
+        if done {
+            self.remove_group(block);
+        }
+        Some(ResetMarker {
+            stream_identifier: 0,
+            generation: 0,
+            response_to: Some(rsn),
+            count,
+        })
     }
 
     /// Enqueue one complete packetized message. An empty packetization is a
@@ -709,7 +971,14 @@ impl PendingQueue {
         if self.locked.is_some() {
             return None;
         }
-        let (_, stream) = *self.resets.first()?;
+        // By arrival, the resets of a group in the place of their markers.
+        let marker = self.resets.first().copied();
+        if let Some(&block) = self.groups_ready.first()
+            && marker.is_none_or(|(arrival, _)| block < arrival)
+        {
+            return self.pop_group(block);
+        }
+        let (_, stream) = marker?;
         let queue_len = self.queue_len.checked_sub(1)?;
         self.unschedule(stream);
         let entry = self.streams.get_mut(&stream)?.entries.pop_front();
@@ -946,11 +1215,16 @@ impl PendingQueue {
         self.n_bytes
     }
 
-    /// Whether anything written to `stream` waits here: a message, or part of one, or a reset.
+    /// Whether anything written to `stream` waits here: a message, or part of one, or a reset
+    /// (one of a group's included).
     pub(crate) fn holds_stream(&self, stream: u16) -> bool {
         self.streams
             .get(&stream)
             .is_some_and(|q| !q.entries.is_empty())
+            || self
+                .groups
+                .iter()
+                .any(|(block, group)| self.group_holds(*block, group, stream))
     }
 
     /// Whether a message is part sent: its remaining fragments go before a pause in sending.
@@ -1095,6 +1369,8 @@ impl PendingQueue {
             priorities: std::mem::take(&mut self.priorities),
             packet_budget: self.packet_budget,
             next_arrival: self.next_arrival,
+            alive: std::mem::take(&mut self.alive),
+            alive_clock: self.alive_clock,
             ..PendingQueue::default()
         };
         messages.into_iter().map(|(_, m)| m).collect()
@@ -1344,6 +1620,117 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// The resets of a request for every stream kept as a group (`push_reset_group`) leave as
+    /// one marker pushed on each stream held would: checked against such markers over random
+    /// writes, resets, streams taken and given up, requests, and sends (the association's
+    /// loop: the resets ready, then a chunk), under each scheduler, with and without
+    /// interleaving. The resets of one request that leave together are compared by count.
+    #[test]
+    fn a_group_of_resets_leaves_as_a_marker_on_each_stream_would() {
+        const STREAMS: u64 = 6;
+        let schedulers = [
+            StreamScheduler::FirstComeFirstServed,
+            StreamScheduler::RoundRobin,
+            StreamScheduler::RoundRobinPerPacket,
+            StreamScheduler::WeightedFairQueueing,
+        ];
+        for seed in 1..=300u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |bound: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % bound
+            };
+            let scheduler = schedulers[(seed % 4) as usize];
+            let interleaving = seed % 8 >= 4;
+            let mut grouped = scheduled(scheduler, interleaving);
+            let mut marked = scheduled(scheduler, interleaving);
+            grouped.set_packet_budget(3);
+            marked.set_packet_budget(3);
+            let mut alive: BTreeSet<u16> = BTreeSet::new();
+            for s in 0..3 {
+                grouped.stream_opened(s);
+                marked.stream_opened(s);
+                alive.insert(s);
+            }
+            let (mut next_id, mut next_rsn) = (0u64, 100u32);
+            for step in 0..400 {
+                let stream = next(STREAMS) as u16;
+                match next(16) {
+                    0..=4 => {
+                        let pieces: &[usize] = if next(3) == 0 { &[1, 1] } else { &[1] };
+                        let mut chunks = message(stream, next_id, pieces);
+                        let unordered = next(4) == 0;
+                        for c in &mut chunks {
+                            c.unordered = unordered;
+                        }
+                        grouped.push_message(chunks.clone());
+                        marked.push_message(chunks);
+                        next_id += 1;
+                    }
+                    5 => {
+                        for queue in [&mut grouped, &mut marked] {
+                            queue.push_reset(ResetMarker::new(stream));
+                        }
+                    }
+                    6 => {
+                        grouped.stream_opened(stream);
+                        marked.stream_opened(stream);
+                        alive.insert(stream);
+                    }
+                    7 => {
+                        grouped.stream_closed(stream);
+                        marked.stream_closed(stream);
+                        alive.remove(&stream);
+                    }
+                    8 | 9 => {
+                        let count = grouped.push_reset_group(next_rsn);
+                        for s in &alive {
+                            marked.push_reset(ResetMarker {
+                                stream_identifier: *s,
+                                response_to: Some(next_rsn),
+                                count: 1,
+                                ..Default::default()
+                            });
+                        }
+                        assert_eq!(alive.len(), count, "seed {seed} step {step}");
+                        next_rsn += 1;
+                    }
+                    _ => {
+                        // One turn of `Association::pop_pending_data_chunks_to_send`.
+                        let mut turns = vec![];
+                        for queue in [&mut grouped, &mut marked] {
+                            queue.start_packet();
+                            let mut resets: Vec<(Option<u32>, Option<u16>, usize)> = vec![];
+                            while let Some(r) = queue.pop_ready_reset() {
+                                let stream = r.response_to.is_none().then_some(r.stream_identifier);
+                                match resets.last_mut() {
+                                    Some((Some(rsn), None, n)) if r.response_to == Some(*rsn) => {
+                                        *n += r.count
+                                    }
+                                    _ => resets.push((r.response_to, stream, r.count)),
+                                }
+                            }
+                            let chunk = pop_next(queue)
+                                .map(|c| (c.stream_identifier, c.message_id, c.beginning_fragment));
+                            turns.push((resets, chunk));
+                        }
+                        assert_eq!(turns[0], turns[1], "seed {seed} step {step}");
+                    }
+                }
+                assert_eq!(marked.len(), grouped.len(), "seed {seed} step {step}");
+                for s in 0..STREAMS as u16 {
+                    assert_eq!(
+                        marked.holds_stream(s),
+                        grouped.holds_stream(s),
+                        "seed {seed} step {step}: stream {s}"
+                    );
+                }
+            }
+        }
     }
 
     fn pop_next(queue: &mut PendingQueue) -> Option<ChunkPayloadData> {
