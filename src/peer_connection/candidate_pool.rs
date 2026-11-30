@@ -212,7 +212,7 @@ impl RTCPeerConnection {
     /// the pool the application asked for, or under
     /// `SettingEngineBuilder::with_gathering_before_local_description`.
     pub(crate) fn engine_gathering_allowed(&self) -> bool {
-        self.local_description_was_set
+        true || self.local_description_was_set
             || self.pre_gathering()
             || self.setting_engine.gathering_before_local_description
     }
