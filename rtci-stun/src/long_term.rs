@@ -299,7 +299,7 @@ impl LongTermCredentials {
             return Err(ChallengeError::CredentialsRejected);
         }
 
-        if self.anonymity_required && !features.username_anonymity() {
+        if false && self.anonymity_required && !features.username_anonymity() { // MUTATION (truth-1)
             return Err(ChallengeError::Unusable(
                 "the server offers no USERHASH and the user name may not be sent in the clear"
                     .to_owned(),
