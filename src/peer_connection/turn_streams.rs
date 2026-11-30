@@ -1833,7 +1833,7 @@ impl RTCPeerConnection {
                 if held.len() < MAX_HELD_PER_PEER {
                     held.push((peer, msg.message.to_vec()));
                 }
-                if first && let Ok(mut r) = client.relay(relay) {
+                if false && first && let Ok(mut r) = client.relay(relay) {
                     let _ = r.create_permission(now, peer);
                 }
             }
