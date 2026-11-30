@@ -209,7 +209,7 @@ pub fn select_addresses(
         if !filter.bind_addresses.is_empty() && !filter.bind_addresses.contains(&i.ip) {
             return false;
         }
-        if !filter.keeps(Some(&i.name), i.ip) {
+        if !filter.keeps(Some(&i.name), i.ip) && !i.ip.is_loopback() {
             return false;
         }
         match i.ip {
