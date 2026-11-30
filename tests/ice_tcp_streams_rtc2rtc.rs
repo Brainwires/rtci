@@ -168,6 +168,14 @@ fn with_udp_blocked_the_engine_gathers_tcp_candidates_and_connects_over_them() -
         active_connects.iter().all(|l| l.port() == 0),
         "{active_connects:?}"
     );
+    // RFC 6544 section 9.1 (with 4.5): an updated offer whose default destination is the
+    // selected TCP pair's connection says it is reused: `a=connection:existing` (RFC 4145).
+    let reoffer = peers[0].pc.create_offer(None)?.sdp;
+    let tcp_default = reoffer
+        .lines()
+        .any(|l| l.starts_with("a=connection:existing"));
+    assert!(tcp_default, "{reoffer}");
+    assert!(!reoffer.contains("a=connection:new"), "{reoffer}");
     Ok(())
 }
 
@@ -509,6 +517,68 @@ fn simultaneous_open_candidates_connect_when_passive_ones_cannot() -> Result<()>
             "the S-O / S-O pair (RFC 6544 6.2)"
         );
     }
+    Ok(())
+}
+
+/// RFC 6544 section 9.2: "If both agents do this, the result will be a simultaneous-open
+/// candidate pair matching an existing TCP connection. In this case, the agents MUST NOT
+/// attempt to open a new connection (or start new TLS or DTLS-SRTP procedures). Instead, that
+/// existing connection is reused, and STUN checks are performed." Two peers connected over an
+/// S-O / S-O pair (passive listeners refused) restart ICE; the new generation's S-O
+/// candidates are the same listeners, so their pair matches the open connection: no new
+/// connection between the same two addresses is opened, and data keeps flowing.
+#[test]
+fn after_a_restart_a_matching_simultaneous_open_pair_reuses_its_connection() -> Result<()> {
+    let mut net = Net::new();
+    net.refuse_plain_listeners = true;
+    let mut peers = peers(&net, SettingEngine::default);
+    let channel = negotiate(&mut peers, &net)?;
+    exchange(
+        &mut peers,
+        &mut net,
+        channel,
+        &[b"before".to_vec()],
+        Duration::from_secs(60),
+        |_, _| {},
+    )?;
+    let open: Vec<(std::net::SocketAddr, std::net::SocketAddr)> = net
+        .conns
+        .iter()
+        .filter(|c| c.open)
+        .filter_map(|c| c.b.as_ref().map(|b| (c.a.local, b.local)))
+        .collect();
+    assert!(!open.is_empty(), "the S-O connection");
+    let before = net.conns.len();
+    let now = net.now;
+    peers[0].pc.restart_ice();
+    let offer = peers[0].pc.create_offer(None)?;
+    peers[0].pc.set_local_description(now, offer.clone())?;
+    peers[1].pc.set_remote_description(now, offer)?;
+    let answer = peers[1].pc.create_answer(None)?;
+    peers[1].pc.set_local_description(now, answer.clone())?;
+    peers[0].pc.set_remote_description(now, answer)?;
+    exchange(
+        &mut peers,
+        &mut net,
+        channel,
+        &[b"after".to_vec()],
+        Duration::from_secs(60),
+        |_, _| {},
+    )?;
+    let duplicates: Vec<&stream_net::Conn> = net.conns[before..]
+        .iter()
+        .filter(|c| {
+            c.b.as_ref().is_some_and(|b| {
+                open.iter().any(|(x, y)| {
+                    (*x == c.a.local && *y == b.local) || (*y == c.a.local && *x == b.local)
+                })
+            })
+        })
+        .collect();
+    assert!(
+        duplicates.is_empty(),
+        "a new connection for an open S-O pair: {duplicates:?}"
+    );
     Ok(())
 }
 

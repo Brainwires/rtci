@@ -6,25 +6,25 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 625; rows that
-  apply: 5135.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5128 of 5135 (99.9 %).
-- Tested as the default (`tested`): 5088 of 5135 (99.1 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 7: 0 untested, 4 partial, 3 missing, 0 violated.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 623; rows that
+  apply: 5137.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5132 of 5137 (99.9 %).
+- Tested as the default (`tested`): 5092 of 5137 (99.1 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 5: 0 untested, 4 partial, 1 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 0 | 0 |
 | C | partly implemented | 3 | 0 |
-| D | not implemented | 3 | 0 |
+| D | not implemented | 1 | 0 |
 | E | cannot be met or observed inside this engine | 13 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 47 | 26 |
+| all | | 45 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 6 rows, 1 of size S, 5 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 4 rows, 1 of size S, 3 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 1 row.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| ice (truth-1) | 0 | 3 | 3 | 1 | 0 | 7 | 2 | 5 | 0 |
+| ice (truth-1) | 0 | 3 | 1 | 1 | 0 | 5 | 2 | 3 | 0 |
 
 ## Rows
 
@@ -75,8 +75,6 @@ Sorted by class, then owner, size and ID.
 | RFC8656-3.7-1 | `rfc8656.md` | Application not using DF assumes a path MTU of 1280 | partial | C | Compute the largest TURN-carried datagram against 1280 and test it | S | ice (truth-1) |
 | RFC8656-21.1.6-1 | `rfc8656.md` | If the username reveals the user, use USERHASH or (D)TLS to the server | partial | C | Over UDP / TCP to a server without USERHASH: tell the application, or refuse unless it allows a clear user name | M | ice (truth-1) |
 | RFC8828-5.2-1 | `rfc8828.md` | Mode 1: use all network interfaces to reach STUN servers, TURN ... | partial | C | TURN over UDP from every UDP base, not only the first of the server's family | M | ice (truth-1) |
-| RFC6544-4.5-4 | `rfc6544.md` | TCP default candidate: include a=setup and a=connection (RFC 4145) | missing | D | Write `a=connection` (RFC 4145) when the default candidate is TCP; the answerer's `a=setup` already meets RFC 4145 as the DTLS role | M | ice (truth-1) |
-| RFC6544-9.1-1 | `rfc6544.md` | Updated offer uses RFC 4145 attributes to say the existing connection ... | missing | D | `a=connection:existing` in an updated offer whose TCP default connection stays (with RFC6544-4.5-4) | M | ice (truth-1) |
 | RFC8839-4.3.4-3 | `rfc8839.md` | Failed checklist: controlling agent offers the stream with port zero | missing | D | A controlling agent offers a stream whose checklist failed with port 0 | M | ice (truth-1) |
 | RFC8489-6.2.3-1 | `rfc8489.md` | TLS_DHE_RSA / TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 implemented for ... | partial | E | rustls implements no DHE suite; the ECDHE_RSA suite is offered. To be decided: n/a for the DHE half (BCP 195 / RFC 9325 deprecates DHE) with a test for the ECDHE suite | S | ice (truth-1) |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
@@ -94,7 +92,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-81 rows: 20 of class B, 29 of class C, 9 of class D, 7 of class E, 16 of class F. The note of each row says how it was closed.
+83 rows: 20 of class B, 29 of class C, 11 of class D, 7 of class E, 16 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -152,7 +150,9 @@ Sorted by class, then owner, size and ID.
 | RFC5109-14.1-5 | `rfc5109.md` | Separate-stream SDP: own m= line, a=rtpmap:<pt> ulpfec/<rate>, ... | D | tested |
 | RFC5109-14.3-1 | `rfc5109.md` | Offerer of a separate FEC stream implements RFC 3388 grouping and RFC ... | D | tested |
 | RFC5109-7.2-2 | `rfc5109.md` | FEC packet SSRC SHALL equal the SSRC of the media stream it protects | D | tested |
+| RFC6544-4.5-4 | `rfc6544.md` | TCP default candidate: include a=setup and a=connection (RFC 4145) | D | tested |
 | RFC6544-6.1-3 | `rfc6544.md` | Keep a connection made in parallel if it matches the new offer; else ... | D | tested |
+| RFC6544-9.1-1 | `rfc6544.md` | Updated offer uses RFC 4145 attributes to say the existing connection ... | D | tested |
 | RFC8445-5.1.1.4-2 | `rfc8445.md` | Keep srflx bindings alive with Binding requests to the server | D | tested |
 | RFC8835-3.5-3 | `rfc8835.md` | SCTP I-DATA (RFC 8260) | D | tested |
 | RFC8835-3.5-6 | `rfc8835.md` | Protocol identification in the DTLS handshake (ALPN webrtc / ... | D | tested |

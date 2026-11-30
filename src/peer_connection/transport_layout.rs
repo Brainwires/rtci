@@ -891,6 +891,7 @@ impl RTCPeerConnection {
                 // 5.2.1: port 9, `c=IN IP4 0.0.0.0` and `a=rtcp:9 IN IP4 0.0.0.0`), not the
                 // default transport's.
                 set_default_destination(m, std::net::Ipv4Addr::UNSPECIFIED.into(), 9);
+                crate::peer_connection::sdp::set_tcp_connection(m, None);
                 m.attributes.push(Attribute::new(
                     "ice-ufrag".to_owned(),
                     Some(ufrag.to_owned()),

@@ -1209,10 +1209,11 @@ pub(crate) const ATTR_KEY_RTCP: &str = "rtcp";
 
 /// The default candidate of a section (RFC 8839 section 4.2.1.2: the one "most likely to
 /// work": a relayed candidate, else a server-reflexive one, else a host candidate; RTP,
-/// component 1), as (address, port). UDP candidates are preferred, as the m= line says UDP.
+/// component 1), as (address, port, whether it is TCP). UDP candidates are preferred, as the m=
+/// line says UDP (RFC 6544 section 4.3), and a simultaneous-open one is the last choice.
 /// A candidate whose address is not an IP address (an mDNS name) is never the default (the
 /// mDNS ICE candidates draft, section 3.1.2.2: the `c=` line then says 0.0.0.0 and port 9).
-fn default_candidate(candidates: &[RTCIceCandidate]) -> Option<(std::net::IpAddr, u16)> {
+fn default_candidate(candidates: &[RTCIceCandidate]) -> Option<(std::net::IpAddr, u16, bool)> {
     use crate::peer_connection::transport::ice::candidate_type::RTCIceCandidateType as Type;
     use crate::peer_connection::transport::ice::protocol::RTCIceProtocol;
     let rank = |c: &RTCIceCandidate| -> u8 {
@@ -1230,11 +1231,50 @@ fn default_candidate(candidates: &[RTCIceCandidate]) -> Option<(std::net::IpAddr
         .min_by_key(|(c, _)| {
             (
                 c.protocol != RTCIceProtocol::Udp,
+                // RFC 6544 section 4.3: "the default SHOULD NOT be a simultaneous-open
+                // candidate".
+                c.tcp_type == crate::peer_connection::transport::ice::candidate::RTCIceTcpCandidateType::SimultaneousOpen,
                 rank(c),
                 std::cmp::Reverse(c.priority),
             )
         })
-        .map(|(c, ip)| (ip, c.port))
+        .map(|(c, ip)| (ip, c.port, c.protocol == RTCIceProtocol::Tcp))
+}
+
+/// `a=connection` (RFC 4145 section 5).
+pub(crate) const ATTR_KEY_CONNECTION: &str = "connection";
+
+/// RFC 6544 section 4.5: "If the default candidate is TCP-based, the agent MUST include the
+/// a=setup and a=connection attributes from RFC 4145, following the procedures defined there
+/// as if ICE were not in use." `a=setup` is always there (the DTLS role, RFC 8842: section
+/// 4.5 has a=setup "utilized strictly to determine the direction of the DTLS handshake");
+/// this writes `a=connection` when the section's default destination is a TCP candidate:
+/// `new` for a connection still to be opened, `existing` when it is the selected pair's, which
+/// an updated offer keeps (RFC 6544 section 9.1, RFC 4145 section 5). A UDP default carries
+/// none.
+pub(crate) fn set_tcp_connection(m: &mut MediaDescription, connection: Option<&str>) {
+    m.attributes.retain(|a| a.key != ATTR_KEY_CONNECTION);
+    if let Some(value) = connection {
+        m.attributes.push(sdp::description::common::Attribute::new(
+            ATTR_KEY_CONNECTION.to_owned(),
+            Some(value.to_owned()),
+        ));
+    }
+}
+
+/// Whether one of the section's `a=candidate` lines is a TCP candidate on `ip` and `port`.
+fn candidate_line_is_tcp(m: &MediaDescription, ip: std::net::IpAddr, port: u16) -> bool {
+    m.attributes
+        .iter()
+        .filter(|a| a.key == "candidate")
+        .filter_map(|a| a.value.as_deref())
+        .any(|value| {
+            let tokens: Vec<&str> = value.split_whitespace().collect();
+            tokens.len() > 5
+                && tokens[2].eq_ignore_ascii_case("tcp")
+                && tokens[4].parse::<std::net::IpAddr>().ok() == Some(ip)
+                && tokens[5].parse::<u16>().ok() == Some(port)
+        })
 }
 
 /// Puts a default destination in a section: the `m=` port and `c=` address, and the `a=rtcp`
@@ -1345,9 +1385,10 @@ pub(crate) fn add_candidates_to_media_descriptions(
     // the m= and c= lines carry the default candidate's port and address (the dummy 9 and
     // 0.0.0.0 stand for "no candidates yet").
     if m.media_name.port.value != 0
-        && let Some((ip, port)) = default_candidate(candidates)
+        && let Some((ip, port, tcp)) = default_candidate(candidates)
     {
         set_default_destination(&mut m, ip, port);
+        set_tcp_connection(&mut m, tcp.then_some("new"));
     }
 
     if ice_gathering_state != RTCIceGatheringState::Complete {
@@ -2581,8 +2622,10 @@ pub(crate) fn tagged_section<'a>(
 }
 
 /// The BUNDLE attributes this endpoint writes (RFC 8859 categories IDENTICAL and TRANSPORT).
-const BUNDLE_ATTRIBUTES: [&str; 11] = [
+const BUNDLE_ATTRIBUTES: [&str; 12] = [
     ATTR_KEY_RTCP,
+    // RFC 8859 section 5.40 (RFC 4145 `connection`): TRANSPORT.
+    ATTR_KEY_CONNECTION,
     ecn::ATTR_KEY_ECN_CAPABLE_RTP,
     "ice-ufrag",
     "ice-pwd",
@@ -3441,6 +3484,9 @@ impl RTCPeerConnection {
             }
             if let Some((ip, port)) = params.selected_destination {
                 set_default_destination(m, ip, port);
+                // The selected pair's connection goes on (RFC 6544 section 9.1).
+                let tcp = candidate_line_is_tcp(m, ip, port);
+                set_tcp_connection(m, tcp.then_some("existing"));
             }
             for value in &params.remote_candidates {
                 m.attributes.push(sdp::description::common::Attribute::new(

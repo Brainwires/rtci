@@ -555,6 +555,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A TCP default candidate carries `a=connection`; a simultaneous-open candidate is never the
+  default** (`conf/truth-1-ice-turn`, RFC 6544 sections 4.3, 4.5 and 9.1). A section whose
+  `m=` / `c=` destination is a TCP candidate now says `a=connection:new`, or
+  `a=connection:existing` once the selected pair's TCP connection is the destination of an
+  updated offer (RFC 4145); a UDP default carries none. With TCP candidates only, an S-O
+  candidate is taken last.
+
 - **The Refresh deleting an unusable TURN allocation is retransmitted over UDP**
   (`conf/truth-1-ice-turn`, RFC 8656 section 7.3). When a server answered an Allocate with an
   allocation the client cannot use (a family not asked for, an address no peer can send to),
