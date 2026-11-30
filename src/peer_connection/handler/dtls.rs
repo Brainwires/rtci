@@ -104,6 +104,13 @@ impl<'a> DtlsHandler<'a> {
         self.ctx.close_requested = Some(now);
     }
 
+    /// The next record already queued for the wire, without what `poll_write` also does
+    /// (start a requested handshake, queue a requested `close_notify`): for a flush that
+    /// passes writes through one at a time and must not let the alert overtake them.
+    pub(crate) fn take_queued_write(&mut self) -> Option<TaggedRTCMessageInternal> {
+        self.ctx.write_outs.pop_front()
+    }
+
     /// Queues the `close_notify` for every connection and closes the endpoint. A no-op before
     /// DTLS has started or once the transport is closed.
     fn queue_close_notify(&mut self, now: Instant) -> Result<()> {
@@ -696,6 +703,11 @@ impl<'a>
                                 msg.transport.peer_addr
                             );
                         }
+                        // RFC 8446 appendix E.1.4: the exporter secret "SHOULD be erased as
+                        // soon as possible". The DTLS-SRTP keys, above, are the one export
+                        // this engine makes of an association (RFC 5764 section 4.2; a
+                        // re-keying is a new association), so it goes now.
+                        dtls_endpoint.forget_exporter_secret(msg.transport.peer_addr);
                     }
                     EndpointEvent::ApplicationData(message) => {
                         debug!("recv dtls application RAW {:?}", msg.transport.peer_addr);

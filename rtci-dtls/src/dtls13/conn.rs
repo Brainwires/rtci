@@ -130,8 +130,18 @@ impl Ranges {
 }
 
 /// A handshake message being put together from its fragments (RFC 9147 section 5.5).
+/// What a CertificateRequest of the handshake asked for: its signature schemes, its
+/// oid_filters and its certificate_authorities.
+pub(crate) type CertificateRequested = (
+    Vec<u16>,
+    Vec<super::certificate_checks::OidFilter>,
+    Vec<Vec<u8>>,
+);
+
 struct Reassembly {
     handshake_type: u8,
+    /// The epoch of the records its fragments came in: one message is in one epoch.
+    epoch: u64,
     data: Vec<u8>,
     received: Ranges,
 }
@@ -383,9 +393,17 @@ pub(crate) struct Conn13 {
     fatal_alert_sent: Option<(u8, usize)>,
     /// The error alert the peer ended the association with, if it did.
     fatal_alert_received: Option<u8>,
+    /// Every alert read, as (level, description): for the tests of what the peer sent.
+    #[cfg(test)]
+    pub(crate) alerts_read: Vec<(u8, u8)>,
     /// A KeyUpdate of this side is waiting for its ACK, and whether another was asked for
     /// meanwhile.
     key_update_requested_by_peer: bool,
+    /// This side sent a KeyUpdate with update_requested and has had no KeyUpdate from the
+    /// peer since: RFC 9846 section 4.7.3, "Until receiving a subsequent KeyUpdate from the
+    /// peer, the sender MUST NOT send another KeyUpdate with request_update set to
+    /// "update_requested"".
+    awaiting_peer_key_update: bool,
     connection_id_request_outstanding: bool,
     connection_id_requests_received: u32,
     /// When a flight was last sent, answered or acknowledged.
@@ -399,7 +417,7 @@ pub(crate) struct Conn13 {
     pub(crate) client_hello: Vec<u8>,
     pub(crate) hello_retry_seen: bool,
     pub(crate) offered_extensions: Vec<u16>,
-    pub(crate) certificate_requested: Option<(Vec<u16>, Vec<super::certificate_checks::OidFilter>)>,
+    pub(crate) certificate_requested: Option<CertificateRequested>,
     pub(crate) peer_signature_scheme: Option<SignatureHashAlgorithm>,
     /// The server's: the secret of the cookies of a cookie exchange it runs itself, and the
     /// cookie a caller has already verified for it.
@@ -512,7 +530,10 @@ impl Conn13 {
             closed_by_peer: false,
             fatal_alert_sent: None,
             fatal_alert_received: None,
+            #[cfg(test)]
+            alerts_read: Vec::new(),
             key_update_requested_by_peer: false,
+            awaiting_peer_key_update: false,
             connection_id_request_outstanding: false,
             connection_id_requests_received: 0,
             last_flight_activity: None,
@@ -1646,6 +1667,18 @@ impl Conn13 {
         }
 
         let number = RecordNumber { epoch, sequence };
+        // RFC 8446 section 5.4: "Implementations MUST NOT send Handshake and Alert records
+        // that have a zero-length TLSInnerPlaintext.content; if such a message is received,
+        // the receiving implementation MUST terminate the connection with an
+        // "unexpected_message" alert."
+        if content.is_empty()
+            && (content_type == CONTENT_TYPE_HANDSHAKE || content_type == CONTENT_TYPE_ALERT)
+        {
+            return Err(refuse(
+                alert::UNEXPECTED_MESSAGE,
+                Error::Other("an empty Handshake or Alert record".to_owned()),
+            ));
+        }
         match content_type {
             CONTENT_TYPE_HANDSHAKE => {
                 let outcome = self.read_handshake_record(number, &content, true)?;
@@ -1764,16 +1797,23 @@ impl Conn13 {
             return Err(decode_error(Error::ErrBufferTooSmall));
         };
         debug!("<- alert {description}");
+        #[cfg(test)]
+        self.alerts_read.push((*_level, *description));
         match *description {
-            // RFC 8446 section 6.1: both are closure alerts, and "Any data received after a
-            // closure alert has been received MUST be ignored" (RFC 9147 section 5.10). A
-            // user_canceled ends the reading as a close_notify does (the close_notify that
-            // "SHOULD" follow it is not read any more); the answer is this side's own
-            // close_notify.
-            alert::CLOSE_NOTIFY | alert::USER_CANCELED => {
+            // RFC 9846 section 6.1 (which obsoletes RFC 8446): after a close_notify "Any data
+            // received ... MUST be ignored" (RFC 9147 section 5.10); the answer is this
+            // side's own close_notify.
+            alert::CLOSE_NOTIFY => {
                 self.closed_by_peer = true;
                 self.closed = true;
                 self.send_alert(alert::CLOSE_NOTIFY);
+                Ok(())
+            }
+            // RFC 9846 section 6.1: a user_canceled "MUST be followed by a "close_notify"",
+            // and "Receiving implementations SHOULD continue to read data from the peer until
+            // a "close_notify" is received". It is noted, and the reading goes on.
+            alert::USER_CANCELED => {
+                debug!("dtls 1.3: the peer sent user_canceled; reading until its close_notify");
                 Ok(())
             }
             // Section 6.2: every other alert is an error alert, whatever its level says.
@@ -1835,11 +1875,36 @@ impl Conn13 {
                         .entry(fragment.message_seq)
                         .or_insert(Reassembly {
                             handshake_type: fragment.handshake_type,
+                            epoch: number.epoch,
                             data: vec![0; fragment.length],
                             received: Ranges::default(),
                         })
                 }
             };
+            // RFC 8446 section 5.1: "Handshake messages MUST NOT span key changes.
+            // Implementations MUST verify that all messages immediately preceding a key change
+            // align with a record boundary; if not, then they MUST terminate the connection
+            // with an "unexpected_message" alert." In DTLS a message's fragments carry its
+            // sequence number and offset (RFC 9147 section 5.5), so the check is that they
+            // all came in one epoch. An unprotected fragment proves nothing: one of epoch 0
+            // never joins a protected message, and gives way to a protected one.
+            if entry.epoch != number.epoch {
+                if !authenticated {
+                    continue;
+                }
+                if entry.epoch != 0 {
+                    return Err(refuse(
+                        alert::UNEXPECTED_MESSAGE,
+                        Error::Other("a handshake message spans a key change".to_owned()),
+                    ));
+                }
+                *entry = Reassembly {
+                    handshake_type: fragment.handshake_type,
+                    epoch: number.epoch,
+                    data: vec![0; fragment.length],
+                    received: Ranges::default(),
+                };
+            }
             if entry.handshake_type != fragment.handshake_type
                 || entry.data.len() != fragment.length
             {
@@ -2087,11 +2152,18 @@ impl Conn13 {
         if self.send_epoch() >= MAX_SEND_EPOCH {
             return Err(Error::ErrSequenceNumberOverflow);
         }
+        // RFC 9846 section 4.7.3: no second update_requested before the peer's KeyUpdate;
+        // this side's keys are updated all the same.
+        let request_update = request_update && !self.awaiting_peer_key_update;
         self.send_post_handshake(
             FlightKind::KeyUpdate,
             KEY_UPDATE,
             key_update(request_update),
-        )
+        )?;
+        if request_update {
+            self.awaiting_peer_key_update = true;
+        }
+        Ok(())
     }
 
     /// The peer acknowledged this side's KeyUpdate: the next sending keys take over.
@@ -2264,6 +2336,7 @@ impl Conn13 {
             }
             KEY_UPDATE => {
                 let update_requested = parse_key_update(body)?;
+                self.awaiting_peer_key_update = false;
                 self.advance_read_keys()
                     .map_err(|err| refuse(alert::INTERNAL_ERROR, err))?;
                 if update_requested {

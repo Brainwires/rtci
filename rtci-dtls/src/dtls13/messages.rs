@@ -435,8 +435,10 @@ pub(crate) fn certificate_request(context: &[u8], signature_schemes: &[u16]) -> 
     body
 }
 
-/// A CertificateRequest as read: its context, signature schemes and oid_filters.
-pub(crate) type CertificateRequestParts<'a> = (&'a [u8], Vec<u16>, Vec<OidFilter>);
+/// A CertificateRequest as read: its context, signature schemes, oid_filters and the
+/// distinguished names of its certificate_authorities (RFC 8446 section 4.2.4; empty without
+/// the extension).
+pub(crate) type CertificateRequestParts<'a> = (&'a [u8], Vec<u16>, Vec<OidFilter>, Vec<Vec<u8>>);
 
 /// Reads a CertificateRequest: its context, the signature schemes it lists and its
 /// oid_filters (RFC 8446 section 4.2.5; empty without the extension). Other extensions are
@@ -463,11 +465,38 @@ pub(crate) fn parse_certificate_request(
         Some(data) => parse_oid_filters(data).map_err(decode_error)?,
         None => vec![],
     };
+    let authorities = match find_extension(&extensions, EXT_CERTIFICATE_AUTHORITIES) {
+        Some(data) => parse_certificate_authorities(data).map_err(decode_error)?,
+        None => vec![],
+    };
     Ok((
         context,
         parse_u16_list(schemes).map_err(decode_error)?,
         oid_filters,
+        authorities,
     ))
+}
+
+/// The distinguished names of a certificate_authorities extension (RFC 8446 section 4.2.4):
+/// `DistinguishedName authorities<3..2^16-1>`, each `opaque DistinguishedName<1..2^16-1>`, the
+/// DER of an X.501 Name.
+pub(crate) fn parse_certificate_authorities(data: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut reader = Reader::new(data);
+    let list = reader.vec16()?;
+    reader.finish()?;
+    let mut names = Reader::new(list);
+    let mut authorities = vec![];
+    while !names.is_empty() {
+        let name = names.vec16()?;
+        if name.is_empty() {
+            return Err(Error::ErrLengthMismatch);
+        }
+        authorities.push(name.to_vec());
+    }
+    if authorities.is_empty() {
+        return Err(Error::ErrLengthMismatch);
+    }
+    Ok(authorities)
 }
 
 /// A KeyUpdate message (RFC 8446 section 4.6.3).

@@ -1364,7 +1364,15 @@ fn test_unauthenticated_requests_are_answered_400_or_401() {
         assert_eq!(response.transaction_id, request.transaction_id, "{what}");
         assert_eq!(error_code(response), code, "{what}");
         // Nothing to sign it with, and nothing in it but the code: no reflection of any use.
+        // RFC 8489 section 9.1.3: "If any of these checks fail, the server MUST NOT include a
+        // MESSAGE-INTEGRITY, MESSAGE-INTEGRITY-SHA256, or USERNAME attribute in the error
+        // response."
         assert!(!response.contains(ATTR_MESSAGE_INTEGRITY), "{what}");
+        assert!(
+            !response.contains(stun::attributes::ATTR_MESSAGE_INTEGRITY_SHA256),
+            "{what}"
+        );
+        assert!(!response.contains(ATTR_USERNAME), "{what}");
         assert!(response.contains(ATTR_FINGERPRINT), "{what}");
         assert!(response.raw.len() <= request.raw.len(), "{what}");
         assert_eq!(response.raw.len(), 36, "{what}");

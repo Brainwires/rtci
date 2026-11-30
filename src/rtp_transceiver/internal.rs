@@ -52,6 +52,12 @@ pub(crate) struct RTCRtpTransceiverInternal {
     /// The application set codec preferences (`setCodecPreferences` with a non-empty list),
     /// as opposed to the list a remote description left in `preferred_codecs`.
     application_codec_preferences: bool,
+    /// The formats of the last remote answer's section, in its order, with this endpoint's
+    /// payload types, RTX included (`preferred_codecs` has the exact matches first and the
+    /// RTX formats last). Empty when the most recent answer is this endpoint's own (its
+    /// formats are `preferred_codecs`, in that order). RFC 9429 section 5.2.2: a later
+    /// offer's formats "MUST be generated in the same order as in the most recent answer".
+    answer_format_order: Vec<PayloadType>,
     /// W3C `[[Stopping]]`: `stop()` was called, or the transceiver is stopped. Its direction
     /// reads "stopped" and offers reject its m= section.
     stopping: bool,
@@ -267,6 +273,7 @@ impl RTCRtpTransceiverInternal {
             local_codec_preferences: vec![],
             send_codecs_from_remote: false,
             application_codec_preferences: false,
+            answer_format_order: vec![],
             stopping: false,
             stopped: false,
             receptive: false,
@@ -798,6 +805,17 @@ impl RTCRtpTransceiverInternal {
                 .filter_map(|p| available.iter().find(|a| a.payload_type == p.payload_type))
                 .cloned()
                 .collect();
+            // A remote answer's order, RTX formats in their places (RFC 9429 section 5.2.2:
+            // "the media formats on the "m=" line MUST be generated in the same order as in
+            // the most recent answer").
+            if !self.answer_format_order.is_empty() {
+                ordered.sort_by_key(|codec| {
+                    self.answer_format_order
+                        .iter()
+                        .position(|pt| *pt == codec.payload_type)
+                        .unwrap_or(usize::MAX)
+                });
+            }
             for codec in available {
                 if !ordered.iter().any(|o| o.payload_type == codec.payload_type) {
                     ordered.push(codec);
@@ -944,6 +962,8 @@ impl RTCRtpTransceiverInternal {
     /// application did since (direction, track, stop, the mid, which the caller handles) stays.
     pub(crate) fn restore_negotiated_state(&mut self, saved: &RTCRtpTransceiverInternal) {
         self.preferred_codecs.clone_from(&saved.preferred_codecs);
+        self.answer_format_order
+            .clone_from(&saved.answer_format_order);
         self.send_codecs_from_remote = saved.send_codecs_from_remote;
         self.remote_bandwidth = saved.remote_bandwidth;
         self.remote_rtcp_xr.clone_from(&saved.remote_rtcp_xr);
@@ -1137,12 +1157,38 @@ impl RTCRtpTransceiverInternal {
                 ),
             )
         };
-        if filtered_codecs.is_empty() {
+        let matched_preferences = !filtered_codecs.is_empty();
+        if !matched_preferences {
             (filtered_codecs, send_codecs) = Self::match_remote_codecs(
-                remote_codecs,
+                remote_codecs.clone(),
                 media_engine.codecs_for_section(self.kind, sframe),
             );
-        } else if answers {
+        }
+        // RFC 9429 section 5.2.2: a later offer lists its formats "in the same order as in the
+        // most recent answer". `filtered_codecs` has the exact matches first and the RTX
+        // formats last; `send_codecs` is the same list entry for entry in the remote
+        // numbering, which places each in the remote section. A remote offer is answered by
+        // this endpoint, whose answer lists `filtered_codecs` as they are.
+        let answer_format_order = if answers {
+            let place = |remote: PayloadType| {
+                media
+                    .media_name
+                    .formats
+                    .iter()
+                    .position(|format| format.parse::<PayloadType>().ok() == Some(remote))
+                    .unwrap_or(usize::MAX)
+            };
+            let mut placed: Vec<(usize, PayloadType)> = filtered_codecs
+                .iter()
+                .zip(&send_codecs)
+                .map(|(local, remote)| (place(remote.payload_type), local.payload_type))
+                .collect();
+            placed.sort_by_key(|(at, _)| *at);
+            placed.into_iter().map(|(_, local)| local).collect()
+        } else {
+            vec![]
+        };
+        if matched_preferences && answers {
             // A remote answer: what this endpoint sends is chosen among the answer's formats
             // it can send, not among the ones its codec preferences offered (RFC 9429 section
             // 5.11: "choose the media format to send as the most preferred media format from
@@ -1165,6 +1211,7 @@ impl RTCRtpTransceiverInternal {
         let result = self.set_codec_preferences(filtered_codecs, media_engine);
         self.local_codec_preferences = local;
         result?;
+        self.answer_format_order = answer_format_order;
         // RFC 9429 section 5.10: for each format of a remote description "the implementation
         // records the payload type to be used in outgoing RTP packets when sending each
         // specified media format", and section 5.11: "The payload type mapping from the remote

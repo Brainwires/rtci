@@ -32,7 +32,7 @@ states something true and checkable.
 | Verdict | Meaning |
 |---|---|
 | `tested` | Implemented, and a test that would fail if the behaviour broke exercises production code. |
-| `setting` | The clause's behaviour is implemented and has a test that fails without it; it is selected by the named setting; the default differs because the named browser cell or deployed peer cannot interoperate with it, or because a named test of the repository measured it worse ("measured", below). |
+| `setting` | The clause's behaviour is implemented and has a test that fails without it; it is selected by the named setting; the default differs on one of the grounds of "Grounds for a default that is not the RFC text" below, cited: the standards bodies' current work, libwebrtc as shipped in Chrome (source path and revision), or a named test of the repository that measured it worse ("measured", below); a browser cell or deployed peer that cannot interoperate with the RFC form is libwebrtc's (or that peer's) behaviour cited the same way. |
 | `conflict` | Two specifications conflict for this endpoint: the clause's behaviour is implemented and has a test that fails without it, selected by the named setting; the other specification's form, which governs this endpoint (a W3C specification of the JavaScript API the engine is under, or RFC 9429 for a JSEP endpoint), is the default and has a test of its own. Since 2026-11-29 also two clauses of one specification that contradict each other, under the four conditions below. |
 | `untested` | Implemented, no such test (or the test is hollow: it asserts constants or mocks the unit). |
 | `partial` | Some of it is implemented; the note says what is missing. |
@@ -55,6 +55,10 @@ A `setting` row's note starts in this form, which `audit-count.py` checks:
     Setting: `SettingEngineBuilder::with_x(true)`. RFC test: `tests/x.rs::the_rfc_form`.
     Default differs: <the cell or peer> cannot interoperate with it: <its error>. <rest>
 
+or `Default differs: <the standards work, or libwebrtc's form with the source path and
+revision>. <rest>` (the "Grounds" section below; amended 2026-11-30, coordinator ruling on
+RFC7714-7.2-1).
+
 The setting's last path segment must be a `fn` in the Rust sources and each test must exist (as
 `scripts/check-test-inventory.py` finds tests). The test must run the RFC form (the setting
 turned to it) and fail without it, which is checked by mutation before the verdict is given.
@@ -70,8 +74,9 @@ congestion or impairment tests shows it performs worse. The note then reads
 and `audit-count.py --check` requires the word "measured", the setting, the RFC test and the
 measurement test to exist, and numbers. A setting whose default differs for another reason (a
 design rule, a specification conflict, performance that no repository test measures) is not
-`setting`: the row stays `partial` until the default changes, or a failing cell or peer, or
-such a measurement, is named.
+`setting`: the row stays `partial` until the default changes, or one of the grounds of "Grounds
+for a default that is not the RFC text" (standards-body work, libwebrtc's shipped behaviour
+with its source cited, a failing cell or peer, or such a measurement) is named.
 
 A `conflict` row's note starts in this form, which `audit-count.py` checks the same way (the
 setting is a `fn`, both tests exist):
@@ -203,7 +208,7 @@ class in `open-must.tsv`, with a size (S, M, L), an owner area and what would cl
 
 | Class | Meaning | Closes by |
 |---|---|---|
-| A | RFC behaviour implemented and tested, a named setting, not the default because a named browser cell or deployed peer cannot interoperate, or a named repository test measured it worse | Verdict `setting` (the setting, the RFC-form test and the cell or peer with its error, or the measurement test with its numbers, cited) |
+| A | RFC behaviour implemented and tested, a named setting, not the default on a cited ground (standards-body work, libwebrtc as shipped in Chrome, a named browser cell or deployed peer that cannot interoperate, or a named repository test that measured it worse) | Verdict `setting` (the setting, the RFC-form test and the ground cited: the work, the source path and revision, the cell or peer with its error, or the measurement test with its numbers) |
 | B | Implemented, lacking a test that fails without it | A test, checked by mutation |
 | C | Partly implemented | The missing part, with tests |
 | D | Not implemented | An implementation, with tests |

@@ -185,6 +185,10 @@ pub enum Error {
     /// No cipher suite for export_keying_material.
     #[error("no cipher suite for export_keying_material")]
     CipherSuiteUnset,
+    /// The association's exporter secret was erased once no more exports were needed
+    /// (RFC 8446 appendix E.1.4): nothing more can be exported from it.
+    #[error("the exporter secret was erased: nothing more can be exported")]
+    ExporterSecretForgotten,
     /// Export_keying_material hash.
     #[error("export_keying_material hash: {0}")]
     Hash(String),

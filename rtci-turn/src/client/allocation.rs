@@ -163,6 +163,10 @@ pub(crate) struct AllocateState {
     stale_nonce_retried: bool,
     /// How many times the request was sent again after a server error (RFC 8489 §6.3.4).
     pub(crate) server_errors: u32,
+    /// The request carries a credential cached from an earlier allocation on the server
+    /// (RFC 8489 §9.2.3.2, [`Client::use_cached_credential`]), not one this request's own 401
+    /// asked for.
+    pub(crate) cached: bool,
 }
 
 /// Most 401 responses one Allocate is sent again after: the one that asks for the
@@ -182,6 +186,7 @@ impl AllocateState {
             unauthenticated_retries: 1,
             stale_nonce_retried: false,
             server_errors: 0,
+            cached: false,
         }
     }
 }
@@ -292,10 +297,15 @@ impl Client {
         // every new request takes a new transaction id). It is the one the caller is handed,
         // because that request is the one that carries the allocation.
         let allocation_id = TransactionId::new();
+        // RFC 8489 §9.2.3: a request to a server the client has completed a successful
+        // transaction with is a subsequent request (§9.2.3.2) and carries the cached
+        // credential; only the first request to the server goes without (§9.2.3.1).
+        let cached = self.start_with.clone();
         let state = AllocateState {
             report_id: allocation_id,
             options,
-            credential: Arc::new(Credential::new(self.login.clone())),
+            cached: cached.is_some(),
+            credential: cached.unwrap_or_else(|| Arc::new(Credential::new(self.login.clone()))),
             unauthenticated_retries: 0,
             stale_nonce_retried: false,
             server_errors: 0,
@@ -317,6 +327,15 @@ impl Client {
     pub fn clear_allocate_restrictions(&mut self) {
         self.family_blocks = [None, None];
         self.family_mismatch = false;
+    }
+
+    /// Whether the server answered an Allocate of this client with a relayed address of a
+    /// family that was not asked for (RFC 8656 §7.3), so that [`Client::allocate_with`]
+    /// refuses to ask it again until [`Client::clear_allocate_restrictions`]. A caller that
+    /// replaces the client keeps that in mind for the server itself.
+    #[must_use]
+    pub fn answered_another_family(&self) -> bool {
+        self.family_mismatch
     }
 
     /// Sends the Allocate of `state` under `id`: with the credential once the server asked
@@ -406,6 +425,16 @@ impl Client {
         if !unauthenticated && !stale {
             self.allocate_failed(now, &state.options, id, err);
             return Ok(());
+        }
+        // A 401 to a request that carried a cached credential: the server does not take that
+        // realm or nonce any more (its state was lost, say). The request is made again as the
+        // one after a first request's 401, from this response alone, and the cache is not
+        // used again by this client.
+        if unauthenticated && state.cached {
+            debug!("Allocate: the cached credential drew a 401; authenticating anew");
+            state.cached = false;
+            state.credential = Arc::new(Credential::new(self.login.clone()));
+            self.start_with = None;
         }
         // What the client may send again after, and how: the realm and nonce of the
         // response, USERHASH when the nonce cookie says so, the first password algorithm of
@@ -609,6 +638,17 @@ impl Client {
 
         let mut token = ReservationToken::default();
         let reservation_token = token.get_from(response).is_ok().then_some(token);
+
+        // RFC 8489 §9.2.3.2: the realm, nonce and password algorithm the server accepted are
+        // cached for later requests to it (`Client::cached_credential`).
+        if state.credential.is_established()
+            && let Some(server) = self.turn_serv_addr
+        {
+            self.accepted = Some(super::CachedCredential {
+                server,
+                credential: state.credential.clone(),
+            });
+        }
 
         let mut relay = RelayState::new(
             now,

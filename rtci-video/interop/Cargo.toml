@@ -24,7 +24,8 @@ test = false
 bench = false
 
 [dependencies]
-rtci = { path = "../.." }
+# `ecdsa-rfc6979`: the interop peer runs the `StrictRfc` profile (deterministic ECDSA).
+rtci = { path = "../..", features = ["ecdsa-rfc6979"] }
 rtci-video = { path = "..", optional = true }
 anyhow.workspace = true
 bytes.workspace = true

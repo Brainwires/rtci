@@ -63,6 +63,45 @@ mod tests {
         assert!(is_administratively_prohibited(&tcp("passive"), all));
     }
 
+    /// W3C webrtc-pc 4.4.2 on the agent's own path: the source of a check on a bad port is
+    /// not learned as a peer-reflexive remote candidate (so it is not answered or checked);
+    /// other ports are, and a signalled candidate is judged by `is_administratively_prohibited`
+    /// before the agent sees it. The embedder's policy still applies on top.
+    #[test]
+    fn a_check_from_a_bad_port_teaches_no_peer_reflexive_candidate() {
+        use crate::peer_connection::configuration::RTCConfiguration;
+        use crate::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        use ice::AddressPurpose;
+        let config = |settings: SettingEngineBuilder| {
+            crate::peer_connection::internal::ice_agent_config(
+                &RTCConfiguration::default(),
+                &settings.build(),
+            )
+            .expect("an agent configuration")
+        };
+        let policy = config(SettingEngineBuilder::new()).address_policy;
+        let at = |port: u16| std::net::SocketAddr::from(([192, 0, 2, 1], port));
+        for port in [5060, 6000, 10080] {
+            assert!(
+                !policy.allows(at(port), AddressPurpose::PeerReflexiveSource),
+                "{port}"
+            );
+        }
+        // 5061 (SIP over TLS) is on the list too: 5062 is the neighbour that is not.
+        assert!(!BAD_PORTS.contains(&5062));
+        assert!(policy.allows(at(5062), AddressPurpose::PeerReflexiveSource));
+        assert!(policy.allows(at(5060), AddressPurpose::InboundDatagramSource));
+
+        let refusing =
+            config(SettingEngineBuilder::new().with_ice_address_policy(
+                ice::IceAddressPolicy::new(|addr, _, _| addr.port() != 7000),
+            ))
+            .address_policy;
+        assert!(!refusing.allows(at(7000), AddressPurpose::PeerReflexiveSource));
+        assert!(!refusing.allows(at(5060), AddressPurpose::PeerReflexiveSource));
+        assert!(refusing.allows(at(7001), AddressPurpose::PeerReflexiveSource));
+    }
+
     #[test]
     fn bad_ports_and_names_under_the_relay_policy_are_prohibited() {
         let all = RTCIceTransportPolicy::All;

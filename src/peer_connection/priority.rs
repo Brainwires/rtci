@@ -235,7 +235,8 @@ pub(crate) fn allocate_target_bitrate_on(
     if let Some((weight, demand)) = data {
         flows.push((weight, Some(demand.max(0.0))));
     }
-    let shares = allocate_bandwidth(total, &flows);
+    let mut shares = allocate_bandwidth(total, &flows);
+    keep_simulcast_streams_usable(&mut shares, &flows, &owners);
     let mut by_ssrc = std::collections::HashMap::new();
     for transceiver in transceivers.iter_mut() {
         if let Some(sender) = transceiver.sender_mut() {
@@ -252,6 +253,68 @@ pub(crate) fn allocate_target_bitrate_on(
         }
     }
     by_ssrc
+}
+
+/// The least an encoding of a simulcast sender is given while it is sent: 30 kbps, the minimum
+/// libwebrtc sets for any simulcast layer (`video/config/simulcast.cc` @ a222406d,
+/// `kSimulcastFormatsVP8`: "The min bitrate is still limited at 30 kbps"), or the encoding's
+/// `maxBitrate` when that is lower.
+pub const MIN_SIMULCAST_STREAM_BITRATE: f64 = 30_000.0;
+
+/// Within each sender with more than one encoding (simulcast), the shares
+/// [`allocate_bandwidth`] gave are made usable stream by stream. RFC 8853 section 7.1: "What
+/// simulcast streams to prioritize when allocating available bitrate among the simulcast
+/// streams in such adaptation SHOULD be taken from the simulcast stream order on the
+/// 'a=simulcast' line"; W3C webrtc-pc 5.4.1: "allocate bandwidth between encodings in such a
+/// way that all simulcast streams are usable on their own ... If bandwidth does not permit all
+/// simulcast streams to be sent in an usable form, the user agent is expected to stop sending
+/// some of the simulcast streams." The sender's total is divided again among the first
+/// encodings in the order of its encodings (the order of the `a=simulcast` line), as many as
+/// can each have at least [`MIN_SIMULCAST_STREAM_BITRATE`] (or their `maxBitrate`, when lower);
+/// the others get nothing. With enough for every one, nothing changes.
+fn keep_simulcast_streams_usable(
+    shares: &mut [f64],
+    flows: &[(f64, Option<f64>)],
+    owners: &[(usize, u32)],
+) {
+    let mut senders: Vec<usize> = owners.iter().map(|&(index, _)| index).collect();
+    senders.dedup();
+    for sender in senders {
+        // The sender's encodings, in its encodings' order (`media_flows_on`).
+        let members: Vec<usize> = (0..owners.len())
+            .filter(|&i| owners[i].0 == sender)
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let total: f64 = members.iter().map(|&i| shares[i]).sum();
+        let floor = |i: usize| {
+            flows[i].1.map_or(MIN_SIMULCAST_STREAM_BITRATE, |cap| {
+                cap.min(MIN_SIMULCAST_STREAM_BITRATE)
+            })
+        };
+        if members.iter().all(|&i| shares[i] + 1e-6 >= floor(i)) {
+            continue;
+        }
+        // The fewest streams dropped, from the end of the order; the first is always kept
+        // (with all there is, when that is under its floor too).
+        let mut kept = members.len() - 1;
+        let divided = loop {
+            let sub: Vec<(f64, Option<f64>)> = members[..kept].iter().map(|&i| flows[i]).collect();
+            let divided = allocate_bandwidth(total, &sub);
+            let usable = members[..kept]
+                .iter()
+                .zip(&divided)
+                .all(|(&i, &share)| share + 1e-6 >= floor(i));
+            if usable || kept == 1 {
+                break divided;
+            }
+            kept -= 1;
+        };
+        for (n, &i) in members.iter().enumerate() {
+            shares[i] = divided.get(n).copied().unwrap_or(0.0);
+        }
+    }
 }
 
 /// The flows of [`allocate_target_bitrate_on`]'s division: each active, not ceased encoding
@@ -571,7 +634,12 @@ impl crate::peer_connection::RTCPeerConnection {
     /// one (RFC 8837 section 5: "All data channel packets of an SCTP association carry one
     /// DSCP", RECOMMENDED the highest priority's). Over TCP (ICE-TCP, TURN over TCP) every
     /// flow of the connection shares one codepoint, the highest of them (RFC 8837 section 5,
-    /// a MUST). STUN, RTCP and what the engine cannot place go with Default Forwarding.
+    /// a MUST). STUN (connectivity checks, their responses, consent checks, and the engine's
+    /// requests to STUN and TURN servers) carries the codepoint of the highest-priority flow
+    /// whose marking is not blocked ([`Self::check_dscp`]; RFC 8445 sections 7.2.3 and 7.3:
+    /// "the agent SHOULD apply the same markings to Binding requests and responses", and "If
+    /// multiple DSCP markings are used on the data packets, the agent SHOULD choose one of
+    /// them"). RTCP and what the engine cannot place go with Default Forwarding.
     ///
     /// Video is interactive video unless
     /// [`SettingEngineBuilder::with_non_interactive_video`] says otherwise (the AF3x values
@@ -604,8 +672,51 @@ impl crate::peer_connection::RTCPeerConnection {
             }
             // DTLS: the SCTP association, under DTLS 1.2 or 1.3 records.
             Some(20..=63) => self.data_dscp().unwrap_or(DSCP_DF),
+            // STUN (RFC 7983: 0 to 3).
+            Some(0..=3) => self.check_dscp(),
             _ => DSCP_DF,
         }
+    }
+
+    /// The codepoint STUN goes with: one of the markings the data packets use (RFC 8445
+    /// section 7.2.3), that of the highest-priority flow (audio first among equals, as over
+    /// TCP: [`Self::highest_dscp`]), leaving out a media flow whose marking the network
+    /// blocks (it is sent with DF, [`Self::dscp_blocked_flows`]); DF while nothing is sent.
+    /// libwebrtc does the same where it marks: `Connection::OnSendStunPacket` and
+    /// `Port::SendBindingResponse` send with `StunDscpValue()`, the DSCP the media channel set
+    /// on the port's socket (`UDPPort::SetOption(OPT_DSCP)`, `p2p/base/stun_port.cc`).
+    fn check_dscp(&self) -> u8 {
+        use crate::rtp_transceiver::rtp_sender::RtpCodecKind;
+        let media = self
+            .rtp_transceivers
+            .iter()
+            .filter_map(|t| t.sender().as_ref())
+            .flat_map(|sender| {
+                let flow = if sender.kind() == RtpCodecKind::Audio {
+                    RTCFlowType::Audio
+                } else {
+                    self.video_flow()
+                };
+                sender
+                    .send_encodings()
+                    .iter()
+                    .filter(|e| {
+                        !coding_ssrc(e)
+                            .is_some_and(|ssrc| self.dscp_fallback.blocked.contains(&ssrc))
+                    })
+                    .map(move |e| (e.network_priority.unwrap_or(e.priority), flow))
+                    .collect::<Vec<_>>()
+            });
+        let data = self.data_channels.values().map(|dc| {
+            (
+                RTCPriorityType::from_dcep_priority(dc.priority),
+                RTCFlowType::Data,
+            )
+        });
+        media
+            .chain(data)
+            .max_by_key(|(priority, flow)| (*priority, *flow == RTCFlowType::Audio))
+            .map_or(DSCP_DF, |(priority, flow)| dscp_for(flow, priority))
     }
 
     /// The whole IPv4 TOS / IPv6 Traffic Class byte to send `datagram` with: its
@@ -614,6 +725,60 @@ impl crate::peer_connection::RTCPeerConnection {
     /// `IP_TOS` / `IPV6_TCLASS` on the socket before sending the datagram.
     pub fn traffic_class(&self, datagram: &shared::TaggedBytesMut) -> u8 {
         (self.dscp(datagram) << 2) | datagram.transport.ecn.map_or(0, |ecn| ecn as u8)
+    }
+
+    /// Whether a datagram [`poll_write`](sansio::Protocol::poll_write) returned is to be sent
+    /// unfragmented: with the Don't Fragment bit set over IPv4 (`IP_DONTFRAG`, or
+    /// `IP_MTU_DISCOVER` = `IP_PMTUDISC_PROBE` on Linux) and with local fragmentation
+    /// prohibited over IPv6 (`IPV6_DONTFRAG`). The socket layer, which this sans-I/O engine
+    /// does not own, sets it per datagram as it sets the [`traffic_class`](Self::traffic_class).
+    ///
+    /// `true` for the DTLS records of a UDP path (also inside TURN ChannelData) while SCTP
+    /// discovers the path MTU
+    /// ([`SettingEngineBuilder::with_sctp_path_mtu_discovery`], on by default): the
+    /// association's probes and packets travel in them, and a probe the network fragmented
+    /// would tell SCTP the path carries a size it does not. RFC 8261 section 5: "If path MTU
+    /// discovery is performed by the SCTP layer and IPv4 is used as the network-layer
+    /// protocol, the DTLS implementation SHOULD allow the DTLS user to enforce that the
+    /// corresponding IPv4 packet is sent with the Don't Fragment (DF) bit set"; RFC 6347
+    /// section 4.1.1.1 and RFC 9147 section 4.4: the upper layer "SHOULD be allowed to set
+    /// the state of the DF bit (in IPv4) or prohibit local fragmentation (in IPv6)".
+    ///
+    /// `false` for every other datagram (STUN, RTP, RTCP, anything over TCP), and for all of
+    /// them when discovery is off or a fixed [`SettingEngineBuilder::with_sctp_mtu`] is set:
+    /// the packet size then stays within the safe initial path MTU (RFC 8261 section 5,
+    /// RFC 8831 section 5), and the operating system's default applies.
+    ///
+    /// `false` also for the DTLS datagram of an SCTP packet with DATA that is larger than its
+    /// association's path MTU now allows: a fragment of a message cut before the path MTU was
+    /// reduced. RFC 9260 section 6.9: "Once a user message is fragmented, it cannot be
+    /// re-fragmented. Instead, if the PMTU has been reduced, then IP fragmentation MUST be
+    /// used." Over IPv4 the routers on the path or the sender's stack fragment it; over IPv6
+    /// only the sender's stack can (RFC 8200 section 4.5), so the socket layer is to allow
+    /// source fragmentation for it (`IPV6_DONTFRAG` off). New fragments are cut to the new
+    /// size and go with DF.
+    ///
+    /// [`SettingEngineBuilder::with_sctp_path_mtu_discovery`]: crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_sctp_path_mtu_discovery
+    /// [`SettingEngineBuilder::with_sctp_mtu`]: crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_sctp_mtu
+    pub fn dont_fragment(&self, datagram: &shared::TaggedBytesMut) -> bool {
+        if datagram.transport.transport_protocol != shared::TransportProtocol::UDP
+            || !self.sctp_transport().discovers_path_mtu()
+        {
+            return false;
+        }
+        let mut bytes: &[u8] = &datagram.message;
+        // TURN ChannelData (RFC 8656 section 12.4): the payload, of the length the four-byte
+        // header gives, follows it.
+        if bytes.first().is_some_and(|b| (64..=79).contains(b)) && bytes.len() > 4 {
+            let length = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+            bytes = &bytes[4..(4 + length).min(bytes.len())];
+        }
+        // DTLS (RFC 7983): content types 20 to 63.
+        matches!(bytes.first(), Some(20..=63))
+            && !self
+                .pipeline_context
+                .fragmentable_datagrams
+                .contains(&crate::peer_connection::handler::PipelineContext::datagram_hash(bytes))
     }
 
     fn video_flow(&self) -> RTCFlowType {
@@ -999,6 +1164,89 @@ mod tests {
         sender.set_parameters(parameters, None).unwrap();
         assert_eq!(shares(&mut pc, high), vec![300_000.0]);
         assert_eq!(shares(&mut pc, low), vec![100_000.0]);
+    }
+
+    /// RFC 8853 section 7.1 (the a=simulcast order says which streams come first when the
+    /// rate is short) and W3C webrtc-pc 5.4.1 (every simulcast stream usable on its own; when
+    /// the rate does not allow it, some stop): three encodings h, m, l of one sender share the
+    /// target equally while each gets at least 30 kbps; below that the last ones in the order
+    /// get nothing and the first ones share the rate; the first is always sent.
+    #[test]
+    fn simulcast_streams_are_kept_usable_in_the_order_of_the_simulcast_line() {
+        use crate::peer_connection::RTCPeerConnectionBuilder;
+        use crate::peer_connection::configuration::media_engine::MediaEngine;
+        use crate::rtp_transceiver::rtp_sender::{
+            RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+        };
+        use crate::rtp_transceiver::{
+            RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
+        };
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs().unwrap();
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .build(std::time::Instant::now())
+            .unwrap();
+        let encoding = |rid: &str| RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                rid: rid.to_owned(),
+                ..Default::default()
+            },
+            active: true,
+            ..Default::default()
+        };
+        let sender = RTCRtpSenderId::from(
+            pc.add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    streams: vec![],
+                    send_encodings: vec![encoding("h"), encoding("m"), encoding("l")],
+                }),
+            )
+            .unwrap(),
+        );
+        let shares = |pc: &mut crate::peer_connection::RTCPeerConnection, target: f64| {
+            pc.pipeline_context
+                .interceptor_handler_context
+                .transport_targets
+                .insert(0, target);
+            pc.reallocate_target_bitrate();
+            let mut sender = pc.rtp_sender(sender).unwrap();
+            let ssrcs: Vec<u32> = sender
+                .get_parameters()
+                .encodings
+                .iter()
+                .map(|e| e.rtp_coding_parameters.ssrc.expect("an SSRC"))
+                .collect();
+            let targets = sender.target_bitrates().to_vec();
+            ssrcs
+                .iter()
+                .map(|ssrc| {
+                    targets
+                        .iter()
+                        .find(|(s, _)| s == ssrc)
+                        .map_or(0.0, |&(_, bps)| bps.round())
+                })
+                .collect::<Vec<f64>>()
+        };
+        assert_eq!(
+            shares(&mut pc, 900_000.0),
+            vec![300_000.0; 3],
+            "enough for all"
+        );
+        assert_eq!(shares(&mut pc, 90_000.0), vec![30_000.0; 3], "just enough");
+        assert_eq!(
+            shares(&mut pc, 60_000.0),
+            vec![30_000.0, 30_000.0, 0.0],
+            "l, last on the line, stops"
+        );
+        assert_eq!(
+            shares(&mut pc, 50_000.0),
+            vec![50_000.0, 0.0, 0.0],
+            "only h, first on the line"
+        );
+        assert_eq!(shares(&mut pc, 20_000.0), vec![20_000.0, 0.0, 0.0]);
     }
 
     /// RFC 8836 section 2, requirement 6a, and RFC 8835 section 4.1 ("configure each codec and

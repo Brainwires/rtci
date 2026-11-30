@@ -1063,10 +1063,38 @@ fn video_keeps_playing_through_a_capacity_cap_that_comes_and_goes() -> Result<()
             .any(|f| f.2 && f.0 >= first && f.0 <= first + Duration::from_millis(150)),
         "no key frame sent within 150 ms of the flush at {first:?}"
     );
+    // At a collapse the pacer flushes and "does not pause, or ends the pause"; what the source
+    // writes after the flush, at the fallen target, may fill a queue that "is a pause, not a
+    // collapse, and is delivered" (rtci-interceptor/src/pacing/sender.rs, "A capacity
+    // collapse"). So no pause is in force at a flush or begins within 100 ms of one (three
+    // frame intervals, the reads of the target that notice it); a later pause of the queue
+    // the key frame and the frames after it filled is the pacer's own rule. Which side of
+    // that line this seed falls on moved with the RTCP schedule: since the SDES stream
+    // identifiers go in the first three reports and then every third (RFC 3551 section
+    // 2, RFC 3550 section 6.3.9; audit rows RFC3551-2-7, RFC3550-6.3.9-1; commit 652362cc5) the compound packets are smaller, the
+    // reports come more often (RFC 3550 section 6.3.1), and the queue after the second flush
+    // (20.80 s) reached half the bound at 21.80 s (run 46484093706; the same call without that
+    // change, the probe 97d82ed0a, did not pause).
+    let pause_at_flush = |&(from, to): &(Duration, Duration)| {
+        call.pacer_discards.iter().any(|&at| {
+            (from <= at && at < to) || (at <= from && from <= at + Duration::from_millis(100))
+        })
+    };
     assert!(
-        o.pauses.is_empty(),
-        "at a flush the source is not paused: {:?}",
-        o.pauses
+        !o.pauses.iter().any(pause_at_flush),
+        "at a flush the source is not paused: {:?}; flushes {:?}; targets {:?}; frames (at, octets, key) {:?}",
+        o.pauses,
+        call.pacer_discards,
+        call.targets
+            .iter()
+            .filter(|t| t.0 >= o.capped_at && t.0 <= o.capped_at + Duration::from_secs(5))
+            .collect::<Vec<_>>(),
+        call.frames
+            .iter()
+            .filter(|f| f.0 >= o.capped_at + Duration::from_millis(1500)
+                && f.0 <= o.capped_at + Duration::from_millis(2500))
+            .map(|f| (f.0, f.1, f.2))
+            .collect::<Vec<_>>()
     );
     assert!(
         o.freeze.0 <= Duration::from_secs(2),
