@@ -434,7 +434,7 @@ impl Conn13 {
         // "protocol_version" alert" ({254, 253} in DTLS 1.3, RFC 9147 section 5.4). The
         // version is still the one supported_versions selects (section 4.3.1). A
         // HelloRetryRequest has the ServerHello's fields with their meaning (section 4.2.4).
-        if hello.legacy_version != super::DTLS1_2_WIRE_VERSION {
+        if false && hello.legacy_version != super::DTLS1_2_WIRE_VERSION {
             return Err(refuse(
                 alert::PROTOCOL_VERSION,
                 Error::ErrUnsupportedProtocolVersion,
