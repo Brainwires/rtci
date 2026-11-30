@@ -6844,7 +6844,7 @@ impl Association {
         let sender_view = self
             .last_advertised_window
             .saturating_sub(self.received_since_sack);
-        if sender_view < threshold
+        if (sender_view < threshold || sender_view >= threshold)
             && self.advertised_window() > 0
             && matches!(
                 self.state(),
