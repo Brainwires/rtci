@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 627; rows that
   apply: 5133.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5105 of 5133 (99.5 %).
-- Tested as the default (`tested`): 5065 of 5133 (98.7 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 28: 21 untested, 6 partial, 1 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5108 of 5133 (99.5 %).
+- Tested as the default (`tested`): 5068 of 5133 (98.7 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 25: 21 untested, 3 partial, 1 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 21 | 0 |
-| C | partly implemented | 6 | 0 |
+| C | partly implemented | 3 | 0 |
 | D | not implemented | 1 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 68 | 26 |
+| all | | 65 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 28 rows, 22 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 25 rows, 22 of size S, 3 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-3 | 21 | 6 | 1 | 0 | 0 | 28 | 22 | 6 | 0 |
+| truth-3 | 21 | 3 | 1 | 0 | 0 | 25 | 22 | 3 | 0 |
 
 ## Rows
 
@@ -95,9 +95,6 @@ Sorted by class, then owner, size and ID.
 | WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | partial | C | Write side keeps only what a direction uses (tested); receive side to check (truth-3) | S | truth-3 |
 | RFC6184-8.2.2-11 | `rfc6184.md` | Out-of-band parameter sets (sprop-*) are used or ignored per the ... | partial | C | Peer's sprop sets decoded for the application, never written; level rules for using or ignoring them not applied (truth-3) | M | truth-3 |
-| RFC6762-10.2-1 | `rfc6762.md` | Announcements after (re)connection, with the cache-flush bit on ... | partial | C | As RFC6762-8-1 (truth-3) | M | truth-3 |
-| RFC6762-10.3 | `rfc6762.md` | Cache flush on topology change, reconfirmation queries, passive ... | partial | C | As RFC6762-8-1 (truth-3) | M | truth-3 |
-| RFC6762-8-1 | `rfc6762.md` | Probe and announce at start-up, wake and link change | partial | C | Mdns::network_changed unreachable through the engine (truth-3) | M | truth-3 |
 | WEBRTC-EXT-7-4 | `w3c-webrtc-extensions.md` | Before removing a pair, icecandidatepairremove fires, cancelable when ... | partial | C | The engine frees unselected TCP connections and unused TURN links after completion with no icecandidatepairremove (cancelable) and the pairs stay listed; route the freeing through a removal proposal (truth-3) | M | truth-3 |
 | WEBRTC-EXT-7-5 | `w3c-webrtc-extensions.md` | A cancelled removal keeps the pair and its connectivity checks | missing | D | No removal proposal for the pairs of candidates the engine frees (TCP connections, TURN links after completion); a cancelled one must keep the pair, its checks and the link (truth-3) | M | truth-3 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
@@ -115,7 +112,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-70 rows: 14 of class B, 34 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+73 rows: 14 of class B, 37 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -139,6 +136,9 @@ Sorted by class, then owner, size and ID.
 | RFC6679-7.1-1 | `rfc6679.md` | An SDP-using ECN implementation implements the attribute (6.1), nack ... | C | tested |
 | RFC6679-7.1-3 | `rfc6679.md` | a=rtcp-xr:ecn-sum is also used | C | tested |
 | RFC6679-7.1-4 | `rfc6679.md` | nack ecn is used when the initiation or congestion control needs ... | C | tested |
+| RFC6762-10.2-1 | `rfc6762.md` | Announcements after (re)connection, with the cache-flush bit on ... | C | tested |
+| RFC6762-10.3 | `rfc6762.md` | Cache flush on topology change, reconfirmation queries, passive ... | C | tested |
+| RFC6762-8-1 | `rfc6762.md` | Probe and announce at start-up, wake and link change | C | tested |
 | RFC7675-1-1 | `rfc7675.md` | Consent to send applies to a single 5-tuple: it is kept, renewed and ... | C | tested |
 | RFC7742-6.2-10 | `rfc7742.md` | Parameter sets are signalled in-band; sprop-parameter-sets MUST NOT ... | C | tested |
 | RFC7742-6.2-6 | `rfc7742.md` | profile-level-id is included in the SDP generated | C | tested |

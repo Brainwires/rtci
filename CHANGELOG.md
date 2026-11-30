@@ -422,6 +422,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`RTCPeerConnection::network_changed`** (`conf/truth-3-rtp-sdp-jsep`): the application tells
+  the connection that the host's network may have changed (wake from sleep, link change, new
+  address); every transport's mDNS responder probes for and announces its names again and
+  empties its cache (RFC 6762 sections 8, 10.2, 10.3). `Agent::multicast_dns_network_changed`
+  is the agent's form. Rows RFC6762-8-1, -10.2-1, -10.3.
+
 - **`SettingEngineBuilder::with_document_origin` and `RTCCertificate::origin`**
   (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.9 / 4.4.1.1: a certificate keeps the
   `[[Origin]]` it was serialized for (`deserialize` used to drop it), and a connection given its
