@@ -7067,7 +7067,7 @@ impl Association {
             if data_len == 0
                 || wire > room
                 || self.pending_message_expired(c, now)
-                || self.inflight_queue.get_num_wire_bytes() >= self.cwnd as usize
+                || self.inflight_queue.get_num_wire_bytes() >= 2 * self.cwnd as usize
                 || data_len > self.rwnd as usize
             {
                 break;
