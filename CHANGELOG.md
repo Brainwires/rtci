@@ -96,8 +96,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ShouldSwitchConnection`, libwebrtc `main` at `cf19ca96`). Saved: the rest of the
   nomination wait, up to about 500 ms on a server-reflexive pair and 2 s on a relayed one, and
   on a host pair the nomination request's trip; the data channel opens that much earlier.
-  Visible to an application: the DTLS transport (and an SCTP association, a data channel) can be
-  `connected` while the ICE transport is still `checking` and the connection `connecting`.
+  Visible to an application: the ICE transport (and the connection) is `connected` once a valid
+  pair carries data, before the selection: W3C webrtc-pc `RTCIceTransportState` "connected":
+  "found a usable connection, but is still checking other candidate pairs"; libwebrtc reports
+  its transport connected once it is writable (`p2p_transport_channel.cc`
+  `UpdateTransportState`). It goes back to `checking` if no valid pair can carry data any more
+  before a selection. `rtci-ice` does this only with `AgentConfig::send_data_before_nomination`.
   `with_ice_data_before_nomination(false)` restores the wait, on the controlling side too (it
   started on the pair it was nominating whatever the setting). `rtci-ice` on its own keeps
   `AgentConfig::send_data_before_nomination` off; new `Agent::media_path_before_selection`,

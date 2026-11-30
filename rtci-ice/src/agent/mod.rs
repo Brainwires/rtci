@@ -2929,6 +2929,21 @@ impl Agent {
             .or_else(|| self.valid_media_path())
     }
 
+    /// W3C webrtc-pc `RTCIceTransportState` "connected": "found a usable connection, but is
+    /// still checking other candidate pairs". With [`AgentConfig::send_data_before_nomination`]
+    /// a valid pair carries data before a pair is selected (RFC 8445 Section 12.1,
+    /// [`Agent::media_path_before_selection`]): a checking agent that has one is connected, as
+    /// libwebrtc's transport is once it is writable (`p2p/base/p2p_transport_channel.cc`
+    /// `UpdateTransportState`, writable connection -> `IceTransportState::kConnected`). Without
+    /// the setting the agent stays checking until it selects a pair, as before.
+    pub(crate) fn connected_before_selection(&mut self, now: Instant) {
+        if self.connection_state == ConnectionState::Checking
+            && self.media_path_before_selection().is_some()
+        {
+            self.update_connection_state(Some(now), ConnectionState::Connected);
+        }
+    }
+
     /// The local and remote candidates of the pair [`Agent::media_path_before_selection`]
     /// sends on: the pair the controlling agent is nominating, or the best valid pair. For a
     /// caller that sizes what it sends by what lies under it (address family, transport,

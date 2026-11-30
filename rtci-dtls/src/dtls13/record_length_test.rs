@@ -129,6 +129,8 @@ fn records_written_together_share_a_datagram_only_with_their_lengths() -> Result
             pair.client_complete && pair.server_complete,
             "the handshake completes"
         );
+        let all: Vec<Vec<u8>> = sent.iter().map(|d| record_first_bytes(d)).collect();
+        println!("omitted {omitted}: the client's datagrams' record first bytes {all:x?}");
         let application =
             |b: &u8| *b == APPLICATION_WITH_LENGTH || *b == APPLICATION_WITHOUT_LENGTH;
         let carrying: Vec<Vec<u8>> = sent
@@ -137,7 +139,7 @@ fn records_written_together_share_a_datagram_only_with_their_lengths() -> Result
             .filter(|bytes| bytes.iter().any(application))
             .collect();
         if omitted {
-            assert_eq!(carrying.len(), 2, "omitted: {carrying:?}");
+            assert_eq!(carrying.len(), 2, "omitted: {carrying:?} of {all:x?}");
             for bytes in &carrying {
                 assert_eq!(
                     bytes.last(),
@@ -151,7 +153,11 @@ fn records_written_together_share_a_datagram_only_with_their_lengths() -> Result
                 );
             }
         } else {
-            assert_eq!(carrying.len(), 1, "both in one datagram: {carrying:?}");
+            assert_eq!(
+                carrying.len(),
+                1,
+                "both in one datagram: {carrying:?} of {all:x?}"
+            );
             assert_eq!(
                 carrying[0]
                     .iter()

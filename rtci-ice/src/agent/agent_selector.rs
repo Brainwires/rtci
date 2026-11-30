@@ -1242,6 +1242,7 @@ impl Agent {
         }
         // The pair's other open checks have nothing left to decide.
         self.cancel_transactions(request.local_index, request.remote_index);
+        self.connected_before_selection(now);
 
         trace!(
             "[{}]: valid pair {} from check on {}, use-candidate: {}, rtt: {:.3}ms",
@@ -2167,6 +2168,16 @@ impl Agent {
     /// sending one). Its checking timeout still ends
     /// it, with the indications that no candidate is to come.
     pub(crate) fn update_checklist_failure(&mut self, now: Instant) {
+        // Connected on a valid pair before any selection (`connected_before_selection`): once
+        // no valid pair can carry data any more the agent is checking again, and may fail.
+        if self.connection_state == ConnectionState::Connected
+            && self.selected_pair.is_none()
+            && self.previous_media_path.is_none()
+            && self.send_data_before_nomination
+            && self.media_path_before_selection().is_none()
+        {
+            self.update_connection_state(Some(now), ConnectionState::Checking);
+        }
         if self.lite
             || self.connection_state != ConnectionState::Checking
             || self.selected_pair.is_some()
