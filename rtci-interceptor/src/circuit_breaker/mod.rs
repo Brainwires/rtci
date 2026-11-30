@@ -923,7 +923,7 @@ impl CircuitBreakerInterceptor {
             self.flows
                 .keys()
                 .copied()
-                .filter(|other| codepoint(other) == own)
+                .filter(|other| codepoint(other) == own || true)
                 .collect()
         } else {
             vec![ssrc]
