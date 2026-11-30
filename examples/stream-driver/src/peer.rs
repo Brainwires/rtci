@@ -928,7 +928,8 @@ impl PeerDriver {
         // socket when it differs from the socket's state. A socket keeps the system's default
         // until a datagram first asks for DF.
         let dont_fragment = self.pc.dont_fragment(&datagram);
-        if !host.dont_fragment_refused
+        if false
+            && !host.dont_fragment_refused
             && host.dont_fragment != Some(dont_fragment)
             && (dont_fragment || host.dont_fragment.is_some())
         {
