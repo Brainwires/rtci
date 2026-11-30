@@ -256,12 +256,15 @@ fn transport_state_events_come_before_the_connection_events_they_cause() -> Resu
     offerer.pc.create_data_channel("probe", None)?;
     negotiate(&mut offerer, &mut answerer, start, |sdp| sdp)?;
 
-    let sctp_connected = |p: &Peer| {
+    // DTLS and SCTP may connect on a valid pair before ICE selects one (RFC 8445 section
+    // 12.1): run until each connection is "connected" too, which needs its ICE transport.
+    let connected = |p: &Peer| {
         p.pc.sctp()
             .is_some_and(|s| s.state() == RTCSctpTransportState::Connected)
+            && p.pc.connection_state() == RTCPeerConnectionState::Connected
     };
     let now = run(&mut offerer, &mut answerer, start, start, |a, b| {
-        sctp_connected(a) && sctp_connected(b)
+        connected(a) && connected(b)
     })?;
     offerer.drain_events();
     answerer.drain_events();
@@ -396,9 +399,14 @@ fn a_peer_that_cannot_trickle_is_the_indication_that_no_candidate_is_to_come() -
     answerer
         .pc
         .add_local_candidate(RTCIceCandidateInit::default())?;
+    // With DTLS started on the first valid pair (RFC 8445 section 12.1) the connection can be
+    // "connected" the moment ICE selects a pair, before the answerer's checks are done: run
+    // until it is "completed" too (W3C 5.6.4: it needs the indication, which it has).
     let connected = |p: &Peer| p.pc.connection_state() == RTCPeerConnectionState::Connected;
     let now = run(&mut offerer, &mut answerer, start, start, |a, b| {
-        connected(a) && connected(b)
+        connected(a)
+            && connected(b)
+            && b.pc.ice_connection_state() == RTCIceConnectionState::Completed
     })?;
     assert_eq!(
         answerer.pc.ice_connection_state(),

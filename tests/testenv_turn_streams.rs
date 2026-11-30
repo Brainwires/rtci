@@ -164,6 +164,9 @@ fn peer(
             only_relay: true,
         };
         let mut sent = false;
+        // The peer has all it waited for: this side stops once it is connected too (the data
+        // can flow on a valid pair before ICE selects one, RFC 8445 section 12.1).
+        let mut peer_done = false;
         let deadline = Instant::now() + Duration::from_secs(40);
         while Instant::now() < deadline {
             while let Ok(signal) = rx.try_recv() {
@@ -184,7 +187,7 @@ fn peer(
                         let c: RTCIceCandidateInit = serde_json::from_str(&json).unwrap();
                         let _ = pc.add_remote_candidate(c);
                     }
-                    Signal::Done => return Ok(out),
+                    Signal::Done => peer_done = true,
                 }
             }
             while let Some(command) = pc.poll_stream_command() {
@@ -254,7 +257,10 @@ fn peer(
                     out.received.push(msg.data.to_vec());
                 }
             }
-            if !offerer && out.received.len() >= messages.len() {
+            if peer_done && out.connected {
+                return Ok(out);
+            }
+            if !offerer && out.received.len() >= messages.len() && out.connected {
                 let _ = tx.send(Signal::Done);
                 break;
             }

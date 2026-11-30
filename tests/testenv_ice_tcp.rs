@@ -293,7 +293,13 @@ fn ice_tcp_through_nat(active_offers: bool) {
             }
             sent = true;
         }
-        if sent && answerer.received.len() >= expected.len() {
+        // Done once both are connected too: the data can flow on a valid pair before ICE
+        // selects one (RFC 8445 section 12.1).
+        if sent
+            && answerer.received.len() >= expected.len()
+            && offerer.connected()
+            && answerer.connected()
+        {
             break;
         }
         std::thread::sleep(Duration::from_micros(500));
@@ -404,6 +410,9 @@ fn engine_tcp_peer(
         }
         let mut received = vec![];
         let mut sent = false;
+        // The peer has all it waited for: this side stops once it is connected too (the data
+        // can flow on a valid pair before ICE selects one, RFC 8445 section 12.1).
+        let mut peer_done = false;
         let mut connected = false;
         let mut selected = String::new();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -426,7 +435,7 @@ fn engine_tcp_peer(
                         let c: RTCIceCandidateInit = serde_json::from_str(&json).unwrap();
                         let _ = pc.add_remote_candidate(c);
                     }
-                    Signal::Done => return Ok((connected, received, selected)),
+                    Signal::Done => peer_done = true,
                 }
             }
             while let Some(command) = pc.poll_stream_command() {
@@ -476,7 +485,10 @@ fn engine_tcp_peer(
                     );
                 }
             }
-            if !offerer && received.len() >= messages.len() {
+            if peer_done && connected && !selected.is_empty() {
+                return Ok((connected, received, selected));
+            }
+            if !offerer && received.len() >= messages.len() && connected && !selected.is_empty() {
                 let _ = tx.send(Signal::Done);
                 break;
             }

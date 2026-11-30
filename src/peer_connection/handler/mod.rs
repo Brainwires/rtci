@@ -336,6 +336,22 @@ impl RTCPeerConnection {
             .sctp_handler_context
             .take_path_refresh(selected_pair_changes)
             .then(|| self.sctp_path());
+        // The DTLS client may start, and SCTP run, on a valid pair before ICE selects one
+        // (RFC 8445 section 12.1): the first selection of that same pair is no address change
+        // (RFC 8831 section 5), so the associations do not start over for it.
+        let path = path.map(|found| {
+            let ctx = &mut self.pipeline_context.sctp_handler_context;
+            match found {
+                Some((_, pair, false)) => ctx.pre_selection_pair = Some(pair),
+                Some((_, pair, true)) => {
+                    if ctx.pre_selection_pair.take() == Some(pair) {
+                        ctx.forget_path_change();
+                    }
+                }
+                None => {}
+            }
+            found.map(|(path, _, _)| path)
+        });
         let mut handler = SctpHandler::new(
             &mut self.pipeline_context.sctp_handler_context,
             downstream_backlog,
@@ -347,15 +363,21 @@ impl RTCPeerConnection {
     }
 
     /// What lies under the SCTP association: the selected candidate pair (its address
-    /// family, its transport, whether this side's candidate is relayed) and what the DTLS
-    /// version and cipher suite add to a record. `None` while no pair is selected.
-    fn sctp_path(&self) -> Option<SctpPath> {
+    /// family, its transport, whether this side's candidate is relayed), or before a pair is
+    /// selected the valid pair ICE sends on (`Agent::pair_before_selection`, RFC 8445 section
+    /// 12.1), and what the DTLS version and cipher suite add to a record. With it the pair's
+    /// local and remote addresses and whether it is the selected pair. `None` while ICE has no
+    /// pair to send on.
+    fn sctp_path(&self) -> Option<(SctpPath, (std::net::SocketAddr, std::net::SocketAddr), bool)> {
         let data = self.pipeline_context.transports.data_transport();
-        let (local, remote) = data
-            .ice_handler_context
-            .ice_transport
-            .agent
-            .get_selected_candidate_pair()?;
+        let agent = &data.ice_handler_context.ice_transport.agent;
+        let (local, remote, selected) = match agent.get_selected_candidate_pair() {
+            Some((local, remote)) => (local, remote, true),
+            None => {
+                let (local, remote) = agent.pair_before_selection()?;
+                (local, remote, false)
+            }
+        };
         // The record overhead of the version and suite negotiated (a DTLS 1.3 record is
         // smaller than a DTLS 1.2 one).
         let dtls_record_overhead = data
@@ -367,12 +389,16 @@ impl RTCPeerConnection {
                 endpoint.record_overhead(shared::TransportContext::default().peer_addr)
             })
             .unwrap_or(SctpPath::DEFAULT_DTLS_RECORD_OVERHEAD);
-        Some(SctpPath {
-            ipv6: remote.addr().is_ipv6(),
-            tcp: local.network_type().is_tcp(),
-            relayed: local.candidate_type() == ::ice::candidate::CandidateType::Relay,
-            dtls_record_overhead,
-        })
+        Some((
+            SctpPath {
+                ipv6: remote.addr().is_ipv6(),
+                tcp: local.network_type().is_tcp(),
+                relayed: local.candidate_type() == ::ice::candidate::CandidateType::Relay,
+                dtls_record_overhead,
+            },
+            (local.addr(), remote.addr()),
+            selected,
+        ))
     }
 
     pub(crate) fn get_datachannel_handler(&mut self) -> DataChannelHandler<'_> {

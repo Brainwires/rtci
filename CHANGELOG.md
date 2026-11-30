@@ -98,8 +98,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on a host pair the nomination request's trip; the data channel opens that much earlier.
   Visible to an application: the DTLS transport (and an SCTP association, a data channel) can be
   `connected` while the ICE transport is still `checking` and the connection `connecting`.
-  `with_ice_data_before_nomination(false)` restores the wait. `rtci-ice` on its own keeps
-  `AgentConfig::send_data_before_nomination` off. Tests:
+  `with_ice_data_before_nomination(false)` restores the wait, on the controlling side too (it
+  started on the pair it was nominating whatever the setting). `rtci-ice` on its own keeps
+  `AgentConfig::send_data_before_nomination` off; new `Agent::media_path_before_selection`,
+  `Agent::pair_before_selection`. Before the selection the SCTP association is sized for the
+  valid pair it runs on (RFC 8831 section 5: the address family's initial path MTU), and that
+  pair's selection is no path change for it; the datagrams sent and received on that pair
+  count in its `RTCIceCandidatePairStats` (they were counted on no pair). Tests:
   `tests/dtls_start_before_nomination_rtc2rtc.rs`.
   Performance: dtls-start-on-valid-pair
 - **A peer connection's DTLS server answers the first ClientHello: no cookie exchange over

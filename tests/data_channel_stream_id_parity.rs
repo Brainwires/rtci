@@ -241,8 +241,13 @@ async fn connect(offer_cfg: RTCDtlsRole, answer_cfg: RTCDtlsRole) -> Result<Outc
         while offer_pc.poll_read().is_some() {}
         while answer_pc.poll_read().is_some() {}
 
-        // Every channel opened: nothing more to observe.
-        if offer_open.len() >= all_channels && answer_open.len() >= all_channels {
+        // Every channel opened and both connections connected: nothing more to observe (the
+        // channels can open on a valid pair before ICE selects one, RFC 8445 section 12.1).
+        if offer_open.len() >= all_channels
+            && answer_open.len() >= all_channels
+            && offer_connected
+            && answer_connected
+        {
             break;
         }
 

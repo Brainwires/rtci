@@ -2906,10 +2906,11 @@ impl Agent {
     }
 
     /// The path [`Agent::media_path`] gives while no pair has been selected and no ICE restart
-    /// keeps a previous path: the valid pair the controlling agent is nominating, or, with
-    /// [`AgentConfig::send_data_before_nomination`], the best valid pair (RFC 8445 Section
-    /// 12.1: "An ICE agent MAY send data on any valid pair before selected pairs have been
-    /// produced for the data stream"). `None` once a pair is selected, and during a restart
+    /// keeps a previous path, with [`AgentConfig::send_data_before_nomination`]: the valid pair
+    /// the controlling agent is nominating, or the best valid pair (RFC 8445 Section 12.1: "An
+    /// ICE agent MAY send data on any valid pair before selected pairs have been produced for
+    /// the data stream"). `None` without that setting (a handshake then waits for the
+    /// selection, whichever side nominates), once a pair is selected, and during a restart
     /// whose data still goes on the previous path.
     ///
     /// A caller that starts a handshake on the transport (DTLS, RFC 8842 Section 6: the
@@ -2918,11 +2919,36 @@ impl Agent {
     /// [`Agent::media_path`], which moves to a better valid pair when one appears and to the
     /// selected pair once there is one.
     pub fn media_path_before_selection(&self) -> Option<MediaPath> {
-        if self.get_selected_pair().is_some() || self.previous_media_path.is_some() {
+        if !self.send_data_before_nomination
+            || self.get_selected_pair().is_some()
+            || self.previous_media_path.is_some()
+        {
             return None;
         }
         self.nominating_media_path()
             .or_else(|| self.valid_media_path())
+    }
+
+    /// The local and remote candidates of the pair [`Agent::media_path_before_selection`]
+    /// sends on: the pair the controlling agent is nominating, or the best valid pair. For a
+    /// caller that sizes what it sends by what lies under it (address family, transport,
+    /// relaying) before a pair is selected. `None` whenever that path is `None`.
+    pub fn pair_before_selection(&self) -> Option<(&Candidate, &Candidate)> {
+        if self.media_path_before_selection().is_none() {
+            return None;
+        }
+        let pair_index = if self.nominating_media_path().is_some() {
+            self.nominated_pair?
+        } else if self.valid_media_path().is_some() {
+            self.get_best_valid_candidate_pair()?
+        } else {
+            return None;
+        };
+        let pair = self.candidate_pairs.get(pair_index)?;
+        Some((
+            self.local_candidates.get(pair.local_index)?,
+            self.remote_candidates.get(pair.remote_index)?,
+        ))
     }
 
     /// The path an ICE restart replaced, while data on it is still taken after the restart's

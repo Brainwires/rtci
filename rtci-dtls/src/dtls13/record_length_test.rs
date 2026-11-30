@@ -73,32 +73,94 @@ fn an_application_data_record_leaves_its_length_out_and_is_read() -> Result<()> 
     Ok(())
 }
 
-/// Two writes before the datagrams are taken: by default both records share a datagram, with
-/// their lengths; with the option on each ends a datagram of its own, without. Both arrive, in
-/// order.
+/// Two writes once the handshake is complete, each taken as it is written (the endpoint makes
+/// the datagrams of every write at once): each is a datagram of its own either way, with its
+/// length by default and without it with the option on. Both arrive, in order.
 #[test]
-fn records_written_together_share_a_datagram_only_with_their_lengths() -> Result<()> {
-    for (omitted, expected) in [
-        (
-            false,
-            vec![vec![APPLICATION_WITH_LENGTH, APPLICATION_WITH_LENGTH]],
-        ),
-        (
-            true,
-            vec![
-                vec![APPLICATION_WITHOUT_LENGTH],
-                vec![APPLICATION_WITHOUT_LENGTH],
-            ],
-        ),
+fn records_written_one_by_one_are_datagrams_of_their_own_either_way() -> Result<()> {
+    for (omitted, first_byte) in [
+        (false, APPLICATION_WITH_LENGTH),
+        (true, APPLICATION_WITHOUT_LENGTH),
     ] {
         let (mut pair, _) = handshake(omitted);
         pair.client.write(pair.now, server_addr(), b"first")?;
         pair.client.write(pair.now, server_addr(), b"second")?;
         let datagrams = take(&mut pair.client);
         let first_bytes: Vec<Vec<u8>> = datagrams.iter().map(|d| record_first_bytes(d)).collect();
-        assert_eq!(first_bytes, expected, "omitted {omitted}");
+        assert_eq!(
+            first_bytes,
+            vec![vec![first_byte], vec![first_byte]],
+            "omitted {omitted}"
+        );
         pair.to_server.clear();
         pair.deliver_to_server(datagrams);
+        assert_eq!(
+            application_data(&pair.to_server),
+            vec![b"first".to_vec(), b"second".to_vec()],
+            "omitted {omitted}"
+        );
+    }
+    Ok(())
+}
+
+/// RFC 9147 section 4: omitting the length "MUST only be used for the last record in a
+/// datagram". Two writes queued before the handshake completes go out in one flush with the
+/// client's last flight: by default both application data records share a datagram, with
+/// their lengths; with the option on each one, without its length, ends its datagram. Both
+/// arrive, in order.
+#[test]
+fn records_written_together_share_a_datagram_only_with_their_lengths() -> Result<()> {
+    for omitted in [false, true] {
+        let mut pair = Pair::new(
+            client_builder().with_length_omitted_from_last_record(omitted),
+            server_builder(),
+        )?;
+        pair.client.write(pair.now, server_addr(), b"first")?;
+        pair.client.write(pair.now, server_addr(), b"second")?;
+        let mut sent = vec![];
+        for _ in 0..32 {
+            let (up, down) = pair.round();
+            if up.is_empty() && down.is_empty() {
+                break;
+            }
+            sent.extend(up);
+        }
+        assert!(
+            pair.client_complete && pair.server_complete,
+            "the handshake completes"
+        );
+        let application =
+            |b: &u8| *b == APPLICATION_WITH_LENGTH || *b == APPLICATION_WITHOUT_LENGTH;
+        let carrying: Vec<Vec<u8>> = sent
+            .iter()
+            .map(|d| record_first_bytes(d))
+            .filter(|bytes| bytes.iter().any(application))
+            .collect();
+        if omitted {
+            assert_eq!(carrying.len(), 2, "omitted: {carrying:?}");
+            for bytes in &carrying {
+                assert_eq!(
+                    bytes.last(),
+                    Some(&APPLICATION_WITHOUT_LENGTH),
+                    "the record without its length ends its datagram: {carrying:?}"
+                );
+                assert_eq!(
+                    bytes.iter().filter(|b| application(b)).count(),
+                    1,
+                    "{carrying:?}"
+                );
+            }
+        } else {
+            assert_eq!(carrying.len(), 1, "both in one datagram: {carrying:?}");
+            assert_eq!(
+                carrying[0]
+                    .iter()
+                    .filter(|b| **b == APPLICATION_WITH_LENGTH)
+                    .count(),
+                2,
+                "{carrying:?}"
+            );
+        }
         assert_eq!(
             application_data(&pair.to_server),
             vec![b"first".to_vec(), b"second".to_vec()],

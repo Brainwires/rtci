@@ -127,6 +127,10 @@ pub(crate) struct SctpHandlerContext {
     /// told that their packets take another path (RFC 8831 section 5).
     path_changed: bool,
 
+    /// The valid pair (local, remote address) the path was last worked out from while no pair
+    /// was selected (RFC 8445 section 12.1): its own selection is no new path.
+    pub(crate) pre_selection_pair: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+
     /// The ICE handler's count of selected-pair changes when the path was last asked for
     /// (`IceHandlerContext::selected_pair_changes`).
     selected_pair_changes: u64,
@@ -163,6 +167,7 @@ impl SctpHandlerContext {
             association_transport: HashMap::new(),
             path_dirty: false,
             path_changed: false,
+            pre_selection_pair: None,
             selected_pair_changes: 0,
             reassembly: InboundReassembly::default(),
             now,
@@ -183,6 +188,12 @@ impl SctpHandlerContext {
             self.path_changed = true;
         }
         std::mem::take(&mut self.path_dirty)
+    }
+
+    /// The selection [`Self::take_path_refresh`] noted is of the pair the associations already
+    /// run on: they are not told of a path change for it.
+    pub(crate) fn forget_path_change(&mut self) {
+        self.path_changed = false;
     }
 
     /// Records the newest instant a caller has supplied.

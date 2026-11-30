@@ -339,6 +339,26 @@ impl<'a> IceHandler<'a> {
     /// restart the agent has none and the path is the previous pair's, which the cache still
     /// names.)
     fn count_on_pair_in_use(&mut self, count: impl FnOnce(&mut IceCandidatePairAccumulator)) {
+        // Before the first selection the datagrams go on a valid pair (RFC 8445 section 12.1,
+        // `Agent::pair_before_selection`): counted on it (a short window, so the key is made
+        // per packet).
+        if self.ctx.selected_pair_key.is_none()
+            && self
+                .ctx
+                .ice_transport
+                .agent
+                .get_selected_candidate_pair()
+                .is_none()
+        {
+            if let Some((local, remote)) = self.ctx.ice_transport.agent.pair_before_selection() {
+                let (local_id, remote_id) = (local.id().to_owned(), remote.id().to_owned());
+                count(
+                    self.stats
+                        .get_or_create_candidate_pair(&local_id, &remote_id),
+                );
+            }
+            return;
+        }
         let cached = self
             .ctx
             .selected_pair_key

@@ -262,7 +262,9 @@ fn run(offerer: TcpType, answerer: TcpType, messages: &[Vec<u8>]) -> Result<(Vec
             }
             sent = true;
         }
-        if peers[1].received.len() == messages.len() && sent {
+        // The data can arrive over a valid pair before ICE selects one (RFC 8445 section
+        // 12.1): done once both connections are "connected" too.
+        if peers[1].received.len() == messages.len() && sent && peers.iter().all(|p| p.connected) {
             return Ok((peers, net));
         }
         if !net.in_flight.is_empty() {
