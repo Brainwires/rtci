@@ -558,6 +558,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`conf/should-7-congestion-and-fec`): the note was stale. The encodings' priorities divide the
   target and the pacer's rate (repair streams with their source), and every datagram carries its
   RFC 8837 codepoint (`RTCPeerConnection::dscp`, `traffic_class`); tests already existed.
+- **Documentation defects of the 0.4.0 release fixed** (`conf/docs-5-released-doc-defects`; no
+  behaviour change). The README links docs.rs (`rtci`, `rtci-<crate>`) and the documentation
+  site https://rtci.dev instead of "docs.rs once published", and no longer lists I-DATA as not
+  implemented; `rtci-sctp`'s README says RFC 8260 user message interleaving is implemented (as
+  FORK.md, the behaviour profiles and audit row RFC8835-3.5-3 already did). `docs/conformance.md`:
+  one D1 (ULPFEC) row, with audio RED on by default; the duplicated rows of "Not implemented, on
+  purpose" and of the fragment table removed, the stale ones kept as one correct row each (RFC
+  6062 TCP allocations and relayed TCP candidates, MKI, RFC 8627 FlexFEC, SVC and
+  `scalabilityMode`, the SFrame payload format); `conformance/w4.md`'s "Not implemented" no longer
+  lists the separate FEC session, `scalabilityMode`, the DTMF sender or audio RED. Audit
+  `RULES.md`: the `setting` verdict defined once (the later definition, which includes
+  "measured"). `scripts/open-must.py` writes "0 rows." and "1 row" (OPEN-MUST.md regenerated).
+  Performance ledger: bench-3, pacer-4, bench-2 and zeroize-3, all in 0.4.0, are `master`, not
+  `queued`. The docs.rs links in `rtci-datachannel`'s README, in the crate documentation of
+  twelve crates and in the signal example pointed at upstream's crates' pages, not rtci's. The
+  perfect-negotiation and data-channels-flow-control example READMEs follow the examples' code;
+  two dead links in example READMEs fixed. The workspace `authors`
+  is "The rtci authors" (was upstream's author and e-mail); README and FORK.md credit webrtc-rs/rtc
+  and its original authors, and the licence files' copyright lines are unchanged.
 
 ### Testing
 

@@ -88,7 +88,7 @@
 //! ```
 //!
 //! This crate is deliberately a *syntax* layer: it parses, checks and prints SDP faithfully
-//! and leaves negotiation semantics ([RFC 9429]) to the [`rtci`](https://docs.rs/rtc) crate,
+//! and leaves negotiation semantics ([RFC 9429]) to the [`rtci`](https://docs.rs/rtci) crate,
 //! which re-exports it as `rtci::sdp`.
 //!
 //! [RFC 8866]: https://datatracker.ietf.org/doc/html/rfc8866

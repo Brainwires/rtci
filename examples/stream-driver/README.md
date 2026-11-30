@@ -100,7 +100,7 @@ crate's own), the crate documentation of `runtime` says why.
 Licensed under either of the [MIT licence](LICENSE-MIT) or the
 [Apache License, Version 2.0](LICENSE-APACHE), at your option.
 
-This crate is part of the [`rtci`](../README.md) workspace, which descends from
+This crate is part of the [`rtci`](../../README.md) workspace, which descends from
 [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc) and is developed independently;
-[FORK.md](../FORK.md) lists what it carries over upstream. Upstream's licence and copyright
+[FORK.md](../../FORK.md) lists what it carries over upstream. Upstream's licence and copyright
 notices are retained.

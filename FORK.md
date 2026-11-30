@@ -10,6 +10,8 @@ below. It is what ReachMyDevice pins, and what the Deno WebRTC extension (Brainw
 This project descends from webrtc-rs `rtc` ([webrtc-rs/rtc](https://github.com/webrtc-rs/rtc)); the last upstream commit merged is `0fbcaa74` (sync point below). It is developed independently. At 0.1.0 its crates were renamed from `rtc` / `rtc-*` to `rtci` / `rtci-*` (rtci: an RTC implementation) and the repository became `Brainwires/rtci`; statements about upstream below keep upstream's crate names. Upstream's licence and copyright notices are retained.
 <!-- rtci-lineage:end -->
 
+Forked from [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc); its original authors are Rain Liu and the webrtc-rs contributors, whose copyright notice (WebRTC.rs) the licence files keep.
+
 ## Sync point
 
 | | |

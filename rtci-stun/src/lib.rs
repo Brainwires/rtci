@@ -83,15 +83,15 @@
 //! ```
 //!
 //! Most applications do not depend on this crate directly — [`rtci-ice`] and
-//! [`rtci-turn`] build on it, and the [`rtci`](https://docs.rs/rtc) crate drives those.
+//! [`rtci-turn`] build on it, and the [`rtci`](https://docs.rs/rtci) crate drives those.
 //!
 //! [RFC 8489]: https://datatracker.ietf.org/doc/html/rfc8489
 //! [RFC 5389]: https://datatracker.ietf.org/doc/html/rfc5389
 //! [RFC 3489]: https://datatracker.ietf.org/doc/html/rfc3489
 //! [RFC 8445]: https://datatracker.ietf.org/doc/html/rfc8445
 //! [RFC 5766]: https://datatracker.ietf.org/doc/html/rfc5766
-//! [`rtci-ice`]: https://docs.rs/rtc-ice
-//! [`rtci-turn`]: https://docs.rs/rtc-turn
+//! [`rtci-ice`]: https://docs.rs/rtci-ice
+//! [`rtci-turn`]: https://docs.rs/rtci-turn
 
 #[macro_use]
 extern crate lazy_static;

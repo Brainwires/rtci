@@ -8,6 +8,8 @@
 **rtci** (an RTC implementation) descends from webrtc-rs [`rtc`](https://github.com/webrtc-rs/rtc) as of upstream commit `0fbcaa74` and is developed independently; [FORK.md](FORK.md) lists what it carries over upstream. Its crates were renamed from `rtc` / `rtc-*` to `rtci` / `rtci-*` at 0.1.0. Upstream's licence and copyright notices are retained.
 <!-- rtci-lineage:end -->
 
+Forked from [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc); its original authors are Rain Liu and the webrtc-rs contributors, whose copyright notice (WebRTC.rs) the licence files keep.
+
 - [Overview](#overview)
 - [Status](#status)
 - [Installation](#installation)
@@ -564,8 +566,8 @@ that ported code trips over first:
 - **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider
 
 Each claim above, with its specification section, where it is implemented and the test that proves it, is in
-[docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption and 0-RTT,
-I-DATA, a TURN server and others).
+[docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption
+other than between the transports of one connection, 0-RTT, a TURN server and others).
 
 ## Behaviour profiles
 
@@ -857,7 +859,9 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 
 ## Documentation
 
-- API documentation: the crate documentation (`cargo doc --open`; docs.rs once published)
+- [rtci.dev](https://rtci.dev) - The documentation site
+- API documentation: [docs.rs/rtci](https://docs.rs/rtci) for the root crate, and `https://docs.rs/rtci-<crate>` for each
+  crate below it (for example [rtci-sctp](https://docs.rs/rtci-sctp)); `cargo doc --open` builds the same locally
 - [Conformance](docs/conformance.md) - Every claim with its spec section and test, and what is not implemented
 - [Test exclusions](docs/test-exclusions.md) and [upstream test parity](docs/upstream-test-parity.md) - Every test runs,
   and every upstream test is accounted for

@@ -9,7 +9,8 @@ control, path MTU handling and the association lifecycle.
 - RFC 9260, Stream Control Transmission Protocol
 - RFC 3758 and RFC 7496, partial reliability and its policies
 - RFC 6525, stream reconfiguration
-- RFC 8260, stream schedulers (user message interleaving, I-DATA, is not implemented)
+- RFC 8260, user message interleaving (I-DATA and I-FORWARD-TSN, negotiated when both sides announce it) and
+  stream schedulers
 - RFC 8261, SCTP over DTLS
 
 Clause-by-clause status, with the test that proves each clause: [rfc9260](../docs/conformance/audit/rfc9260.md), [rfc3758](../docs/conformance/audit/rfc3758.md), [rfc7496](../docs/conformance/audit/rfc7496.md), [rfc6525](../docs/conformance/audit/rfc6525.md), [rfc8260](../docs/conformance/audit/rfc8260.md), [rfc8261](../docs/conformance/audit/rfc8261.md).

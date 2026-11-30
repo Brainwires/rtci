@@ -56,7 +56,7 @@
 //! ```
 //!
 //! Most applications do not depend on this crate directly — the
-//! [`rtci`](https://docs.rs/rtc) crate creates the contexts from the DTLS handshake and
+//! [`rtci`](https://docs.rs/rtci) crate creates the contexts from the DTLS handshake and
 //! applies them to media as one layer of the peer-connection pipeline.
 //! Applications constructing contexts directly can select cryptography explicitly with
 //! [`context::Context::new`]; [`context::Context::new`] retains default-provider

@@ -46,7 +46,7 @@ opt-level = 2
 
 [workspace.package]
 version = "0.4.0"
-authors = ["Rain Liu <yliu@webrtc.rs>"]
+authors = ["The rtci authors"]
 edition = "2024"
 # The lowest toolchain the workspace builds on (checked by the MSRV job of cargo.yml).
 rust-version = "1.89"
