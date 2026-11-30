@@ -1,6 +1,6 @@
 # perfect-negotiation
 
-Demonstrates **Perfect Negotiation** pattern at the application level using webrtc-rs/rtc sans-I/O API.
+Demonstrates the **Perfect Negotiation** pattern at the application level using the rtci sans-I/O API.
 
 ## What is Perfect Negotiation?
 
@@ -15,11 +15,11 @@ the traditional offerer/answerer asymmetry. Key benefits:
 ## Architecture
 
 This example demonstrates that Perfect Negotiation is an **application-level pattern**, not a library feature. It uses
-only the spec-compliant primitives provided by webrtc-rs/rtc:
+only the spec-compliant primitives provided by rtci:
 
 - `RTCSdpType::Rollback` - Recover from offer collisions
 - `signaling_state()` - Detect collisions
-- `OnNegotiationNeeded` - Handle renegotiation
+- `RTCPeerConnectionEvent::OnNegotiationNeededEvent` - Handle renegotiation
 - Standard offer/answer methods
 
 ### PerfectNegotiationHandler
@@ -29,18 +29,21 @@ The `PerfectNegotiationHandler` struct wraps `RTCPeerConnection` to implement co
 ```rust
 struct PerfectNegotiationHandler {
     pc: RTCPeerConnection,
-    polite: bool,                      // Role: yields on collision
-    is_making_offer: bool,             // Track ongoing offer
-    ignore_offer: bool,                // Collision resolution flag
-    is_setting_remote_answer_pending: bool,
+    polite: bool,                       // Role: yields on collision
+    is_making_offer: bool,              // Track ongoing offer
+    ignore_offer: bool,                 // Collision resolution flag
+    signaling_state: RTCSignalingState, // Tracked from OnSignalingStateChangeEvent
 }
 ```
 
 **Key methods:**
 
-- `handle_negotiation_needed()` - Create and send offers
-- `handle_remote_description()` - Collision detection and rollback
-- `handle_remote_candidate()` - ICE candidate handling
+- `handle_remote_description_with_response()` - Collision detection and rollback; returns the answer to send, if any
+- `handle_remote_candidate()` - ICE candidate handling (ignored while an offer is ignored)
+- `update_signaling_state()` - Follows `OnSignalingStateChangeEvent`
+
+The offer itself is made in `run_peer()` when `OnNegotiationNeededEvent` arrives (or "Renegotiate" is clicked), only
+from the `Stable` state.
 
 ### Collision Resolution
 
@@ -50,18 +53,33 @@ When both peers send offers simultaneously:
 2. **Impolite peer**: Ignores remote offer, waits for remote peer to accept its offer
 
 ```rust
-let offer_collision = description.sdp_type == RTCSdpType::Offer & &
-( self .is_making_offer | | self .pc.signaling_state() != RTCSignalingState::Stable);
+// Collision detection: both peers sent offer simultaneously
+let offer_collision = description.sdp_type == RTCSdpType::Offer
+    && (self.is_making_offer || self.signaling_state != RTCSignalingState::Stable);
 
-if self .polite & & offer_collision {
-// Rollback using spec-compliant primitive
-let rollback = RTCSessionDescription {
-sdp_type: RTCSdpType::Rollback,
-sdp: String::new(),
-parsed: None,
-};
-self .pc.set_local_description(rollback) ?;
+// Ignore offer if we're impolite and there's a collision
+self.ignore_offer = !self.polite && offer_collision;
+
+if self.ignore_offer {
+    return Ok(None);
 }
+
+// If polite and collision, rollback our offer
+if self.polite && offer_collision {
+    // Create rollback description (empty SDP per WebRTC spec)
+    let mut rollback = RTCSessionDescription::default();
+    rollback.sdp_type = RTCSdpType::Rollback;
+    rollback.sdp = String::new(); // Spec: SDP omitted or empty for rollback
+
+    self.pc.set_local_description(Instant::now(), rollback)?;
+
+    // Update our signaling state after rollback
+    self.signaling_state = RTCSignalingState::Stable;
+}
+
+// Set the remote description
+self.pc
+    .set_remote_description(Instant::now(), description.clone())?;
 ```
 
 ## How to Run
@@ -75,8 +93,13 @@ cargo run --example perfect-negotiation
 Output:
 
 ```
-Open http://localhost:8080/polite and http://localhost:8080/impolite in two browser tabs
-Click 'Connect' in EITHER browser to start Perfect Negotiation
+Open
+- http://localhost:8080/polite
+- http://localhost:8080/impolite
+ in two browser tabs
+Click 'Connect' in EITHER browser to create data channel and start connection
+  - Try clicking in BOTH browsers quickly to test collision handling!
+After connection, click 'Renegotiate' to test renegotiation collision handling
 Press ctrl-c to stop
 ```
 
@@ -113,33 +136,47 @@ Press ctrl-c to stop
 The `run_peer()` function demonstrates the key innovation - **identical code for both peers**:
 
 ```rust
-async fn run_peer(polite: bool, ws: WebSocketStream<TcpStream>) -> Result<()> {
-    let role = if polite { "POLITE" } else { "IMPOLITE" };
-
+async fn run_peer(
+    polite: bool,
+    mut ws: WebSocketStream<TcpStream>,
+    mut peer_rx: tokio::sync::mpsc::Receiver<String>,
+    peer_tx: tokio::sync::mpsc::Sender<String>,
+) -> Result<()> {
     // Create peer connection (same for both)
-    let mut pc = RTCPeerConnection::new(config)?;
+    let pc = RTCPeerConnectionBuilder::new()
+        .with_configuration(config)
+        .with_setting_engine(setting_engine)
+        .build(Instant::now())?;
 
     // Wrap in Perfect Negotiation handler
     let mut negotiation = PerfectNegotiationHandler::new(pc, polite);
 
-    // Event loop - IDENTICAL for both peers
+    // Event loop - IDENTICAL for both peers (abridged)
     loop {
         tokio::select! {
-            // Handle negotiation needed (same code)
-            RTCPeerConnectionEvent::OnNegotiationNeeded => {
-                negotiation.handle_negotiation_needed(|desc| {
-                    ws.send(desc)
-                }).await?;
+            _ = tokio::time::sleep(sleep_duration) => {
+                negotiation.peer_connection().handle_timeout(Instant::now()).ok();
+                while let Some(event) = negotiation.peer_connection().poll_event() {
+                    match event {
+                        RTCPeerConnectionEvent::OnNegotiationNeededEvent => pending_negotiation = true,
+                        RTCPeerConnectionEvent::OnSignalingStateChangeEvent(state) => {
+                            negotiation.update_signaling_state(state)
+                        }
+                        // ... ICE candidates, connection state, data channels
+                        _ => {}
+                    }
+                }
+                // pending_negotiation: create and send an offer if Stable
+                // poll_write: send datagrams; poll_read: data channel messages
             }
-            
-            // Handle remote description (same code)
-            SignalingMessage::Description { description } => {
-                negotiation.handle_remote_description(description, |desc| {
-                    ws.send(desc)
-                }).await?;
+            Some(peer_msg) = peer_rx.recv() => {
+                // SignalingMessage::Description: the same handler on both peers
+                let response = negotiation.handle_remote_description_with_response(description, local_addr)?;
+                if let Some(answer) = response {
+                    // send the answer to the other peer
+                }
             }
-            
-            // ... rest of event loop
+            // ... browser WebSocket messages ("connect", "renegotiate", chat)
         }
     }
 }
@@ -183,9 +220,9 @@ This example proves that Perfect Negotiation **does not require library support*
 
 ```
 [POLITE] Starting peer
-[POLITE] UDP socket bound to 0.0.0.0:54321
+[POLITE] UDP socket bound to 127.0.0.1:54321
+[POLITE] Received 'connect' command - creating data channel and initiating connection
 [POLITE] Created data channel 'data-polite'
-[POLITE] Received 'connect' command - initiating negotiation
 [POLITE] Negotiation needed
 [POLITE] Sending Offer
 [POLITE] Received remote Offer description
@@ -200,7 +237,7 @@ This example proves that Perfect Negotiation **does not require library support*
 
 ```
 [IMPOLITE] Starting peer
-[IMPOLITE] UDP socket bound to 0.0.0.0:54322
+[IMPOLITE] UDP socket bound to 127.0.0.1:54322
 [IMPOLITE] Created data channel 'data-impolite'
 [IMPOLITE] Received remote Offer description
 [IMPOLITE] Ignoring remote offer due to collision (impolite)
@@ -212,7 +249,7 @@ This example proves that Perfect Negotiation **does not require library support*
 ## Key Takeaways
 
 1. **Perfect Negotiation is an application pattern**, not a library feature
-2. **webrtc-rs/rtc provides all necessary primitives** (rollback, state machine, events)
+2. **rtci provides all necessary primitives** (rollback, state machine, events)
 3. **Application-level implementation offers maximum flexibility**
 4. **Symmetric code dramatically simplifies bidirectional applications**
 5. **Collision handling is straightforward** with polite/impolite roles
@@ -221,4 +258,4 @@ This example proves that Perfect Negotiation **does not require library support*
 
 - [MDN: Perfect Negotiation](https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API/Perfect_negotiation)
 - [W3C WebRTC Spec: Perfect Negotiation Example](https://www.w3.org/TR/webrtc/#perfect-negotiation-example)
-- [webrtc-rs/rtc Perfect Negotiation Analysis](https://webrtc.rs/blog/perfect-negotiation-analysis.html)
+- [Perfect Negotiation analysis (webrtc-rs blog, upstream)](https://webrtc.rs/blog/perfect-negotiation-analysis.html)

@@ -413,7 +413,8 @@ impl ConfigBuilder {
     /// nothing later is refused). [`PROTOCOL_VERSION1_0`] writes DTLS 1.0 whatever follows, the
     /// same section's SHOULD ("DTLS 1.2 server implementations SHOULD use DTLS version 1.0
     /// regardless of the version of TLS that is expected to be negotiated") and what OpenSSL
-    /// sends; the MUST governs where the two contradict (owner ruling 2026-11-29). A client is
+    /// sends; the MUST governs where the two contradict (RFC 2119: a MUST is an absolute
+    /// requirement, a SHOULD admits exceptions; recorded 2026-11-29). A client is
     /// required to ignore the field, and this one does, so the setting changes nothing but that
     /// field.
     ///

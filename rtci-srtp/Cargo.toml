@@ -32,11 +32,18 @@ bytes.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# tests/key_residue.rs: the live form of an AES key in RustCrypto's portable (fixsliced) schedule.
+aes.workspace = true
 criterion.workspace = true
 lazy_static.workspace = true
 
 # tests/key_residue.rs runs key handling on threads whose stacks the test maps itself
 # (mmap, pthread_attr_setstack) and, on Linux, reads the process through /proc.
+# tests/key_residue.rs, the portable pass (x86-64 Linux, a CPU without AES-NI): AWS-LC's
+# `AES_set_encrypt_key` builds the vpaes / no-hardware schedule both providers hold on that CPU.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+aws-lc-sys = "0.47.0"
+
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 

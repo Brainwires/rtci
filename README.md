@@ -8,6 +8,8 @@
 **rtci** (an RTC implementation) descends from webrtc-rs [`rtc`](https://github.com/webrtc-rs/rtc) as of upstream commit `0fbcaa74` and is developed independently; [FORK.md](FORK.md) lists what it carries over upstream. Its crates were renamed from `rtc` / `rtc-*` to `rtci` / `rtci-*` at 0.1.0. Upstream's licence and copyright notices are retained.
 <!-- rtci-lineage:end -->
 
+Forked from [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc); its original authors are Rain Liu and the webrtc-rs contributors, whose copyright notice (WebRTC.rs) the licence files keep.
+
 - [Overview](#overview)
 - [Status](#status)
 - [Installation](#installation)
@@ -56,22 +58,25 @@ WebRTC uses); every row names the code and the test that proves it. From
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5112 | 5111 (100.0 %) | 5071 (99.2 %) |
-| SHOULD | 985 | 982 (99.7 %) | 971 (98.6 %) |
-| MAY | 606 | 511 (84.3 %) | 508 (83.8 %) |
+| MUST | 5112 | 5112 (100.0 %) | 5072 (99.2 %) |
+| SHOULD | 984 | 984 (100.0 %) | 973 (98.9 %) |
+| MAY | 605 | 510 (84.3 %) | 507 (83.8 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
-browser or a deployed peer cannot interoperate with it by default. 1 MUST rows are open (0 untested,
-1 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
-is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST by
-the owner's decision, not for interoperability, and are listed in docs/conformance.md ("Standing departures from a
-MUST"), each with the setting that gives the RFC form (the `StrictRfc` profile sets all three): the H.264
-de-interleaving order (**this default does not follow RFC 6184 section 7.2**: PDON does not start at 0, which would
-deliver a stream's DON 0 last; `MediaEngine::set_h264_literal_pdon(true)`), the formats of an answer (RFC 9429
-section 5.3.1, whose "MUST be added after all existing formats" the next bullet's "MAY include formats that are
-locally supported but not present in the offer" contradicts: answers list only the offered formats;
-`SettingEngineBuilder::with_answer_offered_formats_only(false)`) and the RTP circuit breaker's packet size (RFC 8083
-section 3; `DefaultInterceptorOptions::circuit_breaker_packet_size`, the `LastFrames` form). Known issues are tracked
+browser or a deployed peer cannot interoperate with it by default. 0 MUST rows are open (0 untested,
+0 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
+is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST
+although a peer could take the RFC form; docs/conformance.md ("Standing departures from a MUST") gives each one's
+ground (the standards bodies' work, then libwebrtc, then a measurement in this repository) and the setting that
+gives the RFC form (the `StrictRfc` profile sets all three): the formats of an answer (RFC 9429 section 5.3.1, whose
+"MUST be added after all existing formats" the next bullet's "MAY include formats that are locally supported but not
+present in the offer" contradicts: answers list only the offered formats, as libwebrtc's do;
+`SettingEngineBuilder::with_answer_offered_formats_only(false)`), the H.264 de-interleaving order (**this default
+does not follow RFC 6184 section 7.2**: PDON does not start at 0, which would deliver a stream's DON 0 last; libwebrtc
+has no interleaved mode, so this is a choice of rtci's default profile; `MediaEngine::set_h264_literal_pdon(true)`)
+and the RTP circuit breaker's packet size (RFC 8083 section 3; libwebrtc has no circuit breaker, so this is a choice
+of rtci's default profile, on a measurement; `DefaultInterceptorOptions::circuit_breaker_packet_size`, the
+`LastFrames` form). Known issues are tracked
 in the repository's [issues](https://github.com/Brainwires/rtci/issues), security problems as
 [SECURITY.md](SECURITY.md) describes.
 
@@ -564,8 +569,8 @@ that ported code trips over first:
 - **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider
 
 Each claim above, with its specification section, where it is implemented and the test that proves it, is in
-[docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption and 0-RTT,
-I-DATA, a TURN server and others).
+[docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption
+other than between the transports of one connection, 0-RTT, a TURN server and others).
 
 ## Behaviour profiles
 
@@ -620,7 +625,7 @@ more than one m= section (nor, by the same rule, a `balanced` offer with two sec
 with one section of each type. Offers from browsers and answers are not affected.
 
 **Answers list the offered formats only (since 0.3.0).** Without codec preferences, an answer lists the offered
-formats this endpoint supports, in the offer's order, as every browser answers (RFC 9429 5.3.1: the answer "MAY include
+formats this endpoint supports, in the offer's order, as libwebrtc (Chrome, WebKit) answers (RFC 9429 5.3.1: the answer "MAY include
 formats that are locally supported but not present in the offer"). Up to 0.2.x it also listed every other media format
 registered for the kind after them, the literal reading of the bullet before ("MUST be added after all existing
 formats"), and received on them; `SettingEngineBuilder::with_answer_offered_formats_only(false)`, or the `StrictRfc`
@@ -857,7 +862,9 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 
 ## Documentation
 
-- API documentation: the crate documentation (`cargo doc --open`; docs.rs once published)
+- [rtci.dev](https://rtci.dev) - The documentation site
+- API documentation: [docs.rs/rtci](https://docs.rs/rtci) for the root crate, and `https://docs.rs/rtci-<crate>` for each
+  crate below it (for example [rtci-sctp](https://docs.rs/rtci-sctp)); `cargo doc --open` builds the same locally
 - [Conformance](docs/conformance.md) - Every claim with its spec section and test, and what is not implemented
 - [Test exclusions](docs/test-exclusions.md) and [upstream test parity](docs/upstream-test-parity.md) - Every test runs,
   and every upstream test is accounted for

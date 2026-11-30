@@ -57,7 +57,7 @@
 //!
 //! [RFC 8656]: https://datatracker.ietf.org/doc/html/rfc8656
 //! [RFC 6062]: https://datatracker.ietf.org/doc/html/rfc6062
-//! [`rtci-stun`]: https://docs.rs/rtc-stun
+//! [`rtci-stun`]: https://docs.rs/rtci-stun
 
 /// The Sans-I/O TURN client: allocate a relayed address and send through it.
 /// The crypto provider API.

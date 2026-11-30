@@ -42,7 +42,7 @@
 //! ```
 //!
 //! Most applications do not depend on this crate directly — the
-//! [`rtci`](https://docs.rs/rtc) crate drives the agent as one layer of the peer-connection
+//! [`rtci`](https://docs.rs/rtci) crate drives the agent as one layer of the peer-connection
 //! pipeline.
 //!
 //! [RFC 8445]: https://datatracker.ietf.org/doc/html/rfc8445

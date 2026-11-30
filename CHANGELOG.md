@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
+  of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
+  RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the
+  same class as upstream webrtc-rs GHSA-wgcr-c3r4-mr53; audit rows RFC6347-4.1.2.1-3,
+  -4.1.2.1-5, -4.1.2.7-1, -4.1.2.7-3, RFC9146-3-6, -6-1, -6-2). rtci 0.4.0 and earlier are affected. The
+  four DTLS 1.2 record ciphers (AES-GCM, AES-CCM and CCM-8, ChaCha20-Poly1305, AES-CBC; the
+  ECDHE and the PSK suites) handed a record of content type ChangeCipherSpec back unopened,
+  and the connection-id check let one without the connection id through. So anyone who can
+  send a UDP datagram with the peer's source address, without any key, could end an
+  established association, in either role: a 14-byte ChangeCipherSpec record at the current
+  epoch with any body but `01` (for example `14 fe fd 00 01 00 00 00 00 00 64 00 01 02`) was
+  taken as an authenticated record that did not decode, answered with a fatal decode_error
+  alert, and the association failed. With the body `01` it was ignored but still counted as
+  the newest authenticated record, and with the largest sequence number that stopped an
+  association with connection ids and `with_connection_id_migration(true)` from ever following
+  its peer to a new address. The same forged record held back during a handshake failed it
+  once the keys existed. Now every record of a protected epoch is opened and authenticated,
+  whatever its content type, and one that fails is discarded without an alert, without moving
+  the replay window or the newest authenticated record; a protected record without the
+  negotiated connection id is discarded whatever its type. The handshake's ChangeCipherSpec
+  is an epoch-0 record and is handled as before (a malformed one was, and is, discarded
+  silently). DTLS 1.3 was not affected. No API change. Tests:
+  `rtci-dtls/src/conn/forged_change_cipher_spec_test.rs`,
+  `crypto_record_test.rs::every_content_type_is_authenticated_by_every_record_cipher`.
+- **A FORWARD TSN that names one stream many times costs one pass over that stream's queue**
+  (`conf/sec-9-ccs-after-handshake`; RFC 3758 sections 3.5 and 3.6, RFC 8260 section 2.3.1;
+  the hardening upstream webrtc-rs made under GHSA-j6m5-333x-jhm5; audit rows RFC3758-3.6-7,
+  RFC8260-2.3.1-5). rtci 0.4.0 and earlier are affected. A connected SCTP peer (one that
+  completed the association, so a data channel peer) could list the same stream thousands of
+  times in one FORWARD TSN or I-FORWARD-TSN chunk, and each entry cost a pass over the whole
+  ordered reassembly queue of the stream, which the peer can fill with incomplete messages
+  first: CPU time of entries times queue length per chunk. Now the entries are reduced first
+  to the largest sequence number for each stream (for each stream and U flag of an
+  I-FORWARD-TSN), in serial-number order, and each stream is visited once. A well-formed chunk
+  lists each stream once and is handled as before. No API change. Tests:
+  `rtci-sctp/src/association/forward_tsn_duplicate_entries_test.rs`.
 - **An ICE restart into the "relay" policy no longer keeps using a host or server-reflexive
   pair** (`conf/ice-38-restart-drops-filtered-pair`; W3C webrtc-pc `RTCIceTransportPolicy`
   "relay": "The ICE Agent uses only media relay candidates", "set the configuration": "If a
@@ -47,9 +83,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads RTX (`encodings[].rtx`, the RTX statistics) finds none. Before (a retransmission under
   the media SSRC) the congestion controller read each repaired loss as a late arrival: the
   retransmission keeps the original's transport-wide number. Browsers do not know `flexfec` and answer RTX as before. The
-  repair streams' first sequence number and timestamp come from
-  `DefaultInterceptorOptions::rtcp_random` when it is given (seeded runs stay reproducible).
+  repair stream's first sequence number and timestamp are drawn from `rand`, as the RTX
+  stream's first sequence number is (the seeded `DefaultInterceptorOptions::rtcp_random` is
+  for the RTCP report times). A FlexFEC retransmission carries the packet as it left (Fixed,
+  below).
   Performance: flexfec-default
+- **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
+  query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
+  RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
+  its retries packed the questions of every name due together (reconfirmation queries too).
+  Chromium's mDNS responder, which answers for the names in Chrome's ICE candidates, drops a
+  query whose question count is not one (chromium/src `net/dns/dns_query.cc`
+  `DnsQuery::Parse`), so such a name resolved only from Chrome's announcement, which it sends
+  when it makes a name and not when it gives an existing one to another connection, or through
+  a peer-reflexive candidate. Now every query message carries one question: the A question,
+  then the AAAA question, on the first round and on every retry. RFC 6762 section 5.3 makes
+  the two forms equivalent ("purely an efficiency optimization"), Firefox's responder takes
+  either, and pion/mdns made the same change; the default is the same in every profile and
+  there is no setting. A query costs two messages a round instead of one (retries of several
+  names one per question instead of shared), within the message budget (`MdnsRateLimit`); an
+  AAAA question the budget holds back goes out as soon as it allows, before the series moves
+  on. No API change. With `with_unicast_response(true)` the first round still asks QU, which
+  Chromium's responder also refuses (its question class must be IN): the name then resolves
+  on the first retry (`test_against_a_chromium_like_responder_the_unicast_response_bit_costs_a_second`).
+  Browser cell: `mDNS-hidden browser candidates resolve on the Rust side by query, with no
+  announcement`.
 - **Stronger FEC waits until the source rate has been reduced**
   (`conf/fec-18-stronger-fec-after-rate-reduction`; RFC 8627 section 8: "If desired, stronger
   FEC protection MAY be applied only after the source rate has been reduced"; audit row
@@ -208,8 +266,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (docs/key-erasure.md).
 - **DTLS 1.2 server: the HelloVerifyRequest carries the ServerHello's version, DTLS 1.2**
   (`conf/must-3-last-open-rows`; on the wire; RFC 6347 4.2.1: "The server MUST use the same
-  version number in the HelloVerifyRequest that it would use when sending a ServerHello"; owner
-  ruling 2026-11-29, "the MUST governs, the SHOULD gives"). The HelloVerifyRequest's
+  version number in the HelloVerifyRequest that it would use when sending a ServerHello"; a MUST
+  outranks a SHOULD of the same section, RFC 2119; recorded 2026-11-29). The HelloVerifyRequest's
   server_version is now fe fd (was fe ff, the same section's SHOULD, "DTLS 1.2 server
   implementations SHOULD use DTLS version 1.0 regardless of the version of TLS that is expected
   to be negotiated", which OpenSSL follows), on the endpoint path and on the connection's own
@@ -280,6 +338,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   46290010518): under 3 % random loss audio packets lost fall by about a third (30.4 -> 20.6
   a call) for 27 kbit/s (1.1 %) of the video target; the capacity-collapse cells unchanged.
   Performance: red-on-loss, feedback-stretch
+- **While a new DTLS association forms, the old one's records are still read**
+  (`conf/dtls-39-old-and-new-association`; RFC 8842 section 5.5: "each endpoint needs to be
+  prepared to receive data on both the new and old DTLS associations as long as both are
+  alive"; section 5.1 on telling them apart; audit row RFC8842-5.5-3 `partial` -> `tested`,
+  re-levelled `SHOULD` -> `proc` (the text is a NOTE without an RFC 2119 keyword), and
+  RFC8842-4-6 `MAY` -> `proc` for the same reason). A new association replaced the DTLS
+  endpoint at once, so what the peer still sent on the old one (data channel messages from an
+  offerer that had not had the answer yet, retransmissions on the old path) was dropped as
+  undecryptable. Now the replaced association's endpoint is kept, if it was established, and
+  reads its records: on this side's previous local UDP addresses (the default, a new 3-tuple);
+  on its ICE-TCP connection, by order (everything before the new association's first record);
+  on a UDP 5-tuple both associations use (`with_dtls_new_association_on_previous_addresses(true)`
+  on both sides, `with_dtls_new_association_without_ice_restart(true)`), by the records: a
+  record in the clear begins the new handshake, a protected one is tried with the old
+  association first and goes to the new one when the old one takes nothing from it. Its data
+  goes to the SCTP association (which the replacement does not affect, RFC 8841 section 10.5).
+  It is closed, with a `close_notify` on its own path (on a TCP connection only before this
+  side sent the new association's first record there), and dropped with its keys when the new
+  handshake completes, the transport fails or closes, the peer closes it, or at the latest 30
+  seconds after the replacement; at most one is kept, and records for it are refused
+  afterwards. **Behaviour change** (DTLS on the wire during a renegotiation that sets up a new
+  association): the old association's records are delivered instead of dropped, and its
+  `close_notify` is sent. No API change. Tests: `tests/dtls_old_and_new_association.rs`,
+  `src/peer_connection/handler/dtls/previous_association_test.rs`,
+  `src/peer_connection/handler/previous_association_path.rs`, env
+  `tests/testenv_dtls.rs::renewing_the_association_delivers_what_is_sent_on_the_old_one_meanwhile`.
+- **Audio above its share of the pacer is held to it** (`conf/should-8-pacer-audio-and-fec-probe`;
+  RFC 8835 section 4.1: "each stream at each level of priority is being given approximately
+  twice the transmission capacity (measured in payload bytes) of the level below ... This
+  prioritization is independent of the media type"; audit row RFC8835-4.1-1, `partial` ->
+  `tested`). The pacer never queued audio: every audio packet left when written and its octets
+  were charged to the budget, so an audio stream writing above its share of the target took
+  what it wrote from the video waiting behind it. Now, while other streams have packets waiting,
+  audio is a flow of the pacer's share by priority (start-time fair queuing over payload octets,
+  weights from `PacerPriorities`): an audio packet whose start tag is past the waiting streams'
+  waits for its turn (each audio stream in the order written), so a `low` voice written at
+  800 kbit/s beside `high` video into 1.2 Mbit/s leaves 1 : 4 of the payload, not 2 : 1. Audio
+  within its share is never delayed (its tags lag the virtual time the waiting streams'
+  service moves; a `very-low` 40 kbit/s voice beside a `high` video backlog leaves each packet
+  the instant it is written), and with nothing else waiting nothing is held. Held audio leaves
+  by the budget once nothing else waits, at once at a flush, and is dropped (with a
+  `PacerDiscard`, no key-frame request) after the queue time bound. **Behaviour change**
+  (pacing): only for an audio source above its share while other streams wait in the pacer.
+  New, additive: `PacerBuilder::with_audio_in_share` (default `true`),
+  `DefaultInterceptorOptions::pacer_audio_in_share` (governed row `pacer.audio-in-share`:
+  `false` in the `Chrome` profile, libwebrtc paces no audio). Tests: `tests/pacing.rs`
+  (`an_audio_stream_above_its_share_is_held_to_it_and_the_others_get_theirs`,
+  `ordinary_audio_within_its_share_is_not_delayed`).
+- **The ULPFEC and FlexFEC draft-03 encoders fill bandwidth probe clusters with FEC**
+  (`conf/should-8-pacer-audio-and-fec-probe`; RFC 8854 section 8: "when probing bandwidth, i.e.,
+  speculatively sending extra data to determine if additional link capacity exists, FEC data
+  SHOULD be used as the additional data"; audit row RFC8854-8-3, `partial` -> `tested`). Only
+  the RFC 8627 FlexFEC encoder filled clusters; with ULPFEC or FlexFEC draft-03 the NACK
+  responder padded them. Now both fill a cluster the way the RFC 8627 encoder does (the media
+  the pacer holds first, then FEC over the newest base-layer packets of the stream that sent
+  last, the responder padding only what the FEC leaves, a stream without RTX filled whole, a
+  pacer-less cluster marked): draft-03 on its repair stream; ULPFEC on a FEC stream of its own in
+  the media's RTP session (not in a FEC session of its own, which has another transport),
+  or in RED as packets of their own (`RedPlacement::OwnPacket`) in the media stream's next
+  sequence numbers, between frames only. ULPFEC as a redundant block of the next media packet
+  (`RedPlacement::WithNextMedia`) still pads: RFC 5109 section 14.2, "the FEC MUST NOT be sent
+  by itself for this stream" (`docs/conformance/spec-issues.md`, considered and left out). An encoder that protects no stream no longer
+  reports a cluster it did not fill (an idle RFC 8627 encoder beside a ULPFEC encoder made the
+  responder pad a cluster the ULPFEC filled). **Behaviour change** (probing): a chain with
+  `video_red_ulpfec` outside the `Chrome` profile, or a draft-03 encoder, now probes with FEC.
+  New, additive: `UlpfecSendBuilder::with_probe_fill`, `FlexFec03SendBuilder::with_probe_fill`
+  (default `true`), `DefaultInterceptorOptions::fec_probe_fill` (governed row `fec.probe-fill`:
+  `false` in the `Chrome` profile, whose probes are RTX padding as libwebrtc's). A stream
+  with no RTX stream (NACK answered on the media SSRC) now has its clusters filled whole with
+  FEC where before nothing could carry them; `tests/fec_statistics_rtc2rtc.rs` and
+  `tests/ulpfec_across_srtp_rekeying_rtc2rtc.rs`, which count and name the FEC of their blocks,
+  turn the fill off for that. Tests: `rtci-interceptor/tests/fec_probe_fill.rs`.
+- **Without AES or SHA hardware, RustCrypto's record operations are followed by the record
+  overwrite** (`conf/must-4-key-erasure-scope`; RFC 7714 section 13.1). On a CPU without AES
+  instructions RustCrypto's `aes` runs its portable fixsliced code, and without SHA instructions
+  `sha1` runs its portable code; both leave key schedule or HMAC state copies in stack frames
+  (measured under an emulated CPU, run 46320274694). There, each AES-CTR (SRTP AES-CM) and
+  AES-CBC record operation, and the ring provider's HMAC-SHA1, now runs under the overwrite of
+  `crypto::set_record_stack_erasure` (4 KiB each, checked by the depth probe). CPUs with the
+  instructions are unaffected (the check is the crates' own feature test, cached).
 
 ### Added
 
@@ -488,17 +626,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   above the lowest transit seen (`STABLE_FEEDBACK_QUEUE`) are not an equilibrium. Before, the
   1000 ms queue cell of the capacity instrument lost audio for over a second in 64 % of calls
   with the stretch on, against 29 % without (run 46273767959).
+- **The ring provider's RSA signing keys are erased when dropped** (`conf/must-4-key-erasure-scope`).
+  ring 0.17.14 frees an RSA key pair's private primes, CRT exponents and `qInv` (and the
+  intermediates of a private-key operation) without overwriting them. The workspace now uses
+  `rtci-ring` 0.17.14 (https://github.com/Brainwires/rtci-ring), rtci's fork of ring 0.17.14 whose
+  only code change is a `Drop` for those allocations (library name still `ring`; own `links` key
+  and C symbol prefix, so it links beside upstream ring, which rustls and rcgen keep using). New
+  test `ring_key_object_erasure.rs::ring_rsa_signing_key_limbs_are_erased_when_dropped`.
+- **`RTCCertificate::from_key_pair` no longer frees a plain copy of the private key**
+  (`conf/must-4-key-erasure-scope`): the PKCS#8 bytes it takes from the `rcgen::KeyPair` to
+  import the key are held in `Zeroizing` and overwritten before they are freed. (rcgen's own copy
+  inside the `KeyPair` is rcgen's, freed unerased when the pair is dropped: docs/key-erasure.md.)
 
 ### Documentation
 
+- **Every default that is not the RFC text states its ground, in a fixed order**
+  (`conf/docs-6-departures-grounds`). `docs/conformance/audit/RULES.md` gains "Grounds for a
+  default that is not the RFC text": the standards bodies' current work first, then libwebrtc
+  as shipped in Chrome (then Firefox and WebKit), then a recorded measurement; who decided and
+  when is provenance, never the ground, and a default none of the three supports is called a
+  choice of rtci's default profile. `docs/conformance.md` "Standing departures from a MUST" and
+  "... from a SHOULD" are rewritten on it: per entry the ground (a defect or self-contradiction
+  in the RFC text, quoted with its arithmetic; libwebrtc's behaviour with file, function and
+  revision, re-read at c048ba6a; the measurement), what a peer can observe, the errata and
+  drafts (none found for RFC 6184 7.2.2, RFC 9429 5.3.1, RFC 8083 3 or RFC 5764 3, re-checked
+  2026-11-29) and the setting / `StrictRfc` form. libwebrtc has no H.264 interleaved mode and
+  no RTP circuit breaker, so the PDON and packet-size defaults are now said to be choices of
+  rtci's default profile. README, FORK.md, `docs/behaviour-profiles.md` (and its generator's
+  README check, which no longer needs "by the owner's decision"), the draft-work and
+  spec-issues registers, the audit notes and the rustdoc of `set_h264_literal_pdon` and the
+  H.264 de-interleaving buffer drop "owner decision" as a reason. Corrections found on the way:
+  the "Not implemented, on purpose" row for RFC 8842 5.1, 5.2 and 5.5 is removed (all three are
+  implemented and `tested`); the SHOULD section no longer says `StrictRfc` leaves RFC 5764 3
+  off (it turns it on); RFC9429-5.2.1-13 no longer says Chrome writes one ICE credential pair
+  per session (libwebrtc draws one per transport); draft-work row 15 records that RFC 9429
+  5.11's refusal is the default since jsep-94; the `nack_retransmission_rate_limit` profile
+  note names the current default, WithinTarget. No behaviour changes.
+- **What other implementations do, read in their source, for four opted-out SHOULD rows**
+  (`conf/audit-13-precedent-of-other-implementations`): GCC-5.5-15 (libwebrtc updates the
+  delay-based estimate per transport feedback, at the 5% / 50 to 250 ms interval of the
+  default here; pion's TWCC receiver reports every 100 ms; aiortc's REMB estimator at most
+  every 500 ms), MDNSICE-3.2.1-4 (Chrome, Firefox and pion never set the QU bit, and Chrome's
+  responder drops a query that does), RFC8858-4.5-1 (neither Chrome nor Firefox writes or reads
+  `a=rtcp-mux-only`), RFC9429-4.1.1-4 (both browsers honour `max-bundle`, Firefox as
+  `must-bundle`; both still accept `rtcpMuxPolicy: "negotiate"`). No verdict changes. Behaviour
+  profile row `mdns.unicast-response`: the Chrome value `false` is now `Source` (chromium/src
+  `8dafa8bc`), was unverified.
 - Audit (`conf/should-6-mdns-and-misc`): WEBRTC-4.9.2-5 is `n/a` (the keying material of W3C
   4.9.2 is the certificate's private key; where it is stored is neither an algorithm step nor
   API-observable, and a module safe from the process's own memory is a platform facility; the
   engine signs through `SigningKey` without holding the key). RFC8842-5.5-3 stays `partial`
   (its note says what would close it, and that the text is a NOTE without an RFC 2119 keyword).
 - **Audit rules: `conflict` covers two clauses of one specification** (`conf/must-3-last-open-rows`;
-  RULES.md amended 2026-11-29, coordinator decision and owner ruling under the owner's
-  contradiction rule). Four conditions: the contradiction is a spec-issues.md row quoting both
+  RULES.md amended 2026-11-29, under the contradiction rule of 2026-11-27). Four conditions: the contradiction is a spec-issues.md row quoting both
   clauses; both forms are implemented and mutation-tested; the governing form is the
   contradiction rule's, with its evidence cited (absent a Verified erratum, a MUST outranks a
   SHOULD or MAY of the same section, unless draft work says otherwise; a Reported erratum alone
@@ -509,6 +689,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`conf/should-7-congestion-and-fec`): the note was stale. The encodings' priorities divide the
   target and the pacer's rate (repair streams with their source), and every datagram carries its
   RFC 8837 codepoint (`RTCPeerConnection::dscp`, `traffic_class`); tests already existed.
+- **Documentation defects of the 0.4.0 release fixed** (`conf/docs-5-released-doc-defects`; no
+  behaviour change). The README links docs.rs (`rtci`, `rtci-<crate>`) and the documentation
+  site https://rtci.dev instead of "docs.rs once published", and no longer lists I-DATA as not
+  implemented; `rtci-sctp`'s README says RFC 8260 user message interleaving is implemented (as
+  FORK.md, the behaviour profiles and audit row RFC8835-3.5-3 already did). `docs/conformance.md`:
+  one D1 (ULPFEC) row, with audio RED on by default; the duplicated rows of "Not implemented, on
+  purpose" and of the fragment table removed, the stale ones kept as one correct row each (RFC
+  6062 TCP allocations and relayed TCP candidates, MKI, RFC 8627 FlexFEC, SVC and
+  `scalabilityMode`, the SFrame payload format); `conformance/w4.md`'s "Not implemented" no longer
+  lists the separate FEC session, `scalabilityMode`, the DTMF sender or audio RED. Audit
+  `RULES.md`: the `setting` verdict defined once (the later definition, which includes
+  "measured"). `scripts/open-must.py` writes "0 rows." and "1 row" (OPEN-MUST.md regenerated).
+  Performance ledger: bench-3, pacer-4, bench-2 and zeroize-3, all in 0.4.0, are `master`, not
+  `queued`. The docs.rs links in `rtci-datachannel`'s README, in the crate documentation of
+  twelve crates and in the signal example pointed at upstream's crates' pages, not rtci's. The
+  perfect-negotiation and data-channels-flow-control example READMEs follow the examples' code;
+  two dead links in example READMEs fixed. The workspace `authors`
+  is "The rtci authors" (was upstream's author and e-mail); README and FORK.md credit webrtc-rs/rtc
+  and its original authors, and the licence files' copyright lines are unchanged.
 
 ### Testing
 
@@ -628,6 +827,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci-video/tests/receive_rtc2rtc.rs::the_receive_pipelines_key_frame_request_reaches_the_sender_as_a_pli`:
   a key-frame request of the pipeline (a packet lost past the repair window) leaves as a PLI
   and reaches the sending peer as a remote PLI, one for one. No code change.
+- **Key residue measured on Windows and on the providers' portable code paths; key erasure
+  inside the providers established from their source and, for AWS-LC, observed**
+  (`conf/must-4-key-erasure-scope`). The stack measurements of
+  `rtci-srtp` and `rtci-dtls` run on Windows (`owned_stack_windows`: a thread's reserved stack
+  whose area the test fills and reads while the thread is parked) and, in the new CI job
+  `key_residue_portable`, under qemu-user CPUs without AES-NI / CLMUL / SHA-NI (ubuntu-latest,
+  AVX2 kept: its own loader needs AVX), and without AVX, or SSSE3 / SSE4 too (ubuntu-22.04:
+  Nehalem, qemu64), with the depth probe and the heap tests; `rtci-crypto/tests/portable_paths.rs`
+  checks the emulated CPU first. The SRTP and DTLS needle sets share one model of the portable
+  AES schedules (`rtci-srtp/tests/portable_aes`: RustCrypto's fixsliced schedule for 16-, 24- and
+  32-byte keys, ring's / AWS-LC's vpaes or no-hardware one; any other length panics), which
+  `the_portable_aes_model_is_found_in_live_cipher_objects` checks against live `aes` cipher
+  objects for every key length; `scripts/check-crypto-boundary.py` allows `aes` as a
+  dev-dependency of those two crates for it. Found by that pass and fixed: without AES hardware
+  the SRTP key derivation's AES (RustCrypto's fixsliced code, keyed with the master key) left
+  schedule copies in its stack frames, which ring's AES-GCM key object, built next over them,
+  carried into the heap in the unused bytes of its smaller vpaes / fallback variant: the master
+  key's schedule stayed in memory while the context lived. `common::block_encrypt` now runs on
+  that path in a frame of its own followed by an overwrite of its measured depth
+  (`record_depth::RUSTCRYPTO_AES_KEY_SETUP`, in every build, whatever the record setting),
+  tested by `key_derivation_leaves_no_key_schedule_in_dead_stack_frames`, also on ordinary
+  runners with `--cfg aes_force_soft` (CI). Also found there: ring's AES-GCM on its portable path
+  (vpaes / no-hardware AES, fallback GHASH) left the GHASH key `H*x` in dead stack frames after
+  a record; its records now run under the overwrite there (`RING_AES_GCM_PORTABLE`, 6 KiB, in
+  the depth probe). Every key-holding object inside the providers is shown to be
+  overwritten before release (docs/key-erasure.md, "Inside the providers": AWS-LC's
+  `OPENSSL_free` cleanses every allocation, observed by the new
+  `rtci-crypto/tests/aws_lc_heap_erasure.rs` through AWS-LC's weak `sdallocx`; aws-lc-rs,
+  RustCrypto and vendored OpenSSL by their source; ring's key types through the engine's
+  `ErasedOnDrop`). `scripts/check-provider-versions.py` (CI) fails when a provider resolves to a
+  version the evidence does not cite; RULES.md records the owner's rulings of 2026-11-29
+  ("Key erasure inside a dependency"). Audit: RFC7714-13.1-3 `partial` -> `tested`; 0 open MUST
+  rows. Found outside RFC 7714 and reported: ring's RSA key pair frees its private limbs
+  unerased (a fork, `rtci-ring`, is prepared), an application's `rcgen::KeyPair`, rustls's
+  TURN-over-TLS record keys.
+
+## [0.4.1] - 2026-11-29
+
+A security patch release: one fix, no API or default change.
+
+### Security
+
+- **A forged ChangeCipherSpec could end an established DTLS 1.2 association without keys.** The
+  DTLS 1.2 record ciphers (AES-GCM, AES-CCM, ChaCha20-Poly1305, AES-CBC; certificate and PSK
+  suites) handed a record of content type ChangeCipherSpec back without authenticating it. After
+  the handshake, anyone able to send a datagram from the peer's address could send a 14-octet
+  record that the engine took as authenticated: one that did not parse drew a fatal
+  `decode_error` alert and ended the association; one with a valid body and a high sequence
+  number stopped RFC 9146 connection-id peer-address migration for the rest of the association;
+  one queued during the handshake failed the handshake once the keys existed. Every record of a
+  protected epoch is now opened and checked whatever its content type, a record that fails is
+  discarded silently (RFC 6347 section 4.1.2.7), and no content type is exempt from the
+  connection-id check (RFC 9146 sections 3 and 6). DTLS 1.3 was not affected. rtci 0.4.0 and
+  every earlier release are affected. Tests: `forged_change_cipher_spec_test`,
+  `every_content_type_is_authenticated_by_every_record_cipher`. The audit rows RFC6347-4.1.2.1-3,
+  RFC6347-4.1.2.1-5, RFC6347-4.1.2.7-1, RFC6347-4.1.2.7-3, RFC9146-3-6 and RFC9146-6-2 were
+  recorded as tested in 0.4.0 while this defect violated them; their tests did not send a forged
+  ChangeCipherSpec.
+
+### Fixed
+
+- **AES-CCM record keys left in dead stack frames in an optimised build.** With the fix above in
+  place, the DTLS key residue measurement found two round keys of a DTLS 1.3 AES-128-CCM record
+  key in dead stack frames (rustc 1.100.0; 0.4.0 left none, the change moved the compiler's
+  inlining). Every AES-CCM record now runs in a frame of its own and the stack below it is
+  overwritten afterwards in optimised builds too (24 KiB per record; ledger row `ccm-1`).
+  AES-GCM, ChaCha20-Poly1305 and SRTP records are untouched.
 
 ## [0.4.0] - 2026-11-29
 

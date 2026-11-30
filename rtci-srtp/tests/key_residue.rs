@@ -25,15 +25,113 @@
 //! either provider; with the ring provider nothing in them after any step, in any build. What the dead frames hold after each step is printed either way (`STAGE`, `FORM`,
 //! `SUMMARY`, `INVENTORY` lines; `scripts/key-residue-report.sh` collects them).
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod key_material;
 #[cfg(unix)]
+mod owned_stack;
+/// Windows: a thread with a stack reservation whose filled area the work runs in.
+#[cfg(windows)]
+#[path = "owned_stack_windows/mod.rs"]
 mod owned_stack;
 #[cfg(target_os = "linux")]
 mod process_scan;
 
-/// Unix only: a thread on a stack of the test's own needs `pthread_attr_setstack`.
-#[cfg(unix)]
+/// The model of RustCrypto's portable AES schedule (`key_material::portable_aes_needles`) is the
+/// cipher's live form: on a CPU without AES-NI (the portable pass), for every AES key length
+/// (16, 24 and 32 bytes: every one an SRTP profile of `ProtectionProfile::ALL` or a DTLS cipher
+/// suite of `rtci-dtls/tests/key_residue.rs` uses, which the test checks for the SRTP profiles),
+/// the fixsliced needles exist and are found inside a live `aes::Aes128` / `Aes192` / `Aes256`
+/// held in a box, the way the crate's AES-CM and AES-CBC ciphers hold it; and on x86-64 Linux
+/// the vpaes / no-hardware model yields needles too (its key objects are opaque: the liveness
+/// check of the residue search validates it on the AES-GCM profiles). Checked apart from the
+/// residue search, so that a crate update that changes the layout, a filter that drops every
+/// block, or a key length left out fails here by name. On a CPU with AES-NI there is nothing to
+/// model and the test says so.
+#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+#[test]
+fn the_portable_aes_model_is_found_in_live_cipher_objects() {
+    use aes::cipher::KeyInit;
+    use rtci_srtp::protection_profile::ProtectionProfile;
+
+    const LENGTHS: [usize; 3] = [16, 24, 32];
+    // Every AES key an SRTP profile of the matrix uses (the NULL profiles' key is the AES-128
+    // PRF's master key) is of a modelled length.
+    for profile in ProtectionProfile::ALL {
+        assert!(
+            LENGTHS.contains(&profile.key_len()),
+            "{profile:?}: a key of {} bytes, not modelled",
+            profile.key_len()
+        );
+    }
+    if std::arch::is_x86_feature_detected!("aes") {
+        println!("PORTABLE MODEL: this CPU has AES-NI: no portable schedule to model");
+        return;
+    }
+    fn bytes_of<T>(value: &T) -> &[u8] {
+        // SAFETY: on this CPU `aes` keeps its portable schedule, the larger arm of its union,
+        // written in full (see `portable_aes::rustcrypto_schedule`); read as bytes only.
+        unsafe {
+            std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
+        }
+    }
+    for len in LENGTHS {
+        // A varied key (a constant key's schedule could be legitimately low in variety).
+        let key: Vec<u8> = (0..len as u8)
+            .map(|b| b.wrapping_mul(29).wrapping_add(len as u8) ^ 0x6d)
+            .collect();
+        let model = key_material::portable_aes_needles(&key);
+        let needles: Vec<&key_material::Needle> = model
+            .iter()
+            .filter(|n| n.form.contains("RustCrypto"))
+            .collect();
+        assert!(
+            needles.len() >= 8,
+            "{}-bit key: only {} fixsliced needles: the model yields (almost) nothing",
+            len * 8,
+            needles.len()
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            model.iter().any(|n| n.form.contains("vpaes")),
+            "{}-bit key: no vpaes / no-hardware needle",
+            len * 8
+        );
+        let found = |bytes: &[u8]| {
+            needles
+                .iter()
+                .filter(|n| (0..bytes.len()).any(|at| n.starts(&bytes[at..])))
+                .count()
+        };
+        let seen = match len {
+            16 => found(bytes_of(&*Box::new(
+                aes::Aes128::new_from_slice(&key).expect("a key"),
+            ))),
+            24 => found(bytes_of(&*Box::new(
+                aes::Aes192::new_from_slice(&key).expect("a key"),
+            ))),
+            32 => found(bytes_of(&*Box::new(
+                aes::Aes256::new_from_slice(&key).expect("a key"),
+            ))),
+            _ => unreachable!("LENGTHS"),
+        };
+        println!(
+            "PORTABLE MODEL: {}-bit key: {seen} of {} fixsliced needles found in the live cipher",
+            len * 8,
+            needles.len()
+        );
+        assert_eq!(
+            seen,
+            needles.len(),
+            "{}-bit key: fixsliced needles not found in the live cipher object: the model is not \
+             its form",
+            len * 8
+        );
+    }
+}
+
+/// Unix (a thread on a stack of the test's own, `pthread_attr_setstack`) and Windows (a thread
+/// whose stack area the test fills and reads while it is parked: `owned_stack_windows`).
+#[cfg(any(unix, windows))]
 mod residue_tests {
     use std::ops::Range;
     use std::sync::{Arc, Mutex};
@@ -332,21 +430,49 @@ mod residue_tests {
                     needle.key == key.as_str()
                         && !m.stages.iter().any(|s| s.stack.contains(&hit.address))
                 });
-                assert!(
-                    seen,
-                    "{} {:?} {}: the {key} was not found outside the workers' stacks while \
-                     the contexts were alive: the search does not see what it must",
-                    m.provider,
-                    m.profile,
-                    m.variant.name()
-                );
+                if !seen {
+                    // What the search had and saw for this key, to tell a blind needle set from
+                    // a search that cannot read the memory.
+                    let needles = m.needles.iter().filter(|n| n.key == key.as_str()).count();
+                    let portable = m
+                        .needles
+                        .iter()
+                        .filter(|n| n.key == key.as_str() && n.form.contains("portable"))
+                        .count();
+                    let anywhere = found
+                        .hits
+                        .iter()
+                        .filter(|hit| m.needles[hit.needle].key == key.as_str())
+                        .count();
+                    let all_hits = found.hits.len();
+                    let mut kinds: Vec<&str> = m
+                        .needles
+                        .iter()
+                        .filter(|n| n.key == key.as_str())
+                        .map(|n| n.form.split(", block").next().unwrap_or(n.form))
+                        .collect();
+                    kinds.sort_unstable();
+                    kinds.dedup();
+                    panic!(
+                        "{} {:?} {}: the {key} was not found outside the workers' stacks while \
+                         the contexts were alive: the search does not see what it must ({needles} \
+                         needles for it, {portable} of them portable-schedule forms; {anywhere} \
+                         hits for it anywhere, {all_hits} hits in all; its needle kinds: {kinds:?})",
+                        m.provider,
+                        m.profile,
+                        m.variant.name()
+                    );
+                }
             }
-            let outside = found
-                .hits
-                .iter()
-                .filter(|hit| !m.stages.iter().any(|s| s.stack.contains(&hit.address)))
-                .map(|hit| hit.needle)
-                .collect::<std::collections::BTreeSet<_>>();
+            // Each needle seen outside the workers' stacks, with where it was first seen.
+            let mut outside = std::collections::BTreeMap::new();
+            for hit in &found.hits {
+                if !m.stages.iter().any(|s| s.stack.contains(&hit.address)) {
+                    outside
+                        .entry(hit.needle)
+                        .or_insert((hit.address, hit.region));
+                }
+            }
             m.notes.push(format!(
                 "{} key forms were outside the workers' stacks while the contexts were alive",
                 outside.len()
@@ -355,16 +481,17 @@ mod residue_tests {
             // rate needs it again; nothing holds the master key's AES schedule once the keys
             // are derived. Found here it would be what a derivation left on the stack, carried
             // into the heap in the unused bytes of an object built over it.
-            for &needle in &outside {
+            for (&needle, &(address, region)) in &outside {
                 let needle = &m.needles[needle];
                 if needle.key.ends_with("master key") && needle.form != "the key" {
                     m.left.push(format!(
                         "{} {:?} {}: {} outside the workers' stacks while the contexts were \
-                         alive",
+                         alive, at {address:#x} in {}",
                         m.provider,
                         m.profile,
                         m.variant.name(),
-                        needle.describe()
+                        needle.describe(),
+                        found.regions[region].describe()
                     ));
                 }
             }

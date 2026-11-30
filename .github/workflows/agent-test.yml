@@ -24,7 +24,7 @@ on:
         required: false
         default: ubuntu-latest
         type: choice
-        options: [ ubuntu-latest, macos-latest, windows-latest ]
+        options: [ ubuntu-latest, macos-latest, windows-latest, ubuntu-22.04 ]
       purpose:
         description: Who asked and why (shown in the run name)
         required: false
@@ -64,7 +64,9 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: agent-test
+          # One cache per runner image: objects built against one image's glibc headers do not
+          # link on another's (ubuntu-latest's C23 `__isoc23_sscanf` on ubuntu-22.04, run 46325334013).
+          shared-key: agent-test-${{ inputs.os }}
       - name: Run the command
         shell: bash
         env:

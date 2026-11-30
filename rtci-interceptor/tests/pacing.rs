@@ -1703,6 +1703,153 @@ fn audio_is_not_queued_behind_video() {
     assert_eq!(ms(1), audio.at, "at the instant it was written");
 }
 
+/// The audio stream (SSRC 7) the share-by-priority tests bind.
+fn bind_audio(harness: &mut Harness) {
+    harness
+        .chain
+        .bind_local_stream(&rtci_interceptor::StreamInfo {
+            ssrc: 7,
+            mime_type: "audio/opus".to_owned(),
+            clock_rate: 48_000,
+            ..Default::default()
+        });
+}
+
+/// Writes, every 2 ms from 0 to `until` ms, an audio packet of `audio_payload` octets every
+/// `audio_every` ms (stream 7) and a full-sized video packet every `video_every` ms (stream
+/// 10), firing the pacer's deadlines in between. Returns, for each audio packet, the instant it
+/// was written, and the number of video packets written by then.
+fn write_audio_beside_video(
+    harness: &mut Harness,
+    until: u64,
+    audio_every: u64,
+    audio_payload: usize,
+    video_every: u64,
+) -> Vec<(u16, Duration, usize)> {
+    let mut audio = Vec::new();
+    let (mut audio_seq, mut video_seq) = (0u16, 0u16);
+    let mut t = 0;
+    while t < until {
+        harness.advance_to(ms(t));
+        if t % video_every == 0 {
+            harness.send_of(ms(t), 10, video_seq, u32::from(video_seq) * 3000);
+            video_seq += 1;
+        }
+        if t % audio_every == 0 {
+            harness.send_frame_packet(
+                ms(t),
+                7,
+                audio_seq,
+                u32::from(audio_seq) * 960,
+                audio_payload,
+            );
+            audio.push((audio_seq, ms(t), usize::from(video_seq)));
+            audio_seq += 1;
+        }
+        harness.drain();
+        t += 2;
+    }
+    harness.advance_to(ms(until));
+    audio
+}
+
+/// RFC 8835 section 4.1: the share by priority is "independent of the media type". An audio
+/// stream of priority `low` (weight 2, SSRC 7) writes 200-octet packets every 2 ms (800 kbit/s)
+/// beside a `high` video stream (weight 8, SSRC 10) written at 1.5 Mbit/s, into 1.2 Mbit/s:
+/// both above their shares. The audio is held to its share and the video gets its own: of the
+/// payload octets that leave from 200 ms to 1 s, high 4 : low 1 (each video packet of 1488
+/// octets weighs 186 at weight 8, each audio packet of 188 octets 94 at weight 2: two audio
+/// packets per video packet, 3.96 : 1). Audio that left whenever written (the pacer before
+/// RFC8835-4.1-1 was closed, and `with_audio_in_share(false)`) would take its 800 kbit/s and
+/// leave the video about 400: 1 : 2. Nothing is dropped for its age within the second (the
+/// held audio waits under 0.7 s), and the total stays at the target.
+#[test]
+fn an_audio_stream_above_its_share_is_held_to_it_and_the_others_get_theirs() {
+    let mut harness = Harness::new();
+    bind_audio(&mut harness);
+    give_priorities(&mut harness, vec![(7, 2.0), (10, 8.0)]);
+    let written = write_audio_beside_video(&mut harness, 1_000, 2, 188, 8);
+    assert_eq!(500, written.len(), "the audio written");
+    let window: Vec<Released> = harness
+        .released()
+        .into_iter()
+        .filter(|packet| packet.at >= ms(200) && packet.at < ms(1_000))
+        .collect();
+    let payload = |ssrc: u32, octets: usize| {
+        window.iter().filter(|packet| packet.ssrc == ssrc).count() * octets
+    };
+    let (video, audio) = (payload(10, PAYLOAD_BYTES), payload(7, 188));
+    assert!(audio > 0 && video > 0, "both streams sent: {video} {audio}");
+    let ratio = video as f64 / audio as f64;
+    assert!(
+        (3.0..=5.0).contains(&ratio),
+        "high 4 : low 1 of the payload: {video} : {audio} = {ratio:.2}"
+    );
+    // On the wire: 1.2 Mbit/s over 0.8 s is 960 000 bits, a packet either way.
+    let wire = window
+        .iter()
+        .map(|packet| if packet.ssrc == 10 { 12_000 } else { 1_600 })
+        .sum::<usize>();
+    assert!(
+        (960_000 - 12_000..=960_000 + 12_000).contains(&wire),
+        "the target, not the audio's write rate on top: {wire} bits"
+    );
+    let audio_left = harness
+        .released()
+        .iter()
+        .filter(|packet| packet.ssrc == 7)
+        .count();
+    assert!(
+        audio_left < 300,
+        "audio above its share waits: {audio_left} of 500 left"
+    );
+    let order = released_of(&harness, 7);
+    assert!(
+        order.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+        "the audio leaves in the order written: {order:?}"
+    );
+    assert!(
+        harness
+            .reads()
+            .iter()
+            .all(|read| read.message.custom::<PacerDiscard>().is_none()),
+        "nothing discarded"
+    );
+}
+
+/// Ordinary audio is never delayed: a `very-low` voice (weight 1, SSRC 7) of 100-octet packets
+/// every 20 ms (40 kbit/s of payload, under its ninth of 1.2 Mbit/s) beside a `high` video
+/// stream (weight 8, SSRC 10) written at 1.5 Mbit/s, so a video backlog waits throughout. Each
+/// audio packet leaves at the instant it is written: its start tag lags the virtual time the
+/// video's service moves (100 per packet at weight 1 against 186 per video packet at weight
+/// 8, two of those per audio packet), so it is never past the video's.
+#[test]
+fn ordinary_audio_within_its_share_is_not_delayed() {
+    let mut harness = Harness::new();
+    bind_audio(&mut harness);
+    give_priorities(&mut harness, vec![(7, 1.0), (10, 8.0)]);
+    let written = write_audio_beside_video(&mut harness, 1_000, 20, 100, 8);
+    assert_eq!(50, written.len(), "the audio written");
+    let released = harness.released();
+    for (seq, at, videos_written) in written {
+        let videos_left = released
+            .iter()
+            .filter(|packet| packet.ssrc == 10 && packet.at <= at)
+            .count();
+        if at >= ms(20) {
+            assert!(
+                videos_left < videos_written,
+                "a video backlog waits when audio {seq} is written at {at:?}: {videos_left} of {videos_written} left"
+            );
+        }
+        let left = released
+            .iter()
+            .find(|packet| packet.ssrc == 7 && packet.sequence_number == seq)
+            .map(|packet| packet.at);
+        assert_eq!(Some(at), left, "audio {seq} leaves when it is written");
+    }
+}
+
 /// RFC 8836 section 2, requirement 1 (self-induced delay as low as possible) with
 /// draft-ietf-rmcat-gcc-02 section 4 (no more than the target rate times the burst time at
 /// once): a packet the budget covers leaves when it is written, at the instant it was written,

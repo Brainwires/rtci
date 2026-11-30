@@ -1,6 +1,6 @@
 # reflect
 
-reflect demonstrates how with one PeerConnection you can send video to webrtc-rs and have the packets sent back. This example could be easily extended to do server side processing.
+reflect demonstrates how with one PeerConnection you can send video to rtci and have the packets sent back. This example could be easily extended to do server side processing.
 
 ## Instructions
 
@@ -27,6 +27,6 @@ Copy the text that `reflect` just emitted and copy into second text area
 
 ### Hit 'Start Session' in jsfiddle, enjoy your video!
 
-Your browser should send video to webrtc-rs, and then it will be relayed right back to you.
+Your browser should send video to rtci, and then it will be relayed right back to you.
 
 Congrats, you have used WebRTC.rs!

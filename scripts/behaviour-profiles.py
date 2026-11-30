@@ -7,8 +7,8 @@ src/peer_connection/configuration/behaviour_profile.rs.
 
 Also checks that each standing departure from a MUST in docs/conformance.md (the rows other than
 an internal conflict of the RFC and an opt-in) has a governed behaviour that the StrictRfc profile
-turns to the RFC form, and that README's sentence "N defaults depart from a MUST by the owner's
-decision" names each of them with the right count words.
+turns to the RFC form, and that README's sentence "N defaults depart from a MUST" names each of
+them with the right count words.
 
 Also checks, as the crate's `every_setting_is_governed_or_listed_as_left_alone` test does,
 that every setting of the setting engine, the media engine and the default interceptor options
@@ -118,7 +118,7 @@ def struct_fields(path, owner):
 
 
 def standing_departures(rows):
-    """The defaults that depart from a MUST by the owner's decision: the rows of
+    """The defaults that depart from a MUST although a peer could take the RFC form: the rows of
     docs/conformance.md "Standing departures from a MUST" except the two of another kind (an
     internal conflict of the RFC, an opt-in), each as (RFC number, section, governed row)."""
     text = CONFORMANCE.read_text()
@@ -156,9 +156,9 @@ def check_readme(departures):
     """README's sentence on the defaults that depart from a MUST names each departure of
     docs/conformance.md, with the right count words."""
     text = " ".join(README.read_text().split())
-    m = re.search(r"(\w+) defaults? departs? from a MUST by the owner's decision(.*?)Known issues", text)
+    m = re.search(r"(\w+) defaults? departs? from a MUST\b(.*?)Known issues", text)
     if not m:
-        return ["README.md: no sentence 'N defaults depart from a MUST by the owner's decision'"]
+        return ["README.md: no sentence 'N defaults depart from a MUST'"]
     n, errors = len(departures), []
     if m.group(1) != COUNT_WORDS.get(n):
         errors.append(f"README.md: '{m.group(1)} defaults depart from a MUST', docs/conformance.md "
@@ -258,7 +258,7 @@ def render(rows, not_governed, not_expressible, departures):
     w("- **`Rfc`**: the engine's defaults, unchanged. The RFCs' behaviour, and the interoperable")
     w("  form where a named browser or deployed peer cannot take the RFC's (the audit's `setting`")
     w("  verdict, `docs/conformance/audit/RULES.md`), except the standing departures from the RFC")
-    w("  text listed in `docs/conformance.md`, which the owner decided (" + "; ".join(
+    w("  text listed in `docs/conformance.md`, each with its ground there (" + "; ".join(
         f"`{row['id'] if row else '?'}`: " + ("this default does not follow" if i == 0 else "nor")
         + f" RFC {number} section {sec}" for i, (number, sec, row) in enumerate(departures)) + ").")
     w("- **`Chrome`**: libwebrtc's choice wherever the engine and libwebrtc both do a thing and")
@@ -365,8 +365,8 @@ def render(rows, not_governed, not_expressible, departures):
     w("  with `a=rtcp-rsize`, 15.9/s without. Under `Performance` 1.5 and 1.4/s.")
     w("- Not in `Performance` because they are outside an RFC: libwebrtc's 5 s audio report")
     w("  interval whatever the bandwidth (section 3) and congestion control feedback outside")
-    w("  the RTCP bandwidth (`rtcp.immediate-congestion-feedback`, the engine's default too, an")
-    w("  audit row for the owner).")
+    w("  the RTCP bandwidth (`rtcp.immediate-congestion-feedback`, the engine's default too, where")
+    w("  it follows libwebrtc's transport feedback timer).")
     w("")
     for klass in ["EngineOnly", "Same", "Input", "Deprecated"]:
         entries = [entry for entry in not_governed if entry["class"] == klass]

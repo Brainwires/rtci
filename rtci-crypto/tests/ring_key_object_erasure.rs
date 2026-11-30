@@ -309,9 +309,12 @@ fn crypto() -> &'static dyn RTCCrypto {
     PROVIDER.crypto()
 }
 
+/// A key object's name, the needles of its key, and how to make it.
+type Case = (String, Vec<Vec<u8>>, Box<dyn Fn() -> Object>);
+
 /// Every ring key object of the provider, with the needles of its key.
-fn cases() -> Vec<(String, Vec<Vec<u8>>, Box<dyn Fn() -> Object>)> {
-    let mut cases: Vec<(String, Vec<Vec<u8>>, Box<dyn Fn() -> Object>)> = Vec::new();
+fn cases() -> Vec<Case> {
+    let mut cases: Vec<Case> = Vec::new();
     for (algorithm, key) in [
         (AeadAlgorithm::Aes128Gcm, &KEY_128[..]),
         (AeadAlgorithm::Aes256Gcm, &KEY_256[..]),
@@ -537,4 +540,113 @@ fn ring_signing_key_objects_are_erased_when_dropped() {
         "not found while alive (the search cannot vouch for these): {not_live:#?}"
     );
     assert!(left.is_empty(), "left in freed memory: {left:#?}");
+}
+
+/// The RSA prime p of a PKCS#8 RSA private key, big-endian, without a leading zero.
+fn rsa_prime_p(pkcs8: &[u8]) -> Vec<u8> {
+    fn der(input: &[u8]) -> (u8, &[u8], &[u8]) {
+        let (len, header) = match input[1] {
+            n if n < 0x80 => (usize::from(n), 2),
+            0x81 => (usize::from(input[2]), 3),
+            0x82 => ((usize::from(input[2]) << 8) | usize::from(input[3]), 4),
+            other => panic!("unexpected DER length form {other:#x}"),
+        };
+        (
+            input[0],
+            &input[header..header + len],
+            &input[header + len..],
+        )
+    }
+    let (_, outer, _) = der(pkcs8);
+    let (_, _version, rest) = der(outer);
+    let (_, _algorithm, rest) = der(rest);
+    let (tag, private_key, _) = der(rest);
+    assert_eq!(tag, 0x04, "the PKCS#8 private key OCTET STRING");
+    let (_, mut fields, _) = der(private_key);
+    let mut integers = Vec::new();
+    while !fields.is_empty() {
+        let (tag, value, rest) = der(fields);
+        assert_eq!(tag, 0x02, "an INTEGER of RSAPrivateKey");
+        integers.push(value);
+        fields = rest;
+    }
+    // version, n, e, d, p, q, dP, dQ, qInv
+    let p = integers[4];
+    p.strip_prefix(&[0]).unwrap_or(p).to_vec()
+}
+
+/// Standard base64 (RFC 4648 section 4), for the test key's PEM.
+fn base64_decode(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        other => panic!("not base64: {other:#x}"),
+    };
+    let symbols: Vec<u8> = text
+        .bytes()
+        .filter(|c| !c.is_ascii_whitespace() && *c != b'=')
+        .collect();
+    let mut out = Vec::new();
+    for chunk in symbols.chunks(4) {
+        let mut acc = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            acc |= u32::from(value(c)) << (18 - 6 * i);
+        }
+        for i in 0..chunk.len() - 1 {
+            out.push((acc >> (16 - 8 * i)) as u8);
+        }
+    }
+    out
+}
+
+/// The ring provider's RSA signing key (an RSA DTLS certificate key). ring keeps the private
+/// primes, CRT exponents and `qInv` in heap allocations of its own (`BoxedLimbs`,
+/// `PrivateExponent`), which ring 0.17.14 frees without overwriting; the workspace uses
+/// `rtci-ring`, rtci's fork of ring 0.17.14, which overwrites them first. The low limbs of p, as
+/// ring stores them (native-endian limbs, least significant first), are found live and left in
+/// no freed block once the key, having signed, is dropped.
+#[test]
+fn ring_rsa_signing_key_limbs_are_erased_when_dropped() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let pem = include_str!("data/rsa-2048.pkcs8.pem");
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let pkcs8 = base64_decode(&body);
+    let p = rsa_prime_p(&pkcs8);
+    let limb = std::mem::size_of::<usize>();
+    let mut needle = Vec::new();
+    for i in 0..2 {
+        let end = p.len() - i * limb;
+        let mut bytes = p[end - limb..end].to_vec();
+        if cfg!(target_endian = "little") {
+            bytes.reverse();
+        }
+        needle.extend_from_slice(&bytes);
+    }
+    let scheme = SignatureScheme::RsaPkcs1Sha256;
+    let outcome = run(std::slice::from_ref(&needle), || {
+        Object::Signing(
+            crypto()
+                .import_signing_key(scheme, &pkcs8)
+                .expect("an RSA signing key"),
+            scheme,
+        )
+    });
+    println!(
+        "RING RSA signing key: p's low limbs live {:?}, left in freed memory {:?}",
+        outcome.live, outcome.freed
+    );
+    assert!(
+        outcome.live[0],
+        "p's low limbs were not found while the key was alive"
+    );
+    assert_eq!(
+        outcome.freed[0], 0,
+        "blocks freed with the low limbs of the RSA prime p in them"
+    );
 }

@@ -2851,14 +2851,15 @@ fn test_published_mdns_host_candidates_resolve_at_the_peer() -> Result<()> {
     assert_eq!(b.mdns_queries.len(), 2);
 
     b.handle_timeout(now)?;
-    assert_eq!(carry_mdns(&mut b, "192.168.1.4", &mut a, now)?, 2);
-    // Each query asks two questions (A and AAAA): the answers wait 20 to 120 ms (RFC 6762
-    // section 6.3).
-    assert_eq!(carry_mdns(&mut a, "192.168.1.3", &mut b, now)?, 0);
-    let later = now + Duration::from_millis(120);
-    a.handle_timeout(later)?;
-    assert_eq!(carry_mdns(&mut a, "192.168.1.3", &mut b, later)?, 2);
-    b.handle_timeout(later)?;
+    // An A and an AAAA question for each name, each in a message of its own (Chromium's
+    // responder ignores a message of more than one question).
+    assert_eq!(carry_mdns(&mut b, "192.168.1.4", &mut a, now)?, 4);
+    // A one-question query about a name of A's own is answered at once (RFC 6762 sections 6,
+    // 6.3): the address record, and the NSEC record for the family the name lacks, where the
+    // per-record multicast gap lets it go.
+    let answers = carry_mdns(&mut a, "192.168.1.3", &mut b, now)?;
+    assert!((2..=4).contains(&answers), "{answers} answers");
+    b.handle_timeout(now)?;
 
     let mut resolved: Vec<SocketAddr> = b.remote_candidates.iter().map(|c| c.addr()).collect();
     resolved.sort();

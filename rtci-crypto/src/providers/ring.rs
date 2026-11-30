@@ -488,13 +488,45 @@ impl AeadCipher for RingAead {
 /// One record of a ring AEAD. ring's ChaCha20-Poly1305 copies the key to the stack for every
 /// record (measured: DTLS key-block bytes of the write keys in dead stack frames after the
 /// records, `rtci-dtls/tests/key_residue.rs`), so it runs under the stack overwrite of
-/// `set_record_stack_erasure`; ring's AES-GCM was measured to leave nothing and runs as it is.
+/// `set_record_stack_erasure`. ring's AES-GCM leaves nothing on its hardware path; on its
+/// portable path (vpaes or no-hardware AES with the fallback GHASH: a CPU without AES-NI and
+/// CLMUL) it leaves the GHASH key `H*x`, as the fallback key keeps it, in dead stack frames
+/// after the last record (the portable pass of `rtci-srtp/tests/key_residue.rs`: the SRTCP
+/// encryption key of the AES-GCM profiles, runs 46346020725 / 46346025637), so there it runs
+/// under the overwrite too.
 #[inline(always)]
 fn record_call<R>(key: &aead::LessSafeKey, work: impl FnOnce() -> R) -> R {
     if key.algorithm() == &aead::CHACHA20_POLY1305 {
         crate::secret::erased_record_call::<{ crate::secret::record_depth::RING_CHACHA20 }, _>(work)
+    } else if !ring_aes_gcm_hardware() {
+        crate::secret::erased_record_call::<{ crate::secret::record_depth::RING_AES_GCM_PORTABLE }, _>(
+            work,
+        )
     } else {
         work()
+    }
+}
+
+/// Whether ring's AES-GCM takes a hardware path on this CPU: ring 0.17.14 (`src/aead/aes_gcm.rs`
+/// `DynKey::new`) needs AES and carry-less multiplication (x86 / x86-64: AES-NI, PCLMULQDQ and
+/// SSSE3; AArch64: AES and PMULL); otherwise it uses vpaes or its no-hardware AES with the
+/// fallback GHASH. Asked conservatively: a CPU this calls portable at worst gets an overwrite
+/// it did not need.
+fn ring_aes_gcm_hardware() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
     }
 }
 
@@ -807,10 +839,23 @@ impl Mac for RustCryptoHmacSha1 {
 
     fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
         check_tag_len(20, output.len())?;
-        for part in input {
-            self.keyed.update(part);
+        let keyed = &mut self.keyed;
+        let mut mac = || {
+            for part in input {
+                keyed.update(part);
+            }
+            output.copy_from_slice(&keyed.finalize_reset().into_bytes());
+        };
+        // Without SHA instructions `sha1` runs its portable code, which leaves the HMAC states'
+        // copies in its stack frames: overwritten after the call (`record_depth`).
+        if crate::secret::rustcrypto_sha1_hardware() {
+            mac();
+        } else {
+            crate::secret::erased_record_call::<
+                { crate::secret::record_depth::RUSTCRYPTO_SHA1_PORTABLE },
+                _,
+            >(mac);
         }
-        output.copy_from_slice(&self.keyed.finalize_reset().into_bytes());
         Ok(())
     }
 

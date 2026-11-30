@@ -1463,8 +1463,10 @@ impl MediaEngine {
     /// from DON 0 (section 5.5 lets the first DON be any value) has its first NAL unit passed
     /// on last. By default, until a NAL unit has been passed on, PDON is the DON just before
     /// the earliest one buffered: the RFC's order for a stream that starts anywhere else, and
-    /// decoding order for one that starts at 0 (owner decision, 2026-11-26; no erratum to RFC
-    /// 6184 changes section 7.2 as of that date). `true` is the RFC's literal form.
+    /// decoding order for one that starts at 0. libwebrtc has no interleaved mode and no erratum
+    /// to RFC 6184 touches section 7.2, so this is a choice of rtci's default profile (ground in
+    /// `docs/conformance.md`, "Standing departures from a MUST"). `true` is the RFC's literal
+    /// form, which the `StrictRfc` profile selects.
     pub fn set_h264_literal_pdon(&mut self, literal: bool) {
         self.h264_literal_pdon = literal;
     }

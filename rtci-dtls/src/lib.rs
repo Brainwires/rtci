@@ -71,7 +71,7 @@
 //! section 4.2.11).
 //!
 //! Most applications do not depend on this crate directly — the
-//! [`rtci`](https://docs.rs/rtc) crate drives it as one layer of the peer-connection
+//! [`rtci`](https://docs.rs/rtci) crate drives it as one layer of the peer-connection
 //! pipeline.
 //!
 //! [RFC 6347]: https://datatracker.ietf.org/doc/html/rfc6347

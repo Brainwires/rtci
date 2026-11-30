@@ -27,6 +27,6 @@ Copy the text that `swap-tracks` just emitted and copy into second text area
 
 ### Hit 'Start Session' in jsfiddle, enjoy your video!
 
-Your browser should send streams to webrtc-rs, and then a stream will be relayed back, changing every 5 seconds.
+Your browser should send streams to rtci, and then a stream will be relayed back, changing every 5 seconds.
 
 Congrats, you have used WebRTC.rs!

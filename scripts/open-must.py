@@ -124,6 +124,11 @@ def pct(part: int, whole: int) -> str:
     return f"{100 * part / whole:.1f} %" if whole else "-"
 
 
+def rows_n(n: int) -> str:
+    """``n`` with ``row`` or ``rows``."""
+    return f"{n} row" if n == 1 else f"{n} rows"
+
+
 def render(rows: list[dict[str, str]], classes: dict[str, dict[str, str]]) -> str:
     total = len(rows)
     na = sum(r["verdict"] == "n/a" for r in rows)
@@ -179,18 +184,19 @@ def render(rows: list[dict[str, str]], classes: dict[str, dict[str, str]]) -> st
         "",
         "## What 100 % takes",
         "",
-        f"- Work in code and tests (classes B, C, D, F): {len(work)} rows, "
+        f"- Work in code and tests (classes B, C, D, F): {rows_n(len(work))}, "
         + ", ".join(f"{sizes[s]} of size {s}" for s in SIZES)
         + ". They are listed below by owner and size.",
-        f"- Owner decisions (class E with a proposal: `n/a`, or an engine-side guarantee to test):"
-        f" {len(decide)} rows.",
-        f"- Never testable inside this engine (class E, reason stated): {len(never)} rows:",
+        f"- Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test):"
+        f" {rows_n(len(decide))}.",
+        f"- Never testable inside this engine (class E, reason stated): {rows_n(len(never))}"
+        + (":" if never else "."),
     ]
     for r in never:
         out.append(f"  - {r['ID']} (`{r['file']}`): {cell(classes[r['ID']]['close'])}")
     out += [
         "",
-        "Class C rows that say \"Owner decision\" are implemented as a setting whose default differs",
+        "Class C rows that say \"Decision\" are implemented as a setting whose default differs",
         "for a reason that is not a failing cell or peer (measured performance, a design rule); they",
         "become `setting` only if such a cell is named, or close when the default changes.",
         "",

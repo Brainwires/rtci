@@ -747,8 +747,9 @@ struct BufferedNalUnit {
 /// NAL unit whose DON is 0 is at DON distance 65535 - 0 + 0 + 1 = 65536, the largest there
 /// is, and a stream numbered from DON 0 has its first NAL unit passed on last. Until a NAL
 /// unit has been passed on, this buffer takes PDON as the DON just before the earliest one it
-/// holds (owner decision, 2026-11-26; no erratum to RFC 6184 changes section 7.2 as of that
-/// date). [`with_literal_pdon(true)`](Self::with_literal_pdon) is the RFC's form.
+/// holds. libwebrtc has no interleaved mode to follow and no erratum to RFC 6184 touches
+/// section 7.2, so this is a choice of rtci's default (recorded 2026-11-26; measured in
+/// `docs/conformance.md`, "Standing departures from a MUST"). [`with_literal_pdon(true)`](Self::with_literal_pdon) is the RFC's form.
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub struct H264DeinterleavingBuffer {
     /// N of section 7.2.2: `sprop-interleaving-depth` plus one.

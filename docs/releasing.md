@@ -108,7 +108,12 @@ A fix needed after step 5 (the tag) is a new commit and a patch release (`0.1.1`
    and the datatracker; dates updated, and a default whose draft work has moved is changed (or
    the entry says why not) before the release commit (`docs/conformance/audit/RULES.md`,
    "Contradictions").
-5. A crates.io API token with the `publish-new` and `publish-update` scopes, given to cargo
+5. The key-erasure evidence inside the crypto providers is re-checked
+   (`docs/conformance/audit/RULES.md`, "Key erasure inside a dependency"): for each provider
+   version `scripts/check-provider-versions.py` lists, the release points cited in
+   `docs/key-erasure.md` ("Inside the providers") still overwrite before freeing; the script's
+   versions and the table are updated together.
+6. A crates.io API token with the `publish-new` and `publish-update` scopes, given to cargo
    with `cargo login` (it stays in `~/.cargo/credentials.toml`; never commit it or put it in
    the repository's secrets until publishing moves to CI).
 

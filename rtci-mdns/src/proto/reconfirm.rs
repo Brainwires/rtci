@@ -1,13 +1,12 @@
 //! Records found stale before their TTL ends (RFC 6762 sections 10.4 and 10.5): reconfirmation
 //! on a client's hint, and passive observation of other hosts' unanswered queries.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use super::wire::{
-    self, CLASS_ANY, CLASS_IN, FLAGS_QUERY, Inbound, OutQuestion, TYPE_A, TYPE_AAAA, TYPE_ANY,
-};
-use super::{MDNS_DEST_ADDR, Mdns, When, normalize};
+use super::resolver::QuestionSent;
+use super::wire::{self, CLASS_ANY, CLASS_IN, Inbound, TYPE_A, TYPE_AAAA, TYPE_ANY};
+use super::{Mdns, When, normalize};
 
 /// How long a record in dispute has to be answered (RFC 6762 sections 10.4, 10.5: "within
 /// ten seconds").
@@ -29,6 +28,9 @@ pub(super) struct Reconfirm {
     since: Instant,
     sent: u32,
     next: Instant,
+    /// The A question of the query under way went out; its AAAA question waits for the
+    /// message budget.
+    a_sent: bool,
 }
 
 /// Passive observation of failures for one cached address: other hosts' queries it would
@@ -64,6 +66,7 @@ impl Mdns {
             since: now,
             sent: 0,
             next: now,
+            a_sent: false,
         });
         self.last_now = now;
         self.flush(now);
@@ -77,26 +80,30 @@ impl Mdns {
         self.reconfirms.iter().any(|r| r.key == key)
     }
 
-    /// Sends the reconfirmation queries that are due (QM, A and AAAA). `false` when the rate
-    /// limit stopped them.
+    /// Sends the reconfirmation queries that are due (QM): an A question and then an AAAA
+    /// question, each in a message of its own, as [`Mdns::flush_queries`] asks. `false` when
+    /// the rate limit stopped them.
     pub(super) fn flush_reconfirms(&mut self, now: Instant) -> bool {
-        let from = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
         for index in 0..self.reconfirms.len() {
             let r = &self.reconfirms[index];
             if r.sent >= RECONFIRM_QUERIES || r.next > now {
                 continue;
             }
-            let questions = [TYPE_A, TYPE_AAAA].map(|typ| OutQuestion {
-                name: &r.name,
-                typ,
-                class: CLASS_IN,
-            });
-            if let Some(bytes) = wire::pack(0, FLAGS_QUERY, &questions, &[], &[], &[])
-                && !self.emit(now, from, MDNS_DEST_ADDR, &bytes)
+            let name = r.name.clone();
+            if !r.a_sent {
+                match self.send_question(now, &name, TYPE_A, CLASS_IN) {
+                    QuestionSent::Refused => return false,
+                    QuestionSent::Out => self.reconfirms[index].a_sent = true,
+                    QuestionSent::Unwritable => {}
+                }
+            }
+            if self.reconfirms[index].a_sent
+                && let QuestionSent::Refused = self.send_question(now, &name, TYPE_AAAA, CLASS_IN)
             {
                 return false;
             }
             let r = &mut self.reconfirms[index];
+            r.a_sent = false;
             r.sent += 1;
             r.next = now + RECONFIRM_INTERVAL;
         }

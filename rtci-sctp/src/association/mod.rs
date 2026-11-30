@@ -119,6 +119,39 @@ pub(crate) const HALF_OPEN_LIFETIME: u64 = 120_000;
 /// Blocks within their 16-bit offsets.
 pub(crate) const MAX_OUTSTANDING_TSNS: u32 = 0x7fff;
 
+/// The entries of a FORWARD TSN (RFC 3758 3.6) or I-FORWARD-TSN (RFC 8260 2.3.1) reduced to
+/// one per key (a stream, or a stream and its U flag) with the largest sequence number named
+/// for it, `later(kept, named)` being serial-number order (RFC 1982: `sna16lt` for an SSN,
+/// `sna32lt` for a MID), in the order the keys first appear. A sender lists each stream once,
+/// so a well-formed chunk comes back as it is; one that names a stream many times is applied
+/// as its largest entry, at the cost of one pass over the stream's reassembly queue instead
+/// of one per entry.
+pub(crate) fn largest_per_stream<K, S>(
+    entries: impl IntoIterator<Item = (K, S)>,
+    later: impl Fn(S, S) -> bool,
+) -> Vec<(K, S)>
+where
+    K: Copy + Eq + std::hash::Hash,
+    S: Copy,
+{
+    let mut reduced: Vec<(K, S)> = vec![];
+    let mut at: FxHashMap<K, usize> = FxHashMap::default();
+    for (key, sequence) in entries {
+        match at.get(&key) {
+            Some(&i) => {
+                if later(reduced[i].1, sequence) {
+                    reduced[i].1 = sequence;
+                }
+            }
+            None => {
+                at.insert(key, reduced.len());
+                reduced.push((key, sequence));
+            }
+        }
+    }
+    reduced
+}
+
 /// The Host Name Address parameter (RFC 9260 3.3.2.1.4), deprecated: an INIT or INIT ACK that
 /// carries one is answered with an ABORT.
 const PARAM_HOST_NAME_ADDRESS: u16 = 11;
@@ -4511,27 +4544,32 @@ impl Association {
 
         // Report new peer_last_tsn value and abandoned largest SSN value to
         // corresponding streams so that the abandoned chunks can be removed
-        // from the reassemblyQueue.
-        for forwarded in &c.streams {
-            if let Some(s) = self.streams.get_mut(&forwarded.identifier) {
+        // from the reassemblyQueue. A stream is visited once, for the largest SSN the chunk
+        // names for it (RFC 3758 3.5: an entry carries "the largest stream sequence number in
+        // this stream being skipped"): a chunk that names one stream thousands of times
+        // would otherwise cost a pass over its reassembly queue per entry.
+        let forwarded = largest_per_stream(
+            c.streams
+                .iter()
+                .map(|forwarded| (forwarded.identifier, forwarded.sequence)),
+            sna16lt,
+        );
+        for (identifier, sequence) in forwarded {
+            if let Some(s) = self.streams.get_mut(&identifier) {
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
-                s.handle_forward_tsn_for_ordered(forwarded.sequence);
+                s.handle_forward_tsn_for_ordered(sequence);
                 if s.reassembly_queue.is_readable() {
                     self.events.push_back(Event::Stream(StreamEvent::Readable {
                         id: s.stream_identifier,
                     }));
                 }
-                self.reindex_stream(forwarded.identifier, bytes_before);
+                self.reindex_stream(identifier, bytes_before);
             } else {
                 // RFC 3758 3.6: the receiver "MUST ... mark the stream sequence number(s) as
                 // received" for the streams the chunk lists, also one whose first message was
                 // abandoned before any of it arrived. Forgotten, the next message on it waited
                 // for the skipped one for good.
-                self.remember_skipped_on_absent_stream(
-                    forwarded.identifier,
-                    false,
-                    u32::from(forwarded.sequence),
-                );
+                self.remember_skipped_on_absent_stream(identifier, false, u32::from(sequence));
             }
         }
 

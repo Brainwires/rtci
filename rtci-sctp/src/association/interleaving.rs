@@ -111,26 +111,30 @@ impl Association {
         };
 
         // Each entry says which messages of a stream will not be completed, for its ordered
-        // or its unordered messages; no other stream holds anything the chunk skips.
-        for forwarded in &c.streams {
-            if let Some(s) = self.streams.get_mut(&forwarded.identifier) {
+        // or its unordered messages; no other stream holds anything the chunk skips. Each
+        // (stream, U flag) is visited once, for the largest Message Identifier the chunk names
+        // for it (RFC 8260 2.3.1: the entry reports "the largest MID" skipped), so a chunk that
+        // repeats one costs no more than one pass over the stream's queue.
+        let forwarded = largest_per_stream(
+            c.streams
+                .iter()
+                .map(|forwarded| ((forwarded.identifier, forwarded.unordered), forwarded.mid)),
+            sna32lt,
+        );
+        for ((identifier, unordered), mid) in forwarded {
+            if let Some(s) = self.streams.get_mut(&identifier) {
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
-                s.reassembly_queue
-                    .forward_mid(forwarded.unordered, forwarded.mid);
+                s.reassembly_queue.forward_mid(unordered, mid);
                 if s.reassembly_queue.is_readable() {
                     self.events.push_back(Event::Stream(StreamEvent::Readable {
                         id: s.stream_identifier,
                     }));
                 }
-                self.reindex_stream(forwarded.identifier, bytes_before);
+                self.reindex_stream(identifier, bytes_before);
             } else {
                 // As for FORWARD TSN (RFC 3758 3.6): a stream that has no state here yet
                 // starts after the messages skipped on it.
-                self.remember_skipped_on_absent_stream(
-                    forwarded.identifier,
-                    forwarded.unordered,
-                    forwarded.mid,
-                );
+                self.remember_skipped_on_absent_stream(identifier, unordered, mid);
             }
         }
 

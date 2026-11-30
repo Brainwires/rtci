@@ -152,7 +152,9 @@ fn test_query_retries_back_off() {
     for tenth in 0..=160u64 {
         conn.handle_timeout(start + Duration::from_millis(tenth * 100))
             .unwrap();
-        for _ in written(&mut conn) {
+        let packets = written(&mut conn).len();
+        if packets > 0 {
+            assert_eq!(packets, 2, "an A and an AAAA question, a message each");
             sent_at.push(tenth * 100);
         }
     }
