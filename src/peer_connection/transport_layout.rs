@@ -65,7 +65,11 @@ pub(crate) fn transport_groups(desc: &SessionDescription) -> Vec<Vec<String>> {
                     groups.push(vec![mid.to_owned()]);
                 }
             },
-            None => groups.push(vec![mid.to_owned()]),
+            // MUTATION (truth-1): a section outside a group joins the first transport.
+            None => match groups.first_mut() {
+                Some(first) => first.push(mid.to_owned()),
+                None => groups.push(vec![mid.to_owned()]),
+            },
         }
     }
     groups
