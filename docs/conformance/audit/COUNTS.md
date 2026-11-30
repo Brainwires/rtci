@@ -14,10 +14,10 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
 | MUST | 5075 | 28 | 12 | 0 | 0 | 0 | 0 | 645 | 5760 |
-| SHOULD | 973 | 10 | 3 | 0 | 0 | 0 | 1 | 326 | 1313 |
+| SHOULD | 973 | 11 | 3 | 0 | 0 | 0 | 0 | 326 | 1313 |
 | MAY | 507 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 782 |
 | PROC | 75 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 81 |
-| all | 6630 | 40 | 16 | 12 | 25 | 69 | 1 | 1143 | 7936 |
+| all | 6630 | 41 | 16 | 12 | 25 | 69 | 0 | 1143 | 7936 |
 
 ## RFC behaviour tested
 
@@ -27,7 +27,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
 | MUST | 5115 | 5115 | 100.0 | 5075 | 99.2 |
-| SHOULD | 987 | 986 | 99.9 | 973 | 98.6 |
+| SHOULD | 987 | 987 | 100.0 | 973 | 98.6 |
 | MAY | 611 | 510 | 83.5 | 507 | 83.0 |
 | PROC | 80 | 75 | 93.8 | 75 | 93.8 |
 
@@ -186,7 +186,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc7675.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 4 |
 | `rfc7675.md` | MAY | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
 | `rfc7714.md` | MUST | 35 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 39 |
-| `rfc7714.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 3 |
+| `rfc7714.md` | SHOULD | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | `rfc7714.md` | MAY | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 5 |
 | `rfc7728.md` | MUST | 48 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 52 |
 | `rfc7728.md` | SHOULD | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 16 |

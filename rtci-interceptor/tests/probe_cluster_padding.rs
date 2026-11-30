@@ -349,3 +349,51 @@ fn a_probe_on_the_rtx_stream_is_padded_as_any_rtp_packet() {
         assert_eq!(parsed.header.payload_type, 97);
     }
 }
+
+/// RFC 7714 section 7.2: "It is RECOMMENDED that the RTP padding mechanism not be used unless
+/// it is necessary to disguise the length of the underlying Plaintext." With
+/// `with_probe_padding(false)` the responder makes no padding-only packet for a probe
+/// cluster, whether the pacer asks for some (`ProbeFill`) or there is no pacer; the default
+/// fills the same cluster with padding.
+#[test]
+fn without_probe_padding_no_cluster_is_filled_with_padding() {
+    let epoch = Instant::now();
+    let padding_made = |probe_padding: bool, fill: Option<usize>| {
+        let mut responder = NackResponderBuilder::new()
+            .with_probe_padding(probe_padding)
+            .build();
+        responder.bind_local_stream(&stream_info());
+        responder.handle_write(media(epoch, 1)).unwrap();
+        while responder.poll_write().is_some() {}
+        let at = epoch + Duration::from_millis(100);
+        let mut carrier = request(1, at);
+        if let Some(octets) = fill {
+            carrier.message.add(Attribute::Custom(Arc::new(ProbeFill {
+                cluster: 1,
+                octets,
+            })));
+        }
+        responder.handle_read(carrier).unwrap();
+        while responder.poll_read().is_some() {}
+        responder.handle_timeout(at).unwrap();
+        std::iter::from_fn(|| responder.poll_write())
+            .filter(
+                |packet| matches!(&packet.message.packet, Packet::Rtp(rtp) if rtp.header.padding),
+            )
+            .count()
+    };
+    assert!(
+        padding_made(true, None) >= 20,
+        "the default pads the cluster"
+    );
+    assert!(
+        padding_made(true, Some(6000)) >= 20,
+        "the default pads the cluster"
+    );
+    assert_eq!(0, padding_made(false, None), "no pacer: no padding");
+    assert_eq!(
+        0,
+        padding_made(false, Some(6000)),
+        "a pacer's fill: no padding"
+    );
+}

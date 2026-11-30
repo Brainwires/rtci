@@ -401,6 +401,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `NackResponderBuilder::with_probe_padding` and `DefaultInterceptorOptions::probe_padding`:
+  whether a bandwidth-probe cluster that media and FEC leave unfilled is filled with padding-only
+  RTX packets. On by default, as libwebrtc; off is RFC 7714 section 7.2's form (RTP padding only to
+  disguise a length) and is the `StrictRfc` profile's value. Audit row `RFC7714-7.2-1` is
+  `setting` (it was `n/a` for a false reason, then `violated`).
+
 - `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
   `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
   `UlpfecSendBuilder` (`rtci-interceptor`). Additive

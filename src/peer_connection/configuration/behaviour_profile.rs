@@ -1328,6 +1328,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.probe_after_drop,
     },
     {
+        id: "cc.probe-padding",
+        setting: "DefaultInterceptorOptions::probe_padding",
+        clause: "RFC 7714 7.2 (RECOMMENDED)",
+        rfc: true => "true",
+        chrome: true => "true",
+        strict_rfc: false => "false",
+        chrome_source: "libwebrtc modules/rtp_rtcp/source/rtp_sender.cc::RTPSender::GeneratePadding @ a222406d (lines 415-458): a probe cluster the queued media does not fill gets RTX payload padding (AppendPayloadPadding, lines 461-488) when the RTX mode allows it, and padding-only packets for the rest (BuildPaddingPacket, lines 451-456), whatever the SRTP profile, and the AES-GCM profiles are on by default (api/crypto/crypto_options.h line 51, enable_gcm_crypto_suites = true)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.probe_padding = v,
+        read: |o: &DefaultInterceptorOptions| o.probe_padding,
+    },
+    {
         id: "cb.packet-size",
         setting: "DefaultInterceptorOptions::circuit_breaker_packet_size",
         clause: "RFC 8083 3, 4.3",
