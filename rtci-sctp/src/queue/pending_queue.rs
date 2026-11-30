@@ -779,9 +779,7 @@ impl PendingQueue {
         head_only: bool,
         mut number: impl FnMut(bool) -> (u16, u32),
     ) -> usize {
-        if !self.unnumbered.contains(&(stream, generation)) {
-            return 0;
-        }
+        // MUTATION: the stream's queue walked whatever waits for numbers.
         if !head_only {
             // Every message of the generation is numbered below.
             self.unnumbered.remove(&(stream, generation));
