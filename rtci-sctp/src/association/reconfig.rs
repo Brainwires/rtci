@@ -942,6 +942,11 @@ impl Association {
         // RFC 6525 5.2.2: a request without stream numbers is for every stream.
         let every_stream = !deferred && stored.stream_identifiers.is_empty();
         let every_arc_before = self.every_stream_arc();
+        if every_stream {
+            // MUTATION: every stream collected and sorted for each request.
+            let mut all: Vec<u16> = self.streams.keys().copied().inspect(|_| work(1)).collect();
+            all.sort_unstable();
+        }
         if !sna32lte(sender_last_tsn, self.peer_last_tsn) {
             debug!(
                 "[{}] resetStream(): senderLastTSN={} > peer_last_tsn={}",
