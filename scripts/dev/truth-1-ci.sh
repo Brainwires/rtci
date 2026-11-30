@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # conf/truth-1-ice-turn: the mutation bundles, one group per CI run (agent-test.yml).
 #
-#   scripts/dev/truth-1-ci.sh <g1..g8|g3r|g5r|g6r|g3s|g5s|glite>
+#   scripts/dev/truth-1-ci.sh <g1..g8|g3r|g5r|g6r|g3s|g5s|g9|glite>
 #
 # Each group runs its tests at the commits the group's mutations were made on (expected: pass)
 # and at each mutation commit (expected: fail), through scripts/dev/run-at-commits.sh, then
@@ -89,6 +89,9 @@ g5s) # g5 re-cut on 630715c9, the two-lite-agent tests back in; the lite TCP pri
 f2002a04d51d986a966216e1039eaa36a7c8d19d 5235bd3421280d684bb3b2ab984c327a64fcf983
 01737170170252fdd38e3807d86a63ceed14f02b 6d6be5b4b632c4a9cddf58e91660684a139983e7
 6a2171bdaa6bc4880887c5595da223dc5eff01f3" ;;
+g9) # RFC8445-5.2-8: an IPv4-only lite agent keeps 65535 (dual stack from its candidates)
+    cmd="cargo test -p rtci-ice lite && cargo test -p rtci --test ice_tcp_streams_rtc2rtc two_lite_agents"
+    commits="4e57e4d2b1d236c4ea47eb7c0e78efca3071bd5c 252fb3f7fc9a4a718e3f4bcd80e6faf8f15d19b1" ;;
 *)
     sed -n '2,8p' "$0" >&2
     exit 2 ;;
