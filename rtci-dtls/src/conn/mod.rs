@@ -691,7 +691,7 @@ impl DTLSConn {
                 if !cfg.supports_dtls12() || !dtls12_listed {
                     // RFC 8446 4.2.1: no version in common is a protocol_version.
                     return VersionOutcome::Refuse(
-                        AlertDescription::ProtocolVersion,
+                        AlertDescription::HandshakeFailure,
                         Error::ErrUnsupportedProtocolVersion,
                     );
                 }
