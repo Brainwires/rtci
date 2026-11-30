@@ -1282,8 +1282,6 @@ mod tests {
     #[test]
     fn deterministic_ecdsa_signs_the_certificate_key_by_rfc_6979() {
         use crypto::SignatureScheme;
-        use p256::ecdsa::signature::Signer;
-        use p256::pkcs8::DecodePrivateKey;
         let scheme = SignatureScheme::EcdsaP256Sha256;
         let message = b"TLS 1.3, server CertificateVerify";
         let sign = |transport: &DtlsTransport| {
@@ -1296,6 +1294,19 @@ mod tests {
         };
         let mut transport = transport(vec![]);
         assert_ne!(sign(&transport), sign(&transport), "the default is hedged");
+        // The provider's own key, wrapped by rtci-crypto's RFC 6979 signer: the reference. That
+        // signer is checked against the RFC 6979 A.2.5 / A.2.6 vectors in rtci-crypto
+        // (`rfc6979_test.rs`); no crypto implementation is a dependency of this crate
+        // (scripts/check-crypto-boundary.py).
+        let reference = crypto::rfc6979::deterministic_ecdsa(
+            transport.certificates[0]
+                .dtls_certificate
+                .private_key
+                .signing_key
+                .clone(),
+        )
+        .expect("an exportable P-256 key")
+        .expect("an ECDSA key");
         let public = transport.certificates[0]
             .dtls_certificate
             .private_key
@@ -1314,15 +1325,8 @@ mod tests {
         assert_eq!(key.public_key().bytes, public.as_slice());
         let first = sign(&transport);
         assert_eq!(first, sign(&transport));
-        let reference = p256::ecdsa::SigningKey::from_pkcs8_der(
-            key.to_pkcs8_der()
-                .expect("export")
-                .expect("an exportable key")
-                .as_ref(),
-        )
-        .expect("a P-256 PKCS#8 key");
-        let expected: p256::ecdsa::DerSignature = reference.sign(message);
-        assert_eq!(first, expected.as_bytes());
+        let expected = reference.sign(scheme, message).expect("a signature");
+        assert_eq!(first, expected);
         crypto::default_provider()
             .expect("provider")
             .crypto()

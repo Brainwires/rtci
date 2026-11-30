@@ -262,8 +262,6 @@ rand.workspace = true
 # (RFC 8446 C.3, `with_deterministic_ecdsa`) needs the RFC 6979 signer: the feature is on for
 # them, while the library's default graph stays without it.
 crypto = { workspace = true, features = ["ecdsa-rfc6979"] }
-# The RFC 6979 reference signature of the transport tests (with_deterministic_ecdsa).
-p256.workspace = true
 sansio.workspace = true
 shared.workspace = true
 ice.workspace = true
