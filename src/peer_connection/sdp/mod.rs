@@ -1256,7 +1256,7 @@ pub(crate) fn set_default_destination(m: &mut MediaDescription, ip: std::net::Ip
         }),
     }];
     for a in &mut m.attributes {
-        if a.key == ATTR_KEY_RTCP {
+        if a.key == ATTR_KEY_RTCP && port == 0 {
             a.value = Some(format!("{port} IN {address_type} {ip}"));
         }
     }
