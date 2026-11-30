@@ -606,7 +606,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy is 'balanced', and this is not the first 'm=' section for this media type or in the
   same bundle group as the first 'm=' section for this media type". With a BUNDLE group in the
   offer, such a section got a transport of its own; it is now answered with port 0, as under
-  `must-bundle`. `max-compat` still takes every section (RFC9429-5.3.1-9).
+  `must-bundle`. `max-compat` still takes every section; an FEC session's section (RFC 5109 section
+  14, grouped by `a=group:FEC-FR`) is not one of its type for this rule (RFC9429-5.3.1-9).
 
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
