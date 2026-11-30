@@ -566,11 +566,15 @@ impl RTCPeerConnection {
                 // fragment made before a path MTU reduction is known: it goes without DF
                 // (`RTCPeerConnection::dont_fragment`).
                 // What the DTLS handler holds already (handshake flights, alerts, timer-driven
-                // retransmissions) leaves first, also when SCTP has nothing to write.
+                // retransmissions) leaves first. Only queued records are taken here and
+                // between the packets: the full `poll_write`, which also queues a requested
+                // close_notify, runs after the last SCTP packet, so that the alert follows the
+                // data written before the close (and the association it closes is still there
+                // to protect that data).
                 let mut protected = VecDeque::new();
                 {
                     let mut handler = self.get_dtls_handler();
-                    while let Some(out) = handler.poll_write() {
+                    while let Some(out) = handler.take_queued_write() {
                         protected.push_back(out);
                     }
                 }
@@ -587,7 +591,7 @@ impl RTCPeerConnection {
                         warn!("{}.handle_write got error: {}", handler.name(), err);
                     }
                     let mut written = vec![];
-                    while let Some(out) = handler.poll_write() {
+                    while let Some(out) = handler.take_queued_write() {
                         written.push(out);
                     }
                     for out in written {
@@ -601,6 +605,13 @@ impl RTCPeerConnection {
                             }
                             kept.push_back(PipelineContext::datagram_hash(datagram));
                         }
+                        protected.push_back(out);
+                    }
+                }
+                // Then what `poll_write` adds: a handshake to start, a close_notify.
+                {
+                    let mut handler = self.get_dtls_handler();
+                    while let Some(out) = handler.poll_write() {
                         protected.push_back(out);
                     }
                 }

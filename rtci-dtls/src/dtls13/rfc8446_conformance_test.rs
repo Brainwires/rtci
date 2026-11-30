@@ -1984,6 +1984,7 @@ fn a_server_offers_a_sha1_signed_certificate_only_when_nothing_else_will_do() ->
 fn a_dtls_1_2_client_refuses_a_sha1_signed_certificate_where_the_chain_is_validated() -> Result<()>
 {
     use crate::config::DtlsVersion::Dtls1_2;
+    use crate::signature_hash_algorithm::SignatureScheme;
     let key_pair = rcgen::KeyPair::from_pem(include_str!("testdata/rsa-2048.pkcs8.pem"))
         .expect("an RSA key pair");
     let sha256 = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
@@ -2019,9 +2020,18 @@ fn a_dtls_1_2_client_refuses_a_sha1_signed_certificate_where_the_chain_is_valida
         }]);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(sha1).expect("a root");
+    // The client lists rsa_pkcs1_sha1: a DTLS 1.2 server sends only a chain signed with a
+    // pair the client listed (RFC 5246 7.4.2), and answers handshake_failure otherwise,
+    // before any ServerHello. Listing SHA-1 for signatures does not let a SHA-1 certificate
+    // through the validation of the chain, which is what is tested.
     let validating = ConfigBuilder::default()
         .with_crypto_provider(provider())
         .with_protocol_versions(Dtls1_2, Dtls1_2)
+        .with_insecure_hashes(true)
+        .with_signature_schemes(vec![
+            SignatureScheme::Pkcs1WithSha256,
+            SignatureScheme::Pkcs1WithSha1,
+        ])
         .with_server_name("localhost".to_owned())
         .with_roots_cas(roots);
     let mut pair = Pair::new(validating, server)?;

@@ -579,6 +579,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A peer connection's close() sends its data and its SCTP ABORT before the DTLS close_notify
+  again. The per-packet DTLS flush of the data transport (for RFC 9260 6.9's DF bit, this release)
+  ran the DTLS handler's full `poll_write`, which queues a requested close_notify and closes the
+  DTLS endpoint, before the SCTP packets: the alert overtook them and they were lost (the remote
+  saw no message written just before close() and no User-Initiated Abort). Queued records are now
+  taken without that step until the last SCTP packet is through.
+
 - rtci-dtls, DTLS 1.3 (RFC 9846): a server could ask for post-handshake authentication after an
   external PSK handshake (section 4.4.2 forbids it); a second KeyUpdate could ask for an update
   before the peer's KeyUpdate arrived (section 4.7.3); a server_name with content in
@@ -738,7 +745,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   association; `no_second_update_request_before_the_peers_key_update` queued its KeyUpdate where
   nothing sent it and now goes through `Endpoint::update_keys`. RFC9260-6.9-7's test read the DF
   bit and first byte of other datagrams than the sizes it checked (one index into records of
-  different lengths), which failed its DTLS 1.3 half; the implementation was right.
+  different lengths), which failed its DTLS 1.3 half; the implementation was right. Run
+  46431104564 confirmed the three remaining pairs: RFC9260-6.9-7, RFC9846-4.7.3-1 and
+  RFC9846-6.1-1 are `tested`, and no MUST row of the audit is open.
+  `a_dtls_1_2_client_refuses_a_sha1_signed_certificate_where_the_chain_is_validated` now has the
+  client list rsa_pkcs1_sha1: without it the DTLS 1.2 server, which sends only a chain signed
+  with a pair the client listed (RFC 5246 7.4.2), refused before any ServerHello and the
+  client's chain check was never reached.
 
 - Audit (truth-2, takeover): RFC8446-C.3-1 is `setting` (`with_deterministic_ecdsa`, feature
   `ecdsa-rfc6979`; mutation confirmed by run 46422217473); RFC8446-D.2-3 is `tested` (same run): the clause asks for RFC 6979 itself; ring,

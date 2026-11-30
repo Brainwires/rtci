@@ -104,6 +104,13 @@ impl<'a> DtlsHandler<'a> {
         self.ctx.close_requested = Some(now);
     }
 
+    /// The next record already queued for the wire, without what `poll_write` also does
+    /// (start a requested handshake, queue a requested `close_notify`): for a flush that
+    /// passes writes through one at a time and must not let the alert overtake them.
+    pub(crate) fn take_queued_write(&mut self) -> Option<TaggedRTCMessageInternal> {
+        self.ctx.write_outs.pop_front()
+    }
+
     /// Queues the `close_notify` for every connection and closes the endpoint. A no-op before
     /// DTLS has started or once the transport is closed.
     fn queue_close_notify(&mut self, now: Instant) -> Result<()> {
