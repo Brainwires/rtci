@@ -2716,6 +2716,12 @@ impl<'a> InterceptorHandler<'a> {
                     .unwrap_or(true)
             });
         let receptive = self.rtp_transceivers[id].receptive();
+        // W3C webrtc 5.3: the larger target of the receivers synchronized with this one.
+        let jitter_buffer_target =
+            crate::rtp_transceiver::rtp_receiver::synchronized_jitter_buffer_target(
+                self.rtp_transceivers,
+                id,
+            );
         if let Some(receiver) = self.rtp_transceivers[id].receiver_mut() {
             let (ssrc_changed, csrc_changed) = receiver.record_sources(
                 now,
@@ -2730,7 +2736,7 @@ impl<'a> InterceptorHandler<'a> {
             );
             // W3C webrtc 5.3 jitterBufferTarget: a stream the receiver did not have when the
             // target was set is given it now (`RTCRtpReceiver::set_jitter_buffer_target`).
-            if ssrc_changed && let Some(target) = receiver.jitter_buffer_target() {
+            if ssrc_changed && let Some(target) = jitter_buffer_target {
                 let control = interceptor::JitterBufferControl {
                     ssrcs: vec![header.ssrc],
                     target: Some(target),

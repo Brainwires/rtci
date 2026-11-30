@@ -19,6 +19,13 @@ pub(crate) const PLAYOUT_DELAY_URI: &str =
 /// ages enough to be released.
 pub(crate) const MAX_BUFFERED_PACKETS: usize = 2048;
 
+/// How fast the delay follows a change of the application's target: at most this many seconds
+/// of delay per second (W3C webrtc 5.3 `jitterBufferTarget`: "Modifying the jitter buffer
+/// target of the underlying system SHOULD affect the internal audio or video buffering
+/// gradually", by playout "accelerated or decelerated"; 0.1 is playout 10 % faster or slower).
+/// The specification sets no rate; this is a choice of rtci's.
+pub(crate) const TARGET_RAMP: f64 = 0.1;
+
 /// Per-SSRC jitter buffer state.
 ///
 /// Buffers incoming RTP packets in sequence order and releases them after
@@ -45,6 +52,10 @@ pub(crate) struct JitterBufferStream {
     /// The application's target (W3C webrtc 5.3 `jitterBufferTarget`), used instead of the
     /// adaptive one, clamped to `min_delay` ..= `max_delay`; `None` without a preference.
     application_target: Option<Duration>,
+    /// The delay the last packet was held for, and when it arrived.
+    applied: Option<(Duration, Instant)>,
+    /// The application's target changed: the delay moves to the new one at [`TARGET_RAMP`].
+    ramping: bool,
 }
 
 impl JitterBufferStream {
@@ -68,12 +79,45 @@ impl JitterBufferStream {
             min_delay,
             max_delay,
             application_target: None,
+            applied: None,
+            ramping: false,
         }
     }
 
     /// Sets the application's target (`None`: no preference, the adaptive target applies).
     pub(crate) fn set_application_target(&mut self, target: Option<Duration>) {
-        self.application_target = target;
+        if target != self.application_target {
+            self.application_target = target;
+            // From the delay in use, gradually (none yet: the target applies at once).
+            self.ramping = self.applied.is_some();
+        }
+    }
+
+    /// The delay a packet arriving at `now` is held for: [`Self::effective_delay`], reached
+    /// gradually after a change of the application's target (at most [`TARGET_RAMP`] seconds
+    /// of delay per second since the previous packet).
+    fn delay_at(&mut self, now: Instant) -> Duration {
+        let desired = self.effective_delay();
+        let delay = match self.applied {
+            Some((previous, at)) if self.ramping => {
+                let step = now
+                    .checked_duration_since(at)
+                    .unwrap_or_default()
+                    .mul_f64(TARGET_RAMP);
+                let delay = if desired > previous {
+                    (previous + step).min(desired)
+                } else {
+                    previous.saturating_sub(step).max(desired)
+                };
+                if delay == desired {
+                    self.ramping = false;
+                }
+                delay
+            }
+            _ => desired,
+        };
+        self.applied = Some((delay, now));
+        delay
     }
 
     /// The delay a packet is held for: the application's target when it set one, clamped to
@@ -128,7 +172,7 @@ impl JitterBufferStream {
             self.last_rtp_ts = rtp_ts;
             self.last_arrival = Some(now);
         }
-        now + self.effective_delay()
+        now + self.delay_at(now)
     }
 
     /// Parse a playout-delay RTP extension (3 bytes, 12-bit min + 12-bit max in 10 ms units).
@@ -175,7 +219,10 @@ impl JitterBufferStream {
             // Sender's min raises our floor; sender's max lowers our ceiling.
             let effective_min = self.min_delay.max(sender_min);
             let effective_max = self.max_delay.min(sender_max.max(effective_min));
-            let clamped_delay = self.effective_delay().max(effective_min).min(effective_max);
+            let clamped_delay = release
+                .saturating_duration_since(now)
+                .max(effective_min)
+                .min(effective_max);
             now + clamped_delay
         } else {
             release

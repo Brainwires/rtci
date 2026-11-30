@@ -525,6 +525,68 @@ mod tests {
         chain.poll_read().is_some()
     }
 
+    /// W3C webrtc 5.3 jitterBufferTarget: "Modifying the jitter buffer target of the
+    /// underlying system SHOULD affect the internal audio or video buffering gradually". A
+    /// target of 100 ms applies to the first packet; raised to 300 ms, the delay grows by at
+    /// most 100 ms a second (`TARGET_RAMP`): 200 ms a second later, 300 ms after another;
+    /// lowered to 100 ms it comes down the same way; no preference (adaptive, 50 ms here) is
+    /// reached the same way too.
+    #[test]
+    fn a_new_target_is_reached_gradually() {
+        let mut chain = make_chain(50, 500);
+        let ssrc = 4545;
+        chain.bind_remote_stream(&make_stream_info(ssrc, 90000));
+        let base = Instant::now();
+        let control = |target: Option<u64>| {
+            JitterBufferControl {
+                ssrcs: vec![ssrc],
+                target: target.map(Duration::from_millis),
+            }
+            .into_packet(base)
+        };
+        fn held(
+            chain: &mut impl crate::Interceptor,
+            base: Instant,
+            ssrc: u32,
+            seq: u16,
+            at_s: u64,
+        ) -> u64 {
+            let at = base + Duration::from_secs(at_s);
+            let ts = u32::try_from(at_s).unwrap() * 90_000;
+            chain.handle_read(make_rtp_at(ssrc, seq, ts, at)).unwrap();
+            (1..=1000)
+                .find(|&ms| released_by(chain, at, ms))
+                .expect("released within a second")
+        }
+        chain.handle_write(control(Some(100))).unwrap();
+        assert_eq!(
+            held(&mut chain, base, ssrc, 1, 0),
+            100,
+            "the first packet: the target at once"
+        );
+        chain.handle_write(control(Some(300))).unwrap();
+        assert_eq!(
+            held(&mut chain, base, ssrc, 2, 1),
+            200,
+            "100 ms more after a second"
+        );
+        assert_eq!(
+            held(&mut chain, base, ssrc, 3, 2),
+            300,
+            "the target after two"
+        );
+        assert_eq!(held(&mut chain, base, ssrc, 4, 3), 300);
+        chain.handle_write(control(Some(100))).unwrap();
+        assert_eq!(held(&mut chain, base, ssrc, 5, 4), 200, "down the same way");
+        assert_eq!(held(&mut chain, base, ssrc, 6, 5), 100);
+        chain.handle_write(control(None)).unwrap();
+        assert_eq!(
+            held(&mut chain, base, ssrc, 7, 6),
+            50,
+            "no preference: 50 ms is within a step"
+        );
+    }
+
     /// W3C webrtc 5.3 jitterBufferTarget: the application's target replaces the adaptive
     /// one for the SSRCs it names, clamped to the minimum and maximum delay; the control is
     /// consumed; a stream bound after it takes it too; `None` returns to the adaptive target.
@@ -548,20 +610,20 @@ mod tests {
         assert!(!released_by(&mut chain, base, 299));
         assert!(released_by(&mut chain, base, 300), "held for the target");
 
-        // Above the maximum: the maximum.
+        // Above the maximum: the maximum (reached gradually: 2 s later it is).
         chain.handle_write(control(Some(4000), vec![ssrc])).unwrap();
-        let base2 = base + Duration::from_secs(1);
+        let base2 = base + Duration::from_secs(2);
         chain
-            .handle_read(make_rtp_at(ssrc, 2, 90_000, base2))
+            .handle_read(make_rtp_at(ssrc, 2, 180_000, base2))
             .unwrap();
         assert!(!released_by(&mut chain, base2, 499));
         assert!(released_by(&mut chain, base2, 500));
 
-        // Below the minimum: the minimum.
+        // Below the minimum: the minimum (450 ms down, 5 s later).
         chain.handle_write(control(Some(5), vec![ssrc])).unwrap();
-        let base3 = base + Duration::from_secs(2);
+        let base3 = base + Duration::from_secs(7);
         chain
-            .handle_read(make_rtp_at(ssrc, 3, 180_000, base3))
+            .handle_read(make_rtp_at(ssrc, 3, 630_000, base3))
             .unwrap();
         assert!(!released_by(&mut chain, base3, 49));
         assert!(released_by(&mut chain, base3, 50));
@@ -576,9 +638,9 @@ mod tests {
 
         // No preference: the adaptive target (50 ms here) again.
         chain.handle_write(control(None, vec![ssrc])).unwrap();
-        let base4 = base + Duration::from_secs(3);
+        let base4 = base + Duration::from_secs(8);
         chain
-            .handle_read(make_rtp_at(ssrc, 4, 270_000, base4))
+            .handle_read(make_rtp_at(ssrc, 4, 720_000, base4))
             .unwrap();
         assert!(!released_by(&mut chain, base4, 49));
         assert!(released_by(&mut chain, base4, 51));
