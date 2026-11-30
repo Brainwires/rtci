@@ -528,6 +528,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Server-reflexive bindings are kept alive** (`conf/truth-1-ice-turn`, RFC 8445 section
+  5.1.1.4: "the bindings MUST be kept alive by additional Binding requests to the server").
+  The engine ran one Binding transaction per server-reflexive candidate over UDP and never
+  refreshed it, so a NAT could drop the mapping while ICE was still running. It now sends a
+  Binding request from the base to the server that answered every 15 s (Tr) until a pair of
+  the transport is selected; a failed refresh ends them. Over TCP the binding already lived
+  with the Binding connection, which is kept open until then.
+
 - **The engine's own candidates get unique priorities** (`conf/truth-1-ice-turn`, RFC 8445
   sections 5.1.2, 5.1.2.1 and 5.1.2.2). Server-reflexive, relayed and TCP candidates the engine
   gathers were handed to the ICE agent as strings that already carried the priority of a lone

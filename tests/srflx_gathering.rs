@@ -295,6 +295,42 @@ fn server_reflexive_candidates_of_two_bases_have_unique_priorities() -> Result<(
     Ok(())
 }
 
+/// RFC 8445 section 5.1.1.4: "For server-reflexive candidates learned through a Binding
+/// request, the bindings MUST be kept alive by additional Binding requests to the server",
+/// until ICE has completed. With no peer yet (ICE has not completed), the engine sends a
+/// Binding request from the base to the server that answered every 15 s (Tr); an answer
+/// keeps the binding and announces nothing more.
+#[test]
+fn a_server_reflexive_binding_is_kept_alive_with_binding_requests() -> Result<()> {
+    let server = a("192.0.2.10:3478");
+    let mut h = Harness::new(&["stun:192.0.2.10:3478"], SettingEngine::default())?;
+    let t0 = h.now;
+    h.add_host(HOST)?;
+    h.end_of_candidates()?;
+    let request = h.requests_to(server)[0].2.clone();
+    h.answer(&request, server, a(HOST), MAPPED);
+    assert_eq!(h.srflx().len(), 1);
+    assert!(h.gathering_complete());
+
+    h.advance_to(t0 + Duration::from_millis(14_900));
+    assert_eq!(h.requests_to(server).len(), 1, "nothing before Tr");
+    h.advance_to(t0 + Duration::from_millis(15_100));
+    let requests = h.requests_to(server);
+    assert_eq!(requests.len(), 2, "a keepalive Binding request at 15 s");
+    assert_eq!(requests[1].1, a(HOST), "from the candidate's base");
+    assert_ne!(
+        requests[1].2.transaction_id, requests[0].2.transaction_id,
+        "a new transaction"
+    );
+    let keepalive = requests[1].2.clone();
+    h.answer(&keepalive, server, a(HOST), MAPPED);
+    assert_eq!(h.srflx().len(), 1, "the answer announces nothing");
+
+    h.advance_to(t0 + Duration::from_millis(30_100));
+    assert_eq!(h.requests_to(server).len(), 3, "and again 15 s later");
+    Ok(())
+}
+
 /// RFC 8489 section 6.2.1: over UDP an unanswered request is sent again at RTO, 2 RTO, 4
 /// RTO ... (RTO 500 ms, Rc 7 sends) and the transaction fails Rm x RTO (16 x 500 ms) after
 /// the last: 39.5 s. Gathering then ends without the candidate.

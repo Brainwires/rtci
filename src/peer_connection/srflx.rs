@@ -59,6 +59,14 @@ pub const ALPN_STUN_NAT_DISCOVERY: &[u8] = b"stun.nat-discovery";
 /// RFC 8445 section 14.2: the default pacing of gathering transactions.
 const TA: Duration = Duration::from_millis(50);
 
+/// How often a server-reflexive binding learned over UDP is refreshed with a Binding request
+/// to the server while ICE of its transport has not completed (RFC 8445 section 5.1.1.4: "the
+/// bindings MUST be kept alive by additional Binding requests to the server"). The interval
+/// is ICE's own keepalive default, Tr (RFC 8445 section 11: "Tr SHOULD be configurable and
+/// SHOULD have a default of 15 seconds"), well inside the two minutes a NAT keeps an idle UDP
+/// mapping at least (RFC 4787 REQ-5).
+const SRFLX_REFRESH: Duration = Duration::from_secs(15);
+
 /// The port an active TCP candidate is signalled with (RFC 6544 section 4.5).
 const ACTIVE_PORT: u16 = 9;
 
@@ -101,6 +109,9 @@ struct Attempt {
     server_errors: u32,
     /// When the request answered with a server error is sent again.
     resend_at: Option<Instant>,
+    /// A keepalive of a binding already announced (RFC 8445 section 5.1.1.4), not a
+    /// gathering transaction: its answer announces nothing.
+    refresh: bool,
 }
 
 /// How an attempt's transaction ended.
@@ -150,6 +161,10 @@ struct Probe {
     kept: Option<(StreamId, SocketAddr)>,
     /// The last error response a server address gave (code, reason), for `icecandidateerror`.
     error: Option<(u16, String)>,
+    /// Over UDP, once a mapped address was learned: the server address that gave it and when
+    /// the binding is next refreshed ([`SRFLX_REFRESH`]), until ICE of the transport has
+    /// completed.
+    refresh: Option<(SocketAddr, Instant)>,
 }
 
 impl Probe {
@@ -288,6 +303,7 @@ impl EngineSrflx {
                     // candidates are gathered anew).
                     if p.state == ProbeState::Done {
                         p.state = ProbeState::Pending;
+                        p.refresh = None;
                         p.mapped = None;
                         p.race = None;
                         p.query = None;
@@ -311,6 +327,7 @@ impl EngineSrflx {
                 ufrag: ufrag.to_owned(),
                 kept: None,
                 error: None,
+                refresh: None,
             });
         }
         found
@@ -324,6 +341,7 @@ impl EngineSrflx {
         for p in self.probes.iter_mut().filter(|p| p.base == base) {
             p.state = ProbeState::Done;
             p.attempts.clear();
+            p.refresh = None;
         }
     }
 
@@ -654,6 +672,68 @@ impl RTCPeerConnection {
         self.start_srflx_attempt_on(now, index, server, false);
     }
 
+    /// RFC 8445 section 5.1.1.4: "Once server-reflexive and relayed candidates are allocated,
+    /// they MUST be kept alive until ICE processing has completed ... For server-reflexive
+    /// candidates learned through a Binding request, the bindings MUST be kept alive by
+    /// additional Binding requests to the server." A UDP probe's binding is refreshed every
+    /// [`SRFLX_REFRESH`] with a Binding transaction from its base to the server address that
+    /// answered, until a pair of its transport is selected (as `close_settled_srflx_connections`
+    /// judges ICE completed for a Binding connection over TCP, whose binding lives with the
+    /// connection). A refresh that fails ends the refreshes of that binding.
+    fn refresh_srflx_bindings(&mut self, now: Instant) {
+        for index in 0..self.streams.srflx.probes.len() {
+            let probe = &self.streams.srflx.probes[index];
+            let Some((server, at)) = probe.refresh else {
+                continue;
+            };
+            if at > now {
+                continue;
+            }
+            if probe.attempts.iter().any(|a| a.refresh) {
+                // The previous keepalive is still being retransmitted: the next one waits.
+                self.streams.srflx.probes[index].refresh = Some((server, now + SRFLX_REFRESH));
+                continue;
+            }
+            let (transport, base) = (probe.transport, probe.base);
+            let completed = self
+                .pipeline_context
+                .transports
+                .transport(transport)
+                .is_none()
+                || self
+                    .ice_transport_of(transport)
+                    .agent
+                    .get_selected_candidate_pair()
+                    .is_some();
+            if completed || self.is_closed() {
+                self.streams.srflx.probes[index].refresh = None;
+                continue;
+            }
+            match self.binding_client(now, base, server, TransportProtocol::UDP) {
+                Ok((client, transaction)) => {
+                    let probe = &mut self.streams.srflx.probes[index];
+                    probe.refresh = Some((server, now + SRFLX_REFRESH));
+                    probe.attempts.push(Attempt {
+                        server,
+                        client,
+                        transaction,
+                        stream: None,
+                        retried: false,
+                        server_errors: 0,
+                        resend_at: None,
+                        refresh: true,
+                    });
+                    let attempt = probe.attempts.len() - 1;
+                    self.pump_srflx_attempt(now, index, attempt);
+                }
+                Err(err) => {
+                    debug!("keepalive Binding request to {server} from {base}: {err}");
+                    self.streams.srflx.probes[index].refresh = None;
+                }
+            }
+        }
+    }
+
     /// Starts a Binding transaction to `server`: over UDP from the base; over TCP / TLS on the
     /// connection kept open from an earlier answer of that server (RFC 8489 section 6.2.2-4:
     /// several transactions may share one), or on a new connection (`retried`: one that
@@ -721,6 +801,7 @@ impl RTCPeerConnection {
                 retried,
                 server_errors: 0,
                 resend_at: None,
+                refresh: false,
             })
         })();
         match started {
@@ -846,6 +927,27 @@ impl RTCPeerConnection {
                 });
             }
         }
+        if outcome.is_some() && self.streams.srflx.probes[index].attempts[attempt].refresh {
+            // A keepalive's answer: the binding lives on (the next refresh is already due at
+            // its time); a failed one ends the refreshes. Nothing is announced either way.
+            let a = self.streams.srflx.probes[index].attempts.remove(attempt);
+            match outcome {
+                Some(Outcome::Mapped(mapped)) => {
+                    let probe = &self.streams.srflx.probes[index];
+                    if probe.mapped != Some(mapped) {
+                        debug!(
+                            "{}: the binding of {} now maps to {mapped} (was {:?})",
+                            a.server, probe.base, probe.mapped
+                        );
+                    }
+                }
+                _ => {
+                    debug!("{}: keepalive Binding transaction failed", a.server);
+                    self.streams.srflx.probes[index].refresh = None;
+                }
+            }
+            return;
+        }
         match outcome {
             None => {}
             Some(Outcome::Mapped(mapped)) => self.srflx_won(now, index, attempt, mapped),
@@ -899,6 +1001,9 @@ impl RTCPeerConnection {
         probe.state = ProbeState::Done;
         probe.mapped = Some(mapped);
         let winner = probe.attempts.remove(attempt);
+        if probe.kind == Base::Udp {
+            probe.refresh = Some((winner.server, now + SRFLX_REFRESH));
+        }
         let losers: Vec<Attempt> = std::mem::take(&mut probe.attempts);
         let (transport, base, kind, url) =
             (probe.transport, probe.base, probe.kind, probe.url_string());
@@ -1237,6 +1342,9 @@ impl RTCPeerConnection {
                     next = Some(next.map_or(t, |n| n.min(t)));
                 }
             }
+            if let Some((_, t)) = probe.refresh {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
             if probe.state == ProbeState::Racing
                 && let Some(race) = probe.race.as_ref()
             {
@@ -1280,6 +1388,7 @@ impl RTCPeerConnection {
                 self.pump_srflx_attempt(now, index, attempt);
             }
         }
+        self.refresh_srflx_bindings(now);
         // A records query the driver did not answer counts as empty.
         let unanswered: Vec<u64> = self
             .streams
