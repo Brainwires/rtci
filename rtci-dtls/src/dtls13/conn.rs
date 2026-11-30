@@ -391,6 +391,9 @@ pub(crate) struct Conn13 {
     fatal_alert_sent: Option<(u8, usize)>,
     /// The error alert the peer ended the association with, if it did.
     fatal_alert_received: Option<u8>,
+    /// Every alert read, as (level, description): for the tests of what the peer sent.
+    #[cfg(test)]
+    pub(crate) alerts_read: Vec<(u8, u8)>,
     /// A KeyUpdate of this side is waiting for its ACK, and whether another was asked for
     /// meanwhile.
     key_update_requested_by_peer: bool,
@@ -525,6 +528,8 @@ impl Conn13 {
             closed_by_peer: false,
             fatal_alert_sent: None,
             fatal_alert_received: None,
+            #[cfg(test)]
+            alerts_read: Vec::new(),
             key_update_requested_by_peer: false,
             awaiting_peer_key_update: false,
             connection_id_request_outstanding: false,
@@ -1776,6 +1781,8 @@ impl Conn13 {
             return Err(decode_error(Error::ErrBufferTooSmall));
         };
         debug!("<- alert {description}");
+        #[cfg(test)]
+        self.alerts_read.push((*_level, *description));
         match *description {
             // RFC 9846 section 6.1 (which obsoletes RFC 8446): after a close_notify "Any data
             // received ... MUST be ignored" (RFC 9147 section 5.10); the answer is this

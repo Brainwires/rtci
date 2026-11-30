@@ -730,6 +730,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RFC9846-*` rows for its new requirements, ten rows' notes; `draft-work.md` row 33,
   `spec-issues.md` row 37 (legacy_version: abort against "ignore").
 
+- Audit (truth-2, third agent): `tested` from mutation runs 46425817804 and 46427462198:
+  RFC8446-4.2.1-12, RFC9846-4.2.2-1, -4.2.3-1, -4.3-1, -4.3-2, -4.3.7-1, -4.3.8-1, -4.4.2-1
+  (and -6.1-3's mutation confirmed). Two tests of the delta failed at the head and are fixed:
+  `a_close_notify_is_sent_at_level_warning` closed a server whose HelloRetryRequest is stateless
+  (no association, no alert) and now has the peer read the close_notify of an established
+  association; `no_second_update_request_before_the_peers_key_update` queued its KeyUpdate where
+  nothing sent it and now goes through `Endpoint::update_keys`. RFC9260-6.9-7's test read the DF
+  bit and first byte of other datagrams than the sizes it checked (one index into records of
+  different lengths), which failed its DTLS 1.3 half; the implementation was right.
+
 - Audit (truth-2, takeover): RFC8446-C.3-1 is `setting` (`with_deterministic_ecdsa`, feature
   `ecdsa-rfc6979`; mutation confirmed by run 46422217473); RFC8446-D.2-3 is `tested` (same run): the clause asks for RFC 6979 itself; ring,
   AWS-LC and BoringSSL hedge the ECDSA nonce (private key and digest mixed with fresh randomness),

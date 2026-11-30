@@ -401,34 +401,28 @@ fn an_empty_key_share_is_answered_with_a_hello_retry_request() -> Result<()> {
 }
 
 /// RFC 9846 section 6.1 (which obsoletes RFC 8446): close_notify "MUST be sent with
-/// AlertLevel=warning". A server that answered with a HelloRetryRequest has no keys yet, so
-/// its close_notify on closing is a plaintext record whose level can be read: warning (1).
+/// AlertLevel=warning". The server of an established association closes it; its
+/// close_notify, a protected record, is read by the client's association itself (fed to it
+/// directly: the client's endpoint forgets an association its peer closed), and its level is
+/// warning (1). (A server that answered a HelloRetryRequest has no association to close: the
+/// retry is stateless, so no plaintext close_notify exists to look at.)
 #[test]
 fn a_close_notify_is_sent_at_level_warning() -> Result<()> {
-    let mut pair = Pair::new(client_builder(), no_cookies())?;
-    let up = take(&mut pair.client);
-    let (handshake_type, message_seq, body, sequence) = first_message(&up[0]);
-    assert_eq!(handshake_type, messages::CLIENT_HELLO);
-    let mut hello = Hello::parse(&body);
-    hello.set(
-        messages::EXT_SUPPORTED_GROUPS,
-        u16_list(&[X25519, SECP256R1]),
-    );
-    hello.set(messages::EXT_KEY_SHARE, client_key_shares(&[]));
-    pair.deliver_to_server(vec![handshake_datagram(
-        messages::CLIENT_HELLO,
-        message_seq,
-        &hello.encode(),
-        sequence,
-    )]);
-    let retry = take(&mut pair.server);
-    assert!(plaintext_alerts(&retry).is_empty(), "a HelloRetryRequest");
+    let mut pair = Pair::new(client_builder(), no_cookies())?.complete();
     let now = pair.now;
     pair.server.close(now)?;
-    assert_eq!(
-        plaintext_alerts(&take(&mut pair.server)),
-        vec![(1, alert::CLOSE_NOTIFY)]
-    );
+    let down = take(&mut pair.server);
+    assert!(!down.is_empty(), "the server sent its close_notify");
+    let client = pair
+        .client
+        .connection_mut(&server_addr())
+        .expect("the client's association");
+    client.set_clock(now);
+    for datagram in &down {
+        let _ = client.read(datagram);
+    }
+    let alerts = &client.v13.as_deref().expect("DTLS 1.3").alerts_read;
+    assert_eq!(alerts, &vec![(1, alert::CLOSE_NOTIFY)]);
     Ok(())
 }
 
@@ -2191,11 +2185,13 @@ fn no_second_update_request_before_the_peers_key_update() -> Result<()> {
             .map(|flight| flight.messages[0].body.clone())
             .expect("a KeyUpdate in flight")
     };
-    pair.client_conn().send_key_update(true)?;
+    // Through the endpoint, which hands the KeyUpdate to the wire (the association alone
+    // only queues it).
+    pair.client.update_keys(pair.now, server_addr(), true)?;
     assert_eq!(request(pair.client_conn()), vec![1], "update_requested");
     pair.run();
     assert!(!pair.client_conn().key_update_outstanding(), "acknowledged");
-    pair.client_conn().send_key_update(true)?;
+    pair.client.update_keys(pair.now, server_addr(), true)?;
     assert_eq!(
         request(pair.client_conn()),
         vec![0],
