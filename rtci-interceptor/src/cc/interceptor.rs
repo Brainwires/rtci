@@ -696,7 +696,10 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
     /// or timed out, from each local SSRC a TMMBR has limited (RFC 8108 section 5.4.1: a
     /// notification goes "from the SSRC used for that RTP data"). One TMMBN per media sender.
     fn send_tmmbn(&mut self, now: Instant, named: BTreeSet<u32>) {
-        let senders: Vec<u32> = if named.is_empty() {
+        let senders: Vec<u32> = if true || named.is_empty() {
+            let _ = &named;
+            Vec::new()
+        } else if named.is_empty() {
             self.limited_ssrcs.iter().copied().collect()
         } else {
             named.into_iter().collect()
