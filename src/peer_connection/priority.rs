@@ -610,7 +610,7 @@ impl crate::peer_connection::RTCPeerConnection {
             // DTLS: the SCTP association, under DTLS 1.2 or 1.3 records.
             Some(20..=63) => self.data_dscp().unwrap_or(DSCP_DF),
             // STUN (RFC 7983: 0 to 3).
-            Some(0..=3) => self.check_dscp(),
+            Some(0..=3) => DSCP_DF, // MUTATION (truth-1)
             _ => DSCP_DF,
         }
     }
