@@ -647,6 +647,11 @@ pub struct Agent {
     /// `QueryAndGather` without a fixed `mdns_local_ip`: the `<uuid>.local` name each local
     /// address is published under, one per address, made when its first host candidate is added.
     pub(crate) mdns_local_names: Vec<(IpAddr, String)>,
+    /// mDNS names lost to another host (RFC 6762 section 9) after this session's candidates
+    /// could no longer be conveyed (end-of-candidates, or a nominated pair; RFC 8838 section
+    /// 13): the lost name and its replacement. The session's candidates keep the name they
+    /// were conveyed with; the next ICE restart gives the kept ones the new name.
+    pub(crate) mdns_deferred_renames: Vec<(String, String)>,
     /// `QueryAndGather`: the `<uuid>.local` name each local address whose name could not be
     /// registered goes out under (never published), reused for its other candidates.
     pub(crate) mdns_unpublished_names: Vec<(IpAddr, String)>,
@@ -950,6 +955,7 @@ impl Agent {
             mdns_local_name,
             mdns_local_ip: config.multicast_dns_local_ip,
             mdns_local_names: Vec::new(),
+            mdns_deferred_renames: Vec::new(),
             mdns_unpublished_names: Vec::new(),
             mdns_fail_closed: config.multicast_dns_fail_closed,
             mdns_publishing: config.multicast_dns_publishing,
@@ -1797,6 +1803,21 @@ impl Agent {
         self.read_datagram(msg, mdns_socket.then_some(destination))
     }
 
+    /// The host's network may have changed: it woke from sleep, a link came up or changed, an
+    /// address changed. The agent's mDNS responder and resolver start over
+    /// (`Mdns::network_changed` of rtci-mdns): the address cache is
+    /// emptied (RFC 6762 section 10.3, "cache flush on topology change"), and every published
+    /// name is probed for again and announced (section 8: "whenever a Multicast DNS responder
+    /// starts up, wakes up from sleep, receives an indication of a network interface 'Link
+    /// Change' event, or has any other reason to believe that its network connectivity may
+    /// have changed in some relevant way, it MUST perform the two startup steps"; section
+    /// 10.2: the announcements after reconnection). A no-op without mDNS.
+    pub fn multicast_dns_network_changed(&mut self) {
+        if let Some(mdns) = self.mdns.as_mut() {
+            mdns.network_changed();
+        }
+    }
+
     /// Sets the subnets of the link the mDNS socket is on, as (address, prefix length) pairs
     /// (the driver enumerates the interfaces; the agent cannot know their prefixes). RFC 6762
     /// section 5.5: a responder checks "that the source address in the query packet matches
@@ -2161,6 +2182,30 @@ impl Agent {
                 *published = name.clone();
             }
         }
+        // RFC 8838 section 13: "an agent MUST NOT trickle any new candidates within an ICE
+        // session after nomination of a candidate pair", nor after its end-of-candidates. A
+        // renamed candidate is a candidate the peer does not have: in a session where none
+        // may be conveyed any more, the candidates keep the name they were conveyed with (the
+        // path runs on addresses, not names), and the next ICE restart, which conveys a new
+        // set, gives them the new one. A candidate of a staged restart is the next session's.
+        let conveying_closed = (self.local_gathering_complete || self.selected_pair.is_some())
+            && !self.has_pending_restart();
+        if conveying_closed {
+            for (_, deferred) in &mut self.mdns_deferred_renames {
+                if deferred == lost {
+                    *deferred = name.clone();
+                }
+            }
+            if self.local_candidates.iter().any(|c| c.address == lost) {
+                warn!(
+                    "[{}]: the candidates named {} keep that name until an ICE restart: none may be conveyed in this session any more",
+                    self.get_name(),
+                    lost
+                );
+                self.mdns_deferred_renames.push((lost.to_owned(), name));
+            }
+            return;
+        }
         for c in &mut self.local_candidates {
             if c.address == lost {
                 c.address = name.clone();
@@ -2209,6 +2254,18 @@ impl Agent {
     /// [`Agent::set_failed_without_end_of_candidates`]). An ICE restart starts a new generation.
     pub fn set_remote_end_of_candidates(&mut self) {
         self.remote_end_of_candidates = true;
+        self.request_connectivity_check();
+    }
+
+    /// RFC 9429 Section 5.7: the local description that began this agent's gathering was
+    /// rolled back before any answer ("Any resources or candidates that were allocated by the
+    /// abandoned local description are discarded"). Its local candidates go, with the pairs
+    /// and what the checks taught; the credentials stay; local gathering starts again with
+    /// the candidates added next.
+    pub fn discard_gathering(&mut self) {
+        self.delete_all_candidates(false);
+        self.local_gathering_complete = false;
+        self.remote_end_of_candidates = false;
         self.request_connectivity_check();
     }
 
@@ -2497,7 +2554,29 @@ impl Agent {
         let index = self
             .listed_pair(local, remote)
             .ok_or(Error::NotFoundError)?;
-        self.remove_pair_at(now, index);
+        self.remove_pair_at(now, index, true);
+        Ok(())
+    }
+
+    /// webrtc-extensions 7, the accepted removal of a pair the agent's freeing proposed (a
+    /// cancelable `icecandidatepairremove` the application did not cancel): as
+    /// [`Self::remove_candidate_pair`], without a second `CandidatePairRemoved` (the proposal
+    /// was the event).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::remove_candidate_pair`].
+    pub fn remove_proposed_candidate_pair(
+        &mut self,
+        now: Instant,
+        local: &Candidate,
+        remote: &Candidate,
+    ) -> Result<()> {
+        self.check_pair_call_state()?;
+        let index = self
+            .listed_pair(local, remote)
+            .ok_or(Error::NotFoundError)?;
+        self.remove_pair_at(now, index, false);
         Ok(())
     }
 
@@ -2542,13 +2621,14 @@ impl Agent {
             {
                 continue;
             }
-            self.remove_pair_at(now, index);
+            self.remove_pair_at(now, index, true);
         }
         true
     }
 
-    /// Removes the pair `index` (`remove_candidate_pair`).
-    fn remove_pair_at(&mut self, now: Instant, index: usize) {
+    /// Removes the pair `index` (`remove_candidate_pair`), announced with
+    /// `CandidatePairRemoved` when `announce`.
+    fn remove_pair_at(&mut self, now: Instant, index: usize, announce: bool) {
         self.clock = self.clock.max(now);
         let pair = self.candidate_pairs[index];
         self.cancel_pair_checks(pair.local_index, pair.remote_index);
@@ -2560,7 +2640,9 @@ impl Agent {
             p.triggered = false;
             p.nomination_pending = false;
         }
-        self.announce_pair(index, false);
+        if announce {
+            self.announce_pair(index, false);
+        }
         self.candidate_pairs[index].removed = true;
         if self.nominated_pair == Some(index) {
             self.nominated_pair = None;
@@ -3259,6 +3341,15 @@ impl Agent {
             c.awaiting_restart = false;
         }
         self.reevaluate_kept_host_candidates();
+        // The names lost while the previous session could convey nothing: the new
+        // generation's candidates take the new ones (`replace_local_mdns_name`).
+        for (lost, name) in std::mem::take(&mut self.mdns_deferred_renames) {
+            for c in &mut self.local_candidates {
+                if c.address == lost {
+                    c.address = name.clone();
+                }
+            }
+        }
         self.previous_media_path = previous_media_path;
         self.previous_media_path_type = previous_media_path.and(previous_media_path_type);
         self.previous_generation = previous_media_path.and(previous_generation);
@@ -3709,7 +3800,7 @@ impl Agent {
         // 8.1.2) or an ICE restart, so the selection is cleared first and `remove_pair_at`
         // (whose fallback is for a pair the application removes) selects nothing.
         self.set_selected_pair(Some(now), None);
-        self.remove_pair_at(now, pair_index);
+        self.remove_pair_at(now, pair_index, true);
         self.candidate_pairs[pair_index].consent_lost = true;
         // The pairs the nomination took out of the checklist are Failed (RFC 8445 Section
         // 8.1.2, `conclude`): not left to check, and none of them could be nominated in this

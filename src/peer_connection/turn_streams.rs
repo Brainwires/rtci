@@ -264,6 +264,12 @@ pub(crate) struct TurnLink {
     /// agent no longer uses that path (RFC 8445 section 9: "during the restart, data can
     /// continue to be sent using existing data sessions"; section 5.1.1.4), then released.
     retiring: bool,
+    /// The ICE generation (local ufrag) whose start retired the link: a rollback of that
+    /// generation's local offer brings the link back (RFC 9429 section 5.7).
+    retired_for: Option<String>,
+    /// The ICE generation a link was made for when it replaced a link kept retiring (a new
+    /// DTLS association): a rollback of that generation's local offer drops it.
+    created_for: Option<String>,
 }
 
 impl TurnLink {
@@ -297,7 +303,14 @@ impl TurnLink {
             channel_held: vec![],
             alternate_domain: None,
             retiring: false,
+            retired_for: None,
+            created_for: None,
         }
+    }
+
+    /// A link not started yet, to `url` over `carrier` for `transport`.
+    fn pending(transport: TransportId, url: Url, carrier: Carrier, relay_tcp: bool) -> Self {
+        Self::new(transport, url, carrier, relay_tcp)
     }
 
     /// The relayed addresses of the allocation: `relay`, and the second of a dual one.
@@ -444,6 +457,12 @@ pub(crate) struct EngineTurn {
     /// retry "until it believes the problem has been fixed": no link allocates on them again,
     /// in any later ICE generation, from any new client ([`TurnRefusal`]).
     refused: Vec<TurnRefusal>,
+    /// The credentials servers accepted an allocation with (realm, nonce, password
+    /// algorithm, per server address and login): RFC 8489 section 9.2.3.2, "The client
+    /// SHOULD cache the username, password, realm, and nonce for subsequent communications
+    /// with the server". A later allocation to the same server with the same login starts
+    /// with them (`seed_turn_client`), one round trip less than the first request's 401.
+    accepted_credentials: Vec<turn::client::CachedCredential>,
 }
 
 /// A server the engine does not ask for an allocation again (RFC 8656 sections 7.3 and 7.4).
@@ -458,6 +477,9 @@ struct TurnRefusal {
     password: String,
     of_credentials: bool,
 }
+
+/// Most credentials `EngineTurn::accepted_credentials` keeps (one per server and login).
+const MAX_CACHED_CREDENTIALS: usize = 16;
 
 impl EngineTurn {
     /// The links of the `turn:...?transport=tcp` and `turns:` URLs among `urls`.
@@ -483,7 +505,34 @@ impl EngineTurn {
             mismatched: vec![],
             freed: vec![],
             refused: vec![],
+            accepted_credentials: vec![],
         }
+    }
+
+    /// Has `client` start its Allocate with the credential its server accepted an earlier
+    /// allocation of this connection with, when one with its login is cached (RFC 8489
+    /// section 9.2.3.2); the client checks the server and the login itself.
+    pub(crate) fn seed_turn_client(&self, client: &mut turn::client::Client) {
+        for cached in self.accepted_credentials.iter().rev() {
+            if client.use_cached_credential(cached) {
+                debug!(
+                    "TURN {}: the Allocate carries the cached realm and nonce",
+                    cached.server()
+                );
+                return;
+            }
+        }
+    }
+
+    /// Caches the credential a server accepted an allocation with, replacing the one of the
+    /// same server and login.
+    pub(crate) fn remember_turn_credential(&mut self, cached: turn::client::CachedCredential) {
+        self.accepted_credentials
+            .retain(|c| !c.is_for_same_server_and_login(&cached));
+        if self.accepted_credentials.len() >= MAX_CACHED_CREDENTIALS {
+            self.accepted_credentials.remove(0);
+        }
+        self.accepted_credentials.push(cached);
     }
 
     /// Whether the engine runs links over `carrier`: over UDP when it gathers relayed
@@ -525,6 +574,18 @@ impl EngineTurn {
                 .freed
                 .iter()
                 .any(|(b, s, at)| *b == base && *s == server && now < *at)
+    }
+
+    /// Whether a retiring link still holds its allocation on the 5-tuple (`base`, `server`):
+    /// kept for the data or for a rollback of the restart (`turn_free_udp_base`).
+    fn five_tuple_held(&self, base: SocketAddr, server: SocketAddr) -> bool {
+        self.links.iter().any(|l| {
+            l.retiring
+                && l.client.is_some()
+                && l.carrier == Carrier::Udp
+                && l.link_local == Some(base)
+                && l.server == Some(server)
+        })
     }
 
     /// Whether a link on datagrams uses, or is trying, the 5-tuple (`base`, `server`).
@@ -898,12 +959,16 @@ impl RTCPeerConnection {
             dropped.extend(self.streams.turn.make_links(transport, &ufrag));
         }
         // A dropped link whose relayed candidate carries the data stays until the restart has
-        // its own path (RFC 8445 section 9); the others close.
+        // its own path (RFC 8445 section 9); so does every dropped link while the local offer
+        // that restarted ICE is not answered: a rollback of the offer brings its session back,
+        // allocations included (RFC 9429 section 5.7, `revert_turn_generation`). The others
+        // close.
         let mut closed = vec![];
         for mut link in dropped {
-            if self.turn_relay_carries_data(&link) {
+            let uncommitted = self.restart_uncommitted(link.transport);
+            if self.turn_relay_carries_data(&link) || (uncommitted && link.client.is_some()) {
                 debug!(
-                    "{}: kept while its relayed candidate carries the data",
+                    "{}: kept while its relayed candidate carries the data or the restart is not answered",
                     link.url
                 );
                 // Its relayed candidate is the previous path's only: a restart that keeps the
@@ -914,6 +979,13 @@ impl RTCPeerConnection {
                     self.withdraw_relay_candidate(link.transport, relay, link.relay_tcp);
                 }
                 link.retiring = true;
+                link.retired_for = Some(
+                    self.ice_transport_of(link.transport)
+                        .agent
+                        .get_local_credentials()
+                        .ufrag
+                        .clone(),
+                );
                 self.streams.turn.links.push(link);
             } else {
                 closed.push(link);
@@ -1478,9 +1550,11 @@ impl RTCPeerConnection {
         let tcp = link.relay_tcp;
         let resends = self.setting_engine.stun_server_error_resends;
         let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
-        match turn::client::Client::new(config, provider).and_then(|mut client| {
+        let engine_turn = &self.streams.turn;
+        let made = turn::client::Client::new(config, provider).and_then(|mut client| {
             client.set_server_error_resends(resends);
             client.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut client);
             if tcp {
                 // RFC 6062 section 4.1: REQUESTED-TRANSPORT TCP.
                 client.allocate_with(now, tcp_relay::tcp_allocation())?;
@@ -1488,7 +1562,9 @@ impl RTCPeerConnection {
                 client.allocate_with(now, options)?;
             }
             Ok(client)
-        }) {
+        });
+        let link = &mut self.streams.turn.links[index];
+        match made {
             Ok(client) => link.client = Some(client),
             Err(err) => {
                 debug!("TURN client for {}: {err}", link.url);
@@ -1862,6 +1938,20 @@ impl RTCPeerConnection {
             if !completed || link.relay.is_none() || self.relay_in_use(index) {
                 continue;
             }
+            // webrtc-extensions 7: freeing the relayed candidate removes its pairs first, as a
+            // cancelable proposal under `with_candidate_pair_proposals` (`pair_removal`); a
+            // cancelled one keeps the link.
+            let (transport, relay, relay_tcp) = (link.transport, link.relay, link.relay_tcp);
+            let carries = |local: &ice::candidate::Candidate, _: &ice::candidate::Candidate| {
+                relay.is_some_and(|relay| {
+                    let addr = local.addr();
+                    addr == relay || (relay_tcp && addr.ip() == relay.ip() && addr.port() == 9)
+                })
+            };
+            if !self.remove_freed_pairs(transport, carries) {
+                continue;
+            }
+            let link = &self.streams.turn.links[index];
             debug!(
                 "{}: ICE completed without its relayed candidate: closed",
                 link.url
@@ -1917,6 +2007,7 @@ impl RTCPeerConnection {
         let mut refused = vec![];
         let mut lost: Vec<usize> = vec![];
         let mut rejected = vec![];
+        let mut accepted = vec![];
         for index in 0..self.streams.turn.links.len() {
             let link = &mut self.streams.turn.links[index];
             let id = match link.state {
@@ -1935,6 +2026,11 @@ impl RTCPeerConnection {
                     turn::client::Event::AllocateResponse(_, relayed) => {
                         link.relay = Some(relayed);
                         announce.push(index);
+                        // RFC 8489 section 9.2.3.2: what the server accepted is cached for
+                        // the connection's later allocations to it.
+                        if let Some(cached) = client.cached_credential() {
+                            accepted.push(cached);
+                        }
                     }
                     turn::client::Event::AllocateError(_, err) => {
                         debug!("TURN allocation on {} refused: {err:?}", link.url);
@@ -2079,6 +2175,9 @@ impl RTCPeerConnection {
                     }
                 }
             }
+        }
+        for cached in accepted {
+            self.streams.turn.remember_turn_credential(cached);
         }
         let announced = !announce.is_empty();
         for index in announce {
@@ -2287,6 +2386,42 @@ impl RTCPeerConnection {
     /// candidate of a new allocation.
     pub(crate) fn reallocate_turn_links_of_active_transport(&mut self, now: Instant) {
         let transport = self.pipeline_context.transports.active_id();
+        // A local offer not answered yet may be rolled back, and "Any resources or candidates
+        // that were allocated by the abandoned local description are discarded" (RFC 9429
+        // section 5.7) while the session before it goes on: its allocations are kept,
+        // retiring, and new links allocate for the new generation (make before break, from
+        // the new bases the new association needs). The answer commits the restart and the
+        // retiring links are released once the data has left them
+        // (`release_retired_turn_links`); a rollback drops the new links and brings the old
+        // ones back (`revert_turn_generation`).
+        if self.restart_uncommitted(transport) {
+            let ufrag = self
+                .ice_transport_of(transport)
+                .agent
+                .get_local_credentials()
+                .ufrag
+                .clone();
+            let mut fresh = vec![];
+            for l in self
+                .streams
+                .turn
+                .links
+                .iter_mut()
+                .filter(|l| l.transport == transport && l.relay.is_some() && !l.retiring)
+            {
+                debug!(
+                    "{}: a new DTLS association: kept retiring, allocating anew",
+                    l.url
+                );
+                l.retiring = true;
+                l.retired_for = Some(ufrag.clone());
+                let mut link = TurnLink::pending(transport, l.url.clone(), l.carrier, l.relay_tcp);
+                link.created_for = Some(ufrag.clone());
+                fresh.push(link);
+            }
+            self.streams.turn.links.extend(fresh);
+            return;
+        }
         let mut ended = vec![];
         let out = &mut self.pipeline_context.write_outs;
         let releases = &mut self.streams.turn.releases;
@@ -2349,6 +2484,26 @@ impl RTCPeerConnection {
         for id in ended {
             self.streams.table.close(id);
         }
+    }
+
+    /// Releases every link of `on` (a Refresh of LIFETIME 0 over UDP, RFC 8656 section 7;
+    /// the connection's end otherwise) and forgets the servers its generation took: the
+    /// gathering of a rolled-back first local offer is discarded (RFC 9429 section 5.7), and
+    /// the next local description makes its links anew.
+    pub(crate) fn release_turn_links_of(&mut self, on: TransportId) {
+        let mut gone = vec![];
+        let mut i = 0;
+        while i < self.streams.turn.links.len() {
+            if self.streams.turn.links[i].transport == on {
+                gone.push(self.streams.turn.links.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        self.close_turn_links(gone);
+        self.streams.turn.made_for.remove(&on);
+        self.streams.turn.udp_bases.retain(|(t, _)| *t != on);
+        self.streams.turn.servers.forget(on);
     }
 
     /// Drops the links of transports a description removed, and their connections.
@@ -2542,6 +2697,92 @@ impl RTCPeerConnection {
     /// Whether the relayed candidate of `link` is the local end of the path the agent of its
     /// transport sends data on, or still takes data on (the path an ICE restart replaced, for
     /// `RETIRED_MEDIA_PATH_GRACE` after the restart selected its pair).
+    /// Whether `transport` has an ICE restart a local offer applied and no answer has
+    /// committed yet: a rollback of the offer would take it back (RFC 9429 section 5.7).
+    fn restart_uncommitted(&self, transport: TransportId) -> bool {
+        self.ice_transport_of(transport)
+            .gathering_before_local_restart
+            .is_some()
+    }
+
+    /// RFC 9429 section 5.7: "Any resources or candidates that were allocated by the abandoned
+    /// local description are discarded". The local offer that began generation `abandoned` of
+    /// `transport` was rolled back and `restored` is its generation again. Its servers are the
+    /// ones `restored` took; the links that generation retired gather again for it as before;
+    /// the allocations made for the abandoned generation are released (a Refresh of LIFETIME
+    /// 0 over UDP, RFC 8656 section 7; the connection's end over TCP / TLS; close_notify over
+    /// DTLS): the links made for it, the links of a server the restored list does not take,
+    /// and a link that allocated again for it (one released once ICE had completed). Their
+    /// relayed candidates are not announced for the restored generation.
+    pub(crate) fn revert_turn_generation(
+        &mut self,
+        transport: TransportId,
+        abandoned: &str,
+        restored: &str,
+    ) {
+        self.streams
+            .turn
+            .servers
+            .revert(transport, abandoned, restored);
+        let servers: Vec<Url> = self
+            .streams
+            .turn
+            .servers
+            .taken_by(transport)
+            .map(<[Url]>::to_vec)
+            .unwrap_or_default();
+        let mut dropped = vec![];
+        let mut again = vec![];
+        let mut i = 0;
+        while i < self.streams.turn.links.len() {
+            let l = &mut self.streams.turn.links[i];
+            if l.transport != transport {
+                i += 1;
+                continue;
+            }
+            if l.retiring {
+                if l.retired_for.as_deref() == Some(abandoned) {
+                    l.retiring = false;
+                    l.retired_for = None;
+                }
+                i += 1;
+                continue;
+            }
+            let made_for_abandoned = l.created_for.as_deref() == Some(abandoned);
+            let listed = servers.iter().any(|u| same_url(u, &l.url));
+            if made_for_abandoned || !listed {
+                dropped.push(self.streams.turn.links.remove(i));
+                continue;
+            }
+            if l.generation.as_deref() == Some(abandoned) {
+                again.push(i);
+            } else if l.announced_ufrag.as_deref() == Some(abandoned) {
+                // Announced again for the abandoned generation: the restored session holds
+                // the candidate already (`Agent::revert_restart`).
+                l.announced_ufrag = Some(restored.to_owned());
+            }
+            i += 1;
+        }
+        if !dropped.is_empty() {
+            debug!(
+                "{} TURN link(s) of a rolled-back ICE generation released",
+                dropped.len()
+            );
+        }
+        self.close_turn_links(dropped);
+        for i in again {
+            debug!(
+                "{}: allocated for a rolled-back ICE generation: released",
+                self.streams.turn.links[i].url
+            );
+            self.release_turn_link_in_place(i);
+            let l = &mut self.streams.turn.links[i];
+            // Released as it was for the restored generation; a later one allocates again.
+            l.announced_ufrag = Some(restored.to_owned());
+            l.generation = Some(restored.to_owned());
+        }
+    }
+
     fn turn_relay_carries_data(&self, link: &TurnLink) -> bool {
         let Some(relay) = link.relay else {
             return false;
@@ -2590,6 +2831,7 @@ impl RTCPeerConnection {
                 && link.client.is_some()
                 && link.state != LinkState::Failed
                 && !self.turn_relay_carries_data(link)
+                && !self.restart_uncommitted(link.transport)
             {
                 debug!(
                     "{}: the data left its relayed candidate: released",
@@ -2644,11 +2886,17 @@ impl RTCPeerConnection {
     /// 5-tuple's (RFC 8656 section 2.2: a second allocation "must" use "a different 5-tuple";
     /// an Allocate on one in use is answered 437, section 7.2). When every base is taken by a
     /// retiring link (one socket, the same server), that link is released first and its base
-    /// is used: break before make.
+    /// is used: break before make. With several sockets (an allocation per base, RFC 8828
+    /// section 5.2) the base of a retiring link whose relayed candidate does not carry the data
+    /// is preferred. While the local offer that restarted ICE is not answered, nothing is
+    /// released (a rollback brings those allocations back, RFC 9429 section 5.7): with
+    /// `wait`, a UDP Allocate from that base waits for the link to be let go
+    /// ([`EngineTurn::five_tuple_held`], `release_retired_turn_links` at the answer).
     fn turn_free_udp_base(
         &mut self,
         transport: TransportId,
         server: SocketAddr,
+        wait: bool,
     ) -> Option<SocketAddr> {
         let taken = |links: &[TurnLink], base: SocketAddr| {
             links.iter().any(|l| {
@@ -2669,7 +2917,38 @@ impl RTCPeerConnection {
         }) {
             return Some(base);
         }
-        let base = self.turn_udp_base(transport, server)?;
+        let holder = |l: &TurnLink, base: SocketAddr| {
+            l.retiring
+                && l.client.is_some()
+                && l.link_local == Some(base)
+                && l.server == Some(server)
+        };
+        let idle_retiring = self.streams.turn.udp_base(transport, server, |base| {
+            self.turn_base_usable(transport, base)
+                && self
+                    .streams
+                    .turn
+                    .links
+                    .iter()
+                    .any(|l| holder(l, base) && !self.turn_relay_carries_data(l))
+        });
+        let base = match idle_retiring {
+            Some(base) => base,
+            None => self.turn_udp_base(transport, server)?,
+        };
+        if wait && self.restart_uncommitted(transport) {
+            debug!(
+                "TURN to {server}: the 5-tuple from {base} is held for a possible rollback; the Allocate waits"
+            );
+            return Some(base);
+        }
+        self.release_retiring_holder(base, server);
+        Some(base)
+    }
+
+    /// Releases the retiring link holding the 5-tuple (`base`, `server`): a new allocation
+    /// needs it (break before make, `OnTurnAllocationReplacedInPlace`).
+    fn release_retiring_holder(&mut self, base: SocketAddr, server: SocketAddr) {
         for i in 0..self.streams.turn.links.len() {
             let l = &self.streams.turn.links[i];
             if l.retiring
@@ -2691,7 +2970,6 @@ impl RTCPeerConnection {
                 );
             }
         }
-        Some(base)
     }
 }
 
@@ -2825,7 +3103,7 @@ impl RTCPeerConnection {
                 self.turn_base_usable(transport, b) && !turn.five_tuple_used(b, addr)
             })
         } else {
-            self.turn_free_udp_base(transport, addr)
+            self.turn_free_udp_base(transport, addr, false)
         };
         let Some(base) = base else {
             debug!("TURN over DTLS to {addr}: no UDP base of that family");
@@ -2979,12 +3257,16 @@ impl RTCPeerConnection {
         };
         let resends = self.setting_engine.stun_server_error_resends;
         let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
-        match turn::client::Client::new(config, provider).and_then(|mut client| {
+        let engine_turn = &self.streams.turn;
+        let made = turn::client::Client::new(config, provider).and_then(|mut client| {
             client.set_server_error_resends(resends);
             client.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut client);
             client.allocate_with(now, options)?;
             Ok(client)
-        }) {
+        });
+        let link = &mut self.streams.turn.links[index];
+        match made {
             Ok(client) => link.client = Some(client),
             Err(err) => {
                 debug!("TURN client for {}: {err}", link.url);
@@ -3232,7 +3514,7 @@ impl RTCPeerConnection {
                     && !turn.five_tuple_used(b, addr)
             })
         } else {
-            self.turn_free_udp_base(transport, addr)
+            self.turn_free_udp_base(transport, addr, true)
         };
         let Some(base) = base else {
             debug!("TURN over UDP to {addr}: no UDP base of that family");
@@ -3262,13 +3544,16 @@ impl RTCPeerConnection {
         };
         // The 5-tuple's previous allocation is still being deleted: the Allocate waits for
         // the release to end (`start_waiting_udp_attempts`).
-        let sent = !self.streams.turn.five_tuple_in_release(base, addr, now);
+        let sent = !self.streams.turn.five_tuple_in_release(base, addr, now)
+            && !self.streams.turn.five_tuple_held(base, addr);
         let options = self.streams.turn.allocate_options(transport);
         let resends = self.setting_engine.stun_server_error_resends;
         let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
+        let engine_turn = &self.streams.turn;
         let mut client = match turn::client::Client::new(config, provider).and_then(|mut c| {
             c.set_server_error_resends(resends);
             c.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut c);
             if sent {
                 c.allocate_with(now, options)?;
             }
@@ -3315,11 +3600,23 @@ impl RTCPeerConnection {
             let mut i = 0;
             while i < self.streams.turn.links[index].udp_attempts.len() {
                 let a = &self.streams.turn.links[index].udp_attempts[i];
+                let (base, remote, sent) = (a.base, a.remote, a.sent);
+                // Held for a rollback while the restart was not answered: once it is, the
+                // holder is let go as `turn_free_udp_base` would have done.
+                let transport = self.streams.turn.links[index].transport;
+                if !sent
+                    && self.streams.turn.five_tuple_held(base, remote)
+                    && !self.restart_uncommitted(transport)
+                {
+                    self.release_retiring_holder(base, remote);
+                }
+                let a = &self.streams.turn.links[index].udp_attempts[i];
                 if a.sent
                     || self
                         .streams
                         .turn
                         .five_tuple_in_release(a.base, a.remote, now)
+                    || self.streams.turn.five_tuple_held(a.base, a.remote)
                 {
                     i += 1;
                     continue;

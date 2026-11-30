@@ -20,7 +20,9 @@ use crate::peer_connection::handler::transport_set::TransportId;
 use crate::peer_connection::transport::ice::candidate::RTCIceServerTransportProtocol;
 use bytes::BytesMut;
 use ice::TransportError;
-use ice::candidate::{CandidateConfig, CandidateType, candidate_host::CandidateHostConfig};
+use ice::candidate::{
+    Candidate, CandidateConfig, CandidateType, candidate_host::CandidateHostConfig,
+};
 use ice::network_type::NetworkType;
 use ice::tcp_type::TcpType;
 use log::{debug, trace};
@@ -855,10 +857,15 @@ impl RTCPeerConnection {
         }
         let unranked = unranked_candidate(value);
         let value = unranked.as_str();
-        // One path for every transport (mt-4): the candidate is the active transport's.
-        self.with_transport(transport, |pc| {
+        // One path for every transport (mt-4): the candidate is the active transport's. It is
+        // the engine's own: held until a description represents its generation
+        // (`early_candidates`).
+        self.early_candidates.engine_candidate = true;
+        let added = self.with_transport(transport, |pc| {
             pc.add_ice_local_candidate(value, url, relay_protocol)
-        })
+        });
+        self.early_candidates.engine_candidate = false;
+        added
     }
 
     fn add_engine_tcp_candidate(
@@ -1059,7 +1066,17 @@ impl RTCPeerConnection {
     /// records.
     pub(crate) fn nat64_note_host(&mut self, ip: IpAddr) {
         self.streams.nat64.host_ips.insert(ip);
-        if self.streams.nat64.state != Nat64State::Idle || !self.streams.nat64.ipv6_only() {
+        self.nat64_ask_if_due();
+    }
+
+    /// Asks for the NAT64 prefix when the host is IPv6-only and a configured server is an
+    /// IPv4 literal, once the engine may gather (RFC 9429 sections 3.5.4 and 4.1.1: from the
+    /// first local description on, `engine_gathering_allowed`).
+    pub(crate) fn nat64_ask_if_due(&mut self) {
+        if self.streams.nat64.state != Nat64State::Idle
+            || !self.streams.nat64.ipv6_only()
+            || !self.engine_gathering_allowed()
+        {
             return;
         }
         let ipv4_server = self.configuration.ice_servers.iter().any(|server| {
@@ -1164,6 +1181,34 @@ impl RTCPeerConnection {
             }
             // `finish_local_gathering` does nothing for a transport that has finished.
             self.with_transport(t, |pc| pc.finish_local_gathering());
+        }
+    }
+
+    /// Stops the listeners of `on`'s ICE-TCP gathering and closes its connections: the
+    /// gathering of a rolled-back first local offer is discarded (RFC 9429 section 5.7).
+    pub(crate) fn release_transport_streams(&mut self, on: TransportId) {
+        let listeners: Vec<ListenerId> = self
+            .streams
+            .gathers
+            .iter()
+            .filter(|g| g.transport == on)
+            .flat_map(|g| g.listeners.iter().map(|l| l.id))
+            .collect();
+        for listener in listeners {
+            self.streams.table.stop_listening(listener);
+        }
+        self.streams.gathers.retain(|g| g.transport != on);
+        self.streams.end_of_gathering_deferred.remove(&on);
+        let closed: Vec<StreamId> = self
+            .streams
+            .connection_transport
+            .iter()
+            .filter(|(_, t)| **t == on)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in closed {
+            self.streams.connection_transport.remove(&id);
+            self.streams.table.close(id);
         }
     }
 
@@ -1379,20 +1424,40 @@ impl RTCPeerConnection {
             return;
         }
         let all = completed.len() == ids.len();
-        let unused: Vec<StreamId> = self
+        let unused: Vec<(StreamId, Vec<TransportId>, SocketAddr, SocketAddr)> = self
             .streams
             .table
             .connections()
             .filter(|c| c.tag == ICE_TCP && c.state != StreamState::Closing)
-            .filter(|c| match self.streams.connection_transport.get(&c.id) {
-                Some(t) => completed
-                    .iter()
-                    .any(|(done, keep)| done == t && !keep.contains(&c.id)),
-                None => all && !completed.iter().any(|(_, keep)| keep.contains(&c.id)),
+            .filter_map(|c| {
+                let on: Vec<TransportId> = match self.streams.connection_transport.get(&c.id) {
+                    Some(t) => completed
+                        .iter()
+                        .filter(|(done, keep)| done == t && !keep.contains(&c.id))
+                        .map(|(done, _)| *done)
+                        .collect(),
+                    None if all && !completed.iter().any(|(_, keep)| keep.contains(&c.id)) => {
+                        completed.iter().map(|(done, _)| *done).collect()
+                    }
+                    None => vec![],
+                };
+                (!on.is_empty()).then_some((c.id, on, c.local, c.remote))
             })
-            .map(|c| c.id)
             .collect();
-        for id in unused {
+        for (id, on, local_addr, remote_addr) in unused {
+            // webrtc-extensions 7: the pairs the connection carries leave the list first, as
+            // a cancelable proposal under `with_candidate_pair_proposals` (`pair_removal`); a
+            // cancelled one keeps the connection.
+            let carries = |local: &Candidate, remote: &Candidate| {
+                tcp_pair_on(local, remote, local_addr, remote_addr)
+            };
+            let mut free = true;
+            for t in on {
+                free &= self.remove_freed_pairs(t, carries);
+            }
+            if !free {
+                continue;
+            }
             debug!("{id} carries no selected pair: closed");
             self.streams.table.close(id);
         }
@@ -1788,4 +1853,23 @@ mod tests {
             .unwrap();
         assert_eq!(pc.streams.connection_transport.get(&third), Some(&default));
     }
+}
+
+/// Whether the ICE-TCP pair of `local` and `remote` runs on the connection from `local_addr`
+/// to `remote_addr`: TCP candidates on those addresses, an active candidate's port (9, RFC 6544
+/// section 4.5) matching any port.
+fn tcp_pair_on(
+    local: &Candidate,
+    remote: &Candidate,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+) -> bool {
+    let port_matches = |candidate: &Candidate, addr: SocketAddr| {
+        candidate.port() == addr.port() || candidate.tcp_type() == TcpType::Active
+    };
+    local.network_type().to_protocol() == TransportProtocol::TCP
+        && (local.base_addr().ip() == local_addr.ip() || local.addr().ip() == local_addr.ip())
+        && (port_matches(local, local_addr) || local.base_addr().port() == local_addr.port())
+        && remote.addr().ip() == remote_addr.ip()
+        && port_matches(remote, remote_addr)
 }

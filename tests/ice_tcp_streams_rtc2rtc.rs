@@ -179,6 +179,60 @@ fn with_udp_blocked_the_engine_gathers_tcp_candidates_and_connects_over_them() -
     Ok(())
 }
 
+/// RFC 8489 section 6.2.2, for the STUN server role an ICE-TCP agent has (RFC 6544 7.2: its
+/// "STUN server procedures are identical to those for UDP candidates"): "A server MUST NOT
+/// ever open a connection back towards the client in order to send a response." Without
+/// simultaneous-open candidates, every connection either peer opens is an active candidate's,
+/// from an ephemeral port (port 0 asked for, no address reuse): no check is answered on a
+/// connection opened from a passive candidate's port, only on the connection it accepted.
+#[test]
+fn a_passive_candidate_answers_checks_only_on_connections_it_accepted() -> Result<()> {
+    let mut net = Net::new();
+    let mut peers = peers(&net, || {
+        SettingEngineBuilder::new()
+            .with_tcp_simultaneous_open(false)
+            .build()
+    });
+    let channel = negotiate(&mut peers, &net)?;
+    let expected = messages();
+    exchange(
+        &mut peers,
+        &mut net,
+        channel,
+        &expected,
+        Duration::from_secs(30),
+        |_, _| {},
+    )?;
+    assert_eq!(peers[1].received, expected);
+    let now = net.now;
+    for (i, p) in peers.iter_mut().enumerate() {
+        assert_eq!(
+            nominated_protocol(&mut p.pc, now).as_deref(),
+            Some("tcp"),
+            "peer {i}"
+        );
+        let connects: Vec<_> = p
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                StreamCommand::Connect {
+                    local,
+                    reuse_address,
+                    ..
+                } => Some((*local, *reuse_address)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            connects
+                .iter()
+                .all(|(local, reuse)| local.port() == 0 && !reuse),
+            "peer {i} opened a connection from a candidate's port: {connects:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn reads_cut_into_single_bytes_and_slow_writes_change_nothing() -> Result<()> {
     let mut net = Net::new();
@@ -381,6 +435,96 @@ fn the_course_of_a_run_does_not_depend_on_the_real_time_building_the_peers_took(
         SettingEngine::default()
     });
     udp_wins_and_the_unused_tcp_connections_close(net, peers)
+}
+
+/// webrtc-extensions 7 `icecandidatepairremove` for freeing: "Let cancelable be true if the
+/// candidate pair is being removed in order to free an unused candidate"; "If accepted is
+/// false, instruct the ICE agent to not remove the candidate pair ..., and instead continue to
+/// send and respond to ICE connectivity checks on the candidate pair as before." With
+/// `with_candidate_pair_proposals(true)` and the UDP pair selected, the engine's closing of the
+/// unused ICE-TCP connections proposes the removal of their pairs first
+/// (`OnIceCandidatePairRemoveProposal`), one at a time. Accepted: the pairs leave the list
+/// with no further `OnIceCandidatePairRemove`, and the connections close. Cancelled: the pair
+/// stays listed, its connection stays open, and it is not proposed again.
+#[test]
+fn freeing_an_unused_tcp_connection_proposes_its_pairs_removal_first() -> Result<()> {
+    for accept in [true, false] {
+        let mut net = Net::new();
+        net.udp = true;
+        let mut peers = peers(&net, || {
+            SettingEngineBuilder::new()
+                .with_candidate_pair_proposals(true)
+                .build()
+        });
+        let _channel = negotiate(&mut peers, &net)?;
+        let mut seen = vec![0usize; peers.len()];
+        let mut proposed: Vec<Vec<rtci::peer_connection::transport::RTCIceCandidatePair>> =
+            vec![vec![]; peers.len()];
+        let until = net.elapsed() + Duration::from_secs(40);
+        while net.elapsed() < until {
+            net.step(&mut peers);
+            net.advance(&mut peers);
+            let now = net.now;
+            for (i, p) in peers.iter_mut().enumerate() {
+                let fresh: Vec<RTCPeerConnectionEvent> = p.events[seen[i]..].to_vec();
+                seen[i] = p.events.len();
+                for event in fresh {
+                    match event {
+                        RTCPeerConnectionEvent::OnIceCandidatePairNominate(_) => {
+                            p.pc.resolve_candidate_pair_nomination(now, true);
+                        }
+                        RTCPeerConnectionEvent::OnIceCandidatePairRemoveProposal(pair) => {
+                            proposed[i].push(pair);
+                            p.pc.resolve_candidate_pair_removal(now, accept);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let now = net.now;
+        for p in peers.iter_mut() {
+            assert_eq!(nominated_protocol(&mut p.pc, now).as_deref(), Some("udp"));
+        }
+        assert!(!net.conns.is_empty(), "a TCP pair was checked");
+        assert!(
+            proposed.iter().any(|p| !p.is_empty()),
+            "accept {accept}: a removal was proposed"
+        );
+        for (i, p) in peers.iter_mut().enumerate() {
+            let listed =
+                p.pc.sctp()
+                    .map(|sctp| sctp.transport().ice_transport().get_candidate_pairs())
+                    .unwrap_or_default();
+            for pair in &proposed[i] {
+                let removed_again = p.events.iter().any(|e| {
+                    matches!(e, RTCPeerConnectionEvent::OnIceCandidatePairRemove(removed) if removed == pair)
+                });
+                assert!(!removed_again, "peer {i}: one event per removal: {pair:?}");
+                assert_eq!(
+                    listed.contains(pair),
+                    !accept,
+                    "peer {i}, accept {accept}: {pair:?} listed: {listed:?}"
+                );
+            }
+            let mut unique = proposed[i].clone();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                proposed[i].len(),
+                "peer {i}: proposed once each"
+            );
+        }
+        if accept {
+            assert_eq!(net.open_connections(), 0, "{:?}", net.conns);
+        } else {
+            assert!(
+                net.open_connections() > 0,
+                "a cancelled removal keeps the connection"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -721,6 +865,11 @@ fn no_stream_command_when_tcp_gathering_is_off_or_the_policy_is_relay() -> Resul
 #[test]
 fn end_of_gathering_waits_for_the_listeners_of_a_driver_that_serves_them() -> Result<()> {
     let mut p = Peer::new(pc(SettingEngine::default(), Instant::now()), 0);
+    // The engine's TCP candidates are surfaced once a local description represents their ICE
+    // generation (W3C webrtc-pc 5.6, `[[EarlyCandidates]]`): the description first.
+    p.pc.create_data_channel("tcp", None)?;
+    let offer = p.pc.create_offer(None)?;
+    p.pc.set_local_description(Instant::now(), offer)?;
     let c = udp_host(&p);
     p.pc.add_local_candidate(c)?;
     let mut listens = vec![];
@@ -868,6 +1017,11 @@ fn nat_1to1_addresses_apply_to_the_engines_tcp_candidates() -> Result<()> {
             .with_nat_1to1_ips(vec!["203.0.113.7".to_owned()], kind)
             .build();
         let mut p = Peer::new(pc(settings, Instant::now()), 0);
+        // The engine's TCP candidates are surfaced once a local description represents their ICE
+        // generation (W3C webrtc-pc 5.6, `[[EarlyCandidates]]`): the description first.
+        p.pc.create_data_channel("tcp", None)?;
+        let offer = p.pc.create_offer(None)?;
+        p.pc.set_local_description(Instant::now(), offer)?;
         let c = udp_host(&p);
         p.pc.add_local_candidate(c)?;
         let now = Instant::now();

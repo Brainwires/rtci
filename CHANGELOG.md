@@ -190,6 +190,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first among equals; DF while nothing is marked), as libwebrtc does where it marks
   (`StunDscpValue()`). `with_dscp_marking(RTCDscpMarking::Off)` still sends everything DF.
 
+- **No STUN or TURN request before the first `set_local_description`, and a candidate the
+  engine gathers waits for a local description of its ICE generation** (`conf/pool-2-for-train38`;
+  RFC 9429 sections 4.1.1 and 3.5.4, W3C webrtc-pc 5.6 and 4.4.1.4; audit rows RFC9429-4.1.1-2,
+  WEBRTC-4.4.1.5-11 (both `tested` on a claim that was false: "the engine never pre-gathers"),
+  WEBRTC-5.6-8, -5.6-10, -4.4.1.4-23, -4.4.1.1-18 (were `n/a`, "application gathers", false for
+  the engine's own candidates)). A host candidate added before the first local description
+  started the engine's STUN requests at once, whatever `iceCandidatePoolSize`, and the
+  server-reflexive candidates found were surfaced then: pre-gathering without the application's
+  request (RFC 9429 4.1.1: "this MUST only occur upon application request"). Now the probes
+  start with the description (TURN already waited for it);
+  `SettingEngineBuilder::with_gathering_before_local_description(true)` lets the STUN requests
+  go earlier. A server-reflexive, relayed or ICE-TCP candidate of the engine's for a generation
+  no local description represents (before the first one, or for an ICE restart whose offer or
+  answer is not set yet) is held and surfaced when such a description is set; one of an
+  abandoned generation is dropped. The application's own candidates are surfaced as it adds
+  them, as before. An application that adds its host candidates before `set_local_description`
+  gets its server-reflexive candidates one STUN round trip after the description instead of
+  before it.
+- **A later TURN allocation to a server the connection has authenticated with starts with the
+  cached realm and nonce** (`conf/pool-2-for-train38`; RFC 8489 section 9.2.3.2 SHOULD; audit
+  row RFC8489-9.2.3.2-1, whose `tested` verdict covered only the requests within one
+  allocation: section 9.2.3 identifies the server by hostname or IP address, so a new
+  allocation to it is a subsequent request). Every allocation started with an unauthenticated
+  Allocate that drew a 401. The credential a server accepts an allocation with is now cached per
+  server address and login, and a later allocation of the connection sends it in its first
+  Allocate: one round trip instead of two with a server whose nonce outlives the allocation;
+  a server that issues a new nonce per allocation (RFC 8656 section 5, SHOULD) answers 438,
+  which is retried with the new nonce. A 401 to the cached credential authenticates anew; the
+  cache is never used across server addresses or credentials. `rtci-turn`:
+  `Client::cached_credential`, `Client::use_cached_credential`, `CachedCredential`.
+- `RTCRtpSender::write_rtp` drops an audio packet while the sender's track is ended, disabled or
+  muted (W3C webrtc-pc 5.2, `RTCRtpSender.track`: the sender "MUST NOT send (audio)"). It
+  returns `Ok` and nothing goes out, as for an inactive encoding; video packets still go out
+  (the black frames the clause asks for are the encoder's). truth-5.
+- **A rolled-back local offer releases what it allocated; a rolled-back first offer
+  discards its gathering** (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7: "Any
+  resources or candidates that were allocated by the abandoned local description are
+  discarded"; audit row RFC9429-5.7-7). TURN allocations made for a rolled-back ICE restart
+  offer (a rotation's new allocation, a link that allocated for the abandoned generation)
+  are released with a Refresh of LIFETIME 0 instead of being kept for a later restart, and
+  the restored generation takes back the server list it had. While a local restart offer is
+  unanswered, the allocations it would replace are kept (retiring) and released only once the
+  answer commits the restart; a restart for a new DTLS association no longer deletes the old
+  allocations when its offer is applied (make before break from the new sockets). A rolled-
+  back FIRST local offer discards everything gathered for it (host candidates, STUN probes,
+  TURN allocations, ICE-TCP listeners); the next local description gathers anew and fires
+  `OnLocalCandidatesNeeded` with the new reason `RTCLocalCandidatesNeededReason::RolledBack`
+  (no address refused: the same sockets may be given again; `rtci-stream-driver`'s
+  `PeerDriver` does so). The connection's `iceGatheringState` is not changed by the rollback
+  (W3C: only the ICE agent's gathering sets it). `turn_credential_rotation_rtc2rtc.rs`'s
+  rolled-back rotation test expected the abandoned offer's allocation to be kept; it now
+  expects it released.
+
+- **Freed candidates' pairs are removed and announced** (`conf/truth-3-rtp-sdp-jsep`). The pairs of
+  an ICE-TCP connection or a TURN link the engine closes after ICE completes used to stay on the
+  list; they now leave it, each with `OnIceCandidatePairRemove` (webrtc-extensions 7).
+
+- **`jitterBufferTarget`: synchronized receivers take the larger target, and a change is
+  reached gradually** (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc 5.3: the receivers of one remote
+  stream are held for the largest target among them, and the adaptive jitter buffer moves to a
+  new application target by at most 80 ms per second of stream (libwebrtc's audio/video
+  synchronization step, `video/stream_synchronization.cc`) instead of at once. Row
+  WEBRTC-5.3-10.
+
+- **Simulcast encodings too short of rate to be usable are given none** (`conf/truth-3-rtp-sdp-jsep`).
+  The target was divided among a sender's encodings by priority alone, however small the
+  shares. Now, when a share would fall under 30 kbps (libwebrtc's minimum for a simulcast
+  layer), the last encodings in the `a=simulcast` order get 0 and the first ones share the rate;
+  the first is always sent (RFC 8853 section 7.1, W3C webrtc-pc 5.4.1). Rows RFC8853-7.1-1,
+  WEBRTC-5.4.1-6.
+
+- **RTCP: a stream's MID / RtpStreamId / RepairedRtpStreamId SDES items go in the first three
+  regular reports after they are given, then in every third** (`conf/truth-3-rtp-sdp-jsep`).
+  They went in every compound packet. RFC 3551 section 2: "other items SHOULD only be sent every
+  third reporting interval"; RFC 9143 section 15 asks the MID item in "the first few RTCP
+  packets after joining the session" and "regularly thereafter". The CNAME still goes in every
+  packet; RFC 4585 minimal packets, NACK follow-ups and BYE carry only the CNAME. Row
+  RFC3551-2-7.
+
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
@@ -523,6 +602,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `NackResponderBuilder::with_probe_padding` and `DefaultInterceptorOptions::probe_padding`:
+  whether a bandwidth-probe cluster that media and FEC leave unfilled is filled with padding-only
+  RTX packets. On by default, as libwebrtc; off is RFC 7714 section 7.2's form (RTP padding only to
+  disguise a length) and is the `StrictRfc` profile's value. Audit row `RFC7714-7.2-1` is
+  `setting` (it was `n/a` for a false reason, then `violated`).
+- **Cancelable removal of the pairs of freed candidates (webrtc-extensions 7)**
+  (`conf/truth-3-rtp-sdp-jsep`). Once ICE completes, the engine frees unused ICE-TCP connections
+  and the TURN links of unused relayed candidates; their pairs now leave the agent's list first.
+  With `with_candidate_pair_proposals(true)` each is proposed with the cancelable
+  `RTCPeerConnectionEvent::OnIceCandidatePairRemoveProposal` (and the transport event
+  `CandidatePairRemoveProposal`), answered by `RTCPeerConnection::resolve_candidate_pair_removal`;
+  a cancelled one keeps the pair and what carries it until the next ICE restart.
+  `Agent::remove_proposed_candidate_pair` removes a pair without a second event. Rows
+  WEBRTC-EXT-7-4, -7-5.
+
+- **`RTCPeerConnection::network_changed`** (`conf/truth-3-rtp-sdp-jsep`): the application tells
+  the connection that the host's network may have changed (wake from sleep, link change, new
+  address); every transport's mDNS responder probes for and announces its names again and
+  empties its cache (RFC 6762 sections 8, 10.2, 10.3). `Agent::multicast_dns_network_changed`
+  is the agent's form. Rows RFC6762-8-1, -10.2-1, -10.3.
+
+- **`SettingEngineBuilder::with_document_origin` and `RTCCertificate::origin`**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.9 / 4.4.1.1: a certificate keeps the
+  `[[Origin]]` it was serialized for (`deserialize` used to drop it), and a connection given its
+  document's origin refuses a certificate of another origin with `InvalidAccessError`. For
+  embedders with origins (script runtimes); without one, any certificate is taken as before.
+  `RTCCertificate` gains a public field, so a struct literal of it needs `origin: None`. Rows
+  WEBRTC-4.9-16, WEBRTC-4.4.1.1-2, -4.4.1.1-4.
+
 - `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
   `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
   `UlpfecSendBuilder` (`rtci-interceptor`). Additive
@@ -664,6 +772,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attempt that sends now takes the slot. Seen in the whole suite (`turn_resolution` tests);
   the tests of four other files followed this branch's earlier changes (srflx keepalive,
   one TURN allocation per UDP base).
+- **A restart's TURN allocation waits for a 5-tuple instead of breaking the one a rollback
+  needs** (`conf/merge-truth-1`, RFC 9429 section 5.7, RFC 8656 section 2.2). With an
+  allocation per UDP base (RFC 8828 section 5.2) every base can be held by a retiring link
+  while the restart offer is not answered. The new generation's Allocate took the first base
+  and released its allocation at once, which a rollback could not bring back and which could
+  be the one carrying the data. It now prefers the base of a retiring allocation that carries
+  no data and, until the offer is answered, waits for that 5-tuple to be let go (at the
+  answer); afterwards it releases the holder as before.
+- **A rolled-back ICE restart keeps the server-reflexive keepalive**
+  (`conf/merge-truth-1`, RFC 8445 section 5.1.1.4). A probe taken by the restart stopped its
+  Binding keepalive; the rollback restored the probe and its address but not the keepalive.
+- **The NAT64 prefix query waits for the first local description** (`conf/merge-truth-1`,
+  RFC 9429 sections 3.5.4 and 4.1.1), like the rest of the engine's gathering.
 
 - **Engine TURN links: three defects found by the truth-1 mutation runs**
   (`conf/truth-1-ice-turn`). A `turn:` link over UDP or DTLS to a server given by address
@@ -708,6 +829,157 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a priority and are ranked like the application's unranked candidates (the first of a type
   keeps 65535, the others get unique, interleaved values). A single candidate of a type is
   unchanged.
+
+- ECN: a session with more than one RTCP CNAME follows RFC 6679 section 7.2.1's full initiation
+  procedure: a stream marks every packet only after three reporting intervals of probing, a
+  complete interval without a change of membership, and ECN reports from every participant
+  confirming the probes. Before, after the fallback for a second CNAME, two confirmed probes
+  from anyone made it mark every packet again. ECN reports are attributed to their sender's
+  CNAME, and each reporter's RFC 6679 counters are compared with its own. truth-5.
+- RTCP: each local media sender has its own TMMBR bounding set (RFC 5104 sections 3.5.4 and
+  4.2.2.2). With two sending streams, a TMMBR from one receiver for the second stream replaced
+  its limit on the first, and a TMMBN mixed both streams' tuples. truth-5.
+
+- RTCP: a TMMBN goes from the SSRC the TMMBR named (RFC 8108 section 5.4.1: a notification
+  "MUST be sent from the SSRC used for that RTP data"). An endpoint sending several streams
+  answered every TMMBR from the first SSRC it bound; now each local SSRC the compound packet's
+  TMMBRs named sends one, and each limited SSRC when the owner of a tuple leaves or times out.
+  The engine's own TMMBRs keep the SSRC the first one went from while it exists, so a limit set
+  while receive-only is lifted by the SSRC that set it after the endpoint starts sending (the
+  same section: "the same SSRC needs to be used to remove the limitation"). truth-5.
+- **A later offer keeps the last answer's whole format order** (`conf/truth-3-rtp-sdp-jsep`;
+  RFC 9429 section 5.2.2: the formats "MUST be generated in the same order as in the most
+  recent answer"; audit row RFC9429-5.2.2-19). After a remote answer, the next offer listed
+  the answer's primary formats in its order but every RTX format after them (the order the
+  codec matching keeps: exact matches, then partial ones, then RTX). It now lists the
+  answer's formats as the answer placed them, RTX included, then the formats the answer left
+  out. An answer of this endpoint's own is unchanged.
+- **The TURN gathering of an ICE restart starts when the restarting description is set**
+  (`conf/truth-3-rtp-sdp-jsep`; W3C webrtc-pc "set the configuration": new servers take
+  effect at the next gathering phase; audit row RFC9429-5.7-7). The links of the new
+  generation (new servers' allocations, or a new DTLS association's) were made only at the
+  next `handle_timeout`, so a connection with no other timer due did not allocate at all
+  until something else happened. `set_local_description` now starts them. Likewise the
+  links a local restart kept retiring while its offer was unanswered are released when the
+  answer commits the restart (those whose relayed candidate carries no data), not at the
+  next timer. `tests/turn_udp.rs`: the new-DTLS-association and set_configuration tests
+  expected the previous allocation deleted as soon as the offer was applied; they now expect
+  it kept until the answer (RFC 9429 section 5.7) and deleted then.
+- **A rolled-back ICE restart offer no longer announces what its STUN requests find**
+  (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7; audit row RFC9429-5.7-7). The engine's server-reflexive probes taken for the abandoned generation kept
+  running; a late answer was announced as a candidate of the restored session. The rollback
+  now brings each probe back to what it was for the restored generation and ends the rest
+  with their transactions and connections (the TURN side: Behaviour changes).
+- **AV1 rid restrictions take the AV1 meanings** (AV1 RTP specification section 7.2.2;
+  audit row AV1RTP-7.2.2-1). The engine converted a rid's `max-pps` into a frame rate with
+  one frame's size per RTP timestamp, which lets a layered AV1 stream decode more samples
+  than AV1's MaxDecodeRate allows; for AV1 it is left to the encoder. `max-fps` counts
+  temporal units (RTP timestamps) and `max-br` the bit rate, as before. `RTCRtpRidRestrictions`
+  documents the AV1 meanings and that the engine bounds frame rate and bit rate itself.
+
+- **The XR VoIP Metrics block reports the jitter buffer's discards, and a late packet is no
+  longer counted lost** (`conf/truth-3-rtp-sdp-jsep`; RFC 3611 section 4.7.1; audit rows
+  RFC3611-4.7.1-1, -4.7.1-2). The discard rate was always 0, though the engine's jitter
+  buffers (`JitterBufferInterceptor`, `AdaptiveJitterBufferInterceptor`) drop packets that
+  arrive after their turn and packets that overflow them. New `JitterBufferDiscards`, a
+  per-SSRC count given to the jitter buffer (`with_discard_count` on both builders) and to the
+  XR generator (`XrReportBuilder::with_jitter_buffer_discards`): the discard rate is the
+  packets discarded (copies of a packet excluded) over the packets expected. Without the
+  handle the rate stays 0. The loss rate since the beginning of reception now takes back a
+  packet reported lost that arrives later (among the last 4096 reported lost), so a packet is
+  lost only when it never comes, well after a jitter buffer would discard it. The burst and
+  gap metrics (section 4.7.2, packets "either lost or discarded") count the discards too
+  (audit row RFC3611-4.7.2-2). The engine builds no jitter buffer; an application that adds
+  one replaces the default XR generator with one given the same handle (example on
+  `configure_extended_reports`).
+
+- **A transport an answer closes sends the goodbyes of its mDNS names**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 6762 section 10.1: the closed transport's ICE agent was
+  closed, which queued a TTL-0 goodbye for each name it had published, and then dropped with
+  the transport, so the goodbyes never went out and neighbours kept the names cached. They now
+  go out with the connection's next writes. Row RFC6762-10.1-1.
+
+- **H.264 Level 1b is ordered and written as RFC 6184 section 8.1 signals it**
+  (`conf/truth-3-rtp-sdp-jsep`). Levels were compared by their level_idc byte: Level 1b
+  (Baseline/Main/Extended: level_idc 11 with constraint_set3_flag; other profiles: level_idc 9)
+  was taken as 1.1 or as below 1.0, and an answer kept the offer's profile-iop byte, so a 1.1
+  offer answered from 1b said 1.1 and a High 1b offer answered from 1.0 said 1b. The peer's
+  level parameter sets kept for the decoder follow each role's wording (the answer's default
+  level for an offer, the level to use for an answer). Rows RFC6184-8.2.2-7, -8.2.2-11.
+
+- **H.264: the peer's out-of-band parameter sets are used or ignored by the level to use; an
+  offer asking for in-band parameter sets is answered without any** (`conf/truth-3-rtp-sdp-jsep`).
+  RFC 6184 section 8.2.2: the negotiated H.264 format of a remote description (a receiver's
+  parameters, a remote track's codec) keeps the peer's `sprop-parameter-sets` only when the
+  level to use is the peer's default level, and its `sprop-level-parameter-sets` (those of the
+  level to use) only when this endpoint's line says `use-level-src-parameter-sets=1`; this
+  endpoint's `in-band-parameter-sets=1` drops both. `RTCRtpCodec::sprop_parameter_sets` reads
+  the kept level sets too. An answer to an offer with `in-band-parameter-sets=1` no longer
+  carries level parameter sets the application registered. Rows RFC6184-8.2.2-10, -8.2.2-11,
+  -8.1-9.
+
+- **Codec parameters a section's direction cannot use are not read; a rid's max-fps, max-pps and
+  max-br bound what is sent; grouped circuit-breaker flows form one group per DSCP**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 6184 Table 6 / RFC 7798 Table 1 ("not usable (when
+  present, SHOULD be ignored)"): the peer's `sprop-*` of a `recvonly` section, its receiver
+  limits of a `sendonly` one, are left out of the remote format. RFC 8851 section 5: the rid's
+  restrictions now drop frames as `maxFramerate` / `maxBitrate` do (max-pps converted with the
+  stream's frame size). RFC 8083 section 8: streams with different DSCP are not grouped. Rows
+  RFC6184-8.2.2-14, RFC7798-7.2.2-18, RFC8851-5-2, RFC8083-8-3.
+
+- **A STUN or TURN server on a Fetch bad port is not contacted** (`conf/truth-3-rtp-sdp-jsep`).
+  W3C webrtc-pc 4.4.1.4 / 4.4.2: a server is a remote gathering source, and connections to the
+  bad-port list are prohibited; the list applied to remote candidates only. Row
+  WEBRTC-4.4.1.4-3.
+
+- **A connectivity check from a Fetch bad port no longer makes a peer-reflexive candidate**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.4.2: "The UA MUST prohibit connections to
+  addresses on the [Fetch] block bad port list". A check arriving from such a port taught the
+  agent a peer-reflexive remote that it answered and checked; it is now refused, on top of the
+  embedder's address policy. Row WEBRTC-4.4.2-64.
+
+- **Two lite agents' updated offer no longer pairs a candidate on a Fetch bad port**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.4.2 prohibits connections to the bad-port list;
+  the `a=remote-candidates` update (RFC 8839 4.4.2.2) replaced the remote candidates without
+  the check the other paths make. Row WEBRTC-4.4.2-64.
+
+- **An offer with `voice_activity_detection: true` has comfort noise at each codec's clock
+  rate** (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section 5.2.3.2 asks CN "for each offered audio
+  codec, as specified in [RFC3389], Section 5.1"; only the registered CN formats (CN/8000 by
+  default) were offered, so a 16 kHz codec had none. Default codecs are unchanged (all their
+  rates already have CN or have their own DTX). Row RFC9429-5.2.3.2-1.
+
+- **`a=ptime:0` is no longer written** (`conf/truth-3-rtp-sdp-jsep`). RFC 3264 section 5.1: a
+  ptime "MUST be greater than zero"; `MediaEngine::set_audio_packet_time` with 0 wrote one. A
+  packet time of zero now states nothing, for `a=ptime` and `a=maxptime`. Row RFC3264-5.1-13.
+
+- **An mDNS name lost after a session's candidates are closed is not trickled**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 8838 section 13 forbids conveying candidates after
+  end-of-candidates or after a pair is nominated, but on an mDNS name conflict (RFC 6762
+  section 9) the agent renamed its candidates and the peer connection announced them again.
+  Now the responder takes the new name, the session's candidates keep the one they were
+  conveyed with, and the next ICE restart gives them the new name. Rows RFC8838-13-6, -13-8,
+  -13-10.
+
+- **New STUN/TURN servers or a new ICE policy while gathering before any local description
+  give the first offer new ICE credentials** (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section
+  4.1.18 sets 'needs-ice-restart' "If an ICE gathering phase has already started or completed";
+  the bit required an applied local description, though gathering starts before one (the
+  application's host candidates, the engine's server probes). Row RFC9429-4.1.18-3.
+
+- **A mid-session `iceTransportPolicy` change reaches every transport** (`conf/truth-3-rtp-sdp-jsep`).
+  `set_configuration` gave the new candidate types to the first transport's ICE agent only, while
+  the new servers went to every transport: a section outside the BUNDLE group kept `all` under a
+  new `relay` policy and could still expose host candidates (RFC 9429 section 3.5.3, W3C
+  webrtc-pc 4.4.1.5). Rows RFC9429-3.5.3-1, -3.5.3-2, -8-2, WEBRTC-4.4.1.5-10.
+
+- **Under `balanced`, an answer rejects a section outside its media type's first group**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section 5.3.1 rejects a section when "The bundle
+  policy is 'balanced', and this is not the first 'm=' section for this media type or in the
+  same bundle group as the first 'm=' section for this media type". With a BUNDLE group in the
+  offer, such a section got a transport of its own; it is now answered with port 0, as under
+  `must-bundle`. `max-compat` still takes every section; an FEC session's section (RFC 5109 section
+  14, grouped by `a=group:FEC-FR`) is not one of its type for this rule (RFC9429-5.3.1-9).
 
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
@@ -858,6 +1130,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ClientHello, the magic-cookie check on the DTLS path, rejected and added sections' own
   transports, the default candidate) are `tested` with mutation branches `mut/truth-1-*`.
 
+- Audit (truth-4): the SCTP rows (43 of RFC 9260 and RFC 6525 judged from their note) were checked;
+  every reason holds (single-homed over DTLS, RFC 8261 6.1) and eight notes were made exact. Of the 56
+  ICE / STUN / TURN / mDNS rows, five reasons were false: `RFC8489-6.2.2-6` (an ICE-TCP passive
+  candidate answers only on connections it accepted, new test), `RFC7350-4-6` (cookie-less STUN
+  over DTLS is refused), `RFC8421-3-2` and `RFC8421-5-3` (application ranks of unreliable
+  interfaces exist) are now `tested`; `RFC8489-16-1` names RFC 8489 9.2.5 as the client's form
+  of RFC 7616 section 5. RULES.md: the `setting` verdict takes the grounds of its "Grounds for a
+  default that is not the RFC text" section (libwebrtc source among them).
+
+- Audit (truth-4): the 130 SDP and offer/answer rows marked `n/a` that an earlier sweep judged
+  from their note alone were checked against the code. Five reasons were false.
+  `RFC8866-4.1-1` ("JSEP writes port 9 and 0.0.0.0") and `RFC8827-9.2-1` (the privacy-preserving
+  CNAME) are `tested`: the engine writes the default candidate and generates the CNAME itself.
+  `RFC8842-3.1-4` (the engine asks for a new DTLS association by offer/answer when an SRTP key
+  nears its lifetime) and `RFC8839-5.6-2` (`ice2` is used only when the peer lists it) are
+  `untested` until their mutations run. `RFC7714-7.2-1` is `violated`: bandwidth probing pads
+  probe clusters with padding-only RTX packets under the default AEAD_AES_256_GCM profile.
+- Audit (truth-5): the `n/a` rows of the media group that the first sweep judged from their note
+  alone were checked against the code. Ten had a reason that is false today and now carry their
+  true verdict: `RFC8108-5.4.1-2` is `violated` (the TMMBN goes from the first local SSRC, not
+  from the one the TMMBR named), `RFC8108-5.4.1-4` and `RFC6679-7.2.1-11` are `partial` (the
+  engine's own TMMBR source SSRC can change between setting and lifting a limit; after the ECN
+  fallback for a second CNAME the full group procedure is missing), `RFC8285-7-13`,
+  `RFC6904-4.1-3`, `RFC6904-5-2`, `RFC8108-5.4.2-3` and `RFC4588-4-5` are `untested`,
+  `RFC7160-4.2-1` is `setting` (RTCP goes off with `b=RS:0` and `b=RR:0`) and `RFC7587-8-1` is
+  `tested`. The notes of 23 rows that stay `n/a` now give their true reason. Then the seven
+  `untested`, `violated` and `partial` rows were given tests (each with a mutation branch
+  `mut/truth-5-*`) and are `tested`; the RFC 8108 and RFC 6679 defects are fixed (see Fixed).
+  `RFC5104-4.2.1.2-8` and `-4.2.2.2-3` were `tested` for one sending stream only (one bounding
+  set for every local SSRC); fixed and `tested` again. The W3C group's n/a rows (71) were
+  checked the same way: `WEBRTC-5.2-6` (audio sent for a disabled track) and `WEBRTC-5.2-35`
+  (`replace_track` after close) were wrongly `n/a` and are now `tested`; 13 more notes give
+  their true reason.
+- **Audit rows re-judged (truth-3, stage 6)**: WEBRTC-5.1-25 stays `n/a` with its true reason
+  (the webrtc-pc dictionary has no read-only member besides `rid`; the engine's
+  `ssrc` / `rtx` / `fec` are its own API); RFC9429-5.2.2-12 and -5.2.2-19 keep `tested` with
+  tests as wide as the clauses (every candidate of each section's transport; the whole
+  format order of the last answer, new formats after); RFC9429-5.7-7 re-judged from the
+  texts and closed with the fixes above (rollback of a local offer discards its STUN and
+  TURN gathering).
+
+- **Audit: undecided rows of the RTP / SDP / mDNS area decided** (`conf/truth-3-rtp-sdp-jsep`):
+  RFC9429-5.2.2-7 (relay-first default tested), MDNSICE-3.1.2.4-4 (a CI test of the local
+  description), RFC6762-8.4-2 and RFC8853-5.2-12 (`n/a` with true reasons). RFC3611-4.7.1-1
+  re-marked `partial` (XR's discard rate ignores the engine's opt-in jitter buffers) and
+  RFC3611-4.7.1-2 `untested`; both open.
+
+- **Audit: SDP / BUNDLE / imageattr / gathering rows tested** (`conf/truth-3-rtp-sdp-jsep`):
+  RFC8858-4.2-3, RFC8859-A-12, RFC9143-7.1.2-1, -7.2.1-1, -9.3.1.1-3, RFC9429-3.6.2-3..6,
+  -5.2.2-13, -5.9-3, WEBRTC-4.4.1.5-12, WEBRTC-5.6-4..7 (`untested` to `tested`, each with a
+  test that exercises the engine's own behaviour and, for a MUST, a mutation).
+  `RTCRtpSender::send_resolution` documents that it takes the unrotated resolution.
+
+- Audit (truth-3, RTP / RTCP / SDP / JSEP / mDNS / W3C rows): the rows `handoff/na-rows-check.md`
+  found marked `n/a` for reasons no longer true, or `tested` on a test narrower than the clause, are
+  re-marked to what the code does today. The engine writes `a=rtcp`, `a=ptime`, `b=`, bundle-only
+  sections, MID/RID SDES items and audio RED itself, works out the send resolution from imageattr,
+  drops frames over `max-fs` / `max-fr`, allocates bitrate across encodings, and gathers server
+  candidates itself, so those rows bind it. Defects found this way are `violated` or `partial` until
+  fixed (RFC9429-5.3.1-9, RFC9429-3.5.3-2, RFC8838-13-6/-8/-10, RFC3551-2-7 among them). Rows whose
+  behaviour lives only in `rtci-video` (encoders, decoders, scaler, playout timing) are `n/a`:
+  `rtci-video` is not part of the published engine; the six rows that were `tested` on its tests
+  alone (RFC7742-6-2, RFC3550-5.1-13, RFC4585-6.3.1.1-2, RFC5104-4.3.1.2-4, RFC8834-5.1.4-1, and
+  RFC4588-6.3-2, now judged on the published NACK generator) are re-judged on the published crates.
+
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
   `iceCandidatePoolSize`) said "application gathers; no pool"; the engine gathers server-reflexive and
@@ -948,6 +1285,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its original authors, and the licence files' copyright lines are unchanged.
 
 ### Testing
+
+- **Bad-port tests that can fail** (`conf/truth-3-rtp-sdp-jsep`): the peer-reflexive bad-port
+  test took 5061 (on the Fetch list) as an allowed port and failed at the head; the lite-update
+  test could pass on an empty pair list and did not catch its mutation. It now pairs a
+  candidate on an allowed port first. Row WEBRTC-4.4.2-64 (mutations re-made). The RED
+  audio-level test set the levels on the RED packet after the sender built it (now on the
+  primary: RFC6464-3-7); the reduced-size ECN test always had a report take the "loss" back
+  (now also seven seconds of ECN feedback alone: RFC8083-5-4).
 
 - **Audit rows whose cited code no test called** (`conf/audit-14-cited-code-is-tested`).
   RFC8834-7.1-1 cited `configure_circuit_breaker` as the way the default chain installs the RTP

@@ -229,10 +229,18 @@ impl RTCRtpCodec {
 
     /// The out-of-band parameter sets of the sender's stream, in the order the fmtp line
     /// gives them: H.264 `sprop-parameter-sets` (RFC 6184 section 8.1, base64 NAL units
-    /// separated by commas), H.265 `sprop-vps`, `sprop-sps`, `sprop-pps` and `sprop-sei`
+    /// separated by commas) and the parameter set lists (`PSL`) of `sprop-level-parameter-sets`
+    /// (`PLId:PSL` pairs), H.265 `sprop-vps`, `sprop-sps`, `sprop-pps` and `sprop-sei`
     /// (RFC 7798 section 7.1). A decoder takes them before the first NAL unit of the stream
     /// (RFC 6184 section 8.2.2, RFC 7798 section 7.2.2). Empty for another codec or a line
     /// without them.
+    ///
+    /// The codec of a received H.264 stream (a receiver's parameters, a remote track's codec)
+    /// carries the peer's line with the sets RFC 6184 section 8.2.2 has this endpoint ignore
+    /// already left out: `sprop-parameter-sets` only when the level to use is the peer's
+    /// default level, `sprop-level-parameter-sets` only for the level to use and only when
+    /// this endpoint's own line says `use-level-src-parameter-sets=1`, neither when it says
+    /// `in-band-parameter-sets=1`. A codec built by hand is read as it is.
     ///
     /// # Errors
     ///
@@ -240,7 +248,7 @@ impl RTCRtpCodec {
     pub fn sprop_parameter_sets(&self) -> Result<Vec<bytes::Bytes>> {
         use base64::Engine as _;
         let keys: &[&str] = if self.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264) {
-            &["sprop-parameter-sets"]
+            &["sprop-parameter-sets", "sprop-level-parameter-sets"]
         } else if self.mime_type.eq_ignore_ascii_case(MIME_TYPE_HEVC) {
             &["sprop-vps", "sprop-sps", "sprop-pps", "sprop-sei"]
         } else {
@@ -251,7 +259,18 @@ impl RTCRtpCodec {
             let Some(value) = fmtp_value(&self.sdp_fmtp_line, key) else {
                 continue;
             };
-            for set in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            // `PLId:PSL:PLId:PSL...`: every second field is a list of sets.
+            let lists: Vec<&str> = if *key == "sprop-level-parameter-sets" {
+                value.split(':').skip(1).step_by(2).collect()
+            } else {
+                vec![value]
+            };
+            for set in lists
+                .into_iter()
+                .flat_map(|list| list.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let nal_unit = base64::engine::general_purpose::STANDARD
                     .decode(set)
                     .map_err(|e| Error::Other(format!("{key}: {e}")))?;

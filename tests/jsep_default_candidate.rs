@@ -20,6 +20,8 @@ fn add_candidate(pc: &mut RTCPeerConnection, candidate: &str) -> TestResult {
 const HOST: &str = "candidate:1 1 udp 2130706431 10.0.0.1 5000 typ host";
 const SRFLX: &str =
     "candidate:2 1 udp 1694498815 203.0.113.7 6000 typ srflx raddr 10.0.0.1 rport 5000";
+const RELAY: &str =
+    "candidate:3 1 udp 16777215 198.51.100.9 7000 typ relay raddr 203.0.113.7 rport 6000";
 
 /// The section's `c=` and `a=rtcp` lines.
 fn destination(section: &[String]) -> (Option<&str>, Vec<&str>) {
@@ -83,6 +85,20 @@ fn an_offer_with_candidates_states_the_default_candidate_in_each_bundled_section
     let section = &media_sections(&offer)[0];
     assert_eq!(6000, port_of(section), "server-reflexive wins: {offer}");
     assert_eq!(Some("IN IP4 203.0.113.7"), destination(section).0);
+
+    // A relayed candidate, of the lowest priority, is the default all the same.
+    add_candidate(&mut pc, RELAY)?;
+    let offer = pc.create_offer(None)?.sdp;
+    let section = &media_sections(&offer)[0];
+    assert_eq!(7000, port_of(section), "relayed wins: {offer}");
+    assert_eq!(
+        (
+            Some("IN IP4 198.51.100.9"),
+            vec!["7000 IN IP4 198.51.100.9"]
+        ),
+        destination(section),
+        "{offer}"
+    );
     Ok(())
 }
 

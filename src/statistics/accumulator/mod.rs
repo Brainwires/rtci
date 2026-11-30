@@ -146,6 +146,9 @@ pub(crate) struct RTCStatsAccumulator {
     /// The RTCP CNAMEs remote sources named, in order (at most 16), for an ECN validation
     /// that starts after them.
     remote_cnames: Vec<String>,
+    /// The RTCP CNAME each remote SSRC named (at most 1024 SSRCs): whose report an RFC 8888
+    /// or RFC 6679 ECN report is (RFC 6679 section 7.2.1: every participant confirms).
+    pub(crate) remote_cname_of: HashMap<u32, String>,
     /// How many sender and receiver reports (fewer than 31 report blocks, so that none may
     /// have left a stream out for the next one) arrived on each transport, by transport key:
     /// what the DSCP fallback (RFC 8835 section 4.2) counts against a flow never reported on.
@@ -1068,7 +1071,10 @@ impl RTCStatsAccumulator {
     /// A remote source named its RTCP CNAME at `now`: each outbound stream's ECN validation
     /// watches for a second participant while its success is provisional (RFC 6679
     /// section 7.2.1).
-    pub(crate) fn on_remote_cname(&mut self, now: Instant, cname: &str) {
+    pub(crate) fn on_remote_cname(&mut self, now: Instant, ssrc: u32, cname: &str) {
+        if self.remote_cname_of.len() < 1024 || self.remote_cname_of.contains_key(&ssrc) {
+            self.remote_cname_of.insert(ssrc, cname.to_owned());
+        }
         if !self.remote_cnames.iter().any(|known| known == cname) && self.remote_cnames.len() < 16 {
             self.remote_cnames.push(cname.to_owned());
         }
@@ -1149,10 +1155,8 @@ impl RTCStatsAccumulator {
             if !stream.ect1_marking {
                 stream.ecn_validation = None;
             } else if stream.ecn_validation.is_none() {
-                let mut validation = interceptor::EcnValidation::new(initiation);
-                if let Some(first) = remote_cnames.first() {
-                    validation = validation.with_receiver_cname(first);
-                }
+                let validation = interceptor::EcnValidation::new(initiation)
+                    .with_receiver_cnames(remote_cnames.iter().map(String::as_str));
                 stream.ecn_validation = Some(Box::new(validation));
             }
         }

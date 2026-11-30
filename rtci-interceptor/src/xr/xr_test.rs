@@ -578,3 +578,37 @@ fn the_call_quality_the_application_gives_is_in_the_voip_metrics_block() {
     assert_eq!(None, handle.call_quality(SSRC));
     assert_eq!((127, 127, 127, 127), quality(&mut xr, 5_000), "cleared");
 }
+
+/// RFC 3611 section 4.7.1: "a receiver MAY categorize late-arriving packets as lost. The
+/// degree of lateness that triggers a loss SHOULD be significantly greater than that which
+/// triggers a discard." A jitter buffer discards a packet once its turn to be played out has
+/// passed (120 ms with the engine's default depth); here a packet counts as lost only while it
+/// has not come at all. Packet 10 misses the first report (loss 1 of 50: 5) and arrives a
+/// second late: the loss rate since the beginning of reception takes it back (0 of 100).
+#[test]
+fn a_packet_reported_lost_that_arrives_late_is_no_longer_counted_lost() {
+    let base = Instant::now();
+    let mut xr = XrReportBuilder::new()
+        .with_formats(["voip-metrics"])
+        .build();
+    xr.bind_remote_stream(&stream(&[]));
+    let first: Vec<(u16, u64)> = (0u16..50)
+        .filter(|seq| *seq != 10)
+        .map(|seq| (seq, u64::from(seq) * 20))
+        .collect();
+    feed(&mut xr, base, &first, 0);
+    let report1 = report(&mut xr, base + ms(1_000)).expect("an XR");
+    assert_eq!(5, block::<VoIPMetricsReportBlock>(&report1)[0].loss_rate);
+
+    let mut second: Vec<(u16, u64)> = vec![(10, 1_200)];
+    second.extend((50u16..100).map(|seq| (seq, u64::from(seq) * 20)));
+    second.sort_by_key(|(_, at)| *at);
+    feed(&mut xr, base, &second, 0);
+    let report2 = report(&mut xr, base + ms(2_000)).expect("an XR");
+    let metrics = &block::<VoIPMetricsReportBlock>(&report2)[0];
+    assert_eq!(0, metrics.loss_rate, "10 arrived: nothing of 100 is lost");
+    assert_eq!(
+        0, metrics.discard_rate,
+        "no jitter buffer shares its discards"
+    );
+}

@@ -31,6 +31,7 @@
 //! [`Slot::JitterBuffer`](crate::Slot::JitterBuffer). The compiled example is on the builder
 //! (exported as `AdaptiveJitterBufferBuilder`; this module is not public).
 
+use crate::jitterbuffer::discards::JitterBufferDiscards;
 use crate::stream_info::StreamInfo;
 use crate::{Interceptor, Packet, TaggedPacket, interceptor};
 use log::error;
@@ -100,6 +101,7 @@ pub struct JitterBufferBuilder<P> {
     min_delay: Duration,
     max_delay: Duration,
     initial_delay: Duration,
+    discards: Option<JitterBufferDiscards>,
     _phantom: PhantomData<P>,
 }
 
@@ -109,6 +111,7 @@ impl<P> Default for JitterBufferBuilder<P> {
             min_delay: Duration::from_millis(20),
             max_delay: Duration::from_millis(500),
             initial_delay: Duration::from_millis(50),
+            discards: None,
             _phantom: PhantomData,
         }
     }
@@ -139,6 +142,14 @@ impl<P> JitterBufferBuilder<P> {
         self
     }
 
+    /// Counts what each stream's buffer discards into `discards`, for the discard rate of the
+    /// XR VoIP Metrics block (RFC 3611 section 4.7.1): give the same handle to
+    /// [`XrReportBuilder::with_jitter_buffer_discards`](crate::XrReportBuilder::with_jitter_buffer_discards).
+    pub fn with_discard_count(mut self, discards: &JitterBufferDiscards) -> Self {
+        self.discards = Some(discards.clone());
+        self
+    }
+
     /// The interceptor factory: a closure that takes the inner interceptor `P` and returns
     /// the [`JitterBufferInterceptor`] around it, for
     /// [`Interceptor::with`](crate::Interceptor::with).
@@ -148,6 +159,7 @@ impl<P> JitterBufferBuilder<P> {
             min_delay: self.min_delay,
             max_delay: self.max_delay,
             initial_delay: self.initial_delay,
+            discards: self.discards,
             streams: HashMap::new(),
             targets: HashMap::new(),
             last_now: None,
@@ -168,6 +180,9 @@ pub struct JitterBufferInterceptor<P> {
     min_delay: Duration,
     max_delay: Duration,
     initial_delay: Duration,
+
+    /// Where each stream's discards are counted, when the application asked for them.
+    discards: Option<JitterBufferDiscards>,
 
     /// Per-SSRC jitter buffer state, created in `bind_remote_stream`.
     streams: HashMap<u32, JitterBufferStream>,
@@ -192,7 +207,14 @@ impl<P: Interceptor> JitterBufferInterceptor<P> {
             && let Some(stream) = self.streams.get_mut(&rtp.header.ssrc)
         {
             // insert() returns false for already-released sequences or duplicates; drop those.
+            let ssrc = rtp.header.ssrc;
             stream.insert(msg.now, msg);
+            // RFC 3611 section 4.7.1: the arrival discarded, when its turn has passed or the
+            // buffer is full.
+            let discarded = stream.take_discards();
+            if let Some(discards) = &self.discards {
+                discards.record(ssrc, discarded);
+            }
             return Ok(());
         }
         // RTCP, or RTP from an unbound SSRC → forward without delay.
@@ -271,6 +293,9 @@ impl<P: Interceptor> JitterBufferInterceptor<P> {
             self.max_delay,
         );
         stream.set_application_target(self.targets.get(&info.ssrc).copied());
+        if let Some(discards) = &self.discards {
+            discards.reset(info.ssrc);
+        }
         self.streams.insert(info.ssrc, stream);
         self.inner.bind_remote_stream(info);
     }
@@ -525,6 +550,107 @@ mod tests {
         chain.poll_read().is_some()
     }
 
+    /// RFC 3551 section 4.1: "Receivers MUST assume that senders may suppress silence"; RFC
+    /// 3389 section 5.1: a silence period shows as a timestamp gap with consecutive sequence
+    /// numbers. An Opus stream (20 ms packets) pauses for two seconds and resumes with the next
+    /// sequence number and a timestamp two seconds on: the packet after the pause is held for
+    /// the same delay as those before it (the jitter estimate takes the gap from the
+    /// timestamps, not as two seconds of jitter), and nothing waits for packets that never
+    /// existed.
+    #[test]
+    fn a_silence_gap_is_not_taken_as_jitter_or_loss() {
+        let mut chain = make_chain(50, 500);
+        let ssrc = 4646;
+        chain.bind_remote_stream(&make_stream_info(ssrc, 48000));
+        let base = Instant::now();
+        let held_for = |chain: &mut _, seq: u16, ts: u32, at: Instant| -> u64 {
+            fn go(
+                chain: &mut impl crate::Interceptor,
+                ssrc: u32,
+                seq: u16,
+                ts: u32,
+                at: Instant,
+            ) -> u64 {
+                chain.handle_read(make_rtp_at(ssrc, seq, ts, at)).unwrap();
+                (1..=1000)
+                    .find(|&ms| released_by(chain, at, ms))
+                    .expect("released within a second")
+            }
+            go(chain, ssrc, seq, ts, at)
+        };
+        let mut delays = vec![];
+        for seq in 1..=10u16 {
+            let at = base + Duration::from_millis(20 * u64::from(seq));
+            delays.push(held_for(&mut chain, seq, 960 * u32::from(seq), at));
+        }
+        // Two seconds of silence: the next sequence number, the timestamp 2 s on.
+        let at = base + Duration::from_millis(200 + 2000);
+        let after = held_for(&mut chain, 11, 960 * 10 + 96_000, at);
+        assert_eq!(
+            after, delays[9],
+            "the same delay after the silence: {delays:?} then {after}"
+        );
+        assert_eq!(after, 50, "the minimum: no jitter was measured");
+    }
+
+    /// W3C webrtc 5.3 jitterBufferTarget: "Modifying the jitter buffer target of the
+    /// underlying system SHOULD affect the internal audio or video buffering gradually". A
+    /// target of 100 ms applies to the first packet; raised to 300 ms, the delay grows by at
+    /// most 80 ms a second (`TARGET_RAMP`, libwebrtc's audio/video synchronization step): 180,
+    /// 260, then 300 ms; lowered to 100 ms it comes down the same way; no preference
+    /// (adaptive, 50 ms here) is reached the same way too.
+    #[test]
+    fn a_new_target_is_reached_gradually() {
+        let mut chain = make_chain(50, 500);
+        let ssrc = 4545;
+        chain.bind_remote_stream(&make_stream_info(ssrc, 90000));
+        let base = Instant::now();
+        let control = |target: Option<u64>| {
+            JitterBufferControl {
+                ssrcs: vec![ssrc],
+                target: target.map(Duration::from_millis),
+            }
+            .into_packet(base)
+        };
+        fn held(
+            chain: &mut impl crate::Interceptor,
+            base: Instant,
+            ssrc: u32,
+            seq: u16,
+            at_s: u64,
+        ) -> u64 {
+            let at = base + Duration::from_secs(at_s);
+            let ts = u32::try_from(at_s).unwrap() * 90_000;
+            chain.handle_read(make_rtp_at(ssrc, seq, ts, at)).unwrap();
+            (1..=1000)
+                .find(|&ms| released_by(chain, at, ms))
+                .expect("released within a second")
+        }
+        let steps: [(Option<Option<u64>>, u64); 9] = [
+            (Some(Some(100)), 100), // the first packet: the target at once
+            (Some(Some(300)), 180), // 80 ms more a second later
+            (None, 260),
+            (None, 300), // the target
+            (None, 300),
+            (Some(Some(100)), 220), // down the same way
+            (None, 140),
+            (None, 100),
+            (Some(None), 50), // no preference: 50 ms is within a step
+        ];
+        for (n, (control_now, expected)) in steps.into_iter().enumerate() {
+            if let Some(target) = control_now {
+                chain.handle_write(control(target)).unwrap();
+            }
+            let n = u16::try_from(n).unwrap();
+            assert_eq!(
+                held(&mut chain, base, ssrc, n + 1, u64::from(n)),
+                expected,
+                "packet {}",
+                n + 1
+            );
+        }
+    }
+
     /// W3C webrtc 5.3 jitterBufferTarget: the application's target replaces the adaptive
     /// one for the SSRCs it names, clamped to the minimum and maximum delay; the control is
     /// consumed; a stream bound after it takes it too; `None` returns to the adaptive target.
@@ -548,20 +674,20 @@ mod tests {
         assert!(!released_by(&mut chain, base, 299));
         assert!(released_by(&mut chain, base, 300), "held for the target");
 
-        // Above the maximum: the maximum.
+        // Above the maximum: the maximum (reached gradually, at 80 ms a second: 3 s later).
         chain.handle_write(control(Some(4000), vec![ssrc])).unwrap();
-        let base2 = base + Duration::from_secs(1);
+        let base2 = base + Duration::from_secs(3);
         chain
-            .handle_read(make_rtp_at(ssrc, 2, 90_000, base2))
+            .handle_read(make_rtp_at(ssrc, 2, 270_000, base2))
             .unwrap();
         assert!(!released_by(&mut chain, base2, 499));
         assert!(released_by(&mut chain, base2, 500));
 
-        // Below the minimum: the minimum.
+        // Below the minimum: the minimum (450 ms down, 6 s later).
         chain.handle_write(control(Some(5), vec![ssrc])).unwrap();
-        let base3 = base + Duration::from_secs(2);
+        let base3 = base + Duration::from_secs(9);
         chain
-            .handle_read(make_rtp_at(ssrc, 3, 180_000, base3))
+            .handle_read(make_rtp_at(ssrc, 3, 810_000, base3))
             .unwrap();
         assert!(!released_by(&mut chain, base3, 49));
         assert!(released_by(&mut chain, base3, 50));
@@ -576,9 +702,9 @@ mod tests {
 
         // No preference: the adaptive target (50 ms here) again.
         chain.handle_write(control(None, vec![ssrc])).unwrap();
-        let base4 = base + Duration::from_secs(3);
+        let base4 = base + Duration::from_secs(10);
         chain
-            .handle_read(make_rtp_at(ssrc, 4, 270_000, base4))
+            .handle_read(make_rtp_at(ssrc, 4, 900_000, base4))
             .unwrap();
         assert!(!released_by(&mut chain, base4, 49));
         assert!(released_by(&mut chain, base4, 51));

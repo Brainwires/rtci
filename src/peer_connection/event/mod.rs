@@ -607,9 +607,20 @@ pub enum RTCPeerConnectionEvent {
     OnIceCandidatePairNominate(RTCIceCandidatePair),
 
     /// webrtc-extensions 7 `icecandidatepairremove`: a candidate pair left the ICE agent's
-    /// list: replaced on a full checklist, dropped by an ICE restart, or removed by
-    /// `RTCPeerConnection::remove_candidate_pair`. Not cancelable here.
+    /// list: replaced on a full checklist, dropped by an ICE restart, removed by
+    /// `RTCPeerConnection::remove_candidate_pair`, or freed once ICE completed (its local
+    /// candidate unused: RFC 8445 section 8.3). Not cancelable.
     OnIceCandidatePairRemove(RTCIceCandidatePair),
+
+    /// webrtc-extensions 7 `icecandidatepairremove`, cancelable: with
+    /// `SettingEngineBuilder::with_candidate_pair_proposals(true)`, ICE completed and the
+    /// engine is about to free an unused candidate (close the TURN link of a relayed candidate
+    /// the selected pair does not use, or an ICE-TCP connection that carries no selected
+    /// pair), which removes this pair. It waits: `RTCPeerConnection::resolve_candidate_pair_removal`
+    /// accepts (the pair leaves the list, the candidate is freed; no further
+    /// `OnIceCandidatePairRemove`) or cancels it (the pair stays, its checks go on, and what
+    /// carries it is kept until the next ICE restart). `[[ProposalPending]]` until then.
+    OnIceCandidatePairRemoveProposal(RTCIceCandidatePair),
 
     /// webrtc-extensions 11 `ssrcchange` on a receiver: the synchronization source of the
     /// last frame it received changed (`RTCRtpReceiver::get_synchronization_sources`). After

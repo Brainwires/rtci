@@ -1328,6 +1328,18 @@ governed_behaviours! {
         read: |o: &DefaultInterceptorOptions| o.probe_after_drop,
     },
     {
+        id: "cc.probe-padding",
+        setting: "DefaultInterceptorOptions::probe_padding",
+        clause: "RFC 7714 7.2 (RECOMMENDED)",
+        rfc: true => "true",
+        chrome: true => "true",
+        strict_rfc: false => "false",
+        chrome_source: "libwebrtc modules/rtp_rtcp/source/rtp_sender.cc::RTPSender::GeneratePadding @ a222406d (lines 415-458): a probe cluster the queued media does not fill gets RTX payload padding (AppendPayloadPadding, lines 461-488) when the RTX mode allows it, and padding-only packets for the rest (BuildPaddingPacket, lines 451-456), whatever the SRTP profile, and the AES-GCM profiles are on by default (api/crypto/crypto_options.h line 51, enable_gcm_crypto_suites = true)",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.probe_padding = v,
+        read: |o: &DefaultInterceptorOptions| o.probe_padding,
+    },
+    {
         id: "cb.packet-size",
         setting: "DefaultInterceptorOptions::circuit_breaker_packet_size",
         clause: "RFC 8083 3, 4.3",
@@ -1522,6 +1534,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_published_rid_id_grammar",
         class: NotGovernedClass::Same,
         note: "off: received rid-ids follow RFC 8851 10 as corrected by erratum 7132, 1*255(alpha-numeric). libwebrtc is stricter (modules/rtp_rtcp/include/rtp_rtcp_defines.cc @ a222406d: IsLegalRsidName takes 1 to kMidRsidMaxSize 16 alphanumerics; pc/webrtc_sdp.cc discards a malformed a=rid line), and Firefox refuses '-' and '_' and more than 255 (dom/media/webrtc/sdp/SdpAttribute.cpp, CheckRidValidity, citing eid7132); no browser in the fixtures writes another rid",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_gathering_before_local_description",
+        class: NotGovernedClass::Same,
+        note: "off: the engine sends nothing to a STUN or TURN server before the first local description (RFC 9429 4.1.1: pre-gathering only on request; 3.5.4; it keeps no candidate pool); libwebrtc starts gathering in SetLocalDescription too (pc/sdp_offer_answer.cc SdpOfferAnswerHandler::DoSetLocalDescription calls MaybeStartGathering @ a222406d). On: the STUN probes start when a host candidate is added",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_turn_unauthenticated_allocations",
@@ -2026,6 +2043,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "DefaultInterceptorOptions::wall_clock",
         class: NotGovernedClass::Input,
         note: "an injected wall-clock anchor for the NTP times the interceptors write (sender reports, XR receiver reference times, RFC 8888 report timestamps, the RFC 6051 header extension), for virtual-time runs that repeat within one process; `None` (the process-wide SystemInstant::shared) in every profile",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_document_origin",
+        class: NotGovernedClass::Input,
+        note: "the embedder's document origin (W3C webrtc-pc 4.4.1.1 [[DocumentOrigin]]), against which the constructor checks each certificate's [[Origin]]; `None` (no origin, any certificate) in every profile",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_wall_clock",

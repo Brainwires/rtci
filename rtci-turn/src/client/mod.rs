@@ -12,6 +12,8 @@ mod client_allocate_options_test;
 #[cfg(test)]
 mod client_allocate_test;
 #[cfg(test)]
+mod client_cached_credential_test;
+#[cfg(test)]
 mod client_channel_test;
 #[cfg(test)]
 mod client_data_source_test;
@@ -452,6 +454,46 @@ pub struct Client {
     resends: Vec<Resend>,
     /// [`Client::set_unauthenticated_allocations`].
     unauthenticated_allocations: bool,
+    /// The credential of the last allocation the server granted with one
+    /// ([`Client::cached_credential`]).
+    accepted: Option<CachedCredential>,
+    /// The credential an Allocate starts with when it is not the first request to the server
+    /// ([`Client::use_cached_credential`]): `None`, the first request carries none.
+    start_with: Option<Arc<Credential>>,
+}
+
+/// The realm, nonce and password algorithm a TURN server accepted an authenticated request
+/// with, and the user name and password they were used with: what RFC 8489 §9.2.3.2 has a
+/// client cache "for subsequent communications with the server". A later client to the same
+/// server with the same login starts its Allocate with them
+/// ([`Client::use_cached_credential`]) instead of an unauthenticated request that draws a 401,
+/// one round trip less. It is taken only by a client of the same server address and login.
+#[derive(Clone)]
+pub struct CachedCredential {
+    server: SocketAddr,
+    credential: Arc<Credential>,
+}
+
+impl CachedCredential {
+    /// The server the credential was accepted by.
+    pub fn server(&self) -> SocketAddr {
+        self.server
+    }
+
+    /// Whether `other` is for the same server address and the same login, so that the later
+    /// of the two replaces the earlier in a cache.
+    pub fn is_for_same_server_and_login(&self, other: &CachedCredential) -> bool {
+        self.server == other.server && self.credential.has_login_of(&other.credential)
+    }
+}
+
+impl std::fmt::Debug for CachedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The key and the password stay out of logs.
+        f.debug_struct("CachedCredential")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request answered with a server error (500 to 599), to be sent again as a new
@@ -529,7 +571,40 @@ impl Client {
             server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
             resends: Vec::new(),
             unauthenticated_allocations: false,
+            accepted: None,
+            start_with: None,
         })
+    }
+
+    /// The credential the server accepted the last allocation of this client with: its realm,
+    /// nonce and password algorithm, with this client's login (RFC 8489 §9.2.3.2). `None`
+    /// before an authenticated Allocate succeeded, and for an allocation the server granted
+    /// without a credential.
+    pub fn cached_credential(&self) -> Option<CachedCredential> {
+        self.accepted.clone()
+    }
+
+    /// Starts this client's Allocates with `cached`, the credential another client's
+    /// authenticated request to the same server succeeded with (RFC 8489 §9.2.3.2: "The
+    /// client SHOULD cache the username, password, realm, and nonce for subsequent
+    /// communications with the server. When the client sends a subsequent request, it MUST
+    /// include ... these cached values"): the first Allocate carries the credential, and the
+    /// 401 round trip of a first request (§9.2.3.1) is saved. Taken only when `cached` is of
+    /// this client's TURN server address and of the same user name, password and accepted
+    /// password algorithms; returns whether it was taken.
+    ///
+    /// A 438 (Stale Nonce) to such an Allocate is answered with the new nonce (§9.2.5). A 401
+    /// to it (the server no longer knows the realm or the nonce) sends the request again as
+    /// a request made after a first 401, so a cached credential costs at most the round trip
+    /// it was to save.
+    pub fn use_cached_credential(&mut self, cached: &CachedCredential) -> bool {
+        let same = self.turn_serv_addr == Some(cached.server)
+            && cached.credential.is_for(&self.login)
+            && cached.credential.is_established();
+        if same {
+            self.start_with = Some(cached.credential.clone());
+        }
+        same
     }
 
     /// How many times a request answered with a server error (500 to 599) is sent again

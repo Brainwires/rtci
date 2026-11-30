@@ -167,6 +167,13 @@ struct Probe {
     /// the binding is next refreshed ([`SRFLX_REFRESH`]), until ICE of the transport has
     /// completed.
     refresh: Option<(SocketAddr, Instant)>,
+    /// What the probe was for the generation before the one it was last taken for: its
+    /// ufrag, whether it was done, and the address it had found. A rollback of the local ICE
+    /// restart brings it back (`revert_srflx_generation`).
+    before_restart: Option<(String, bool, Option<SocketAddr>)>,
+    /// The keepalive of that generation's binding ([`Probe::refresh`]), brought back with it
+    /// (RFC 8445 section 5.1.1.4: kept alive until ICE processing has completed).
+    refresh_before_restart: Option<(SocketAddr, Instant)>,
 }
 
 impl Probe {
@@ -315,6 +322,9 @@ impl EngineSrflx {
                         found.push((mapped, p.url_string()));
                     }
                 } else {
+                    p.before_restart =
+                        Some((p.ufrag.clone(), p.state == ProbeState::Done, p.mapped));
+                    p.refresh_before_restart = p.refresh;
                     p.ufrag = ufrag.to_owned();
                     // One still on its way answers for the new generation; one that is done
                     // starts over, from the name (RFC 8445 section 9: the new generation's
@@ -346,6 +356,8 @@ impl EngineSrflx {
                 kept: None,
                 error: None,
                 refresh: None,
+                before_restart: None,
+                refresh_before_restart: None,
             });
         }
         found
@@ -489,6 +501,8 @@ impl RTCPeerConnection {
             kept: None,
             error: None,
             refresh: None,
+            before_restart: None,
+            refresh_before_restart: None,
         });
         self.drive_srflx(now);
     }
@@ -639,6 +653,13 @@ impl RTCPeerConnection {
             .srflx
             .probes
             .retain(|p| ids.contains(&p.transport));
+        // RFC 9429 sections 4.1.1 and 3.5.4: nothing goes to a server before the first local
+        // description unless the application asked (`early_candidates`); the probes wait and
+        // start with the description.
+        if !self.engine_gathering_allowed() {
+            self.finish_deferred_gathering();
+            return;
+        }
         for index in 0..self.streams.srflx.probes.len() {
             let probe = &mut self.streams.srflx.probes[index];
             if probe.state != ProbeState::Pending {
@@ -1125,6 +1146,83 @@ impl RTCPeerConnection {
             Base::Tcp(tcp_type) => self.announce_tcp_srflx(transport, base, tcp_type, mapped, &url),
         }
         self.drive_srflx(now);
+    }
+
+    /// RFC 9429 section 5.7: "Any resources or candidates that were allocated by the abandoned
+    /// local description are discarded". A local offer's ICE restart was rolled back: the
+    /// probes of `transport` taken for its generation `abandoned` go back to what they were
+    /// for `restored`. One that was on its way for `restored` goes on for it; one that had
+    /// found its address is done again with that address; one made for the abandoned
+    /// generation ends. The transactions and connections the abandoned generation started
+    /// end with them, so that a late answer is not announced for the restored session.
+    pub(crate) fn revert_srflx_generation(
+        &mut self,
+        transport: TransportId,
+        abandoned: &str,
+        restored: &str,
+    ) {
+        // The servers the restored generation took, not the abandoned one's.
+        self.streams
+            .srflx
+            .servers
+            .revert(transport, abandoned, restored);
+        let mut ended = vec![];
+        for p in self
+            .streams
+            .srflx
+            .probes
+            .iter_mut()
+            .filter(|p| p.transport == transport && p.ufrag == abandoned)
+        {
+            match p.before_restart.take() {
+                Some((ufrag, false, _)) if ufrag == restored => {
+                    p.ufrag = ufrag;
+                    continue;
+                }
+                Some((ufrag, true, mapped)) if ufrag == restored => {
+                    p.ufrag = ufrag;
+                    p.mapped = mapped;
+                    // The restored binding is kept alive again (RFC 8445 section 5.1.1.4).
+                    p.refresh = p.refresh_before_restart.take();
+                }
+                _ => {
+                    p.mapped = None;
+                    p.refresh = None;
+                }
+            }
+            p.refresh_before_restart = None;
+            p.state = ProbeState::Done;
+            p.race = None;
+            p.query = None;
+            p.discovery = None;
+            ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
+        }
+        for id in ended {
+            self.streams.table.close(id);
+        }
+    }
+
+    /// Ends every probe of `on`, with its transactions and connections, and forgets what it
+    /// announced and the servers its generation took: the gathering of a rolled-back first
+    /// local offer is discarded (RFC 9429 section 5.7).
+    pub(crate) fn end_srflx_of(&mut self, on: TransportId) {
+        let mut ended = vec![];
+        for p in self
+            .streams
+            .srflx
+            .probes
+            .iter_mut()
+            .filter(|p| p.transport == on)
+        {
+            ended.extend(p.attempts.drain(..).filter_map(|a| a.stream));
+            ended.extend(p.kept.take().map(|(id, _)| id));
+        }
+        self.streams.srflx.probes.retain(|p| p.transport != on);
+        self.streams.srflx.announced.retain(|(t, _, _, _)| *t != on);
+        self.streams.srflx.servers.forget(on);
+        for id in ended {
+            self.streams.table.close(id);
+        }
     }
 
     /// A passive or simultaneous-open server-reflexive candidate, and (RFC 6544 section 5.2)
@@ -1732,6 +1830,8 @@ mod tests {
                 SettingEngineBuilder::new()
                     .with_answering_dtls_role(RTCDtlsRole::Server)
                     .with_tcp_simultaneous_open(false)
+                    // The probes go before the local description, as the test needs.
+                    .with_gathering_before_local_description(true)
                     .build(),
             )
             .build(now)
@@ -1846,6 +1946,9 @@ mod tests {
             .build(now)
             .unwrap();
         pc.create_data_channel("software", None).unwrap();
+        // RFC 9429 section 3.5.4: the probes start with the local description.
+        let offer = pc.create_offer(None).unwrap();
+        pc.set_local_description(now, offer).unwrap();
         pc.add_local_candidate(RTCIceCandidateInit {
             candidate: "candidate:1 1 udp 2130706431 127.0.0.1 5000 typ host".to_owned(),
             ..Default::default()

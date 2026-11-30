@@ -51,16 +51,16 @@ whole session reproducible in a test without a socket or a sleep.
 
 ## Status
 
-As of 2026-11-26 the workspace is audited clause by clause against 113 specifications (the W3C WebRTC
+As of 2026-11-30 the workspace is audited clause by clause against 113 specifications (the W3C WebRTC
 API, statistics, extensions, encoded transform and SVC specifications, and the IETF RFCs and drafts
 WebRTC uses); every row names the code and the test that proves it. From
 [docs/conformance/audit/COUNTS.md](docs/conformance/audit/COUNTS.md), of the rows that bind this engine:
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5138 | 5138 (100.0 %) | 5098 (99.2 %) |
-| SHOULD | 1009 | 1009 (100.0 %) | 996 (98.7 %) |
-| MAY | 611 | 510 (83.5 %) | 507 (83.0 %) |
+| MUST | 5178 | 5178 (100.0 %) | 5138 (99.2 %) |
+| SHOULD | 1033 | 1033 (100.0 %) | 1018 (98.5 %) |
+| MAY | 612 | 511 (83.5 %) | 508 (83.0 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
 browser or a deployed peer cannot interoperate with it by default. 0 MUST rows are open (0 untested,

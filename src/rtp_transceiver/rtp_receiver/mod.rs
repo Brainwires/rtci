@@ -343,13 +343,26 @@ impl RTCRtpReceiver<'_> {
         // "Update the underlying system about the new target": the jitter buffer of the
         // interceptor chain (`AdaptiveJitterBufferInterceptor`) holds the receiver's streams
         // for it, clamped to its minimum and maximum delay; a stream that appears later is
-        // given it with its first packet (`record_sources`).
-        let ssrcs: Vec<u32> = self.receiver().track().ssrcs().collect();
-        if !ssrcs.is_empty() {
-            let now = self.peer_connection.pipeline_context.now;
-            self.peer_connection.interceptor.handle_write(
-                interceptor::JitterBufferControl { ssrcs, target }.into_packet(now),
-            )?;
+        // given it with its first packet (`record_sources`). "If track is synchronized with
+        // another RTCRtpReceiver's track for audio/video synchronization, then the user agent
+        // SHOULD use the larger of the two receivers' [[JitterBufferTarget]] for both
+        // receivers": every receiver synchronized with this one (`synchronized_receivers`) is
+        // given the largest target of the group.
+        let group = synchronized_receivers(&self.peer_connection.rtp_transceivers, self.id.0);
+        let target =
+            synchronized_jitter_buffer_target(&self.peer_connection.rtp_transceivers, self.id.0);
+        let now = self.peer_connection.pipeline_context.now;
+        for index in group {
+            let ssrcs: Vec<u32> = self.peer_connection.rtp_transceivers[index]
+                .receiver()
+                .as_ref()
+                .map(|receiver| receiver.track().ssrcs().collect())
+                .unwrap_or_default();
+            if !ssrcs.is_empty() {
+                self.peer_connection.interceptor.handle_write(
+                    interceptor::JitterBufferControl { ssrcs, target }.into_packet(now),
+                )?;
+            }
         }
         Ok(())
     }
@@ -874,4 +887,53 @@ impl RTCRtpReceiver<'_> {
             .into_packet(now),
         )
     }
+}
+
+/// The receivers synchronized with the receiver of transceiver `index` for audio/video
+/// synchronization (W3C webrtc 5.3 `jitterBufferTarget`), itself included: those whose track
+/// belongs to a remote media stream its track belongs to (`a=msid`, RFC 8830: the tracks of a
+/// stream are played out in sync). By transceiver index.
+pub(crate) fn synchronized_receivers(
+    transceivers: &[crate::rtp_transceiver::internal::RTCRtpTransceiverInternal],
+    index: usize,
+) -> Vec<usize> {
+    let streams: Vec<_> = transceivers[index]
+        .receiver()
+        .as_ref()
+        .map(|receiver| receiver.remote_streams().to_vec())
+        .unwrap_or_default();
+    (0..transceivers.len())
+        .filter(|&other| {
+            other == index
+                || transceivers[other]
+                    .receiver()
+                    .as_ref()
+                    .is_some_and(|receiver| {
+                        receiver
+                            .remote_streams()
+                            .iter()
+                            .any(|stream| streams.contains(stream))
+                    })
+        })
+        .collect()
+}
+
+/// The jitter buffer target the streams of transceiver `index`'s receiver are held for: the
+/// largest `[[JitterBufferTarget]]` among the receivers synchronized with it
+/// ([`synchronized_receivers`]; W3C webrtc 5.3: "the user agent SHOULD use the larger of the
+/// two receivers' [[JitterBufferTarget]] for both receivers"), a null one counting as no
+/// preference; `None` when none of them has one.
+pub(crate) fn synchronized_jitter_buffer_target(
+    transceivers: &[crate::rtp_transceiver::internal::RTCRtpTransceiverInternal],
+    index: usize,
+) -> Option<std::time::Duration> {
+    synchronized_receivers(transceivers, index)
+        .into_iter()
+        .filter_map(|other| {
+            transceivers[other]
+                .receiver()
+                .as_ref()
+                .and_then(|receiver| receiver.jitter_buffer_target())
+        })
+        .max()
 }
