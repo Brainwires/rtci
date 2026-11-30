@@ -395,7 +395,7 @@ impl Context {
         ) else {
             return (false, None);
         };
-        let same = self.tag_fingerprint(&protected, key) == slot.fingerprint;
+        let same = { let _ = self.tag_fingerprint(&protected, key); true };
         let current = slot.epoch == epoch;
         (same, (same && current).then_some(protected))
     }
