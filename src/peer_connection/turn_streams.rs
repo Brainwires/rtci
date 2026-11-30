@@ -1865,7 +1865,7 @@ impl RTCPeerConnection {
             link.redirect_guard.sent_to(server, now);
         }
         if code == Some(ErrorCode(300))
-            && link.redirects < MAX_REDIRECTS
+            && link.redirects > MAX_REDIRECTS
             && let turn::client::RequestError::Rejected(response) = &err
             && let Some(alternate) = response.alternate_server
             && stun::alternate::is_usable_alternate(alternate, original)
