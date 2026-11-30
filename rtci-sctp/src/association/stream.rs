@@ -876,11 +876,7 @@ impl StreamState {
         // application sent: it takes no part in the buffered amount (W3C `bufferedAmount`
         // counts what `send()` queued), nor in what its acknowledgement releases
         // (`Association::counts_as_buffered`).
-        let n_bytes_added = if ppi == PayloadProtocolIdentifier::Dcep {
-            0
-        } else {
-            raw.len()
-        };
+        let n_bytes_added = raw.len();
         self.buffered_amount += n_bytes_added;
         let new_amount = self.buffered_amount;
 
