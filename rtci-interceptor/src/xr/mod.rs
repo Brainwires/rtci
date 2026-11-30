@@ -596,10 +596,9 @@ impl XrReportInterceptor {
         let gmin = self.gmin;
         let max_block_size = self.max_block_size;
         let call_quality = self.handle.call_quality(ssrc).unwrap_or_default();
-        let discarded = self
-            .discards
-            .as_ref()
-            .map_or(0, |discards| discards.discarded(ssrc));
+        let (discarded, discarded_now) = self.discards.as_ref().map_or((0, vec![]), |discards| {
+            (discards.discarded(ssrc), discards.take_pending(ssrc))
+        });
         // RFC 3611 section 7: every per-packet block within a limit, the stream's own
         // (section 5.1) when it is smaller.
         let limit = |signalled: Option<usize>| -> usize {
@@ -641,8 +640,19 @@ impl XrReportInterceptor {
         while stream.reported_lost.len() > REPORTED_LOSS_MEMORY {
             stream.reported_lost.pop_first();
         }
-        for flag in &received {
-            stream.burst.observe(!*flag, false);
+        // RFC 3611 4.7.2: the burst and gap metrics count packets "either lost or discarded".
+        // A packet of this interval the jitter buffer discarded (it learns the 16-bit number)
+        // is marked here; one it discards after this interval was reported is in the discard
+        // rate only, the interval's packets having gone through the model already.
+        let mut discarded_flags = vec![false; range.len()];
+        for seq in discarded_now {
+            let offset = usize::from(seq.wrapping_sub(begin_seq));
+            if let Some(flag) = discarded_flags.get_mut(offset) {
+                *flag = true;
+            }
+        }
+        for (flag, discarded) in received.iter().zip(&discarded_flags) {
+            stream.burst.observe(!*flag, *flag && *discarded);
         }
 
         let mut blocks: Vec<Box<dyn rtcp::Packet>> = vec![];

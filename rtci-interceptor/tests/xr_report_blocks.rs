@@ -139,7 +139,8 @@ fn one_late_and_two_copies() -> Vec<(u16, u64)> {
 /// fields MUST be populated". With the engine's jitter buffer (either kind) and the XR
 /// generator sharing a discard count: packet 10, arriving after its turn, is the one discard
 /// of 50 expected (256 / 50: 5); the copies of 20 and 30 are duplicates, not discards. The late
-/// packet arrived, so it is not lost either: the loss rate stays 0.
+/// packet arrived, so it is not lost either: the loss rate stays 0. Section 4.7.2 counts it in
+/// the gap density, whose packets are those "either lost or discarded".
 #[test]
 fn the_discard_rate_is_the_jitter_buffers_discards_over_the_packets_expected() {
     let xr = |discards: &JitterBufferDiscards| {
@@ -181,6 +182,13 @@ fn the_discard_rate_is_the_jitter_buffers_discards_over_the_packets_expected() {
             (5, 0),
             (first.discard_rate, first.loss_rate),
             "adaptive {adaptive}: one discard of 50 expected, nothing lost"
+        );
+        // Section 4.7.2: the gap density is the fraction of the gaps' packets "either lost or
+        // discarded"; the discard alone, with no burst, is the gap's (1 of 50: 5).
+        assert_eq!(
+            (5, 0),
+            (first.gap_density, first.burst_density),
+            "adaptive {adaptive}: the discard is in the gap metrics"
         );
     }
 }

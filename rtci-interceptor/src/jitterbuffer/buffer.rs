@@ -84,9 +84,9 @@ pub struct JitterBuffer {
     stats: JitterBufferStats,
     /// The positions played out most recently: a late packet at one of them is a copy.
     played_out: PlayedOut,
-    /// Packets discarded since [`Self::take_discards`] last asked, duplicates excluded (RFC
-    /// 3611 section 4.7.1, discard rate).
-    discards: u64,
+    /// The sequence numbers of the packets discarded since [`Self::take_discards`] last
+    /// asked, duplicates excluded (RFC 3611 sections 4.7.1 and 4.7.2).
+    discards: Vec<u16>,
 }
 
 /// Summarises the buffer rather than dumping its contents: `TaggedPacket` is not `Debug`, and a
@@ -117,7 +117,7 @@ impl JitterBuffer {
             state: State::Buffering,
             stats: JitterBufferStats::default(),
             played_out: PlayedOut::default(),
-            discards: 0,
+            discards: Vec::new(),
         }
     }
 
@@ -178,7 +178,7 @@ impl JitterBuffer {
             // A copy of a packet played out is a duplicate; any other packet missed its turn
             // and is discarded (RFC 3611 section 4.7.1, "late ... arrival").
             if !self.played_out.contains(extended) {
-                self.discards += 1;
+                self.discards.push(sequence_number);
             }
             return Err(Rejected::Late);
         }
@@ -199,12 +199,12 @@ impl JitterBuffer {
                 .expect("capacity is at least 1, so a full buffer is non-empty");
             if extended < oldest {
                 self.stats.overflow += 1;
-                self.discards += 1;
+                self.discards.push(sequence_number);
                 return Err(Rejected::Overflow);
             }
             self.packets.remove(&oldest);
             self.stats.overflow += 1;
-            self.discards += 1;
+            self.discards.push(oldest as u16);
         }
 
         self.packets.insert(extended, packet);
@@ -341,7 +341,8 @@ impl JitterBuffer {
     /// but what the buffer has coped with so far is still worth reporting.
     pub fn reset(&mut self) {
         // What was held is never played out: discarded (RFC 3611 section 4.7.1).
-        self.discards += self.packets.len() as u64;
+        self.discards
+            .extend(self.packets.keys().map(|extended| *extended as u16));
         self.played_out.clear();
         self.packets.clear();
         self.extender = SequenceExtender::new();
@@ -352,7 +353,7 @@ impl JitterBuffer {
     /// The packets discarded since the last call, a second copy of a packet excluded: those
     /// that arrived after their position was played past, those a full buffer dropped and
     /// those [`Self::reset`] dropped unplayed (RFC 3611 section 4.7.1, discard rate).
-    pub(crate) fn take_discards(&mut self) -> u64 {
+    pub(crate) fn take_discards(&mut self) -> Vec<u16> {
         std::mem::take(&mut self.discards)
     }
 

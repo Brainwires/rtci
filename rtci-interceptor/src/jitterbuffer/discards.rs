@@ -51,7 +51,20 @@ use std::sync::{Arc, Mutex};
 /// [`XrReportBuilder::with_jitter_buffer_discards`]: crate::XrReportBuilder::with_jitter_buffer_discards
 #[derive(Debug, Clone, Default)]
 pub struct JitterBufferDiscards {
-    counts: Arc<Mutex<HashMap<u32, u64>>>,
+    streams: Arc<Mutex<HashMap<u32, StreamDiscards>>>,
+}
+
+/// How many of a stream's discarded sequence numbers wait for the XR generator: it takes them
+/// at each report (once a second by default), so this is room for far more than one interval.
+pub(crate) const PENDING_DISCARDS: usize = 4096;
+
+#[derive(Debug, Default)]
+struct StreamDiscards {
+    /// Discarded since the stream was bound.
+    total: u64,
+    /// The sequence numbers discarded since the XR generator last took them, for the burst
+    /// and gap metrics (RFC 3611 section 4.7.2: packets "either lost or discarded").
+    pending: VecDeque<u16>,
 }
 
 impl JitterBufferDiscards {
@@ -62,13 +75,29 @@ impl JitterBufferDiscards {
 
     /// The packets of the remote stream `ssrc` discarded so far, duplicates excluded.
     pub fn discarded(&self, ssrc: u32) -> u64 {
-        self.lock().get(&ssrc).copied().unwrap_or(0)
+        self.lock().get(&ssrc).map_or(0, |stream| stream.total)
     }
 
-    pub(crate) fn add(&self, ssrc: u32, packets: u64) {
-        if packets > 0 {
-            *self.lock().entry(ssrc).or_insert(0) += packets;
+    /// The packets with these sequence numbers were discarded.
+    pub(crate) fn record(&self, ssrc: u32, sequence_numbers: Vec<u16>) {
+        if sequence_numbers.is_empty() {
+            return;
         }
+        let mut streams = self.lock();
+        let stream = streams.entry(ssrc).or_default();
+        stream.total += sequence_numbers.len() as u64;
+        stream.pending.extend(sequence_numbers);
+        while stream.pending.len() > PENDING_DISCARDS {
+            stream.pending.pop_front();
+        }
+    }
+
+    /// The sequence numbers discarded since the last call, oldest first.
+    pub(crate) fn take_pending(&self, ssrc: u32) -> Vec<u16> {
+        self.lock()
+            .get_mut(&ssrc)
+            .map(|stream| stream.pending.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// A stream bound again starts its count again ("since the beginning of reception").
@@ -76,8 +105,8 @@ impl JitterBufferDiscards {
         self.lock().remove(&ssrc);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, u64>> {
-        self.counts
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, StreamDiscards>> {
+        self.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

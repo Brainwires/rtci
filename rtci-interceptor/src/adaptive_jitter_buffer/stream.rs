@@ -62,9 +62,9 @@ pub(crate) struct JitterBufferStream {
     ramping: bool,
     /// The sequence numbers released most recently: a late packet with one of them is a copy.
     played_out: PlayedOut,
-    /// Packets discarded since [`Self::take_discards`] last asked, duplicates excluded (RFC
-    /// 3611 section 4.7.1, discard rate).
-    discards: u64,
+    /// The sequence numbers of the packets discarded since [`Self::take_discards`] last
+    /// asked, duplicates excluded (RFC 3611 sections 4.7.1 and 4.7.2).
+    discards: Vec<u16>,
 }
 
 impl JitterBufferStream {
@@ -91,7 +91,7 @@ impl JitterBufferStream {
             applied: None,
             ramping: false,
             played_out: PlayedOut::default(),
-            discards: 0,
+            discards: Vec::new(),
         }
     }
 
@@ -215,7 +215,7 @@ impl JitterBufferStream {
             // A copy of a packet released is a duplicate; any other packet missed its turn
             // and is discarded (RFC 3611 section 4.7.1, "late ... arrival").
             if !self.played_out.contains(u64::from(seq)) {
-                self.discards += 1;
+                self.discards.push(seq);
             }
             return false;
         }
@@ -248,7 +248,7 @@ impl JitterBufferStream {
         if self.buffer.len() >= MAX_BUFFERED_PACKETS {
             // Overflow (RFC 3611 section 4.7.1), unless the packet is a copy of one held.
             if !self.buffer.iter().any(|(s, _, _, _)| *s == seq) {
-                self.discards += 1;
+                self.discards.push(seq);
             }
             return false;
         }
@@ -288,7 +288,7 @@ impl JitterBufferStream {
     /// The packets discarded since the last call, a second copy of a packet excluded: those
     /// that arrived after a later one was released and those a full buffer refused (RFC 3611
     /// section 4.7.1, discard rate).
-    pub(crate) fn take_discards(&mut self) -> u64 {
+    pub(crate) fn take_discards(&mut self) -> Vec<u16> {
         std::mem::take(&mut self.discards)
     }
 

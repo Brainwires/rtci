@@ -213,7 +213,7 @@ impl<P: Interceptor> JitterBufferInterceptor<P> {
             // buffer is full.
             let discarded = stream.take_discards();
             if let Some(discards) = &self.discards {
-                discards.add(ssrc, discarded);
+                discards.record(ssrc, discarded);
             }
             return Ok(());
         }

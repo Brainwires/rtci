@@ -580,7 +580,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packets discarded (copies of a packet excluded) over the packets expected. Without the
   handle the rate stays 0. The loss rate since the beginning of reception now takes back a
   packet reported lost that arrives later (among the last 4096 reported lost), so a packet is
-  lost only when it never comes, well after a jitter buffer would discard it.
+  lost only when it never comes, well after a jitter buffer would discard it. The burst and
+  gap metrics (section 4.7.2, packets "either lost or discarded") count the discards too
+  (audit row RFC3611-4.7.2-2). The engine builds no jitter buffer; an application that adds
+  one replaces the default XR generator with one given the same handle (example on
+  `configure_extended_reports`).
 
 - **A transport an answer closes sends the goodbyes of its mDNS names**
   (`conf/truth-3-rtp-sdp-jsep`). RFC 6762 section 10.1: the closed transport's ICE agent was

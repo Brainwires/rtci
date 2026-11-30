@@ -282,7 +282,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for JitterBufferInterceptor {
         // unplayed packets, an overflow, the arrival itself when its turn has passed).
         let discarded = stream.buffer.take_discards();
         if let Some(discards) = &self.discards {
-            discards.add(ssrc, discarded);
+            discards.record(ssrc, discarded);
         }
         match pushed {
             Ok(extended) => {
