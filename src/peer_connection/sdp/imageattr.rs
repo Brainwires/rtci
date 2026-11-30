@@ -168,7 +168,7 @@ pub(crate) fn imageattr_send_resolution(
         }
         let (min_x, max_x) = bounds(&set.x);
         let (min_y, max_y) = bounds(&set.y);
-        if width < min_x || height < min_y {
+        if width < min_x.min(1) || height < min_y.min(1) {
             continue;
         }
         if width <= max_x && height <= max_y {
