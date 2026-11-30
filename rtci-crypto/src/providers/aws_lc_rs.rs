@@ -270,6 +270,14 @@ struct AwsLcRsHmac {
     output_len: usize,
 }
 
+impl Drop for AwsLcRsHmac {
+    /// The key is retired: what its MACs left on the private stacks is wiped (AWS-LC cleanses
+    /// the context itself when the field drops).
+    fn drop(&mut self) {
+        crate::key_retired();
+    }
+}
+
 impl Mac for AwsLcRsHmac {
     fn output_len(&self) -> usize {
         self.output_len
@@ -317,6 +325,13 @@ struct AwsLcRsHeaderMask {
     key: aead::quic::HeaderProtectionKey,
 }
 
+impl Drop for AwsLcRsHeaderMask {
+    /// The key is retired: what its masks left on the private stacks is wiped.
+    fn drop(&mut self) {
+        crate::key_retired();
+    }
+}
+
 impl HeaderMask for AwsLcRsHeaderMask {
     fn mask(
         &mut self,
@@ -344,6 +359,14 @@ impl HeaderMask for AwsLcRsHeaderMask {
 
 struct AwsLcRsAead {
     key: aead::LessSafeKey,
+}
+
+impl Drop for AwsLcRsAead {
+    /// The key is retired: what its records left on the private stacks is wiped (AWS-LC
+    /// cleanses the context itself when the field drops).
+    fn drop(&mut self) {
+        crate::key_retired();
+    }
 }
 
 impl AwsLcRsAead {

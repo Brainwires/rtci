@@ -335,6 +335,8 @@ impl<T> Drop for ErasedOnDrop<T> {
         // again.
         unsafe { self.slot.assume_init_drop() };
         self.overwrite();
+        // The key is retired: what its operations left on the private stacks is wiped too.
+        crate::key_retired();
     }
 }
 
@@ -828,6 +830,14 @@ type HmacSha1 = ::hmac::HmacReset<Sha1>;
 ///   is overwritten when it is dropped. That is the crates' doing, not this one's.
 pub(crate) struct RustCryptoHmacSha1 {
     keyed: HmacSha1,
+}
+
+impl Drop for RustCryptoHmacSha1 {
+    /// The key is retired: what its MACs left on the private stacks (the portable SHA-1 code)
+    /// is wiped; the states themselves are overwritten by `hmac` / `sha1` when the field drops.
+    fn drop(&mut self) {
+        crate::key_retired();
+    }
 }
 
 impl RustCryptoHmacSha1 {

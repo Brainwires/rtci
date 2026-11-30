@@ -273,6 +273,9 @@ impl Drop for DTLSConn {
     /// The master secret does not outlive the association in memory.
     fn drop(&mut self) {
         self.state.forget_secrets();
+        // Every key of the association is retired: the private stacks are wiped
+        // (`crypto::key_retired`), on every thread that handled its records.
+        crypto::key_retired();
     }
 }
 

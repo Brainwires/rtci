@@ -408,12 +408,15 @@ impl SFrameContext {
     /// same KID again would repeat nonces, and it is the application that must not do so
     /// (RFC 9605 section 9.1).
     pub fn remove_key(&mut self, kid: u64) -> bool {
-        self.keys.remove(&kid).is_some()
+        let removed = self.keys.remove(&kid).is_some();
+        crypto::key_retired();
+        removed
     }
 
     /// Removes every key whose KID `keep` returns `false` for.
     pub fn retain_keys(&mut self, mut keep: impl FnMut(u64) -> bool) {
         self.keys.retain(|kid, _| keep(*kid));
+        crypto::key_retired();
     }
 
     /// What the key stored under `kid` is for, if there is one.

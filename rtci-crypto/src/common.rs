@@ -285,6 +285,8 @@ impl<C> Drop for AesCtr<C> {
             }
         }
         compiler_fence(Ordering::SeqCst);
+        // The key is retired: what its records left on the private stacks is wiped too.
+        crate::key_retired();
     }
 }
 
@@ -309,6 +311,14 @@ where
 
 struct AesCbc {
     key: ExpandedAesKey,
+}
+
+impl Drop for AesCbc {
+    /// The key is retired: what its records left on the private stacks is wiped (the
+    /// schedule itself is overwritten by `aes` when the field drops).
+    fn drop(&mut self) {
+        crate::key_retired();
+    }
 }
 
 impl CbcCipher for AesCbc {
@@ -361,6 +371,14 @@ impl CbcCipher for AesCbc {
 enum CommonCcm {
     Full(Aes128Ccm),
     Short(Aes128Ccm8),
+}
+
+impl Drop for CommonCcm {
+    /// The key is retired: what its records left on the private stacks is wiped (the
+    /// schedule itself is overwritten by `aes` when the field drops).
+    fn drop(&mut self) {
+        crate::key_retired();
+    }
 }
 
 impl AeadCipher for CommonCcm {

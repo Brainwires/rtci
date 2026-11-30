@@ -598,6 +598,10 @@ impl Context {
             ));
         }
         self.keys.remove(at);
+        // The master key and its session keys are retired: what their packets left on the
+        // private stacks is wiped, on every thread (RFC 7714 section 13.1; the built-in
+        // providers say so when a keyed object is dropped, this covers an application's own).
+        crypto::key_retired();
         if self.sending_key > at {
             self.sending_key -= 1;
         }
@@ -833,6 +837,14 @@ fn check_mki(mki: &[u8]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+impl Drop for Context {
+    /// Every key of the context is retired: the private stacks of keyed operations are wiped,
+    /// on every thread that protected or unprotected its packets (`crypto::key_retired`).
+    fn drop(&mut self) {
+        crypto::key_retired();
+    }
 }
 
 fn new_cipher(

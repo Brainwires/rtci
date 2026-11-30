@@ -418,6 +418,9 @@ pub(crate) struct Conn13 {
 impl Drop for Conn13 {
     fn drop(&mut self) {
         self.forget_secrets();
+        // Every key of the association is retired: the private stacks are wiped
+        // (`crypto::key_retired`), on every thread that handled its records.
+        crypto::key_retired();
     }
 }
 
@@ -624,6 +627,10 @@ impl Conn13 {
 
     fn drop_write_epoch(&mut self, epoch: u64) {
         self.write.retain(|write| write.epoch != epoch);
+        // The epoch's keys are gone: what their records left on the private stacks goes too
+        // (the built-in providers say so when a keyed object is dropped; this covers an
+        // application's own provider).
+        crypto::key_retired();
     }
 
     /// Whether this side holds keys to read records of `epoch`.
@@ -634,6 +641,7 @@ impl Conn13 {
 
     fn drop_read_epoch(&mut self, epoch: u64) {
         self.read.retain(|read| read.epoch != epoch);
+        crypto::key_retired();
     }
 
     /// Drops the write keys of application epochs older than the current one that no
@@ -651,6 +659,7 @@ impl Conn13 {
                 || write.epoch < EPOCH_APPLICATION
                 || in_use.contains(&write.epoch)
         });
+        crypto::key_retired();
     }
 
     pub(crate) fn forget_secrets(&mut self) {
@@ -1627,6 +1636,7 @@ impl Conn13 {
             self.read.retain(|read| {
                 read.epoch < EPOCH_APPLICATION || read.epoch.saturating_add(1) >= epoch
             });
+            crypto::key_retired();
         }
 
         let number = RecordNumber { epoch, sequence };
