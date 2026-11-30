@@ -1959,7 +1959,31 @@ impl ReassemblyQueue {
         if let Some(key) = self.partial_candidates.first(threshold) {
             return Some(PartCandidate::UnorderedInterleaved(key));
         }
-        if let Some(tsn) = self.unordered_chunks.first_candidate(threshold) {
+        let begins: Vec<u32> = self
+            .unordered_chunks
+            .iter()
+            .filter(|c| c.beginning_fragment)
+            .map(|c| c.tsn)
+            .collect();
+        let mut found = None;
+        for begin in begins {
+            let mut bytes = 0;
+            for (i, c) in self.unordered_chunks.iter_from(begin).enumerate() {
+                walked(1);
+                if c.tsn != begin.wrapping_add(i as u32)
+                    || (i > 0 && c.beginning_fragment)
+                    || c.ending_fragment
+                {
+                    break;
+                }
+                bytes += c.user_data.len();
+            }
+            if bytes >= threshold && bytes > 0 {
+                found = Some(begin);
+                break;
+            }
+        }
+        if let Some(tsn) = found {
             return Some(PartCandidate::UnorderedData(tsn));
         }
         None
