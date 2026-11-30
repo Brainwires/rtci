@@ -4617,6 +4617,7 @@ impl RTCPeerConnection {
             }
         };
 
+        let generation = ufrag.clone();
         for mut rtc_candidate in added {
             let announced = self.active_announced_mut();
             announced
@@ -4668,7 +4669,7 @@ impl RTCPeerConnection {
                 url: url.map(str::to_owned),
                 ice_transport: Some(self.ice_transport().id),
             });
-            if let Some(event) = self.hold_in_pool(event) {
+            if let Some(event) = self.hold_in_pool(event, &generation) {
                 self.pipeline_context.event_outs.push_back(event);
             }
         }

@@ -42,12 +42,21 @@
 //!   description is of type "answer" and there are still remaining candidates in the ICE
 //!   candidate pool, discard them").
 //!
-//! Not pooled, in this engine: a second and further component (a pool size above one). The
-//! transports beyond the first exist only once `create_offer` or an applied remote offer made
-//! them, and the application has no handle to give them host candidates before that; they
-//! gather as usual, which RFC 9429 section 3.5.4 provides for ("If the pool becomes depleted,
-//! either because a larger-than-expected number of ICE components are used [...] the
-//! remaining candidates are gathered as usual").
+//! **Limit: one component.** The pool pre-gathers for the connection's first transport only,
+//! whatever the size above 0. With `max-bundle` (or a description that bundles every section)
+//! that is the only transport. The second and later components gather from
+//! `set_local_description` on, as RFC 9429 section 3.5.4 allows when the pool is depleted: "If
+//! the pool becomes depleted, either because a larger-than-expected number of ICE components
+//! are used or because the pool has not had enough time to gather candidates, the remaining
+//! candidates are gathered as usual." Their transports exist only once `create_offer` or an
+//! applied remote offer made them, and the application has no handle to give them host
+//! candidates before that.
+//!
+//! Without a pool nothing goes to a server before the first local description
+//! ([`RTCPeerConnection::engine_gathering_allowed`]), and outside the pool a candidate the
+//! engine gathers for an ICE generation no local description represents yet is held (W3C
+//! webrtc-pc 5.6 `[[EarlyCandidates]]`) and released when one does
+//! ([`RTCPeerConnection::release_early_candidates`]).
 
 use super::RTCPeerConnection;
 use super::event::RTCPeerConnectionEvent;
@@ -66,6 +75,10 @@ pub(crate) const POOL_KEEPALIVE: Duration = Duration::from_secs(10);
 pub(crate) enum PoolState {
     /// No local description yet: a non-zero size pre-gathers.
     Open,
+    /// No local description yet, and the size went back to zero after the pool gathered: what
+    /// it gathered from the servers was discarded, what it holds (the application's host
+    /// candidates) waits for the description, which gathers as without a pool.
+    Draining,
     /// The first local description gave the pooled transport no m= section: the pool waits for
     /// an answer, which discards it (RFC 9429 section 5.11).
     Remaining,
@@ -82,6 +95,12 @@ pub(crate) struct CandidatePool {
     held: Vec<RTCPeerConnectionEvent>,
     /// The application ended the transport's gathering while pooled.
     end_held: bool,
+    /// W3C `[[EarlyCandidates]]` of the engine's gathering outside the pool: the generation
+    /// (ufrag) and the event, until a local description represents the generation.
+    early: Vec<(String, RTCPeerConnectionEvent)>,
+    /// Set while the engine adds a candidate it gathered itself
+    /// (`add_engine_local_candidate`).
+    pub(crate) engine_candidate: bool,
 }
 
 impl CandidatePool {
@@ -91,6 +110,8 @@ impl CandidatePool {
             state: PoolState::Open,
             held: vec![],
             end_held: false,
+            early: vec![],
+            engine_candidate: false,
         }
     }
 }
@@ -107,10 +128,12 @@ impl RTCPeerConnection {
     /// Whether the pool holds what `transport` gathers: a non-zero size, the pooled transport,
     /// and no local description that took the pool yet.
     pub(crate) fn pools(&self, transport: TransportId) -> bool {
-        self.configuration.ice_candidate_pool_size > 0
-            && transport == self.candidate_pool.transport
-            && self.candidate_pool.state != PoolState::Spent
-            && !self.is_closed()
+        let holding = match self.candidate_pool.state {
+            PoolState::Open => self.configuration.ice_candidate_pool_size > 0,
+            PoolState::Draining | PoolState::Remaining => true,
+            PoolState::Spent => false,
+        };
+        holding && transport == self.candidate_pool.transport && !self.is_closed()
     }
 
     /// The pooled transport, while the pool holds its candidates.
@@ -124,17 +147,74 @@ impl RTCPeerConnection {
         self.candidate_pool.state == PoolState::Open && self.pools(self.candidate_pool.transport)
     }
 
-    /// Holds `event` when the active transport's candidates are pooled; returns it otherwise.
+    /// Holds `event`, the `icecandidate` event of a candidate of the active transport's ICE
+    /// generation `ufrag`, when the transport's candidates are pooled, or when the engine
+    /// gathered it and no local description represents its generation yet (W3C webrtc-pc 5.6:
+    /// "Otherwise, append candidate to connection.[[EarlyCandidates]]"); returns it otherwise.
+    /// The application's own candidates outside the pool are surfaced as it adds them: it
+    /// gathers and times them itself.
     pub(crate) fn hold_in_pool(
         &mut self,
         event: RTCPeerConnectionEvent,
+        ufrag: &str,
     ) -> Option<RTCPeerConnectionEvent> {
         if self.pools(self.pipeline_context.transports.active_id()) {
             self.candidate_pool.held.push(event);
             None
+        } else if self.candidate_pool.engine_candidate
+            && !self.local_ice_ufrags().iter().any(|u| u == ufrag)
+        {
+            self.candidate_pool.early.push((ufrag.to_owned(), event));
+            None
         } else {
             Some(event)
         }
+    }
+
+    /// W3C webrtc-pc 4.4.1.4 "release early candidates" (and 5.6): once a local description
+    /// was set (or rolled back), the held candidates of the engine's gathering whose ICE
+    /// generation the current or pending local description represents are surfaced, in order;
+    /// those of a generation no transport is in any more (an abandoned restart) are dropped;
+    /// the others wait for their description.
+    pub(crate) fn release_early_candidates(&mut self) {
+        if self.candidate_pool.early.is_empty() {
+            return;
+        }
+        let described = self.local_ice_ufrags();
+        let live: Vec<String> = self
+            .pipeline_context
+            .transports
+            .ids()
+            .into_iter()
+            .map(|id| {
+                self.ice_transport_of(id)
+                    .agent
+                    .get_local_credentials()
+                    .ufrag
+                    .clone()
+            })
+            .collect();
+        let mut waiting = vec![];
+        for (ufrag, event) in std::mem::take(&mut self.candidate_pool.early) {
+            if described.contains(&ufrag) {
+                self.pipeline_context.event_outs.push_back(event);
+            } else if live.contains(&ufrag) {
+                waiting.push((ufrag, event));
+            } else {
+                log::debug!("a held candidate of an abandoned ICE generation is dropped");
+            }
+        }
+        self.candidate_pool.early = waiting;
+    }
+
+    /// RFC 9429 sections 4.1.1 and 3.5.4: whether the engine may send its gathering requests
+    /// to STUN and TURN servers now: from the first local description on, before it only for
+    /// the pool the application asked for, or under
+    /// `SettingEngineBuilder::with_gathering_before_local_description`.
+    pub(crate) fn engine_gathering_allowed(&self) -> bool {
+        self.local_description_was_set
+            || self.pre_gathering()
+            || self.setting_engine.gathering_before_local_description
     }
 
     /// Holds the end of the active transport's gathering when its candidates are pooled
@@ -157,14 +237,23 @@ impl RTCPeerConnection {
         is_answer: bool,
         description: Option<&sdp::description::session::SessionDescription>,
     ) {
-        if self.candidate_pool.state != PoolState::Open {
+        let draining = self.candidate_pool.state == PoolState::Draining;
+        if self.candidate_pool.state != PoolState::Open && !draining {
             if is_answer {
                 self.discard_remaining_candidate_pool();
             }
             return;
         }
-        if self.configuration.ice_candidate_pool_size == 0 {
+        if self.configuration.ice_candidate_pool_size == 0 && !draining {
             self.candidate_pool.state = PoolState::Spent;
+            return;
+        }
+        if draining {
+            // Gathering as without a pool, from the description on: the held candidates go
+            // out with it and the engine asks its servers now.
+            self.hand_out_candidate_pool();
+            let transport = self.candidate_pool.transport;
+            self.with_transport(transport, |pc| pc.gather_srflx_again());
             return;
         }
         let used = self.pipeline_context.transports.default_id() == self.candidate_pool.transport
@@ -227,25 +316,30 @@ impl RTCPeerConnection {
         servers_changed: bool,
         policy_changed: bool,
     ) {
-        if self.candidate_pool.state != PoolState::Open || self.is_closed() {
+        let draining = self.candidate_pool.state == PoolState::Draining;
+        if (self.candidate_pool.state != PoolState::Open && !draining) || self.is_closed() {
             return;
         }
         let new_size = self.configuration.ice_candidate_pool_size;
-        if old_size > 0 && new_size == 0 {
-            // Only the TURN allocations are the pool's own (without a pool they wait for a
-            // local description); the rest is what the engine gathers without one, handed
-            // out as it would have been.
-            log::debug!("the candidate pool size is now zero: the pooled allocations go");
-            self.discard_pooled_engine_candidates(false, true, true);
-            let held = std::mem::take(&mut self.candidate_pool.held);
-            self.pipeline_context.event_outs.extend(held);
-            if std::mem::take(&mut self.candidate_pool.end_held) {
-                let transport = self.candidate_pool.transport;
-                self.with_transport(transport, |pc| pc.finish_local_gathering_after_streams());
+        if new_size == 0 {
+            if old_size > 0 && !draining {
+                // "if decreased, the now-superfluous candidates are discarded": without a pool
+                // nothing is asked of a server before the description, so what the pool
+                // gathered from its servers goes (the allocations deleted); the host candidates
+                // it holds wait for the description, which gathers as without a pool.
+                log::debug!("the candidate pool size is now zero: what it gathered goes");
+                self.discard_pooled_engine_candidates(true, true, true);
+                self.candidate_pool.state = PoolState::Draining;
             }
             return;
         }
-        if new_size == 0 {
+        if draining {
+            // A pool again: it gathers anew at once.
+            self.candidate_pool.state = PoolState::Open;
+            if policy_changed {
+                self.filter_candidate_pool_by_policy();
+            }
+            self.regather_candidate_pool();
             return;
         }
         if policy_changed {
@@ -256,8 +350,10 @@ impl RTCPeerConnection {
             self.discard_pooled_engine_candidates(true, true, true);
             self.regather_candidate_pool();
         } else if old_size == 0 {
-            // The pool opens: the TURN allocations start now (the server-reflexive probes
-            // started with their bases).
+            // The pool opens: the probes that waited for a description and the TURN
+            // allocations start now.
+            let now = self.pipeline_context.now;
+            self.drive_srflx(now);
             self.start_turn_links();
         }
     }

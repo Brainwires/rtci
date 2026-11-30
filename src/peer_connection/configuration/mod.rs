@@ -800,10 +800,23 @@ impl RTCConfigurationBuilder {
     /// (RFC 9429 section 4.1.18); after it, a different size is refused
     /// (`ErrModifyingICECandidatePoolSize`). The pool serves the first offer/answer exchange
     /// only, and an answer discards what the first description did not use (section 5.11).
-    /// One component is pooled whatever the size: the connection's first transport, which
-    /// carries every section once bundled; the transports of further components exist only
-    /// once `create_offer` or a remote offer made them, and gather as usual. See the module
-    /// documentation of `candidate_pool`.
+    /// **Limit: one component.** The pool pre-gathers for the connection's first transport
+    /// only, whatever the size above 0. With `max-bundle` (or a description that bundles
+    /// every section) that is the only transport. The second and later components (the
+    /// transports `balanced` or `max-compat` give further m= sections) gather from
+    /// `set_local_description` on, as RFC 9429 section 3.5.4 allows when the pool is
+    /// depleted: "If the pool becomes depleted, either because a larger-than-expected number
+    /// of ICE components are used or because the pool has not had enough time to gather
+    /// candidates, the remaining candidates are gathered as usual." Those transports exist
+    /// only once `create_offer` or a remote offer made them, and the application has no handle
+    /// to give them host candidates before that. See the module documentation of
+    /// `candidate_pool`.
+    ///
+    /// Without a pool (size 0) the engine sends nothing to a STUN or TURN server before the
+    /// first local description, whatever host candidates the application adds before it
+    /// (`SettingEngineBuilder::with_gathering_before_local_description` lets the STUN
+    /// requests go earlier); the candidates the engine gathers are surfaced only once a local
+    /// description represents their ICE generation (W3C webrtc-pc 5.6).
     ///
     /// # Examples
     ///

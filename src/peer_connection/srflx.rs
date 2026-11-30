@@ -639,6 +639,13 @@ impl RTCPeerConnection {
             .srflx
             .probes
             .retain(|p| ids.contains(&p.transport));
+        // RFC 9429 sections 4.1.1 and 3.5.4: nothing goes to a server before the first local
+        // description unless the application asked (the pool, or the setting); the probes wait
+        // and start with the description.
+        if !self.engine_gathering_allowed() {
+            self.finish_deferred_gathering();
+            return;
+        }
         for index in 0..self.streams.srflx.probes.len() {
             let probe = &mut self.streams.srflx.probes[index];
             if probe.state != ProbeState::Pending {
@@ -1637,6 +1644,8 @@ mod tests {
                 SettingEngineBuilder::new()
                     .with_answering_dtls_role(RTCDtlsRole::Server)
                     .with_tcp_simultaneous_open(false)
+                    // The probes go before the local description, as the test needs.
+                    .with_gathering_before_local_description(true)
                     .build(),
             )
             .build(now)
@@ -1751,6 +1760,9 @@ mod tests {
             .build(now)
             .unwrap();
         pc.create_data_channel("software", None).unwrap();
+        // RFC 9429 section 3.5.4: the probes start with the local description.
+        let offer = pc.create_offer(None).unwrap();
+        pc.set_local_description(now, offer).unwrap();
         pc.add_local_candidate(RTCIceCandidateInit {
             candidate: "candidate:1 1 udp 2130706431 127.0.0.1 5000 typ host".to_owned(),
             ..Default::default()

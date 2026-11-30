@@ -440,6 +440,8 @@ pub struct SettingEngine {
     pub(crate) stun_server_error_resends: u32,
     /// See [`SettingEngineBuilder::with_turn_unauthenticated_allocations`].
     pub(crate) turn_unauthenticated_allocations: bool,
+    /// See [`SettingEngineBuilder::with_gathering_before_local_description`].
+    pub(crate) gathering_before_local_description: bool,
     pub(crate) candidates: Candidates,
     pub(crate) ice: IceBehaviour,
     pub(crate) multicast_dns: MulticastDNS,
@@ -744,6 +746,7 @@ impl SettingEngine {
             turn_reallocation_delay: Duration::ZERO,
             stun_server_error_resends: stun::timer::DEFAULT_SERVER_ERROR_RESENDS,
             turn_unauthenticated_allocations: false,
+            gathering_before_local_description: false,
             candidates: Default::default(),
             ice: Default::default(),
             multicast_dns: Default::default(),
@@ -1171,6 +1174,26 @@ impl SettingEngineBuilder {
     /// (`rtci_turn::client::Client::set_unauthenticated_allocations`).
     pub fn with_turn_unauthenticated_allocations(mut self, accept: bool) -> Self {
         self.0.turn_unauthenticated_allocations = accept;
+        self
+    }
+
+    /// Whether the engine sends its STUN requests to the configuration's STUN servers before
+    /// the first local description, as soon as the application adds a host candidate. Off by
+    /// default.
+    ///
+    /// RFC 9429 section 4.1.1: pre-gathering "MUST only occur upon application request, and
+    /// therefore the default candidate pool size MUST be zero"; section 3.5.4 has gathering
+    /// begin with `set_local_description` otherwise. So by default, with an ICE candidate pool
+    /// size of zero, a host candidate added before the first local description gets its
+    /// server-reflexive probes from `set_local_description` on, and no TURN allocation either
+    /// (the pool, `RTCConfigurationBuilder::with_ice_candidate_pool_size`, is the request that
+    /// starts both earlier). On, the probes start when the host candidate is added, as before
+    /// rtci 0.5 (TURN still waits); the candidates found are held until the description all
+    /// the same (W3C webrtc-pc 5.6, `[[EarlyCandidates]]`). libwebrtc gathers nothing before
+    /// `SetLocalDescription` without a pool either (`pc/sdp_offer_answer.cc`: gathering starts
+    /// from `SdpOfferAnswerHandler::DoSetLocalDescription`, which calls `MaybeStartGathering`).
+    pub fn with_gathering_before_local_description(mut self, on: bool) -> Self {
+        self.0.gathering_before_local_description = on;
         self
     }
 

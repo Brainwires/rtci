@@ -109,6 +109,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Without an ICE candidate pool nothing goes to a STUN or TURN server before the first
+  `set_local_description`, and a candidate the engine gathers waits for a local description of
+  its ICE generation** (`conf/perf-4-ice-pool-turn`; RFC 9429 sections 4.1.1 and 3.5.4, W3C
+  webrtc-pc 5.6 and 4.4.1.4; audit rows RFC9429-4.1.1-2, WEBRTC-5.6-8, -5.6-10, -4.4.1.4-23,
+  -4.4.1.1-18, the last four were `n/a`). A host candidate added before the first local
+  description used to start the engine's STUN requests at once and its server-reflexive
+  candidates were surfaced then: pre-gathering without the application's request (RFC 9429
+  4.1.1: "this MUST only occur upon application request"). Now the probes start with the
+  description; `SettingEngineBuilder::with_gathering_before_local_description(true)` lets them
+  go earlier (TURN waited before and still does). A server-reflexive, relayed or ICE-TCP
+  candidate of the engine's for a generation no local description represents (before the first
+  description, or for an ICE restart whose offer or answer is not set yet) is held and surfaced
+  when the description is set; the application's own candidates are surfaced as it adds them,
+  as before.
+
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
@@ -701,8 +716,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state's move to "gathering". A size changed before the description takes effect at once (to
   zero: the pooled allocations are deleted), new servers discard the pool and gather from them,
   a new candidate policy filters it, an answer discards what the first description did not use,
-  and the pool serves the first exchange only. One component is pooled (the connection's first
-  transport). Default size 0: nothing changes without it. To use it, add the host candidates
+  and the pool serves the first exchange only. One component is pooled: the connection's first
+  transport, the only one under `max-bundle`; later components gather from the description, as
+  RFC 9429 3.5.4 allows when the pool is depleted. Default size 0: nothing changes without it. To use it, add the host candidates
   right after building the connection. `rtci-ice`: `Agent::forget_unconveyed_local_candidate`.
   Performance: ice-candidate-pool
 - **A later TURN allocation to a server the connection has authenticated with starts with the

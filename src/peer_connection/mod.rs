@@ -1604,6 +1604,13 @@ impl RTCPeerConnection {
                 let parsed = self.local_description().and_then(|d| d.parsed);
                 self.take_candidate_pool(sdp_type == RTCSdpType::Answer, parsed.as_ref());
             }
+            // W3C 4.4.1.4: release early candidates; RFC 9429 3.5.4: gathering begins with the
+            // description (the probes and allocations that waited for it start).
+            self.release_early_candidates();
+            if sdp_type != RTCSdpType::Rollback {
+                self.drive_srflx(now);
+                self.start_turn_links();
+            }
             // The local description lists the candidates gathered so far, and it is the one
             // the application sends: they are conveyed with it (RFC 8838 section 10).
             if sdp_type != RTCSdpType::Rollback {

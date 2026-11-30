@@ -404,7 +404,8 @@
 //! the transport's first section when sections are not bundled, see
 //! [`RTCPeerConnection::ice_transport_sections`]), signals each candidate the engine surfaces
 //! (`OnIceCandidateEvent`) to the peer, and ends a generation with an empty candidate. From a
-//! host candidate the engine gathers the rest by itself when it is configured to: the
+//! host candidate the engine gathers the rest by itself when it is configured to, from the
+//! first local description on (before it only with a candidate pool, below): the
 //! server-reflexive candidates of the STUN servers, the TURN allocations, the ICE-TCP
 //! candidates (through the stream interface).
 //!
@@ -418,6 +419,8 @@
 //! first transport right after building it (no `sdp_mid` is needed; nothing is surfaced
 //! until the description), then create and set the description when the call starts. The
 //! TURN allocations' two round trips and the STUN round trip leave the call set-up.
+//! The pool covers the connection's first transport only (the only one under `max-bundle`);
+//! later transports gather from the description on.
 //!
 //! ### A transport that needs new candidates
 //!

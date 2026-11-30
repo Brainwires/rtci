@@ -127,6 +127,16 @@ struct World {
 
 impl World {
     fn new(configuration: RTCConfiguration, delay: Duration, with_b: bool) -> Result<Self> {
+        Self::with_early_gathering(configuration, delay, with_b, false)
+    }
+
+    /// `early`: `SettingEngineBuilder::with_gathering_before_local_description` for A.
+    fn with_early_gathering(
+        configuration: RTCConfiguration,
+        delay: Duration,
+        with_b: bool,
+        early: bool,
+    ) -> Result<Self> {
         common::install_crypto_provider();
         let now = Instant::now();
         let pc_a = RTCPeerConnectionBuilder::new()
@@ -134,6 +144,7 @@ impl World {
             .with_setting_engine(
                 SettingEngineBuilder::new()
                     .with_tcp_candidate_gathering(false)
+                    .with_gathering_before_local_description(early)
                     .build(),
             )
             .build(now)?;
@@ -520,22 +531,129 @@ fn a_pool_size_raised_before_the_local_description_allocates_at_once() -> Result
     Ok(())
 }
 
-/// RFC 9429 section 4.1.18: "if decreased, the now-superfluous candidates are discarded". The
-/// pooled allocation is deleted (a Refresh of LIFETIME 0, RFC 8656 section 8) and its relayed
-/// candidate never surfaced; the rest is handed out as it would have been without a pool.
+/// RFC 9429 section 4.1.18: "if decreased, the now-superfluous candidates are discarded". Without
+/// a pool nothing goes to a server before the description, so what the pool gathered from its
+/// servers is superfluous: the allocation is deleted (a Refresh of LIFETIME 0, RFC 8656
+/// section 8) and the server-reflexive candidate dropped, nothing of it ever surfaced. The
+/// description then gathers as without a pool: the host candidate goes out with it, the STUN
+/// request and the allocation follow it.
 #[test]
 fn a_pool_size_lowered_to_zero_deletes_the_pooled_allocation() -> Result<()> {
     let mut w = World::new(config(1, RTCIceTransportPolicy::All), Duration::ZERO, false)?;
     w.a.add_local_candidate(host(A_HOST))?;
     w.run_for(Duration::from_secs(1))?;
     assert_eq!(w.server.allocations.len(), 1, "the pooled allocation");
+    assert_eq!(w.bindings_to(STUN), 1);
     w.a.set_configuration(config(0, RTCIceTransportPolicy::All))?;
     w.run_for(Duration::from_secs(1))?;
     assert_eq!(w.releases_to(TURN), 1, "deleted with LIFETIME 0");
     assert!(w.server.allocations.is_empty());
-    assert!(w.surfaced_of(RTCIceCandidateType::Relay).is_empty());
+    assert!(
+        w.surfaced.is_empty(),
+        "nothing surfaced before the description"
+    );
+    assert_eq!(w.bindings_to(STUN), 1, "no request since");
+    let sld = w.now;
+    w.signal()?;
+    w.run_for(Duration::from_secs(1))?;
     assert_eq!(w.surfaced_of(RTCIceCandidateType::Host).len(), 1);
     assert_eq!(w.surfaced_of(RTCIceCandidateType::Srflx).len(), 1);
+    assert_eq!(w.surfaced_of(RTCIceCandidateType::Relay).len(), 1);
+    assert!(w.surfaced.iter().all(|c| c.at >= sld));
+    assert_eq!(w.bindings_to(STUN), 2, "asked again from the description");
+    assert_eq!(
+        w.server.allocations.len(),
+        1,
+        "allocated again from the description"
+    );
+    Ok(())
+}
+
+/// RFC 9429 section 4.1.1 ("this MUST only occur upon application request, and therefore the
+/// default candidate pool size MUST be zero") and section 3.5.4: without a pool, a host
+/// candidate the application adds before the first local description sends nothing to the
+/// STUN or TURN server; its own host candidate is surfaced as it is added (the application
+/// gathers and times it). The description starts the requests.
+#[test]
+fn without_a_pool_no_server_is_asked_before_the_local_description() -> Result<()> {
+    let mut w = World::new(config(0, RTCIceTransportPolicy::All), Duration::ZERO, false)?;
+    w.a.add_local_candidate(host(A_HOST))?;
+    w.run_for(Duration::from_secs(5))?;
+    assert_eq!(w.bindings_to(STUN), 0, "no STUN request");
+    assert_eq!(w.allocates_to(TURN), 0, "no Allocate");
+    assert_eq!(w.surfaced_of(RTCIceCandidateType::Host).len(), 1);
+    assert!(w.surfaced_of(RTCIceCandidateType::Srflx).is_empty());
+    w.signal()?;
+    w.run_for(Duration::from_secs(1))?;
+    assert_eq!(w.bindings_to(STUN), 1);
+    assert_eq!(w.surfaced_of(RTCIceCandidateType::Srflx).len(), 1);
+    assert_eq!(w.surfaced_of(RTCIceCandidateType::Relay).len(), 1);
+    Ok(())
+}
+
+/// W3C webrtc-pc 5.6 ("If either connection.[[PendingLocalDescription]] or
+/// connection.[[CurrentLocalDescription]] are not null, and represent the ICE generation for
+/// which candidate was gathered, surface the candidate [...] Otherwise, append candidate to
+/// connection.[[EarlyCandidates]]") and 4.4.1.4 (release early candidates): with
+/// `with_gathering_before_local_description(true)` the STUN request leaves before the
+/// description, and the server-reflexive candidate it finds waits for the description, which
+/// surfaces it at once.
+#[test]
+fn a_candidate_the_engine_gathers_before_the_description_waits_for_it() -> Result<()> {
+    let mut w = World::with_early_gathering(
+        config(0, RTCIceTransportPolicy::All),
+        Duration::ZERO,
+        false,
+        true,
+    )?;
+    w.a.add_local_candidate(host(A_HOST))?;
+    w.run_for(Duration::from_secs(1))?;
+    assert_eq!(w.bindings_to(STUN), 1, "the setting sends it early");
+    assert_eq!(w.allocates_to(TURN), 0, "TURN waits for the description");
+    assert!(
+        w.surfaced_of(RTCIceCandidateType::Srflx).is_empty(),
+        "held in [[EarlyCandidates]]"
+    );
+    w.signal()?;
+    w.pass()?;
+    let srflx = w.surfaced_of(RTCIceCandidateType::Srflx);
+    assert_eq!(srflx.len(), 1);
+    assert_eq!(srflx[0].at, w.now, "released with the description");
+    Ok(())
+}
+
+/// W3C webrtc-pc 5.6 for an ICE restart: a server-reflexive candidate the engine gathers for
+/// the new generation before the description that carries it is applied (the restart offer
+/// created, not yet set) waits for it, then is surfaced.
+#[test]
+fn a_restart_candidate_gathered_before_its_description_waits_for_it() -> Result<()> {
+    let mut w = World::new(config(0, RTCIceTransportPolicy::All), Duration::ZERO, false)?;
+    w.signal()?;
+    w.a.add_local_candidate(host(A_HOST))?;
+    w.run_for(Duration::from_secs(1))?;
+    assert_eq!(w.surfaced_of(RTCIceCandidateType::Srflx).len(), 1);
+    w.a.restart_ice();
+    let offer = w.a.create_offer(None)?;
+    w.a.add_local_candidate(host("10.0.0.1:4002"))?;
+    w.run_for(Duration::from_secs(1))?;
+    assert_eq!(w.bindings_to(STUN), 2, "asked for the new generation");
+    assert_eq!(
+        w.surfaced_of(RTCIceCandidateType::Srflx).len(),
+        1,
+        "the new generation's candidate waits for its description"
+    );
+    w.a.set_local_description(w.now, offer)?;
+    w.pass()?;
+    let srflx = w.surfaced_of(RTCIceCandidateType::Srflx);
+    assert_eq!(srflx.len(), 2);
+    assert!(
+        srflx[1]
+            .init
+            .candidate
+            .contains("203.0.113.5 4002 typ srflx"),
+        "{}",
+        srflx[1].init.candidate
+    );
     Ok(())
 }
 
