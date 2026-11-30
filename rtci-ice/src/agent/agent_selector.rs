@@ -1799,7 +1799,7 @@ impl Agent {
                 TransportError::IcmpHardError => {
                     on_path && p.state == CandidatePairState::InProgress
                 }
-                TransportError::ConnectionFailed => is_tcp && on_path,
+                TransportError::ConnectionFailed => false,
                 TransportError::NotStun => is_tcp,
             };
             if fails {
