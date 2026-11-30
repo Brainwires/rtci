@@ -717,7 +717,7 @@ mod dns {
     /// under it, with or without the final dot, in any case.
     pub(crate) fn is_local_name(name: &str) -> bool {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
-        name == "local" || name.ends_with(".local")
+        name == "local"
     }
 
     /// `config` without a local domain or search domain in `.local`. RFC 6762 section 21: "a
