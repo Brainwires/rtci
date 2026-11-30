@@ -234,6 +234,10 @@ pub(crate) struct TurnLink {
     /// The servers this resolution's Allocate went to, against a redirection back to one of
     /// them (RFC 8489 section 10).
     redirect_guard: stun::alternate::RedirectGuard,
+    /// A `turn:` link over UDP made for one more UDP base of its transport (RFC 8828 section
+    /// 5.2, Mode 1: every interface reaches the TURN server): it allocates only from a base no
+    /// other link to the server uses, and fails when there is none.
+    extra_base: bool,
     /// The ALTERNATE-DOMAIN of the (authenticated) 300 this link followed: the name the
     /// alternate server's certificate is checked against over TLS or DTLS (RFC 8489 section
     /// 10). `None`: the URI's host.
@@ -246,6 +250,37 @@ pub(crate) struct TurnLink {
 }
 
 impl TurnLink {
+    fn new(transport: TransportId, url: Url, carrier: Carrier, relay_tcp: bool) -> Self {
+        Self {
+            transport,
+            url,
+            carrier,
+            dtls_attempts: vec![],
+            dtls: None,
+            udp_attempts: vec![],
+            relay_tcp,
+            data: vec![],
+            permitted: HashSet::new(),
+            state: LinkState::Pending,
+            race: None,
+            attempts: vec![],
+            client: None,
+            server: None,
+            link_local: None,
+            relay: None,
+            announced_ufrag: None,
+            query: None,
+            discovery: None,
+            held: HashMap::new(),
+            generation: None,
+            redirects: 0,
+            redirect_guard: stun::alternate::RedirectGuard::new(),
+            extra_base: false,
+            alternate_domain: None,
+            retiring: false,
+        }
+    }
+
     fn settled(&self) -> bool {
         matches!(self.state, LinkState::Failed | LinkState::Released) || self.relay.is_some()
     }
@@ -454,6 +489,20 @@ impl EngineTurn {
                 .any(|(b, s, at)| *b == base && *s == server && now < *at)
     }
 
+    /// Whether a link on datagrams uses, or is trying, the 5-tuple (`base`, `server`).
+    fn five_tuple_used(&self, base: SocketAddr, server: SocketAddr) -> bool {
+        self.links.iter().any(|l| {
+            l.on_datagrams()
+                && ((l.link_local == Some(base) && l.server == Some(server))
+                    || l.udp_attempts
+                        .iter()
+                        .any(|a| a.base == base && a.remote == server)
+                    || l.dtls_attempts
+                        .iter()
+                        .any(|a| a.base == base && a.remote == server))
+        })
+    }
+
     /// Whether `server` is held back at `now`.
     fn is_held_back(&self, server: SocketAddr, now: Instant) -> bool {
         self.held_back
@@ -528,36 +577,45 @@ impl EngineTurn {
                 &[false]
             };
             for &relay_tcp in kinds {
-                self.links.push(TurnLink {
-                    transport,
-                    url: url.clone(),
-                    carrier,
-                    dtls_attempts: vec![],
-                    dtls: None,
-                    udp_attempts: vec![],
-                    relay_tcp,
-                    data: vec![],
-                    permitted: HashSet::new(),
-                    state: LinkState::Pending,
-                    race: None,
-                    attempts: vec![],
-                    client: None,
-                    server: None,
-                    link_local: None,
-                    relay: None,
-                    announced_ufrag: None,
-                    query: None,
-                    discovery: None,
-                    held: HashMap::new(),
-                    generation: None,
-                    redirects: 0,
-                    redirect_guard: stun::alternate::RedirectGuard::new(),
-                    alternate_domain: None,
-                    retiring: false,
-                });
+                self.links
+                    .push(TurnLink::new(transport, url.clone(), carrier, relay_tcp));
             }
         }
         dropped
+    }
+
+    /// RFC 8828 section 5.2, Mode 1: "WebRTC MUST use all network interfaces to attempt
+    /// communication with STUN servers, TURN servers, or peers." Each `turn:` server over UDP
+    /// or DTLS of `transport` gets a link per usable UDP base (`usable`), one allocation from
+    /// each
+    /// interface the application gave a host candidate on; the links beyond the first are
+    /// `extra_base`.
+    fn add_links_for_bases(&mut self, transport: TransportId, usable: usize) {
+        let mut urls: Vec<(Url, Carrier)> = vec![];
+        for l in self.links.iter().filter(|l| {
+            l.transport == transport && l.on_datagrams() && !l.retiring && !l.extra_base
+        }) {
+            if !urls.iter().any(|(u, _)| same_url(u, &l.url)) {
+                urls.push((l.url.clone(), l.carrier));
+            }
+        }
+        for (url, carrier) in urls {
+            let have = self
+                .links
+                .iter()
+                .filter(|l| {
+                    l.transport == transport
+                        && l.carrier == carrier
+                        && !l.retiring
+                        && same_url(&l.url, &url)
+                })
+                .count();
+            for _ in have..usable {
+                let mut link = TurnLink::new(transport, url.clone(), carrier, false);
+                link.extra_base = true;
+                self.links.push(link);
+            }
+        }
     }
 
     /// Whether a link of `transport` is still on its way to a relayed candidate. A link over
@@ -917,6 +975,50 @@ impl RTCPeerConnection {
         for index in 0..self.streams.turn.links.len() {
             if self.streams.turn.links[index].state != LinkState::Connecting {
                 continue;
+            }
+            // A link for one more interface (`extra_base`) waits for its server's first link:
+            // once that has its allocation, it allocates on the same server address from
+            // another base of that family; if that failed, so has this one.
+            if self.streams.turn.links[index].extra_base {
+                let link = &self.streams.turn.links[index];
+                let primary = self.streams.turn.links.iter().find(|l| {
+                    l.transport == link.transport
+                        && l.carrier == link.carrier
+                        && !l.extra_base
+                        && !l.retiring
+                        && same_url(&l.url, &link.url)
+                });
+                match primary.map(|p| (p.state, p.server)) {
+                    Some((LinkState::OpenUdp | LinkState::OpenDtls, Some(server))) => {
+                        // No other interface of the server's family: nothing to do, quietly.
+                        let transport = link.transport;
+                        let turn = &self.streams.turn;
+                        let free = turn.udp_base(transport, server, |b| {
+                            self.turn_base_usable(transport, b) && !turn.five_tuple_used(b, server)
+                        });
+                        let idle = {
+                            let l = &self.streams.turn.links[index];
+                            l.udp_attempts.is_empty()
+                                && l.dtls_attempts.is_empty()
+                                && l.dtls.is_none()
+                                && l.client.is_none()
+                        };
+                        if free.is_none() && idle {
+                            self.streams.turn.links[index].state = LinkState::Failed;
+                            continue;
+                        }
+                        let link = &mut self.streams.turn.links[index];
+                        if idle {
+                            link.race =
+                                Some(HappyEyeballs::new(vec![server], CONNECTION_ATTEMPT_DELAY));
+                        }
+                    }
+                    Some((LinkState::Failed | LinkState::Released, _)) | None => {
+                        self.streams.turn.links[index].state = LinkState::Failed;
+                        continue;
+                    }
+                    _ => continue,
+                }
             }
             while let Some(addr) = self.streams.turn.links[index]
                 .race
@@ -1719,8 +1821,13 @@ impl RTCPeerConnection {
                 }
             }
         }
+        let announced = !announce.is_empty();
         for index in announce {
             self.announce_relay_candidate(index);
+        }
+        // A link waiting for its server's first allocation (`extra_base`) can go on.
+        if announced {
+            self.drive_turn_races(now);
         }
         for (index, peer, connection_id, attempt) in peers_ready {
             self.turn_tcp_peer_ready(index, peer, connection_id, attempt);
@@ -2244,9 +2351,12 @@ impl RTCPeerConnection {
         let taken = |links: &[TurnLink], base: SocketAddr| {
             links.iter().any(|l| {
                 l.on_datagrams()
-                    && l.client.is_some()
-                    && l.link_local == Some(base)
-                    && l.server == Some(server)
+                    && ((l.client.is_some()
+                        && l.link_local == Some(base)
+                        && l.server == Some(server))
+                        || l.udp_attempts
+                            .iter()
+                            .any(|a| a.base == base && a.remote == server))
             })
         };
         let now = self.pipeline_context.now;
@@ -2311,6 +2421,18 @@ impl RTCPeerConnection {
             .turn
             .note_udp_base(on, SocketAddr::new(ip, candidate.port()));
         self.start_turn_links();
+        let usable = self
+            .streams
+            .turn
+            .udp_bases
+            .iter()
+            .filter(|(t, b)| *t == on && self.turn_base_usable(on, *b))
+            .count();
+        let before = self.streams.turn.links.len();
+        self.streams.turn.add_links_for_bases(on, usable);
+        if self.streams.turn.links.len() > before {
+            self.start_turn_links();
+        }
     }
 
     /// The DTLS client configuration of a link to `host` (RFC 7350 section 4, RFC 8656
@@ -2394,7 +2516,16 @@ impl RTCPeerConnection {
             let l = &self.streams.turn.links[index];
             (l.transport, l.certificate_name().to_owned())
         };
-        let Some(base) = self.turn_free_udp_base(transport, addr) else {
+        let base = if self.streams.turn.links[index].extra_base {
+            // Only a base no other link to the server uses: one allocation per interface.
+            let turn = &self.streams.turn;
+            turn.udp_base(transport, addr, |b| {
+                self.turn_base_usable(transport, b) && !turn.five_tuple_used(b, addr)
+            })
+        } else {
+            self.turn_free_udp_base(transport, addr)
+        };
+        let Some(base) = base else {
             debug!("TURN over DTLS to {addr}: no UDP base of that family");
             return false;
         };
@@ -2777,7 +2908,18 @@ impl RTCPeerConnection {
     /// transport's UDP base of that family (RFC 8656 section 3.9). Returns whether it started.
     fn start_udp_attempt(&mut self, now: Instant, index: usize, addr: SocketAddr) -> bool {
         let transport = self.streams.turn.links[index].transport;
-        let Some(base) = self.turn_free_udp_base(transport, addr) else {
+        let base = if self.streams.turn.links[index].extra_base {
+            // Only a base no other link to the server uses: one allocation per interface.
+            let turn = &self.streams.turn;
+            turn.udp_base(transport, addr, |b| {
+                self.turn_base_usable(transport, b)
+                    && !turn.is_mismatched(b, addr, now)
+                    && !turn.five_tuple_used(b, addr)
+            })
+        } else {
+            self.turn_free_udp_base(transport, addr)
+        };
+        let Some(base) = base else {
             debug!("TURN over UDP to {addr}: no UDP base of that family");
             return false;
         };

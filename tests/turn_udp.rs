@@ -790,6 +790,50 @@ fn a_user_name_that_identifies_the_user_is_not_sent_in_the_clear() -> Result<()>
     Ok(())
 }
 
+/// RFC 8828 section 5.2, Mode 1: "WebRTC MUST use all network interfaces to attempt
+/// communication with STUN servers, TURN servers, or peers." Host candidates on two
+/// interfaces: the engine allocates on the `turn:` server from each, and announces a relayed
+/// candidate for each base.
+#[test]
+fn a_turn_server_is_allocated_on_from_every_interface() -> Result<()> {
+    let mut h = Harness::new(&format!("turn:{SERVER}"))?;
+    h.server.relay_per_base = true;
+    h.add_host(HOST)?;
+    h.add_host("10.0.0.2:4002")?;
+    h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    h.run(h.now + Duration::from_secs(5))?;
+    let signed_from: HashSet<SocketAddr> = h
+        .server
+        .requests
+        .iter()
+        .zip(&h.server.sources)
+        .filter(|((_, m), _)| {
+            m.typ.method == METHOD_ALLOCATE
+                && m.typ.class == CLASS_REQUEST
+                && m.contains(ATTR_MESSAGE_INTEGRITY)
+        })
+        .map(|(_, from)| *from)
+        .collect();
+    assert_eq!(
+        signed_from,
+        HashSet::from([a(HOST), a("10.0.0.2:4002")]),
+        "an allocation from each interface"
+    );
+    let relayed = h.relayed();
+    assert_eq!(relayed.len(), 2, "{relayed:?}");
+    assert!(
+        relayed
+            .iter()
+            .any(|(c, _, _)| c.contains("raddr 10.0.0.1 rport 4000"))
+            && relayed
+                .iter()
+                .any(|(c, _, _)| c.contains("raddr 10.0.0.2 rport 4002")),
+        "{relayed:?}"
+    );
+    assert!(h.gathering_complete());
+    Ok(())
+}
+
 /// RFC 8656 section 7.3 (and 8): the engine refreshes its allocation before the lifetime the
 /// server granted runs out, with the long-term credential.
 #[test]

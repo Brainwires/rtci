@@ -86,6 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **TURN over UDP and DTLS allocates from every UDP host base** (`conf/truth-1-ice-turn`, RFC
+  8828 section 5.2, Mode 1: "use all network interfaces to attempt communication with ... TURN
+  servers"). With host candidates on several interfaces, each `turn:` (UDP) and
+  `turns:...?transport=udp` server gets an allocation from each base of its family, and a
+  relayed candidate per base; before, only from the first base. The links after the first
+  start once the first has its allocation.
+
 - **Unselected TCP connections and TURN allocations are let go three seconds after ICE selects a
   pair** (`conf/truth-1-ice-turn`, RFC 8445 section 8.3.1: "the agent SHOULD wait an additional
   three seconds"). They were closed as soon as a pair was selected (RFC 6544 section 8, RFC
