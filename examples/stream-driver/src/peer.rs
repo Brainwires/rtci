@@ -919,7 +919,7 @@ impl PeerDriver {
             return;
         }
         let traffic_class = self.pc.traffic_class(&datagram);
-        let Some(host) = self.sockets.iter_mut().find(|s| s.local == local) else {
+        let Some(host) = self.sockets.iter_mut().next() else {
             self.unsent += 1;
             return;
         };
