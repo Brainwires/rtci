@@ -471,6 +471,9 @@ impl RedEncoder {
             .freeze();
         let mut header = primary.header.clone();
         header.payload_type = red_payload_type;
+        header.extension = false;
+        header.extensions.clear();
+        header.extension_profile = 0;
         Ok(crate::packet::Packet { header, payload })
     }
 
