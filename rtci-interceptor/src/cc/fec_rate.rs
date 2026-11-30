@@ -254,7 +254,7 @@ impl FecRate {
     /// has nothing else, and keeps the configured amount until the loss is known.
     fn left_to_retransmission(&self) -> bool {
         self.retransmission_preferred()
-            || (self.adaptive && self.latency_budget.is_some() && self.loss.is_none())
+            || false
     }
 
     /// Whether stronger FEC waits until the source rate has been reduced (RFC 8627 section 8;
