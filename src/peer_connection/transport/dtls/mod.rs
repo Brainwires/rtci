@@ -799,8 +799,9 @@ impl DtlsTransport {
     ///
     /// For a new association the endpoint is replaced and the state goes back to
     /// `Connecting`: a server accepts the peer's ClientHello from then on, a client starts
-    /// its handshake at the next `ICESelectedCandidatePairChange`, or at once when the caller
-    /// asks the handler to (`DtlsHandlerContext::connect_requested`). The roles are the
+    /// its handshake at the next `ICESelectedCandidatePairChange` (or `ICEPathBeforeSelection`,
+    /// a valid pair before any is selected), or at once when the caller asks the handler to
+    /// (`DtlsHandlerContext::connect_requested`). The roles are the
     /// inverse of an explicit remote role; with `actpass` they stay as they were, and after a
     /// closed transport they are chosen anew (the configured answering role, else from the ICE
     /// role). The answerer takes a new local `tls-id` (RFC 8842 section 5.3); the
