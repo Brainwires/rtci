@@ -647,6 +647,11 @@ pub struct Agent {
     /// `QueryAndGather` without a fixed `mdns_local_ip`: the `<uuid>.local` name each local
     /// address is published under, one per address, made when its first host candidate is added.
     pub(crate) mdns_local_names: Vec<(IpAddr, String)>,
+    /// mDNS names lost to another host (RFC 6762 section 9) after this session's candidates
+    /// could no longer be conveyed (end-of-candidates, or a nominated pair; RFC 8838 section
+    /// 13): the lost name and its replacement. The session's candidates keep the name they
+    /// were conveyed with; the next ICE restart gives the kept ones the new name.
+    pub(crate) mdns_deferred_renames: Vec<(String, String)>,
     /// `QueryAndGather`: the `<uuid>.local` name each local address whose name could not be
     /// registered goes out under (never published), reused for its other candidates.
     pub(crate) mdns_unpublished_names: Vec<(IpAddr, String)>,
@@ -950,6 +955,7 @@ impl Agent {
             mdns_local_name,
             mdns_local_ip: config.multicast_dns_local_ip,
             mdns_local_names: Vec::new(),
+            mdns_deferred_renames: Vec::new(),
             mdns_unpublished_names: Vec::new(),
             mdns_fail_closed: config.multicast_dns_fail_closed,
             mdns_publishing: config.multicast_dns_publishing,
@@ -2138,6 +2144,30 @@ impl Agent {
                 *published = name.clone();
             }
         }
+        // RFC 8838 section 13: "an agent MUST NOT trickle any new candidates within an ICE
+        // session after nomination of a candidate pair", nor after its end-of-candidates. A
+        // renamed candidate is a candidate the peer does not have: in a session where none
+        // may be conveyed any more, the candidates keep the name they were conveyed with (the
+        // path runs on addresses, not names), and the next ICE restart, which conveys a new
+        // set, gives them the new one. A candidate of a staged restart is the next session's.
+        let conveying_closed = (self.local_gathering_complete || self.selected_pair.is_some())
+            && !self.has_pending_restart();
+        if conveying_closed {
+            for (_, deferred) in &mut self.mdns_deferred_renames {
+                if deferred == lost {
+                    *deferred = name.clone();
+                }
+            }
+            if self.local_candidates.iter().any(|c| c.address == lost) {
+                warn!(
+                    "[{}]: the candidates named {} keep that name until an ICE restart: none may be conveyed in this session any more",
+                    self.get_name(),
+                    lost
+                );
+                self.mdns_deferred_renames.push((lost.to_owned(), name));
+            }
+            return;
+        }
         for c in &mut self.local_candidates {
             if c.address == lost {
                 c.address = name.clone();
@@ -3236,6 +3266,15 @@ impl Agent {
             c.awaiting_restart = false;
         }
         self.reevaluate_kept_host_candidates();
+        // The names lost while the previous session could convey nothing: the new
+        // generation's candidates take the new ones (`replace_local_mdns_name`).
+        for (lost, name) in std::mem::take(&mut self.mdns_deferred_renames) {
+            for c in &mut self.local_candidates {
+                if c.address == lost {
+                    c.address = name.clone();
+                }
+            }
+        }
         self.previous_media_path = previous_media_path;
         self.previous_media_path_type = previous_media_path.and(previous_media_path_type);
         self.previous_generation = previous_media_path.and(previous_generation);

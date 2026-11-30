@@ -1614,6 +1614,88 @@ fn test_lost_mdns_name_is_replaced_and_the_candidate_announced_again() {
     assert_eq!(a.get_local_candidates()[1].address(), name);
 }
 
+/// RFC 8838 section 13: no candidate is conveyed after end-of-candidates ("MUST NOT") or after
+/// a pair is nominated. A name lost to another host then (RFC 6762 section 9) is replaced in
+/// the responder, but the session's candidates keep the name they were conveyed with and no
+/// `LocalCandidateRenamed` is raised; the next ICE restart gives the kept candidates the new
+/// name. Both ways of closing the session's candidates are run.
+#[test]
+fn test_a_name_lost_after_the_candidates_are_closed_renames_them_at_the_restart_only() {
+    use mdns::{Mdns, MdnsConfig, MdnsProbePolicy};
+
+    for nominated in [false, true] {
+        let now = Instant::now();
+        let lost = "ice-agent-host.local";
+        let cfg = AgentConfig {
+            multicast_dns_mode: MulticastDnsMode::QueryAndGather,
+            multicast_dns_local_name: lost.to_owned(),
+            multicast_dns_local_ip: Some("192.168.0.2".parse().unwrap()),
+            is_controlling: true,
+            ..AgentConfig::default()
+        };
+        let mut a = Agent::new(now, Arc::new(cfg), provider()).unwrap();
+        a.add_local_candidate(host(addr(LOCAL))).unwrap();
+        assert_eq!(a.get_local_candidates()[0].address(), lost);
+        if nominated {
+            a.add_remote_candidate(host(addr(REMOTE_A))).unwrap();
+            a.start_connectivity_checks(
+                now,
+                true,
+                REMOTE_UFRAG.to_owned(),
+                REMOTE_PWD.to_owned(),
+            )
+            .unwrap();
+        }
+        let probed = first_mdns_write(&mut a, now).expect("a probe");
+        let at = now + probed;
+        if nominated {
+            assert!(!a.candidate_pairs.is_empty(), "a pair to nominate");
+            a.set_selected_pair(Some(at), Some(0));
+        } else {
+            a.set_local_gathering_complete();
+        }
+        let _ = events(&mut a);
+
+        let mut owner = Mdns::new(
+            now,
+            MdnsConfig::new()
+                .with_local_names(vec![lost.to_owned()])
+                .with_local_ip("192.168.0.77".parse().unwrap())
+                .with_probe_policy(MdnsProbePolicy::Never),
+        );
+        owner.handle_timeout(at).unwrap();
+        let announcement = owner.poll_write().expect("the owner announces its name");
+        a.handle_read(TaggedBytesMut {
+            now: at,
+            transport: path(MDNS_GROUP, "192.168.0.77:5353", TransportProtocol::UDP),
+            message: announcement.message,
+        })
+        .unwrap();
+
+        let renamed = events(&mut a)
+            .into_iter()
+            .filter(|e| matches!(e, Event::LocalCandidateRenamed(_)))
+            .count();
+        assert_eq!(renamed, 0, "nominated {nominated}: nothing is conveyed");
+        assert_eq!(
+            a.get_local_candidates()[0].address(),
+            lost,
+            "nominated {nominated}: the session's candidate keeps its name"
+        );
+        assert_eq!(
+            a.get_local_candidates_to_signal()[0].address(),
+            lost,
+            "nominated {nominated}"
+        );
+
+        a.restart(at + MS, String::new(), String::new(), true)
+            .unwrap();
+        let name = a.get_local_candidates()[0].address().to_owned();
+        assert_ne!(name, lost, "nominated {nominated}: the restart renames it");
+        assert!(crate::mdns::is_ice_mdns_name(&name), "{name}");
+    }
+}
+
 /// RFC 8839 section 5.4: `ice-ufrag` is 4 to 256 `ice-char`s (letters, digits, `+`, `/`) and
 /// "MUST NOT be longer than 32 characters when sending"; `ice-pwd` is 22 to 256. Credentials
 /// the application supplies outside that are refused, when the agent is made and when it
