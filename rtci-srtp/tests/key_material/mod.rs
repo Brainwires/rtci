@@ -16,9 +16,9 @@ use rtci_srtp::protection_profile::ProtectionProfile;
 #[path = "../portable_aes/mod.rs"]
 mod portable_aes;
 
-/// The longest needle: a whole round key of RustCrypto's fixsliced schedule (64 bytes: eight
-/// 64-bit bit planes); an AES-256 key is 32.
-pub const MAX_NEEDLE: usize = 64;
+/// The longest needle: two consecutive round keys of RustCrypto's fixsliced schedule (128
+/// bytes: `portable_aes`); an AES-256 key is 32.
+pub const MAX_NEEDLE: usize = 128;
 
 /// One byte string to look for, kept inverted.
 #[derive(Clone, Copy)]

@@ -427,9 +427,10 @@ mod record_stack_erasure_tests {
 
     /// The 64-byte blocks (whole round keys) of RustCrypto's portable (fixsliced) schedule of
     /// `key`, as the cipher object holds it: each block with at least four distinct byte values,
-    /// not made of 0x00 and 0xff alone (the model of `rtci-srtp/tests/portable_aes`, checked
-    /// there against live objects and against other keys). Only on the portable path, where
-    /// that schedule is the object's whole content.
+    /// not made of 0x00 and 0xff alone. (`rtci-srtp/tests/portable_aes` uses pairs of round
+    /// keys for AES-192 and AES-256, so that a needle identifies its key among others; here only
+    /// this one key's schedule is looked for, in a stack area that holds no other.) Only on the
+    /// portable path, where that schedule is the object's whole content.
     fn fixsliced_blocks(key: &[u8]) -> Vec<[u8; 64]> {
         use aes::cipher::KeyInit;
         fn blocks<T>(value: &T) -> Vec<[u8; 64]> {
