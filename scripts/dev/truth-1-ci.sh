@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # conf/truth-1-ice-turn: the mutation bundles, one group per CI run (agent-test.yml).
 #
-#   scripts/dev/truth-1-ci.sh <g1|g2|g3|g4|g5|g6>
+#   scripts/dev/truth-1-ci.sh <g1|g2|g3|g4|g5|g6|g7>
 #
 # Each group runs its tests at the commits the group's mutations were made on (expected: pass)
 # and at each mutation commit (expected: fail), through scripts/dev/run-at-commits.sh, then
@@ -48,6 +48,10 @@ g6) # USERHASH requirement, a TURN allocation per base, data held for the channe
     commits="63c6a46be8797ecd103bfbe7040d2e7c96536585 dae8e2605eb6c6835c6bcb304b9bbbee4de7fd4a
 8841d9d2e0d154e50b8ede463f94f65e0904956f b1af7ebdfb5ad7c16bd4264e5b3641ca1caef24e
 3ede81a86ff75f176efc483be1f2f313e53f2942 33e483875bf2f372d3c980beb2d34d6de34265c1" ;;
+g7) # 12.3 ChannelBind 400 restart, dual-family allocation, address history (head) and the
+    # history-across-interfaces mutation
+    cmd="cargo test -p rtci $(t srflx_gathering turn_udp) && cargo test -p rtci-shared happy_eyeballs"
+    commits="2d4f6ea000144ab466d2672635945c3bd2f9a5a3 bb2d5babb2f55257aa170e1afaca9fede987c070" ;;
 *)
     sed -n '2,8p' "$0" >&2
     exit 2 ;;
