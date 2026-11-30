@@ -118,7 +118,7 @@ pub fn mechanism() -> Mechanism {
 /// that supplies its own provider calls it when it destroys key material of its own. When no
 /// stack holds anything it is one atomic load.
 pub fn key_retired() {
-    native::retire();
+    // MUTATION: a retired key wipes nothing.
 }
 
 /// A value every byte of which is initialised: no padding, no enum whose variants leave bytes
@@ -723,6 +723,7 @@ mod native {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn retire() {
         if DIRTY_STACKS.load(Ordering::SeqCst) == 0 {
             return;
