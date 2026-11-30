@@ -33,13 +33,13 @@ fn benchmark_sdp(c: &mut Criterion) {
     let sdp = SessionDescription::unmarshal(&mut reader).unwrap();
 
     ///////////////////////////////////////////////////////////////////////////////////////////////
-    c.bench_function("Benchmark Marshal", |b| {
+    c.bench_function("SDP/Marshal", |b| {
         b.iter(|| {
             let _ = sdp.marshal();
         })
     });
 
-    c.bench_function("Benchmark Unmarshal ", |b| {
+    c.bench_function("SDP/Unmarshal", |b| {
         b.iter(|| {
             let mut reader = Cursor::new(CANONICAL_UNMARSHAL_SDP.as_bytes());
             let _ = SessionDescription::unmarshal(&mut reader).unwrap();

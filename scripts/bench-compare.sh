@@ -95,7 +95,15 @@ for target in "$@"; do
   echo "::endgroup::"
 done
 
+# Each bench target's lines in a round file follow a line naming the target: bench-compare.py
+# names the target that printed a benchmark name twice, and renames the base's benchmarks that
+# the head renamed (benches/renamed-benchmarks.toml) only when they come from that crate.
+mark() { # output crate bench
+  echo "bench-compare target $2:$3" >> "$1"
+}
+
 run() { # tree crate bench output [criterion filter]
+  mark "$4" "$2" "$3"
   (cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo bench --quiet -p "$2" --bench "$3" ${BENCH_FEATURES:+--features "$BENCH_FEATURES"} -- --output-format bencher \
      --warm-up-time "$warmup" --measurement-time "$measure" --noplot ${5:+"$5"}) >> "$4"
 }
@@ -136,7 +144,8 @@ for line in sys.stdin:
   [ -n "$exe" ] && cp "$exe" "$5"
 }
 
-run_exe() { # tree executable output criterion-filter
+run_exe() { # tree executable output criterion-filter crate bench
+  mark "$3" "$5" "$6"
   (cd "$1" && "$2" --bench --output-format bencher --warm-up-time "$warmup" --measurement-time "$measure" \
      --noplot "$4") >> "$3"
 }
@@ -150,9 +159,9 @@ shuffled_round() { # r filter: every target relinked with seed r in both trees, 
     echo "round $1 (functions shuffled, seed $1): $target ($((SECONDS - start)) s)"
     relink "$root" "$crate" "$bench" "$1" "$out/exe-head" || return 1
     relink "$base_dir" "$crate" "$bench" "$1" "$out/exe-base" || return 1
-    if [ $(($1 % 2)) -eq 0 ]; then run_exe "$root" "$out/exe-head" "$out/head-$1.txt" "$2"; fi
-    run_exe "$base_dir" "$out/exe-base" "$out/base-$1.txt" "$2"
-    if [ $(($1 % 2)) -eq 1 ]; then run_exe "$root" "$out/exe-head" "$out/head-$1.txt" "$2"; fi
+    if [ $(($1 % 2)) -eq 0 ]; then run_exe "$root" "$out/exe-head" "$out/head-$1.txt" "$2" "$crate" "$bench"; fi
+    run_exe "$base_dir" "$out/exe-base" "$out/base-$1.txt" "$2" "$crate" "$bench"
+    if [ $(($1 % 2)) -eq 1 ]; then run_exe "$root" "$out/exe-head" "$out/head-$1.txt" "$2" "$crate" "$bench"; fi
   done
 }
 
@@ -179,7 +188,8 @@ mapfile -t suspect < <(python3 "$root/scripts/bench-compare.py" --base "${base_f
 confirm_args=()
 if [ "${#suspect[@]}" -gt 0 ] && [ "$confirm_rounds" -gt 0 ]; then
   echo "separated after $rounds rounds, measured again for $confirm_rounds rounds with the functions shuffled: ${suspect[*]}"
-  filter=$(python3 -c 'import re, sys; print("^(" + "|".join(re.escape(n) for n in sys.argv[1:]) + ")$")' "${suspect[@]}")
+  # The suspects' names, and the names a base from before a rename gives them.
+  filter=$(python3 "$root/scripts/bench-compare.py" --criterion-filter "${suspect[@]}")
   confirmed=yes
   for r in $(seq $((rounds + 1)) $((rounds + confirm_rounds))); do
     if ! shuffled_round "$r" "$filter"; then

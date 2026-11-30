@@ -89,6 +89,11 @@ jobs:
       - name: Run benchmarks (rtci-interceptor)
         run: cargo bench -p rtci-interceptor --bench interceptor -- --output-format bencher | tee -a bench-all.txt
 
+      # The history keys every figure by its name alone: a name printed twice mixes two series
+      # (RTP's and SDP's "Benchmark Marshal" did until the benchmarks carried their crate's name).
+      - name: Every benchmark name once
+        run: python3 scripts/bench-compare.py --check-unique bench-all.txt
+
       - name: Keep the results for the publishing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

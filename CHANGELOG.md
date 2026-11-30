@@ -656,6 +656,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **Every criterion benchmark has a name of its own, and the bench gate refuses a name printed
+  twice** (`conf/perf-1-gate-and-hot-paths`; CI and bench names only, no engine change).
+  `rtci-rtp` and `rtci-sdp` both named benchmarks "Benchmark Marshal" and "Benchmark
+  Unmarshal ", which run in the same shard, and `scripts/bench-compare.py` kept the last figure
+  per name: RTP packet marshal and unmarshal were never compared (train 38's job 141531462616
+  printed RTP's 36 / 129 ns and compared SDP's 1,608 / 4,087 ns under those names), and the
+  benchmark history mixed the two series. Every benchmark name now starts with its crate's name
+  without `rtci-` (`RTP/Marshal`, `SDP/Marshal`, `RTCP/SenderReport Marshal`,
+  `STUN/BenchmarkMessageIntegrity_AddTo`, `TURN/BenchmarkIsChannelData`; the SRTP, DTLS,
+  interceptor and media names already did and are unchanged). `scripts/check-bench-names.py`
+  (the `Test inventory` job of `cargo.yml`) reads the bench sources and fails on a name without
+  its crate's prefix or given twice; `scripts/bench-compare.py` fails a comparison (exit 2) in
+  which a round prints a name twice, naming both bench targets (`scripts/bench-compare.sh` now
+  writes which target each line came from), and the master history job checks its file the same
+  way. A comparison with a base from before the rename renames the base's lines by
+  `benches/renamed-benchmarks.toml`, so the renamed benchmarks are compared, not reported as
+  new and gone.
+  Performance: bench-4-unique-names
 - **Feedback edge tests and wraparound soaks** (`conf/wrap-1-feedback-edges-and-wrap-soaks`,
   test audit packages 9 and 12). TWCC builder and codec: the longest and shortest runs, one- to
   two-bit vector splits, 250 us aliasing, the delta limits, messages across the sequence wrap,
