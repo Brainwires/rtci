@@ -331,6 +331,48 @@ fn a_client_hello_without_a_common_group_is_a_handshake_failure() -> Result<()> 
     Ok(())
 }
 
+/// The obsolete_RESERVED ranges of NamedGroup (RFC 8446 appendix B.3.1.4).
+fn obsolete_group(group: u16) -> bool {
+    matches!(group, 0x0001..=0x0016 | 0x001a..=0x001c | 0xff01..=0xff02)
+}
+
+/// RFC 8446 appendix B.3.1.4: "Values within "obsolete_RESERVED" ranges are used in
+/// previous versions of TLS and MUST NOT be offered or negotiated by TLS 1.3
+/// implementations." A default client (DTLS 1.3 and 1.2 in one ClientHello, with the hybrid
+/// group where the provider has it) lists none in supported_groups and sends no key share of
+/// one; a ClientHello offering only an obsolete group (secp192r1, 0x0013) gets
+/// handshake_failure, not a ServerHello.
+#[test]
+fn obsolete_groups_are_neither_offered_nor_negotiated() -> Result<()> {
+    for post_quantum in [false, true] {
+        let mut pair = Pair::new(
+            client_builder().with_post_quantum_key_share(post_quantum),
+            no_cookies(),
+        )?;
+        let up = take(&mut pair.client);
+        let (_, _, body, _) = first_message(&up[0]);
+        let hello = Hello::parse(&body);
+        let groups = u16s(&hello.get(messages::EXT_SUPPORTED_GROUPS).unwrap()[2..]);
+        assert!(!groups.is_empty());
+        assert!(
+            groups.iter().all(|group| !obsolete_group(*group)),
+            "{groups:04x?}"
+        );
+        let shares =
+            messages::parse_client_key_shares(hello.get(messages::EXT_KEY_SHARE).unwrap()).unwrap();
+        assert!(shares.iter().all(|(group, _)| !obsolete_group(*group)));
+    }
+    let answer = server_answers(no_cookies(), |hello| {
+        hello.set(messages::EXT_SUPPORTED_GROUPS, u16_list(&[0x0013]));
+        hello.set(
+            messages::EXT_KEY_SHARE,
+            client_key_shares(&[(0x0013, vec![4; 49])]),
+        );
+    })?;
+    assert_eq!(plaintext_alerts(&answer), fatal(alert::HANDSHAKE_FAILURE));
+    Ok(())
+}
+
 /// RFC 8446 section 4.2.8: the client_shares vector "MAY be empty if the client is
 /// requesting a HelloRetryRequest". A ClientHello with an empty key_share is answered with a
 /// HelloRetryRequest naming a group the client listed, not refused.
@@ -937,7 +979,7 @@ fn a_certificate_request_with_unknown_extensions_is_taken() -> Result<()> {
         &body,
         EPOCH_HANDSHAKE,
     ))?;
-    let (schemes, filters) = pair
+    let (schemes, filters, _) = pair
         .client_conn()
         .certificate_requested
         .clone()
@@ -1256,11 +1298,161 @@ fn a_client_certificate_meets_the_requests_oid_filters() -> Result<()> {
             &request,
             EPOCH_HANDSHAKE,
         ))?;
-        let (schemes, filters) = pair.client_conn().certificate_requested.clone().unwrap();
+        let (schemes, filters, _) = pair.client_conn().certificate_requested.clone().unwrap();
         assert_eq!(
             pair.client_conn()
                 .client_credentials_for_test(&schemes, &filters),
             sent
+        );
+    }
+    Ok(())
+}
+
+/// RFC 8446 section 4.2.4: the "certificate_authorities" extension "is used to indicate the
+/// certificate authorities (CAs) which an endpoint supports and which SHOULD be used by the
+/// receiving endpoint to guide certificate selection." A server with a self-signed
+/// certificate first and one issued by "authority" second picks the issued one for a
+/// ClientHello that lists "authority", and its first one without the extension.
+#[test]
+fn a_server_picks_a_chain_issued_by_an_authority_the_client_lists() -> Result<()> {
+    let provider = provider();
+    let named = |name: &str| {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, name);
+        params.distinguished_name = dn;
+        params
+    };
+    let authority_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let authority = rcgen::Issuer::new(named("authority"), authority_key);
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf = named("localhost").signed_by(&leaf_key, &authority).unwrap();
+    let issuer_name = x509_parser::parse_x509_certificate(leaf.der())
+        .unwrap()
+        .1
+        .tbs_certificate
+        .issuer
+        .as_raw()
+        .to_vec();
+    let issued = Certificate {
+        certificate: vec![leaf.der().to_owned()],
+        private_key: CryptoPrivateKey::from_key_pair(&leaf_key, provider.crypto())?,
+    };
+    let self_signed =
+        Certificate::generate_self_signed(vec!["localhost".to_owned()], provider.crypto())?;
+    let server = ConfigBuilder::default()
+        .with_crypto_provider(provider.clone())
+        .with_certificates(vec![self_signed.clone(), issued.clone()])
+        .build(false, None)?;
+    let mut pair = Pair::new(client_builder(), no_cookies())?;
+    let up = take(&mut pair.client);
+    let (_, _, body, _) = first_message(&up[0]);
+    let chosen = |authorities: Option<&[u8]>| {
+        let mut hello = Hello::parse(&body);
+        if let Some(name) = authorities {
+            let mut data = vec![];
+            put_vec16(&mut data, |list| {
+                put_vec16(list, |out| out.extend_from_slice(name))
+            });
+            hello
+                .extensions
+                .insert(0, (messages::EXT_CERTIFICATE_AUTHORITIES, data));
+        }
+        let encoded = hello.encode();
+        let client_hello = messages::ClientHello::parse(&encoded).expect("a ClientHello");
+        super::hello::negotiate(&server, &client_hello)
+            .map(|negotiated| negotiated.certificate.certificate[0].as_ref().to_vec())
+            .map_err(|refusal| refusal.error)
+    };
+    assert_eq!(
+        chosen(None)?,
+        self_signed.certificate[0].as_ref().to_vec(),
+        "without the extension: the first"
+    );
+    assert_eq!(
+        chosen(Some(&issuer_name))?,
+        issued.certificate[0].as_ref().to_vec(),
+        "the one issued by the authority listed"
+    );
+    Ok(())
+}
+
+/// RFC 8446 section 4.4.2.3: "If the "certificate_authorities" extension in the
+/// CertificateRequest message was present, at least one of the certificates in the
+/// certificate chain SHOULD be issued by one of the listed CAs." A client whose certificate is
+/// issued by "authority" sends it to a request that lists "authority", or no authorities,
+/// and sends none to one that lists only another; the names are read from the request.
+#[test]
+fn a_client_chain_not_issued_by_a_listed_authority_is_not_sent() -> Result<()> {
+    let provider = provider();
+    let named = |name: &str| {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, name);
+        params.distinguished_name = dn;
+        params
+    };
+    let authority_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let authority = rcgen::Issuer::new(named("authority"), authority_key);
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf = named("client").signed_by(&leaf_key, &authority).unwrap();
+    let issuer_name = x509_parser::parse_x509_certificate(leaf.der())
+        .unwrap()
+        .1
+        .tbs_certificate
+        .issuer
+        .as_raw()
+        .to_vec();
+    let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let other = named("someone else").self_signed(&other_key).unwrap();
+    let other_name = x509_parser::parse_x509_certificate(other.der())
+        .unwrap()
+        .1
+        .tbs_certificate
+        .subject
+        .as_raw()
+        .to_vec();
+    assert_ne!(issuer_name, other_name);
+    let issued = Certificate {
+        certificate: vec![leaf.der().to_owned()],
+        private_key: CryptoPrivateKey::from_key_pair(&leaf_key, provider.crypto())?,
+    };
+    for (authorities, sent) in [
+        (None, true),
+        (Some(vec![other_name.clone(), issuer_name.clone()]), true),
+        (Some(vec![other_name.clone()]), false),
+    ] {
+        let mut pair =
+            client_after_server_hello(client_builder().with_certificates(vec![issued.clone()]))?;
+        taken(pair.client_conn().on_handshake_message(
+            messages::ENCRYPTED_EXTENSIONS,
+            &encrypted_extensions(&[]),
+            EPOCH_HANDSHAKE,
+        ))?;
+        let mut extensions = vec![(messages::EXT_SIGNATURE_ALGORITHMS, u16_list(&[0x0403]))];
+        if let Some(names) = &authorities {
+            let mut data = vec![];
+            put_vec16(&mut data, |list| {
+                for name in names {
+                    put_vec16(list, |out| out.extend_from_slice(name));
+                }
+            });
+            extensions.push((messages::EXT_CERTIFICATE_AUTHORITIES, data));
+        }
+        let mut request = vec![0u8];
+        put_extensions(&mut request, &extensions);
+        taken(pair.client_conn().on_handshake_message(
+            messages::CERTIFICATE_REQUEST,
+            &request,
+            EPOCH_HANDSHAKE,
+        ))?;
+        let (schemes, _, listed) = pair.client_conn().certificate_requested.clone().unwrap();
+        assert_eq!(listed, authorities.clone().unwrap_or_default());
+        assert_eq!(
+            pair.client_conn()
+                .client_credentials_for_authorities_test(&schemes, &listed),
+            sent,
+            "{authorities:?}"
         );
     }
     Ok(())
@@ -1308,7 +1500,7 @@ fn a_client_chain_signed_with_an_algorithm_the_request_lacks_is_not_sent() -> Re
             &messages::certificate_request(&[], &[0x0807]),
             EPOCH_HANDSHAKE,
         ))?;
-        let (schemes, filters) = pair.client_conn().certificate_requested.clone().unwrap();
+        let (schemes, filters, _) = pair.client_conn().certificate_requested.clone().unwrap();
         assert_eq!(
             pair.client_conn()
                 .client_credentials_for_test(&schemes, &filters),
@@ -1606,12 +1798,118 @@ fn a_server_offers_a_sha1_signed_certificate_only_when_nothing_else_will_do() ->
         SignatureScheme::Pkcs1WithSha256,
     ]);
     let mut pair = Pair::new(without_sha1, server(vec![sha1]))?;
+    let hello = take(&mut pair.client);
+    pair.deliver_to_server(hello);
+    let answer = take(&mut pair.server);
+    assert_eq!(plaintext_alerts(&answer), fatal(alert::HANDSHAKE_FAILURE));
+    assert!(!pair.server_complete);
+    Ok(())
+}
+
+/// RFC 8446 appendix D: "all implementations SHOULD support validation of certification
+/// paths based on the expectations in this document, even when handling prior TLS versions'
+/// handshakes". A DTLS 1.2 client that validates the chain refuses a certificate signed with
+/// sha1WithRSAEncryption with bad_certificate, for that reason (section 4.4.2.4), as a DTLS
+/// 1.3 one does.
+#[test]
+fn a_dtls_1_2_client_refuses_a_sha1_signed_certificate_where_the_chain_is_validated() -> Result<()>
+{
+    use crate::config::DtlsVersion::Dtls1_2;
+    let key_pair = rcgen::KeyPair::from_pem(include_str!("testdata/rsa-2048.pkcs8.pem"))
+        .expect("an RSA key pair");
+    let sha256 = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .self_signed(&key_pair)
+        .unwrap();
+    // sha256WithRSAEncryption, 1.2.840.113549.1.1.11, becomes sha1WithRSAEncryption,
+    // 1.2.840.113549.1.1.5, in the TBSCertificate and the outer signature algorithm.
+    let sha256_oid = [
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
+    ];
+    let mut der = sha256.der().to_vec();
+    let mut replaced = 0;
+    let mut at = 0;
+    while let Some(found) = der[at..]
+        .windows(sha256_oid.len())
+        .position(|window| window == sha256_oid)
+    {
+        let position = at + found;
+        der[position + sha256_oid.len() - 1] = 0x05;
+        replaced += 1;
+        at = position + sha256_oid.len();
+    }
+    assert_eq!(replaced, 2);
+    assert!(super::certificate_checks::signed_with_sha1(&der));
+    let sha1 = rustls::pki_types::CertificateDer::from(der);
+    let server = ConfigBuilder::default()
+        .with_crypto_provider(provider())
+        .with_protocol_versions(Dtls1_2, Dtls1_2)
+        .with_certificates(vec![Certificate {
+            certificate: vec![sha1.clone()],
+            private_key: CryptoPrivateKey::from_key_pair(&key_pair, provider().crypto())?,
+        }]);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(sha1).expect("a root");
+    let validating = ConfigBuilder::default()
+        .with_crypto_provider(provider())
+        .with_protocol_versions(Dtls1_2, Dtls1_2)
+        .with_server_name("localhost".to_owned())
+        .with_roots_cas(roots);
+    let mut pair = Pair::new(validating, server)?;
     pair.run();
-    assert!(!pair.client_complete && !pair.server_complete);
+    assert!(!pair.client_complete);
     assert_eq!(
-        pair.server.connection_fatal_alerts(&client_addr()),
-        Some((Some(alert::HANDSHAKE_FAILURE), None))
+        pair.versions().0,
+        Some(Dtls1_2),
+        "the version was negotiated"
     );
+    assert_eq!(
+        pair.client.connection_fatal_alerts(&server_addr()),
+        Some((Some(alert::BAD_CERTIFICATE), None))
+    );
+    assert!(
+        format!("{:?}", pair.client_error).contains("SHA-1"),
+        "{:?}",
+        pair.client_error
+    );
+    Ok(())
+}
+
+/// RFC 8446 appendix D: "Because TLS 1.3 always hashes in the transcript up to the server
+/// Finished, implementations which support both TLS 1.3 and earlier versions SHOULD indicate
+/// the use of the Extended Master Secret extension in their APIs whenever TLS 1.3 is used."
+/// `State::extended_master_secret` is true for a DTLS 1.3 association on both sides, for a
+/// DTLS 1.2 one with the extension, and false for a DTLS 1.2 one without it.
+#[test]
+fn the_api_says_the_extended_master_secret_is_in_use_under_dtls_1_3() -> Result<()> {
+    use crate::config::{DtlsVersion::Dtls1_2, ExtendedMasterSecretType};
+    let ems = |pair: &Pair| {
+        (
+            pair.client
+                .get_connection_state(server_addr())
+                .map(|state| state.extended_master_secret()),
+            pair.server
+                .get_connection_state(client_addr())
+                .map(|state| state.extended_master_secret()),
+        )
+    };
+    let pair = Pair::new(client_builder(), no_cookies())?.complete();
+    assert_eq!(pair.versions().0, Some(crate::config::DtlsVersion::Dtls1_3));
+    assert_eq!(ems(&pair), (Some(true), Some(true)));
+    let pair = Pair::new(
+        client_builder().with_protocol_versions(Dtls1_2, Dtls1_2),
+        no_cookies(),
+    )?
+    .complete();
+    assert_eq!(ems(&pair), (Some(true), Some(true)), "DTLS 1.2 with EMS");
+    let pair = Pair::new(
+        client_builder()
+            .with_protocol_versions(Dtls1_2, Dtls1_2)
+            .with_extended_master_secret(ExtendedMasterSecretType::Disable),
+        no_cookies(),
+    )?
+    .complete();
+    assert_eq!(ems(&pair), (Some(false), Some(false)), "DTLS 1.2 without");
     Ok(())
 }
 
@@ -2016,6 +2314,69 @@ fn a_client_hello_with_unknown_extensions_suites_groups_and_schemes_is_served() 
     Ok(())
 }
 
+/// RFC 8446 appendix D.1: "If the version chosen by the server is not supported by the
+/// client (or is not acceptable), the client MUST abort the handshake with a
+/// "protocol_version" alert", and making "Multiple connection attempts" to negotiate an
+/// older version "is NOT RECOMMENDED". A client of DTLS 1.3 only whose answer is a DTLS 1.2
+/// ServerHello (the server's, without supported_versions) sends protocol_version, and nothing
+/// after it: no ClientHello for another version, however long it waits.
+#[test]
+fn a_client_refuses_a_version_it_does_not_take_and_does_not_try_another() -> Result<()> {
+    use crate::config::DtlsVersion::Dtls1_3;
+    let mut pair = Pair::new(
+        client_builder().with_protocol_versions(Dtls1_3, Dtls1_3),
+        no_cookies(),
+    )?;
+    let alerts = client_refuses(&mut pair, |answer| {
+        answer
+            .extensions
+            .retain(|(kind, _)| *kind != messages::EXT_SUPPORTED_VERSIONS);
+    });
+    assert_eq!(alerts, fatal(alert::PROTOCOL_VERSION));
+    assert!(pair.client.is_connection_failed(&server_addr()));
+    for seconds in [1, 10, 60] {
+        let now = pair.now + std::time::Duration::from_secs(seconds);
+        let _ = pair.client.handle_timeout(server_addr(), now);
+        assert!(take(&mut pair.client).is_empty(), "after {seconds} s");
+    }
+    Ok(())
+}
+
+/// RFC 8446 section 4.4.2.1: status_request_v2 (RFC 6961) "is deprecated. TLS 1.3 servers
+/// MUST NOT act upon its presence or information in it when processing ClientHello messages
+/// ... TLS 1.3 servers MUST be able to process ClientHello messages that include it, as it
+/// MAY be sent by clients that wish to use it in earlier protocol versions." A ClientHello
+/// with status_request_v2 (17), and with status_request (5), which this server does not
+/// answer either, gets the same ServerHello as one without: no alert, no HelloRetryRequest,
+/// the same choices, neither extension.
+#[test]
+fn a_client_hello_with_status_request_v2_is_served_as_without() -> Result<()> {
+    let answered = |answer: &[BytesMut]| {
+        assert!(plaintext_alerts(answer).is_empty(), "no alert");
+        let (handshake_type, _, body, _) = first_message(&answer[0]);
+        assert_eq!(handshake_type, messages::SERVER_HELLO);
+        let server_hello = Answer::parse(&body);
+        assert_ne!(
+            server_hello.random,
+            messages::HELLO_RETRY_REQUEST_RANDOM.to_vec()
+        );
+        let types: Vec<u16> = server_hello.extensions.iter().map(|(t, _)| *t).collect();
+        assert!(!types.contains(&5) && !types.contains(&17), "{types:04x?}");
+        (types, server_hello.suite, answer.len())
+    };
+    let plain = answered(&server_answers(no_cookies(), |_| {})?);
+    let with = answered(&server_answers(no_cookies(), |hello| {
+        // CertificateStatusRequest: ocsp, no responder ids, no extensions (RFC 6066 8).
+        hello.extensions.insert(0, (5, vec![1, 0, 0, 0, 0]));
+        // CertificateStatusRequestListV2 with one ocsp_multi item (RFC 6961 2.2).
+        hello
+            .extensions
+            .insert(1, (17, vec![0, 7, 2, 0, 4, 0, 0, 0, 0]));
+    })?);
+    assert_eq!(with, plain);
+    Ok(())
+}
+
 fn supported_versions(versions: &[u16]) -> Vec<u8> {
     let mut data = vec![];
     put_vec8(&mut data, |list| {
@@ -2407,6 +2768,36 @@ fn an_unknown_or_all_padding_protected_record_is_an_unexpected_message() -> Resu
             pair.client.is_connection_failed(&server_addr()),
             "type {content_type}"
         );
+        assert_eq!(
+            pair.client.connection_fatal_alerts(&server_addr()),
+            Some((Some(alert::UNEXPECTED_MESSAGE), None)),
+            "type {content_type}"
+        );
+        let alert = take(&mut pair.client);
+        pair.deliver_to_server(alert);
+        assert_eq!(
+            pair.server.connection_fatal_alerts(&client_addr()),
+            Some((None, Some(alert::UNEXPECTED_MESSAGE))),
+            "type {content_type}"
+        );
+    }
+    Ok(())
+}
+
+/// RFC 8446 section 5.4: "Implementations MUST NOT send Handshake and Alert records that have
+/// a zero-length TLSInnerPlaintext.content; if such a message is received, the receiving
+/// implementation MUST terminate the connection with an "unexpected_message" alert." An
+/// authenticated Handshake record and an Alert record with empty content each end the
+/// association with unexpected_message (not decode_error), sent and read.
+#[test]
+fn an_empty_protected_handshake_or_alert_record_is_an_unexpected_message() -> Result<()> {
+    for content_type in [CONTENT_TYPE_HANDSHAKE, CONTENT_TYPE_ALERT] {
+        let mut pair = Pair::new(client_builder(), no_cookies())?.complete();
+        let record = pair
+            .server_conn()
+            .seal_for_fuzzing(content_type, &[])
+            .expect("a record");
+        pair.deliver_to_client(vec![BytesMut::from(&record[..])]);
         assert_eq!(
             pair.client.connection_fatal_alerts(&server_addr()),
             Some((Some(alert::UNEXPECTED_MESSAGE), None)),

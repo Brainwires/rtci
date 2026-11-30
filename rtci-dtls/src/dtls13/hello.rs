@@ -460,9 +460,22 @@ pub(crate) fn negotiate(
                     && !super::certificate_checks::is_self_signed(der.as_ref())
             })
     };
+    // RFC 8446 section 4.2.4: certificate_authorities "SHOULD be used by the receiving
+    // endpoint to guide certificate selection": first a chain with a certificate issued by
+    // (or being) one of the authorities the client listed.
+    let authorities = match hello.extension(EXT_CERTIFICATE_AUTHORITIES) {
+        Some(data) => parse_certificate_authorities(data).map_err(decode_error)?,
+        None => vec![],
+    };
+    let listed = |certificate: &&Certificate| {
+        !authorities.is_empty()
+            && super::certificate_checks::issued_by_one_of(&certificate.certificate, &authorities)
+    };
     let (certificate, signature_scheme) = candidates()
         .filter(within)
         .filter(no_sha1)
+        .filter(listed)
+        .chain(candidates().filter(within).filter(no_sha1))
         .chain(candidates().filter(within))
         .chain(candidates().filter(no_sha1))
         .chain(candidates().filter(fallback_allowed))

@@ -72,6 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- rtci-dtls, DTLS 1.2: a chain that is validated (not fingerprint authentication) with a
+  certificate signed with MD5 or SHA-1 is refused with bad_certificate, as in DTLS 1.3
+  (RFC 8446 appendix D, section 4.4.2.4).
+- rtci-dtls, DTLS 1.3: certificate_authorities is read. A client answers a CertificateRequest
+  that lists authorities only with a chain issued by one of them (otherwise an empty
+  Certificate, RFC 8446 section 4.4.2.3); a server takes first a chain issued by an authority
+  the ClientHello lists (section 4.2.4).
+
 - `RTCPeerConnection::dont_fragment` is false for the DTLS datagram of an SCTP fragment made
   before a path MTU reduction (larger than the association's path MTU now allows): SCTP does
   not cut it again, so the IP layer has to fragment it (RFC 9260 section 6.9, a MUST). Over IPv6
@@ -421,6 +429,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- rtci-dtls: `State::extended_master_secret()`: whether the session keys are bound to the
+  handshake (always under DTLS 1.3; under DTLS 1.2 with RFC 7627), as RFC 8446 appendix D asks
+  an API to say.
+
 - rtci-dtls: `Endpoint::forget_exporter_secret(remote)` erases a DTLS 1.3 association's
   exporter secret once the application has exported what it needs (RFC 8446 appendix E.1.4);
   later exports fail with the new `Error::ExporterSecretForgotten`.
@@ -548,6 +560,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   docs/conformance.md, "Standing departures from a SHOULD"). No change for a default peer.
 
 ### Fixed
+
+- rtci-dtls, DTLS 1.3: an authenticated Handshake or Alert record with empty content is
+  refused with unexpected_message (RFC 8446 section 5.4); it was decode_error.
+- rtci-dtls, DTLS 1.3: a handshake message whose fragments come under two epochs (it spans
+  a key change) is refused with unexpected_message (RFC 8446 section 5.1); it was taken with
+  the epoch of its last fragment.
 
 - RFC 8841 section 10.2: an initial offer whose data section is TCP/DTLS/SCTP (every candidate
   a TCP one) now carries `a=connection:new`, as the section requires.
@@ -684,6 +702,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conformant receiver.
 
 ### Documentation
+
+- Audit (truth-2, sweep): every other `n/a` MUST / SHOULD row of rfc8446.md, rfc9147.md and
+  rfc6347.md read against the code. False reasons fixed by code (5.4-3, 5.1-6, 4.4.2.3-2,
+  4.2.4-1, D-4, D-5), by tests with mutation branches (4.1.2-4/-5, 4.2.2-4, 4.4.2.1-2/-3,
+  5.1-5, 5.1-7, B.3.1.4-1, D.1-3, D.2-1 to D.2-3) or by a corrected reason. RFC8446-C.3-1
+  (deterministic ECDSA) is `missing`: neither crypto provider signs by RFC 6979.
 
 - Audit (truth-2, second part): RFC9260-6.1-11, -6.2-13, -6.9-4, -6.9-9, -7.2.5.1-2, RFC7627-5.4-3,
   RFC8446-4.2.5-2 to -4 and RFC8841-9.5-1 cite their tests, with mutation branches awaiting CI;

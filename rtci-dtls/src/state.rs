@@ -515,6 +515,20 @@ impl State {
         self.negotiated_version
     }
 
+    /// Whether the session's keys are bound to the whole handshake: the extended master secret
+    /// of RFC 7627 was negotiated in DTLS 1.2, and always in DTLS 1.3, whose key schedule
+    /// hashes the transcript up to the server's Finished. RFC 8446 appendix D: implementations
+    /// that support both versions "SHOULD indicate the use of the Extended Master Secret
+    /// extension in their APIs whenever TLS 1.3 is used". `false` before a version is
+    /// negotiated.
+    pub fn extended_master_secret(&self) -> bool {
+        match self.negotiated_version {
+            Some(crate::config::DtlsVersion::Dtls1_3) => true,
+            Some(crate::config::DtlsVersion::Dtls1_2) => self.extended_master_secret,
+            None => false,
+        }
+    }
+
     /// Whether the handshake resumed a session rather than authenticating with certificates:
     /// a DTLS 1.3 one made with a pre-shared key, a ticket of an earlier session or an
     /// external PSK (RFC 8446 section 2.2), or a DTLS 1.2 abbreviated handshake (RFC 5246

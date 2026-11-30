@@ -1,0 +1,11 @@
+/Volumes/Workbench/claude-scratch/rtc-conf/wt-truth-2/rtci-dtls/target/debug/deps/rend-bdebc0b1e2de50f2.d: /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/lib.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/common.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/context.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/traits.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/util.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/unaligned.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/../example.md
+
+/Volumes/Workbench/claude-scratch/rtc-conf/wt-truth-2/rtci-dtls/target/debug/deps/librend-bdebc0b1e2de50f2.rmeta: /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/lib.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/common.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/context.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/traits.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/util.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/unaligned.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/../example.md
+
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/lib.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/common.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/context.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/traits.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/util.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/unaligned.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rend-0.5.4/src/../example.md:

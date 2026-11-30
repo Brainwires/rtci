@@ -726,12 +726,12 @@ impl Conn13 {
     }
 
     fn on_certificate_request(&mut self, body: &[u8]) -> std::result::Result<(), Refusal> {
-        let (context, schemes, oid_filters) = parse_certificate_request(body)?;
+        let (context, schemes, oid_filters, authorities) = parse_certificate_request(body)?;
         // RFC 8446 section 4.3.2: the context is empty in the handshake.
         if !context.is_empty() {
             return Err(illegal(Error::ErrLengthMismatch));
         }
-        self.certificate_requested = Some((schemes, oid_filters));
+        self.certificate_requested = Some((schemes, oid_filters, authorities));
         self.transcript.add(CERTIFICATE_REQUEST, body);
         self.state = HandshakeState::ClientWaitCertificate;
         Ok(())
@@ -861,8 +861,8 @@ impl Conn13 {
         // for, and its Finished.
         let mut flight = Flight::new(FlightKind::ClientFinal);
         let authenticates = self.certificate_requested.is_some();
-        if let Some((schemes, oid_filters)) = self.certificate_requested.take() {
-            match self.client_credentials(&schemes, &oid_filters) {
+        if let Some((schemes, oid_filters, authorities)) = self.certificate_requested.take() {
+            match self.client_credentials(&schemes, &oid_filters, &authorities) {
                 Some((certificate, scheme)) => {
                     let chain: Vec<&[u8]> = certificate
                         .certificate
@@ -1563,12 +1563,20 @@ impl Conn13 {
     /// request lists and its key can make (RFC 8446 section 4.4.2.3). `None` when it has
     /// none: no certificate, or one whose chain is signed with algorithms the request does
     /// not list (a self-signed certificate excepted) or that does not meet the filters.
+    ///
+    /// RFC 8446 section 4.4.2.3: "If the "certificate_authorities" extension in the
+    /// CertificateRequest message was present, at least one of the certificates in the
+    /// certificate chain SHOULD be issued by one of the listed CAs": a chain none of whose
+    /// certificates is issued by (or is) one of `authorities` is not sent either.
     fn client_credentials(
         &self,
         schemes: &[u16],
         oid_filters: &[super::certificate_checks::OidFilter],
+        authorities: &[Vec<u8>],
     ) -> Option<(crate::crypto::Certificate, SignatureHashAlgorithm)> {
-        use super::certificate_checks::{client_chain_acceptable, matches_oid_filters};
+        use super::certificate_checks::{
+            client_chain_acceptable, issued_by_one_of, matches_oid_filters,
+        };
 
         let certificate = self.cfg.get_certificate(&self.cfg.server_name).ok()?;
         let pairs: Vec<SignatureHashAlgorithm> = schemes
@@ -1580,6 +1588,7 @@ impl Conn13 {
                 .certificate
                 .first()
                 .is_some_and(|leaf| matches_oid_filters(leaf.as_ref(), oid_filters))
+            || !issued_by_one_of(&certificate.certificate, authorities)
         {
             return None;
         }
@@ -1603,7 +1612,18 @@ impl Conn13 {
         schemes: &[u16],
         oid_filters: &[super::certificate_checks::OidFilter],
     ) -> bool {
-        self.client_credentials(schemes, oid_filters).is_some()
+        self.client_credentials(schemes, oid_filters, &[]).is_some()
+    }
+
+    /// As [`Self::client_credentials_for_test`], for a request that also lists
+    /// `authorities` (certificate_authorities).
+    #[cfg(test)]
+    pub(crate) fn client_credentials_for_authorities_test(
+        &self,
+        schemes: &[u16],
+        authorities: &[Vec<u8>],
+    ) -> bool {
+        self.client_credentials(schemes, &[], authorities).is_some()
     }
 
     /// Whether the client sent post_handshake_auth (RFC 8446 section 4.2.6).
@@ -1658,7 +1678,7 @@ impl Conn13 {
         &mut self,
         body: &[u8],
     ) -> std::result::Result<(), Refusal> {
-        let (context, schemes, oid_filters) = parse_certificate_request(body)?;
+        let (context, schemes, oid_filters, authorities) = parse_certificate_request(body)?;
         // RFC 8446 section 4.3.2: after the handshake the context is not empty.
         if context.is_empty() {
             return Err(illegal(Error::ErrLengthMismatch));
@@ -1669,7 +1689,7 @@ impl Conn13 {
         let mut transcript = self.transcript.clone();
         transcript.add(CERTIFICATE_REQUEST, body);
         let mut messages = vec![];
-        match self.client_credentials(&schemes, &oid_filters) {
+        match self.client_credentials(&schemes, &oid_filters, &authorities) {
             Some((certificate, scheme)) => {
                 let chain: Vec<&[u8]> = certificate
                     .certificate

@@ -1,0 +1,10 @@
+/Volumes/Workbench/claude-scratch/rtc-conf/wt-truth-2/rtci-dtls/target/debug/deps/env_filter-50eaff84bae9dbfd.d: /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/lib.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/directive.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/filter.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/filtered_log.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/op.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/parser.rs
+
+/Volumes/Workbench/claude-scratch/rtc-conf/wt-truth-2/rtci-dtls/target/debug/deps/libenv_filter-50eaff84bae9dbfd.rmeta: /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/lib.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/directive.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/filter.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/filtered_log.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/op.rs /Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/parser.rs
+
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/lib.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/directive.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/filter.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/filtered_log.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/op.rs:
+/Users/nightness/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/env_filter-2.1.0/src/parser.rs:

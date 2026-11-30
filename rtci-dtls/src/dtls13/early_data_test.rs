@@ -224,6 +224,39 @@ fn after_a_hello_retry_request_there_is_no_early_data() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8446 section 4.2.2: a server that sends a HelloRetryRequest statelessly may receive
+/// the client's 0-RTT records afterwards, and "Servers operating statelessly MUST ignore these
+/// records." With the cookie exchange this server keeps nothing for the client until a
+/// ClientHello carries its cookie: the 0-RTT record that follows the first ClientHello is
+/// read without an error, makes no association, raises no event and draws nothing; the
+/// ClientHello alone is answered (with the HelloRetryRequest).
+#[test]
+fn a_stateless_server_ignores_0rtt_records() -> Result<()> {
+    let store = store();
+    let (client, server) = (client(&store)?, early_server(1024, true)?);
+    let now = Instant::now();
+    let _ = early_pair(client.clone(), server.clone(), now, &[])?.complete();
+    let mut pair = early_pair(client, server, now, b"too early")?;
+    let first = take(&mut pair.client);
+    assert_eq!(first.len(), 2, "the ClientHello, then the 0-RTT record");
+    let mut stateless = Endpoint::new(
+        server_addr(),
+        TransportProtocol::UDP,
+        Some(early_server(1024, true)?),
+    );
+    let hello = stateless.read(now, client_addr(), None, first[0].clone())?;
+    let answer = take(&mut stateless);
+    assert_eq!(answer.len(), 1, "the HelloRetryRequest");
+    assert!(hello.is_empty());
+    assert!(stateless.get_connection_state(client_addr()).is_none());
+    let early = stateless.read(now, client_addr(), None, first[1].clone())?;
+    assert!(early.is_empty(), "no event: {}", early.len());
+    assert!(take(&mut stateless).is_empty(), "nothing is sent for it");
+    assert!(stateless.get_connection_state(client_addr()).is_none());
+    assert!(!stateless.is_connection_failed(&client_addr()));
+    Ok(())
+}
+
 /// A ticket that allows no 0-RTT data (the server takes none) is not offered any: the
 /// ClientHello goes alone.
 #[test]

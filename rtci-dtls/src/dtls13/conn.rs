@@ -130,8 +130,18 @@ impl Ranges {
 }
 
 /// A handshake message being put together from its fragments (RFC 9147 section 5.5).
+/// What a CertificateRequest of the handshake asked for: its signature schemes, its
+/// oid_filters and its certificate_authorities.
+pub(crate) type CertificateRequested = (
+    Vec<u16>,
+    Vec<super::certificate_checks::OidFilter>,
+    Vec<Vec<u8>>,
+);
+
 struct Reassembly {
     handshake_type: u8,
+    /// The epoch of the records its fragments came in: one message is in one epoch.
+    epoch: u64,
     data: Vec<u8>,
     received: Ranges,
 }
@@ -397,7 +407,7 @@ pub(crate) struct Conn13 {
     pub(crate) client_hello: Vec<u8>,
     pub(crate) hello_retry_seen: bool,
     pub(crate) offered_extensions: Vec<u16>,
-    pub(crate) certificate_requested: Option<(Vec<u16>, Vec<super::certificate_checks::OidFilter>)>,
+    pub(crate) certificate_requested: Option<CertificateRequested>,
     pub(crate) peer_signature_scheme: Option<SignatureHashAlgorithm>,
     /// The server's: the secret of the cookies of a cookie exchange it runs itself, and the
     /// cookie a caller has already verified for it.
@@ -1630,6 +1640,18 @@ impl Conn13 {
         }
 
         let number = RecordNumber { epoch, sequence };
+        // RFC 8446 section 5.4: "Implementations MUST NOT send Handshake and Alert records
+        // that have a zero-length TLSInnerPlaintext.content; if such a message is received,
+        // the receiving implementation MUST terminate the connection with an
+        // "unexpected_message" alert."
+        if content.is_empty()
+            && (content_type == CONTENT_TYPE_HANDSHAKE || content_type == CONTENT_TYPE_ALERT)
+        {
+            return Err(refuse(
+                alert::UNEXPECTED_MESSAGE,
+                Error::Other("an empty Handshake or Alert record".to_owned()),
+            ));
+        }
         match content_type {
             CONTENT_TYPE_HANDSHAKE => {
                 let outcome = self.read_handshake_record(number, &content, true)?;
@@ -1819,11 +1841,36 @@ impl Conn13 {
                         .entry(fragment.message_seq)
                         .or_insert(Reassembly {
                             handshake_type: fragment.handshake_type,
+                            epoch: number.epoch,
                             data: vec![0; fragment.length],
                             received: Ranges::default(),
                         })
                 }
             };
+            // RFC 8446 section 5.1: "Handshake messages MUST NOT span key changes.
+            // Implementations MUST verify that all messages immediately preceding a key change
+            // align with a record boundary; if not, then they MUST terminate the connection
+            // with an "unexpected_message" alert." In DTLS a message's fragments carry its
+            // sequence number and offset (RFC 9147 section 5.5), so the check is that they
+            // all came in one epoch. An unprotected fragment proves nothing: one of epoch 0
+            // never joins a protected message, and gives way to a protected one.
+            if entry.epoch != number.epoch {
+                if !authenticated {
+                    continue;
+                }
+                if entry.epoch != 0 {
+                    return Err(refuse(
+                        alert::UNEXPECTED_MESSAGE,
+                        Error::Other("a handshake message spans a key change".to_owned()),
+                    ));
+                }
+                *entry = Reassembly {
+                    handshake_type: fragment.handshake_type,
+                    epoch: number.epoch,
+                    data: vec![0; fragment.length],
+                    received: Ranges::default(),
+                };
+            }
             if entry.handshake_type != fragment.handshake_type
                 || entry.data.len() != fragment.length
             {
