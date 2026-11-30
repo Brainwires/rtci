@@ -48,11 +48,8 @@ async fn signalled(addresses: Vec<IpAddr>, expose_temporary: bool) -> Result<Vec
         .build(Instant::now())?;
     let mut driver = PeerDriver::new(
         pc,
-        PeerDriverConfig {
-            // No multicast: the names are not published, which changes nothing here.
-            mdns_sockets: false,
-            ..PeerDriverConfig::on(addresses)
-        },
+        // No multicast: the names are not published, which changes nothing here.
+        PeerDriverConfig::on(addresses).with_mdns_sockets(false),
     );
     driver
         .pc_mut()

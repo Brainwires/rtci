@@ -81,10 +81,7 @@ async fn listeners_bind_inside_the_range_the_driver_is_given() {
     assert!((range.min..=range.max).contains(&port));
     drop(listener);
 
-    let mut driver = StreamDriver::new(DriverConfig {
-        tcp_port_range: Some(range),
-        ..Default::default()
-    });
+    let mut driver = StreamDriver::new(DriverConfig::default().with_tcp_port_range(range));
     let mut table = StreamTable::default();
     let id = table.listen("127.0.0.1:0".parse().unwrap(), Framing::Rfc4571, 0, false);
     while let Some(c) = table.poll_command() {
@@ -103,12 +100,10 @@ async fn listeners_bind_inside_the_range_the_driver_is_given() {
 fn the_local_address_list_has_loopback_only_when_asked() {
     let without = AddressFilter::default().local_addresses().unwrap();
     assert!(without.iter().all(|ip| !ip.is_loopback()), "{without:?}");
-    let with = AddressFilter {
-        include_loopback: true,
-        ..Default::default()
-    }
-    .local_addresses()
-    .unwrap();
+    let with = AddressFilter::new()
+        .with_include_loopback(true)
+        .local_addresses()
+        .unwrap();
     assert!(with.iter().any(|ip| ip.is_loopback()), "{with:?}");
 }
 
@@ -121,10 +116,7 @@ async fn a_shared_passive_port_hands_each_connection_to_the_engine_its_first_che
     let shared_addr = shared.local_addr().unwrap();
 
     // The engine's passive listener is answered with the shared address, and nothing binds.
-    let mut driver = StreamDriver::new(DriverConfig {
-        shared_passive: Some(shared_addr),
-        ..Default::default()
-    });
+    let mut driver = StreamDriver::new(DriverConfig::default().with_shared_passive(shared_addr));
     let mut table = StreamTable::default();
     let listener = table.listen("127.0.0.1:0".parse().unwrap(), Framing::Rfc4571, 0, false);
     while let Some(c) = table.poll_command() {

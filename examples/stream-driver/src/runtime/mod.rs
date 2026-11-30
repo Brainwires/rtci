@@ -168,6 +168,15 @@ pub trait Runtime: Send + Sync + Debug + 'static {
     fn preferred_source(&self, ipv6: bool) -> Option<IpAddr> {
         host_preferred_source(ipv6)
     }
+
+    /// The source address the system's routing table picks towards `destination` (`None`
+    /// without a route): RFC 8828 section 5.2 Mode 2 "MUST follow the kernel routing table
+    /// rules", and with an enterprise TURN server "the preferred route MUST be through" it, so
+    /// the interface of the route to that server is the one gathered on. The default asks the
+    /// system with a UDP socket connected to `destination` (connecting sends nothing).
+    fn route_source(&self, destination: IpAddr) -> Option<IpAddr> {
+        host_route_source(destination)
+    }
 }
 
 /// One address of one interface of the host ([`Runtime::interfaces`]).
@@ -183,6 +192,9 @@ pub struct LocalInterface {
     pub prefix_len: Option<u8>,
     /// Whether the system flags it as an RFC 8981 (RFC 4941) temporary IPv6 address.
     pub temporary: bool,
+    /// Whether the system flags it as deprecated (RFC 4862 section 5.5.4: past its preferred
+    /// lifetime; a temporary address replaced by a newer one, RFC 8981 section 3.4).
+    pub deprecated: bool,
 }
 
 impl LocalInterface {
@@ -193,7 +205,15 @@ impl LocalInterface {
             ip,
             prefix_len: None,
             temporary: false,
+            deprecated: false,
         }
+    }
+
+    /// Flagged deprecated or not.
+    #[must_use]
+    pub fn with_deprecated(mut self, deprecated: bool) -> Self {
+        self.deprecated = deprecated;
+        self
     }
 
     /// With a prefix length.
@@ -220,6 +240,7 @@ impl LocalInterface {
 /// The list could not be read.
 pub fn host_interfaces() -> io::Result<Vec<LocalInterface>> {
     let temporary = shared::ifaces::temporary_ipv6_addresses().unwrap_or_default();
+    let deprecated = shared::ifaces::deprecated_ipv6_addresses().unwrap_or_default();
     let mut out: Vec<LocalInterface> = Vec::new();
     for interface in shared::ifaces::ifaces()? {
         let Some(addr) = interface.addr else {
@@ -235,6 +256,7 @@ pub fn host_interfaces() -> io::Result<Vec<LocalInterface>> {
             ip,
             prefix_len,
             temporary: matches!(ip, IpAddr::V6(v6) if temporary.contains(&v6)),
+            deprecated: matches!(ip, IpAddr::V6(v6) if deprecated.contains(&v6)),
         });
     }
     Ok(out)
@@ -249,21 +271,24 @@ fn prefix_length(mask: IpAddr) -> u8 {
     u8::try_from(ones).unwrap_or(u8::MAX)
 }
 
-/// [`Runtime::preferred_source`] on the operating system.
+/// [`Runtime::preferred_source`] on the operating system: the route to a documentation
+/// address (RFC 5737, RFC 3849), which only a default route covers.
 pub fn host_preferred_source(ipv6: bool) -> Option<IpAddr> {
-    let (bind, target): (SocketAddr, SocketAddr) = if ipv6 {
-        (
-            (Ipv6Addr::UNSPECIFIED, 0).into(),
-            (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 9).into(),
-        )
+    host_route_source(if ipv6 {
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))
     } else {
-        (
-            (Ipv4Addr::UNSPECIFIED, 0).into(),
-            (Ipv4Addr::new(198, 51, 100, 1), 9).into(),
-        )
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))
+    })
+}
+
+/// [`Runtime::route_source`] on the operating system.
+pub fn host_route_source(destination: IpAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = match destination {
+        IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
     };
     let socket = std::net::UdpSocket::bind(bind).ok()?;
-    socket.connect(target).ok()?;
+    socket.connect(SocketAddr::new(destination, 9)).ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_unspecified()).then_some(ip)
 }
@@ -496,6 +521,7 @@ impl<'a> dyn AsyncUdpSocket + 'a {
 
 /// What a multicast socket is bound and joined to.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MulticastConfig {
     /// The group (224.0.0.251 or ff02::fb for mDNS).
     pub group: IpAddr,
@@ -515,6 +541,35 @@ pub struct MulticastConfig {
 }
 
 impl MulticastConfig {
+    /// `group` on `port`: the default interface, hop limit 1, the port not shared.
+    pub fn new(group: IpAddr, port: u16) -> Self {
+        Self {
+            group,
+            port,
+            interfaces: Vec::new(),
+            hop_limit: 1,
+            reuse_address: false,
+        }
+    }
+
+    /// Joined on these [`interfaces`](Self::interfaces).
+    #[must_use]
+    pub fn with_interfaces(mut self, interfaces: Vec<IpAddr>) -> Self {
+        self.interfaces = interfaces;
+        self
+    }
+    /// With a [`hop_limit`](Self::hop_limit).
+    #[must_use]
+    pub fn with_hop_limit(mut self, hop_limit: u32) -> Self {
+        self.hop_limit = hop_limit;
+        self
+    }
+    /// Sharing the port ([`reuse_address`](Self::reuse_address)) or not.
+    #[must_use]
+    pub fn with_reuse_address(mut self, reuse_address: bool) -> Self {
+        self.reuse_address = reuse_address;
+        self
+    }
     /// mDNS on `group` (224.0.0.251 or ff02::fb): port 5353, joined on the interfaces of
     /// `interfaces` (the default interface when empty), hop limit 255, the port shared with
     /// the host's other responders.

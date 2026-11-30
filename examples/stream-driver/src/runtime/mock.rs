@@ -530,6 +530,18 @@ impl Runtime for MockRuntime {
         Ok(lock(&self.shared.state).net.interfaces.clone())
     }
 
+    fn route_source(&self, destination: IpAddr) -> Option<IpAddr> {
+        let state = lock(&self.shared.state);
+        state.net.routes.get(&destination).copied().or_else(|| {
+            state
+                .net
+                .preferred_sources
+                .iter()
+                .copied()
+                .find(|ip| ip.is_ipv6() == destination.is_ipv6())
+        })
+    }
+
     fn preferred_source(&self, ipv6: bool) -> Option<IpAddr> {
         lock(&self.shared.state)
             .net
@@ -549,6 +561,7 @@ fn unspecified(ip: IpAddr) -> IpAddr {
 
 /// One direction between two IP addresses of the [`MockNet`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct LinkConfig {
     /// One-way delay (TCP's handshake takes two).
     pub delay: Duration,
@@ -569,6 +582,56 @@ pub struct LinkConfig {
     /// With a rate: how long a datagram may wait for the link before it is dropped
     /// ([`Fate::QueueFull`], a drop-tail queue), as time at the link's rate.
     pub queue: Duration,
+}
+
+impl LinkConfig {
+    /// No delay, no loss, no jitter, no rate limit ([`Default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// With a one-way [`delay`](Self::delay).
+    #[must_use]
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+    /// With a [`loss`](Self::loss) rate.
+    #[must_use]
+    pub fn with_loss(mut self, loss: f64) -> Self {
+        self.loss = loss;
+        self
+    }
+    /// [`blocked`](Self::blocked) or not.
+    #[must_use]
+    pub fn with_blocked(mut self, blocked: bool) -> Self {
+        self.blocked = blocked;
+        self
+    }
+    /// With a [`jitter`](Self::jitter).
+    #[must_use]
+    pub fn with_jitter(mut self, jitter: Duration) -> Self {
+        self.jitter = jitter;
+        self
+    }
+    /// Whether jitter may [`reorder`](Self::reorder).
+    #[must_use]
+    pub fn with_reorder(mut self, reorder: bool) -> Self {
+        self.reorder = reorder;
+        self
+    }
+    /// With a rate limit ([`rate_bps`](Self::rate_bps)).
+    #[must_use]
+    pub fn with_rate_bps(mut self, rate_bps: u64) -> Self {
+        self.rate_bps = Some(rate_bps);
+        self
+    }
+    /// With a [`queue`](Self::queue) for the rate limit.
+    #[must_use]
+    pub fn with_queue(mut self, queue: Duration) -> Self {
+        self.queue = queue;
+        self
+    }
 }
 
 impl Default for LinkConfig {
@@ -728,6 +791,16 @@ impl MockNet {
         lock(&self.shared.state).net.interfaces = interfaces;
     }
 
+    /// The source address the routing table picks towards `destination`
+    /// ([`Runtime::route_source`]); a destination without one takes the preferred source of
+    /// its family ([`set_preferred_source`](Self::set_preferred_source)).
+    pub fn set_route(&self, destination: IpAddr, source: IpAddr) {
+        lock(&self.shared.state)
+            .net
+            .routes
+            .insert(destination, source);
+    }
+
     /// The address [`Runtime::preferred_source`] reports for its family (the default route's
     /// source address); `None` for neither family before one is set.
     pub fn set_preferred_source(&self, ip: IpAddr) {
@@ -756,6 +829,7 @@ struct Net {
     rng: u64,
     interfaces: Vec<crate::runtime::LocalInterface>,
     preferred_sources: Vec<IpAddr>,
+    routes: HashMap<IpAddr, IpAddr>,
     /// Per direction: when the link's last datagram arrives (no reordering) and when a
     /// rate-limited link is free again.
     last_arrival: HashMap<(IpAddr, IpAddr), Instant>,
@@ -781,6 +855,7 @@ impl Net {
             rng: seed.max(1),
             interfaces: Vec::new(),
             preferred_sources: Vec::new(),
+            routes: HashMap::new(),
             last_arrival: HashMap::new(),
             busy_until: HashMap::new(),
         }

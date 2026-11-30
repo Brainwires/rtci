@@ -27,14 +27,26 @@ pub struct AddressSelection {
     /// addresses"; on, a host with no network still reaches another process on itself. For
     /// local use and tests.
     pub loopback_when_alone: bool,
-    /// Every interface (RFC 8828 section 5.2, Mode 1) rather than only the default route's
-    /// (Mode 2), off by default. RFC 8828 section 5.2: Mode 1 "MUST NOT be used unless user
-    /// consent has been given", and Mode 2 is the default "when consent has not been given"
-    /// (RFC8828-5.2-7, -8): the default route's interface is the one whose addresses the
-    /// system uses as its source ([`Runtime::preferred_source`]), and its addresses (private
-    /// ones included, RFC8828-5.2-4) are gathered. An application whose user consented (a
-    /// call the user placed, with camera or microphone access) turns this on.
-    pub all_interfaces: bool,
+    /// The user consented to Mode 1 (RFC 8828 section 5.2): every interface is gathered on.
+    /// `false` by default: Mode 2, the default route's interface only. RFC 8828 section 5.2:
+    /// Mode 1 "MUST NOT be used unless user consent has been given" (RFC8828-5.2-7), and
+    /// without consent Mode 2 is used (RFC8828-5.2-8); section 5.1 names what counts, the
+    /// user's grant of camera or microphone access being the browsers' (a call the user placed
+    /// or accepted, in an application). Only the application can know, so only it sets this
+    /// (`PeerDriver::set_user_consent` during a call: from the next gathering on).
+    pub user_consent: bool,
+    /// Addresses the routes of Mode 2 are taken towards, an enterprise TURN server's (RFC
+    /// 8828 section 5.2: "If an enterprise TURN server is present, the preferred route MUST be
+    /// through this TURN server", RFC8828-5.2-3): for each family that has one, the interface
+    /// of the routing table's route to it ([`Runtime::route_source`]) is gathered on instead of
+    /// the default route's. A `PeerDriver` adds the IP addresses of its connection's `turn:` /
+    /// `turns:` servers by itself; a server given by name is added here by the application
+    /// once resolved.
+    pub route_via: Vec<IpAddr>,
+    /// At most one address of each family (off by default). A lite agent's: RFC 8445 section
+    /// 5.2, "It is NOT RECOMMENDED to include more than one candidate per address family"
+    /// (RFC8445-5.2-2); a `PeerDriver` whose connection is lite applies it by itself.
+    pub one_per_family: bool,
 }
 
 impl AddressSelection {
@@ -43,11 +55,24 @@ impl AddressSelection {
         Self::default()
     }
 
-    /// Every interface (RFC 8828 Mode 1, for an application with the user's consent), or only
-    /// the default route's.
+    /// With the user's consent (RFC 8828 Mode 1: every interface), or without (Mode 2).
     #[must_use]
-    pub fn with_all_interfaces(mut self, on: bool) -> Self {
-        self.all_interfaces = on;
+    pub fn with_user_consent(mut self, consent: bool) -> Self {
+        self.user_consent = consent;
+        self
+    }
+
+    /// With routes taken towards these addresses ([`route_via`](Self::route_via)).
+    #[must_use]
+    pub fn with_route_via(mut self, addresses: Vec<IpAddr>) -> Self {
+        self.route_via = addresses;
+        self
+    }
+
+    /// One address of each family at most ([`one_per_family`](Self::one_per_family)).
+    #[must_use]
+    pub fn with_one_per_family(mut self, on: bool) -> Self {
+        self.one_per_family = on;
         self
     }
 
@@ -72,18 +97,34 @@ impl AddressSelection {
         self
     }
 
-    /// The addresses `runtime`'s host has now, selected ([`select_addresses`]).
+    /// The addresses `runtime`'s host has now, selected ([`select_addresses`]); `in_use`: the
+    /// addresses gathered on now (a deprecated one among them is kept).
     ///
     /// # Errors
     ///
     /// The interfaces could not be listed.
-    pub fn select(&self, runtime: &dyn Runtime) -> io::Result<Vec<IpAddr>> {
+    pub fn select(&self, runtime: &dyn Runtime, in_use: &[IpAddr]) -> io::Result<Vec<IpAddr>> {
         let interfaces = runtime.interfaces()?;
-        let preferred = [
-            runtime.preferred_source(true),
-            runtime.preferred_source(false),
-        ];
-        Ok(select_addresses(&interfaces, preferred, self))
+        Ok(select_addresses(
+            &interfaces,
+            self.routes(runtime),
+            in_use,
+            self,
+        ))
+    }
+
+    /// The route source of each family (`[IPv6, IPv4]`): towards the first
+    /// [`route_via`](Self::route_via) address of the family that has a route, else the default
+    /// route's ([`Runtime::preferred_source`]).
+    pub fn routes(&self, runtime: &dyn Runtime) -> [Option<IpAddr>; 2] {
+        let route = |ipv6: bool| {
+            self.route_via
+                .iter()
+                .filter(|ip| ip.is_ipv6() == ipv6)
+                .find_map(|ip| runtime.route_source(*ip))
+                .or_else(|| runtime.preferred_source(ipv6))
+        };
+        [route(true), route(false)]
     }
 }
 
@@ -126,13 +167,13 @@ fn prefix(ip: Ipv6Addr, len: u8) -> u128 {
 }
 
 /// The local addresses to gather on, most preferred first, from `interfaces` (the host's,
-/// [`crate::runtime::Runtime::interfaces`]) and the system's preferred source address of each
-/// family (`[IPv6, IPv4]`, [`crate::runtime::Runtime::preferred_source`]).
+/// [`crate::runtime::Runtime::interfaces`]), the routing table's source address of each family
+/// (`[IPv6, IPv4]`, [`AddressSelection::routes`]: the default route's, or the route towards the
+/// enterprise TURN server) and the addresses gathered on now (`in_use`).
 ///
-/// - **Interfaces** (RFC 8828 section 5.2): only those of the default route, the interfaces
-///   holding the preferred source addresses (Mode 2), unless
-///   [`AddressSelection::all_interfaces`] (Mode 1). Without a preferred source, Mode 2 finds
-///   nothing.
+/// - **Interfaces** (RFC 8828 section 5.2): only those the routing table picks, the interfaces
+///   holding the route source addresses (Mode 2), unless [`AddressSelection::user_consent`]
+///   (Mode 1). Without a route, Mode 2 finds nothing.
 /// - **Filter**: an address must pass [`AddressSelection::filter`] ([`AddressFilter::keeps`]:
 ///   no unspecified or multicast address; loopback and IPv6 link-local only when the filter
 ///   asks; its name and address filters; only its bind addresses when it names some). IPv4
@@ -144,8 +185,9 @@ fn prefix(ip: Ipv6Addr, len: u8) -> u128 {
 ///   an interface has a temporary address (RFC 8981, an address that prevents location
 ///   tracking, RFC 7721) in a prefix, no address of that interface and prefix that allows
 ///   tracking (`MUST NOT`), and no IPv6 link-local address at all (`MUST NOT`).
-/// - **RFC 8835 section 3.3**: where the host has a temporary IPv6 address, no permanent IPv6
-///   address of the same (global) scope on any interface or prefix (`SHOULD`).
+/// - **RFC 8835 section 3.3**: no deprecated temporary IPv6 address unless it is in use
+///   (`SHOULD`); where the host has a temporary IPv6 address, no permanent IPv6 address of the
+///   same (global) scope on any interface or prefix (`SHOULD`).
 /// - **One IPv6 address per interface and prefix** (a /64 when the prefix is unknown): the
 ///   temporary one the system uses as its source, else a temporary one, else one not derived
 ///   from the hardware address (EUI-64), else the first. libwebrtc does the same: one IPv6
@@ -154,10 +196,12 @@ fn prefix(ip: Ipv6Addr, len: u8) -> u128 {
 /// - **Order** (it becomes the candidates' local preference, RFC 8445 section 5.1.2.1): the
 ///   preferred source addresses first, IPv6 before IPv4 (RFC 8421 section 4), then the others
 ///   in the system's order, the families interleaved (RFC 8421 section 4).
-/// - [`AddressSelection::max_addresses`], keeping one of each family that has any.
+/// - [`AddressSelection::max_addresses`], keeping one of each family that has any;
+///   [`AddressSelection::one_per_family`]: the first of each family.
 pub fn select_addresses(
     interfaces: &[LocalInterface],
     preferred: [Option<IpAddr>; 2],
+    in_use: &[IpAddr],
     selection: &AddressSelection,
 ) -> Vec<IpAddr> {
     let filter = &selection.filter;
@@ -174,7 +218,7 @@ pub fn select_addresses(
         }
     };
     let mut usable: Vec<&LocalInterface> = interfaces.iter().filter(|i| passes(i)).collect();
-    if !selection.all_interfaces {
+    if !selection.user_consent {
         // Mode 2: the interfaces of the default route.
         let default_route: Vec<&str> = interfaces
             .iter()
@@ -196,6 +240,8 @@ pub fn select_addresses(
     // IPv4-mapped IPv6 only on a host without IPv4.
     let has_v4 = usable.iter().any(|i| i.ip.is_ipv4());
     usable.retain(|i| !matches!(i.ip, IpAddr::V6(v6) if is_v4_mapped(v6) && has_v4));
+    // RFC 8835 section 3.3: no deprecated temporary address that is not in use.
+    usable.retain(|i| !(i.temporary && i.deprecated && !in_use.contains(&i.ip)));
     // A temporary address anywhere: no IPv6 link-local at all.
     if usable.iter().any(|i| i.temporary) {
         usable.retain(|i| !matches!(i.ip, IpAddr::V6(v6) if v6.is_unicast_link_local()));
@@ -267,6 +313,10 @@ pub fn select_addresses(
     if let Some(max) = selection.max_addresses {
         ordered = cap(ordered, max);
     }
+    if selection.one_per_family {
+        let mut seen = [false; 2];
+        ordered.retain(|ip| !std::mem::replace(&mut seen[usize::from(ip.is_ipv6())], true));
+    }
     ordered
 }
 
@@ -307,10 +357,10 @@ mod tests {
         LocalInterface::new(name, ip)
     }
     fn mode1() -> AddressSelection {
-        AddressSelection::new().with_all_interfaces(true)
+        AddressSelection::new().with_user_consent(true)
     }
     fn select(interfaces: &[LocalInterface]) -> Vec<IpAddr> {
-        select_addresses(interfaces, [None, None], &mode1())
+        select_addresses(interfaces, [None, None], &[], &mode1())
     }
 
     // RFC8445-5.1.1.1-4: loopback addresses are not candidate addresses.
@@ -327,11 +377,11 @@ mod tests {
         assert!(select(&alone).is_empty());
         let fallback = mode1().with_loopback_when_alone(true);
         assert_eq!(
-            select_addresses(&alone, [None, None], &fallback),
+            select_addresses(&alone, [None, None], &[], &fallback),
             vec![v4("127.0.0.1")]
         );
         assert_eq!(
-            select_addresses(&all, [None, None], &fallback),
+            select_addresses(&all, [None, None], &[], &fallback),
             vec![v4("192.168.1.10")]
         );
     }
@@ -404,15 +454,15 @@ mod tests {
         ];
         let preferred = [None, Some(v4("192.168.1.10"))];
         assert_eq!(
-            select_addresses(&interfaces, preferred, &AddressSelection::new()),
+            select_addresses(&interfaces, preferred, &[], &AddressSelection::new()),
             vec![v4("192.168.1.10"), v6("fd00::10")]
         );
         assert!(
-            select_addresses(&interfaces, [None, None], &AddressSelection::new()).is_empty(),
+            select_addresses(&interfaces, [None, None], &[], &AddressSelection::new()).is_empty(),
             "no default route: nothing"
         );
         assert_eq!(
-            select_addresses(&interfaces, preferred, &mode1()),
+            select_addresses(&interfaces, preferred, &[], &mode1()),
             vec![v4("192.168.1.10"), v6("fd00::10"), v4("10.8.0.2")]
         );
     }
@@ -429,11 +479,16 @@ mod tests {
         let link_local = on("eth0", v6("fe80::1"));
         let temporary = on("eth0", v6("2001:db8:1::abcd")).with_temporary(true);
         assert_eq!(
-            select_addresses(std::slice::from_ref(&link_local), [None, None], &selection),
+            select_addresses(
+                std::slice::from_ref(&link_local),
+                [None, None],
+                &[],
+                &selection
+            ),
             vec![v6("fe80::1")]
         );
         assert_eq!(
-            select_addresses(&[link_local, temporary], [None, None], &selection),
+            select_addresses(&[link_local, temporary], [None, None], &[], &selection),
             vec![v6("2001:db8:1::abcd")]
         );
     }
@@ -472,10 +527,139 @@ mod tests {
             select_addresses(
                 &all,
                 preferred,
-                &super::AddressSelection::new().with_all_interfaces(true)
+                &[],
+                &super::AddressSelection::new().with_user_consent(true)
             ),
             vec![v6("2001:db8:9::5"), v4("10.0.0.5"), v4("192.168.1.10")]
         );
+    }
+
+    // RFC8835-3.3-2: a deprecated temporary address is discarded unless it is in use (the
+    // connection gathered on it before it was deprecated).
+    #[test]
+    fn rfc8835_3_3_2_a_deprecated_temporary_address_only_while_in_use() {
+        let old = v6("2001:db8:1::aaaa");
+        let new = v6("2001:db8:1::bbbb");
+        let all = [
+            on("eth0", old)
+                .with_prefix_len(64)
+                .with_temporary(true)
+                .with_deprecated(true),
+            on("eth0", new).with_prefix_len(64).with_temporary(true),
+            on("eth1", v6("2001:db8:2::cccc"))
+                .with_prefix_len(64)
+                .with_temporary(true)
+                .with_deprecated(true),
+        ];
+        assert_eq!(select(&all), vec![new], "deprecated ones are discarded");
+        let picked = select_addresses(&all, [None, None], &[old], &mode1());
+        assert!(picked.contains(&old), "kept while in use: {picked:?}");
+        assert!(!picked.contains(&v6("2001:db8:2::cccc")));
+    }
+
+    // RFC8445-5.2-2: a lite agent includes at most one candidate per address family.
+    #[test]
+    fn rfc8445_5_2_2_one_address_per_family() {
+        let all = [
+            on("eth0", v4("192.168.1.10")),
+            on("eth0", v6("2001:db8:1::10")),
+            on("wlan0", v4("10.0.0.5")),
+            on("wlan0", v6("2001:db8:9::5")),
+        ];
+        assert_eq!(
+            select_addresses(&all, [None, None], &[], &mode1().with_one_per_family(true)),
+            vec![v6("2001:db8:1::10"), v4("192.168.1.10")]
+        );
+    }
+
+    // RFC8828-5.2-2, -3: Mode 2 follows the routing table, towards the enterprise TURN server
+    // when there is one: the interface of the route to it is gathered on, not the default
+    // route's.
+    #[test]
+    fn rfc8828_5_2_2_and_3_mode_2_takes_the_route_towards_the_turn_server() {
+        #[derive(Debug)]
+        struct Routes;
+        impl crate::runtime::Runtime for Routes {
+            fn spawn(
+                &self,
+                _: crate::runtime::BoxFuture<'static, ()>,
+            ) -> Box<dyn crate::runtime::JoinHandle> {
+                unimplemented!()
+            }
+            fn now(&self) -> std::time::Instant {
+                std::time::Instant::now()
+            }
+            fn sleep_until(&self, _: std::time::Instant) -> crate::runtime::BoxFuture<'static, ()> {
+                unimplemented!()
+            }
+            fn bind_udp(
+                &self,
+                _: std::net::SocketAddr,
+            ) -> io::Result<std::sync::Arc<dyn crate::runtime::AsyncUdpSocket>> {
+                unimplemented!()
+            }
+            fn bind_udp_multicast(
+                &self,
+                _: &crate::runtime::MulticastConfig,
+            ) -> io::Result<std::sync::Arc<dyn crate::runtime::AsyncUdpSocket>> {
+                unimplemented!()
+            }
+            fn listen_tcp(
+                &self,
+                _: std::net::SocketAddr,
+                _: bool,
+            ) -> io::Result<std::sync::Arc<dyn crate::runtime::AsyncTcpListener>> {
+                unimplemented!()
+            }
+            fn connect_tcp(
+                &self,
+                _: std::net::SocketAddr,
+                _: std::net::SocketAddr,
+                _: bool,
+            ) -> crate::runtime::BoxFuture<
+                'static,
+                io::Result<std::sync::Arc<dyn crate::runtime::AsyncTcpStream>>,
+            > {
+                unimplemented!()
+            }
+            fn resolve_host(
+                &self,
+                _: &str,
+                _: u16,
+            ) -> crate::runtime::BoxFuture<'static, io::Result<Vec<std::net::SocketAddr>>>
+            {
+                unimplemented!()
+            }
+            fn block_on(&self, _: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>) {
+                unimplemented!()
+            }
+            fn interfaces(&self) -> io::Result<Vec<LocalInterface>> {
+                Ok(vec![
+                    on("eth0", v4("192.168.1.10")),
+                    on("corp0", v4("10.20.0.7")),
+                ])
+            }
+            fn preferred_source(&self, ipv6: bool) -> Option<IpAddr> {
+                (!ipv6).then(|| v4("192.168.1.10"))
+            }
+            fn route_source(&self, destination: IpAddr) -> Option<IpAddr> {
+                // The enterprise TURN server is reached over corp0.
+                (destination == v4("10.99.0.1")).then(|| v4("10.20.0.7"))
+            }
+        }
+        let default_route = AddressSelection::new().select(&Routes, &[]).unwrap();
+        assert_eq!(default_route, vec![v4("192.168.1.10")]);
+        let via_turn = AddressSelection::new()
+            .with_route_via(vec![v4("10.99.0.1")])
+            .select(&Routes, &[])
+            .unwrap();
+        assert_eq!(via_turn, vec![v4("10.20.0.7")]);
+        // A TURN server without a route: the default route's.
+        let unreachable = AddressSelection::new()
+            .with_route_via(vec![v4("10.250.0.1")])
+            .select(&Routes, &[])
+            .unwrap();
+        assert_eq!(unreachable, vec![v4("192.168.1.10")]);
     }
 
     #[test]
@@ -487,7 +671,7 @@ mod tests {
             on("d", v6("2001:db8:4::1")),
         ];
         let selection = mode1().with_max_addresses(2);
-        let picked = select_addresses(&all, [Some(v4("10.0.0.1")), None], &selection);
+        let picked = select_addresses(&all, [Some(v4("10.0.0.1")), None], &[], &selection);
         assert_eq!(picked.len(), 2);
         assert!(picked.contains(&v4("10.0.0.1")));
         assert!(picked.contains(&v6("2001:db8:4::1")));
@@ -498,13 +682,13 @@ mod tests {
         let all = [on("eth0", v4("169.254.3.4"))];
         assert!(select(&all).is_empty());
         let selection = super::AddressSelection::new()
-            .with_all_interfaces(true)
+            .with_user_consent(true)
             .with_filter(AddressFilter {
                 include_link_local: true,
                 ..Default::default()
             });
         assert_eq!(
-            select_addresses(&all, [None, None], &selection),
+            select_addresses(&all, [None, None], &[], &selection),
             vec![v4("169.254.3.4")]
         );
     }

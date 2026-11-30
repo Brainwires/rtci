@@ -114,10 +114,14 @@
 mod mdns_io;
 pub mod nat_mapping;
 #[cfg(feature = "peer")]
+pub mod negotiation;
+#[cfg(feature = "peer")]
 pub mod peer;
 pub mod runtime;
 mod selection;
 pub mod sockets;
+#[cfg(feature = "peer")]
+pub mod task;
 
 use runtime::{AsyncTcpListener, AsyncTcpStream, JoinHandle, Runtime};
 use shared::stream::{ListenerId, StreamCommand, StreamEvent, StreamId, StreamTransmit};
@@ -160,6 +164,7 @@ pub struct Accepted {
 
 /// The driver's settings.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct DriverConfig {
     /// How long a connection attempt may take before it is reported failed.
     pub connect_timeout: Duration,
@@ -174,6 +179,33 @@ pub struct DriverConfig {
     /// ([`StreamDriver::adopt_shared`]). Every transport of the connection is answered with the
     /// same address; the engine gives each connection to the transport its first check names.
     pub shared_passive: Option<SocketAddr>,
+}
+
+impl DriverConfig {
+    /// With a [`connect_timeout`](Self::connect_timeout).
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+    /// With a [`close_linger`](Self::close_linger).
+    #[must_use]
+    pub fn with_close_linger(mut self, close_linger: Duration) -> Self {
+        self.close_linger = close_linger;
+        self
+    }
+    /// With a [`tcp_port_range`](Self::tcp_port_range).
+    #[must_use]
+    pub fn with_tcp_port_range(mut self, tcp_port_range: sockets::PortRange) -> Self {
+        self.tcp_port_range = Some(tcp_port_range);
+        self
+    }
+    /// With a [`shared_passive`](Self::shared_passive) port.
+    #[must_use]
+    pub fn with_shared_passive(mut self, shared_passive: SocketAddr) -> Self {
+        self.shared_passive = Some(shared_passive);
+        self
+    }
 }
 
 impl Default for DriverConfig {

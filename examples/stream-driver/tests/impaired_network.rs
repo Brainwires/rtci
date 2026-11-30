@@ -55,12 +55,10 @@ fn a_rate_limited_link_paces_datagrams_and_drops_the_tail_of_a_full_queue() {
     runtime.net().set_link(
         A,
         B,
-        LinkConfig {
-            delay: Duration::from_millis(20),
-            rate_bps: Some(80_000),
-            queue: Duration::from_millis(100),
-            ..Default::default()
-        },
+        LinkConfig::new()
+            .with_delay(Duration::from_millis(20))
+            .with_rate_bps(80_000)
+            .with_queue(Duration::from_millis(100)),
     );
     let received = burst(&runtime, 20, 100);
     let log = runtime.net().log();
@@ -82,11 +80,11 @@ fn a_rate_limited_link_paces_datagrams_and_drops_the_tail_of_a_full_queue() {
 /// with reordering each is delayed on its own.
 #[test]
 fn jitter_keeps_the_order_unless_the_link_reorders() {
-    let jittery = |reorder| LinkConfig {
-        delay: Duration::from_millis(10),
-        jitter: Duration::from_millis(50),
-        reorder,
-        ..Default::default()
+    let jittery = |reorder| {
+        LinkConfig::new()
+            .with_delay(Duration::from_millis(10))
+            .with_jitter(Duration::from_millis(50))
+            .with_reorder(reorder)
     };
     let runtime = MockRuntime::with_seed(7);
     runtime.net().set_link(A, B, jittery(false));
@@ -114,14 +112,12 @@ fn two_drivers_connect_over_an_impaired_path_in_virtual_time() -> Result<()> {
     runtime.net().set_links(
         A,
         B,
-        LinkConfig {
-            delay: Duration::from_millis(30),
-            loss: 0.02,
-            jitter: Duration::from_millis(40),
-            reorder: true,
-            rate_bps: Some(1_000_000),
-            ..Default::default()
-        },
+        LinkConfig::new()
+            .with_delay(Duration::from_millis(30))
+            .with_loss(0.02)
+            .with_jitter(Duration::from_millis(40))
+            .with_reorder(true)
+            .with_rate_bps(1_000_000),
     );
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     let mut a = Peer::new(shared.clone(), A)?;
