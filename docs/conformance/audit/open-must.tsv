@@ -121,7 +121,7 @@ RFC8445-7.2.1-1	F	S	ice (truth-1)	Mutation-check `turn_udp.rs::two_peers_connect
 RFC8445-7.2.1-2	F	S	ice (truth-1)	As RFC8445-7.2.1-1, the permission's peer IP
 RFC8445-7.2.1-4	B	S	ice (truth-1)	An engine-level test that the permission is refreshed while ICE runs, mutation-checked
 RFC8445-11-7	F	S	ice (truth-1)	Mutation-check `multi_transport_rtc2rtc.rs::a_rejected_section_releases_its_own_transport_at_once`
-RFC8489-6.2.3-1	E	S	ice (truth-1)	rustls implements no DHE suite; the ECDHE_RSA suite is offered. To be decided: n/a for the DHE half (BCP 195 / RFC 9325 deprecates DHE) with a test for the ECDHE suite
+RFC8489-6.2.3-1	E	S	ice (truth-1)	Never testable here for the DHE half: rustls and rtci-dtls implement no finite-field DHE suite. The ECDHE half is tested. Decision that would close it: whether RFC 8656 section 3.1 ("The guidance given in [RFC7525] MUST be followed") with RFC 9325 section 4.1 ("TLS 1.2 implementations SHOULD NOT negotiate cipher suites based on ephemeral finite-field Diffie-Hellman key agreement") is the TURN usage's deprecation that 6.2.3 excepts; if so, n/a
 RFC8489-6.2.3-2	F	S	ice (truth-1)	Mutation-check the TLS and DTLS ClientHello tests
 RFC8489-6.2.3-3	B	S	ice (truth-1)	A test with a certificate for another name, mutation-checked
 RFC8489-8.1-2	F	S	ice (truth-1)	Mutation-check the SRV tests
@@ -129,7 +129,7 @@ RFC8489-8.1-3	F	S	ice (truth-1)	Mutation-check the dual-stack tests
 RFC8489-9.2.5-10	C	M	ice (truth-1)	Remember a final 401 per server and credentials across ICE generations (with RFC8656-7.4-6)
 RFC8489-10-3	C	M	ice (truth-1)	Verify an alternate server's certificate against ALTERNATE-DOMAIN when the 300 carries one
 RFC8489-11-2	B	S	ice (truth-1)	A test on the TURN-over-DTLS path that a cookie-less message is dropped
-RFC8656-3.7-1	C	S	ice (truth-1)	Compute the largest TURN-carried datagram against 1280 and test it
+RFC8656-3.7-1	C	S	ice (truth-1)	Decision: relayed engine datagrams fit 1280 only as ChannelData (DTLS 1200, SRTP 1216 against 1176 for an IPv6 Send indication). Either cap engine-made datagrams at 1176 bytes on a relayed path, or hold data (not checks) until the channel is bound; then test
 RFC8656-7.3-2	C	S	ice (truth-1)	Keep the client until its deleting Refresh over UDP is answered or times out
 RFC8656-7.3-3	C	M	ice (truth-1)	Hold the family-mismatch block per server in the engine, across clients and ICE generations
 RFC8656-7.3-5	C	M	ice (truth-1)	As RFC8656-7.3-3 for a 440
