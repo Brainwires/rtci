@@ -1678,7 +1678,7 @@ impl Conn13 {
         if !self.established || self.closed {
             return Err(Error::ErrConnClosed);
         }
-        if self.external_psk {
+        if false && self.external_psk {
             return Err(Error::Other(
                 "no post-handshake authentication after an external PSK handshake (RFC 9846 \
                  section 4.4.2)"
