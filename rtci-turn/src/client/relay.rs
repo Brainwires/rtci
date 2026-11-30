@@ -1503,7 +1503,15 @@ impl Relay<'_> {
             number: proto::channum::ChannelNumber(channel_number),
             ..Default::default()
         };
-        ch_data.encode()?;
+        // RFC 8656 §12.5: over TCP and TLS the message is padded to four bytes (a MUST, the
+        // stream's framing needs it); over UDP (and DTLS) the padding "is not required" and is
+        // left out, as libwebrtc does (`p2p/base/turn_port.cc` `TurnEntry::Send` @ a222406d
+        // writes the header and the data only): 0 to 3 bytes less per relayed packet.
+        if self.client.transport_protocol == shared::TransportProtocol::UDP {
+            ch_data.encode_unpadded()?;
+        } else {
+            ch_data.encode()?;
+        }
 
         self.client
             .write_to(now, &ch_data.raw, self.client.turn_server_addr_or_err()?);
