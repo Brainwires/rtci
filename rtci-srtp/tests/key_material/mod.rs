@@ -13,6 +13,9 @@
 
 use rtci_srtp::protection_profile::ProtectionProfile;
 
+#[path = "../portable_aes/mod.rs"]
+mod portable_aes;
+
 /// The longest needle: an AES-256 key.
 pub const MAX_NEEDLE: usize = 32;
 
@@ -455,101 +458,10 @@ fn aes_needles(
 
 /// The forms an AES key takes in the providers' portable code, on a CPU without AES-NI (none on
 /// one with it): RustCrypto's fixsliced schedule and ring's / AWS-LC's vpaes or no-hardware
-/// schedule, each block handed to `push`. Used by both needle sets (`aes_needles`,
-/// `every_aes_form`).
-#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+/// schedule, each block handed to `push` (`portable_aes`, shared with the DTLS measurement).
+/// Used by both needle sets (`aes_needles`, `every_aes_form`).
 fn portable_forms(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
-    #[cfg(target_arch = "x86_64")]
-    if !std::arch::is_x86_feature_detected!("aes") {
-        portable_schedule_needles(push, key);
-        #[cfg(target_os = "linux")]
-        provider_schedule_needles(push, key);
-    }
-}
-
-/// On a CPU without AES-NI, ring and AWS-LC keep an AES key in the schedule of their portable
-/// code: vpaes's (with SSSE3) or the no-hardware one (without), which share nothing with the
-/// FIPS-197 round keys. Both choose it the same way and build it with the same routines (ring
-/// 0.17.14 `src/aead/aes/vp.rs` `vpaes_set_encrypt_key`, `fallback.rs`
-/// `aes_nohw_set_encrypt_key`; AWS-LC `crypto/fipsmodule/aes/aes.c` `AES_set_encrypt_key`:
-/// hardware, else vpaes, else no-hardware), so AWS-LC's `AES_set_encrypt_key` on this CPU gives
-/// the schedule both hold. Each 16-byte block of it with at least ten distinct byte values is a
-/// needle.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn provider_schedule_needles(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
-    // SAFETY: `AES_KEY` is plain data; all zeros is a valid value.
-    let mut schedule: aws_lc_sys::AES_KEY = unsafe { std::mem::zeroed() };
-    let bits = u32::try_from(key.len() * 8).expect("an AES key length");
-    // SAFETY: `key` holds `bits / 8` bytes and `schedule` is a valid `AES_KEY` to write.
-    let made = unsafe { aws_lc_sys::AES_set_encrypt_key(key.as_ptr(), bits, &mut schedule) };
-    assert_eq!(made, 0, "AES_set_encrypt_key");
-    // SAFETY: `schedule` is initialised (zeroed, then written by AWS-LC); read as bytes only.
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            (&mut schedule as *mut aws_lc_sys::AES_KEY).cast::<u8>(),
-            std::mem::size_of::<aws_lc_sys::AES_KEY>(),
-        )
-    };
-    for (i, block) in bytes.as_chunks::<16>().0.iter().enumerate() {
-        let mut seen = [false; 256];
-        for &b in block {
-            seen[usize::from(b)] = true;
-        }
-        if seen.iter().filter(|&&s| s).count() < 10 {
-            continue;
-        }
-        let form: &'static str = Box::leak(
-            format!("portable AES schedule (ring / AWS-LC: vpaes or no-hardware), block {i}")
-                .into_boxed_str(),
-        );
-        push(form, block);
-    }
-    wipe(bytes);
-}
-
-/// On a CPU without AES-NI, RustCrypto's `aes` (the AES-CM payload cipher and the key
-/// derivation, with either provider) keeps the key in its portable, fixsliced schedule, which
-/// shares no 16 bytes with the FIPS-197 round keys: without these needles the search could not
-/// see it (the liveness check of `key_residue.rs` failed on the portable pass, run 46318613275).
-/// The schedule is taken from the crate itself, built on this CPU: each 16-byte block of the
-/// object with at least four distinct byte values, not made of 0x00 and 0xff alone, is a
-/// needle. (The 64-bit fixslice schedule loads the key as four identical blocks before
-/// bitslicing, so its bytes take few distinct values: a filter of ten distinct values, as for
-/// the other schedules, dropped every block, runs 46326618661 / 46326623673.)
-#[cfg(target_arch = "x86_64")]
-fn portable_schedule_needles(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
-    use aes::cipher::KeyInit;
-
-    fn add_blocks<T>(push: &mut dyn FnMut(&'static str, &[u8]), value: &T) {
-        // SAFETY: called only on a CPU without AES-NI, where `aes` keeps its portable schedule:
-        // that arm of its union is the larger (704 bytes for AES-128 against 352, 960 for
-        // AES-256 against 480) and is written in full, and the struct has no padding (the
-        // other field is a zero-sized token), so every byte read is initialised.
-        let bytes = unsafe {
-            std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
-        };
-        for (i, block) in bytes.as_chunks::<16>().0.iter().enumerate() {
-            let mut seen = [false; 256];
-            for &b in block {
-                seen[usize::from(b)] = true;
-            }
-            let distinct = seen.iter().filter(|&&s| s).count();
-            if distinct < 4 || block.iter().all(|&b| b == 0 || b == 0xff) {
-                continue;
-            }
-            let form: &'static str = Box::leak(
-                format!("portable AES schedule (RustCrypto, fixsliced), block {i}")
-                    .into_boxed_str(),
-            );
-            push(form, block);
-        }
-    }
-    // The cipher objects are dropped here (the `zeroize` feature erases them).
-    match key.len() {
-        16 => add_blocks(push, &aes::Aes128::new_from_slice(key).expect("a key")),
-        32 => add_blocks(push, &aes::Aes256::new_from_slice(key).expect("a key")),
-        _ => {}
-    }
+    portable_aes::portable_forms(push, key);
 }
 
 fn hmac_needles(out: &mut Vec<Needle>, key_name: &'static str, key: &[u8]) {

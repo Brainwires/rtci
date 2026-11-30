@@ -486,7 +486,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `key_residue_portable`, under qemu-user CPUs without AES-NI / CLMUL / SHA-NI (ubuntu-latest,
   AVX2 kept: its own loader needs AVX), and without AVX, or SSSE3 / SSE4 too (ubuntu-22.04:
   Nehalem, qemu64), with the depth probe and the heap tests; `rtci-crypto/tests/portable_paths.rs`
-  checks the emulated CPU first. Every key-holding object inside the providers is shown to be
+  checks the emulated CPU first. The SRTP and DTLS needle sets share one model of the portable
+  AES schedules (`rtci-srtp/tests/portable_aes`: RustCrypto's fixsliced schedule for 16-, 24- and
+  32-byte keys, ring's / AWS-LC's vpaes or no-hardware one; any other length panics), which
+  `the_portable_aes_model_is_found_in_live_cipher_objects` checks against live `aes` cipher
+  objects for every key length; `scripts/check-crypto-boundary.py` allows `aes` as a
+  dev-dependency of those two crates for it. Every key-holding object inside the providers is shown to be
   overwritten before release (docs/key-erasure.md, "Inside the providers": AWS-LC's
   `OPENSSL_free` cleanses every allocation, observed by the new
   `rtci-crypto/tests/aws_lc_heap_erasure.rs` through AWS-LC's weak `sdallocx`; aws-lc-rs,

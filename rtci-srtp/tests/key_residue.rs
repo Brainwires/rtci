@@ -37,35 +37,64 @@ mod owned_stack;
 mod process_scan;
 
 /// The model of RustCrypto's portable AES schedule (`key_material::portable_aes_needles`) is the
-/// cipher's live form: on a CPU without AES-NI (the portable pass), the fixsliced needles exist
-/// and are found inside a live `aes::Aes128` / `aes::Aes256` held in a box, the way the crate's
-/// AES-CM cipher holds it. Checked apart from the residue search, so that a crate update that
-/// changes the layout, or a filter that drops every block, fails here by name. On a CPU with
-/// AES-NI there is nothing to model and the test says so.
+/// cipher's live form: on a CPU without AES-NI (the portable pass), for every AES key length
+/// (16, 24 and 32 bytes: every one an SRTP profile of `ProtectionProfile::ALL` or a DTLS cipher
+/// suite of `rtci-dtls/tests/key_residue.rs` uses, which the test checks for the SRTP profiles),
+/// the fixsliced needles exist and are found inside a live `aes::Aes128` / `Aes192` / `Aes256`
+/// held in a box, the way the crate's AES-CM and AES-CBC ciphers hold it; and on x86-64 Linux
+/// the vpaes / no-hardware model yields needles too (its key objects are opaque: the liveness
+/// check of the residue search validates it on the AES-GCM profiles). Checked apart from the
+/// residue search, so that a crate update that changes the layout, a filter that drops every
+/// block, or a key length left out fails here by name. On a CPU with AES-NI there is nothing to
+/// model and the test says so.
 #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
 #[test]
 fn the_portable_aes_model_is_found_in_live_cipher_objects() {
     use aes::cipher::KeyInit;
+    use rtci_srtp::protection_profile::ProtectionProfile;
+
+    const LENGTHS: [usize; 3] = [16, 24, 32];
+    // Every AES key an SRTP profile of the matrix uses (the NULL profiles' key is the AES-128
+    // PRF's master key) is of a modelled length.
+    for profile in ProtectionProfile::ALL {
+        assert!(
+            LENGTHS.contains(&profile.key_len()),
+            "{profile:?}: a key of {} bytes, not modelled",
+            profile.key_len()
+        );
+    }
     if std::arch::is_x86_feature_detected!("aes") {
         println!("PORTABLE MODEL: this CPU has AES-NI: no portable schedule to model");
         return;
     }
-    // Varied keys (a constant key's schedule could be legitimately low in variety).
-    for key in [
-        (0u8..16)
-            .map(|b| b.wrapping_mul(29) ^ 0x6d)
-            .collect::<Vec<u8>>(),
-        (0u8..32).map(|b| b.wrapping_mul(37) ^ 0xc3).collect(),
-    ] {
-        let needles: Vec<key_material::Needle> = key_material::portable_aes_needles(&key)
-            .into_iter()
+    fn bytes_of<T>(value: &T) -> &[u8] {
+        // SAFETY: on this CPU `aes` keeps its portable schedule, the larger arm of its union,
+        // written in full (see `portable_aes::rustcrypto_schedule`); read as bytes only.
+        unsafe {
+            std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
+        }
+    }
+    for len in LENGTHS {
+        // A varied key (a constant key's schedule could be legitimately low in variety).
+        let key: Vec<u8> = (0..len as u8)
+            .map(|b| b.wrapping_mul(29).wrapping_add(len as u8) ^ 0x6d)
+            .collect();
+        let model = key_material::portable_aes_needles(&key);
+        let needles: Vec<&key_material::Needle> = model
+            .iter()
             .filter(|n| n.form.contains("RustCrypto"))
             .collect();
         assert!(
             needles.len() >= 8,
             "{}-bit key: only {} fixsliced needles: the model yields (almost) nothing",
-            key.len() * 8,
+            len * 8,
             needles.len()
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            model.iter().any(|n| n.form.contains("vpaes")),
+            "{}-bit key: no vpaes / no-hardware needle",
+            len * 8
         );
         let found = |bytes: &[u8]| {
             needles
@@ -73,37 +102,29 @@ fn the_portable_aes_model_is_found_in_live_cipher_objects() {
                 .filter(|n| (0..bytes.len()).any(|at| n.starts(&bytes[at..])))
                 .count()
         };
-        let seen = if key.len() == 16 {
-            let live = Box::new(aes::Aes128::new_from_slice(&key).expect("a key"));
-            // SAFETY: on this CPU `aes` keeps its portable schedule, the larger arm of its union,
-            // written in full (see key_material::portable_schedule_needles); read as bytes only.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (&*live as *const aes::Aes128).cast::<u8>(),
-                    std::mem::size_of_val(&*live),
-                )
-            };
-            found(bytes)
-        } else {
-            let live = Box::new(aes::Aes256::new_from_slice(&key).expect("a key"));
-            // SAFETY: as above.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (&*live as *const aes::Aes256).cast::<u8>(),
-                    std::mem::size_of_val(&*live),
-                )
-            };
-            found(bytes)
+        let seen = match len {
+            16 => found(bytes_of(&*Box::new(
+                aes::Aes128::new_from_slice(&key).expect("a key"),
+            ))),
+            24 => found(bytes_of(&*Box::new(
+                aes::Aes192::new_from_slice(&key).expect("a key"),
+            ))),
+            32 => found(bytes_of(&*Box::new(
+                aes::Aes256::new_from_slice(&key).expect("a key"),
+            ))),
+            _ => unreachable!("LENGTHS"),
         };
         println!(
             "PORTABLE MODEL: {}-bit key: {seen} of {} fixsliced needles found in the live cipher",
-            key.len() * 8,
+            len * 8,
             needles.len()
         );
         assert_eq!(
             seen,
             needles.len(),
-            "fixsliced needles not found in the live cipher object: the model is not its form"
+            "{}-bit key: fixsliced needles not found in the live cipher object: the model is not \
+             its form",
+            len * 8
         );
     }
 }
@@ -443,12 +464,15 @@ mod residue_tests {
                     );
                 }
             }
-            let outside = found
-                .hits
-                .iter()
-                .filter(|hit| !m.stages.iter().any(|s| s.stack.contains(&hit.address)))
-                .map(|hit| hit.needle)
-                .collect::<std::collections::BTreeSet<_>>();
+            // Each needle seen outside the workers' stacks, with where it was first seen.
+            let mut outside = std::collections::BTreeMap::new();
+            for hit in &found.hits {
+                if !m.stages.iter().any(|s| s.stack.contains(&hit.address)) {
+                    outside
+                        .entry(hit.needle)
+                        .or_insert((hit.address, hit.region));
+                }
+            }
             m.notes.push(format!(
                 "{} key forms were outside the workers' stacks while the contexts were alive",
                 outside.len()
@@ -457,16 +481,17 @@ mod residue_tests {
             // rate needs it again; nothing holds the master key's AES schedule once the keys
             // are derived. Found here it would be what a derivation left on the stack, carried
             // into the heap in the unused bytes of an object built over it.
-            for &needle in &outside {
+            for (&needle, &(address, region)) in &outside {
                 let needle = &m.needles[needle];
                 if needle.key.ends_with("master key") && needle.form != "the key" {
                     m.left.push(format!(
                         "{} {:?} {}: {} outside the workers' stacks while the contexts were \
-                         alive",
+                         alive, at {address:#x} in {}",
                         m.provider,
                         m.profile,
                         m.variant.name(),
-                        needle.describe()
+                        needle.describe(),
+                        found.regions[region].describe()
                     ));
                 }
             }
