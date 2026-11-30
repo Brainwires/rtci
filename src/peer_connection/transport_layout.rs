@@ -50,7 +50,7 @@ pub(crate) fn transport_groups(desc: &SessionDescription) -> Vec<Vec<String>> {
     let live: Vec<&str> = desc
         .media_descriptions
         .iter()
-        .filter(|m| !is_rejected_media(m))
+        // MUTATION (truth-1): rejected sections kept.
         .filter_map(|m| get_mid_value(m).map(String::as_str))
         .collect();
     let mut groups: Vec<Vec<String>> = vec![];
