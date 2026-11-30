@@ -589,6 +589,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A later offer keeps the last answer's whole format order** (`conf/truth-3-rtp-sdp-jsep`;
+  RFC 9429 section 5.2.2: the formats "MUST be generated in the same order as in the most
+  recent answer"; audit row RFC9429-5.2.2-19). After a remote answer, the next offer listed
+  the answer's primary formats in its order but every RTX format after them (the order the
+  codec matching keeps: exact matches, then partial ones, then RTX). It now lists the
+  answer's formats as the answer placed them, RTX included, then the formats the answer left
+  out. An answer of this endpoint's own is unchanged.
+- **The TURN gathering of an ICE restart starts when the restarting description is set**
+  (`conf/truth-3-rtp-sdp-jsep`; W3C webrtc-pc "set the configuration": new servers take
+  effect at the next gathering phase; audit row RFC9429-5.7-7). The links of the new
+  generation (new servers' allocations, or a new DTLS association's) were made only at the
+  next `handle_timeout`, so a connection with no other timer due did not allocate at all
+  until something else happened. `set_local_description` now starts them.
 - **A rolled-back ICE restart offer no longer announces what its STUN requests find**
   (`conf/truth-3-rtp-sdp-jsep`; RFC 9429 section 5.7; audit row RFC9429-5.7-7). The engine's server-reflexive probes taken for the abandoned generation kept
   running; a late answer was announced as a candidate of the restored session. The rollback

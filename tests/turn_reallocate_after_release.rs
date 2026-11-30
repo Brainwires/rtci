@@ -532,7 +532,11 @@ fn a_rolled_back_rotation_releases_the_allocation_it_made() -> Result<()> {
     assert_eq!(
         users(&s),
         ["u1", "u2"],
-        "precondition: the offer's allocation"
+        "precondition: the offer's allocation (Allocates {}, rejections {:?}, deleted {:?}, allocations {:?})",
+        s.count(METHOD_ALLOCATE),
+        s.rejections,
+        s.deleted,
+        s.allocations.keys().collect::<Vec<_>>()
     );
 
     let mark = run.events.len();

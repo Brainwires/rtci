@@ -1651,7 +1651,9 @@ impl RTCPeerConnection {
         // offer that was created and then discarded leaves the existing session untouched.
         // A local offer's restart stays revertible until its answer (a rollback takes it back,
         // RFC 9429 section 5.7).
-        if local_description.sdp_type != RTCSdpType::Rollback && self.any_ice_restart_staged() {
+        let restarted =
+            local_description.sdp_type != RTCSdpType::Rollback && self.any_ice_restart_staged();
+        if restarted {
             self.apply_staged_ice_restarts(now, local_description.sdp_type == RTCSdpType::Offer)?;
         }
 
@@ -1664,6 +1666,15 @@ impl RTCPeerConnection {
             RTCSdpType::Answer | RTCSdpType::Pranswer
         ) {
             self.apply_local_answer_transports(now, local_description.parsed.as_ref())?;
+        }
+
+        // The new ICE generation's gathering phase begins with the description that restarts
+        // ICE (W3C webrtc-pc "set the configuration": a new server list takes effect at "the
+        // next gathering phase"; RFC 9429 section 4.1.18): its TURN links (the new servers', or
+        // the ones a new DTLS association needs) start now, not at the next timer, which a
+        // connection with no other timer due would not reach.
+        if restarted {
+            self.start_turn_links();
         }
 
         // W3C 4.4.1.4 (the transport's [[IceRole]], RFC 8445 rules): a local offer makes an
