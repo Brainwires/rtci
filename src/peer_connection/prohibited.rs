@@ -87,7 +87,9 @@ mod tests {
                 "{port}"
             );
         }
-        assert!(policy.allows(at(5061), AddressPurpose::PeerReflexiveSource));
+        // 5061 (SIP over TLS) is on the list too: 5062 is the neighbour that is not.
+        assert!(!BAD_PORTS.contains(&5062));
+        assert!(policy.allows(at(5062), AddressPurpose::PeerReflexiveSource));
         assert!(policy.allows(at(5060), AddressPurpose::InboundDatagramSource));
 
         let refusing =
