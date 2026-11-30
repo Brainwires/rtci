@@ -7,6 +7,140 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+These are `rtci-stream-driver` breaks for 0.6.0 (the unified driver, `conf/driver-1-unified-udp`;
+design in the branch notes): the release that moves ParolNet and reachmydevice onto `PeerDriver`.
+
+- **stream-driver**: `PeerDriverConfig` has a new public field `address_selection` (`None`: the
+  addresses given, as before). Migration: a struct literal adds `address_selection: None`, or
+  builds on `..PeerDriverConfig::on(addresses)`.
+- **stream-driver**: `runtime::mock::LinkConfig` has four new public fields, `jitter`, `reorder`,
+  `rate_bps` and `queue` (their defaults leave a link as before). Migration: a struct literal adds
+  `..Default::default()`.
+- **stream-driver**: `runtime::mock::Fate` has a new variant, `QueueFull` (a rate-limited link's
+  full queue). Migration: an exhaustive `match` adds an arm.
+- **stream-driver**: `PeerDriver::shutdown` waits, within its `linger`, for the engine's TURN
+  allocations over UDP to be deleted before it closes the sockets (see "Behaviour changes"): a
+  shutdown of a connection that used TURN can take up to one round trip to the server longer
+  (more with loss, at most `linger`).
+- **stream-driver**: `runtime::mock::DatagramRecord` has a new public field, `dont_fragment`
+  (whether the datagram's socket had Don't Fragment set). Migration: code that builds a
+  `DatagramRecord` adds the field; reading one is unchanged.
+- **stream-driver**: a `PeerDriver` now sets Don't Fragment on its UDP sockets per datagram, as
+  `RTCPeerConnection::dont_fragment` asks, and gives the engine each datagram's receive time and
+  ECN field (see "Behaviour changes"). Migration: none for the API; a custom `Runtime`'s sockets
+  may implement the new defaulted `AsyncUdpSocket::set_dont_fragment` and fill `RecvMeta::ecn`.
+
+### Behaviour changes
+
+- **stream-driver: `PeerDriver::shutdown` lets the engine's TURN allocations go before it closes
+  its sockets** (RFC 8656 section 8: a client deletes an allocation it no longer needs, a Refresh
+  of LIFETIME 0; RFC 8489 section 6.2.1: retransmitted over UDP). The closed connection keeps
+  sending and answering those transactions (`OnTurnAllocationReleased` when each is done) and the
+  driver now keeps stepping it, within `linger`, until none is left; before, it closed every
+  socket right after `close()`, so the answers were never read, the server kept the allocation
+  for its lifetime, and the next process on the same address and port was refused with 437 (RFC
+  8656 section 7.2), what reachmydevice's driver worked around with its own release and retries.
+  Likewise a retired socket (an ICE restart's previous address, a rolled-back generation's) stays
+  open while the engine's TURN client still uses it, and closes once its release is done. Test:
+  `examples/stream-driver/tests/engine_gathering.rs::shutdown_waits_for_the_turn_release_to_be_answered`.
+- **stream-driver: Don't Fragment per datagram** (RFC 8261 section 5, RFC 9260 section 6.9).
+  `PeerDriver` applies `RTCPeerConnection::dont_fragment` on each datagram's socket when it
+  differs from the socket's state (`AsyncUdpSocket::set_dont_fragment`: `IP_MTU_DISCOVER` on
+  Linux and Android, `IP_DONTFRAG` / `IPV6_DONTFRAG` on Apple systems and FreeBSD; Windows keeps
+  the system default). Before, every datagram went with the system's default, so SCTP's path MTU
+  probes could be fragmented, and a fragment cut before a path MTU reduction could be refused.
+- **stream-driver: receive time and ECN** (RFC 8888 section 3, RFC 6679 section 7.2.1). A
+  received datagram is stamped when the reader takes it off the socket, not when the application
+  next steps the driver, and the tokio and smol sockets report its ECN field (`IP_RECVTOS` /
+  `IPV6_RECVTCLASS`, `recvmsg`; unix), which reaches the engine's `TransportContext::ecn`.
+- **stream-driver DNS** (feature `dns-records`): the hickory resolver is built without a `.local`
+  domain or search domain (RFC 6762 section 21), and a `.local` server name is answered as none
+  without a unicast query (RFC 6762 section 22.1).
+- **stream-driver: discards are counted**: a datagram the socket refuses (other than STUN) is
+  reported with `RTCPeerConnection::on_send_discarded`, so `packetsDiscardedOnSend` /
+  `bytesDiscardedOnSend` of the selected pair count it (W3C webrtc-stats 8.20).
+
+### Added
+
+- **stream-driver: address selection from the host's interfaces** (`conf/driver-1-unified-udp`).
+  `sockets::AddressSelection` and `sockets::select_addresses` choose the addresses a `PeerDriver`
+  gathers on (`PeerDriverConfig::on_interfaces`, or the new `address_selection` field), read
+  again at every gathering, so an ICE restart gathers on the addresses the host has then. By
+  default only the default route's interface is gathered on (RFC 8828 section 5.2 Mode 2, the
+  mode for an application without the user's consent); `with_all_interfaces(true)` is Mode 1.
+  RFC 8835 section 3.3: beside a temporary IPv6 address no permanent IPv6 address is gathered.
+  The other rules are RFC 8445 section 5.1.1.1's that belong to the socket owner: no loopback, no
+  IPv4-compatible or site-local IPv6, no IPv4-mapped IPv6 unless the host has no IPv4, and beside
+  an RFC 8981 temporary address neither the trackable addresses of its interface and prefix nor
+  any IPv6 link-local address; one IPv6 address per interface and prefix (libwebrtc's
+  libwebrtc's `Network::GetBestIP` in `rtc_base/network.cc`); the default route's addresses first, IPv6 before IPv4 (RFC 8421).
+  A limit on the number of addresses and loopback when nothing else passes are options, off by
+  default. From `parolnet-rtc`'s `net::select_addresses` (which is Mode 1). Tests:
+  `src/selection.rs` (named after rows RFC8445-5.1.1.1-1, -4, -5, -6, -7, -8, RFC8835-3.3-1,
+  RFC8828-5.2-4, -7, -8) and
+  `tests/engine_gathering.rs::the_driver_selects_its_addresses_from_the_runtimes_interfaces_at_every_gathering`.
+- **stream-driver: `Runtime::interfaces` and `Runtime::preferred_source`** (defaulted: the
+  operating system's interface list with prefix lengths and the temporary flag, and the default
+  route's source address), `runtime::LocalInterface`, `runtime::host_interfaces`,
+  `runtime::host_preferred_source`; `MockNet::set_interfaces` and `MockNet::set_preferred_source`
+  give a mock host its interfaces (changed mid-run: a host that moved).
+- **stream-driver: impairments on the mock network**: `LinkConfig::jitter` (uniform, seeded),
+  `reorder`, `rate_bps` with a drop-tail `queue` (`Fate::QueueFull`), what `parolnet-simnet`
+  modelled for ParolNet's call scenarios. Tests: `tests/impaired_network.rs` (pacing and tail
+  drop, order kept or not, two drivers connecting over loss, jitter, reordering and a rate cap in
+  virtual time).
+- `RTCPeerConnection::turn_local_addresses_in_use`: the local addresses the engine's TURN client
+  still sends from or waits on (allocations, Allocates, DTLS handshakes, releases under way), so
+  that a driver keeps those sockets open.
+- **stream-driver: the engine's own STUN and TURN gathering is tested through `PeerDriver`**:
+  `tests/engine_gathering.rs` (a server-reflexive candidate and a relayed one gathered by the
+  engine over the driver's mock sockets; no application STUN or TURN client).
+- `RTCConfiguration.targetLatency` (webrtc-extensions section 16):
+  `RTCConfigurationTargetLatency` ("lowest" by default, "none"),
+  `RTCConfigurationBuilder::with_target_latency`, `RTCConfiguration::target_latency`; read by
+  `PeerDriver::target_latency` (no platform the driver runs on offers a latency technique such as
+  network slicing to a socket, which its documentation says).
+- **stream-driver**: `AsyncUdpSocket::set_dont_fragment` (defaulted),
+  `runtime::{set_dont_fragment, dont_fragment, enable_ecn_receive, recv_from_with_ecn}`; the mock
+  network carries each datagram's ECN bits and records its Don't Fragment state.
+
+### Documentation
+
+- **Audit: rows that bind `rtci-stream-driver` re-opened** (`conf/driver-rows`, rtci 0.6.0
+  train). Many MUST and SHOULD rows were `n/a` (or `tested`) on the ground that "the application
+  owns the socket", but `rtci-stream-driver` owns them: `PeerDriver` has the UDP host sockets,
+  the mDNS sockets, DSCP marking and the timers, and `StreamDriver` has TCP and DNS. These rows
+  now state the truth. Rows the published driver already meets are recorded as such:
+  RFC6762-6.2-1 (pending its mutation run), RFC6762-14-1, RFC6762-11-1 (a driver test was
+  added), RFC8305-3-1 and RFC8445-19.1-1 (a driver test was added). Rows the published driver
+  does not meet are open: RFC6762-21-1 and RFC6762-22.1-1 (the hickory resolver path and
+  `.local`), RFC8888-3-3 (arrival is stamped at `step()`), the discard statistics (never fed),
+  RFC6679-7.2.1-7 (no received ECN is read) and WEBRTC-EXT-16-1/-2 (no `targetLatency`). The
+  rows that bind whoever chooses the host's interfaces stay open until the 0.6.0 unified driver
+  lands: RFC 8445 5.1.1.1 address exclusions, interface monitoring, RFC 8835 3.3, RFC 8828
+  modes 1 and 2, and RFC 6762 5.4. Five `n/a` notes now give the true reason. The open MUST count
+  rises from 0 to 15, as intended. The list and what closes each row are in the handoff
+  `driver-rows.md`.
+
+- **Audit: the class A driver rows fixed** (`conf/driver-2-class-a`, rtci 0.6.0 train). The
+  rows `rtci-stream-driver` failed are fixed with tests and mutation branches:
+  - RFC6762-21-1 and RFC6762-22.1-1 (DNS and `.local`);
+  - RFC8888-3-3 (arrival time);
+  - STATS-8.20-packets/bytesDiscardedOnSend;
+  - RFC6679-7.2.1-7 (ECN receive);
+  - WEBRTC-EXT-16-1 (`targetLatency`).
+
+  They are `untested` until their mutations are seen to fail on CI (`scripts/dev/drows-ci.sh`).
+  WEBRTC-EXT-16-2 is `n/a`: no platform offers the driver a latency technique. Stale `tested` rows
+  were re-judged against the driver: RFC6762-5.2-9 (the mDNS source port), RFC8834-4.7-1
+  (symmetric sends) and RFC8489-10-2 (the engine follows ALTERNATE-SERVER on its own TURN links)
+  have new tests and mutations. The notes of RFC8835-3.4-5/-6 and RFC6062-4.3-4 are corrected
+  (the driver opens the TCP and TLS connections). RFC8261-5-8, RFC9260-6.9-7, RFC6679-11-1 and
+  RFC8888-3.1-9 now say what the driver does. Two platform tests are listed in
+  `docs/test-exclusions.md`.
+
 ## [0.5.0] - 2026-11-30
 
 The first release of the 0.5 line: train 38 of the clause-by-clause conformance work, which closes
@@ -121,37 +255,7 @@ none violated.
   `rtci-ice/src/agent/agent_relay_policy_restart_test.rs`,
   `tests/ice_restart_into_relay_policy_rtc2rtc.rs`.
 
-### Breaking changes
-
-These are `rtci-stream-driver` breaks for 0.6.0 (the unified driver, `conf/driver-1-unified-udp`;
-design in the branch notes): the release that moves ParolNet and reachmydevice onto `PeerDriver`.
-
-- **stream-driver**: `PeerDriverConfig` has a new public field `address_selection` (`None`: the
-  addresses given, as before). Migration: a struct literal adds `address_selection: None`, or
-  builds on `..PeerDriverConfig::on(addresses)`.
-- **stream-driver**: `runtime::mock::LinkConfig` has four new public fields, `jitter`, `reorder`,
-  `rate_bps` and `queue` (their defaults leave a link as before). Migration: a struct literal adds
-  `..Default::default()`.
-- **stream-driver**: `runtime::mock::Fate` has a new variant, `QueueFull` (a rate-limited link's
-  full queue). Migration: an exhaustive `match` adds an arm.
-- **stream-driver**: `PeerDriver::shutdown` waits, within its `linger`, for the engine's TURN
-  allocations over UDP to be deleted before it closes the sockets (see "Behaviour changes"): a
-  shutdown of a connection that used TURN can take up to one round trip to the server longer
-  (more with loss, at most `linger`).
-
 ### Behaviour changes
-
-- **stream-driver: `PeerDriver::shutdown` lets the engine's TURN allocations go before it closes
-  its sockets** (RFC 8656 section 8: a client deletes an allocation it no longer needs, a Refresh
-  of LIFETIME 0; RFC 8489 section 6.2.1: retransmitted over UDP). The closed connection keeps
-  sending and answering those transactions (`OnTurnAllocationReleased` when each is done) and the
-  driver now keeps stepping it, within `linger`, until none is left; before, it closed every
-  socket right after `close()`, so the answers were never read, the server kept the allocation
-  for its lifetime, and the next process on the same address and port was refused with 437 (RFC
-  8656 section 7.2), what reachmydevice's driver worked around with its own release and retries.
-  Likewise a retired socket (an ICE restart's previous address, a rolled-back generation's) stays
-  open while the engine's TURN client still uses it, and closes once its release is done. Test:
-  `examples/stream-driver/tests/engine_gathering.rs::shutdown_waits_for_the_turn_release_to_be_answered`.
 
 - **An IPv4-only lite agent keeps local preference 65535** (`conf/truth-1-ice-turn`, RFC 8445
   section 5.2: "If a host is IPv4 only, the local preference value SHOULD be set to 65535").
@@ -702,40 +806,6 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
   instructions are unaffected (the check is the crates' own feature test, cached).
 
 ### Added
-
-- **stream-driver: address selection from the host's interfaces** (`conf/driver-1-unified-udp`).
-  `sockets::AddressSelection` and `sockets::select_addresses` choose the addresses a `PeerDriver`
-  gathers on (`PeerDriverConfig::on_interfaces`, or the new `address_selection` field), read
-  again at every gathering, so an ICE restart gathers on the addresses the host has then. By
-  default only the default route's interface is gathered on (RFC 8828 section 5.2 Mode 2, the
-  mode for an application without the user's consent); `with_all_interfaces(true)` is Mode 1.
-  RFC 8835 section 3.3: beside a temporary IPv6 address no permanent IPv6 address is gathered.
-  The other rules are RFC 8445 section 5.1.1.1's that belong to the socket owner: no loopback, no
-  IPv4-compatible or site-local IPv6, no IPv4-mapped IPv6 unless the host has no IPv4, and beside
-  an RFC 8981 temporary address neither the trackable addresses of its interface and prefix nor
-  any IPv6 link-local address; one IPv6 address per interface and prefix (libwebrtc's
-  libwebrtc's `Network::GetBestIP` in `rtc_base/network.cc`); the default route's addresses first, IPv6 before IPv4 (RFC 8421).
-  A limit on the number of addresses and loopback when nothing else passes are options, off by
-  default. From `parolnet-rtc`'s `net::select_addresses` (which is Mode 1). Tests:
-  `src/selection.rs` (named after rows RFC8445-5.1.1.1-1, -4, -5, -6, -7, -8, RFC8835-3.3-1,
-  RFC8828-5.2-4, -7, -8) and
-  `tests/engine_gathering.rs::the_driver_selects_its_addresses_from_the_runtimes_interfaces_at_every_gathering`.
-- **stream-driver: `Runtime::interfaces` and `Runtime::preferred_source`** (defaulted: the
-  operating system's interface list with prefix lengths and the temporary flag, and the default
-  route's source address), `runtime::LocalInterface`, `runtime::host_interfaces`,
-  `runtime::host_preferred_source`; `MockNet::set_interfaces` and `MockNet::set_preferred_source`
-  give a mock host its interfaces (changed mid-run: a host that moved).
-- **stream-driver: impairments on the mock network**: `LinkConfig::jitter` (uniform, seeded),
-  `reorder`, `rate_bps` with a drop-tail `queue` (`Fate::QueueFull`), what `parolnet-simnet`
-  modelled for ParolNet's call scenarios. Tests: `tests/impaired_network.rs` (pacing and tail
-  drop, order kept or not, two drivers connecting over loss, jitter, reordering and a rate cap in
-  virtual time).
-- `RTCPeerConnection::turn_local_addresses_in_use`: the local addresses the engine's TURN client
-  still sends from or waits on (allocations, Allocates, DTLS handshakes, releases under way), so
-  that a driver keeps those sockets open.
-- **stream-driver: the engine's own STUN and TURN gathering is tested through `PeerDriver`**:
-  `tests/engine_gathering.rs` (a server-reflexive candidate and a relayed one gathered by the
-  engine over the driver's mock sockets; no application STUN or TURN client).
 
 - `NackResponderBuilder::with_probe_padding` and `DefaultInterceptorOptions::probe_padding`:
   whether a bandwidth-probe cluster that media and FEC leave unfilled is filled with padding-only
@@ -1289,22 +1359,6 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
   conformant receiver.
 
 ### Documentation
-
-- **Audit: rows that bind `rtci-stream-driver` re-opened** (`conf/driver-rows`, rtci 0.6.0
-  train). Many MUST and SHOULD rows were `n/a` (or `tested`) on the ground that "the application
-  owns the socket", but `rtci-stream-driver` owns them: `PeerDriver` has the UDP host sockets,
-  the mDNS sockets, DSCP marking and the timers, and `StreamDriver` has TCP and DNS. These rows
-  now state the truth. Rows the published driver already meets are recorded as such:
-  RFC6762-6.2-1 (pending its mutation run), RFC6762-14-1, RFC6762-11-1 (a driver test was
-  added), RFC8305-3-1 and RFC8445-19.1-1 (a driver test was added). Rows the published driver
-  does not meet are open: RFC6762-21-1 and RFC6762-22.1-1 (the hickory resolver path and
-  `.local`), RFC8888-3-3 (arrival is stamped at `step()`), the discard statistics (never fed),
-  RFC6679-7.2.1-7 (no received ECN is read) and WEBRTC-EXT-16-1/-2 (no `targetLatency`). The
-  rows that bind whoever chooses the host's interfaces stay open until the 0.6.0 unified driver
-  lands: RFC 8445 5.1.1.1 address exclusions, interface monitoring, RFC 8835 3.3, RFC 8828
-  modes 1 and 2, and RFC 6762 5.4. Five `n/a` notes now give the true reason. The open MUST count
-  rises from 0 to 15, as intended. The list and what closes each row are in the handoff
-  `driver-rows.md`.
 
 - **Audit: two stale `n/a` notes re-judged** (`conf/truth-1-ice-turn`). RFC8656-7.1-2 (pick
   UDP to the TURN server unless there is a reason) is `tested`: the engine runs the TURN client

@@ -240,8 +240,8 @@ RFC9846-4.3.8-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846
 RFC9846-4.4.2-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-external-psk-pha
 RFC9846-4.7.3-1	B	S	truth-2	RFC 9846 delta, fixed; needs the CI run of mut/truth-2-9846-key-update-gate-2 (test fixed: the first never put the KeyUpdate on the wire)
 RFC9846-6.1-1	B	S	truth-2	RFC 9846 delta; needs the CI run of mut/truth-2-9846-close-notify-level-2 (test fixed: the first closed a stateless HelloRetryRequest server)
-RFC6679-7.2.1-7	C	M	stream-driver (driver-rows)	Class A: rtci-stream-driver reads no received ECN (`RecvMeta::ecn` None in every runtime, `PeerDriver::feed` passes None); IP_RECVTOS / IPV6_RECVTCLASS, the codepoint to `handle_read`, a driver test where a CE mark draws ECN feedback
-RFC6762-21-1	D	S	stream-driver (driver-rows)	Class A: the driver's hickory path (`dns-records`) applies the system search list with no guard against `.local` on multi-label names; ask for them fully qualified, test with search list `local`
+RFC6679-7.2.1-7	B	M	stream-driver (driver-2)	Fixed (IP_RECVTOS / IPV6_RECVTCLASS, recvmsg, carried to handle_read; unix); needs the CI runs of mut/drows-ecn-reader (4fd357ac2) and mut/drows-ecn-tokio (f87395acd): drows-ci.sh ecn
+RFC6762-21-1	B	S	stream-driver (driver-2)	Fixed (dns::without_local_search); needs the CI run of mut/drows-dns-local-search (83aae140a): drows-ci.sh dns
 RFC6762-6.2-1	B	S	stream-driver (driver-rows)	Class A, met by the driver (`MdnsSockets::routes`); needs the CI run of mut/drows-mdns-route (02378d920) against 8aa0045f2: scripts/dev/drows-ci.sh mdns-route
 RFC8445-5.1.1.1-4	C	S	stream-driver (driver-rows)	Class B, open until the 0.6.0 unified driver lands: its own address selection refuses loopback (AddressFilter does by default; PeerDriver takes what it is given), with a test
 RFC8445-5.1.1.1-5	D	S	stream-driver (driver-rows)	Class B, open until the 0.6.0 unified driver lands: filter IPv4-compatible IPv6 and site-local (fec0::/10) addresses, with a test
@@ -251,7 +251,10 @@ RFC8828-5.2-2	D	M	stream-driver (driver-rows)	Class B, open until the 0.6.0 unif
 RFC8828-5.2-3	D	M	stream-driver (driver-rows)	Class B, open until the 0.6.0 unified driver lands: Mode 2 routes by an enterprise TURN server when one is present
 RFC8828-5.2-4	D	M	stream-driver (driver-rows)	Class B, open until the 0.6.0 unified driver lands: Mode 2 offers the chosen interface's private IPv4 and IPv6 addresses as host candidates
 RFC8828-5.2-7	D	M	stream-driver (driver-rows)	Class B, open until the 0.6.0 unified driver lands: Mode 2 by default, Mode 1 (every interface) only behind a switch the application sets on user consent
-RFC8888-3-3	C	S	stream-driver (driver-rows)	Class A: `PeerDriver` stamps arrival at `step()`, not at receipt; take the time in `read_loop` (or the socket's receive timestamp) and carry it to `handle_read`, MockRuntime test stepping late
-STATS-8.20-bytesDiscardedOnSend	C	S	stream-driver (driver-rows)	Class A: as packetsDiscardedOnSend, with the accumulator's field widened to 64 bits
-STATS-8.20-packetsDiscardedOnSend	C	S	stream-driver (driver-rows)	Class A: the driver counts refused sends (`unsent_datagrams`) but feeds none to the statistics; feed them per pair, MockRuntime test with `MockNet::set_send_error`
-WEBRTC-EXT-16-1	D	S	stream-driver (driver-rows)	Class A: `RTCConfiguration.targetLatency` ("lowest" default, "none") does not exist; the member, exposed to the driver that sets up the link, with a test
+RFC8888-3-3	B	S	stream-driver (driver-2)	Fixed (arrival stamped in read_loop); needs the CI run of mut/drows-arrival (149673f49): drows-ci.sh arrival
+STATS-8.20-bytesDiscardedOnSend	B	S	stream-driver (driver-2)	Fixed with packetsDiscardedOnSend (u64 already); needs the CI run of mut/drows-discard-feed (c51f60ac4): drows-ci.sh discard
+STATS-8.20-packetsDiscardedOnSend	B	S	stream-driver (driver-2)	Fixed (PeerDriver::send feeds on_send_discarded); needs the CI run of mut/drows-discard-feed (c51f60ac4): drows-ci.sh discard
+WEBRTC-EXT-16-1	B	S	stream-driver (driver-2)	Fixed (RTCConfiguration.targetLatency, read by PeerDriver); needs the CI run of mut/drows-target-latency (0eab46d0a): drows-ci.sh latency
+RFC6762-5.2-9	B	S	stream-driver (driver-2)	Re-judged: the driver binds 5353; needs the CI run of mut/drows-mdns-port (c85545dd5): drows-ci.sh mdns-port
+RFC8834-4.7-1	B	S	stream-driver (driver-2)	Re-judged: PeerDriver sends from the socket of the local address; needs the CI run of mut/drows-symmetric (412885540): drows-ci.sh symmetric
+RFC8489-10-2	B	S	stream-driver (driver-2)	Re-judged: the engine follows ALTERNATE-SERVER on its own TURN links; needs the CI run of mut/drows-alternate-follow (c81335a44): drows-ci.sh alternate

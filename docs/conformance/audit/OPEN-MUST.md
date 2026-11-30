@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5771; `n/a` (the clause does not bind this engine): 542; rows that
   apply: 5229.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5214 of 5229 (99.7 %).
-- Tested as the default (`tested`): 5174 of 5229 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 15: 1 untested, 6 partial, 8 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5211 of 5229 (99.7 %).
+- Tested as the default (`tested`): 5171 of 5229 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 18: 10 untested, 2 partial, 6 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs on a cited ground (standards work, libwebrtc, a cell or peer, a measurement) | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 1 | 0 |
-| C | partly implemented | 6 | 0 |
-| D | not implemented | 8 | 0 |
+| B | implemented, lacking a test that fails without it | 10 | 0 |
+| C | partly implemented | 2 | 0 |
+| D | not implemented | 6 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 55 | 26 |
+| all | | 58 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 15 rows, 9 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 18 rows, 12 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,8 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| stream-driver (driver-rows) | 1 | 6 | 8 | 0 | 0 | 15 | 9 | 6 | 0 |
+| stream-driver (driver-2) | 9 | 0 | 0 | 0 | 0 | 9 | 8 | 1 | 0 |
+| stream-driver (driver-rows) | 1 | 2 | 6 | 0 | 0 | 9 | 4 | 5 | 0 |
 
 ## Rows
 
@@ -72,16 +73,19 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
+| RFC6762-21-1 | `rfc6762.md` | Do not append .local. to multi-label relative names | untested | B | Fixed (dns::without_local_search); needs the CI run of mut/drows-dns-local-search (83aae140a): drows-ci.sh dns | S | stream-driver (driver-2) |
+| RFC6762-5.2-9 | `rfc6762.md` | Queries are sent from UDP source port 5353 | untested | B | Re-judged: the driver binds 5353; needs the CI run of mut/drows-mdns-port (c85545dd5): drows-ci.sh mdns-port | S | stream-driver (driver-2) |
+| RFC8489-10-2 | `rfc8489.md` | Client using the mechanism retries on the alternate server, same ... | untested | B | Re-judged: the engine follows ALTERNATE-SERVER on its own TURN links; needs the CI run of mut/drows-alternate-follow (c81335a44): drows-ci.sh alternate | S | stream-driver (driver-2) |
+| RFC8834-4.7-1 | `rfc8834.md` | Symmetric RTP/RTCP (RFC 4961): send from the port it receives on | untested | B | Re-judged: PeerDriver sends from the socket of the local address; needs the CI run of mut/drows-symmetric (412885540): drows-ci.sh symmetric | S | stream-driver (driver-2) |
+| RFC8888-3-3 | `rfc8888.md` | Receiver records arrival time at the earliest opportunity | untested | B | Fixed (arrival stamped in read_loop); needs the CI run of mut/drows-arrival (149673f49): drows-ci.sh arrival | S | stream-driver (driver-2) |
+| STATS-8.20-bytesDiscardedOnSend | `w3c-webrtc-stats.md` | bytesDiscardedOnSend: bytes dropped by socket errors | untested | B | Fixed with packetsDiscardedOnSend (u64 already); needs the CI run of mut/drows-discard-feed (c51f60ac4): drows-ci.sh discard | S | stream-driver (driver-2) |
+| STATS-8.20-packetsDiscardedOnSend | `w3c-webrtc-stats.md` | packetsDiscardedOnSend: packets dropped by socket errors | untested | B | Fixed (PeerDriver::send feeds on_send_discarded); needs the CI run of mut/drows-discard-feed (c51f60ac4): drows-ci.sh discard | S | stream-driver (driver-2) |
+| WEBRTC-EXT-16-1 | `w3c-webrtc-extensions.md` | RTCConfiguration.targetLatency ("lowest" default, "none") | untested | B | Fixed (RTCConfiguration.targetLatency, read by PeerDriver); needs the CI run of mut/drows-target-latency (0eab46d0a): drows-ci.sh latency | S | stream-driver (driver-2) |
+| RFC6679-7.2.1-7 | `rfc6679.md` | With ECN negotiated, receivers listen for ECT/CE and generate ECN ... | untested | B | Fixed (IP_RECVTOS / IPV6_RECVTCLASS, recvmsg, carried to handle_read; unix); needs the CI runs of mut/drows-ecn-reader (4fd357ac2) and mut/drows-ecn-tokio (f87395acd): drows-ci.sh ecn | M | stream-driver (driver-2) |
 | RFC6762-6.2-1 | `rfc6762.md` | An address response carries all addresses valid on the sending ... | untested | B | Class A, met by the driver (`MdnsSockets::routes`); needs the CI run of mut/drows-mdns-route (02378d920) against 8aa0045f2: scripts/dev/drows-ci.sh mdns-route | S | stream-driver (driver-rows) |
 | RFC8445-5.1.1.1-4 | `rfc8445.md` | Loopback addresses are not candidate addresses | partial | C | Class B, open until the 0.6.0 unified driver lands: its own address selection refuses loopback (AddressFilter does by default; PeerDriver takes what it is given), with a test | S | stream-driver (driver-rows) |
 | RFC8445-5.1.1.1-8 | `rfc8445.md` | With privacy addresses, do not gather IPv6 link-local host candidates | partial | C | Class B, open until the 0.6.0 unified driver lands: with privacy addresses, no IPv6 link-local candidates in its own selection (AddressFilter excludes them by default) | S | stream-driver (driver-rows) |
-| RFC8888-3-3 | `rfc8888.md` | Receiver records arrival time at the earliest opportunity | partial | C | Class A: `PeerDriver` stamps arrival at `step()`, not at receipt; take the time in `read_loop` (or the socket's receive timestamp) and carry it to `handle_read`, MockRuntime test stepping late | S | stream-driver (driver-rows) |
-| STATS-8.20-bytesDiscardedOnSend | `w3c-webrtc-stats.md` | bytesDiscardedOnSend: bytes dropped by socket errors | partial | C | Class A: as packetsDiscardedOnSend, with the accumulator's field widened to 64 bits | S | stream-driver (driver-rows) |
-| STATS-8.20-packetsDiscardedOnSend | `w3c-webrtc-stats.md` | packetsDiscardedOnSend: packets dropped by socket errors | partial | C | Class A: the driver counts refused sends (`unsent_datagrams`) but feeds none to the statistics; feed them per pair, MockRuntime test with `MockNet::set_send_error` | S | stream-driver (driver-rows) |
-| RFC6679-7.2.1-7 | `rfc6679.md` | With ECN negotiated, receivers listen for ECT/CE and generate ECN ... | partial | C | Class A: rtci-stream-driver reads no received ECN (`RecvMeta::ecn` None in every runtime, `PeerDriver::feed` passes None); IP_RECVTOS / IPV6_RECVTCLASS, the codepoint to `handle_read`, a driver test where a CE mark draws ECN feedback | M | stream-driver (driver-rows) |
-| RFC6762-21-1 | `rfc6762.md` | Do not append .local. to multi-label relative names | missing | D | Class A: the driver's hickory path (`dns-records`) applies the system search list with no guard against `.local` on multi-label names; ask for them fully qualified, test with search list `local` | S | stream-driver (driver-rows) |
 | RFC8445-5.1.1.1-5 | `rfc8445.md` | No IPv4-compatible IPv6 or IPv6 site-local candidates | missing | D | Class B, open until the 0.6.0 unified driver lands: filter IPv4-compatible IPv6 and site-local (fec0::/10) addresses, with a test | S | stream-driver (driver-rows) |
-| WEBRTC-EXT-16-1 | `w3c-webrtc-extensions.md` | RTCConfiguration.targetLatency ("lowest" default, "none") | missing | D | Class A: `RTCConfiguration.targetLatency` ("lowest" default, "none") does not exist; the member, exposed to the driver that sets up the link, with a test | S | stream-driver (driver-rows) |
 | RFC8445-5.1.1.1-7 | `rfc8445.md` | With an RFC 7721 privacy address, do not gather trackable addresses ... | missing | D | Class B, open until the 0.6.0 unified driver lands: with an RFC 7721 address on an interface, drop trackable addresses of the same prefix there, with a test on a mocked interface list | M | stream-driver (driver-rows) |
 | RFC8828-5.2-2 | `rfc8828.md` | Mode 2: follow the kernel routing table | missing | D | Class B, open until the 0.6.0 unified driver lands: a Mode 2 selection that follows the kernel routing table | M | stream-driver (driver-rows) |
 | RFC8828-5.2-3 | `rfc8828.md` | Mode 2: with an enterprise TURN server, the preferred route is ... | missing | D | Class B, open until the 0.6.0 unified driver lands: Mode 2 routes by an enterprise TURN server when one is present | M | stream-driver (driver-rows) |
