@@ -13,6 +13,8 @@
 #              providers, unoptimised and optimised: the record paths now run on the private stack
 #   residue    the SRTP and DTLS stack measurements and the heap measurements, both providers,
 #              unoptimised and optimised
+#   residue-aws  the SRTP stack measurement of the AWS-LC provider's packet path alone, optimised
+#              (the mutation bundle's residue-level test: with_aws_lc_key_handling_...)
 #   soft       the depth probe and the key derivation test with RustCrypto's portable AES
 #              (--cfg aes_force_soft)
 #   aarch64-linux  the same tests for aarch64-unknown-linux-gnu under qemu-user (ubuntu: installs
@@ -22,7 +24,7 @@
 # and exits 1 when any failed or when a filter matched no test.
 set -uo pipefail
 if [ $# -eq 0 ]; then
-    sed -n '2,23p' "$0" >&2
+    sed -n '2,25p' "$0" >&2
     exit 2
 fi
 log=${CARGO_TARGET_DIR:-target}/erase-3-tests.log
@@ -42,10 +44,15 @@ t() {
         fi
         ;;
     esac
-    grep -E '^running|^test |test result|panicked|^KEY STACK|^RECORD DEPTH|^KEY SETUP' "$one" || tail -n 30 "$one"
+    grep -a -E '^running|^test |test result|^KEY STACK|^RECORD DEPTH|^KEY SETUP|^INVENTORY|^LEFT|^PRIVATE|^NOTE' "$one" || tail -n 30 "$one"
+    # A panic's message is on the lines after "panicked at".
+    grep -a -A8 'panicked at' "$one" | grep -a -v -E '^--$|^note: run with'
     if [ "$rc" -ne 0 ]; then
         status=1
-        tail -n 40 "$one"
+        # What a residue measurement found where nothing may be (the first of each kind).
+        grep -a -E '^FORM .*\|(Derivation|RecordKey)\|' "$one" | head -n 60
+        grep -a -E '^FORM ' "$one" | grep -a -v -E '\|(Derivation|RecordKey|NotKey)\|' | head -n 60
+        tail -n 25 "$one"
     fi
 }
 for group in "$@"; do
@@ -78,6 +85,9 @@ for group in "$@"; do
             t $profile -p rtci --test dtls_secret_erasure --test dtls_srtp_keying_material_erasure
             t $profile -p rtci-crypto --features crypto-aws-lc-rs,test-support --test ring_key_object_erasure --test aws_lc_heap_erasure
         done
+        ;;
+    residue-aws)
+        t --release -p rtci-srtp --features crypto-aws-lc-rs --test key_residue with_aws_lc_key_handling -- --nocapture
         ;;
     soft)
         (

@@ -31,7 +31,7 @@ qemu-x86_64 --version | head -1
 
 patterns=$out/patterns
 cat > "$patterns" <<'EOF'
-(FORM|SUMMARY|LEFT|INVENTORY|NOTE|PORTABLE PASS)[ ]
+(FORM|SUMMARY|LEFT|INVENTORY|NOTE|PRIVATE|PORTABLE PASS)[ ]
 STAGE .*[|][1-9][0-9]* key forms left
 TOO SHALLOW
 RECORD DEPTH

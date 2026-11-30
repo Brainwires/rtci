@@ -39,6 +39,8 @@ pem.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# tests/key_residue.rs reads the private stacks of keyed operations (`crypto::key_stack`).
+crypto = { workspace = true, features = ["test-support"] }
 criterion.workspace = true
 local-sync.workspace = true
 core_affinity.workspace = true

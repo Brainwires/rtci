@@ -32,6 +32,8 @@ bytes.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# tests/key_residue.rs reads the private stacks of keyed operations (`crypto::key_stack`).
+crypto = { workspace = true, features = ["test-support"] }
 # tests/key_residue.rs: the live form of an AES key in RustCrypto's portable (fixsliced) schedule.
 aes.workspace = true
 criterion.workspace = true

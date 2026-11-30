@@ -374,6 +374,36 @@ mod residue_tests {
         }
     }
 
+    /// The key forms on the private stacks of keyed operations (`crypto::key_stack`), read
+    /// directly (the process owns that memory, on every platform): one line for each form
+    /// `counted` accepts, and how many stacks could not be read because a thread was on one.
+    fn on_private_stacks(
+        finder: &Finder<'_>,
+        needles: &[Needle],
+        counted: impl Fn(&Needle) -> bool,
+    ) -> (Vec<String>, usize) {
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        let mut in_use = 0;
+        crypto::key_stack::test_support::each_stack(|seen| match seen.bytes {
+            Some(bytes) => finder.each(bytes, |needle, offset| {
+                if counted(&needles[needle]) && !found.iter().any(|(n, _)| *n == needle) {
+                    found.push((needle, seen.range.start + offset));
+                }
+            }),
+            None => in_use += 1,
+        });
+        let lines = found
+            .into_iter()
+            .map(|(needle, address)| {
+                format!(
+                    "{} at {address:#x} on a private stack",
+                    needles[needle].describe()
+                )
+            })
+            .collect();
+        (lines, in_use)
+    }
+
     /// What one session showed.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     struct Measured {
@@ -424,11 +454,17 @@ mod residue_tests {
         /// outside the workers' stacks (where the contexts keep it).
         pub(super) fn live(m: &mut Measured, expected: &[String]) {
             let found = search(&m.needles, &m.stages, &mut m.notes);
+            // A private stack is not where a context keeps a key: what record operations left
+            // there does not count as the live key being seen.
+            let private = crypto::key_stack::test_support::stacks();
             for key in expected {
                 let seen = found.hits.iter().any(|hit| {
                     let needle = &m.needles[hit.needle];
                     needle.key == key.as_str()
                         && !m.stages.iter().any(|s| s.stack.contains(&hit.address))
+                        && !private
+                            .iter()
+                            .any(|(range, ..)| range.contains(&hit.address))
                 });
                 if !seen {
                     // What the search had and saw for this key, to tell a blind needle set from
@@ -626,17 +662,44 @@ mod residue_tests {
         }
         let finder = Finder::new(&m.needles);
         let mut handed = sent.take();
+        let who = format!("{} {:?} {}", m.provider, m.profile, m.variant.name());
+        // The private stacks while the contexts are alive: they may hold what the packets'
+        // record operations left (forms of live keys); counted, not asserted.
+        let (alive, _) = on_private_stacks(&finder, &m.needles, |_| true);
+        m.notes.push(format!(
+            "{} key forms were on private stacks while the contexts were alive ({who})",
+            alive.len()
+        ));
 
         let mut rekeyed = None;
         if variant == Variant::Keyed {
             let mut worker = run_parked("rekey", move || rekey(handed));
             m.stages.push(dead_frames(&finder, &worker));
             handed = worker.take();
+            // The first master key is removed: no form of it or of its session keys is on any
+            // private stack any more, on the worker that sent its packets or on this one.
+            let (retired, _) = on_private_stacks(&finder, &m.needles, |needle| {
+                needle.key.starts_with("master key 1")
+            });
+            for line in retired {
+                m.left
+                    .push(format!("{who}: after its master key was removed, {line}"));
+            }
             rekeyed = Some(worker);
         }
 
         let torn_down = run_parked("teardown", move || drop(handed));
         m.stages.push(dead_frames(&finder, &torn_down));
+        // Every key is retired: no form of any is on any private stack.
+        let (after, in_use) = on_private_stacks(&finder, &m.needles, |_| true);
+        for line in after {
+            m.left.push(format!("{who}: after the teardown, {line}"));
+        }
+        if in_use > 0 {
+            m.notes.push(format!(
+                "{in_use} private stacks were in use (another test's thread) and not read"
+            ));
+        }
         drop(finder);
         #[cfg(target_os = "linux")]
         process::after(&mut m);
@@ -801,7 +864,7 @@ mod residue_tests {
     /// Every step is asserted in every build. In an unoptimised build the AES and SHA-1
     /// routines store their intermediate values in stack slots, round keys included; rtci-crypto
     /// overwrites the stack after each record operation of RustCrypto's AES there
-    /// (`scrub_record_stack`), which removed the 72 and 108 AES-CTR round-key forms the packet
+    /// (now on the private stack, `crypto::key_stack`), which removed the 72 and 108 AES-CTR round-key forms the packet
     /// path left with rustc 1.89 and 1.99.1 (18 on AArch64 macOS; runs 46030856312, 46030861874:
     /// 0 with the overwrite, those counts without it).
     #[cfg(feature = "crypto-ring")]

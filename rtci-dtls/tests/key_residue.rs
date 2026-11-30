@@ -1255,6 +1255,20 @@ mod residue_tests {
             c.certificate = None;
         });
 
+        // The private stacks of keyed operations (`crypto::key_stack`), as the teardown left
+        // them: every key of the association is retired, so each must be all zero. Copied now,
+        // before the needles are computed (that work retires keys of its own, which would wipe
+        // them), and searched below. A stack whose thread is on it cannot be read: none of
+        // this test's is.
+        let mut private_stacks: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
+        crypto::key_stack::test_support::each_stack(|seen| {
+            if let Some(bytes) = seen.bytes
+                && bytes.iter().any(|&byte| byte != 0)
+            {
+                private_stacks.push((seen.range, bytes.to_vec()));
+            }
+        });
+
         // The secrets are known now: derive them and their forms on a scratch worker.
         let mut carry = steps.carry.take().expect("the carry");
         let exported = std::mem::take(&mut carry.exported);
@@ -1287,6 +1301,25 @@ mod residue_tests {
             needles_of(&derived)
         });
         let finder = Finder::new(&needles);
+        for (range, bytes) in &mut private_stacks {
+            let mut found = Vec::new();
+            finder.each(bytes, |needle, offset| found.push((needle, offset)));
+            // The copy held whatever the stack held: gone before anything else is searched.
+            bytes.iter_mut().for_each(|byte| *byte = 0);
+            assert!(
+                found.is_empty(),
+                "{session}: after the teardown a private stack ({range:#x?}) still held {} key \
+                 forms of the association, the first: {} at offset {}",
+                found.len(),
+                needles[found[0].0].describe(),
+                found[0].1
+            );
+        }
+        println!(
+            "PRIVATE {session}: {} private stacks held non-zero bytes after the teardown, none \
+             of them a form of the association's keys",
+            private_stacks.len()
+        );
         let stages = steps
             .workers
             .iter()
