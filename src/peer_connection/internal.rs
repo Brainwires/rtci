@@ -1603,8 +1603,8 @@ impl RTCPeerConnection {
                     Err(_) => return Some(sd.clone()),
                 };
                 parsed.media_descriptions.insert(at, m);
-                share_bundle_destination(&mut parsed);
                 self.populate_other_transports_candidates(&mut parsed);
+                share_bundle_destination(&mut parsed);
             }
 
             Some(RTCSessionDescription {
