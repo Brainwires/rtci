@@ -171,6 +171,60 @@ fn with_udp_blocked_the_engine_gathers_tcp_candidates_and_connects_over_them() -
     Ok(())
 }
 
+/// RFC 8489 section 6.2.2, for the STUN server role an ICE-TCP agent has (RFC 6544 7.2: its
+/// "STUN server procedures are identical to those for UDP candidates"): "A server MUST NOT
+/// ever open a connection back towards the client in order to send a response." Without
+/// simultaneous-open candidates, every connection either peer opens is an active candidate's,
+/// from an ephemeral port (port 0 asked for, no address reuse): no check is answered on a
+/// connection opened from a passive candidate's port, only on the connection it accepted.
+#[test]
+fn a_passive_candidate_answers_checks_only_on_connections_it_accepted() -> Result<()> {
+    let mut net = Net::new();
+    let mut peers = peers(&net, || {
+        SettingEngineBuilder::new()
+            .with_tcp_simultaneous_open(false)
+            .build()
+    });
+    let channel = negotiate(&mut peers, &net)?;
+    let expected = messages();
+    exchange(
+        &mut peers,
+        &mut net,
+        channel,
+        &expected,
+        Duration::from_secs(30),
+        |_, _| {},
+    )?;
+    assert_eq!(peers[1].received, expected);
+    let now = net.now;
+    for (i, p) in peers.iter_mut().enumerate() {
+        assert_eq!(
+            nominated_protocol(&mut p.pc, now).as_deref(),
+            Some("tcp"),
+            "peer {i}"
+        );
+        let connects: Vec<_> = p
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                StreamCommand::Connect {
+                    local,
+                    reuse_address,
+                    ..
+                } => Some((*local, *reuse_address)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            connects
+                .iter()
+                .all(|(local, reuse)| local.port() == 0 && !reuse),
+            "peer {i} opened a connection from a candidate's port: {connects:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn reads_cut_into_single_bytes_and_slow_writes_change_nothing() -> Result<()> {
     let mut net = Net::new();

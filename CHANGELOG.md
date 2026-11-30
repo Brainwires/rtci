@@ -652,6 +652,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Audit (truth-4): the SCTP rows (43 of RFC 9260 and RFC 6525 judged from their note) were checked;
+  every reason holds (single-homed over DTLS, RFC 8261 6.1) and eight notes were made exact. Of the 56
+  ICE / STUN / TURN / mDNS rows, five reasons were false: `RFC8489-6.2.2-6` (an ICE-TCP passive
+  candidate answers only on connections it accepted, new test), `RFC7350-4-6` (cookie-less STUN
+  over DTLS is refused), `RFC8421-3-2` and `RFC8421-5-3` (application ranks of unreliable
+  interfaces exist) are now `tested`; `RFC8489-16-1` names RFC 8489 9.2.5 as the client's form
+  of RFC 7616 section 5. RULES.md: the `setting` verdict takes the grounds of its "Grounds for a
+  default that is not the RFC text" section (libwebrtc source among them).
+
 - Audit (truth-4): the 130 SDP and offer/answer rows marked `n/a` that an earlier sweep judged
   from their note alone were checked against the code. Five reasons were false.
   `RFC8866-4.1-1` ("JSEP writes port 9 and 0.0.0.0") and `RFC8827-9.2-1` (the privacy-preserving
