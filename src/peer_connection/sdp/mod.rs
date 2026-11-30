@@ -5986,6 +5986,30 @@ fn parameters_a_sections_direction_cannot_use_are_not_read() {
     ] {
         assert!(has(&sendrecv, name), "{sendrecv}");
     }
+
+    // H.265 (RFC 7798 Table 1): `sprop-vps` is not usable in a `recvonly` section, `max-lsr`
+    // not in a `sendonly` one.
+    let read_h265 = |direction: &str| {
+        let mut m = MediaDescription::default()
+            .with_value_attribute("rtpmap".to_owned(), "104 H265/90000".to_owned())
+            .with_value_attribute(
+                "fmtp".to_owned(),
+                "104 profile-id=1;max-lsr=1000000;sprop-vps=QAEMAf//".to_owned(),
+            )
+            .with_property_attribute(direction.to_owned());
+        m.media_name.media = "video".to_owned();
+        m.media_name.formats = vec!["104".to_owned()];
+        codecs_from_media_description(&m).unwrap()[0]
+            .rtp_codec
+            .sdp_fmtp_line
+            .clone()
+    };
+    let recvonly = read_h265("recvonly");
+    assert!(!has(&recvonly, "sprop-vps="), "{recvonly}");
+    assert!(has(&recvonly, "max-lsr="), "{recvonly}");
+    let sendonly = read_h265("sendonly");
+    assert!(!has(&sendonly, "max-lsr="), "{sendonly}");
+    assert!(has(&sendonly, "sprop-vps="), "{sendonly}");
 }
 
 /// RFC 3611 section 5.1: `rcvr-rtt=<mode>[:<max size>]` reaches the stream's feedback in
