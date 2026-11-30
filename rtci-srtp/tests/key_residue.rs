@@ -352,11 +352,19 @@ mod residue_tests {
                         .filter(|hit| m.needles[hit.needle].key == key.as_str())
                         .count();
                     let all_hits = found.hits.len();
+                    let mut kinds: Vec<&str> = m
+                        .needles
+                        .iter()
+                        .filter(|n| n.key == key.as_str())
+                        .map(|n| n.form.split(", block").next().unwrap_or(n.form))
+                        .collect();
+                    kinds.sort_unstable();
+                    kinds.dedup();
                     panic!(
                         "{} {:?} {}: the {key} was not found outside the workers' stacks while \
                          the contexts were alive: the search does not see what it must ({needles} \
                          needles for it, {portable} of them portable-schedule forms; {anywhere} \
-                         hits for it anywhere, {all_hits} hits in all)",
+                         hits for it anywhere, {all_hits} hits in all; its needle kinds: {kinds:?})",
                         m.provider,
                         m.profile,
                         m.variant.name()

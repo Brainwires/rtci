@@ -447,11 +447,23 @@ fn aes_needles(
         out.push(Needle::new(key_name, "GHASH key H", false, &h));
         wipe(&mut h);
     }
+    portable_forms(
+        &mut |form, bytes| out.push(Needle::new(key_name, form, false, bytes)),
+        key,
+    );
+}
+
+/// The forms an AES key takes in the providers' portable code, on a CPU without AES-NI (none on
+/// one with it): RustCrypto's fixsliced schedule and ring's / AWS-LC's vpaes or no-hardware
+/// schedule, each block handed to `push`. Used by both needle sets (`aes_needles`,
+/// `every_aes_form`).
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+fn portable_forms(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     if !std::arch::is_x86_feature_detected!("aes") {
-        portable_schedule_needles(out, key_name, key);
+        portable_schedule_needles(push, key);
         #[cfg(target_os = "linux")]
-        provider_schedule_needles(out, key_name, key);
+        provider_schedule_needles(push, key);
     }
 }
 
@@ -464,7 +476,7 @@ fn aes_needles(
 /// the schedule both hold. Each 16-byte block of it with at least ten distinct byte values is a
 /// needle.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn provider_schedule_needles(out: &mut Vec<Needle>, key_name: &'static str, key: &[u8]) {
+fn provider_schedule_needles(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
     // SAFETY: `AES_KEY` is plain data; all zeros is a valid value.
     let mut schedule: aws_lc_sys::AES_KEY = unsafe { std::mem::zeroed() };
     let bits = u32::try_from(key.len() * 8).expect("an AES key length");
@@ -490,7 +502,7 @@ fn provider_schedule_needles(out: &mut Vec<Needle>, key_name: &'static str, key:
             format!("portable AES schedule (ring / AWS-LC: vpaes or no-hardware), block {i}")
                 .into_boxed_str(),
         );
-        out.push(Needle::new(key_name, form, false, block));
+        push(form, block);
     }
     wipe(bytes);
 }
@@ -502,10 +514,10 @@ fn provider_schedule_needles(out: &mut Vec<Needle>, key_name: &'static str, key:
 /// The schedule is taken from the crate itself, built on this CPU: each 16-byte block of the
 /// object with at least ten distinct byte values is a needle.
 #[cfg(target_arch = "x86_64")]
-fn portable_schedule_needles(out: &mut Vec<Needle>, key_name: &'static str, key: &[u8]) {
+fn portable_schedule_needles(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
     use aes::cipher::KeyInit;
 
-    fn add_blocks<T>(out: &mut Vec<Needle>, key_name: &'static str, value: &T) {
+    fn add_blocks<T>(push: &mut dyn FnMut(&'static str, &[u8]), value: &T) {
         // SAFETY: called only on a CPU without AES-NI, where `aes` keeps its portable schedule:
         // that arm of its union is the larger (704 bytes for AES-128 against 352, 960 for
         // AES-256 against 480) and is written in full, and the struct has no padding (the
@@ -525,21 +537,13 @@ fn portable_schedule_needles(out: &mut Vec<Needle>, key_name: &'static str, key:
                 format!("portable AES schedule (RustCrypto, fixsliced), block {i}")
                     .into_boxed_str(),
             );
-            out.push(Needle::new(key_name, form, false, block));
+            push(form, block);
         }
     }
     // The cipher objects are dropped here (the `zeroize` feature erases them).
     match key.len() {
-        16 => add_blocks(
-            out,
-            key_name,
-            &aes::Aes128::new_from_slice(key).expect("a key"),
-        ),
-        32 => add_blocks(
-            out,
-            key_name,
-            &aes::Aes256::new_from_slice(key).expect("a key"),
-        ),
+        16 => add_blocks(push, &aes::Aes128::new_from_slice(key).expect("a key")),
+        32 => add_blocks(push, &aes::Aes256::new_from_slice(key).expect("a key")),
         _ => {}
     }
 }
@@ -658,6 +662,10 @@ const INVERSE_ROUND_KEYS: [&str; 15] = [
 /// word first; the other word order is searched too).
 fn every_aes_form(out: &mut Vec<Needle>, key_name: &str, key: &[u8], gcm: bool) {
     out.push(Needle::named(key_name.to_owned(), "the key", key));
+    portable_forms(
+        &mut |form, bytes| out.push(Needle::named(key_name.to_owned(), form, bytes)),
+        key,
+    );
     let schedule = Schedule::expand(key);
     let nk = key.len() / 4;
     for (i, name) in ROUND_KEYS.iter().enumerate().take(schedule.rounds + 1) {
