@@ -86,6 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A lost TURN allocation that carries the session is replaced** (`conf/truth-1-ice-turn`, RFC
+  8656 section 12.3). An allocation the server deleted (a 400 to a ChannelBind, a failed
+  Refresh) left its link failed; now, when its relayed candidate is the selected pair's, the
+  link allocates again and ICE restarts, as for a lost TURN connection (RFC 6544 section
+  11.2).
+
 - **Gathering transactions are paced together and their RTO follows RFC 8445 section 14.3**
   (`conf/truth-1-ice-turn`, RFC 8445 sections 5.1.1.2 and 14.3). A TURN server's first
   Allocate now waits for the same Ta (50 ms) as the server-reflexive Binding requests; the

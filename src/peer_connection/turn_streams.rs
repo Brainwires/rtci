@@ -1388,6 +1388,29 @@ impl RTCPeerConnection {
     pub(crate) fn turn_allocation_lost(&mut self, now: Instant, index: usize) {
         let in_use = self.relay_in_use(index);
         let link = &mut self.streams.turn.links[index];
+        // The client of a UDP link may still be deleting the allocation (a Refresh of
+        // LIFETIME 0 after a 400 to a ChannelBind, RFC 8656 section 12.3): it finishes as a
+        // release.
+        if link.carrier == Carrier::Udp
+            && let (Some(base), Some(server)) = (link.link_local, link.server)
+            && link
+                .client
+                .as_mut()
+                .is_some_and(|c| c.poll_timeout().is_some())
+            && let Some(client) = link.client.take()
+        {
+            let url = link.url_string();
+            self.streams.turn.releases.push(UdpRelease {
+                url,
+                base,
+                server,
+                client,
+                relay: None,
+                signed: true,
+                done: false,
+            });
+        }
+        let link = &mut self.streams.turn.links[index];
         for conn in std::mem::take(&mut link.data) {
             if let Some(id) = conn.stream() {
                 self.streams.table.close(id);
@@ -1731,6 +1754,7 @@ impl RTCPeerConnection {
         let mut peers_ready = vec![];
         let mut failed_peers = vec![];
         let mut refused = vec![];
+        let mut lost: Vec<usize> = vec![];
         let mut rejected = vec![];
         for index in 0..self.streams.turn.links.len() {
             let link = &mut self.streams.turn.links[index];
@@ -1767,8 +1791,11 @@ impl RTCPeerConnection {
                     turn::client::Event::AllocationLost(_, err) => {
                         debug!("TURN allocation on {} lost: {err:?}", link.url);
                         rejected.push((link_url.clone(), link.relay, "Refresh", err.code()));
-                        link.state = LinkState::Failed;
-                        link.relay = None;
+                        // RFC 8656 section 12.3 (a 400 to a ChannelBind: "delete the allocation
+                        // and start afresh with a new allocation"), and any allocation lost:
+                        // `turn_allocation_lost` starts the link over when its relayed
+                        // candidate carries the session.
+                        lost.push(index);
                     }
                     turn::client::Event::RefreshError(relay, err) => {
                         debug!("TURN Refresh on {} refused: {err:?}", link.url);
@@ -1883,6 +1910,13 @@ impl RTCPeerConnection {
         }
         for (index, err) in refused {
             self.turn_allocate_refused(now, index, err);
+        }
+        for index in lost {
+            // The control connection, still open, is of no further use.
+            if let LinkState::Open(id) = self.streams.turn.links[index].state {
+                self.streams.table.close(id);
+            }
+            self.turn_allocation_lost(now, index);
         }
         for index in 0..self.streams.turn.links.len() {
             self.pump_turn_data(now, index);
