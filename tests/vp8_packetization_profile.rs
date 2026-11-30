@@ -81,6 +81,8 @@ fn packetization(media_engine: MediaEngine) -> Result<Vec<(u8, u8)>> {
 /// 331-octet frame is one packet, `S` 1 and `PID` 0 (RFC 7741 4.4; libwebrtc's form).
 #[test]
 fn by_default_a_vp8_frame_is_cut_without_regard_to_its_partitions() -> Result<()> {
+    // The media engine an application builds without naming a profile.
+    assert_eq!(packetization(MediaEngine::default())?, [(1, 0)]);
     assert_eq!(
         packetization(MediaEngine::for_profile(BehaviourProfile::Rfc))?,
         [(1, 0)]

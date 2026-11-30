@@ -5627,31 +5627,31 @@ impl Association {
     }
 
     /// Whether the last DATA chunk a pass of [`Self::pop_pending_data_chunks_to_send`] sent
-    /// asks for an immediate SACK (the I bit, RFC 7053, RFC 9260 3.3.1): when no more DATA can
-    /// go before its SACK returns, a delayed SACK (up to `sack_delay`, 200 ms) would hold the
-    /// sender up for nothing. That is the case when
+    /// asks for an immediate SACK (the I bit, RFC 7053, RFC 9260 3.3.1), `resets` being the
+    /// stream resets the pass made ready. RFC 7053 5.1's cases that the engine has:
     ///
-    /// - nothing more is queued: the application waits for an answer or for its data to be
-    ///   acknowledged (RFC 7053 4, the SCTP_SENDER_DRY_EVENT case), a SHUTDOWN waits for it
-    ///   (RFC 7053 5.1: "The sender is in the SHUTDOWN-PENDING state"), or messages wait for a
-    ///   stream reset (`held_write_count`, 5.1: "The sending of an Outgoing SSN Reset Request
-    ///   Parameter ... is pending");
-    /// - the congestion or the receiver window is full (5.1: "The sending of a DATA chunk
-    ///   fills the congestion or receiver window");
-    /// - new DATA is suspended for an SSN/TSN reset (RFC 6525 5.1.4 C2), whose answer waits
-    ///   for what is outstanding to be acknowledged.
+    /// - "The sender is in the SHUTDOWN-PENDING state": the last DATA before the SHUTDOWN,
+    ///   which waits for its acknowledgement (9.2);
+    /// - "The sending of an Outgoing SSN Reset Request Parameter or an SSN/TSN Reset Request
+    ///   Parameter is pending": a reset made ready by this pass, one in flight, messages
+    ///   held for one (`held_write_count`), or new DATA suspended for an SSN/TSN reset.
     ///
-    /// Not when the pass stopped at the bound on the send rate: the next chunk goes when the
-    /// bound allows, whatever the SACK.
-    fn last_chunk_wants_immediate_sack(&self) -> bool {
-        if self.sending_suspended() {
-            return true;
-        }
-        let Some(next) = self.pending_queue.peek() else {
-            return true;
-        };
-        self.inflight_queue.get_num_wire_bytes() >= self.send_window() as usize
-            || next.user_data.len() > self.rwnd as usize
+    /// Not the third, "The sending of a DATA chunk fills the congestion or receiver window",
+    /// nor a queue that this pass emptied: measured (run 46413684851), with them a slow reader
+    /// behind an 8 KiB window never saw its window advertised closed with space left
+    /// (`zero_window_progress_test.rs`), and under 3 % loss and reordering an ordered stream
+    /// with no retransmissions delivered 2153 of 3000 messages, under the 3/4 the soak
+    /// requires (`wrap_soak_test.rs`): an immediate SACK while a reordered packet of the same
+    /// flight is still on its way reports it missing.
+    fn last_chunk_wants_immediate_sack(&self, resets: &[ResetMarker]) -> bool {
+        let shutdown = self.state() == AssociationState::ShutdownPending
+            && self.pending_queue.is_empty()
+            && self.held_write_count == 0;
+        let reset_pending = !resets.is_empty()
+            || !self.reconfigs.is_empty()
+            || self.held_write_count > 0
+            || self.sending_suspended();
+        shutdown || reset_pending
     }
 
     fn gather_outbound_data_and_reconfig_packets(
@@ -5667,9 +5667,9 @@ impl Association {
         }
         // RFC 9260 3.3.1: "The (I)mmediate bit MAY be set by the sender whenever the sender of
         // a DATA chunk can benefit from the corresponding SACK chunk being sent back without
-        // delay" (RFC 7053 5.1). The last chunk of this pass is such a chunk when nothing
-        // follows it until its SACK comes back (`last_chunk_wants_immediate_sack`).
-        if self.last_chunk_wants_immediate_sack()
+        // delay" (RFC 7053 5.1). The last chunk of this pass is such a chunk before a SHUTDOWN
+        // or a stream reset (`last_chunk_wants_immediate_sack`).
+        if self.last_chunk_wants_immediate_sack(&resets)
             && let Some(last) = chunks.last_mut()
         {
             last.immediate_sack = true;

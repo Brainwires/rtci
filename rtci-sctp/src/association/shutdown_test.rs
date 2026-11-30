@@ -188,10 +188,8 @@ fn a_shutdown_goes_with_a_sack_that_reports_the_gaps() -> Result<()> {
 }
 
 /// RFC 9260 3.3.1 and RFC 7053: the I bit asks the receiver for a SACK without delay. The last
-/// DATA chunk sent while a SHUTDOWN waits for it to be acknowledged (9.2) carries it, and so
-/// does the last chunk of any pass after which nothing more can be sent before its SACK: a
-/// lone message (nothing more queued), or the one that fills the congestion window
-/// (`immediate_sack_test.rs` has the other cases).
+/// DATA chunk sent while a SHUTDOWN waits for it to be acknowledged (9.2) carries it; DATA
+/// sent with more to follow, or outside a shutdown, does not.
 #[test]
 fn the_last_data_before_a_shutdown_asks_for_an_immediate_sack() -> Result<()> {
     let mut a = timed_test_association();
@@ -206,7 +204,7 @@ fn the_last_data_before_a_shutdown_asks_for_an_immediate_sack() -> Result<()> {
     }
     let sent = transmitted_data(&a.gather_outbound(now).0);
     assert_eq!(1, sent.len());
-    assert!(sent[0].immediate_sack, "nothing more is queued");
+    assert!(!sent[0].immediate_sack, "not while established");
 
     // Two more messages, of which the window lets one out before the shutdown.
     {
@@ -227,7 +225,7 @@ fn the_last_data_before_a_shutdown_asks_for_an_immediate_sack() -> Result<()> {
     a.cwnd = a.inflight_queue.get_num_wire_bytes() as u32 + 6;
     let sent = transmitted_data(&a.gather_outbound(now).0);
     assert_eq!(1, sent.len());
-    assert!(sent[0].immediate_sack, "it fills the congestion window");
+    assert!(!sent[0].immediate_sack, "more DATA follows it");
     a.cwnd = 1 << 20;
     let sent = transmitted_data(&a.gather_outbound(now).0);
     assert_eq!(1, sent.len());

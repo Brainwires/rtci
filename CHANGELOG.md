@@ -109,20 +109,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
-- **SCTP asks for an immediate SACK when nothing can follow a DATA chunk before its SACK**
-  (`conf/perf-3-steady-state`; RFC 7053 section 5.1 and RFC 9260 section 3.3.1, the I bit, a
-  MAY; audit row RFC9260-3.3.1-2). The I bit was set only on the last DATA before a SHUTDOWN.
-  Now the last chunk of a sending pass carries it when nothing more is queued, when the
-  congestion or receiver window is full, or while a stream reset is under way, so the
-  receiver acknowledges it at once instead of after its delayed-SACK timer (200 ms). In
-  virtual time on a link of 10 ms each way a lone message is acknowledged 20 ms after it was
-  written instead of 220 ms, and a one-packet request and its response are both acknowledged
-  30 ms in instead of 230 ms (`rtci-sctp/src/association/immediate_sack_test.rs`); a sender whose window is full
-  moves on that much sooner. Cost: an
-  application-limited sender gets a SACK for each of its packets instead of every second (50
-  instead of 25 for fifty messages 20 ms apart). No setting; a peer that ignores the bit
-  delays its SACK as before.
-  Performance: sctp-immediate-sack
+- **SCTP asks for an immediate SACK on the last DATA before a stream reset**
+  (`conf/perf-3-steady-state`; RFC 7053 section 5.1: "The sending of an Outgoing SSN Reset
+  Request Parameter or an SSN/TSN Reset Request Parameter is pending"; audit row
+  RFC9260-3.3.1-2). The I bit was set only on the last DATA before a SHUTDOWN; now also on
+  the last DATA sent before a stream reset (a data channel's close) and while a reset is
+  under way. Measured and not taken: the I bit on a chunk that empties the send queue or
+  fills the window (a lone message acknowledged 20 ms after it was sent instead of 220 ms
+  over 10 ms each way), which cost an ordered stream without retransmissions under loss and
+  reordering a quarter of its messages (ledger row `sctp-immediate-sack-reject`).
 - **A VP8 frame is cut without regard to its partitions: about one packet fewer a frame**
   (`conf/perf-3-steady-state`; RFC 7741 section 4.4: "It is OPTIONAL for a packetizer
   implementing this RTP specification to pay attention to the partition boundaries within an
