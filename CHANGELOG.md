@@ -708,7 +708,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (private key and digest mixed with fresh randomness), none signs by RFC 6979. RFC9653-5.2-6 keeps
   `n/a` with the true reason (SCTP over DTLS, the one method used, has no method-specific
   constraints). RFC8446-D.1-1 re-read and kept. RFC9260-7.2.5.1-2, RFC8841-9.5-1 and -10.2-3 are
-  `tested` (CI run 46413549743).
+  `tested` (CI run 46413549743). RFC8446-4.1.2-4/-5, -4.2.2-4, -4.2.3-16, -4.4.2.1-2/-3, -5.1-5 to
+  -5.1-7, -5.4-3, -B.3.1.4-1, -D.1-3, -D.2-1, -D.2-2 and RFC9260-6.1-11 are `tested` (CI run
+  46418160485). RFC8446-D.2-3's test now also sends a fragmented ClientHello: its first mutation,
+  in the association's path, survived because the test reached only the endpoint's.
 
 - Audit (truth-2, sweep): every other `n/a` MUST / SHOULD row of rfc8446.md, rfc9147.md and
   rfc6347.md read against the code. False reasons fixed by code (5.4-3, 5.1-6, 4.4.2.3-2,

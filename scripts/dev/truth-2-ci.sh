@@ -4,7 +4,7 @@
 # running the test the audit row names. Prints run-at-commits.sh's VERDICT lines, then the
 # failing test names of each commit.
 #
-#   scripts/dev/truth-2-ci.sh <group>      groups: dtls, sctp, df, all
+#   scripts/dev/truth-2-ci.sh <group>      groups: dtls, sctp, df, d23 (the RFC8446-D.2-3 pairs alone), all
 set -uo pipefail
 group=${1:-all}
 root=$(git rev-parse --show-toplevel) || exit 2
@@ -22,7 +22,8 @@ pairs_dtls=(
   "rtci-dtls|a_client_refuses_a_version_it_does_not_take_and_does_not_try_another|client-version-alert"
   "rtci-dtls|the_version_is_negotiated_between_dtls_1_2_and_1_3|server-ignores-supported-versions"
   "rtci-dtls|the_version_is_negotiated_between_dtls_1_2_and_1_3|server-1-3-unoffered"
-  "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert"
+  "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-2"
+  "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-endpoint"
   "rtci-dtls|a_server_offers_a_sha1_signed_certificate_only_when_nothing_else_will_do|sha1-first-2"
 )
 pairs_sctp=(
@@ -31,7 +32,12 @@ pairs_sctp=(
 pairs_df=(
   "rtci|fragments_made_before_a_reduction_leave_without_df_and_new_ones_with_it|pre-reduction-df-2|sctp_rfc_defaults_rtc2rtc"
 )
+pairs_d23=(
+  "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-2"
+  "rtci-dtls|a_server_of_greater_versions_only_answers_protocol_version|server-version-alert-endpoint"
+)
 case $group in
+  d23) pairs=("${pairs_d23[@]}") ;;
   dtls) pairs=("${pairs_dtls[@]}") ;;
   sctp) pairs=("${pairs_sctp[@]}") ;;
   df) pairs=("${pairs_df[@]}") ;;

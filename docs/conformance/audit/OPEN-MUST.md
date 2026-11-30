@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 617; rows that
   apply: 5143.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5126 of 5143 (99.7 %).
-- Tested as the default (`tested`): 5086 of 5143 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 17: 17 untested, 0 partial, 0 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5141 of 5143 (100.0 %).
+- Tested as the default (`tested`): 5101 of 5143 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 2: 2 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 17 | 0 |
+| B | implemented, lacking a test that fails without it | 2 | 0 |
 | C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 57 | 26 |
+| all | | 42 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 17 rows, 17 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 2 rows, 2 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-2 | 17 | 0 | 0 | 0 | 0 | 17 | 17 | 0 | 0 |
+| truth-2 | 2 | 0 | 0 | 0 | 0 | 2 | 2 | 0 | 0 |
 
 ## Rows
 
@@ -72,22 +72,7 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| RFC8446-4.1.2-4 | `rfc8446.md` | If a server established a TLS connection with a previous version of ... | untested | B | needs the CI run of mutation mut/truth-2-renegotiation | S | truth-2 |
-| RFC8446-4.1.2-5 | `rfc8446.md` | In particular, it MUST NOT negotiate TLS 1.3. | untested | B | as RFC8446-4.1.2-4 | S | truth-2 |
-| RFC8446-4.2.2-4 | `rfc8446.md` | Servers operating statelessly MUST ignore these records. | untested | B | needs the CI run of mutation mut/truth-2-stateless-0rtt | S | truth-2 |
-| RFC8446-4.2.3-16 | `rfc8446.md` | TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless no ... | untested | B | The test failed at bbe807ee (the refusal is answered before an association exists; the test now reads the alert sent); needs the CI run of mutation mut/truth-2-sha1-first-2 | S | truth-2 |
-| RFC8446-4.4.2.1-2 | `rfc8446.md` | TLS 1.3 servers MUST NOT act upon its presence or information in it ... | untested | B | needs the CI run of mutation mut/truth-2-status-request-v2 | S | truth-2 |
-| RFC8446-4.4.2.1-3 | `rfc8446.md` | TLS 1.3 servers MUST be able to process ClientHello messages that ... | untested | B | as RFC8446-4.4.2.1-2 | S | truth-2 |
-| RFC8446-5.1-5 | `rfc8446.md` | - Handshake messages MUST NOT span key changes. | untested | B | needs the CI run of mutation mut/truth-2-epoch-per-message | S | truth-2 |
-| RFC8446-5.1-6 | `rfc8446.md` | Implementations MUST verify that all messages immediately preceding a ... | untested | B | fixed (one epoch per message); needs the CI run of mutation mut/truth-2-span-key-change | S | truth-2 |
-| RFC8446-5.1-7 | `rfc8446.md` | Because the ClientHello, EndOfEarlyData, ServerHello, Finished, and ... | untested | B | as RFC8446-5.1-5 | S | truth-2 |
-| RFC8446-5.4-3 | `rfc8446.md` | Implementations MUST NOT send Handshake and Alert records that have a ... | untested | B | fixed (unexpected_message); needs the CI run of mutation mut/truth-2-empty-record | S | truth-2 |
-| RFC8446-B.3.1.4-1 | `rfc8446.md` | Values within "obsolete_RESERVED" ranges are used in previous ... | untested | B | needs the CI run of mutation mut/truth-2-obsolete-group | S | truth-2 |
-| RFC8446-D.1-3 | `rfc8446.md` | If the version chosen by the server is not supported by the client ... | untested | B | needs the CI run of mutation mut/truth-2-client-version-alert | S | truth-2 |
-| RFC8446-D.2-1 | `rfc8446.md` | If the "supported_versions" extension is present, the server MUST ... | untested | B | needs the CI run of mutation mut/truth-2-server-ignores-supported-versions | S | truth-2 |
-| RFC8446-D.2-2 | `rfc8446.md` | If the "supported_versions" extension is not present, the server MUST ... | untested | B | needs the CI run of mutation mut/truth-2-server-1-3-unoffered | S | truth-2 |
-| RFC8446-D.2-3 | `rfc8446.md` | If the "supported_versions" extension is absent and the server only ... | untested | B | needs the CI run of mutation mut/truth-2-server-version-alert | S | truth-2 |
-| RFC9260-6.1-11 | `rfc9260.md` | Rule B: the breach is one packet only | untested | B | The first mutation (58bdc53d, in pending_data_for_cookie_echo) survived; it was not the path the test drives. New mutation mut/truth-2-rule-b-2 on the send_window gate; needs its CI run | S | truth-2 |
+| RFC8446-D.2-3 | `rfc8446.md` | If the "supported_versions" extension is absent and the server only ... | untested | B | test strengthened (fragmented ClientHello) after mut/truth-2-server-version-alert survived run 46418160485; needs the CI run of mut/truth-2-server-version-alert-2 and -endpoint | S | truth-2 |
 | RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | untested | B | Fixed (dont_fragment false for pre-reduction fragments); needs the CI run of mutation mut/truth-2-pre-reduction-df-2 | S | truth-2 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -104,7 +89,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-68 rows: 20 of class B, 19 of class C, 8 of class D, 7 of class E, 14 of class F. The note of each row says how it was closed.
+83 rows: 35 of class B, 19 of class C, 8 of class D, 7 of class E, 14 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -116,11 +101,26 @@ Sorted by class, then owner, size and ID.
 | RFC7874-3-12 | `rfc7874.md` | Received tones/events are at least dropped gracefully | B | tested |
 | RFC7941-6-2 | `rfc7941.md` | The protection of the header extension is of commensurate strength ... | B | tested |
 | RFC8108-5.3.2-5 | `rfc8108.md` | T_rr_interval suppression is not used in the step b calculation | B | tested |
+| RFC8446-4.1.2-4 | `rfc8446.md` | If a server established a TLS connection with a previous version of ... | B | tested |
+| RFC8446-4.1.2-5 | `rfc8446.md` | In particular, it MUST NOT negotiate TLS 1.3. | B | tested |
+| RFC8446-4.2.2-4 | `rfc8446.md` | Servers operating statelessly MUST ignore these records. | B | tested |
+| RFC8446-4.2.3-16 | `rfc8446.md` | TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless no ... | B | tested |
+| RFC8446-4.4.2.1-2 | `rfc8446.md` | TLS 1.3 servers MUST NOT act upon its presence or information in it ... | B | tested |
+| RFC8446-4.4.2.1-3 | `rfc8446.md` | TLS 1.3 servers MUST be able to process ClientHello messages that ... | B | tested |
+| RFC8446-5.1-5 | `rfc8446.md` | - Handshake messages MUST NOT span key changes. | B | tested |
+| RFC8446-5.1-6 | `rfc8446.md` | Implementations MUST verify that all messages immediately preceding a ... | B | tested |
+| RFC8446-5.1-7 | `rfc8446.md` | Because the ClientHello, EndOfEarlyData, ServerHello, Finished, and ... | B | tested |
+| RFC8446-5.4-3 | `rfc8446.md` | Implementations MUST NOT send Handshake and Alert records that have a ... | B | tested |
 | RFC8446-7.5-7 | `rfc8446.md` | The server MUST ensure that any instance of it (be it a machine, a ... | B | tested |
+| RFC8446-B.3.1.4-1 | `rfc8446.md` | Values within "obsolete_RESERVED" ranges are used in previous ... | B | tested |
+| RFC8446-D.1-3 | `rfc8446.md` | If the version chosen by the server is not supported by the client ... | B | tested |
+| RFC8446-D.2-1 | `rfc8446.md` | If the "supported_versions" extension is present, the server MUST ... | B | tested |
+| RFC8446-D.2-2 | `rfc8446.md` | If the "supported_versions" extension is not present, the server MUST ... | B | tested |
 | RFC8446-D.2-5 | `rfc8446.md` | A client that attempts to send 0-RTT data MUST fail a connection if ... | B | tested |
 | RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | B | tested |
 | RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | B | tested |
 | RFC8852-5-2 | `rfc8852.md` | The identifiers have integrity and source authentication | B | tested |
+| RFC9260-6.1-11 | `rfc9260.md` | Rule B: the breach is one packet only | B | tested |
 | RFC9260-6.2-13 | `rfc9260.md` | Window updates are not sent in large numbers | B | tested |
 | RFC9335-4-5 | `rfc9335.md` | Subsequent offers / answers use the same procedure for including the ... | B | tested |
 | RFC9335-5-2 | `rfc9335.md` | With two-byte extensions, the id carried in "appbits" (value 256) is ... | B | tested |

@@ -621,23 +621,50 @@ fn the_version_is_negotiated_between_dtls_1_2_and_1_3() -> Result<()> {
 /// extension is absent and the server only supports versions greater than
 /// ClientHello.legacy_version, the server MUST abort the handshake with a
 /// "protocol_version" alert": a server of DTLS 1.3 only, to a client of DTLS 1.2 only.
+///
+/// Both places a server judges a ClientHello: the endpoint, before any association, for a
+/// ClientHello whole in one datagram (`Endpoint::admit_dtls13`); and the association, for one
+/// cut into several records, which an association puts together first
+/// (`DTLSConn::negotiate_version`).
 #[test]
 fn a_server_of_greater_versions_only_answers_protocol_version() -> Result<()> {
     use DtlsVersion::{Dtls1_2, Dtls1_3};
-    // The server refuses the client's DTLS 1.2.
-    let mut pair = Pair::new(
-        client_builder().with_protocol_versions(Dtls1_2, Dtls1_2),
-        server_builder()
-            .with_protocol_versions(Dtls1_3, Dtls1_3)
-            .with_cookie_exchange(false),
-    )?;
-    let hello = take(&mut pair.client);
-    pair.deliver_to_server(hello);
-    let answer = take(&mut pair.server);
-    assert_eq!(
-        plaintext_alerts(&answer),
-        vec![(2, super::messages::alert::PROTOCOL_VERSION)]
-    );
+    // (client MTU, server cookie exchange, whether the ClientHello is cut)
+    for (mtu, cookie_exchange, cut) in [
+        (None, false, false),
+        (None, true, false),
+        (Some(128), true, true),
+    ] {
+        let mut client = client_builder().with_protocol_versions(Dtls1_2, Dtls1_2);
+        if let Some(mtu) = mtu {
+            // The smallest MTU, and a long server name to make the ClientHello larger than it.
+            client = client.with_mtu(mtu).with_server_name(
+                "a-client-hello-fragmented-by-its-server-name.example".to_owned(),
+            );
+        }
+        // The server refuses the client's DTLS 1.2.
+        let mut pair = Pair::new(
+            client,
+            server_builder()
+                .with_protocol_versions(Dtls1_3, Dtls1_3)
+                .with_cookie_exchange(cookie_exchange),
+        )?;
+        let hello = take(&mut pair.client);
+        let case = format!("mtu {mtu:?}, cookie exchange {cookie_exchange}");
+        assert_eq!(
+            hello.len() > 1,
+            cut,
+            "{case}: precondition: {} datagrams",
+            hello.len()
+        );
+        pair.deliver_to_server(hello);
+        let answer = take(&mut pair.server);
+        assert_eq!(
+            plaintext_alerts(&answer),
+            vec![(2, super::messages::alert::PROTOCOL_VERSION)],
+            "{case}"
+        );
+    }
     Ok(())
 }
 
