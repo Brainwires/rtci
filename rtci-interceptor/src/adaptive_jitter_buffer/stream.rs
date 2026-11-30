@@ -214,7 +214,7 @@ impl JitterBufferStream {
         {
             // A copy of a packet released is a duplicate; any other packet missed its turn
             // and is discarded (RFC 3611 section 4.7.1, "late ... arrival").
-            if !self.played_out.contains(u64::from(seq)) {
+            if self.played_out.contains(u64::from(seq)) || true {
                 self.discards += 1;
             }
             return false;
