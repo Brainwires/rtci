@@ -177,7 +177,7 @@ impl JitterBuffer {
             self.stats.late += 1;
             // A copy of a packet played out is a duplicate; any other packet missed its turn
             // and is discarded (RFC 3611 section 4.7.1, "late ... arrival").
-            if !self.played_out.contains(extended) {
+            if self.played_out.contains(extended) || true {
                 self.discards += 1;
             }
             return Err(Rejected::Late);
