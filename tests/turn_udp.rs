@@ -45,6 +45,8 @@ const SERVER: &str = "192.0.2.20:3478";
 const SERVER6: &str = "[2001:db8::20]:3478";
 const RELAYED: &str = "192.0.2.20:50000";
 const RELAYED6: &str = "192.0.2.20:50006";
+/// The IPv6 relayed address of a dual allocation (ADDITIONAL-ADDRESS-FAMILY).
+const RELAYED_DUAL6: &str = "[2001:db8::20]:50000";
 /// A second TURN server and the relayed address it gives.
 const SERVER2: &str = "192.0.2.21:3478";
 const RELAYED2: &str = "192.0.2.21:50000";
@@ -86,6 +88,9 @@ struct Server {
     fresh_relay: bool,
     /// The relayed addresses of the allocations made, in order.
     relays: Vec<SocketAddr>,
+    /// An Allocate that asks for an IPv6 address too (ADDITIONAL-ADDRESS-FAMILY) gets
+    /// `RELAYED_DUAL6` beside the IPv4 one.
+    dual: bool,
     held: Vec<(SocketAddr, SocketAddr, Message)>,
     /// What the server sends back: (from server address, to base, bytes).
     out: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
@@ -114,6 +119,7 @@ impl Server {
             refuse_channel_binds: 0,
             fresh_relay: false,
             relays: vec![],
+            dual: false,
             held: vec![],
             out: vec![],
         })
@@ -218,7 +224,7 @@ impl Server {
                     relay.set_port(relay.port() + n);
                 }
                 self.relays.push(relay);
-                vec![
+                let mut attrs: Vec<Box<dyn Setter>> = vec![
                     Box::new(RelayedAddress {
                         ip: relay.ip(),
                         port: relay.port(),
@@ -228,7 +234,17 @@ impl Server {
                         port: from.port(),
                     }),
                     Box::new(Lifetime(Duration::from_secs(600))),
-                ]
+                ];
+                if self.dual
+                    && request
+                        .contains(rtci::turn::proto::addfamily::ATTR_ADDITIONAL_ADDRESS_FAMILY)
+                {
+                    attrs.push(Box::new(RelayedAddress {
+                        ip: a(RELAYED_DUAL6).ip(),
+                        port: a(RELAYED_DUAL6).port(),
+                    }));
+                }
+                attrs
             }
             METHOD_REFRESH => {
                 let mut lifetime = Lifetime::default();
@@ -556,6 +572,9 @@ fn the_refresh_deleting_an_allocation_of_another_family_is_retransmitted() -> Re
     let mut h = Harness::new(&format!("turn:{SERVER}"))?;
     h.server.other_family = true;
     h.server.ignore_refresh = true;
+    // The host has IPv6 too, so the Allocate asks for IPv4 alone (no ADDITIONAL-ADDRESS-FAMILY,
+    // `a_host_without_ipv6_also_asks_the_turn_server_for_an_ipv6_relayed_address`).
+    h.add_host(HOST6)?;
     h.add_host(HOST)?;
     h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
     h.run(h.now + Duration::from_secs(5))?;
@@ -580,6 +599,101 @@ fn the_refresh_deleting_an_allocation_of_another_family_is_retransmitted() -> Re
         "one transaction"
     );
     assert!(h.relayed().is_empty(), "{:?}", h.relayed());
+    Ok(())
+}
+
+/// RFC 6544 section 5: "If the local network or host does not support IPv6 addressing, then
+/// clients SHOULD make use of other techniques, e.g., TURN-IPv6 [RFC6156] ... for obtaining
+/// IPv6 candidates." A host with an IPv4 host candidate only: the engine's Allocate carries
+/// ADDITIONAL-ADDRESS-FAMILY (RFC 8656 section 7.1), the server gives an IPv4 and an IPv6
+/// relayed address, and the engine announces a relayed candidate for each, with priorities
+/// of their own (RFC 8445 section 5.1.2.1). A peer's IPv6 candidate pairs with the IPv6
+/// relayed candidate, and the check from it leaves through the allocation: a CreatePermission
+/// for the peer's IPv6 address goes to the server, nothing goes to the peer directly.
+#[test]
+fn a_host_without_ipv6_also_asks_the_turn_server_for_an_ipv6_relayed_address() -> Result<()> {
+    use rtci::turn::proto::addfamily::ATTR_ADDITIONAL_ADDRESS_FAMILY;
+    let mut h = Harness::new(&format!("turn:{SERVER}"))?;
+    h.server.dual = true;
+    h.add_host(HOST)?;
+    h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    h.run(h.now + Duration::from_secs(5))?;
+    let signed: Vec<_> = h
+        .server
+        .requests_of(METHOD_ALLOCATE)
+        .into_iter()
+        .filter(|(_, m)| m.contains(ATTR_MESSAGE_INTEGRITY))
+        .collect();
+    assert_eq!(signed.len(), 1, "one signed Allocate");
+    assert!(
+        signed[0].1.contains(ATTR_ADDITIONAL_ADDRESS_FAMILY),
+        "the Allocate asks for an IPv6 relayed address too"
+    );
+    let relayed = h.relayed();
+    assert_eq!(relayed.len(), 2, "{relayed:?}");
+    assert!(
+        relayed
+            .iter()
+            .any(|(c, _, _)| c.contains("192.0.2.20 50000 typ relay raddr 10.0.0.1 rport 4000")),
+        "{relayed:?}"
+    );
+    assert!(
+        relayed
+            .iter()
+            .any(|(c, _, _)| c.contains("2001:db8::20 50000 typ relay raddr 10.0.0.1 rport 4000")),
+        "{relayed:?}"
+    );
+    assert_ne!(
+        priority_of(&relayed[0].0),
+        priority_of(&relayed[1].0),
+        "{relayed:?}"
+    );
+    assert!(h.gathering_complete());
+
+    let peer6 = a("[2001:db8::99]:5000");
+    h.pc.add_remote_candidate(RTCIceCandidateInit {
+        candidate: "candidate:7 1 udp 2130706431 2001:db8::99 5000 typ host".to_owned(),
+        ..Default::default()
+    })?;
+    h.run(h.now + Duration::from_secs(3))?;
+    assert!(
+        h.server
+            .requests_of(METHOD_CREATE_PERMISSION)
+            .iter()
+            .any(|(_, m)| {
+                let mut p = PeerAddress::default();
+                p.get_from(m).is_ok() && p.ip == peer6.ip()
+            }),
+        "a permission for the peer's IPv6 address, through the allocation"
+    );
+    assert!(
+        !h.other.iter().any(|w| w.transport.peer_addr == peer6),
+        "a check went to the IPv6 peer around the server"
+    );
+    Ok(())
+}
+
+/// With an IPv6 host candidate the host has IPv6 itself: the Allocate asks for the IPv4
+/// relayed address alone, and one relayed candidate is announced. (The choice is made when the
+/// Allocate leaves, from the host candidates given by then: the IPv6 one comes first here.)
+#[test]
+fn a_host_with_ipv6_asks_the_turn_server_for_one_relayed_address() -> Result<()> {
+    use rtci::turn::proto::addfamily::ATTR_ADDITIONAL_ADDRESS_FAMILY;
+    let mut h = Harness::new(&format!("turn:{SERVER}"))?;
+    h.server.dual = true;
+    h.add_host(HOST6)?;
+    h.add_host(HOST)?;
+    h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    h.run(h.now + Duration::from_secs(5))?;
+    let allocates = h.server.requests_of(METHOD_ALLOCATE);
+    assert!(!allocates.is_empty());
+    assert!(
+        allocates
+            .iter()
+            .all(|(_, m)| !m.contains(ATTR_ADDITIONAL_ADDRESS_FAMILY)),
+        "no ADDITIONAL-ADDRESS-FAMILY with an IPv6 host candidate"
+    );
+    assert_eq!(h.relayed().len(), 1, "{:?}", h.relayed());
     Ok(())
 }
 

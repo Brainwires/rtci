@@ -226,6 +226,9 @@ pub(crate) struct TurnLink {
     server: Option<SocketAddr>,
     link_local: Option<SocketAddr>,
     relay: Option<SocketAddr>,
+    /// The other relayed address of a dual allocation (ADDITIONAL-ADDRESS-FAMILY, RFC 8656
+    /// section 7.1): the IPv6 one beside `relay`, when the server gave both.
+    relay_more: Vec<SocketAddr>,
     /// The ICE generation (local ufrag) the relayed candidate was last announced for.
     announced_ufrag: Option<String>,
     /// The name's query, while its per-family answers may still come.
@@ -280,6 +283,7 @@ impl TurnLink {
             server: None,
             link_local: None,
             relay: None,
+            relay_more: vec![],
             announced_ufrag: None,
             query: None,
             discovery: None,
@@ -292,6 +296,18 @@ impl TurnLink {
             alternate_domain: None,
             retiring: false,
         }
+    }
+
+    /// The relayed addresses of the allocation: `relay`, and the second of a dual one.
+    fn relays(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.relay
+            .into_iter()
+            .chain(self.relay_more.iter().copied())
+    }
+
+    /// Whether `addr` is a relayed address of the allocation.
+    fn is_relay(&self, addr: SocketAddr) -> bool {
+        self.relays().any(|r| r == addr)
     }
 
     fn settled(&self) -> bool {
@@ -658,6 +674,27 @@ impl EngineTurn {
         }
     }
 
+    /// The Allocate of a link of `transport` (UDP relaying; a TCP allocation takes
+    /// `tcp_relay::tcp_allocation`). RFC 6544 section 5: "If the local network or host does
+    /// not support IPv6 addressing, then clients SHOULD make use of other techniques, e.g.,
+    /// TURN-IPv6 [RFC6156] ... for obtaining IPv6 candidates." When the host candidates the
+    /// application gave for the transport are all IPv4, the Allocate also asks for an IPv6
+    /// relayed address (ADDITIONAL-ADDRESS-FAMILY, RFC 8656 section 7.1); a server that has
+    /// none gives the IPv4 one alone. With no host candidate yet nothing is known of the
+    /// host's families, and the Allocate asks for the IPv4 address only.
+    fn allocate_options(&self, transport: TransportId) -> turn::client::AllocateOptions {
+        let mut bases = self
+            .udp_bases
+            .iter()
+            .filter(|(t, _)| *t == transport)
+            .map(|(_, b)| b);
+        let ipv4_only = bases.clone().next().is_some() && !bases.any(SocketAddr::is_ipv6);
+        turn::client::AllocateOptions {
+            additional_ipv6: ipv4_only,
+            ..Default::default()
+        }
+    }
+
     /// The first UDP base of `transport` of the family of `server` that is `usable`.
     fn udp_base(
         &self,
@@ -710,12 +747,12 @@ impl EngineTurn {
     pub(crate) fn link_of_relay(&self, addr: SocketAddr) -> Option<usize> {
         self.links
             .iter()
-            .position(|l| !l.relay_tcp && l.relay == Some(addr))
+            .position(|l| !l.relay_tcp && l.is_relay(addr))
     }
 
     /// The links and their relayed addresses, for diagnostics.
     pub(crate) fn relays(&self) -> Vec<SocketAddr> {
-        self.links.iter().filter_map(|l| l.relay).collect()
+        self.links.iter().flat_map(TurnLink::relays).collect()
     }
 
     pub(crate) fn tls_config(&self) -> &TurnTlsConfig {
@@ -831,7 +868,7 @@ impl RTCPeerConnection {
             .links
             .iter()
             .filter(|l| l.retiring)
-            .filter_map(|l| l.relay.map(|r| (l.transport, r, l.relay_tcp)))
+            .flat_map(|l| l.relays().map(|r| (l.transport, r, l.relay_tcp)))
             .collect();
         for (transport, relay, tcp) in retiring {
             self.withdraw_relay_candidate(transport, relay, tcp);
@@ -859,7 +896,7 @@ impl RTCPeerConnection {
                 // local candidates would carry it into the new session, which would pair (and
                 // nominate) it, and the allocation of the credentials just replaced would never
                 // be let go (`Agent::withdraw_local_candidate`).
-                if let Some(relay) = link.relay {
+                for relay in link.relays().collect::<Vec<_>>() {
                     self.withdraw_relay_candidate(link.transport, relay, link.relay_tcp);
                 }
                 link.retiring = true;
@@ -1317,6 +1354,10 @@ impl RTCPeerConnection {
             self.streams.turn.links[index].state = LinkState::Failed;
             return;
         };
+        let options = self
+            .streams
+            .turn
+            .allocate_options(self.streams.turn.links[index].transport);
         let link = &mut self.streams.turn.links[index];
         if let Some(race) = link.race.as_mut() {
             race.succeeded();
@@ -1353,7 +1394,7 @@ impl RTCPeerConnection {
                 // RFC 6062 section 4.1: REQUESTED-TRANSPORT TCP.
                 client.allocate_with(now, tcp_relay::tcp_allocation())?;
             } else {
-                client.allocate(now)?;
+                client.allocate_with(now, options)?;
             }
             Ok(client)
         }) {
@@ -1432,6 +1473,7 @@ impl RTCPeerConnection {
         let link = &mut self.streams.turn.links[index];
         link.client = None;
         link.relay = None;
+        link.relay_more.clear();
         link.dtls = None;
         link.udp_attempts.clear();
         link.permitted.clear();
@@ -1691,7 +1733,8 @@ impl RTCPeerConnection {
             .get_selected_candidate_pair()
             .is_some_and(|(local, _)| {
                 let addr = local.addr();
-                addr == relay || (link.relay_tcp && addr.ip() == relay.ip() && addr.port() == 9)
+                link.is_relay(addr)
+                    || (link.relay_tcp && addr.ip() == relay.ip() && addr.port() == 9)
             })
     }
 
@@ -1729,6 +1772,7 @@ impl RTCPeerConnection {
             link.state = LinkState::Released;
             link.client = None;
             link.relay = None;
+            link.relay_more.clear();
             link.attempts.clear();
             link.permitted.clear();
             self.streams.table.close(id);
@@ -1840,7 +1884,14 @@ impl RTCPeerConnection {
                         ));
                     }
                     turn::client::Event::DataIndicationOrChannelData(_, peer, data) => {
-                        if let Some(relay) = link.relay {
+                        // On the relayed address of the peer's family.
+                        let relay = link
+                            .relay_more
+                            .iter()
+                            .copied()
+                            .find(|r| r.is_ipv6() == peer.is_ipv6())
+                            .or(link.relay);
+                        if let Some(relay) = relay {
                             inbound.push((link.transport, relay, peer, data));
                         }
                     }
@@ -1856,6 +1907,17 @@ impl RTCPeerConnection {
                     }
                     _ => {}
                 }
+            }
+            // A dual allocation (`EngineTurn::allocate_options`): its second relayed address.
+            if announce.last() == Some(&index)
+                && let (Some(relay), Some(client)) = (link.relay, link.client.as_mut())
+                && let Ok(r) = client.relay(relay)
+            {
+                link.relay_more = r
+                    .relayed_addrs()
+                    .into_iter()
+                    .filter(|a| *a != relay)
+                    .collect();
             }
             // Data held for its channel: as ChannelData once the channel is bound; as Send
             // indications when the server refused the channel (RFC 8656 section 12: a channel
@@ -1982,20 +2044,28 @@ impl RTCPeerConnection {
         };
         let (url, protocol, transport) = (link.url_string(), link.protocol(), link.transport);
         // A TCP allocation: a passive relayed candidate, and on port 9 an active one (RFC
-        // 6544 sections 4.5 and 5.5).
-        let kinds: Vec<(&str, u16, Option<ice::tcp_type::TcpType>)> = if link.relay_tcp {
+        // 6544 sections 4.5 and 5.5). A UDP allocation: one per relayed address (two of a dual
+        // allocation, `EngineTurn::allocate_options`).
+        let kinds: Vec<(IpAddr, &str, u16, Option<ice::tcp_type::TcpType>)> = if link.relay_tcp {
             vec![
-                ("tcp", relay.port(), Some(ice::tcp_type::TcpType::Passive)),
-                ("tcp", 9, Some(ice::tcp_type::TcpType::Active)),
+                (
+                    relay.ip(),
+                    "tcp",
+                    relay.port(),
+                    Some(ice::tcp_type::TcpType::Passive),
+                ),
+                (relay.ip(), "tcp", 9, Some(ice::tcp_type::TcpType::Active)),
             ]
         } else {
-            vec![("udp", relay.port(), None)]
+            link.relays()
+                .map(|r| (r.ip(), "udp", r.port(), None))
+                .collect()
         };
-        for (network, port, tcp_type) in kinds {
+        for (ip, network, port, tcp_type) in kinds {
             let candidate = ice::candidate::candidate_relay::CandidateRelayConfig {
                 base_config: ice::candidate::CandidateConfig {
                     network: network.to_owned(),
-                    address: relay.ip().to_string(),
+                    address: ip.to_string(),
                     port,
                     component: 1,
                     ..Default::default()
@@ -2090,13 +2160,13 @@ impl RTCPeerConnection {
     /// as Send indications, which need a permission only.
     fn turn_channel_wanted(&self, index: usize, peer: SocketAddr) -> bool {
         let link = &self.streams.turn.links[index];
-        let Some(relay) = link.relay else {
+        if link.relay.is_none() {
             return false;
-        };
+        }
         self.ice_transport_of(link.transport)
             .agent
             .get_selected_candidate_pair()
-            .is_some_and(|(local, remote)| local.addr() == relay && remote.addr() == peer)
+            .is_some_and(|(local, remote)| link.is_relay(local.addr()) && remote.addr() == peer)
     }
 
     /// A new DTLS association needs a new 3-tuple (RFC 8842 section 5.1), the relayed one
@@ -2132,6 +2202,7 @@ impl RTCPeerConnection {
             debug!("{}: a new DTLS association: allocating again", l.url);
             l.client = None;
             l.relay = None;
+            l.relay_more.clear();
             l.dtls = None;
             l.udp_attempts.clear();
             l.permitted.clear();
@@ -2369,7 +2440,7 @@ impl RTCPeerConnection {
             .into_iter()
             .flatten()
             .any(|p| {
-                p.local_addr == relay
+                link.is_relay(p.local_addr)
                     || (link.relay_tcp
                         && p.local_addr.ip() == relay.ip()
                         && p.local_addr.port() == 9)
@@ -2445,6 +2516,7 @@ impl RTCPeerConnection {
         release_udp_allocation(link, now, out, &mut self.streams.turn.releases);
         link.client = None;
         link.relay = None;
+        link.relay_more.clear();
         link.dtls = None;
         link.dtls_attempts.clear();
         link.udp_attempts.clear();
@@ -2741,6 +2813,10 @@ impl RTCPeerConnection {
     /// over the association, with UDP's retransmissions (RFC 7350 section 4).
     fn turn_dtls_won(&mut self, now: Instant, index: usize, base: SocketAddr, remote: SocketAddr) {
         let gathering_rto = self.gathering_rto();
+        let options = self
+            .streams
+            .turn
+            .allocate_options(self.streams.turn.links[index].transport);
         let link = &mut self.streams.turn.links[index];
         if link.state != LinkState::Connecting {
             return;
@@ -2791,7 +2867,7 @@ impl RTCPeerConnection {
         match turn::client::Client::new(config, provider).and_then(|mut client| {
             client.set_server_error_resends(resends);
             client.set_unauthenticated_allocations(unauthenticated);
-            client.allocate(now)?;
+            client.allocate_with(now, options)?;
             Ok(client)
         }) {
             Ok(client) => link.client = Some(client),
@@ -3070,13 +3146,14 @@ impl RTCPeerConnection {
         // The 5-tuple's previous allocation is still being deleted: the Allocate waits for
         // the release to end (`start_waiting_udp_attempts`).
         let sent = !self.streams.turn.five_tuple_in_release(base, addr, now);
+        let options = self.streams.turn.allocate_options(transport);
         let resends = self.setting_engine.stun_server_error_resends;
         let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
         let mut client = match turn::client::Client::new(config, provider).and_then(|mut c| {
             c.set_server_error_resends(resends);
             c.set_unauthenticated_allocations(unauthenticated);
             if sent {
-                c.allocate(now)?;
+                c.allocate_with(now, options)?;
             }
             Ok(c)
         }) {
@@ -3130,8 +3207,12 @@ impl RTCPeerConnection {
                     i += 1;
                     continue;
                 }
+                let options = self
+                    .streams
+                    .turn
+                    .allocate_options(self.streams.turn.links[index].transport);
                 let a = &mut self.streams.turn.links[index].udp_attempts[i];
-                if let Err(err) = a.client.allocate(now) {
+                if let Err(err) = a.client.allocate_with(now, options) {
                     debug!("TURN client for {}: {err}", a.remote);
                     self.streams.turn.links[index].udp_attempts.remove(i);
                     if let Some(race) = self.streams.turn.links[index].race.as_mut() {
@@ -3389,6 +3470,7 @@ impl RTCPeerConnection {
             );
             link.client = None;
             link.relay = None;
+            link.relay_more.clear();
             link.race = None;
             link.state = LinkState::Failed;
         }

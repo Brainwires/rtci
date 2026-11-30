@@ -93,6 +93,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a 1304-byte IP packet. A refused channel sends it as Send indications. New:
   `rtci_turn::client::Relay::channel_ready`, `Relay::bind_channel`.
 
+- **A host without IPv6 also asks its TURN server for an IPv6 relayed address**
+  (`conf/truth-1-ice-turn`, RFC 6544 section 5: "If the local network or host does not support
+  IPv6 addressing, then clients SHOULD make use of other techniques, e.g., TURN-IPv6 ... for
+  obtaining IPv6 candidates"). When every host candidate the application gave for a transport
+  is IPv4, the engine's Allocates over UDP, DTLS, TCP and TLS (UDP relaying) carry
+  ADDITIONAL-ADDRESS-FAMILY (RFC 8656 section 7.1); a server that gives both addresses yields
+  two relayed candidates, and the engine routes the IPv6 one's checks and data through the same
+  allocation and its replies back onto it. A server without IPv6 relaying gives the IPv4 address
+  alone (ADDRESS-ERROR-CODE), as before. Allocations for relayed TCP candidates (RFC 6062) are
+  unchanged.
+
 - **A lost TURN allocation that carries the session is replaced** (`conf/truth-1-ice-turn`, RFC
   8656 section 12.3). An allocation the server deleted (a 400 to a ChannelBind, a failed
   Refresh) left its link failed; now, when its relayed candidate is the selected pair's, the
