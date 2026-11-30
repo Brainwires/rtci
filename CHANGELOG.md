@@ -759,6 +759,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `benches/renamed-benchmarks.toml`, so the renamed benchmarks are compared, not reported as
   new and gone.
   Performance: bench-4-unique-names
+- **The bench gate compares the AWS-LC provider too** (`conf/perf-1-gate-and-hot-paths`; CI
+  only). `bench.yml` set no `BENCH_FEATURES`, so the SRTP and DTLS benchmarks of the
+  `crypto-aws-lc-rs` provider were never built by the pull-request job: its record overwrites
+  (must-3) were accepted from hand runs, and their allowlist entries were reported stale on every
+  run. A shard of its own, `srtp-dtls-aws-lc`, builds both trees with the feature and runs the
+  benchmarks named `.../aws-lc-rs` (`BENCH_FILTER` of `scripts/bench-compare.sh`, new); the
+  confirmation rounds' relinked builds now use the shard's features too (they built without
+  them). The allowlist's stale entries (zeroize-3, must-3) are removed.
+  Performance: bench-5-aws-lc-shard
 - **Feedback edge tests and wraparound soaks** (`conf/wrap-1-feedback-edges-and-wrap-soaks`,
   test audit packages 9 and 12). TWCC builder and codec: the longest and shortest runs, one- to
   two-bit vector splits, 250 us aliasing, the delta limits, messages across the sequence wrap,

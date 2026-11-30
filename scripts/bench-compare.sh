@@ -31,7 +31,12 @@
 # [target/bench-compare-out], and any bench-compare.py option in BENCH_COMPARE_ARGS (for example
 # --threshold 0.3).
 # BENCH_FEATURES [none]: cargo features for both trees' benches (e.g. crypto-aws-lc-rs, so the
-# AWS-LC provider's benchmarks are built and compared too).
+# AWS-LC provider's benchmarks are built and compared too), in every build, the relinked
+# confirmation builds included.
+# BENCH_FILTER [none]: a criterion filter (a regular expression over benchmark names) for every
+# round, so a shard can run part of a target: the AWS-LC shard runs only the benchmarks named
+# `.../aws-lc-rs` (the target's ring benchmarks run in another shard, and the provider-less
+# `SRTP/Encrypt/RTP` would measure whichever provider the build makes the default).
 # A benchmark target the base does not have (or cannot build) is reported as new, not compared.
 set -euo pipefail
 
@@ -103,9 +108,10 @@ mark() { # output crate bench
 }
 
 run() { # tree crate bench output [criterion filter]
+  local filter=${5:-${BENCH_FILTER:-}}
   mark "$4" "$2" "$3"
   (cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo bench --quiet -p "$2" --bench "$3" ${BENCH_FEATURES:+--features "$BENCH_FEATURES"} -- --output-format bencher \
-     --warm-up-time "$warmup" --measurement-time "$measure" --noplot ${5:+"$5"}) >> "$4"
+     --warm-up-time "$warmup" --measurement-time "$measure" --noplot ${filter:+"$filter"}) >> "$4"
 }
 
 in_base() {
@@ -135,7 +141,8 @@ round() { # r [criterion filter]
 relink() { # tree crate bench seed copy-to: the bench executable linked with its functions shuffled
   local exe
   exe=$(cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo rustc --quiet --profile bench -p "$2" \
-          --bench "$3" --message-format=json -- -C "link-arg=-Wl,--shuffle-sections=.text*=$4" |
+          --bench "$3" ${BENCH_FEATURES:+--features "$BENCH_FEATURES"} --message-format=json \
+          -- -C "link-arg=-Wl,--shuffle-sections=.text*=$4" |
         python3 -c 'import json, sys
 for line in sys.stdin:
     m = json.loads(line)

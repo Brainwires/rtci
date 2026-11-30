@@ -106,7 +106,8 @@ jobs:
   # A pull request against its base on one runner. Three shards of about the same bench time
   # (the stun suite alone is a third), each building both trees and running two rounds of base
   # and head with a 1 s warm-up and 2 s of measurement per bench, and shards of their own for
-  # targets that need features: the SCTP benches (`bench`, which exposes their entry points).
+  # targets that need features: the SCTP benches (`bench`, which exposes their entry points) and
+  # the AWS-LC provider's SRTP and DTLS benches (`crypto-aws-lc-rs`, only those named for it).
   compare:
     timeout-minutes: 45
     name: Benchmarks compared with the base (${{ matrix.shard }})
@@ -125,6 +126,12 @@ jobs:
           - shard: sctp
             targets: rtci-sctp:bench
             features: bench
+          # The AWS-LC provider's SRTP and DTLS record benchmarks (`.../aws-lc-rs`); the ring
+          # ones run in srtp-dtls-interceptor.
+          - shard: srtp-dtls-aws-lc
+            targets: rtci-srtp:bench rtci-dtls:record_protection
+            features: crypto-aws-lc-rs
+            filter: aws-lc-rs
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -145,6 +152,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           TARGETS: ${{ matrix.targets }}
           BENCH_FEATURES: ${{ matrix.features }}
+          BENCH_FILTER: ${{ matrix.filter }}
         # TARGETS is a space-separated list on purpose.
         run: |
           # shellcheck disable=SC2086
