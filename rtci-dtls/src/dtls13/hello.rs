@@ -462,7 +462,6 @@ pub(crate) fn negotiate(
     };
     let (certificate, signature_scheme) = candidates()
         .filter(within)
-        .filter(no_sha1)
         .chain(candidates().filter(within))
         .chain(candidates().filter(no_sha1))
         .chain(candidates().filter(fallback_allowed))
