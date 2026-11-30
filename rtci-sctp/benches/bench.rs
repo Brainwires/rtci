@@ -17,11 +17,15 @@
 //! * `SCTP/orphan-looks/N`: N fragments held, N looks for orphans (cumulative TSN jumps).
 //! * `SCTP/renege-largest/N`: the largest TSN held for reordering found and dropped N times.
 //! * `SCTP/sack-duplicate-tsns/N-x300`: a SACK listing 300 Duplicate TSNs.
+//! * `SCTP/recv-gap-blocks/{middle,alternate}-N`: N received TSNs above a gap, each followed by
+//!   the Gap Ack Blocks of its SACK (at most 343, as in a 1400-byte packet): each TSN in the
+//!   middle of those held (two runs), or every other TSN (N runs). Linear in N: a sorted list
+//!   shifted half the TSNs held for each one in the middle, and each SACK walked every TSN held.
 
 use criterion::{Criterion, criterion_main};
 use rtci_sctp::fuzzing::{
-    SackGapBlocks, reassembly_orphan_looks, reassembly_part_candidate, reassembly_renege_largest,
-    reassembly_reverse_fragments,
+    SackGapBlocks, payload_queue_gap_blocks, reassembly_orphan_looks, reassembly_part_candidate,
+    reassembly_renege_largest, reassembly_reverse_fragments,
 };
 
 fn benches() {
@@ -55,6 +59,19 @@ fn benches() {
         g.bench_function(format!("renege-largest/{n}"), |b| {
             b.iter(|| assert_eq!(n as usize, reassembly_renege_largest(n)));
         });
+    }
+    for (kind, alternate) in [("middle", false), ("alternate", true)] {
+        for n in [4096u32, 16384] {
+            // Two blocks per SACK, or as many as fit (343) once that many runs are held.
+            let blocks = if alternate {
+                (1..=n as usize).map(|held| held.min(343)).sum::<usize>()
+            } else {
+                (1..=n as usize).map(|held| held.min(2)).sum::<usize>() - 1
+            };
+            g.bench_function(format!("recv-gap-blocks/{kind}-{n}"), |b| {
+                b.iter(|| assert_eq!(blocks, payload_queue_gap_blocks(n, alternate, 343)));
+            });
+        }
     }
     for in_flight in [1000u32, 4000] {
         let mut sack = SackGapBlocks::with_duplicates(in_flight, 0, 300, std::time::Instant::now())

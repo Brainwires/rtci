@@ -1,5 +1,6 @@
 use crate::chunk::chunk_payload_data::{ChunkPayloadData, MessageId};
 use crate::chunk::chunk_selective_ack::GapAckBlock;
+use crate::queue::tsn_ranges::TsnRanges;
 use crate::util::*;
 
 use rustc_hash::FxHashMap;
@@ -85,11 +86,11 @@ pub(crate) struct PayloadQueue {
     /// receive paths. TSNs are window-bounded, so the faster non-SipHash
     /// hasher is safe.
     chunk_map: FxHashMap<u32, ChunkPayloadData>,
-    /// TSNs in serial-number order. A `VecDeque` so that `pop` — which almost
-    /// always removes the front, once per acked/received chunk — is O(1)
-    /// instead of shifting the whole in-flight window left (`Vec::remove(0)`
-    /// showed up as ~9% of the end-to-end transfer profile as memmove).
-    pub(crate) sorted: VecDeque<u32>,
+    /// The TSNs held, in serial-number order, as runs of consecutive TSNs: one put in or
+    /// taken out anywhere in O(log n), and a SACK's Gap Ack Blocks read from the first runs
+    /// (perf-1; a sorted `VecDeque` shifted the TSNs after each one put in, and each SACK
+    /// walked every TSN held).
+    tsns: TsnRanges,
     dup_tsn: Vec<u32>,
     n_bytes: usize,
     /// The outstanding chunks' size on the wire (header and padding included), which the
@@ -108,16 +109,6 @@ pub(crate) struct PayloadQueue {
 impl PayloadQueue {
     pub(crate) fn new() -> Self {
         PayloadQueue::default()
-    }
-
-    /// Insert `tsn` into `sorted`, keeping SCTP serial-number order. Binary-search
-    /// the insertion point instead of re-sorting the whole vector on every push:
-    /// re-sorting made a burst of N chunks O(N^2 log N). In-order arrivals — the
-    /// common case, since TSNs are assigned/received sequentially — land at the
-    /// end in O(1) amortized.
-    fn insert_sorted(&mut self, tsn: u32) {
-        let idx = self.sorted.partition_point(|&x| sna32lt(x, tsn));
-        self.sorted.insert(idx, tsn);
     }
 
     pub(crate) fn can_push(&self, p: &ChunkPayloadData, cumulative_tsn: u32) -> bool {
@@ -147,7 +138,7 @@ impl PayloadQueue {
         }
         self.n_bytes += p.user_data.len();
         self.n_wire_bytes += counted_wire_size(&p);
-        self.insert_sorted(p.tsn);
+        self.tsns.insert(p.tsn);
         self.chunk_map.insert(p.tsn, p);
         //self.length += 1;
     }
@@ -169,7 +160,7 @@ impl PayloadQueue {
 
     /// pop pops only if the oldest chunk's TSN matches the given TSN.
     pub(crate) fn pop(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
-        if self.sorted.front() != Some(&tsn) {
+        if self.tsns.first() != Some(tsn) {
             return None;
         }
         let Entry::Occupied(entry) = self.chunk_map.entry(tsn) else {
@@ -183,7 +174,7 @@ impl PayloadQueue {
             }
         }
         let c = entry.remove();
-        self.sorted.pop_front();
+        self.tsns.remove(tsn);
         if !c.payload_held {
             self.n_bytes -= c.user_data.len();
             self.n_wire_bytes -= counted_wire_size(&c);
@@ -195,12 +186,10 @@ impl PayloadQueue {
     /// it holds above its cumulative TSN (RFC 9260 6.2, the zero window renege). Its TSN is
     /// then neither held nor reported.
     pub(crate) fn remove(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
-        let idx = self.sorted.partition_point(|&x| sna32lt(x, tsn));
-        if self.sorted.get(idx) != Some(&tsn) {
+        if !self.chunk_map.contains_key(&tsn) || !self.tsns.remove(tsn) {
             return None;
         }
         let c = self.chunk_map.remove(&tsn)?;
-        self.sorted.remove(idx);
         if let Some(id) = Self::abandonment_id(&c)
             && let Some(tsns) = self.message_tsns.get_mut(&id)
             && tsns.remove(tsn)
@@ -248,44 +237,45 @@ impl PayloadQueue {
         std::mem::take(&mut self.dup_tsn)
     }
 
-    pub(crate) fn get_gap_ack_blocks(&self, cumulative_tsn: u32) -> Vec<GapAckBlock> {
-        if self.chunk_map.is_empty() {
-            return vec![];
-        }
-
-        let mut b = GapAckBlock::default();
-        let mut gap_ack_blocks = vec![];
-        for (i, tsn) in self.sorted.iter().enumerate() {
-            // RFC 9260 3.3.4: an offset from the Cumulative TSN Ack, in serial number arithmetic
-            // (the queued TSNs may have wrapped past zero while the cumulative TSN has not). A
-            // queued TSN is within `MAX_RECEIVE_TSN_WINDOW` of the cumulative TSN, so the offset
-            // fits its 16 bits.
-            let diff = tsn.wrapping_sub(cumulative_tsn) as u16;
-
-            if i == 0 {
-                b.start = diff;
-                b.end = b.start;
-            } else if b.end.checked_add(1) == Some(diff) {
-                b.end += 1;
-            } else {
-                gap_ack_blocks.push(b);
-
-                b.start = diff;
-                b.end = diff;
-            }
-        }
-
-        gap_ack_blocks.push(b);
-
-        gap_ack_blocks
+    /// The first `max` Gap Ack Blocks (RFC 9260 3.3.4) of the TSNs held, lowest first: one per
+    /// run of consecutive TSNs, read without walking the TSNs in it. Their offsets are from the
+    /// Cumulative TSN Ack, in serial number arithmetic (the TSNs held may have wrapped past
+    /// zero while the cumulative TSN has not). A received TSN is held only within
+    /// `MAX_RECEIVE_TSN_WINDOW` above the cumulative TSN, so each offset fits its 16 bits and
+    /// two runs are never adjacent in them: the blocks are those a walk of every TSN held made.
+    pub(crate) fn get_gap_ack_blocks(&self, cumulative_tsn: u32, max: usize) -> Vec<GapAckBlock> {
+        self.tsns
+            .runs()
+            .take(max)
+            .map(|(first, last)| GapAckBlock {
+                start: first.wrapping_sub(cumulative_tsn) as u16,
+                end: last.wrapping_sub(cumulative_tsn) as u16,
+            })
+            .collect()
     }
 
-    pub(crate) fn get_gap_ack_blocks_string(&self, cumulative_tsn: u32) -> String {
+    /// Whether any TSN is held, so that a SACK would carry a Gap Ack Block.
+    pub(crate) fn has_gap_ack_blocks(&self) -> bool {
+        !self.tsns.is_empty()
+    }
+
+    /// The first `max` Gap Ack Blocks as text, for the log.
+    pub(crate) fn get_gap_ack_blocks_string(&self, cumulative_tsn: u32, max: usize) -> String {
         let mut s = format!("cumTSN={}", cumulative_tsn);
-        for b in self.get_gap_ack_blocks(cumulative_tsn) {
+        for b in self.get_gap_ack_blocks(cumulative_tsn, max) {
             s += format!(",{}-{}", b.start, b.end).as_str();
         }
         s
+    }
+
+    /// The TSNs held, in serial-number order.
+    pub(crate) fn tsns(&self) -> impl Iterator<Item = u32> + '_ {
+        self.tsns.iter()
+    }
+
+    /// The lowest TSN held.
+    pub(crate) fn front(&self) -> Option<u32> {
+        self.tsns.first()
     }
 
     pub(crate) fn acknowledge(&mut self, tsn: u32) -> bool {
@@ -348,9 +338,8 @@ impl PayloadQueue {
     /// The TSNs a Gap Ack Block acknowledged and that are still here (above the Cumulative
     /// TSN Ack).
     pub(crate) fn gap_acknowledged(&self) -> Vec<u32> {
-        self.sorted
+        self.tsns
             .iter()
-            .copied()
             .filter(|tsn| {
                 self.chunk_map
                     .get(tsn)
@@ -362,7 +351,8 @@ impl PayloadQueue {
     /// Takes every chunk, in TSN order, leaving the queue empty: the sent chunks of an
     /// association that ended, which were not cumulatively acknowledged.
     pub(crate) fn take_all(&mut self) -> Vec<ChunkPayloadData> {
-        let sorted = std::mem::take(&mut self.sorted);
+        let sorted: Vec<u32> = self.tsns.iter().collect();
+        self.tsns.clear();
         let mut chunks = std::mem::take(&mut self.chunk_map);
         self.message_tsns.clear();
         self.n_bytes = 0;
@@ -372,8 +362,8 @@ impl PayloadQueue {
             .collect()
     }
 
-    pub(crate) fn get_last_tsn_received(&self) -> Option<&u32> {
-        self.sorted.back()
+    pub(crate) fn get_last_tsn_received(&self) -> Option<u32> {
+        self.tsns.last()
     }
 
     pub(crate) fn mark_all_to_retrasmit(&mut self) {
@@ -462,7 +452,7 @@ mod tests {
             }
             let before = queue.message_tsns(id);
             assert!(queue.pop(100).is_none());
-            assert_eq!(VecDeque::from([100, 101]), queue.sorted);
+            assert_eq!(vec![100, 101], queue.tsns().collect::<Vec<_>>());
             assert_eq!(2, queue.len());
             assert_eq!(8, queue.get_num_bytes());
             for tsn in [100, 101] {

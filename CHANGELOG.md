@@ -96,6 +96,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ordered case of `many_messages_are_not_walked_per_chunk_at_any_threshold`; benches
   `SCTP/orphan-looks/*`, `SCTP/renege-largest/*`, `SCTP/part-candidate-messages/ordered-*`.
   Performance: sctp-peer-cost
+- **The TSNs an SCTP peer sends above a gap no longer cost the receiver a shift per DATA chunk
+  and a walk per SACK** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.7).
+  rtci 0.4.1 and earlier are affected. The receiver records every TSN it holds above the
+  cumulative TSN, to report it in the Gap Ack Blocks of its SACKs, and answers each DATA chunk
+  that leaves a gap with a SACK at once. The TSNs were a sorted list: a connected peer sending
+  up to 65,535 one-byte chunks past the cumulative TSN, each landing in the middle of those
+  held, made each one shift half of them into place (about N^2 / 4 for N chunks), and every SACK
+  walked every TSN held to build its blocks, even with one block to report (about N^2 / 2 for N
+  chunks, whatever their order). Now the TSNs are kept as their runs of consecutive TSNs in an
+  ordered map (`rtci-sctp/src/queue/tsn_ranges.rs`): a TSN is put in or taken out in O(log n),
+  and a SACK reads only the blocks it has room for in the MTU, one per run. The SACKs sent are
+  unchanged (the blocks are those the walk made, truncated as before to the room in the packet).
+  The data sender's queue of TSNs in flight uses the same structure. Tests:
+  `rtci-sctp/src/association/gap_report_cost_test.rs` (4,096 chunks each followed by its SACK,
+  every SACK's blocks checked against the walk; on the old code about 12.6 million units against
+  a bound of 16,384, and with every other TSN held 8.4 million against about 1.4 million),
+  `rtci-sctp/src/queue/tsn_ranges.rs` (the runs against the sorted list, across the wrap of the
+  TSN space); bench `SCTP/recv-gap-blocks/*`.
+  Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
   RFC9260-3.3.4-3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that

@@ -625,6 +625,43 @@ pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usiz
     queue.get_num_bytes()
 }
 
+/// Benchmarks (perf-1, Batch A): `n` received TSNs put in a fresh payload queue above a gap at
+/// the cumulative TSN plus one, each followed by the Gap Ack Blocks of the SACK that answers it
+/// (at most `room`). `alternate`: every other TSN, ascending (as many runs as TSNs); otherwise
+/// each TSN in the middle of those held (two runs). Returns the blocks reported in all.
+pub fn payload_queue_gap_blocks(n: u32, alternate: bool, room: usize) -> usize {
+    let mut queue = crate::queue::payload_queue::PayloadQueue::new();
+    let cumulative = 1000u32;
+    let offsets: Vec<u32> = if alternate {
+        (1..=n).map(|i| 2 * i).collect()
+    } else {
+        let (mut lo, mut hi) = (2, n + 1);
+        let mut out = Vec::with_capacity(n as usize);
+        while lo <= hi {
+            out.push(lo);
+            if lo != hi {
+                out.push(hi);
+            }
+            lo += 1;
+            hi -= 1;
+        }
+        out
+    };
+    let mut blocks = 0;
+    for offset in offsets {
+        queue.push(
+            ChunkPayloadData {
+                tsn: cumulative.wrapping_add(offset),
+                user_data: Bytes::from_static(b"x"),
+                ..Default::default()
+            },
+            cumulative,
+        );
+        blocks += queue.get_gap_ack_blocks(cumulative, room).len();
+    }
+    blocks
+}
+
 /// Benchmarks (perf-1): `n` middle fragments of `n` ordered messages held far above the
 /// cumulative TSN, then `n` looks for orphans as a cumulative TSN jump makes (none found).
 /// Returns the fragments dropped (0).

@@ -199,7 +199,7 @@ fn gap_ack_blocks_are_offsets_across_the_tsn_wrap() {
             ..Default::default()
         });
     }
-    let blocks = q.get_gap_ack_blocks(u32::MAX - 2);
+    let blocks = q.get_gap_ack_blocks(u32::MAX - 2, usize::MAX);
     let offsets: Vec<(u16, u16)> = blocks.iter().map(|b| (b.start, b.end)).collect();
     assert_eq!(vec![(2, 2), (4, 4)], offsets);
 }

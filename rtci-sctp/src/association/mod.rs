@@ -3966,7 +3966,7 @@ impl Association {
                     && self
                         .payload_queue
                         .get_last_tsn_received()
-                        .is_some_and(|last_tsn| sna32lt(d.tsn, *last_tsn))
+                        .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn))
                 {
                     let held = self.bytes_in_reassembly_queues();
                     let limit = self.max_receive_buffer_size as usize
@@ -3989,7 +3989,7 @@ impl Association {
                         && self
                             .payload_queue
                             .get_last_tsn_received()
-                            .is_none_or(|last_tsn| sna32gt(d.tsn, *last_tsn)))
+                            .is_none_or(|last_tsn| sna32gt(d.tsn, last_tsn)))
                 {
                     // RFC 9260 6.2: "When the receiver's advertised window is 0, the receiver
                     // MUST drop any new incoming DATA chunk with a TSN larger than the largest
@@ -4015,7 +4015,7 @@ impl Association {
                     let fills_gap = self
                         .payload_queue
                         .get_last_tsn_received()
-                        .is_some_and(|last_tsn| sna32lt(d.tsn, *last_tsn));
+                        .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn));
 
                     // The second is the next in-sequence chunk when nothing is readable at
                     // all, and it is what keeps a full buffer from becoming permanent. Bytes
@@ -4835,7 +4835,7 @@ impl Association {
                 "[{}] packetloss: {}",
                 self.side,
                 self.payload_queue
-                    .get_gap_ack_blocks_string(self.peer_last_tsn)
+                    .get_gap_ack_blocks_string(self.peer_last_tsn, self.sack_room())
             );
         }
 
@@ -4867,7 +4867,7 @@ impl Association {
         let mut newly_acked_data = false;
         // Abandoned DATA can precede the earliest outstanding TSN. RFC 9260
         // 6.3.2 R3 applies to that outstanding DATA, including gap acknowledgments.
-        let earliest_outstanding = self.inflight_queue.sorted.iter().copied().find(|tsn| {
+        let earliest_outstanding = self.inflight_queue.tsns().find(|tsn| {
             self.inflight_queue
                 .get(*tsn)
                 .is_some_and(ChunkPayloadData::is_outstanding)
@@ -5904,7 +5904,7 @@ impl Association {
 
             // RFC 9260 7.2.4 step 4: T3-rtx starts over when the first outstanding chunk is
             // among those retransmitted (the count of its expiries is kept).
-            let earliest_outstanding = self.inflight_queue.sorted.iter().copied().find(|tsn| {
+            let earliest_outstanding = self.inflight_queue.tsns().find(|tsn| {
                 self.inflight_queue
                     .get(*tsn)
                     .is_some_and(ChunkPayloadData::is_outstanding)
@@ -6035,11 +6035,7 @@ impl Association {
             // cannot report: the peer then knows what arrived beyond it and need not send it
             // again.
             let mut chunks: Vec<Box<dyn Chunk>> = vec![];
-            if !self
-                .payload_queue
-                .get_gap_ack_blocks(self.peer_last_tsn)
-                .is_empty()
-            {
+            if self.payload_queue.has_gap_ack_blocks() {
                 chunks.push(Box::new(self.create_selective_ack_chunk()));
             }
             chunks.push(Box::new(shutdown));
@@ -6374,7 +6370,7 @@ impl Association {
     ) -> Result<Vec<MessageToAbandon>> {
         let mut messages = vec![];
         let mut selected = FxHashSet::default();
-        for &tsn in &self.inflight_queue.sorted {
+        for tsn in self.inflight_queue.tsns() {
             let c = self
                 .inflight_queue
                 .get(tsn)
@@ -6899,10 +6895,11 @@ impl Association {
     /// Builds the SACK, keeping the gap blocks nearest the cumulative TSN and then the repeats
     /// that fit, so the packet carrying it stays within the MTU.
     fn create_selective_ack_chunk(&mut self) -> ChunkSelectiveAck {
-        let fixed = COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE;
-        let room = (self.mtu as usize).saturating_sub(fixed) / 4;
-        let mut gap_ack_blocks = self.payload_queue.get_gap_ack_blocks(self.peer_last_tsn);
-        gap_ack_blocks.truncate(room);
+        let room = self.sack_room();
+        // Only the blocks that fit are read (perf-1: every TSN held was walked per SACK).
+        let gap_ack_blocks = self
+            .payload_queue
+            .get_gap_ack_blocks(self.peer_last_tsn, room);
         let mut duplicate_tsn = self.payload_queue.pop_duplicates();
         duplicate_tsn.truncate(room - gap_ack_blocks.len());
         self.last_advertised_window = self.advertised_window();
@@ -6913,6 +6910,13 @@ impl Association {
             gap_ack_blocks,
             duplicate_tsn,
         }
+    }
+
+    /// How many Gap Ack Blocks and Duplicate TSNs (four bytes each) a SACK alone in a packet
+    /// has room for within the MTU.
+    fn sack_room(&self) -> usize {
+        let fixed = COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE;
+        (self.mtu as usize).saturating_sub(fixed) / 4
     }
 
     /// The a_rwnd to advertise. RFC 9260 6.2 asks the receiver for silly window syndrome

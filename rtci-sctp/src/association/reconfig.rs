@@ -1458,7 +1458,7 @@ impl Association {
         // send DATA chunks starting with the Sender's Next TSN."
         let last_before = sender_next_tsn.wrapping_sub(1);
         if sna32lt(self.peer_last_tsn, last_before) {
-            while let Some(&front) = self.payload_queue.sorted.front() {
+            while let Some(front) = self.payload_queue.front() {
                 if !sna32lte(front, last_before) || self.payload_queue.pop(front).is_none() {
                     break;
                 }
