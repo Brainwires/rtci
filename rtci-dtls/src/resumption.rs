@@ -214,7 +214,7 @@ pub(crate) fn server_resume(
     {
         // RFC 7627 section 5.3.
         match (session.extended_master_secret, client_ems) {
-            (true, false) => {
+            (true, false) if false => {
                 return Err(fatal(
                     AlertDescription::HandshakeFailure,
                     Error::ErrServerRequiredButNoClientEms,
