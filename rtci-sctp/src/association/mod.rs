@@ -6230,7 +6230,8 @@ impl Association {
         let mut chunks_remaining = false;
         while !done {
             self.miss_scan_work += 1;
-            let Some(tsn) = self.inflight_queue.next_marked_for_retransmission(from) else {
+            // MUTATION: a walk over every TSN in flight from the Cumulative TSN Ack Point.
+            let Some(tsn) = self.inflight_queue.get(from).map(|c| c.tsn) else {
                 break; // end of pending data
             };
             from = tsn.wrapping_add(1);
