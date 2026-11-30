@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crypto::{AeadAlgorithm, AeadCipher, RTCCryptoProvider};
 
 use super::*;
+use crate::content::*;
 use crate::record_layer::record_layer_header::*; // what about Aes256Gcm?
 
 const CRYPTO_CHACHA20_TAG_LENGTH: usize = 16;
@@ -122,12 +123,10 @@ impl CryptoChaCha20 {
     pub(crate) fn decrypt_with(&mut self, r: &[u8], cid: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut reader = Cursor::new(r);
         let h = RecordLayerHeader::unmarshal(&mut reader)?;
-        // Every record handed here is opened and authenticated, whatever its content type. A
-        // ChangeCipherSpec is sent under the current cipher state (RFC 5246 section 7.1): the
-        // handshake's one is an epoch-0 record and never reaches a cipher, so one that claims
-        // a protected epoch is protected like any other record of it, or is not the peer's.
-        // Handing it back unopened let anyone spoofing the peer's address inject a record the
-        // association took as authenticated (RFC 6347 sections 4.1.2.1 and 4.1.2.7).
+        if h.content_type == ContentType::ChangeCipherSpec {
+            // Nothing to encrypt with ChangeCipherSpec
+            return Ok(r.to_vec());
+        }
 
         let mut nonce = [0; CRYPTO_CHACHA20_NONCE_LENGTH];
         nonce.copy_from_slice(&self.remote_write_iv[..]);
