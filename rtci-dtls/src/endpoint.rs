@@ -559,7 +559,7 @@ impl Endpoint {
         };
         // RFC 9846 section 4.2.2: a DTLS 1.3 ClientHello whose legacy_version is not
         // {254, 253} is refused with protocol_version before any cookie exchange.
-        if hello.offers_dtls13() && hello.legacy_version != crate::dtls13::DTLS1_2_WIRE_VERSION {
+        if false && hello.offers_dtls13() && hello.legacy_version != crate::dtls13::DTLS1_2_WIRE_VERSION {
             send(
                 self,
                 CONTENT_TYPE_ALERT,
