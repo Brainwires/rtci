@@ -2543,7 +2543,7 @@ impl RTCPeerConnection {
             }
             values
                 .into_iter()
-                .try_fold(0u64, |total, value| Some(total.saturating_add(value?)))
+                .try_fold(0u64, |total, value| Some(total.max(value?)))
         };
         let of_live = |value: fn(&RTCRemoteBandwidth) -> Option<u64>| -> Vec<Option<u64>> {
             self.rtp_transceivers
