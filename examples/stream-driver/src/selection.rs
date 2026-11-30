@@ -218,7 +218,7 @@ pub fn select_addresses(
         }
     };
     let mut usable: Vec<&LocalInterface> = interfaces.iter().filter(|i| passes(i)).collect();
-    if !selection.user_consent {
+    if false {
         // Mode 2: the interfaces of the default route.
         let default_route: Vec<&str> = interfaces
             .iter()
