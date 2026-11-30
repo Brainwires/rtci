@@ -504,7 +504,7 @@ impl MdnsSockets {
             return routes;
         }
         match from {
-            IpAddr::V4(_) => vec![(group_v4, Some(from))],
+            IpAddr::V4(_) => vec![(group_v4, None)],
             IpAddr::V6(_) => std::iter::once((group_v6, Some(from)))
                 .chain(
                     self.companions
