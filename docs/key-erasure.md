@@ -286,7 +286,19 @@ instructions and AWS-LC is not in FIPS mode (`providers::aws_lc_rs::rustcrypto_h
 the 8 KiB HMAC overwrite runs per packet only on CPUs without SHA instructions (where AWS-LC's
 SSSE3 / AVX2 SHA-1 stays) and in FIPS mode; the SHA-2 HMACs keep it (DTLS key derivation, cookies,
 SFrame's HMAC suites). The mutation `mut/erase-2-aws-lc-hmac-sha1-no-overwrite` (AWS-LC's
-HMAC-SHA1 again, without the overwrite) is caught by the AWS-LC SRTP and DTLS residue tests. The cost is measured by `scripts/bench-compare.sh` on
+HMAC-SHA1 again, without the overwrite) is caught by the AWS-LC SRTP and DTLS residue tests. The
+AWS-LC DTLS 1.3 record-number mask: since erase-2 an AES mask runs under the overwrite only off
+AWS-LC's AES hardware path (`providers::aws_lc_rs::aws_lc_aes_hardware`: on AES-NI / the ARMv8
+AES extension `AES_encrypt` calls `aes_hw_encrypt` with the round keys behind a pointer and no
+C frame holds a copy, `crypto/fipsmodule/aes/aes.c:17`), a ChaCha20 mask always
+(`CRYPTO_chacha_20` copies the key into a stack array, `crypto/chacha/chacha.c:127, 196`). The
+AWS-LC AEAD's overwrite stays: its AES-GCM seal and open copy the whole GHASH key table into a
+`GCM128_CONTEXT` on the stack and return without cleansing it (`crypto/fipsmodule/cipher/e_aes.c:1108-1110,
+1179-1181`), and aws-lc-rs reaches AES-GCM only through that EVP_AEAD; the one AWS-LC entry
+point that keeps that context in a heap object (the EVP_CIPHER `EVP_aes_*_gcm`) is not part of
+aws-lc-rs's API, and calling it through `aws-lc-sys` directly would link a second, non-FIPS
+AWS-LC into a FIPS build. Mutation `mut/erase-2-aws-lc-aes-mask-never-overwritten` (fails on
+the qemu64 portable leg, where AWS-LC's no-hardware AES expands its schedule on the stack). The cost is measured by `scripts/bench-compare.sh` on
 `rtci-srtp:bench` and `rtci-dtls:record_protection` (with `BENCH_FEATURES=crypto-aws-lc-rs` for the
 AWS-LC benchmarks); if a path costs more than the benchmark gate allows, its overwrite becomes
 an opt-in and that is recorded here and in docs/performance.md.

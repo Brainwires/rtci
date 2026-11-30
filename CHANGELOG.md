@@ -68,6 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **The AWS-LC provider's DTLS 1.3 AES record-number mask no longer overwrites 4 KiB of stack
+  per record on AES hardware** (`conf/erase-2-provider-level`; audit row RFC7714-13.1-3 stays
+  `tested`). AWS-LC's `AES_encrypt` takes its hardware path there (`aes_hw_encrypt`, round keys
+  read through a pointer, no copy in a C frame), so the mask runs directly; off that path (no
+  AES-NI / ARMv8 AES, or `OPENSSL_ia32cap` / `OPENSSL_armcap` set) and for ChaCha20 masks
+  (`CRYPTO_chacha_20` copies the key into a stack array) the overwrite stays. The AWS-LC AEAD
+  keeps its overwrite: its AES-GCM copies the GHASH key table into a stack `GCM128_CONTEXT` it
+  never cleanses, the only entry point aws-lc-rs offers (upstream report drafted). Mutation
+  `mut/erase-2-aws-lc-aes-mask-never-overwritten`.
+  Performance: erase-2-aws-lc-header-mask
 - **The AWS-LC provider's HMAC-SHA1 no longer overwrites 8 KiB of stack per packet on CPUs
   with SHA instructions** (`conf/erase-2-provider-level`; RFC 7714 section 13.1, audit row
   RFC7714-13.1-3 stays `tested`). AWS-LC computes each MAC on a copy of its keyed `HMAC_CTX` in
