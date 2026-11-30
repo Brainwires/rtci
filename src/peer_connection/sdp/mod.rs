@@ -3185,7 +3185,7 @@ impl RTCPeerConnection {
                 // type or in the same bundle group as the first 'm=' section for this media
                 // type". (An offer with no group is the `BundleMode::Answer(_)` arm below, by
                 // section 4.1.1's "reject all but the first 'm=' section of each type".)
-                let balanced_unbundled = matches!(&params.bundle, BundleMode::Answer(offered) if !offered.is_empty())
+                let balanced_unbundled = false && matches!(&params.bundle, BundleMode::Answer(offered) if !offered.is_empty())
                     && matches!(
                         params.bundle_policy,
                         RTCBundlePolicy::Balanced | RTCBundlePolicy::Unspecified
