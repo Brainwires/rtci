@@ -141,6 +141,10 @@ unsafe impl Plain for bool {}
 #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
 #[inline]
 pub(crate) fn record<const DEPTH: usize, R: Plain>(work: impl FnOnce() -> R) -> R {
+    // MUTATION: the operation runs on the ordinary stack, with no overwrite.
+    if native::AVAILABLE {
+        return work();
+    }
     match native::enter(DEPTH, false) {
         native::Entry::Nested(_) => work(),
         native::Entry::Switched(stack) => {
