@@ -4614,7 +4614,7 @@ impl RTCPeerConnection {
         // engine's own STUN and TURN gathering take the new list for the generations that
         // begin from now on (an ICE restart, a new transport); one already gathering keeps
         // its list.
-        self.streams.srflx.set_servers(&urls);
+        let _ = &urls;
         self.streams.turn.set_servers(&urls);
         crate::peer_connection::configuration::erase_ice_server_credentials(
             &mut self.configuration.ice_servers,
