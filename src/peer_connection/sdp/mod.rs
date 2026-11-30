@@ -5148,6 +5148,17 @@ pub(crate) fn apply_voice_activity_detection(
             .split(';')
             .any(|p| is_usedtx(p.trim()) && p.split_once('=').is_some_and(|(_, v)| v.trim() == "1"))
     }
+    // RFC 9429 section 5.2.3.2: with "true", "the offer MUST indicate support for silence
+    // suppression in the audio it receives by including comfort noise ("CN") codecs for each
+    // offered audio codec, as specified in [RFC3389], Section 5.1, except for codecs that have
+    // their own internal silence suppression support". RFC 3389 section 5.1 states CN at the
+    // clock rate of the codec it goes with: an offer adds a CN format at each clock rate of
+    // its audio codecs that has none (on a dynamic payload type, RFC 3389 section 4: "Other
+    // clock rates MUST use dynamic payload types"; the one another section of the
+    // description already uses for that rate, else one no section uses).
+    if vad && offer.is_none() {
+        add_comfort_noise_per_clock_rate(d);
+    }
     for media in &mut d.media_descriptions {
         // A bundle-only section of an offer (port zero, RFC 9143 section 7.2) is an audio
         // section like the others; a rejected one is left as it is.
@@ -5201,6 +5212,106 @@ pub(crate) fn apply_voice_activity_detection(
                         Some(value),
                     )),
             }
+        }
+    }
+}
+
+/// The audio formats that are not codecs of their own for RFC 3389 section 5.1 (comfort
+/// noise itself, events, redundancy and repair), and Opus, which has its own silence
+/// suppression (`usedtx`, RFC 7587 section 7; RFC 7874 section 3 makes RFC 3389 CN with Opus
+/// "NOT RECOMMENDED").
+const NO_COMFORT_NOISE_OF_THEIR_OWN: [&str; 7] = [
+    "cn",
+    "telephone-event",
+    "red",
+    "rtx",
+    "ulpfec",
+    "flexfec",
+    "opus",
+];
+
+/// `apply_voice_activity_detection` for an offer with "true": each live audio section gets a
+/// CN format at each clock rate of its codecs that lacks one (RFC 3389 section 5.1).
+fn add_comfort_noise_per_clock_rate(d: &mut SessionDescription) {
+    fn rtpmaps(media: &MediaDescription) -> Vec<(String, String, u32)> {
+        media
+            .attributes
+            .iter()
+            .filter(|a| a.key == "rtpmap")
+            .filter_map(|a| a.value.as_deref())
+            .filter_map(|value| {
+                let (pt, encoding) = value.split_once(' ')?;
+                let mut parts = encoding.split('/');
+                let name = parts.next()?.to_ascii_lowercase();
+                let rate = parts.next()?.trim().parse().ok()?;
+                Some((pt.to_owned(), name, rate))
+            })
+            .collect()
+    }
+    let used: Vec<String> = d
+        .media_descriptions
+        .iter()
+        .flat_map(|m| m.media_name.formats.iter().cloned())
+        .collect();
+    // The CN payload type of each clock rate, as the description has it so far.
+    let mut cn_types: Vec<(u32, String)> = d
+        .media_descriptions
+        .iter()
+        .flat_map(rtpmaps)
+        .filter(|(_, name, _)| name == "cn")
+        .map(|(pt, _, rate)| (rate, pt))
+        .collect();
+    let mut taken = used;
+    for media in &mut d.media_descriptions {
+        if media.media_name.media != "audio" || is_rejected_media(media) {
+            continue;
+        }
+        let maps = rtpmaps(media);
+        let mut rates: Vec<u32> = maps
+            .iter()
+            .filter(|(_, name, _)| {
+                !NO_COMFORT_NOISE_OF_THEIR_OWN
+                    .iter()
+                    .any(|other| name.starts_with(other))
+            })
+            .map(|(_, _, rate)| *rate)
+            .collect();
+        rates.sort_unstable();
+        rates.dedup();
+        for rate in rates {
+            if maps.iter().any(|(_, name, r)| name == "cn" && *r == rate) {
+                continue;
+            }
+            let pt = match cn_types.iter().find(|(r, _)| *r == rate) {
+                Some((_, pt)) => pt.clone(),
+                None => {
+                    // A dynamic payload type no section uses, outside RFC 5761's 64 to 95.
+                    let Some(free) = (96u8..=127)
+                        .chain(35..=63)
+                        .map(|pt| pt.to_string())
+                        .find(|pt| !taken.contains(pt))
+                    else {
+                        continue;
+                    };
+                    taken.push(free.clone());
+                    cn_types.push((rate, free.clone()));
+                    free
+                }
+            };
+            media.media_name.formats.push(pt.clone());
+            // Beside the section's other format lines.
+            let at = media
+                .attributes
+                .iter()
+                .rposition(|a| matches!(a.key.as_str(), "rtpmap" | "fmtp" | "rtcp-fb"))
+                .map_or(media.attributes.len(), |i| i + 1);
+            media.attributes.insert(
+                at,
+                sdp::description::common::Attribute::new(
+                    "rtpmap".to_owned(),
+                    Some(format!("{pt} CN/{rate}")),
+                ),
+            );
         }
     }
 }
