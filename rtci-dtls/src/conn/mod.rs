@@ -662,7 +662,7 @@ impl DTLSConn {
                 let Ok(hello) = messages::ClientHello::parse(body) else {
                     return VersionOutcome::Dtls12;
                 };
-                if cfg.supports_dtls13() && hello.offers_dtls13() {
+                if cfg.supports_dtls13() {
                     let mut reader = hello.random;
                     if let Ok(random) = HandshakeRandom::unmarshal(&mut reader) {
                         self.state.remote_random = random;
