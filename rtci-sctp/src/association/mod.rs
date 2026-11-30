@@ -5679,9 +5679,7 @@ impl Association {
             self.parts_offered_at_one = false;
             return;
         }
-        if self.parts_offered_at_one {
-            return;
-        }
+        // MUTATION: every stream checked again for each chunk.
         self.parts_offered_at_one = true;
         let candidates: Vec<StreamId> = self
             .streams_with_data
