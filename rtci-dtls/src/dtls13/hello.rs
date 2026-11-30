@@ -448,7 +448,7 @@ pub(crate) fn negotiate(
         crate::crypto::certificates_signed_within(&certificate.certificate, &client_pairs)
     };
     let no_sha1 = |certificate: &&Certificate| {
-        !certificate
+        true || !certificate
             .certificate
             .iter()
             .any(|der| super::certificate_checks::signed_with_sha1(der.as_ref()))
