@@ -436,7 +436,17 @@ impl Association {
             .iter()
             .map(|id| {
                 work(1);
-                (*id, generations.get(id).copied().flatten())
+                // MUTATION: the generations searched as a list.
+                let _ = &generations;
+                let generation = waiting
+                    .generations
+                    .iter()
+                    .find(|(held, _)| {
+                        work(1);
+                        held == id
+                    })
+                    .and_then(|(_, g)| *g);
+                (*id, generation)
             })
             .collect();
         self.push_back_own_request(OwnRequest::OutgoingReset {
