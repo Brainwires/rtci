@@ -108,6 +108,7 @@ fn a_hard_icmp_error_for_a_check_fails_its_pair_and_ice_connects_over_another() 
             unanswered.ip(),
             unanswered.port()
         ),
+        sdp_mline_index: Some(0),
         ..Default::default()
     })?;
 

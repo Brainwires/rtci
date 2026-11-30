@@ -684,7 +684,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   helper for a hand-assembled chain that nothing called. The row now cites the default chain's
   breaker and the peer-connection test that shows it ceasing a flow far above the TCP rate,
   and the helper has a test of its own through two peer connections
-  (`the_breaker_configure_circuit_breaker_installs_ceases_a_flow_far_above_the_tcp_rate`).
+  (`the_breaker_configure_circuit_breaker_installs_ceases_a_flow_nothing_reports_on`: the RTCP
+  timeout breaker). Its doc now says what that test run showed: in a chain whose RTCP session
+  is wire-ward of it, the helper's breaker has no round trip time unless one is handed to its
+  handle (`report_round_trip_time`, or a congestion controller given the handle), and without
+  one its congestion breaker cannot trip.
   RFC8445-7.2.5.2.2-1 and RFC6544-7.1-4 cited `RTCPeerConnection::handle_ice_transport_error`,
   which only the agent-level tests reached: `tests/ice_transport_error_reports.rs` reports a
   hard ICMP error for a check in flight between two peer connections (the pair fails, ICE
