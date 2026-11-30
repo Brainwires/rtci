@@ -921,7 +921,13 @@ impl Association {
 
             for id in &p.stream_identifiers {
                 work(1);
-                if draining_set.contains(id) || !seen.insert(*id) {
+                // MUTATION: the streams to drain searched as a list.
+                let _ = &draining_set;
+                let listed = draining.iter().any(|d| {
+                    work(1);
+                    d == id
+                });
+                if listed || !seen.insert(*id) {
                     continue;
                 }
                 if let Some(stream) = self.streams.get(id) {
