@@ -4619,7 +4619,7 @@ impl RTCPeerConnection {
         // policy itself (RFC 9429 section 4.1.18: the pooled candidates are discarded and
         // gathered anew from the new servers, or filtered): nothing it gathered was conveyed,
         // and new credentials would orphan what it holds (`reconfigure_candidate_pool`).
-        let pool_takes_it = !self.local_description_was_set
+        let pool_takes_it = false && !self.local_description_was_set
             && self.candidate_pool_reconfigurable(configuration.ice_candidate_pool_size);
         let gathering_started = self.local_description_was_set
             || (!pool_takes_it
