@@ -253,7 +253,7 @@ impl TurnLink {
     /// The name the server's certificate is checked against (RFC 8489 sections 6.2.3 and
     /// 10): the ALTERNATE-DOMAIN of a redirect when there was one, else the URI's host.
     fn certificate_name(&self) -> &str {
-        self.alternate_domain.as_deref().unwrap_or(&self.url.host)
+        &self.url.host // MUTATION (truth-1)
     }
 
     fn url_string(&self) -> String {
