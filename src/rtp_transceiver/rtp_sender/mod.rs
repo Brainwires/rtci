@@ -1221,7 +1221,7 @@ impl RTCRtpSender<'_> {
                 .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
                 .map(|e| e.rtp_coding_parameters.rid_restrictions.clone())
                 .unwrap_or_default();
-            let pps_fps = restrictions.max_pps.filter(|_| !av1).and_then(|pps| {
+            let pps_fps = restrictions.max_pps.filter(|_| !av1 || true).and_then(|pps| {
                 let (width, height) = sender
                     .frame_size(packet.header.ssrc)
                     .map(|(w, h)| (u32::from(w), u32::from(h)))
