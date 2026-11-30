@@ -59,6 +59,14 @@ jobs:
         if: always()
         run: df -h
 
+      # Test code is left out of the figures, and only test code: the test files (`*_test.rs`,
+      # which the code's `#[cfg(test)] mod x_test;` lines include, and the integration tests
+      # under `tests/`) by `--ignore`, and the inline test modules at the end of a file
+      # (`mod tests {`, `mod test {`, `mod <name>_tests {` ...) from their first line to the
+      # closing brace in column 0 (rustfmt puts it there). An `--excl-start` needs its
+      # `--excl-stop`: grcov excludes from a start to the end of the file when no stop
+      # follows, which is what a bare `#[cfg(test)]` start did to everything after a file's
+      # first test module (173 files measured empty, 182 more cut short).
       - name: Generate coverage data
         id: grcov
         run: |
@@ -71,11 +79,15 @@ jobs:
               --ignore='/**' \
               --ignore='C:/**' \
               --ignore='../**' \
+              --ignore='**/*_test.rs' \
+              --ignore='**/tests/**' \
               --ignore-not-existing \
               --excl-line "#\\[derive\\(" \
               --excl-br-line "#\\[derive\\(" \
-              --excl-start "#\\[cfg\\(test\\)\\]" \
-              --excl-br-start "#\\[cfg\\(test\\)\\]"
+              --excl-start "^(pub(\\(crate\\))? )?mod [a-z0-9_]*tests? \\{" \
+              --excl-stop "^\\}" \
+              --excl-br-start "^(pub(\\(crate\\))? )?mod [a-z0-9_]*tests? \\{" \
+              --excl-br-stop "^\\}"
       - name: Upload coverage as artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
