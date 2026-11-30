@@ -109,6 +109,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A VP8 frame is cut without regard to its partitions: about one packet fewer a frame**
+  (`conf/perf-3-steady-state`; RFC 7741 section 4.4: "It is OPTIONAL for a packetizer
+  implementing this RTP specification to pay attention to the partition boundaries within an
+  encoded frame"; behaviour row `vp8.ignore-partitions`; audit row RFC7741-4-1 `tested` ->
+  `setting`, measured). The payloader a connection builds started each partition (the frame
+  header and modes, then each token partition) in a packet of its own, what section 3
+  RECOMMENDS; now it fills packets in turn, `PID` 0 and `S` on the first packet only, as
+  libwebrtc's packetizer does (`modules/rtp_rtcp/source/rtp_format_vp8.cc`). Over the 300
+  frames of a libvpx stream at 1200-octet payloads that is 389 packets instead of 678
+  (`partition_packets_cost_a_packet_a_frame_of_a_libvpx_stream`). Receivers need nothing new: a
+  frame starts at `S` 1 with `PID` 0 either way. `MediaEngine::set_vp8_ignore_partitions(false)`
+  (the `StrictRfc` profile) keeps the section 3 form; `RTCRtpCodec::payloader` and
+  `Vp8Payloader::default()` are unchanged (partitions respected).
+  Performance: vp8-partitions-ignored
 - **An in-band data channel opens once its DATA_CHANNEL_OPEN is sent, a round trip before
   the DATA_CHANNEL_ACK** (`conf/perf-3-steady-state`; RFC 8832 section 6: "After the
   DATA_CHANNEL_OPEN message has been sent, the sender of that message MAY start sending

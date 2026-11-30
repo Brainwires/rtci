@@ -283,6 +283,31 @@ setting, and `BehaviourProfile::StrictRfc` selects it.
 |---|---|---|---|---|---|
 | RFC 5764 section 3 (audit row RFC5764-3-4) | Reference implementation (libwebrtc: parallel handshakes, no tickets); measured harm | Every DTLS transport of a connection starts its handshake as soon as its ICE path is there, and none resumes | `SettingEngineBuilder::with_dtls_session_resumption(true)` (`dtls.session-resumption`, `StrictRfc`) | The default sends what browsers send: a full handshake per transport, no ticket | `multi_transport_rtc2rtc.rs::the_session_costs_the_other_transports_the_first_handshake_on_links_with_latency`, `multi_transport_rtc2rtc.rs::a_datagram_lost_on_the_first_handshake_delays_every_transport_with_the_session_on`, `multi_transport_rtc2rtc.rs::unbundled_transports_wait_for_the_first_and_resume_its_dtls_session`, `multi_transport_rtc2rtc.rs::without_dtls_session_resumption_every_transport_runs_a_full_handshake` |
 | RFC 8854 sections 5.1 and 5.2 (audit rows RFC8854-5.1-1, RFC8854-5.2-1) | Reference implementation (libwebrtc offers no FlexFEC by default); measured harm | Video offers RTX and no `video/flexfec`; the chain carries no RFC 8627 coder | `DefaultInterceptorOptions::video_flexfec` (`fec.video-flexfec`, `StrictRfc`) | The default sends what browsers send: RTX, no FEC stream, no `a=ssrc-group:FEC-FR`. With the setting a peer sees `flexfec` 49 with its FEC SSRC group, and between two engines FlexFEC alone (RFC 8627 1.1.7) with FlexFEC retransmissions instead of RTX | `flexfec_offer_rfc8854.rs::by_default_video_offers_rtx_and_no_flexfec`, `flexfec_offer_rfc8854.rs::with_the_setting_the_video_offer_indicates_flexfec`, `flexfec_offer_rfc8854.rs::with_the_setting_at_both_ends_flexfec_is_negotiated_and_rebuilds_lost_media`, `encoded_transform_sframe_rtc2rtc.rs::with_flexfec_sframe_encrypted_frames_survive_loss_through_flexfec_retransmission` |
+| RFC 7741 section 3 (audit row RFC7741-4-1, RECOMMENDED) | Reference implementation (libwebrtc's packetizer ignores partitions); measured cost of the RFC form; section 4.4 of the same RFC makes the default's form OPTIONAL | Each VP8 frame is cut at MTU boundaries without regard to its partitions, `PID` 0, `S` on the first packet only (section 4.4) | `MediaEngine::set_vp8_ignore_partitions(false)` (`vp8.ignore-partitions`, `StrictRfc`): each partition in packets of its own | The default sends what browsers send: libwebrtc's form | `tests/vp8_packetization_profile.rs::by_default_a_vp8_frame_is_cut_without_regard_to_its_partitions`, `tests/vp8_packetization_profile.rs::with_partitions_respected_each_vp8_partition_starts_a_packet`, `tests/vp8_packetization_profile.rs::partition_packets_cost_a_packet_a_frame_of_a_libvpx_stream` |
+
+### RFC 7741 section 3: VP8 partitions in packets of their own
+
+The recommendation: "this document RECOMMENDS that the frame be packetized by the sender with
+each data partition in a separate packet or packets" (section 3), which continues "The sender
+can, alternatively, aggregate the data partitions into a single data stream and, optionally,
+split it into several packets without consideration of the partition boundaries"; section 4.4:
+"It is OPTIONAL for a packetizer implementing this RTP specification to pay attention to the
+partition boundaries within an encoded frame".
+
+1. **Ground: the reference implementation, then measured cost.** Standards-body work was not
+   checked (the RFC Editor's errata for RFC 7741 were not read in perf-3); the departure needs
+   none to be within the RFC, whose section 4.4 makes the form OPTIONAL. libwebrtc as shipped in Chrome ignores
+   partitions: `modules/rtp_rtcp/source/rtp_format_vp8.cc` `RtpPacketizerVp8` splits the whole
+   frame with `SplitAboutEqually`, sets `S` on the first packet and clears it after, and never
+   writes a `PID` (read at a222406d and at main cf19ca96, 2026-11-30). Measured
+   (`tests/vp8_packetization_profile.rs::partition_packets_cost_a_packet_a_frame_of_a_libvpx_stream`):
+   the 300 frames of a libvpx stream at 1200-octet payloads take 678 packets with the RFC
+   form and 389 without (2.26 against 1.30 a frame); each extra packet carries its own IP, UDP,
+   RTP, SRTP tag and descriptor octets and its own per-packet work.
+2. **What it costs a receiver.** Nothing a receiver needs: a frame starts at `S` 1 with `PID`
+   0 in both forms (section 4.5.1), and every receiver (libwebrtc's included) takes the 4.4
+   form. A decoder that conceals the loss of one token partition loses that ability.
+3. **The RFC form** is `MediaEngine::set_vp8_ignore_partitions(false)`, which `StrictRfc` sets.
 
 ### RFC 8854 sections 5.1 and 5.2: FlexFEC for video
 
