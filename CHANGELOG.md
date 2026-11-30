@@ -570,6 +570,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **H.264: the peer's out-of-band parameter sets are used or ignored by the level to use; an
+  offer asking for in-band parameter sets is answered without any** (`conf/truth-3-rtp-sdp-jsep`).
+  RFC 6184 section 8.2.2: the negotiated H.264 format of a remote description (a receiver's
+  parameters, a remote track's codec) keeps the peer's `sprop-parameter-sets` only when the
+  level to use is the peer's default level, and its `sprop-level-parameter-sets` (those of the
+  level to use) only when this endpoint's line says `use-level-src-parameter-sets=1`; this
+  endpoint's `in-band-parameter-sets=1` drops both. `RTCRtpCodec::sprop_parameter_sets` reads
+  the kept level sets too. An answer to an offer with `in-band-parameter-sets=1` no longer
+  carries level parameter sets the application registered. Rows RFC6184-8.2.2-10, -8.2.2-11,
+  -8.1-9.
+
 - **Codec parameters a section's direction cannot use are not read; a rid's max-fps, max-pps and
   max-br bound what is sent; grouped circuit-breaker flows form one group per DSCP**
   (`conf/truth-3-rtp-sdp-jsep`). RFC 6184 Table 6 / RFC 7798 Table 1 ("not usable (when
@@ -861,6 +872,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its original authors, and the licence files' copyright lines are unchanged.
 
 ### Testing
+
+- **Bad-port tests that can fail** (`conf/truth-3-rtp-sdp-jsep`): the peer-reflexive bad-port
+  test took 5061 (on the Fetch list) as an allowed port and failed at the head; the lite-update
+  test could pass on an empty pair list and did not catch its mutation. It now pairs a
+  candidate on an allowed port first. Row WEBRTC-4.4.2-64 (mutations re-made).
 
 - **Audit rows whose cited code no test called** (`conf/audit-14-cited-code-is-tested`).
   RFC8834-7.1-1 cited `configure_circuit_breaker` as the way the default chain installs the RTP

@@ -25,9 +25,10 @@ const DEFAULT_PACKETIZATION_MODE: &str = "0";
 ///   (`h264_generated_fmtp`). `max-recv-level`, `max-smbps`, `max-cpb`, `max-dpb`,
 ///   `redundant-pic-cap`, `max-rcmd-nalu-size`, `sar-understood`, `sar-supported` (R): limits
 ///   of the encoder, which is the application's; they reach it in the remote description's
-///   fmtp line. `in-band-parameter-sets`, `use-level-src-parameter-sets` (R): the engine
-///   writes no out-of-band parameter sets (RFC 7742 section 6.2), so parameter sets travel
-///   in-band whatever their value.
+///   fmtp line. `in-band-parameter-sets`, `use-level-src-parameter-sets` (R): this
+///   endpoint's decide which of the peer's out-of-band sets are read
+///   (`h264_received_fmtp`); the peer's `in-band-parameter-sets=1` in an offer has the
+///   answer state no out-of-band sets (`h264_answer_fmtp`).
 /// - `sprop-interleaving-depth`, `sprop-max-don-diff` (P): the peer's configure the
 ///   de-interleaving buffer (`RTCRtpCodec::h264_depacketizer`). `sprop-deint-buf-req` (P):
 ///   the buffer holds `MAX_DEINTERLEAVING_BYTES`, the `deint-buf-cap` this endpoint states,
@@ -35,9 +36,10 @@ const DEFAULT_PACKETIZATION_MODE: &str = "0";
 ///   start; the depacketizer's buffer takes it (`H264DeinterleavingBuffer::with_init_buf_time`)
 ///   and ends initial buffering by it when packets are given with their arrival time
 ///   (`H264Packet::depacketize_at`, `H264Packet::is_initial_buffering`).
-/// - `sprop-parameter-sets`, `sprop-level-parameter-sets` (S): the peer's are decoded for the
-///   application's decoder (`RTCRtpCodec::sprop_parameter_sets`); this endpoint never writes
-///   `sprop-parameter-sets` (`h264_generated_fmtp`).
+/// - `sprop-parameter-sets`, `sprop-level-parameter-sets` (S): the peer's are kept or left
+///   out by the level to use (RFC 6184 section 8.2.2, `h264_received_fmtp`) and decoded for
+///   the application's decoder (`RTCRtpCodec::sprop_parameter_sets`); this endpoint never
+///   writes `sprop-parameter-sets` (`h264_generated_fmtp`).
 ///
 /// [`written_parameters`] leaves out of a description what its direction cannot use.
 pub(crate) const PARAMETERS: &[ParameterUse] = &[

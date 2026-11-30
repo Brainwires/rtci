@@ -4,14 +4,16 @@
 #   scripts/dev/truth-3-ci.sh <group>
 #
 # Groups:
-#   mut-a  mutation pairs: restart bit, SDES frequency, ptime, CN per rate, lite bad port,
-#          peer-reflexive bad port
+#   mut-a  mutation pairs: restart bit, SDES frequency, ptime, CN per rate (its two bad-port
+#          pairs proved nothing in run 46416104949; re-made in mut-e)
 #   mut-b  mutation pairs: server bad port, refuse-all policy, certificate origin, simulcast,
 #          jitter-buffer ramp, mDNS network change
 #   mut-c  mutation pairs: freed-pair removal (cancel kept, proposed), RED copy size, RED
 #          level, digital silence, silence gap
 #   mut-d  mutation pairs: VP8 max-fr / max-fs, reduced-size ECN CE, circuit-breaker DSCP
 #          groups, codec parameters read by direction
+#   mut-e  mutation pairs: lite update bad port (2), peer-reflexive bad port (2), H.264
+#          parameter sets by level, in-band offer answered without sets
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -28,8 +30,6 @@ mut-a)
     run 'cargo test -p rtci-interceptor --test rtcp_session_reports stream_identifiers_go_in_the_first_three_reports_then_every_third' 6ee1b7219a6eda4cbb656f6b63bd943983497ac3
     run 'cargo test -p rtci --test jsep_codec_parameters packet_times_are_written_when_set_and_the_remote_ones_are_read' 2b765b058a41072eafa29967693e5ec72e951410
     run 'cargo test -p rtci --test jsep_voice_activity_detection an_offer_has_comfort_noise_at_the_clock_rate_of_each_codec' 8485c3a1ae25afecddf5db6e4894c26841643589
-    run 'cargo test -p rtci --test jsep_selected_pair_sdp a_lite_update_does_not_pair_a_candidate_on_a_bad_port' aeb14af5f0b91cfba70ed2ae1b4eafa76e5f5e37
-    run 'cargo test -p rtci --lib a_check_from_a_bad_port_teaches_no_peer_reflexive_candidate' 003075ba4eb55f919404b67bd5e9c62b8e7de628
     ;;
 mut-b)
     run 'cargo test -p rtci --test ice_address_policy a_stun_or_turn_server_on_a_bad_port_is_not_contacted' d7c26fd906c0aaa62bf52674244e690ec004990d
@@ -53,6 +53,12 @@ mut-d)
     run 'cargo test -p rtci-interceptor --test circuit_breaker grouped_flows_of_different_codepoints_cease_apart' afa9430df976b6dbf991df78935c1a72becb2b5f
     run 'cargo test -p rtci --lib parameters_a_sections_direction_cannot_use_are_not_read' 1a0c603fea92f587f567d12b49fa3540ac354d9c
     ;;
+mut-e)
+    run 'cargo test -p rtci --test jsep_selected_pair_sdp a_lite_update_does_not_pair_a_candidate_on_a_bad_port' 258fbd7e818e1baf81390d84ed48ba69c2492681
+    run 'cargo test -p rtci --lib a_check_from_a_bad_port_teaches_no_peer_reflexive_candidate' 27c79d14738a3c3e9f271627aa84208c35616a94
+    run 'cargo test -p rtci --lib the_peers_parameter_sets_are_used_or_ignored_by_the_level_to_use' 8e7b799bbc9c8d6eb05938073edb0ffa96cd2678
+    run 'cargo test -p rtci --test jsep_answer_fmtp an_offer_asking_for_in_band_parameter_sets_is_answered_without_any' 2236f6f77cd30c5f9e1682cc1c2ab7673589827d
+    ;;
 tests)
     status=0
     one() {
@@ -64,7 +70,7 @@ tests)
     for t in jsep_bundle_policy fec_session_rtc2rtc multi_transport_rtc2rtc set_configuration_needs_ice_restart \
         ice_mdns_candidate_order mdns_network_changed ice_address_policy jsep_selected_pair_sdp \
         jsep_voice_activity_detection jsep_codec_parameters bandwidth_allocation_rtc2rtc \
-        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc; do
+        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp; do
         one cargo test -p rtci --test "$t"
     done
     one cargo test -p rtci --lib
@@ -80,7 +86,7 @@ ws)
     exit $w
     ;;
 *)
-    sed -n '2,15p' "$0" >&2
+    sed -n '2,17p' "$0" >&2
     exit 2
     ;;
 esac
