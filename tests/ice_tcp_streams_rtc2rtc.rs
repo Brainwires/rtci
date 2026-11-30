@@ -550,6 +550,7 @@ fn after_a_restart_a_matching_simultaneous_open_pair_reuses_its_connection() -> 
         .collect();
     assert!(!open.is_empty(), "the S-O connection");
     let before = net.conns.len();
+    let marks: Vec<usize> = peers.iter().map(|p| p.events.len()).collect();
     let now = net.now;
     peers[0].pc.restart_ice();
     let offer = peers[0].pc.create_offer(None)?;
@@ -558,14 +559,66 @@ fn after_a_restart_a_matching_simultaneous_open_pair_reuses_its_connection() -> 
     let answer = peers[1].pc.create_answer(None)?;
     peers[1].pc.set_local_description(now, answer.clone())?;
     peers[0].pc.set_remote_description(now, answer)?;
-    exchange(
-        &mut peers,
-        &mut net,
-        channel,
-        &[b"after".to_vec()],
-        Duration::from_secs(60),
-        |_, _| {},
-    )?;
+    // `exchange` stops once the receiver holds as many messages as it was given, which
+    // "before" already satisfies: the new generation is run here until both agents have
+    // selected its pair and "after" has arrived, then past the 3 s conclusion grace (RFC 8445
+    // section 8.3.1), so a connection the restart's checks opened would be seen.
+    let reselected = |peers: &[Peer]| {
+        peers.iter().zip(&marks).all(|(p, mark)| {
+            p.events[*mark..]
+                .iter()
+                .any(|e| matches!(e, RTCPeerConnectionEvent::OnSelectedCandidatePairChange(_)))
+        })
+    };
+    let deadline = net.elapsed() + Duration::from_secs(60);
+    let mut sent = false;
+    while net.elapsed() < deadline {
+        net.step(&mut peers);
+        if !sent {
+            let mut dc = peers[0].pc.data_channel(channel).expect("open channel");
+            dc.send(net.now, BytesMut::from(&b"after"[..]))?;
+            sent = true;
+        }
+        if reselected(&peers) && peers[1].received.len() >= 2 {
+            break;
+        }
+        net.advance(&mut peers);
+    }
+    assert!(
+        reselected(&peers),
+        "both agents selected a pair of the new generation: connections {:?}",
+        net.conns
+    );
+    assert_eq!(
+        peers[1].received,
+        vec![b"before".to_vec(), b"after".to_vec()],
+        "data across the restart"
+    );
+    let until = net.elapsed() + Duration::from_secs(4);
+    while net.elapsed() < until {
+        net.step(&mut peers);
+        net.advance(&mut peers);
+    }
+    let now = net.now;
+    for p in peers.iter_mut() {
+        let report = p.pc.get_stats(now, StatsSelector::None);
+        let pair = report.candidate_pairs().find(|p| p.nominated).unwrap();
+        let local = report
+            .iter()
+            .find_map(|e| match e {
+                RTCStatsReportEntry::LocalCandidate(c) if c.stats.id == pair.local_candidate_id => {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(local.protocol, "tcp");
+        assert_eq!(
+            local.tcp_type,
+            rtci::peer_connection::transport::RTCIceTcpCandidateType::SimultaneousOpen,
+            "the new generation's pair is the S-O / S-O pair matching the open connection"
+        );
+    }
     let duplicates: Vec<&stream_net::Conn> = net.conns[before..]
         .iter()
         .filter(|c| {
