@@ -72,6 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   last, cost each chunk a pass over the run (about N^2 / 2 fragments walked for N chunks). Below
   the partial delivery point (half the receive buffer by default) no message can start, and
   nothing is walked now (`a_run_growing_below_the_partial_delivery_point_is_not_walked_for_each_chunk`).
+  Above it, with the window closed (the threshold is then one byte), with many unordered DATA or
+  I-DATA messages, and for a message in the middle of its partial delivery (each fragment after
+  the last part read, `expected_tail`), the peer chose a walk per chunk too: each message now keeps
+  its leading run up to date as fragments come and go, and the unordered messages that can start
+  are indexed by the bytes of their run, so the question costs no walk in any of these states
+  (`rtci-sctp/src/queue/part_candidate_cost_test.rs`,
+  `a_run_growing_above_the_partial_delivery_point_is_not_walked_for_each_chunk`; benches
+  `SCTP/part-candidate-run/*`, `SCTP/part-candidate-messages/*`).
   Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row

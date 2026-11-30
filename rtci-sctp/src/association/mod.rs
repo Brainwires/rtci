@@ -5455,7 +5455,7 @@ impl Association {
         let parts = !readable
             && self
                 .streams
-                .get(&id)
+                .get_mut(&id)
                 .is_some_and(|s| s.reassembly_queue.part_readable(threshold));
         if parts {
             if self.part_readable_streams.insert(id) {

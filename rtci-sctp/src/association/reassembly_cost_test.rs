@@ -73,12 +73,10 @@ fn held(a: &Association) -> usize {
         .map_or(0, |s| s.get_num_bytes_in_reassembly_queue())
 }
 
-/// Fragments walked so far looking for a message that can start delivering in parts (after
-/// every DATA chunk); 0 before the stream exists.
-fn scans(a: &Association) -> usize {
-    a.streams
-        .get(&STREAM)
-        .map_or(0, |s| s.reassembly_queue.fragment_scans.get())
+/// Fragments and messages walked so far on this test's thread by the reassembly queues'
+/// bookkeeping (`reassembly_queue::fragments_walked`).
+fn scans(_: &Association) -> usize {
+    crate::queue::reassembly_queue::fragments_walked()
 }
 
 /// Prints what the case cost, then bounds it: the log shows the measured count against the
@@ -355,6 +353,57 @@ fn a_run_growing_below_the_partial_delivery_point_is_not_walked_for_each_chunk()
             read_all(&mut a, STREAM).is_empty(),
             "{case}: nothing is whole"
         );
+    }
+    Ok(())
+}
+
+/// The same above the partial delivery point (here 64 bytes), where messages start delivering
+/// in parts and the receiver keeps asking which can, after every chunk, while the application
+/// reads nothing: an ordered and an unordered DATA run, and an unordered I-DATA one, each a
+/// first fragment and then middle fragments in order. The run is not walked for each chunk.
+#[test]
+fn a_run_growing_above_the_partial_delivery_point_is_not_walked_for_each_chunk() -> Result<()> {
+    for (unordered, interleaving) in [(false, false), (true, false), (true, true)] {
+        let mut a = create_association(TransportConfig::default().with_partial_delivery_point(64));
+        a.control_queue.clear();
+        a.timers.stop(Timer::T1Init);
+        a.set_state(AssociationState::Established);
+        if interleaving {
+            a.set_interleaving(true);
+        }
+        let base = a.peer_last_tsn;
+        a.handle_data(&fragment(
+            base.wrapping_add(1),
+            0,
+            0,
+            unordered,
+            true,
+            false,
+            interleaving,
+        ))?;
+        let before = scans(&a);
+        for position in 1..=N {
+            a.handle_data(&fragment(
+                base.wrapping_add(1 + position),
+                0,
+                position,
+                unordered,
+                false,
+                false,
+                interleaving,
+            ))?;
+        }
+        let walked = scans(&a) - before;
+        let case =
+            format!("unordered {unordered}, I-DATA {interleaving}: run growing above the point");
+        eprintln!(
+            "{case}: {walked} walked for {N} chunks (bound {BOUND}; walking the run each time is about {REVERSE})"
+        );
+        assert!(
+            walked <= BOUND,
+            "{case}: {walked} walked for {N} chunks, bound {BOUND} (walking the run each time is about {REVERSE})"
+        );
+        assert_eq!(held(&a), N as usize + 1, "{case}: held, nothing read");
     }
     Ok(())
 }

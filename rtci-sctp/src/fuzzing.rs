@@ -592,6 +592,39 @@ pub fn reassembly_reverse_fragments(n: u32, unordered: bool) -> usize {
     queue.get_num_bytes()
 }
 
+/// Benchmarks (perf-1): `n` one-byte chunks put in a fresh reassembly queue, each followed by
+/// the question the association asks after every DATA chunk, which message can start
+/// delivering in parts at `threshold` bytes (the partial delivery point; one byte with the
+/// window closed). `many`: first fragments of `n` messages (with gaps between their TSNs);
+/// otherwise one message, its first fragment then middle fragments in order. `kind`:
+/// `"ordered"`, `"unordered"` (DATA) or `"idata"` (unordered I-DATA). Returns the bytes held.
+pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usize) -> usize {
+    let interleaved = kind == "idata";
+    let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
+    queue.interleaved = interleaved;
+    for i in 0..n {
+        let (tsn, sequence, position) = if many {
+            (1000u32.wrapping_add(2 * i), i, 0)
+        } else {
+            (1000u32.wrapping_add(i), 0, i)
+        };
+        queue.push(ChunkPayloadData {
+            tsn,
+            stream_identifier: 0,
+            stream_sequence_number: if interleaved { 0 } else { sequence as u16 },
+            i_data: interleaved,
+            mid: if interleaved { sequence } else { 0 },
+            fsn: if interleaved { position } else { 0 },
+            unordered: kind != "ordered",
+            beginning_fragment: position == 0,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        });
+        queue.part_readable(threshold);
+    }
+    queue.get_num_bytes()
+}
+
 /// Benchmarks (perf-1, review item S2): an established association with TSNs in flight and a
 /// SACK whose Gap Ack Blocks each cover every one of them, handled again and again (the same
 /// SACK changes nothing the second time).

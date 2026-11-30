@@ -7,9 +7,15 @@
 //! * `SCTP/sack-overlapping-blocks/N-x300` handles a SACK whose 300 Gap Ack Blocks each cover
 //!   all N TSNs in flight (the same SACK again: nothing changes). Linear in N: each block was
 //!   walked TSN by TSN, 300 x N steps.
+//! * `SCTP/part-candidate-run/{ordered,unordered,idata}-N` and
+//!   `SCTP/part-candidate-messages/{unordered,idata}-N` put N one-byte chunks in a queue, each
+//!   followed by the question the receiver asks after every DATA chunk (which message can start
+//!   delivering in parts), above a partial delivery point of 64 bytes: one run growing, or the
+//!   first fragments of N messages. Linear in N: a walk of the run, or of every message, per
+//!   chunk made it quadratic.
 
 use criterion::{Criterion, criterion_main};
-use rtci_sctp::fuzzing::{SackGapBlocks, reassembly_reverse_fragments};
+use rtci_sctp::fuzzing::{SackGapBlocks, reassembly_part_candidate, reassembly_reverse_fragments};
 
 fn benches() {
     let mut c = Criterion::default().configure_from_args();
@@ -18,6 +24,20 @@ fn benches() {
         for n in [4096u32, 16384] {
             g.bench_function(format!("recv-reverse-fragments/{kind}-{n}"), |b| {
                 b.iter(|| assert_eq!(n as usize, reassembly_reverse_fragments(n, unordered)));
+            });
+        }
+    }
+    for kind in ["ordered", "unordered", "idata"] {
+        for n in [4096u32, 16384] {
+            g.bench_function(format!("part-candidate-run/{kind}-{n}"), |b| {
+                b.iter(|| assert_eq!(n as usize, reassembly_part_candidate(n, kind, false, 64)));
+            });
+        }
+    }
+    for kind in ["unordered", "idata"] {
+        for n in [4096u32, 16384] {
+            g.bench_function(format!("part-candidate-messages/{kind}-{n}"), |b| {
+                b.iter(|| assert_eq!(n as usize, reassembly_part_candidate(n, kind, true, 64)));
             });
         }
     }
