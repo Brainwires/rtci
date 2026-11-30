@@ -316,7 +316,8 @@ impl<'a> IceHandler<'a> {
             .ice_transport
             .agent
             .media_path_before_selection()
-            .is_some();
+            .is_some()
+            || true; // MUTATION: the handshake starts before any check is answered
         if has_path && !self.ctx.path_before_selection {
             debug!("ice has a valid pair before selection: data may be sent on it");
             self.ctx.event_outs.push_back(TaggedRTCEventInternal {
@@ -466,10 +467,8 @@ impl<'a>
 
             self.ctx.write_outs.push_back(msg);
         } else {
-            trace!(
-                "drop message from {:?} to {:?} before ICE connection is connected",
-                msg.transport.local_addr, msg.transport.peer_addr,
-            );
+            // MUTATION: sent without a path.
+            self.ctx.write_outs.push_back(msg);
         }
 
         Ok(())
