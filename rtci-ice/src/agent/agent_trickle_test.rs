@@ -180,16 +180,17 @@ fn test_dual_stack_lite_agent_keeps_the_tcp_direction_preference() {
         .new_candidate_host()
         .unwrap()
     };
+    // The IPv6 candidate first: the host is dual stack from the start (Section 5.2).
+    assert!(
+        a.add_local_candidate(tcp("2a01:4f8::1", 5001, TcpType::Passive))
+            .unwrap()
+    );
     assert!(
         a.add_local_candidate(tcp("10.0.0.1", 9, TcpType::Active))
             .unwrap()
     );
     assert!(
         a.add_local_candidate(tcp("10.0.0.1", 5001, TcpType::Passive))
-            .unwrap()
-    );
-    assert!(
-        a.add_local_candidate(tcp("2a01:4f8::1", 5001, TcpType::Passive))
             .unwrap()
     );
     let priority = |ip: &str, tcp_type: TcpType| {
@@ -218,6 +219,69 @@ fn test_dual_stack_lite_agent_keeps_the_tcp_direction_preference() {
         passive6 > passive,
         "precedence 40 above 35 within a direction"
     );
+}
+
+/// Section 5.2: "If a host is IPv4 only, the local preference value SHOULD be set to 65535",
+/// judged from the host's candidates, not the configured network types: with the default
+/// network types (IPv6 among them), a lite agent whose candidates are IPv4 keeps 65535 for UDP
+/// (and RFC 6544's form, other-pref 8191, for TCP). An IPv6 candidate that comes later makes the
+/// host dual stack from then on: it takes the precedence form, the IPv4 candidates already
+/// signalled keep their priority, and every priority stays unique.
+#[test]
+fn test_ipv4_only_lite_agent_keeps_65535_with_the_default_network_types() {
+    use crate::candidate::candidate_host::CandidateHostConfig;
+    use crate::tcp_type::TcpType;
+    let now = Instant::now();
+    let mut a = lite_with(now, crate::network_type::supported_network_types());
+    assert!(a.network_types.iter().any(|t| t.is_ipv6()), "IPv6 allowed");
+    assert!(
+        a.add_local_candidate(host(addr("192.168.0.2:1000")))
+            .unwrap()
+    );
+    let tcp = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "tcp".to_owned(),
+            address: "192.168.0.2".to_owned(),
+            port: 5001,
+            component: 1,
+            ..Default::default()
+        },
+        tcp_type: TcpType::Passive,
+    }
+    .new_candidate_host()
+    .unwrap();
+    assert!(a.add_local_candidate(tcp).unwrap());
+    let local_preference = |p: u32| (p >> 8) & 0xffff;
+    let priorities = |a: &Agent| -> Vec<u32> {
+        a.get_local_candidates()
+            .iter()
+            .map(|c| c.priority())
+            .collect()
+    };
+    let before = priorities(&a);
+    assert_eq!(local_preference(before[0]), 65535, "IPv4-only UDP");
+    assert_eq!(
+        local_preference(before[1]),
+        4 * 8192 + 8191,
+        "IPv4-only TCP passive: direction-pref 4, other-pref 8191"
+    );
+
+    // An IPv6 candidate later: the host is dual stack now.
+    assert!(
+        a.add_local_candidate(host(addr("[2a01:4f8::1]:1000")))
+            .unwrap()
+    );
+    let after = priorities(&a);
+    assert_eq!(after[..2], before[..], "signalled priorities do not change");
+    assert_eq!(
+        local_preference(after[2]) >> 8,
+        40,
+        "the precedence of a global IPv6 address"
+    );
+    let mut unique = after.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), after.len(), "unique priorities: {after:?}");
 }
 
 /// Section 14: an agent "MAY wait for [higher-priority] candidates before nominating", and the

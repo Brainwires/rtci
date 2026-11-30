@@ -86,6 +86,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **An IPv4-only lite agent keeps local preference 65535** (`conf/truth-1-ice-turn`, RFC 8445
+  section 5.2: "If a host is IPv4 only, the local preference value SHOULD be set to 65535").
+  Whether a lite agent is dual stack was taken from its configured network types, which by
+  default allow IPv6, so every lite agent used the RFC 6724 precedence form. It is now judged
+  from the candidates the agent holds when a candidate is ranked. A signalled priority does
+  not change: when an IPv6 candidate comes after IPv4 ones, the IPv4 candidates keep their
+  priorities and the new candidate (and those after it) take the precedence form; priorities
+  stay unique.
+
 - **Relayed data waits for its TURN channel** (`conf/truth-1-ice-turn`, RFC 8656 section 3.7:
   "the application MUST assume a Path MTU (PMTU) of 1280 bytes"). Once ICE selects a pair
   through the engine's allocation, data (DTLS, SRTP) to the peer is held until the channel is

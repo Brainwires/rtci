@@ -1622,11 +1622,22 @@ impl Agent {
         }
     }
 
-    /// Whether the agent is dual-stack or IPv6-only: its network types include an IPv6 one,
-    /// or it holds (or is given) an IPv6 candidate.
+    /// RFC 8445 Section 5.2: "If a host is IPv6 or dual stack, the local preference value
+    /// SHOULD be set to the precedence value for IP addresses ... If a host is IPv4 only, the
+    /// local preference value SHOULD be set to 65535." Whether the host is IPv6 or dual stack
+    /// is judged from the candidates the agent holds when `c` is ranked, `c` included (not
+    /// from the configured network types, which by default allow IPv6 on any host): an
+    /// IPv6 candidate, or an IPv4 one beside held IPv6 ones.
+    ///
+    /// Candidates come one at a time, and a signalled priority does not change (re-ranking
+    /// would need the candidates conveyed again): an IPv4-only host's candidates keep 65535
+    /// (less their rank) after an IPv6 candidate comes; that candidate, and every one after
+    /// it, take the precedence form. Priorities stay unique ("each candidate MUST be assigned a
+    /// unique priority"): the IPv4-only forms (65535 less the rank for UDP; other-pref 8191
+    /// less the rank for TCP) lie above the precedence forms of the same kind (at most
+    /// `50 << 8 | 255`; other-pref at most `50 << 7 | 127`).
     fn is_dual_stack_or_ipv6(&self, c: &Candidate) -> bool {
-        self.network_types.iter().any(|t| t.is_ipv6())
-            || c.network_type().is_ipv6()
+        c.network_type().is_ipv6()
             || self
                 .local_candidates
                 .iter()
