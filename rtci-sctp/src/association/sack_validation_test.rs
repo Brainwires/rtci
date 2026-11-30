@@ -95,9 +95,8 @@ fn sender_state(a: &Association, first: u32) -> SenderState {
         outstanding: a.inflight_queue.len(),
         miss_indicators: a
             .inflight_queue
-            .sorted
-            .iter()
-            .filter_map(|tsn| a.inflight_queue.get(*tsn))
+            .tsns()
+            .filter_map(|tsn| a.inflight_queue.get(tsn))
             .map(|c| (c.tsn.wrapping_sub(first), c.miss_indicator))
             .collect(),
     }

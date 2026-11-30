@@ -18,56 +18,6 @@
 # entry matches nothing, and the job lists it as stale. Remove it in the next branch that touches
 # this file (scripts/check-performance-ledger.py keeps every entry pointing at a ledger row).
 
-[[accepted]]
-bench = "SRTP/Setup/AES-128-CM-HMAC-SHA1-80/*"
-max_ratio = 2.7
-ledger = "zeroize-3"
-note = "crypto::scrub_stack() after building an SRTP cipher and before each of its three AES-CM cipher objects; x2.33-2.40 per round (run 45886861450)"
-
-[[accepted]]
-bench = "SRTP/Setup/AEAD-AES-128-GCM/*"
-max_ratio = 1.9
-ledger = "zeroize-3"
-note = "crypto::scrub_stack() after building an SRTP cipher and before its header-extension AES-CM cipher object; x1.63-1.70 per round (run 45886861450)"
-
-[[accepted]]
-bench = "DTLS/Decrypt/CHACHA20-POLY1305/ring"
-max_ratio = 1.2
-ledger = "must-3-record-erasure"
-note = "record overwrite after ring's ChaCha20-Poly1305 (4 KiB); x1.080, rounds 1.064-1.126 (train 38 run 46295133610)"
-
-[[accepted]]
-bench = "DTLS/Encrypt/CHACHA20-POLY1305/ring"
-max_ratio = 1.2
-ledger = "must-3-record-erasure"
-note = "record overwrite after ring's ChaCha20-Poly1305 (4 KiB), the encrypt side; x1.072, rounds 1.065-1.118 (train 38 run 46311736142)"
-
-[[accepted]]
-bench = "DTLS/Decrypt/AES-128-GCM/aws-lc-rs"
-max_ratio = 1.25
-ledger = "must-3-record-erasure"
-note = "record overwrite after AWS-LC's AEAD (4 KiB); 306 -> 353 ns, x1.155 (run 46287911133); x1.104 (46285582566)"
-
-[[accepted]]
-bench = "DTLS/Encrypt/AES-128-GCM/aws-lc-rs"
-max_ratio = 1.25
-ledger = "must-3-record-erasure"
-note = "record overwrite after AWS-LC's AEAD (4 KiB); 310 -> 352 ns, x1.135 (run 46287911133); x1.120 (46285582566)"
-
-[[accepted]]
-bench = "SRTP/Decrypt/RTP/AEAD-AES-128-GCM/aws-lc-rs"
-max_ratio = 1.25
-ledger = "must-3-record-erasure"
-note = "record overwrite after AWS-LC's AEAD (4 KiB), per media packet; 388 -> 438 ns, x1.130 (run 46287911133); x1.085 (46285582566)"
-
-[[accepted]]
-bench = "SRTP/Encrypt/RTP/AEAD-AES-128-GCM/aws-lc-rs"
-max_ratio = 1.2
-ledger = "must-3-record-erasure"
-note = "record overwrite after AWS-LC's AEAD (4 KiB), per media packet; 602 -> 646 ns, x1.072 (run 46287911133)"
-
-[[accepted]]
-bench = "DTLS/Decrypt/AES-256-CBC/aws-lc-rs"
-max_ratio = 1.15
-ledger = "must-3-record-erasure"
-note = "record overwrite after AWS-LC's HMAC-SHA1 MAC (8 KiB); 2.90 -> 3.05 us, x1.053 (run 46287911133)"
+# (none: conf/perf-1-gate-and-hot-paths removed the zeroize-3 and must-3 entries, which matched
+# no slower benchmark against a base that has those changes; the five must-3 entries of the
+# AWS-LC provider had never been compared by the pull-request job before its aws-lc shard.)

@@ -37,19 +37,19 @@ fn benchmark_packet(c: &mut Criterion) {
     ///////////////////////////////////////////////////////////////////////////////////////////////
     let mut buf = BytesMut::with_capacity(pkt.marshal_size());
     buf.resize(pkt.marshal_size(), 0);
-    c.bench_function("Benchmark MarshalTo", |b| {
+    c.bench_function("RTP/MarshalTo", |b| {
         b.iter(|| {
             let _ = pkt.marshal_to(&mut buf).unwrap();
         })
     });
 
-    c.bench_function("Benchmark Marshal", |b| {
+    c.bench_function("RTP/Marshal", |b| {
         b.iter(|| {
             let _ = pkt.marshal().unwrap();
         })
     });
 
-    c.bench_function("Benchmark Unmarshal ", |b| {
+    c.bench_function("RTP/Unmarshal", |b| {
         b.iter(|| {
             let buf = &mut raw.clone();
             let _ = Packet::unmarshal(buf).unwrap();

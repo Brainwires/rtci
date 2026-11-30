@@ -29,6 +29,263 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   libdav1d and OpenH264 the cargo workflow's "rtci-video, every feature" job installs, for an
   `agent-test` dispatch on a branch. That job was the only place every rtci-video feature was
   tested, and no branch gate ran it, which let a regression into train 38.
+### Security
+
+- **Fragments sent out of order no longer cost the SCTP receiver time quadratic in the
+  fragments held** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 6.5 and 6.9, RFC 8260
+  section 2.2.3). rtci 0.5.0 and earlier are affected. A connected SCTP peer (one that completed
+  the association, so a data channel peer) may send up to 65,535 DATA chunks past the cumulative
+  TSN, each with one byte of user data (65 KB of the receive window), and choose their order.
+  The reassembly queue kept every set of fragments in a sorted vector: middle fragments of a
+  message (neither B nor E, so it never completes) sent in descending TSN order each went to the
+  front and moved every fragment held, unordered (`unordered_chunks`) or ordered (the fragments
+  of one Stream Sequence Number) alike, and with I-DATA by Fragment Sequence Number; and
+  messages of distinct numbers sent so that each lands in the middle moved half of the messages
+  held (`ordered`, by SSN or MID; the unordered I-DATA messages by MID). For 65,535 fragments of
+  about 100 bytes that is on the order of 10^11 bytes moved, for one association, at no cost to
+  the peer. Now the fragments of each message, the unordered DATA fragments (with their
+  beginning and ending fragments and the runs of consecutive TSNs held, which find and check the
+  message a fragment completes) and the messages by number are kept in ordered maps keyed by
+  the sequence number extended to 64 bits: a fragment or a message is put in its place without
+  shifting anything. What is delivered, and when, is unchanged. `Chunks` (the message handed to
+  the application) is unchanged; its crate-internal `push` and `is_complete` moved to the type
+  the queue builds messages with. Tests: `rtci-sctp/src/association/reassembly_cost_test.rs`
+  (4,096 fragments in reverse order, or messages landing in the middle, for unordered and
+  ordered DATA and I-DATA; on the old code each moves millions of entries against a bound of
+  8,192). And after every DATA chunk the receiver looked for a message that could start
+  delivering in parts (RFC 9260 6.9) by walking the leading run of the ordered message due and of
+  every unordered message: a first fragment followed by middle fragments in order, never the
+  last, cost each chunk a pass over the run (about N^2 / 2 fragments walked for N chunks). Below
+  the partial delivery point (half the receive buffer by default) no message can start, and
+  nothing is walked now (`a_run_growing_below_the_partial_delivery_point_is_not_walked_for_each_chunk`).
+  Above it, with the window closed (the threshold is then one byte), with many unordered DATA or
+  I-DATA messages, and for a message in the middle of its partial delivery (each fragment after
+  the last part read, `expected_tail`), the peer chose a walk per chunk too: each message now keeps
+  its leading run up to date as fragments come and go, and the unordered messages that can start
+  are indexed by the bytes of their run, so the question costs no walk in any of these states
+  (`rtci-sctp/src/queue/part_candidate_cost_test.rs`,
+  `a_run_growing_above_the_partial_delivery_point_is_not_walked_for_each_chunk`; benches
+  `SCTP/part-candidate-run/*`, `SCTP/part-candidate-messages/*`). Three more passes per chunk
+  went the same way: each first fragment of an ordered message passed over every ordered
+  message held, to drop those numbered after it that hold a lower TSN (`drop_superseded`; now an
+  ordered map with the least TSN of every subtree answers "the next such message" in O(log n));
+  each jump of the cumulative TSN by two or more (a gap filled, every other chunk if the peer
+  likes) passed over every fragment of every stream holding data, looking for fragments that lost
+  the start of their message (now indexes of the candidates by TSN, per stream and across
+  streams); and, with the window closed and the zero window renege on, each gap filler asked
+  every message of a stream about each TSN from the top (now the largest TSN held for
+  reordering comes from indexes). A FORWARD TSN and an I-FORWARD-TSN find the incomplete
+  messages they skip by key instead of passing over every message. Tests:
+  `part_candidate_cost_test.rs::looking_for_orphans_walks_nothing_held`,
+  `part_candidate_cost_test.rs::the_largest_tsn_held_is_found_and_taken_without_a_walk`,
+  `reassembly_cost_test.rs::a_cumulative_tsn_jump_looks_at_no_stream_without_a_candidate_orphan`,
+  the ordered case of `many_messages_are_not_walked_per_chunk_at_any_threshold`; benches
+  `SCTP/orphan-looks/*`, `SCTP/renege-largest/*`, `SCTP/part-candidate-messages/ordered-*`.
+  Performance: sctp-peer-cost
+- **The TSNs an SCTP peer sends above a gap no longer cost the receiver a shift per DATA chunk
+  and a walk per SACK** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.7).
+  rtci 0.5.0 and earlier are affected. The receiver records every TSN it holds above the
+  cumulative TSN, to report it in the Gap Ack Blocks of its SACKs, and answers each DATA chunk
+  that leaves a gap with a SACK at once. The TSNs were a sorted list: a connected peer sending
+  up to 65,535 one-byte chunks past the cumulative TSN, each landing in the middle of those
+  held, made each one shift half of them into place (about N^2 / 4 for N chunks), and every SACK
+  walked every TSN held to build its blocks, even with one block to report (about N^2 / 2 for N
+  chunks, whatever their order). Now the TSNs are kept as their runs of consecutive TSNs in an
+  ordered map (`rtci-sctp/src/queue/tsn_ranges.rs`): a TSN is put in or taken out in O(log n),
+  and a SACK reads only the blocks it has room for in the MTU, one per run. The SACKs sent are
+  unchanged (the blocks are those the walk made, truncated as before to the room in the packet).
+  The data sender's queue of TSNs in flight uses the same structure. Tests:
+  `rtci-sctp/src/association/gap_report_cost_test.rs` (4,096 chunks each followed by its SACK,
+  every SACK's blocks checked against the walk; on the old code about 12.6 million units against
+  a bound of 16,384, and with every other TSN held 8.4 million against about 1.4 million),
+  `rtci-sctp/src/queue/tsn_ranges.rs` (the runs against the sorted list, across the wrap of the
+  TSN space); bench `SCTP/recv-gap-blocks/*`.
+  Performance: sctp-peer-cost
+- **An SCTP peer's stream reset requests no longer cost the receiver a search of their stream
+  lists per DATA chunk, or a pass over the DATA held back per request**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 6525 sections 5.2.2 and 5.2.3). rtci 0.5.0 and earlier
+  are affected. An Outgoing or Incoming SSN Reset Request lists its streams (about 8,000 in a
+  16 KB chunk), and up to 64 Outgoing ones are stored while they wait for the peer's TSN or for
+  the application to read. Every DATA chunk was checked against each stored request by a search
+  of its list (64 x 4,000 comparisons per chunk); a request's streams were each searched for in
+  the list of streams still to drain (n^2 per request), and the streams a FORWARD TSN had
+  skipped before they existed were each searched for in the request's list (a pass over all of
+  them per request); an Incoming SSN Reset Request's streams were each searched for in the list
+  of this side's request in flight, and in the list of the streams' generations when it was
+  answered; and each request performed sorted every DATA chunk held back for another reset and
+  checked each against every stored request, though nothing could be released (1,024 such
+  requests with 4,096 chunks held: about 4 million checks). Now the stored requests keep their
+  streams as sets, those lookups are by key, and the held DATA is kept per stream by TSN: a
+  request performed looks only at the streams it names and takes out the chunks no stored
+  request holds (one arc of TSNs per stream). What is answered and delivered, and when, is
+  unchanged. Tests: `rtci-sctp/src/association/reconfig_cost_test.rs` (six cases, each printing
+  its count against its bound), `rtci-sctp/src/association/held_reset.rs` (the TSNs released
+  against `sna32gt`); benches `SCTP/reconfig-performed-with-held/*`,
+  `SCTP/reconfig-data-past-requests/*`.
+  Performance: sctp-peer-cost
+- **A FORWARD TSN no longer visits every SCTP stream holding data, and no longer raises
+  `StreamEvent::Readable` again for streams it did not change** (`conf/perf-1-gate-and-hot-paths`;
+  RFC 3758 section 3.6). rtci 0.5.0 and earlier are affected. A FORWARD TSN does not say which
+  streams its skipped unordered messages were on, so each one visited every stream holding data
+  and raised `Readable` for each readable one: a connected peer with data held on 2,000 streams
+  (ordered messages waiting for a predecessor) made each FORWARD TSN, a few bytes, cost 2,000
+  visits. Now the streams are indexed by the lowest TSN at which a FORWARD TSN changes their
+  unordered data (an unordered fragment, or the fragment an unordered message read in parts
+  needs next), and a FORWARD TSN visits those it reaches. Behaviour change: `Readable` is raised
+  for the streams the chunk changes and the streams it names, as before, but not again for a
+  stream it did not touch (that stream was announced when its data became readable; the
+  repeat told the application nothing). Nothing in this repository depends on the repeats: the
+  data channel handler drains on `Readable` and resumes parked streams from `poll_read` and its
+  timer. When the bytes a FORWARD TSN frees move the partial delivery threshold, the streams
+  readable in parts are checked again (no event; the threshold can only rise). The drift guard
+  accepts exactly these missing repeats, by rule, and prints each. Tests:
+  `rtci-sctp/src/association/forward_tsn_cost_test.rs` (2,000 FORWARD TSNs over 2,001 streams:
+  about 4 million visits before, bound 2,002); bench `SCTP/forward-tsn-streams/*`.
+  Performance: sctp-peer-cost
+- **An SCTP peer's SACKs no longer cost the data sender a pass over everything in flight**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 6.2.1, 6.3.2, 7.2.4). rtci 0.5.0 and
+  earlier are affected. With N TSNs in flight each SACK looked for the earliest outstanding TSN
+  from the lowest in flight (over every TSN a Gap Ack Block acknowledged before it), checked
+  every gap-acknowledged TSN for a renege, walked every TSN its blocks cover whether acknowledged
+  already or not, and walked every TSN up to the highest it newly acknowledged for miss
+  indications (acknowledged or already at three as they were); and each Fast Retransmit, and
+  each retransmission after T3-rtx while the window held chunks back, walked from the
+  Cumulative TSN Ack Point over every TSN that was not one to send. A peer repeating its blocks,
+  or acknowledging one more TSN at the top each time, made every SACK cost O(N). Now the
+  in-flight queue indexes its chunks by state (outstanding, gap-acknowledged, abandoned and not
+  acknowledged, outstanding with fewer than three miss indications, fast retransmit candidate,
+  marked for retransmission, with the bytes marked), kept up to date on every change of a chunk:
+  a SACK costs its blocks and what it newly acknowledges, reneges on or marks, each with an
+  O(log n) lookup, and a retransmission finds the next chunk to send by lookup. What is sent,
+  and when, is unchanged. The pass per T3-rtx expiry (every outstanding chunk is marked, RFC
+  9260 6.3.3 E3, and the abandonment check before it) stays: its work is the chunks it marks.
+  Also the association-level count for the zero window renege's search (the largest TSN held
+  for reordering, from an index since the earlier entry). Tests:
+  `rtci-sctp/src/association/send_cost_test.rs` (repeated blocks, miss indications from the top,
+  Fast Retransmit and T3 gathers, the renege), the range queries of `queue/tsn_ranges.rs`
+  against the sorted list; bench `SCTP/sack-pattern/*`.
+  Performance: sctp-peer-cost
+- **Six more SCTP paths a peer could make the association repeat no longer cost a pass over
+  every stream or every queued message** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 section
+  6.9, RFC 6525 sections 5.1.2, 5.2.2 and 5.2.4). rtci 0.5.0 and earlier are affected. With the
+  receive window closed and nothing readable, every DATA chunk checked every stream holding
+  data for parts to deliver; now the streams are checked once per stretch of the one-byte
+  threshold (a stream that changes is checked as it changes). Each stream a peer's reset
+  request names that this side echoes into a waiting reset request of its own was searched for
+  in that request's list; now in a set. An SSN/TSN Reset Request visited every stream, raising
+  `StreamEvent::Readable` again for each readable one; now it visits the streams whose numbers
+  or queue changed since the last one, and raises `Readable` for a stream whose queue it
+  changed (behaviour change, as for FORWARD TSN above: no repeat for an untouched stream). A
+  reset request stored and performed by the same chunk no longer looks through the DATA held
+  for other resets (it releases none of it), and an every-stream request looks only when the
+  TSNs the every-stream requests hold moved. A stream reset walked every message queued on the
+  stream to number those still without numbers, and each SSN/TSN Reset Request numbered every
+  queued message with numbers again (RFC 6525 5.2.4 G5), which every message queued on a stream
+  reset had; now the messages of a stream reset take their numbers as they reach the head of
+  the queue, from the counters the stream had (the same numbers, model-checked against
+  numbering them at once), and an SSN/TSN reset visits each stream with such messages once.
+  Tests: `rtci-sctp/src/association/further_cost_test.rs`,
+  `pending_queue::tests::numbering_as_messages_reach_the_head_numbers_as_numbering_at_once_did`,
+  `reconfig_cost_test.rs::{an_every_stream_request_performed_at_once_looks_at_nothing_held,
+  echoed_streams_join_the_waiting_request_by_set,
+  an_ssn_tsn_reset_visits_only_the_streams_whose_numbers_changed}`.
+  Performance: sctp-peer-cost
+- **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
+  RFC9260-3.3.4-3). rtci 0.5.0 and earlier are affected. A connected SCTP peer (one that
+  completed the association, so a data channel peer) could make each SACK it sends cost the
+  number of Gap Ack Blocks the chunk holds (about 280 in a 1200-byte datagram, about 4,000 in a
+  16 KB one) times the TSNs in flight: every block was walked TSN by TSN with hash lookups,
+  whatever earlier blocks of the same SACK covered (300 identical blocks over 1,000 TSNs in
+  flight were 300,000 steps), and every TSN an earlier SACK gap-acknowledged was checked against
+  every block for a renege (300 reversed blocks against 1,000 such TSNs: 300,000 more). RFC
+  9260 says nothing of blocks that overlap or repeat beyond "SHOULD be isolated" for the sender,
+  and this crate takes them as before (sctp-33: each TSN a block covers is acknowledged once, a
+  reversed block covers nothing, a block reaching past the last TSN sent aborts): now each block,
+  in the order received, walks only the TSNs no block before it covered, and the renege check
+  looks the TSN up in the blocks merged and sorted. What a SACK does is unchanged; it costs one
+  step per TSN covered and per block. Tests:
+  `rtci-sctp/src/association/sack_gap_cost_test.rs` (fails on the old code: 300,000 steps against
+  a bound of 2,600).
+  Also per SACK: each Duplicate TSN was looked up by a pass over the last 512 TSNs retransmitted
+  on a timeout and the last 4,096 acknowledged (about 4,600 steps for each of up to about 4,000
+  duplicates a 16 KB SACK lists), now a hash lookup (`queue/recent_tsns.rs`, tested against the
+  pass it replaces; bench `SCTP/sack-duplicate-tsns/*`); and the TSNs reneged on in the last
+  SACK, looked up for each TSN below the highest acknowledged, are a set instead of a list.
+  Performance: sctp-peer-cost
+
+### Performance
+
+- **Protecting an SRTP packet no longer computes a digest of its whole plaintext**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 3711 sections 3.3.1 and 9.1, RFC 7714 section 8.1;
+  audit row RFC3711-4.1.1-5). Since `srtp: protect each packet index once` (2fc315f22) and
+  `protect a retransmitted packet again under its index` (75d8aeed2), every packet sent was
+  hashed whole with SipHash to tell a retransmission of the same packet (protected again) from
+  a different packet under a used index (refused: one keystream for two packets). The benchmark
+  history shows `SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring` about 1.5x slower since, with decrypt
+  flat. Now the packet's own authentication tag tells them apart: its first 64 bits are
+  recorded, which costs nothing for a new packet, and a packet under a used index is protected
+  again and its tag compared (the same key, index and bytes give the same tag; two different
+  packets the same 64 bits about once in 2^64, as with the digest). The 32-bit tag profiles
+  (`*_HMAC_SHA1_32`) keep the digest. A packet first protected under another sending key or
+  other Cryptex / RFC 6904 settings is compared under those, so a retransmission across an MKI
+  switch or a renegotiation is still protected again. **One case changes**: once the master key a
+  packet was first protected with is removed (`remove_master_key`), or after more than 16
+  changes of the sending key and those settings, a packet sent again under its index can no
+  longer be recognised and is refused (`SrtpIndexReused`), where the digest accepted it; the
+  engine (DTLS-SRTP, no MKI) never removes a key. A retransmission costs one more protection
+  than before. New benchmarks: `SRTP/{Encrypt,Decrypt}/RTP/AEAD-AES-256-GCM/*`,
+  `SRTP/{Encrypt,Decrypt}/RTP-160B/*` (160-byte payloads, three profiles) and
+  `SRTP/Encrypt/RTP-again/*` (the same packet protected again). Tests:
+  `rtci-srtp/src/context/send_index_test.rs`.
+  Performance: srtp-send-digest
+- **A NACK no longer costs a pass over everything the NACK responder remembers of earlier
+  repairs** (`conf/perf-1-gate-and-hot-paths`; `rtci-interceptor` `NackResponderInterceptor`).
+  Every NACK, every timeout, every pacer notice and every retransmission report ran
+  `expire_repairs`, a pass over what is remembered of each retransmission (up to the send
+  buffer's 1024 places, and the memory stays near full: without a round trip an entry ends only
+  when its packet's place is written again or after 4 s). The bench
+  `Interceptor/NackResponder/buffer+answer` measured 22 us per answer, and a connected peer can
+  put about 75 NACKs in one 1200-byte RTCP datagram: about 75 x 1024 entry visits per datagram
+  per video stream. What is remembered is now kept in a queue per state ordered by the instant
+  the state counts from, plus a note of the entries whose packet's place was written again, so
+  expiry visits an entry only when it ends or changes state; what it leaves is exactly what the
+  pass left (tested against a full pass over a copy). Every limit and behaviour is unchanged.
+  New bench: `Interceptor/NackResponder/nack-75-full-memory` (one datagram of 75 NACKs against
+  a full memory). Tests: `responder.rs`
+  `expiry_visits_an_entry_only_when_it_ends_or_changes_state_however_many_nacks_come`,
+  `expiry_leaves_what_a_pass_over_every_entry_leaves`.
+  Performance: nack-expiry-queue
+
+### Testing
+
+- **Every criterion benchmark has a name of its own, and the bench gate refuses a name printed
+  twice** (`conf/perf-1-gate-and-hot-paths`; CI and bench names only, no engine change).
+  `rtci-rtp` and `rtci-sdp` both named benchmarks "Benchmark Marshal" and "Benchmark
+  Unmarshal ", which run in the same shard, and `scripts/bench-compare.py` kept the last figure
+  per name: RTP packet marshal and unmarshal were never compared (train 38's job 141531462616
+  printed RTP's 36 / 129 ns and compared SDP's 1,608 / 4,087 ns under those names), and the
+  benchmark history mixed the two series. Every benchmark name now starts with its crate's name
+  without `rtci-` (`RTP/Marshal`, `SDP/Marshal`, `RTCP/SenderReport Marshal`,
+  `STUN/BenchmarkMessageIntegrity_AddTo`, `TURN/BenchmarkIsChannelData`; the SRTP, DTLS,
+  interceptor and media names already did and are unchanged). `scripts/check-bench-names.py`
+  (the `Test inventory` job of `cargo.yml`) reads the bench sources and fails on a name without
+  its crate's prefix or given twice; `scripts/bench-compare.py` fails a comparison (exit 2) in
+  which a round prints a name twice, naming both bench targets (`scripts/bench-compare.sh` now
+  writes which target each line came from), and the master history job checks its file the same
+  way. A comparison with a base from before the rename renames the base's lines by
+  `benches/renamed-benchmarks.toml`, so the renamed benchmarks are compared, not reported as
+  new and gone.
+  Performance: bench-4-unique-names
+- **The bench gate compares the AWS-LC provider too** (`conf/perf-1-gate-and-hot-paths`; CI
+  only). `bench.yml` set no `BENCH_FEATURES`, so the SRTP and DTLS benchmarks of the
+  `crypto-aws-lc-rs` provider were never built by the pull-request job: its record overwrites
+  (must-3) were accepted from hand runs, and their allowlist entries were reported stale on every
+  run. A shard of its own, `srtp-dtls-aws-lc`, builds both trees with the feature and runs the
+  benchmarks named `.../aws-lc-rs` (`BENCH_FILTER` of `scripts/bench-compare.sh`, new); the
+  confirmation rounds' relinked builds now use the shard's features too (they built without
+  them). The allowlist's stale entries (zeroize-3, must-3) are removed.
+  Performance: bench-5-aws-lc-shard
 
 ## [0.5.0] - 2026-11-30
 

@@ -3,6 +3,7 @@ use crate::association::state::AssociationState;
 use crate::chunk::chunk_payload_data::{
     ChunkPayloadData, MessageReliability, PayloadProtocolIdentifier,
 };
+use crate::queue::pending_queue::NumberCounters;
 use crate::queue::reassembly_queue::{Chunks, MessagePart, ReassemblyQueue};
 use crate::{ErrorCauseCode, Event, Side};
 use shared::error::{Error, Result};
@@ -747,6 +748,15 @@ impl StreamState {
             self.sequence_number = self.sequence_number.wrapping_add(1);
             self.ordered_mid = self.ordered_mid.wrapping_add(1);
             (ssn, mid)
+        }
+    }
+
+    /// The counters its next message is numbered from.
+    pub(crate) fn number_counters(&self) -> NumberCounters {
+        NumberCounters {
+            ssn: self.sequence_number,
+            ordered_mid: self.ordered_mid,
+            unordered_mid: self.unordered_mid,
         }
     }
 

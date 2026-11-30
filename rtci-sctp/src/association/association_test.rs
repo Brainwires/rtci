@@ -2443,6 +2443,30 @@ mod forward_tsn_unseen_stream_test;
 #[path = "forward_tsn_duplicate_entries_test.rs"]
 mod forward_tsn_duplicate_entries_test;
 
+#[path = "reassembly_cost_test.rs"]
+mod reassembly_cost_test;
+
+#[path = "drift_test.rs"]
+mod drift_test;
+
+#[path = "sack_gap_cost_test.rs"]
+mod sack_gap_cost_test;
+
+#[path = "gap_report_cost_test.rs"]
+mod gap_report_cost_test;
+
+#[path = "reconfig_cost_test.rs"]
+mod reconfig_cost_test;
+
+#[path = "forward_tsn_cost_test.rs"]
+mod forward_tsn_cost_test;
+
+#[path = "send_cost_test.rs"]
+mod send_cost_test;
+
+#[path = "further_cost_test.rs"]
+mod further_cost_test;
+
 #[path = "sack_validation_test.rs"]
 mod sack_validation_test;
 

@@ -77,7 +77,7 @@ impl Association {
         // Advance peer_last_tsn. Drop only the chunks actually queued below the new point and
         // jump straight to it: stepping one TSN at a time let a FORWARD-TSN about 2^31 ahead
         // spin for billions of iterations.
-        while let Some(&front) = self.payload_queue.sorted.front() {
+        while let Some(front) = self.payload_queue.front() {
             if !sna32lte(front, new_cumulative_tsn) || self.payload_queue.pop(front).is_none() {
                 break;
             }

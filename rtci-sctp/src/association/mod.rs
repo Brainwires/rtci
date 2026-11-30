@@ -64,7 +64,7 @@ use log::{debug, error, trace, warn};
 pub use reconfig::ReconfigEvent;
 use reconfig::{IncomingResetWaiting, OwnRequest};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -73,6 +73,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub(crate) mod bundling;
+pub(crate) mod held_reset;
 pub(crate) mod interleaving;
 pub(crate) mod pmtud;
 use pmtud::PathMtuState;
@@ -366,6 +367,8 @@ pub struct AssociationStatus {
 
 /// How many T3-rtx retransmitted TSNs are remembered for SACK loss detection (RFC 9260 6.2).
 const MAX_T3_RETRANSMITTED_KEPT: usize = 512;
+/// Acknowledged TSNs kept for a later report of them as duplicates (`duplicate_bytes`).
+const RECENTLY_ACKNOWLEDGED_KEPT: usize = 4096;
 
 /// Selection is stable even after fragments leave either queue.
 #[derive(Debug, Copy, Clone)]
@@ -481,9 +484,19 @@ pub struct Association {
     reconfig_in_progress: bool,
     /// Requests waiting for the one in flight to be answered.
     reconfig_queue: VecDeque<OwnRequest>,
+    /// The streams of the request at the back of `reconfig_queue` as a set, when it is an
+    /// Outgoing SSN Reset Request other streams may be added to (`None`: not built, or none).
+    queued_back_streams: Option<FxHashSet<(u16, Option<u64>)>>,
+    /// The streams whose sequence numbers (either way) or reassembly queue may have changed
+    /// since the last SSN/TSN reset: every other stream's numbers are 0 (a superset; see
+    /// `reset_all_sequence_numbers`).
+    numbering_dirty: FxHashSet<StreamId>,
     /// The peer's Outgoing SSN Reset Requests not performed yet: its TSN is not reached, or
     /// the application has not read what the streams hold.
     reconfig_requests: HashMap<u32, ParamOutgoingResetRequest>,
+    /// The stream numbers of each request in `reconfig_requests`, as a set: whether a request
+    /// names a stream is asked for each DATA chunk (perf-1: it was a pass over the list).
+    reconfig_request_streams: FxHashMap<u32, FxHashSet<u16>>,
     /// The peer's requests answered for good, each with the chunk it was answered with: a
     /// retransmission gets the same chunk again (RFC 6525 5.2.1).
     completed_reconfig_requests: VecDeque<(u32, ChunkReconfig)>,
@@ -498,7 +511,7 @@ pub struct Association {
     /// DATA held back while a reset of its stream is deferred, or while this side's SSN/TSN
     /// reset is in flight: it belongs to the stream as it is after the reset (RFC 6525 5.2.2
     /// E2). Its bytes count against the receive window.
-    held_reset_data: Vec<ChunkPayloadData>,
+    held_reset_data: held_reset::HeldResetData,
     /// DATA fragments dropped because they could never be part of a complete message
     /// (`ReassemblyQueue::discard_orphans`).
     pub(crate) orphans_dropped: usize,
@@ -557,13 +570,13 @@ pub struct Association {
     /// The TSNs most recently sent again on a retransmission timeout (at most
     /// `MAX_T3_RETRANSMITTED_KEPT`): one the peer then reports as a duplicate shows a lost
     /// SACK (RFC 9260 6.2).
-    t3_retransmitted: VecDeque<u32>,
+    t3_retransmitted: crate::queue::recent_tsns::RecentTsns<(), MAX_T3_RETRANSMITTED_KEPT>,
     /// When the last COOKIE ECHO was sent: the start of the COOKIE ECHO / ERROR exchange a
     /// Cookie Preservative is sized from (RFC 9260 5.2.6).
     cookie_echo_sent_at: Option<Instant>,
     /// The TSN and wire size of DATA chunks acknowledged lately, for the bytes of the
     /// duplicates a SACK reports (RFC 9260 7.2.2). Each counts once.
-    recently_acknowledged: VecDeque<(u32, u32)>,
+    recently_acknowledged: crate::queue::recent_tsns::RecentTsns<u32, RECENTLY_ACKNOWLEDGED_KEPT>,
     /// The first DATA chunk of an association is acknowledged at once (RFC 9260 5.1).
     first_data_received: bool,
     /// Set while a packet is processed whose DATA must be acknowledged at once: it came with
@@ -680,7 +693,40 @@ pub struct Association {
     zero_window_probe_tsn: Option<u32>,
     /// The TSNs the last SACK showed the peer reneged on: they got their one miss indication
     /// there (RFC 9260 6.2.1 D iii), not another from the same SACK's Fast Retransmit count.
-    reneged_in_last_sack: Vec<u32>,
+    reneged_in_last_sack: FxHashSet<u32>,
+    /// The work the Gap Ack Blocks of received SACKs cost: a TSN a block's walk visits, a block
+    /// a TSN is checked against for a renege, a block put in order. What a peer's SACKs cost
+    /// beyond the TSNs they acknowledge.
+    pub(crate) gap_block_work: usize,
+    /// Streams by the highest TSN their reassembly queue holds for reordering
+    /// (`zero_window_renege_candidate`) and by the lowest TSN of a fragment there that may be an
+    /// orphan (`discard_orphaned_fragments`), as keys of `index_tsn_keys`; kept up to date by
+    /// `reindex_stream`, so neither looks at every stream or every TSN (perf-1).
+    held_index: std::collections::BTreeSet<(u64, StreamId)>,
+    /// Streams looked at for orphans (`discard_orphaned_fragments`): what tests bound.
+    pub(crate) discard_visits: usize,
+    /// TSNs looked at per SACK for miss indications (`process_fast_retransmission`) and by
+    /// the retransmission gathers: what the send-side cost tests bound (perf-1, Batch C).
+    pub(crate) miss_scan_work: usize,
+    /// Entries looked at for the zero window renege's candidate (perf-1).
+    pub(crate) renege_lookups: usize,
+    /// Every stream holding data was checked for parts at the one-byte threshold
+    /// (`offer_partial_delivery`), and nothing was checked at another threshold since.
+    parts_offered_at_one: bool,
+    /// Streams `offer_partial_delivery` checked (tests bound it).
+    pub(crate) offer_visits: usize,
+    /// Streams a FORWARD TSN visited for its unordered data, and part-readable streams
+    /// checked again when it moved the partial delivery threshold (perf-1: every stream
+    /// holding data was visited).
+    pub(crate) forward_visits: usize,
+    held_noted: FxHashMap<StreamId, u64>,
+    orphan_index: std::collections::BTreeSet<(u64, StreamId)>,
+    orphan_noted: FxHashMap<StreamId, u64>,
+    /// The streams a FORWARD TSN changes, by the TSN it must reach
+    /// (`ReassemblyQueue::unordered_forward_tsn`), so that one visits only them.
+    forward_index: std::collections::BTreeSet<(u64, StreamId)>,
+    forward_noted: FxHashMap<StreamId, u64>,
+    index_tsn_keys: crate::queue::reassembly_queue::SerialKeys,
     /// A SHUTDOWN's Cumulative TSN Ack is being taken as a SACK without Gap Ack Blocks.
     acknowledging_by_shutdown: bool,
     /// The a_rwnd of the last SACK sent (of the INIT or INIT ACK before any).
@@ -790,12 +836,15 @@ impl Default for Association {
             reconfig_in_flight: None,
             reconfig_in_progress: false,
             reconfig_queue: VecDeque::new(),
+            queued_back_streams: None,
+            numbering_dirty: FxHashSet::default(),
             reconfig_requests: HashMap::default(),
+            reconfig_request_streams: FxHashMap::default(),
             completed_reconfig_requests: VecDeque::new(),
             peer_rsn_window: None,
             peer_supports_reconfig: true,
             incoming_resets_waiting: HashMap::default(),
-            held_reset_data: vec![],
+            held_reset_data: held_reset::HeldResetData::default(),
             orphans_dropped: 0,
             last_orphan_tsn: None,
             tsn_reset_requested: false,
@@ -824,9 +873,9 @@ impl Default for Association {
             random: RandomSource::default(),
             valid_cookie_life: Duration::from_secs(60),
             stale_cookie_restarts: 0,
-            t3_retransmitted: VecDeque::new(),
+            t3_retransmitted: crate::queue::recent_tsns::RecentTsns::new(),
             cookie_echo_sent_at: None,
-            recently_acknowledged: VecDeque::new(),
+            recently_acknowledged: crate::queue::recent_tsns::RecentTsns::new(),
             first_data_received: false,
             sack_packet_immediately: false,
             discard_rest_of_packet: false,
@@ -841,7 +890,7 @@ impl Default for Association {
             pmtud: None,
 
             payload_queue: PayloadQueue::default(),
-            inflight_queue: PayloadQueue::default(),
+            inflight_queue: PayloadQueue::for_sending(),
             pending_queue: PendingQueue::default(),
             control_queue: VecDeque::default(),
             stream_queue: VecDeque::default(),
@@ -884,7 +933,21 @@ impl Default for Association {
             fast_retransmit_marked: vec![],
             zero_window_probe_at: None,
             zero_window_probe_tsn: None,
-            reneged_in_last_sack: vec![],
+            reneged_in_last_sack: FxHashSet::default(),
+            gap_block_work: 0,
+            held_index: Default::default(),
+            discard_visits: 0,
+            miss_scan_work: 0,
+            renege_lookups: 0,
+            parts_offered_at_one: false,
+            offer_visits: 0,
+            forward_visits: 0,
+            held_noted: FxHashMap::default(),
+            orphan_index: Default::default(),
+            orphan_noted: FxHashMap::default(),
+            forward_index: Default::default(),
+            forward_noted: FxHashMap::default(),
+            index_tsn_keys: Default::default(),
             acknowledging_by_shutdown: false,
             last_advertised_window: 0,
             received_since_sack: 0,
@@ -1872,14 +1935,12 @@ impl Association {
     /// unregister_stream un-registers a stream from the association
     /// The caller should hold the association write lock.
     fn unregister_stream(&mut self, stream_identifier: StreamId, reason: AssociationError) {
-        if let Some(s) = self.streams.get_mut(&stream_identifier) {
+        if let Some(s) = self.streams.get(&stream_identifier) {
             // What the stream wrote and has not sent yet still goes, numbered by the stream
-            // it was written to.
-            let generation = s.generation;
+            // it was written to: from its counters, as each message reaches the head of the
+            // queue.
             self.pending_queue
-                .number_messages(stream_identifier, generation, false, |unordered| {
-                    s.next_message_numbers(unordered)
-                });
+                .retire(stream_identifier, s.generation, s.number_counters());
         }
         if let Some(mut s) = self.streams.remove(&stream_identifier) {
             debug!("[{}] unregister_stream {}", self.side, stream_identifier);
@@ -3479,7 +3540,7 @@ impl Association {
         }
         let mut chunks = vec![];
         for tsn in chosen {
-            if let Some(c) = self.inflight_queue.get_mut(tsn)
+            if let Some(mut c) = self.inflight_queue.get_mut(tsn)
                 && c.is_outstanding()
             {
                 c.retransmit = false;
@@ -3942,7 +4003,7 @@ impl Association {
                     && self
                         .payload_queue
                         .get_last_tsn_received()
-                        .is_some_and(|last_tsn| sna32lt(d.tsn, *last_tsn))
+                        .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn))
                 {
                     let held = self.bytes_in_reassembly_queues();
                     let limit = self.max_receive_buffer_size as usize
@@ -3965,7 +4026,7 @@ impl Association {
                         && self
                             .payload_queue
                             .get_last_tsn_received()
-                            .is_none_or(|last_tsn| sna32gt(d.tsn, *last_tsn)))
+                            .is_none_or(|last_tsn| sna32gt(d.tsn, last_tsn)))
                 {
                     // RFC 9260 6.2: "When the receiver's advertised window is 0, the receiver
                     // MUST drop any new incoming DATA chunk with a TSN larger than the largest
@@ -3991,7 +4052,7 @@ impl Association {
                     let fills_gap = self
                         .payload_queue
                         .get_last_tsn_received()
-                        .is_some_and(|last_tsn| sna32lt(d.tsn, *last_tsn));
+                        .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn));
 
                     // The second is the next in-sequence chunk when nothing is readable at
                     // all, and it is what keeps a full buffer from becoming permanent. Bytes
@@ -4110,19 +4171,81 @@ impl Association {
     /// stream's reassembly queue still holds in a message that is not readable whole and not
     /// in partial delivery (`ReassemblyQueue::remove_held`); a chunk the application can read
     /// now, has read part of, or that waits for a stream reset is not held for reordering.
-    fn zero_window_renege_candidate(&self) -> Option<(u32, StreamId, usize)> {
-        self.payload_queue.sorted.iter().rev().find_map(|&tsn| {
-            let c = self.payload_queue.get(tsn)?;
-            if c.user_data.is_empty() {
-                return None;
+    fn zero_window_renege_candidate(&mut self) -> Option<(u32, StreamId, usize)> {
+        // The stream holding the highest such TSN, from `held_index` (each entry checked against
+        // its queue, refreshed when it is out of date), instead of every TSN above the
+        // cumulative TSN in turn, each asked of every message of its stream (perf-1).
+        loop {
+            self.renege_lookups += 1;
+            let &(key, id) = self.held_index.last()?;
+            let fresh = self
+                .streams
+                .get(&id)
+                .and_then(|s| s.reassembly_queue.max_held_tsn());
+            match fresh {
+                Some(tsn) if self.index_key(tsn) == key => {
+                    if !sna32gt(tsn, self.peer_last_tsn) {
+                        return None;
+                    }
+                    let c = self.payload_queue.get(tsn)?;
+                    if c.user_data.is_empty() || c.stream_identifier != id {
+                        return None;
+                    }
+                    return Some((tsn, id, c.user_data.len()));
+                }
+                _ => {
+                    let before = (key, id);
+                    self.note_stream_index(id);
+                    if self.held_index.last() == Some(&before) {
+                        // Not expected: the entry did not move. Leave it out.
+                        self.held_index.remove(&before);
+                        self.held_noted.remove(&id);
+                    }
+                }
             }
-            let s = self.streams.get(&c.stream_identifier)?;
-            s.reassembly_queue.is_held_for_reordering(tsn).then_some((
-                tsn,
-                c.stream_identifier,
-                c.user_data.len(),
-            ))
-        })
+        }
+    }
+
+    /// `tsn` as a key of the association's TSN indexes, near the cumulative TSN.
+    fn index_key(&self, tsn: u32) -> u64 {
+        self.index_tsn_keys.key32(tsn)
+    }
+
+    /// Brings stream `id`'s entries in `held_index` and `orphan_index` up to date.
+    pub(crate) fn note_stream_index(&mut self, id: StreamId) {
+        let cum = self.index_tsn_keys.key32(self.peer_last_tsn);
+        self.index_tsn_keys.note(cum);
+        let (held, orphan, forward) = self.streams.get(&id).map_or((None, None, None), |s| {
+            (
+                s.reassembly_queue.max_held_tsn(),
+                s.reassembly_queue.orphan_candidate_tsn(),
+                s.reassembly_queue.unordered_forward_tsn(),
+            )
+        });
+        let forward = forward.map(|tsn| self.index_key(tsn));
+        if let Some(old) = self.forward_noted.remove(&id) {
+            self.forward_index.remove(&(old, id));
+        }
+        if let Some(key) = forward {
+            self.forward_index.insert((key, id));
+            self.forward_noted.insert(id, key);
+        }
+        let held = held.map(|tsn| self.index_key(tsn));
+        let orphan = orphan.map(|tsn| self.index_key(tsn));
+        if let Some(old) = self.held_noted.remove(&id) {
+            self.held_index.remove(&(old, id));
+        }
+        if let Some(key) = held {
+            self.held_index.insert((key, id));
+            self.held_noted.insert(id, key);
+        }
+        if let Some(old) = self.orphan_noted.remove(&id) {
+            self.orphan_index.remove(&(old, id));
+        }
+        if let Some(key) = orphan {
+            self.orphan_index.insert((key, id));
+            self.orphan_noted.insert(id, key);
+        }
     }
 
     /// Drops the chunk with `tsn`, held for reordering on `stream` (see
@@ -4221,8 +4344,8 @@ impl Association {
                      messages, {} unordered fragments, in partial delivery: {}",
                     q.get_num_bytes(),
                     q.ordered
-                        .iter()
-                        .map(|c| (c.ssn, c.mid, c.chunks.len(), c.is_complete()))
+                        .values()
+                        .map(|c| (c.ssn, c.mid, c.fragment_count(), c.is_complete()))
                         .collect::<Vec<_>>(),
                     q.next_ssn,
                     q.next_mid,
@@ -4263,15 +4386,36 @@ impl Association {
     /// (`ReassemblyQueue::discard_orphans`).
     fn discard_orphaned_fragments(&mut self) {
         let cumulative_tsn = self.peer_last_tsn;
-        let ids: Vec<StreamId> = self.streams_with_data.iter().copied().collect();
-        for id in ids {
-            let Some(s) = self.streams.get_mut(&id) else {
+        // Only the streams that hold a candidate at or below the cumulative TSN plus one
+        // (`orphan_index`), not every stream with data (perf-1).
+        let cum = self.index_tsn_keys.key32(cumulative_tsn);
+        self.index_tsn_keys.note(cum);
+        let mut seen = FxHashSet::default();
+        while let Some(&(key, id)) = self.orphan_index.first() {
+            if key > cum + 1 {
+                break;
+            }
+            if !seen.insert(id) {
+                // Not expected: a stream still a candidate after its pass. Leave it out.
+                self.orphan_index.remove(&(key, id));
+                self.orphan_noted.remove(&id);
                 continue;
+            }
+            self.discard_orphans_of(id, cumulative_tsn);
+            self.note_stream_index(id);
+        }
+    }
+
+    fn discard_orphans_of(&mut self, id: StreamId, cumulative_tsn: u32) {
+        self.discard_visits += 1;
+        {
+            let Some(s) = self.streams.get_mut(&id) else {
+                return;
             };
             let bytes_before = s.get_num_bytes_in_reassembly_queue();
             let dropped = s.reassembly_queue.discard_orphans(cumulative_tsn);
             if dropped == 0 {
-                continue;
+                return;
             }
             let readable = s.reassembly_queue.is_readable();
             self.orphans_dropped += dropped;
@@ -4348,8 +4492,7 @@ impl Association {
         // again on a retransmission timeout and that the peer reports as a duplicate had
         // reached the peer before: the SACK that said so was lost (or came after the RTO).
         for tsn in &d.duplicate_tsn {
-            if let Some(i) = self.t3_retransmitted.iter().position(|t| t == tsn) {
-                self.t3_retransmitted.remove(i);
+            if self.t3_retransmitted.take(*tsn).is_some() {
                 self.stats.inc_sack_losses();
             }
         }
@@ -4548,6 +4691,7 @@ impl Association {
         // names for it (RFC 3758 3.5: an entry carries "the largest stream sequence number in
         // this stream being skipped"): a chunk that names one stream thousands of times
         // would otherwise cost a pass over its reassembly queue per entry.
+        let threshold_before = self.partial_delivery_threshold();
         let forwarded = largest_per_stream(
             c.streams
                 .iter()
@@ -4574,12 +4718,22 @@ impl Association {
         }
 
         // TSN may be forwarded for unordered chunks. ForwardTSN chunk does not
-        // report which stream identifier it skipped for unordered chunks.
-        // Therefore, we need to broadcast this event to all existing streams for
-        // unordered chunks. A stream with an empty reassembly queue has nothing to
-        // forward and nothing to read, so only the streams holding data are visited.
-        let with_data: Vec<StreamId> = self.streams_with_data.iter().copied().collect();
-        for id in with_data {
+        // report which stream identifier it skipped for unordered chunks, so every stream
+        // whose unordered data it changes is visited: those `forward_index` holds at or below
+        // the new cumulative TSN (an unordered fragment there, or the next fragment of an
+        // unordered message in partial delivery). Each is announced again when readable, as
+        // the streams named above are. A stream the chunk does not change is not visited (it
+        // was: every stream holding data, each announced Readable again when it was readable
+        // and checked again for parts; perf-1): it was announced when its data became
+        // readable, and its parts are checked again below if the chunk moved the threshold.
+        let reached = self.index_key(c.new_cumulative_tsn);
+        let changed: Vec<StreamId> = self
+            .forward_index
+            .range(..=(reached, StreamId::MAX))
+            .map(|&(_, id)| id)
+            .collect();
+        for id in changed {
+            self.forward_visits += 1;
             if let Some(s) = self.streams.get_mut(&id) {
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
                 s.handle_forward_tsn_for_unordered(c.new_cumulative_tsn);
@@ -4589,7 +4743,18 @@ impl Association {
                     }));
                 }
                 self.reindex_stream(id, bytes_before);
+            } else {
+                // A stream gone since it was noted: its entry goes.
+                self.note_stream_index(id);
             }
+        }
+        // The bytes freed may have moved the partial delivery threshold: a stream that could
+        // be read in parts at the old one is checked at the new one. (A FORWARD TSN only frees
+        // bytes and makes messages readable, so the threshold can only rise, from one byte
+        // with the window closed to the partial delivery point: no stream becomes newly
+        // readable in parts by it, and none is announced here.)
+        if self.partial_delivery_threshold() != threshold_before {
+            self.recheck_part_readable();
         }
 
         // A stored reset request the new cumulative TSN reached is performed now, after the
@@ -4739,7 +4904,7 @@ impl Association {
                 "[{}] packetloss: {}",
                 self.side,
                 self.payload_queue
-                    .get_gap_ack_blocks_string(self.peer_last_tsn)
+                    .get_gap_ack_blocks_string(self.peer_last_tsn, self.sack_room())
             );
         }
 
@@ -4770,12 +4935,10 @@ impl Association {
         let mut total_bytes_acked = 0;
         let mut newly_acked_data = false;
         // Abandoned DATA can precede the earliest outstanding TSN. RFC 9260
-        // 6.3.2 R3 applies to that outstanding DATA, including gap acknowledgments.
-        let earliest_outstanding = self.inflight_queue.sorted.iter().copied().find(|tsn| {
-            self.inflight_queue
-                .get(*tsn)
-                .is_some_and(ChunkPayloadData::is_outstanding)
-        });
+        // 6.3.2 R3 applies to that outstanding DATA, including gap acknowledgments. From the
+        // index of outstanding TSNs (perf-1: a pass from the lowest TSN in flight, over every
+        // TSN acknowledged or abandoned before it).
+        let earliest_outstanding = self.inflight_queue.first_outstanding();
 
         // New ack point, so pop all ACKed packets from inflight_queue
         // We add 1 because the "currentAckPoint" has already been popped from the inflight queue
@@ -4847,25 +5010,24 @@ impl Association {
         // this SACK neither covers cumulatively nor in a block was reneged on by the
         // receiver: it is outstanding again, counts one miss indication towards Fast
         // Retransmit, and T3-rtx runs if it was not running.
-        let gap_acknowledged = if self.acknowledging_by_shutdown {
+        // What the blocks cover, in order and merged: a block repeated, overlapping another or
+        // out of order covers what it covers once (perf-1, review item S2: each TSN was checked
+        // against every block). The TSNs reneged on are those gap-acknowledged in the offsets
+        // between the ranges covered, found in the index (perf-1, Batch C: every TSN
+        // gap-acknowledged was checked, per SACK).
+        let coverage = gap_coverage(&d.gap_ack_blocks);
+        self.gap_block_work += d.gap_ack_blocks.len();
+        let reneged: Vec<u32> = if self.acknowledging_by_shutdown {
             vec![]
         } else {
-            self.inflight_queue.gap_acknowledged()
+            self.inflight_queue
+                .gap_acknowledged_outside(d.cumulative_tsn_ack, &coverage)
         };
-        let reneged: Vec<u32> = gap_acknowledged
-            .into_iter()
-            .filter(|tsn| {
-                sna32gt(*tsn, d.cumulative_tsn_ack)
-                    && !d.gap_ack_blocks.iter().any(|g| {
-                        let offset = tsn.wrapping_sub(d.cumulative_tsn_ack);
-                        offset >= u32::from(g.start) && offset <= u32::from(g.end)
-                    })
-            })
-            .collect();
+        self.gap_block_work += reneged.len() + coverage.len() + 1;
         for tsn in &reneged {
             if self.inflight_queue.renege(*tsn) {
                 debug!("[{}] SACK: the peer reneged on TSN {}", self.side, tsn);
-                if let Some(c) = self.inflight_queue.get_mut(*tsn)
+                if let Some(mut c) = self.inflight_queue.get_mut(*tsn)
                     && c.miss_indicator < 3
                 {
                     c.miss_indicator += 1;
@@ -4879,72 +5041,90 @@ impl Association {
             self.timers
                 .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
         }
-        self.reneged_in_last_sack = reneged;
+        self.reneged_in_last_sack = reneged.into_iter().collect();
 
-        // Record peer acknowledgments independently of local payload release.
+        // Record peer acknowledgments independently of local payload release. Each block in the
+        // order received, and of it only the TSNs no block before it covered: walking those
+        // again did nothing (each TSN is acknowledged once), and a peer could repeat one block
+        // over every TSN in flight as often as the chunk holds blocks.
+        // Of those, only the TSNs not acknowledged yet, found in the index: one acknowledged
+        // already is left as it is (perf-1, Batch C: a SACK repeating the blocks of the one
+        // before walked every TSN they cover again). A TSN not in flight (past the last sent)
+        // ends the SACK with an error where the walk reached it, as it did.
+        let mut walked = BTreeMap::new();
         for g in &d.gap_ack_blocks {
-            for i in g.start..=g.end {
-                let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
+            for (start, end) in not_yet_walked(&mut walked, g.start, g.end) {
                 // Offset 0 is the Cumulative TSN Ack itself, which the SACK has acknowledged
-                // already: a TSN this side sent, so no reason to abort (RFC 9260 12.4 is for
-                // a TSN "that has not been sent"). It was taken for one.
-                if i == 0 {
+                // already: a TSN this side sent, so no reason to abort (RFC 9260 12.4 is for a
+                // TSN "that has not been sent"). It was taken for one.
+                let start = start.max(1);
+                if start > end {
                     continue;
                 }
+                let first = d.cumulative_tsn_ack.wrapping_add(u32::from(start));
+                let len = u64::from(end - start) + 1;
+                self.gap_block_work += 1;
+                let missing = self.inflight_queue.first_missing(first, len);
+                let present = missing.map_or(len, |m| u64::from(m.wrapping_sub(first)));
+                for tsn in self.inflight_queue.unacknowledged_in(first, present) {
+                    self.gap_block_work += 1;
+                    let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
+                    let wire = if newly_acknowledged {
+                        self.inflight_queue.get(tsn).map_or(0, counted_wire_size) as i64
+                    } else {
+                        0
+                    };
+                    // The payload stays until the Cumulative TSN Ack covers it: the receiver
+                    // may renege on what a Gap Ack Block acknowledged (RFC 9260 6.2.1).
+                    let n_bytes_acked = if newly_acknowledged {
+                        self.inflight_queue.hold_acknowledged(tsn) as i64
+                    } else {
+                        0
+                    };
 
-                let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
-                let wire = if newly_acknowledged {
-                    self.inflight_queue.get(tsn).map_or(0, counted_wire_size) as i64
-                } else {
-                    0
-                };
-                // The payload stays until the Cumulative TSN Ack covers it: the receiver
-                // may renege on what a Gap Ack Block acknowledged (RFC 9260 6.2.1).
-                let n_bytes_acked = if newly_acknowledged {
-                    self.inflight_queue.hold_acknowledged(tsn) as i64
-                } else {
-                    0
-                };
+                    if let Some(c) = self.inflight_queue.get(tsn) {
+                        if newly_acknowledged {
+                            newly_acked_data |= c.nsent > 0;
+                            total_bytes_acked += wire;
+                            if self.is_current_stream_data(c) {
+                                *bytes_acked_per_stream
+                                    .entry(c.stream_identifier)
+                                    .or_default() += n_bytes_acked;
+                            }
 
-                if let Some(c) = self.inflight_queue.get(tsn) {
-                    if newly_acknowledged {
-                        newly_acked_data |= c.nsent > 0;
-                        total_bytes_acked += wire;
-                        if self.is_current_stream_data(c) {
-                            *bytes_acked_per_stream
-                                .entry(c.stream_identifier)
-                                .or_default() += n_bytes_acked;
-                        }
+                            trace!("[{}] tsn={} has been sacked", self.side, c.tsn);
 
-                        trace!("[{}] tsn={} has been sacked", self.side, c.tsn);
+                            // RFC 9260 6.3.1 C4, C5: as for the cumulative TSN above, one
+                            // measurement per round trip and none across a retransmission.
+                            if !c.abandoned()
+                                && c.nsent == 1
+                                && sna32gte(c.tsn, self.min_tsn2measure_rtt)
+                            {
+                                self.min_tsn2measure_rtt = self.my_next_tsn;
+                                if let Some(since) = &c.since {
+                                    let rtt = now.duration_since(*since);
+                                    let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
+                                    trace!(
+                                        "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
+                                        self.side,
+                                        rtt.as_millis(),
+                                        srtt,
+                                        self.rto_mgr.get_rto()
+                                    );
+                                } else {
+                                    error!("[{}] invalid c.since", self.side);
+                                }
+                            }
 
-                        // RFC 9260 6.3.1 C4, C5: as for the cumulative TSN above, one
-                        // measurement per round trip and none across a retransmission.
-                        if !c.abandoned()
-                            && c.nsent == 1
-                            && sna32gte(c.tsn, self.min_tsn2measure_rtt)
-                        {
-                            self.min_tsn2measure_rtt = self.my_next_tsn;
-                            if let Some(since) = &c.since {
-                                let rtt = now.duration_since(*since);
-                                let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
-                                trace!(
-                                    "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
-                                    self.side,
-                                    rtt.as_millis(),
-                                    srtt,
-                                    self.rto_mgr.get_rto()
-                                );
-                            } else {
-                                error!("[{}] invalid c.since", self.side);
+                            if sna32lt(htna, tsn) {
+                                htna = tsn;
                             }
                         }
-
-                        if sna32lt(htna, tsn) {
-                            htna = tsn;
-                        }
+                    } else {
+                        return Err(Error::ErrTsnRequestNotExist);
                     }
-                } else {
+                }
+                if missing.is_some() {
                     return Err(Error::ErrTsnRequestNotExist);
                 }
             }
@@ -5050,12 +5230,8 @@ impl Association {
     /// Remembers that the chunk `tsn`, `wire` bytes on the wire, was acknowledged, for a
     /// duplicate report of it later (`duplicate_bytes`).
     fn note_acknowledged(&mut self, tsn: u32, wire: usize) {
-        const KEPT: usize = 4096;
-        if self.recently_acknowledged.len() >= KEPT {
-            self.recently_acknowledged.pop_front();
-        }
         self.recently_acknowledged
-            .push_back((tsn, u32::try_from(wire).unwrap_or(u32::MAX)));
+            .push(tsn, u32::try_from(wire).unwrap_or(u32::MAX));
     }
 
     /// The wire bytes of the chunks a SACK reports as duplicates (RFC 9260 7.2.2), each chunk
@@ -5063,12 +5239,7 @@ impl Association {
     fn duplicate_bytes(&mut self, duplicates: &[u32]) -> u32 {
         let mut bytes = 0u32;
         for tsn in duplicates {
-            if let Some(at) = self
-                .recently_acknowledged
-                .iter()
-                .position(|(acked, _)| acked == tsn)
-                && let Some((_, wire)) = self.recently_acknowledged.remove(at)
-            {
+            if let Some(wire) = self.recently_acknowledged.take(*tsn) {
                 bytes = bytes.saturating_add(wire);
             }
         }
@@ -5142,8 +5313,22 @@ impl Association {
         // TSN (RFC 3758 3.5 C1-C3) without waiting for the timer.
         let recovering = self.in_fast_recovery;
 
-        let mut tsn = cum_tsn_ack_point.wrapping_add(1);
-        while sna32lt(tsn, max_tsn) {
+        // The TSNs from the Cumulative TSN Ack Point up to (not including) `max_tsn`, each
+        // in flight (a TSN not in flight ends the SACK with an error where the walk reached
+        // it): of them only the outstanding ones with fewer than three miss indications can
+        // change, found in the index (perf-1, Batch C: every TSN of the range was walked, for
+        // each SACK, acknowledged or saturated as it was).
+        let first = cum_tsn_ack_point.wrapping_add(1);
+        let len = if sna32lt(first, max_tsn) {
+            u64::from(max_tsn.wrapping_sub(first))
+        } else {
+            0
+        };
+        let missing = self.inflight_queue.first_missing(first, len);
+        let present = missing.map_or(len, |m| u64::from(m.wrapping_sub(first)));
+        let candidates = self.inflight_queue.miss_open_in(first, present);
+        self.miss_scan_work += candidates.len() + 1;
+        for tsn in candidates {
             let reneged = self.reneged_in_last_sack.contains(&tsn);
             let Some(c) = self.inflight_queue.get(tsn) else {
                 return Err(Error::ErrTsnRequestNotExist);
@@ -5152,7 +5337,8 @@ impl Association {
                 && self.use_forward_tsn
                 && c.is_outstanding()
                 && self.retransmission_policy_exhausted(c, now, true);
-            if let Some(c) = self.inflight_queue.get_mut(tsn)
+            let inflight_bytes = self.inflight_queue.get_num_bytes();
+            if let Some(mut c) = self.inflight_queue.get_mut(tsn)
                 && c.is_outstanding()
                 && c.miss_indicator < 3
                 && !reneged
@@ -5189,15 +5375,13 @@ impl Association {
 
                     trace!(
                         "[{}] updated cwnd={} ssthresh={} inflight={} (FR)",
-                        self.side,
-                        self.cwnd,
-                        self.ssthresh,
-                        self.inflight_queue.get_num_bytes()
+                        self.side, self.cwnd, self.ssthresh, inflight_bytes
                     );
                 }
             }
-
-            tsn = tsn.wrapping_add(1);
+        }
+        if missing.is_some() {
+            return Err(Error::ErrTsnRequestNotExist);
         }
 
         Ok(())
@@ -5390,6 +5574,7 @@ impl Association {
     /// Every change to a reassembly queue goes through here, so the receive window and
     /// "is anything readable" cost the same however many streams the peer opened.
     pub(crate) fn reindex_stream(&mut self, id: StreamId, bytes_before: usize) {
+        self.numbering_dirty.insert(id);
         let (bytes_after, readable, holds_data, aborted) = match self.streams.get_mut(&id) {
             Some(s) => (
                 s.get_num_bytes_in_reassembly_queue(),
@@ -5428,6 +5613,17 @@ impl Association {
             self.streams_with_data.remove(&id);
         }
         self.reindex_parts(id, readable);
+        self.note_stream_index(id);
+    }
+
+    /// Checks each stream readable in parts again at the current partial delivery threshold.
+    pub(crate) fn recheck_part_readable(&mut self) {
+        let parts: Vec<StreamId> = self.part_readable_streams.iter().copied().collect();
+        for id in parts {
+            self.forward_visits += 1;
+            let readable = self.readable_streams.contains(&id);
+            self.reindex_parts(id, readable);
+        }
     }
 
     /// Brings `part_readable_streams` up to date for stream `id`, and announces a stream
@@ -5435,10 +5631,13 @@ impl Association {
     /// which `StreamEvent::Readable` is raised for where the message completes).
     fn reindex_parts(&mut self, id: StreamId, readable: bool) {
         let threshold = self.partial_delivery_threshold();
+        if threshold != 1 {
+            self.parts_offered_at_one = false;
+        }
         let parts = !readable
             && self
                 .streams
-                .get(&id)
+                .get_mut(&id)
                 .is_some_and(|s| s.reassembly_queue.part_readable(threshold));
         if parts {
             if self.part_readable_streams.insert(id) {
@@ -5467,10 +5666,21 @@ impl Association {
 
     /// The receive buffer may have run out of space: every stream that holds the first
     /// fragments of a message is announced, so the application can take them in parts.
+    ///
+    /// Each stream is checked once per stretch of the one-byte threshold: a stream that
+    /// changes after that is checked again by `reindex_stream` (`reindex_parts`), at the
+    /// threshold of that moment, and any check at another threshold ends the stretch
+    /// (perf-1: every stream holding data was checked again after every DATA chunk while
+    /// the window stayed closed).
     pub(crate) fn offer_partial_delivery(&mut self) {
         if self.partial_delivery_threshold() > 1 || self.partial_delivery_point <= 1 {
+            self.parts_offered_at_one = false;
             return;
         }
+        if self.parts_offered_at_one {
+            return;
+        }
+        self.parts_offered_at_one = true;
         let candidates: Vec<StreamId> = self
             .streams_with_data
             .iter()
@@ -5480,6 +5690,7 @@ impl Association {
             })
             .collect();
         for id in candidates {
+            self.offer_visits += 1;
             self.reindex_parts(id, false);
         }
     }
@@ -5718,12 +5929,17 @@ impl Association {
             let mut to_fast_retrans: Vec<ChunkPayloadData> = vec![];
             let mut fast_retrans_size = COMMON_HEADER_SIZE;
 
-            let mut i = 0;
+            // The candidates in TSN order from the index (perf-1, Batch C: a walk from the
+            // Cumulative TSN Ack Point over every TSN in flight that is not one).
+            let mut from = self.cumulative_tsn_ack_point.wrapping_add(1);
             loop {
-                let tsn = self.cumulative_tsn_ack_point.wrapping_add(i + 1);
+                self.miss_scan_work += 1;
+                let Some(tsn) = self.inflight_queue.next_fast_candidate(from) else {
+                    break; // end of pending data
+                };
+                from = tsn.wrapping_add(1);
                 if let Some(c) = self.inflight_queue.get(tsn) {
                     if !c.is_fast_retransmit_candidate() {
-                        i += 1;
                         continue;
                     }
 
@@ -5742,7 +5958,6 @@ impl Association {
                                     .iter()
                                     .map(|c| c.wire_size() as u32)
                                     .sum::<u32>();
-                            i += 1;
                             continue;
                         }
                         Ok(false) => {}
@@ -5781,7 +5996,6 @@ impl Association {
                 if let Some(c) = self.inflight_queue.get(tsn) {
                     to_fast_retrans.push(c.clone());
                 }
-                i += 1;
             }
 
             // RFC 9260 7.2.4 step 5: the chunks marked for retransmission that did not fit
@@ -5793,7 +6007,7 @@ impl Association {
                 if to_fast_retrans.iter().any(|c| c.tsn == tsn) {
                     continue;
                 }
-                if let Some(c) = self.inflight_queue.get_mut(tsn)
+                if let Some(mut c) = self.inflight_queue.get_mut(tsn)
                     && c.is_fast_retransmit_candidate()
                 {
                     c.no_fast_retransmit = true;
@@ -5804,11 +6018,7 @@ impl Association {
 
             // RFC 9260 7.2.4 step 4: T3-rtx starts over when the first outstanding chunk is
             // among those retransmitted (the count of its expiries is kept).
-            let earliest_outstanding = self.inflight_queue.sorted.iter().copied().find(|tsn| {
-                self.inflight_queue
-                    .get(*tsn)
-                    .is_some_and(ChunkPayloadData::is_outstanding)
-            });
+            let earliest_outstanding = self.inflight_queue.first_outstanding();
             if earliest_outstanding.is_some()
                 && to_fast_retrans.first().map(|c| c.tsn) == earliest_outstanding
             {
@@ -5823,7 +6033,7 @@ impl Association {
                 self.min_tsn2measure_rtt = self.my_next_tsn;
             }
             for chunk in &mut to_fast_retrans {
-                if let Some(c) = self.inflight_queue.get_mut(chunk.tsn) {
+                if let Some(mut c) = self.inflight_queue.get_mut(chunk.tsn) {
                     c.nsent += 1;
                     chunk.nsent = c.nsent;
                     self.stats.inc_retransmissions();
@@ -5935,11 +6145,7 @@ impl Association {
             // cannot report: the peer then knows what arrived beyond it and need not send it
             // again.
             let mut chunks: Vec<Box<dyn Chunk>> = vec![];
-            if !self
-                .payload_queue
-                .get_gap_ack_blocks(self.peer_last_tsn)
-                .is_empty()
-            {
+            if self.payload_queue.has_gap_ack_blocks() {
                 chunks.push(Box::new(self.create_selective_ack_chunk()));
             }
             chunks.push(Box::new(shutdown));
@@ -6012,16 +6218,24 @@ impl Association {
         let mut retransmitted = 0usize;
         let mut chunks: Vec<ChunkPayloadData> = vec![];
         let mut done = false;
-        let mut i = 0;
+        // The chunks marked, in TSN order from the index (perf-1, Batch C: a walk from the
+        // Cumulative TSN Ack Point over every TSN in flight, on every call while chunks wait
+        // for the window). The first TSN after the Cumulative TSN Ack Point may go as a zero
+        // window probe.
+        let first = self.cumulative_tsn_ack_point.wrapping_add(1);
+        let mut from = first;
         // Assume we will re-send every flagged chunk; flip back on if we stop
         // early (a marked chunk that doesn't fit awnd, or a zero-window probe)
         // so the next gather_outbound still scans.
         let mut chunks_remaining = false;
         while !done {
-            let tsn = self.cumulative_tsn_ack_point.wrapping_add(i + 1);
+            self.miss_scan_work += 1;
+            let Some(tsn) = self.inflight_queue.next_marked_for_retransmission(from) else {
+                break; // end of pending data
+            };
+            from = tsn.wrapping_add(1);
             if let Some(c) = self.inflight_queue.get(tsn) {
                 if !c.retransmit {
-                    i += 1;
                     continue;
                 }
 
@@ -6042,7 +6256,6 @@ impl Association {
                     retransmitted = chunks.iter().map(|c| c.user_data.len()).sum::<usize>();
                     packet_size = COMMON_HEADER_SIZE as usize
                         + chunks.iter().map(|c| c.wire_size()).sum::<usize>();
-                    i += 1;
                     continue;
                 }
                 let Some(c) = self.inflight_queue.get(tsn) else {
@@ -6056,7 +6269,7 @@ impl Association {
                 }
                 packet_size += wire;
 
-                if i == 0 && self.rwnd < c.user_data.len() as u32 {
+                if tsn == first && self.rwnd < c.user_data.len() as u32 {
                     // Send it as a zero window probe
                     done = true;
                     chunks_remaining = true;
@@ -6079,7 +6292,6 @@ impl Association {
             if let Some(c) = self.inflight_queue.get(tsn) {
                 chunks.push(c.clone());
             }
-            i += 1;
         }
 
         // Cleared once the whole in-flight window has been rescanned with nothing
@@ -6096,7 +6308,7 @@ impl Association {
         // A later candidate can abandon an earlier fragment already selected
         // into this batch. Commit attempts only after whole-message retirement.
         for chunk in &mut chunks {
-            if let Some(c) = self.inflight_queue.get_mut(chunk.tsn) {
+            if let Some(mut c) = self.inflight_queue.get_mut(chunk.tsn) {
                 c.retransmit = false;
                 c.nsent += 1;
                 chunk.nsent = c.nsent;
@@ -6104,10 +6316,7 @@ impl Association {
                 if c.reliability.limits_retransmission() {
                     self.stats.inc_partially_reliable_retransmissions();
                 }
-                if self.t3_retransmitted.len() == MAX_T3_RETRANSMITTED_KEPT {
-                    self.t3_retransmitted.pop_front();
-                }
-                self.t3_retransmitted.push_back(chunk.tsn);
+                self.t3_retransmitted.push(chunk.tsn, ());
                 // RFC 9260 6.2.1 B: a retransmitted chunk takes its size from rwnd again.
                 self.rwnd = self
                     .rwnd
@@ -6277,7 +6486,7 @@ impl Association {
     ) -> Result<Vec<MessageToAbandon>> {
         let mut messages = vec![];
         let mut selected = FxHashSet::default();
-        for &tsn in &self.inflight_queue.sorted {
+        for tsn in self.inflight_queue.tsns() {
             let c = self
                 .inflight_queue
                 .get(tsn)
@@ -6345,10 +6554,13 @@ impl Association {
             }
         }
         for tsn in inflight {
-            if let Some(c) = self.inflight_queue.get_mut(tsn) {
-                changed |= !c.abandoned();
-                c.mark_abandoned();
-                let (si, generation) = (c.stream_identifier, c.stream_generation);
+            if let Some((was_abandoned, si, generation)) = self
+                .inflight_queue
+                .get(tsn)
+                .map(|c| (c.abandoned(), c.stream_identifier, c.stream_generation))
+            {
+                changed |= !was_abandoned;
+                self.inflight_queue.mark_abandoned(tsn);
                 let released = self.inflight_queue.release_payload(tsn) as i64;
                 if released > 0
                     && self
@@ -6802,10 +7014,11 @@ impl Association {
     /// Builds the SACK, keeping the gap blocks nearest the cumulative TSN and then the repeats
     /// that fit, so the packet carrying it stays within the MTU.
     fn create_selective_ack_chunk(&mut self) -> ChunkSelectiveAck {
-        let fixed = COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE;
-        let room = (self.mtu as usize).saturating_sub(fixed) / 4;
-        let mut gap_ack_blocks = self.payload_queue.get_gap_ack_blocks(self.peer_last_tsn);
-        gap_ack_blocks.truncate(room);
+        let room = self.sack_room();
+        // Only the blocks that fit are read (perf-1: every TSN held was walked per SACK).
+        let gap_ack_blocks = self
+            .payload_queue
+            .get_gap_ack_blocks(self.peer_last_tsn, room);
         let mut duplicate_tsn = self.payload_queue.pop_duplicates();
         duplicate_tsn.truncate(room - gap_ack_blocks.len());
         self.last_advertised_window = self.advertised_window();
@@ -6816,6 +7029,13 @@ impl Association {
             gap_ack_blocks,
             duplicate_tsn,
         }
+    }
+
+    /// How many Gap Ack Blocks and Duplicate TSNs (four bytes each) a SACK alone in a packet
+    /// has room for within the MTU.
+    fn sack_room(&self) -> usize {
+        let fixed = COMMON_HEADER_SIZE as usize + CHUNK_HEADER_SIZE + SELECTIVE_ACK_HEADER_SIZE;
+        (self.mtu as usize).saturating_sub(fixed) / 4
     }
 
     /// The a_rwnd to advertise. RFC 9260 6.2 asks the receiver for silly window syndrome
@@ -6987,10 +7207,10 @@ impl Association {
             return;
         };
         if s.generation == generation {
-            self.pending_queue
-                .number_messages(id, generation, true, |unordered| {
-                    s.next_message_numbers(unordered)
-                });
+            self.numbering_dirty.insert(id);
+            self.pending_queue.number_head(id, generation, |unordered| {
+                s.next_message_numbers(unordered)
+            });
         }
     }
 
@@ -7404,4 +7624,282 @@ impl Association {
                 //.map_or(true, |(timer, _)| timer == Timer::Idle)
                 .is_none()
     }
+}
+
+/// What the SCTP benchmarks drive (`benches/bench.rs`, through [`crate::fuzzing`]).
+#[cfg(any(fuzzing, test, feature = "bench"))]
+impl Association {
+    /// An established association with `in_flight` one-byte messages sent and none
+    /// acknowledged, and the TSN of the first.
+    pub(crate) fn bench_with_in_flight(in_flight: u32, now: Instant) -> Result<(Association, u32)> {
+        let mut a = Association::new(
+            None,
+            Arc::new(TransportConfig::default()),
+            1400,
+            0,
+            SocketAddr::from_str("0.0.0.0:0").map_err(|e| Error::Other(e.to_string()))?,
+            SocketAddr::from_str("0.0.0.0:0").map_err(|e| Error::Other(e.to_string()))?,
+            TransportProtocol::UDP,
+            now,
+            crate::util::RandomSource::default(),
+        );
+        a.control_queue.clear();
+        a.timers.stop(Timer::T1Init);
+        a.set_state(AssociationState::Established);
+        a.cwnd = 1 << 24;
+        a.rwnd = 1 << 24;
+        // Max.Burst (RFC 9260 6.1 D) brings cwnd down to the flight plus a few packets: every
+        // message goes now, as in the tests' associations.
+        a.max_burst = None;
+        let first = a.my_next_tsn;
+        let ppi = PayloadProtocolIdentifier::Binary;
+        a.open_stream(1, ppi)?;
+        for _ in 0..in_flight {
+            a.stream(1)?
+                .write_sctp(now, &Bytes::from_static(b"x"), ppi)?;
+        }
+        while a.my_next_tsn.wrapping_sub(first) < in_flight {
+            let before = a.my_next_tsn;
+            a.gather_outbound(now);
+            if a.my_next_tsn == before {
+                return Err(Error::Other("not everything could be sent".to_owned()));
+            }
+        }
+        Ok((a, first))
+    }
+
+    pub(crate) fn bench_handle_sack(
+        &mut self,
+        sack: &ChunkSelectiveAck,
+        now: Instant,
+    ) -> Result<()> {
+        self.handle_sack(sack, now).map(|_| ())
+    }
+
+    /// `in_flight` one-byte messages in flight, then `sacks` SACKs: `"repeat"` repeats a Gap
+    /// Ack Block over the first half of them; `"top-down"` acknowledges one TSN more each time
+    /// from the top down. Returns the TSNs still outstanding.
+    pub(crate) fn bench_sack_pattern(
+        kind: &str,
+        in_flight: u32,
+        sacks: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let (mut a, first) = Self::bench_with_in_flight(in_flight, now)?;
+        let top = in_flight.min(u32::from(u16::MAX)) as u16;
+        for k in 0..sacks.min(u32::from(top)) as u16 {
+            let block = if kind == "repeat" {
+                (1, top / 2)
+            } else {
+                (top - k, top)
+            };
+            a.handle_sack(
+                &ChunkSelectiveAck {
+                    cumulative_tsn_ack: first.wrapping_sub(1),
+                    advertised_receiver_window_credit: 1 << 24,
+                    gap_ack_blocks: vec![crate::chunk::chunk_selective_ack::GapAckBlock {
+                        start: block.0,
+                        end: block.1,
+                    }],
+                    duplicate_tsn: vec![],
+                },
+                now,
+            )?;
+        }
+        Ok((0..in_flight)
+            .filter(|i| {
+                a.inflight_queue
+                    .get(first.wrapping_add(*i))
+                    .is_some_and(ChunkPayloadData::is_outstanding)
+            })
+            .count())
+    }
+
+    /// An established association that receives, with a peer's reset requests taken as new.
+    fn bench_receiver(now: Instant) -> Result<Association> {
+        let mut a = Association::new(
+            None,
+            Arc::new(TransportConfig::default()),
+            1400,
+            0,
+            SocketAddr::from_str("0.0.0.0:0").map_err(|e| Error::Other(e.to_string()))?,
+            SocketAddr::from_str("0.0.0.0:0").map_err(|e| Error::Other(e.to_string()))?,
+            TransportProtocol::UDP,
+            now,
+            crate::util::RandomSource::default(),
+        );
+        a.control_queue.clear();
+        a.timers.stop(Timer::T1Init);
+        a.set_state(AssociationState::Established);
+        a.peer_rsn_window = None;
+        Ok(a)
+    }
+
+    fn bench_reset_request(rsn: u32, slt: u32, streams: Vec<u16>) -> ChunkReconfig {
+        ChunkReconfig {
+            param_a: Some(Box::new(
+                crate::param::param_outgoing_reset_request::ParamOutgoingResetRequest {
+                    reconfig_request_sequence_number: rsn,
+                    reconfig_response_sequence_number: 0,
+                    sender_last_tsn: slt,
+                    stream_identifiers: streams,
+                },
+            )),
+            param_b: None,
+        }
+    }
+
+    fn bench_message(tsn: u32, stream: u16) -> ChunkPayloadData {
+        ChunkPayloadData {
+            tsn,
+            stream_identifier: stream,
+            unordered: true,
+            beginning_fragment: true,
+            ending_fragment: true,
+            payload_type: PayloadProtocolIdentifier::Binary,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        }
+    }
+
+    /// `held` DATA chunks held back on stream 1 for a reset whose TSN is not reached, then
+    /// `performed` requests for stream 1, each performed at once. Returns the chunks held.
+    pub(crate) fn bench_reset_requests_with_held(
+        held: u32,
+        performed: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        let base = a.peer_last_tsn;
+        let slt = base.wrapping_add(10);
+        a.handle_reconfig(&Self::bench_reset_request(
+            base.wrapping_add(1),
+            slt,
+            vec![1],
+        ))?;
+        for i in 0..held {
+            a.handle_data(&Self::bench_message(slt.wrapping_add(1 + i), 1))?;
+        }
+        for i in 0..performed {
+            a.handle_reconfig(&Self::bench_reset_request(
+                base.wrapping_add(2 + i),
+                base,
+                vec![1],
+            ))?;
+        }
+        Ok(a.held_reset_data.len())
+    }
+
+    /// `streams` streams each holding an ordered message waiting for its predecessor, then
+    /// `forwards` FORWARD TSNs moving the cumulative TSN by one each. Returns the streams the
+    /// FORWARD TSNs visited.
+    pub(crate) fn bench_forward_tsns(streams: u16, forwards: u32, now: Instant) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        a.use_forward_tsn = true;
+        let base = a.peer_last_tsn;
+        for i in 0..streams {
+            a.handle_data(&ChunkPayloadData {
+                stream_sequence_number: 1,
+                unordered: false,
+                ..Self::bench_message(base.wrapping_add(1 + u32::from(i)), i)
+            })?;
+        }
+        let cum = a.peer_last_tsn;
+        for k in 1..=forwards {
+            a.handle_forward_tsn(&ChunkForwardTsn {
+                new_cumulative_tsn: cum.wrapping_add(k),
+                streams: vec![],
+            })?;
+        }
+        Ok(a.forward_visits)
+    }
+
+    /// `requests` stored reset requests naming `named` streams each (not stream 1), then `n`
+    /// DATA chunks on stream 1 past their TSN. Returns the requests stored.
+    pub(crate) fn bench_data_past_stored_requests(
+        requests: u32,
+        named: u16,
+        n: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        let base = a.peer_last_tsn;
+        let slt = base.wrapping_add(100);
+        let streams: Vec<u16> = (1000..1000 + named).collect();
+        for i in 0..requests {
+            a.handle_reconfig(&Self::bench_reset_request(
+                base.wrapping_add(1 + i),
+                slt,
+                streams.clone(),
+            ))?;
+        }
+        for i in 0..n {
+            a.handle_data(&Self::bench_message(base.wrapping_add(101 + i), 1))?;
+        }
+        Ok(a.reconfig_requests.len())
+    }
+}
+
+/// The Gap Ack Block offsets `blocks` cover, as sorted, disjoint, non-adjacent ranges. A block
+/// whose Start is past its End covers nothing (RFC 9260 3.3.4: the TSNs from Start to End).
+fn gap_coverage(blocks: &[crate::chunk::chunk_selective_ack::GapAckBlock]) -> Vec<(u16, u16)> {
+    let mut ranges: Vec<(u16, u16)> = blocks
+        .iter()
+        .filter(|g| g.start <= g.end)
+        .map(|g| (g.start, g.end))
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if u32::from(start) <= u32::from(last.1) + 1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Whether the offset `offset` is in `coverage` ([`gap_coverage`]).
+fn gap_covers(coverage: &[(u16, u16)], offset: u32) -> bool {
+    let i = coverage.partition_point(|&(_, end)| u32::from(end) < offset);
+    coverage
+        .get(i)
+        .is_some_and(|&(start, _)| u32::from(start) <= offset)
+}
+
+/// The offsets of `start..=end` (none when Start is past End) that are not in `walked`, as
+/// ranges in ascending order; adds them to `walked`, which holds disjoint ranges by start.
+fn not_yet_walked(walked: &mut BTreeMap<u16, u16>, start: u16, end: u16) -> Vec<(u16, u16)> {
+    if start > end {
+        return vec![];
+    }
+    let mut pieces = vec![];
+    let mut cursor = u32::from(start);
+    let (mut lo, mut hi) = (start, end);
+    let mut overlapping = vec![];
+    if let Some((&s, &e)) = walked.range(..=start).next_back()
+        && u32::from(e) + 1 >= u32::from(start)
+    {
+        overlapping.push((s, e));
+    }
+    overlapping.extend(
+        walked
+            .range(start.saturating_add(1)..)
+            .take_while(|&(&s, _)| u32::from(s) <= u32::from(end) + 1)
+            .map(|(&s, &e)| (s, e)),
+    );
+    for &(s, e) in &overlapping {
+        if u32::from(s) > cursor && cursor <= u32::from(end) {
+            pieces.push((cursor as u16, (u32::from(s) - 1).min(u32::from(end)) as u16));
+        }
+        cursor = cursor.max(u32::from(e) + 1);
+        lo = lo.min(s);
+        hi = hi.max(e);
+        walked.remove(&s);
+    }
+    if cursor <= u32::from(end) {
+        pieces.push((cursor as u16, end));
+    }
+    walked.insert(lo, hi);
+    pieces
 }
