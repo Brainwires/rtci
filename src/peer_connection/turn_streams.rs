@@ -401,6 +401,12 @@ pub(crate) struct EngineTurn {
     servers: ServersInForce,
     /// The bases of the UDP host candidates of each transport: where a DTLS link starts.
     udp_bases: Vec<(TransportId, SocketAddr)>,
+    /// Relayed UDP addresses of allocations that were lost (`turn_allocation_lost`): the
+    /// agent may still write from their candidate (the selected pair until the restart selects
+    /// another); those writes go nowhere rather than out of the application's socket from an
+    /// address that is not its own. An allocation that gets such an address again takes it
+    /// back.
+    dead_relays: HashSet<SocketAddr>,
     /// The transports whose links were made (once each, failed ones are not made again).
     made_for: HashSet<TransportId>,
     links: Vec<TurnLink>,
@@ -461,6 +467,7 @@ impl EngineTurn {
         Self {
             servers,
             udp_bases: vec![],
+            dead_relays: HashSet::new(),
             made_for: HashSet::new(),
             links: vec![],
             enabled,
@@ -745,6 +752,11 @@ impl EngineTurn {
         self.links.iter().any(|l| l.relay_tcp && l.relay.is_some())
     }
 
+    /// Whether `addr` is the relayed UDP address of an allocation that was lost.
+    pub(crate) fn is_dead_relay(&self, addr: SocketAddr) -> bool {
+        self.dead_relays.contains(&addr)
+    }
+
     /// The link whose relayed UDP address is `addr`.
     pub(crate) fn link_of_relay(&self, addr: SocketAddr) -> Option<usize> {
         self.links
@@ -913,18 +925,21 @@ impl RTCPeerConnection {
         for index in 0..self.streams.turn.links.len() {
             let link = &self.streams.turn.links[index];
             // A link over a stream starts for a driver that serves the stream interface; a
-            // DTLS or UDP link from a UDP host candidate's base, once the transport has one.
+            // DTLS or UDP link from a UDP host candidate's base, once the transport has one (of
+            // the server's family, for a server given by address: a link started on a base of
+            // the other family would fail for good, and the application may add its host
+            // candidates in any order).
             // A UDP link for a server the application gathers from itself never starts.
+            let literal = link.url.host.parse::<IpAddr>().ok();
             if link.state != LinkState::Pending
                 || self.streams.turn.left_to_application(link)
                 || (!link.on_datagrams() && !driver)
                 || (link.on_datagrams()
-                    && !self
-                        .streams
-                        .turn
-                        .udp_bases
-                        .iter()
-                        .any(|(t, b)| *t == link.transport && self.turn_base_usable(*t, *b)))
+                    && !self.streams.turn.udp_bases.iter().any(|(t, b)| {
+                        *t == link.transport
+                            && self.turn_base_usable(*t, *b)
+                            && literal.is_none_or(|ip| ip.is_ipv6() == b.is_ipv6())
+                    }))
             {
                 continue;
             }
@@ -939,6 +954,13 @@ impl RTCPeerConnection {
             link.redirects = 0;
             link.alternate_domain = None;
             link.redirect_guard = stun::alternate::RedirectGuard::new();
+            // A link for one more interface takes its server's address from the first link
+            // (`drive_turn_races`): it resolves nothing itself.
+            if link.extra_base {
+                link.race = None;
+                link.state = LinkState::Connecting;
+                continue;
+            }
             match link.url.host.parse::<IpAddr>() {
                 Ok(ip) => {
                     let addr = SocketAddr::new(ip, link.url.port);
@@ -1484,6 +1506,19 @@ impl RTCPeerConnection {
     /// use has failed.
     pub(crate) fn turn_allocation_lost(&mut self, now: Instant, index: usize) {
         let in_use = self.relay_in_use(index);
+        // The relayed candidates of the lost allocation leave the agent (they are not carried
+        // into the restart's session), and what the agent still writes from them goes nowhere.
+        let (transport, tcp) = {
+            let l = &self.streams.turn.links[index];
+            (l.transport, l.relay_tcp)
+        };
+        let gone: Vec<SocketAddr> = self.streams.turn.links[index].relays().collect();
+        for relay in gone {
+            self.withdraw_relay_candidate(transport, relay, tcp);
+            if !tcp {
+                self.streams.turn.dead_relays.insert(relay);
+            }
+        }
         let link = &mut self.streams.turn.links[index];
         // The client of a UDP link may still be deleting the allocation (a Refresh of
         // LIFETIME 0 after a 400 to a ChannelBind, RFC 8656 section 12.3): it finishes as a
@@ -2086,6 +2121,13 @@ impl RTCPeerConnection {
             return;
         };
         let (url, protocol, transport) = (link.url_string(), link.protocol(), link.transport);
+        if !link.relay_tcp {
+            let relays: Vec<SocketAddr> = link.relays().collect();
+            for r in relays {
+                self.streams.turn.dead_relays.remove(&r);
+            }
+        }
+        let link = &self.streams.turn.links[index];
         // A TCP allocation: a passive relayed candidate, and on port 9 an active one (RFC
         // 6544 sections 4.5 and 5.5). A UDP allocation: one per relayed address (two of a dual
         // allocation, `EngineTurn::allocate_options`).

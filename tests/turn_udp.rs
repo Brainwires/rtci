@@ -653,6 +653,7 @@ fn a_host_without_ipv6_also_asks_the_turn_server_for_an_ipv6_relayed_address() -
     let peer6 = a("[2001:db8::99]:5000");
     h.pc.add_remote_candidate(RTCIceCandidateInit {
         candidate: "candidate:7 1 udp 2130706431 2001:db8::99 5000 typ host".to_owned(),
+        sdp_mid: Some("0".to_owned()),
         ..Default::default()
     })?;
     h.run(h.now + Duration::from_secs(3))?;
@@ -1097,6 +1098,7 @@ fn the_permission_for_a_peer_is_refreshed_while_ice_runs() -> Result<()> {
     assert_eq!(h.relayed().len(), 1, "the relayed candidate");
     h.pc.add_remote_candidate(RTCIceCandidateInit {
         candidate: "candidate:7 1 udp 2130706431 10.0.0.2 5000 typ host".to_owned(),
+        sdp_mid: Some("0".to_owned()),
         ..Default::default()
     })?;
     let start = h.now;

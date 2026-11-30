@@ -1082,6 +1082,12 @@ impl RTCPeerConnection {
             self.send_via_turn(index, msg);
             return None;
         }
+        if msg.transport.transport_protocol == TransportProtocol::UDP
+            && self.streams.turn.is_dead_relay(local)
+        {
+            // From the relayed candidate of an allocation that was lost: nowhere to go.
+            return None;
+        }
         // From a relayed TCP candidate: onto the data connection to its peer (RFC 6062).
         let msg = self.turn_tcp_write(msg)?;
         // Not known to come from one transport: the one its check names, or that knows the

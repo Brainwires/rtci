@@ -622,6 +622,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Engine TURN links: three defects found by the truth-1 mutation runs**
+  (`conf/truth-1-ice-turn`). A `turn:` link over UDP or DTLS to a server given by address
+  started on the transport's first host base of any family, so with the IPv6 host candidate
+  added first it failed for good and the IPv4 one added next allocated nothing; such a link now
+  waits for a base of the server's family. The links made for further interfaces (RFC 8828
+  section 5.2) resolved the server's name each on their own, and a driver that answered only
+  one query left the first link unresolved; they now take the address the first link reached.
+  An allocation lost with the session on it (RFC 8656 section 12.3) left its relayed candidate
+  in the agent: the old selected pair and the restart's new pairs wrote from it, and those
+  writes left the application's socket as plain UDP from the relayed address; the candidate is
+  now withdrawn and its writes dropped.
+
 - **A TCP default candidate carries `a=connection`; a simultaneous-open candidate is never the
   default** (`conf/truth-1-ice-turn`, RFC 6544 sections 4.3, 4.5 and 9.1). A section whose
   `m=` / `c=` destination is a TCP candidate now says `a=connection:new`, or

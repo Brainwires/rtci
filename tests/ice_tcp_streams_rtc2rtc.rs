@@ -1158,10 +1158,17 @@ fn rtp_and_rtcp_of_two_ssrcs_share_one_tcp_connection() -> Result<()> {
                 for p in peers.iter_mut() {
                     assert_eq!(nominated_protocol(&mut p.pc, now).as_deref(), Some("tcp"));
                 }
+                // RFC 8445 section 8.3.1: the connections of the other pairs are let go three
+                // seconds after the selection (`CONCLUSION_GRACE`).
+                let until = net.elapsed() + Duration::from_secs(4);
+                while net.elapsed() < until {
+                    net.step(&mut peers);
+                    net.advance(&mut peers);
+                }
                 assert_eq!(
                     net.open_connections(),
                     1,
-                    "everything on one TCP connection"
+                    "everything on one TCP connection once the others were let go"
                 );
                 return Ok(());
             }
