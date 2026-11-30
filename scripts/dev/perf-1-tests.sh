@@ -20,7 +20,7 @@ t() {
     cargo test "$@" >"$one" 2>&1
     local rc=$?
     cat "$one" >>"$log"
-    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound|steps for|reset work units|stream visits|send-side work units|renege lookups|offer visits|messages walked|accepted difference|lines of the base left out' "$one" || tail -n 20 "$one"
+    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound|steps for|reset work units|stream visits|send-side work units|renege lookups|offer visits|messages walked|numbering steps|accepted difference|lines of the base left out' "$one" || tail -n 20 "$one"
     if grep -q '^running 0 tests' "$one" && ! grep -q '^running [1-9]' "$one"; then
         echo "a filter matched no test: $*"
         status=1
@@ -55,6 +55,8 @@ t -p rtci-sctp --lib drift_test:: -- --nocapture --test-threads=1
 # Batch C: the send side per SACK and per retransmission; the zero window renege's search.
 t -p rtci-sctp --lib send_cost_test:: -- --nocapture
 t -p rtci-sctp --lib further_cost_test:: -- --nocapture
+# Round 11: the messages of a stream reset numbered at the head, against numbering at once.
+t -p rtci-sctp --lib queue::pending_queue::tests::numbering_as_messages_reach_the_head
 t -p rtci-sctp --lib sack_gap_cost_test::
 t -p rtci-sctp --lib sack_validation_test::
 if [ "${1:-}" = sctp-cost ]; then
