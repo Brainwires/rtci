@@ -1098,3 +1098,44 @@ fn codec_preferences_do_not_renumber_the_formats_a_sender_sends() -> Result<()> 
     assert_eq!(first.as_deref(), Some("audio/opus"), "the negotiated order");
     Ok(())
 }
+
+/// W3C webrtc-pc 5.2, `RTCRtpSender.track`: "If track is ended, or if the track's output is
+/// disabled, i.e. the track is disabled and/or muted, the RTCRtpSender ... MUST NOT send
+/// (audio)". What the application writes while its audio track is disabled, muted or ended
+/// does not reach the peer; enabled and unmuted again, it does.
+#[test]
+fn a_disabled_muted_or_ended_audio_track_sends_nothing() -> Result<()> {
+    let (mut world, sender) = World::connected(RtpCodecKind::Audio, |sdp| sdp)?;
+    let track = |world: &mut World, change: &dyn Fn(&mut rtci::media_stream::MediaStreamTrack)| {
+        let mut handle = world.peers[0].pc.rtp_sender(sender).expect("sender");
+        change(handle.track_mut().expect("a track"));
+    };
+    let received = |world: &World| -> Vec<u16> {
+        world.peers[1]
+            .read_rtp
+            .iter()
+            .map(|h| h.sequence_number)
+            .collect()
+    };
+
+    world.send(sender, 1, 111)?;
+    track(&mut world, &|t| t.set_enabled(false));
+    world.send(sender, 2, 111)?;
+    track(&mut world, &|t| t.set_enabled(true));
+    world.send(sender, 3, 111)?;
+    track(&mut world, &|t| t.set_muted(true));
+    world.send(sender, 4, 111)?;
+    track(&mut world, &|t| t.set_muted(false));
+    world.send(sender, 5, 111)?;
+    track(&mut world, &|t| t.stop());
+    world.send(sender, 6, 111)?;
+    let until = world.now + Duration::from_secs(1);
+    world.run_until(until)?;
+
+    assert_eq!(
+        vec![1, 3, 5],
+        received(&world),
+        "nothing while the track is disabled, muted or ended"
+    );
+    Ok(())
+}
