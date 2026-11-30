@@ -916,7 +916,7 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
                     .is_some_and(|stream| stream.tmmbr || self.unnegotiated_tmmbr)
                 {
                     self.tmmbn_from.insert(entry.ssrc);
-                    owed |= self.tmmbr.entry(entry.ssrc).or_default().on_request(
+                    owed |= self.tmmbr.entry(0).or_default().on_request(
                         now,
                         packet.sender_ssrc,
                         entry,
