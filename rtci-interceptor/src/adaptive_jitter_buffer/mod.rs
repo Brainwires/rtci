@@ -525,6 +525,49 @@ mod tests {
         chain.poll_read().is_some()
     }
 
+    /// RFC 3551 section 4.1: "Receivers MUST assume that senders may suppress silence"; RFC
+    /// 3389 section 5.1: a silence period shows as a timestamp gap with consecutive sequence
+    /// numbers. An Opus stream (20 ms packets) pauses for two seconds and resumes with the next
+    /// sequence number and a timestamp two seconds on: the packet after the pause is held for
+    /// the same delay as those before it (the jitter estimate takes the gap from the
+    /// timestamps, not as two seconds of jitter), and nothing waits for packets that never
+    /// existed.
+    #[test]
+    fn a_silence_gap_is_not_taken_as_jitter_or_loss() {
+        let mut chain = make_chain(50, 500);
+        let ssrc = 4646;
+        chain.bind_remote_stream(&make_stream_info(ssrc, 48000));
+        let base = Instant::now();
+        let held_for = |chain: &mut _, seq: u16, ts: u32, at: Instant| -> u64 {
+            fn go(
+                chain: &mut impl crate::Interceptor,
+                ssrc: u32,
+                seq: u16,
+                ts: u32,
+                at: Instant,
+            ) -> u64 {
+                chain.handle_read(make_rtp_at(ssrc, seq, ts, at)).unwrap();
+                (1..=1000)
+                    .find(|&ms| released_by(chain, at, ms))
+                    .expect("released within a second")
+            }
+            go(chain, ssrc, seq, ts, at)
+        };
+        let mut delays = vec![];
+        for seq in 1..=10u16 {
+            let at = base + Duration::from_millis(20 * u64::from(seq));
+            delays.push(held_for(&mut chain, seq, 960 * u32::from(seq), at));
+        }
+        // Two seconds of silence: the next sequence number, the timestamp 2 s on.
+        let at = base + Duration::from_millis(200 + 2000);
+        let after = held_for(&mut chain, 11, 960 * 10 + 96_000, at);
+        assert_eq!(
+            after, delays[9],
+            "the same delay after the silence: {delays:?} then {after}"
+        );
+        assert_eq!(after, 50, "the minimum: no jitter was measured");
+    }
+
     /// W3C webrtc 5.3 jitterBufferTarget: "Modifying the jitter buffer target of the
     /// underlying system SHOULD affect the internal audio or video buffering gradually". A
     /// target of 100 ms applies to the first packet; raised to 300 ms, the delay grows by at

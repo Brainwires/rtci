@@ -1623,3 +1623,18 @@ fn after_a_renegotiation_the_mid_goes_out_again_until_the_next_report() -> Resul
     );
     pair.close()
 }
+
+/// RFC 6464 section 3: "The audio level for digital silence -- for a muted audio source, for
+/// example -- MUST be represented as 127 (-127 dBov)". The level an application gives
+/// `write_rtp_with_audio_level` (linear, `audioLevel`) is written with silence (0, and a
+/// level that is not a number) as 127, full scale as 0, and the V flag as given.
+#[test]
+fn digital_silence_is_written_as_127() {
+    use super::rfc6464_element;
+    assert_eq!(rfc6464_element(0.0, None).as_ref(), [127]);
+    assert_eq!(rfc6464_element(f64::NAN, None).as_ref(), [127]);
+    assert_eq!(rfc6464_element(-0.5, None).as_ref(), [127]);
+    assert_eq!(rfc6464_element(0.0, Some(true)).as_ref(), [0x80 | 127]);
+    assert_eq!(rfc6464_element(1.0, None).as_ref(), [0]);
+    assert_eq!(rfc6464_element(0.1, Some(false)).as_ref(), [20]);
+}

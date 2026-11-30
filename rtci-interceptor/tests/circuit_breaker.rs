@@ -893,6 +893,42 @@ fn a_flow_sending_ten_times_the_tcp_throughput_trips_the_congestion_breaker() {
     );
 }
 
+/// Section 5: "Reports of ECN-CE packets sent as reduced-size RTCP ECN feedback packets
+/// without an RTCP SR/RR packet MUST be ignored." A flow of 400 packets a second, reported
+/// every second without loss, also gets reduced-size ECN feedback (RFC 6679 section 5.1)
+/// between the reports saying most of its packets arrived CE-marked: the congestion breaker,
+/// which would trip on that much loss (as `a_flow_sending_ten_times_the_tcp_throughput_trips_the_congestion_breaker`),
+/// keeps the flow running.
+#[test]
+fn ce_marks_in_reduced_size_ecn_feedback_do_not_trip_the_congestion_breaker() {
+    use rtcp::transport_feedbacks::ecn_feedback::{EcnCounters, EcnFeedback};
+    let mut harness = Harness::new(CircuitBreakerBuilder::new());
+    for second in 0..8u64 {
+        congested_second(&mut harness, second, 400, 0);
+        let received = harness.received;
+        for quarter in 1..4u64 {
+            harness.receive(
+                ms(second * 1000 + quarter * 250),
+                vec![Box::new(EcnFeedback {
+                    sender_ssrc: 0x9999_9999,
+                    media_ssrc: VIDEO,
+                    extended_highest_sequence_number: received + 100 * quarter as u32,
+                    counters: EcnCounters {
+                        ect0: 400 * second as u32,
+                        ce: (300 * (second * 3 + quarter)) as u16,
+                        ..Default::default()
+                    },
+                })],
+            );
+        }
+        assert_eq!(
+            Some(CircuitBreakerState::Running),
+            harness.handle.state(VIDEO),
+            "second {second}"
+        );
+    }
+}
+
 /// Tr is the RFC 3550 round trip time, which needs the instant a sender report left. When the
 /// report generator is wire-ward of the breaker no sender report passes it, and the round trip
 /// time the congestion controller measured is used instead: without one the congestion breaker
