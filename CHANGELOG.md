@@ -520,6 +520,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- RTCP: a TMMBN goes from the SSRC the TMMBR named (RFC 8108 section 5.4.1: a notification
+  "MUST be sent from the SSRC used for that RTP data"). An endpoint sending several streams
+  answered every TMMBR from the first SSRC it bound; now each local SSRC the compound packet's
+  TMMBRs named sends one, and each limited SSRC when the owner of a tuple leaves or times out.
+  The engine's own TMMBRs keep the SSRC the first one went from while it exists, so a limit set
+  while receive-only is lifted by the SSRC that set it after the endpoint starts sending (the
+  same section: "the same SSRC needs to be used to remove the limitation"). truth-5.
+
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
   (and `--excl-br-start`) with no stop, and grcov excludes from a start marker to the end of
@@ -654,7 +662,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fallback for a second CNAME the full group procedure is missing), `RFC8285-7-13`,
   `RFC6904-4.1-3`, `RFC6904-5-2`, `RFC8108-5.4.2-3` and `RFC4588-4-5` are `untested`,
   `RFC7160-4.2-1` is `setting` (RTCP goes off with `b=RS:0` and `b=RR:0`) and `RFC7587-8-1` is
-  `tested`. The notes of 23 rows that stay `n/a` now give their true reason.
+  `tested`. The notes of 23 rows that stay `n/a` now give their true reason. Then the seven
+  `untested`, `violated` and `partial` rows other than `RFC6679-7.2.1-11` were given tests (each
+  with a mutation branch `mut/truth-5-*`) and are `tested`; the two RFC 8108 defects are fixed
+  (see Fixed). `RFC6679-7.2.1-11` stays `partial` (class C).
 
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
