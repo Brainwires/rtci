@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 625; rows that
   apply: 5135.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5102 of 5135 (99.4 %).
-- Tested as the default (`tested`): 5062 of 5135 (98.6 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 33: 14 untested, 11 partial, 4 missing, 4 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5105 of 5135 (99.4 %).
+- Tested as the default (`tested`): 5065 of 5135 (98.6 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 30: 14 untested, 11 partial, 4 missing, 1 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 6 | 0 |
-| C | partly implemented | 13 | 0 |
+| C | partly implemented | 10 | 0 |
 | D | not implemented | 4 | 0 |
 | E | cannot be met or observed inside this engine | 13 | 6 |
 | F | stale note: already tested on this tree | 9 | 0 |
-| all | | 73 | 26 |
+| all | | 70 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 32 rows, 20 of size S, 12 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 29 rows, 17 of size S, 12 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 1 row.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| ice (truth-1) | 6 | 13 | 4 | 1 | 9 | 33 | 21 | 12 | 0 |
+| ice (truth-1) | 6 | 10 | 4 | 1 | 9 | 30 | 18 | 12 | 0 |
 
 ## Rows
 
@@ -78,9 +78,6 @@ Sorted by class, then owner, size and ID.
 | RFC8489-6.2.3-3 | `rfc8489.md` | Verify the server certificate and identity (RFC 6125) before sending | partial | B | A test with a certificate for another name, mutation-checked | S | ice (truth-1) |
 | RFC8839-5.4-2 | `rfc8839.md` | Every data stream has an ice-ufrag and an ice-pwd | untested | B | A generation test (every section not bundled into another carries ice-ufrag / ice-pwd), mutation-checked | S | ice (truth-1) |
 | RFC9443-3-6 | `rfc9443.md` | First byte 64 to 79 from a responding TURN server's address: TURN ... | untested | B | As RFC7983-7-4 | S | ice (truth-1) |
-| RFC8445-5.1.2-1 | `rfc8445.md` | Each candidate of a stream has a unique priority in 1..2^31-1 | violated | C | The engine's own candidates are ranked by the agent (no priority carried in from their string) | S | ice (truth-1) |
-| RFC8445-5.1.2.1-5 | `rfc8445.md` | Several candidates of one type: each has a unique local preference | violated | C | As RFC8445-5.1.2-1 | S | ice (truth-1) |
-| RFC8445-5.1.2.2-3 | `rfc8445.md` | Candidates from several TURN servers have unique local preferences | violated | C | As RFC8445-5.1.2-1, with a two-TURN-server test | S | ice (truth-1) |
 | RFC8656-3.7-1 | `rfc8656.md` | Application not using DF assumes a path MTU of 1280 | partial | C | Compute the largest TURN-carried datagram against 1280 and test it | S | ice (truth-1) |
 | RFC8656-7.3-2 | `rfc8656.md` | If not, delete the allocation | partial | C | Keep the client until its deleting Refresh over UDP is answered or times out | S | ice (truth-1) |
 | RFC8445-5.1.1.4-1 | `rfc8445.md` | Keep srflx / relayed candidates alive until ICE completes | partial | C | Keep server-reflexive bindings alive (RFC8445-5.1.1.4-2) | M | ice (truth-1) |
@@ -120,7 +117,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-55 rows: 14 of class B, 19 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+58 rows: 14 of class B, 22 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -151,6 +148,9 @@ Sorted by class, then owner, size and ID.
 | RFC8083-3-6 | `rfc8083.md` | Tdr is the sender's estimate of the receiver's deterministic ... | C | tested |
 | RFC8122-6.2-5 | `rfc8122.md` | Server ends with bad_certificate when the client sends none or a ... | C | tested |
 | RFC8122-6.2-6 | `rfc8122.md` | An offerer with passive or actpass listens as soon as it sends the ... | C | tested |
+| RFC8445-5.1.2-1 | `rfc8445.md` | Each candidate of a stream has a unique priority in 1..2^31-1 | C | tested |
+| RFC8445-5.1.2.1-5 | `rfc8445.md` | Several candidates of one type: each has a unique local preference | C | tested |
+| RFC8445-5.1.2.2-3 | `rfc8445.md` | Candidates from several TURN servers have unique local preferences | C | tested |
 | RFC8842-5.1-1 | `rfc8842.md` | New association over UDP: at least one endpoint allocates a new ... | C | tested |
 | RFC8842-5.1-2 | `rfc8842.md` | Offerer needing a new association allocates a new 3-tuple for the ... | C | tested |
 | RFC8842-5.1-3 | `rfc8842.md` | Answerer needing a new association allocates one if the offerer did ... | C | tested |

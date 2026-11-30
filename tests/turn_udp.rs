@@ -45,6 +45,9 @@ const SERVER: &str = "192.0.2.20:3478";
 const SERVER6: &str = "[2001:db8::20]:3478";
 const RELAYED: &str = "192.0.2.20:50000";
 const RELAYED6: &str = "192.0.2.20:50006";
+/// A second TURN server and the relayed address it gives.
+const SERVER2: &str = "192.0.2.21:3478";
+const RELAYED2: &str = "192.0.2.21:50000";
 const USER: &str = "user";
 const PASS: &str = "pass";
 const REALM: &str = "rtc.test";
@@ -140,7 +143,13 @@ impl Server {
         }
         let attrs: Vec<Box<dyn Setter>> = match request.typ.method {
             METHOD_ALLOCATE => {
-                let mut relay = a(if to == a(SERVER6) { RELAYED6 } else { RELAYED });
+                let mut relay = a(if to == a(SERVER6) {
+                    RELAYED6
+                } else if to == a(SERVER2) {
+                    RELAYED2
+                } else {
+                    RELAYED
+                });
                 if self.relay_per_base {
                     relay.set_port(relay.port() + from.port().saturating_sub(4000));
                 }
@@ -236,16 +245,29 @@ impl Harness {
     /// The engine with the TURN server of `url`, its offer answered by a second peer
     /// connection (so a peer's checks can be answered).
     fn with(url: &str, settings: SettingEngine, addresses: Vec<SocketAddr>) -> Result<Self> {
+        Self::with_servers(&[url], settings, addresses)
+    }
+
+    /// As [`Harness::with`], with one ICE server entry per URL (same credentials).
+    fn with_servers(
+        urls: &[&str],
+        settings: SettingEngine,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<Self> {
         common::install_crypto_provider();
         let now = Instant::now();
         let mut pc = RTCPeerConnectionBuilder::new()
             .with_configuration(
                 RTCConfigurationBuilder::new()
-                    .with_ice_servers(vec![RTCIceServer {
-                        urls: vec![url.to_owned()],
-                        username: USER.to_owned(),
-                        credential: PASS.to_owned(),
-                    }])
+                    .with_ice_servers(
+                        urls.iter()
+                            .map(|url| RTCIceServer {
+                                urls: vec![(*url).to_owned()],
+                                username: USER.to_owned(),
+                                credential: PASS.to_owned(),
+                            })
+                            .collect(),
+                    )
                     .build(),
             )
             .with_setting_engine(settings)
@@ -412,6 +434,48 @@ fn a_turn_server_over_udp_is_allocated_on_by_the_engine_from_the_host_candidate(
     assert_eq!(url.as_deref(), Some("turn:192.0.2.20:3478?transport=udp"));
     assert_eq!(*protocol, RTCIceServerTransportProtocol::Udp);
     assert!(h.gathering_complete());
+    Ok(())
+}
+
+/// The priority of a candidate attribute (`candidate:foundation component transport priority
+/// ...`).
+fn priority_of(candidate: &str) -> u32 {
+    candidate
+        .split_whitespace()
+        .nth(3)
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no priority in {candidate}"))
+}
+
+/// RFC 8445 section 5.1.2.2: "If an agent is using relayed candidates from several TURN
+/// servers, its local preference ... MUST be unique for each" (section 5.1.2.1: "the local
+/// preference MUST be unique for each one" of a type). Two `turn:` servers give two relayed
+/// candidates from one base: the agent ranks them, so their priorities differ, and the first
+/// keeps local preference 65535 (relay type preference 0: priority 65535 x 2^8 + 255).
+#[test]
+fn relayed_candidates_from_two_turn_servers_have_unique_priorities() -> Result<()> {
+    let mut h = Harness::with_servers(
+        &[&format!("turn:{SERVER}"), &format!("turn:{SERVER2}")],
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .build(),
+        vec![a(SERVER), a(SERVER2)],
+    )?;
+    h.add_host(HOST)?;
+    h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    h.run(h.now + Duration::from_secs(5))?;
+    let relayed = h.relayed();
+    assert_eq!(
+        relayed.len(),
+        2,
+        "one relayed candidate per server: {relayed:?}"
+    );
+    let priorities: Vec<u32> = relayed.iter().map(|(c, _, _)| priority_of(c)).collect();
+    assert_ne!(priorities[0], priorities[1], "{relayed:?}");
+    assert!(
+        priorities.contains(&(65535 * 256 + 255)),
+        "the first keeps 65535: {priorities:?}"
+    );
     Ok(())
 }
 

@@ -248,6 +248,53 @@ fn a_binding_request_from_the_host_candidate_yields_a_server_reflexive_candidate
     Ok(())
 }
 
+/// RFC 8445 section 5.1.2.1: "If there are multiple candidates for a particular component
+/// for a particular data stream that have the same type, the local preference MUST be unique
+/// for each one" (section 5.1.2: each candidate's priority unique). Two host candidates, one
+/// STUN server: the two server-reflexive candidates the engine gathers from them are ranked by
+/// the agent, so their priorities differ, and the first keeps local preference 65535 (srflx
+/// type preference 100: priority 100 x 2^24 + 65535 x 2^8 + 255).
+#[test]
+fn server_reflexive_candidates_of_two_bases_have_unique_priorities() -> Result<()> {
+    let server = a("192.0.2.10:3478");
+    let (host1, host2) = (a("10.0.0.1:4000"), a("10.0.0.2:4000"));
+    let mut h = Harness::new(&["stun:192.0.2.10:3478"], SettingEngine::default())?;
+    let t0 = h.now;
+    h.add_host("10.0.0.1:4000")?;
+    h.add_host("10.0.0.2:4000")?;
+    h.end_of_candidates()?;
+    h.advance_to(t0 + Duration::from_millis(100));
+    let requests = h.requests_to(server);
+    assert_eq!(requests.len(), 2, "one Binding request from each base");
+    for (_, local, request) in requests {
+        let mapped = if local == host1 {
+            "203.0.113.5:61000"
+        } else {
+            assert_eq!(local, host2);
+            "203.0.113.6:61001"
+        };
+        h.answer(&request, server, local, mapped);
+    }
+    let priorities: Vec<u32> = h
+        .srflx()
+        .iter()
+        .map(|c| {
+            c.candidate
+                .split_whitespace()
+                .nth(3)
+                .and_then(|p| p.parse().ok())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(priorities.len(), 2, "{:?}", h.srflx());
+    assert_ne!(priorities[0], priorities[1], "{:?}", h.srflx());
+    assert!(
+        priorities.contains(&((100 << 24) + (65535 << 8) + 255)),
+        "the first keeps 65535: {priorities:?}"
+    );
+    Ok(())
+}
+
 /// RFC 8489 section 6.2.1: over UDP an unanswered request is sent again at RTO, 2 RTO, 4
 /// RTO ... (RTO 500 ms, Rc 7 sends) and the transaction fails Rm x RTO (16 x 500 ms) after
 /// the last: 39.5 s. Gathering then ends without the candidate.

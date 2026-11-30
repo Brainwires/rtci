@@ -520,6 +520,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The engine's own candidates get unique priorities** (`conf/truth-1-ice-turn`, RFC 8445
+  sections 5.1.2, 5.1.2.1 and 5.1.2.2). Server-reflexive, relayed and TCP candidates the engine
+  gathers were handed to the ICE agent as strings that already carried the priority of a lone
+  candidate of their type, and the agent keeps a given priority as the application's: two
+  relayed candidates from two TURN servers, or two server-reflexive candidates from two host
+  addresses, had the same priority (local preference 65535). They now go to the agent without
+  a priority and are ranked like the application's unranked candidates (the first of a type
+  keeps 65535, the others get unique, interleaved values). A single candidate of a type is
+  unchanged.
+
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
   (and `--excl-br-start`) with no stop, and grcov excludes from a start marker to the end of

@@ -299,6 +299,17 @@ fn demultiplexable(first: u8) -> bool {
     matches!(first, 0..=3 | 20..=63 | 128..=191)
 }
 
+/// An engine-made candidate attribute value (`foundation component transport priority ...`)
+/// with its priority set to 0, which the agent reads as "rank it"
+/// (`RTCPeerConnection::add_engine_local_candidate`).
+fn unranked_candidate(value: &str) -> String {
+    let mut tokens: Vec<&str> = value.split_whitespace().collect();
+    if let Some(priority) = tokens.get_mut(3) {
+        *priority = "0";
+    }
+    tokens.join(" ")
+}
+
 pub(crate) fn tcp_context(local: SocketAddr, peer: SocketAddr) -> TransportContext {
     TransportContext {
         local_addr: local,
@@ -696,6 +707,13 @@ impl RTCPeerConnection {
 
     /// Adds a candidate the engine gathered for `transport`: as the application's own on the
     /// default transport, through that transport's path on another one.
+    ///
+    /// The candidate goes in without a priority, so that the agent ranks it among the local
+    /// candidates of its type (RFC 8445 section 5.1.2.1: "If there are multiple candidates for
+    /// a particular component for a particular data stream that have the same type, the local
+    /// preference MUST be unique for each one"; section 5.1.2.2 says the same of relayed
+    /// candidates from several TURN servers). The string `value` was written with the priority
+    /// of a lone candidate of its type, which the agent would otherwise keep as given.
     pub(crate) fn add_engine_local_candidate(
         &mut self,
         transport: TransportId,
@@ -711,6 +729,8 @@ impl RTCPeerConnection {
         {
             return Ok(());
         }
+        let unranked = unranked_candidate(value);
+        let value = unranked.as_str();
         // One path for every transport (mt-4): the candidate is the active transport's.
         self.with_transport(transport, |pc| {
             pc.add_ice_local_candidate(value, url, relay_protocol)
