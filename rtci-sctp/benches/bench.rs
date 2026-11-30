@@ -83,7 +83,8 @@ fn benches() {
                 b.iter(|| {
                     assert_eq!(
                         outstanding,
-                        sack_pattern(kind, n, 1000).expect("SACKs taken")
+                        sack_pattern(kind, n, 1000, std::time::Instant::now())
+                            .expect("SACKs taken")
                     )
                 });
             });
@@ -94,7 +95,8 @@ fn benches() {
             b.iter(|| {
                 assert_eq!(
                     0,
-                    forward_tsns_over_streams(streams, 1000).expect("FORWARD TSNs taken")
+                    forward_tsns_over_streams(streams, 1000, std::time::Instant::now())
+                        .expect("FORWARD TSNs taken")
                 )
             });
         });
@@ -104,7 +106,8 @@ fn benches() {
             b.iter(|| {
                 assert_eq!(
                     held as usize,
-                    reconfig_performed_with_held(held, 256).expect("requests taken")
+                    reconfig_performed_with_held(held, 256, std::time::Instant::now())
+                        .expect("requests taken")
                 )
             });
         });
@@ -114,7 +117,8 @@ fn benches() {
             b.iter(|| {
                 assert_eq!(
                     64,
-                    reconfig_data_past_stored_requests(64, 4000, n).expect("requests taken")
+                    reconfig_data_past_stored_requests(64, 4000, n, std::time::Instant::now())
+                        .expect("requests taken")
                 )
             });
         });

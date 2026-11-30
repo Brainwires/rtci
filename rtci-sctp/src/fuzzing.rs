@@ -628,34 +628,47 @@ pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usiz
 /// Benchmarks (perf-1, Batch C): `in_flight` one-byte messages in flight, then `sacks` SACKs:
 /// `"repeat"` repeats a Gap Ack Block over the first half; `"top-down"` acknowledges one TSN
 /// more each time from the top. Returns the TSNs still outstanding.
-pub fn sack_pattern(kind: &str, in_flight: u32, sacks: u32) -> Result<usize> {
-    crate::Association::bench_sack_pattern(kind, in_flight, sacks, std::time::Instant::now())
+pub fn sack_pattern(
+    kind: &str,
+    in_flight: u32,
+    sacks: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_sack_pattern(kind, in_flight, sacks, now)
 }
 
 /// Benchmarks (perf-1, item 3): `streams` streams each holding an ordered message waiting for
 /// its predecessor, then `forwards` FORWARD TSNs moving the cumulative TSN by one each. Returns
 /// the stream visits of the FORWARD TSNs (0: none changes a stream).
-pub fn forward_tsns_over_streams(streams: u16, forwards: u32) -> Result<usize> {
-    crate::Association::bench_forward_tsns(streams, forwards, std::time::Instant::now())
+pub fn forward_tsns_over_streams(
+    streams: u16,
+    forwards: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_forward_tsns(streams, forwards, now)
 }
 
 /// Benchmarks (perf-1, Batch B): `held` DATA chunks held back on a stream for a peer's reset
 /// whose TSN is not reached, then `performed` requests for that stream performed at once.
 /// Returns the chunks still held (`held`).
-pub fn reconfig_performed_with_held(held: u32, performed: u32) -> Result<usize> {
-    crate::Association::bench_reset_requests_with_held(held, performed, std::time::Instant::now())
+pub fn reconfig_performed_with_held(
+    held: u32,
+    performed: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_reset_requests_with_held(held, performed, now)
 }
 
 /// Benchmarks (perf-1, Batch B): `requests` stored reset requests of the peer naming `named`
 /// streams each, then `n` DATA chunks past their TSN on another stream. Returns the requests
 /// stored.
-pub fn reconfig_data_past_stored_requests(requests: u32, named: u16, n: u32) -> Result<usize> {
-    crate::Association::bench_data_past_stored_requests(
-        requests,
-        named,
-        n,
-        std::time::Instant::now(),
-    )
+pub fn reconfig_data_past_stored_requests(
+    requests: u32,
+    named: u16,
+    n: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_data_past_stored_requests(requests, named, n, now)
 }
 
 /// Benchmarks (perf-1, Batch A): `n` received TSNs put in a fresh payload queue above a gap at
