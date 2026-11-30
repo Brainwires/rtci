@@ -2335,7 +2335,7 @@ impl RtcpSessionInterceptor {
         };
         // Step 3: the regular packet is due within the dither; step 4a: no early packet is
         // allowed. Either way the feedback is stored for the regular packet at tn.
-        if after(now, t_dither_max) > timing.tn || !timing.allow_early {
+        if after(now, t_dither_max) > timing.tn || !timing.allow_early || self.t_rr_interval > 0.0 {
             return;
         }
         // Step 4b.
