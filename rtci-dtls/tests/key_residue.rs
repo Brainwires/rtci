@@ -1542,6 +1542,14 @@ mod residue_tests {
         for (class, depth, at) in &deepest {
             println!("DEEPEST {name} {class:?}: {depth} bytes below the floor: {at}");
         }
+        // What `record_depth::KEY_SETUP` has to cover, and whether any wipe found an operation
+        // deeper than it had declared (its wipe then covered the whole stack).
+        println!(
+            "KEY SETUP DEPTH: the deepest key set-up used {} bytes of private stack; {} wipes \
+             found an operation deeper than declared",
+            crypto::key_stack::test_support::deepest_setup(),
+            crypto::key_stack::depth_exceeded()
+        );
         println!(
             "INVENTORY dtls {name}: {} key forms in dead stack frames {:?}, digest {digest:016x}, {} build",
             inventory.forms,

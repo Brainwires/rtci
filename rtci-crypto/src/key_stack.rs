@@ -38,6 +38,9 @@
 //!    a word that reads zero is a stack that was wiped and not used since. `DIRTY_STACKS`
 //!    only lets the call return early when no stack is dirty: it is raised before an
 //!    operation runs on a clean stack and lowered after a wipe has finished.
+//!    A call made from inside a key set-up of the calling thread is deferred to the moment
+//!    that set-up returns (it wipes its own stack then, and sweeps the others once): the
+//!    temporary keys of a derivation are dropped inside it, one sweep each otherwise.
 //! 3. **A stack in use.** A thread that leaves its outermost operation with `REQUEST` set
 //!    wipes its stack before it releases it: the release is a compare-and-swap that expects
 //!    the word without `REQUEST`, so a request set at any instant before the release is seen.
@@ -111,7 +114,10 @@ pub fn mechanism() -> Mechanism {
 
 /// Says that a key is no longer needed: every private stack is wiped before this returns,
 /// except one whose thread is inside a keyed operation at that instant, which that thread
-/// wipes before the operation returns (the module documentation has the argument).
+/// wipes before the operation returns (the module documentation has the argument). Called
+/// from inside a key set-up (a temporary key of a derivation dropped there), it is carried out
+/// when that set-up returns: its own stack is wiped then in any case, and the others are swept
+/// once, not once per temporary key.
 ///
 /// The built-in providers call it when a keyed object is dropped, and the engine when it
 /// retires keys (an SRTP context dropped or re-keyed, a DTLS epoch retired). An application
@@ -291,6 +297,14 @@ pub mod test_support {
         native::this_thread()
     }
 
+    /// The deepest any key set-up of the process has dirtied its private stack so far, in
+    /// bytes from the top, measured exactly when each returned (0 where there is no private
+    /// stack): what `record_depth::KEY_SETUP` has to cover.
+    #[must_use]
+    pub fn deepest_setup() -> usize {
+        native::DEEPEST_SETUP.load(Ordering::Relaxed)
+    }
+
     /// Makes every operation use the overwrite fallback (`true`) or the target's mechanism.
     pub fn force_overwrite(forced: bool) {
         FORCE_OVERWRITE.store(forced, Ordering::Relaxed);
@@ -397,6 +411,9 @@ mod native {
     /// How many stacks are dirty: [`retire`] returns at once when none is.
     static DIRTY_STACKS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static DEPTH_EXCEEDED: AtomicUsize = AtomicUsize::new(0);
+    /// Test support: the deepest any key set-up dirtied its stack.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) static DEEPEST_SETUP: AtomicUsize = AtomicUsize::new(0);
     static REGISTRY: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
 
     struct Registered(*const Stack);
@@ -426,6 +443,12 @@ mod native {
         /// What the Windows thread environment block must say while on this stack.
         #[cfg(windows)]
         teb: [usize; 4],
+        /// The stack's thread is inside a key set-up (which wipes the stack when it returns).
+        /// Read and written by that thread only.
+        in_setup: AtomicUsize,
+        /// A key was retired inside that set-up: the other stacks are swept when it returns.
+        /// Read and written by that thread only.
+        sweep_owed: AtomicUsize,
     }
 
     pub(super) enum Entry {
@@ -474,6 +497,8 @@ mod native {
             map_len,
             #[cfg(windows)]
             teb: [top, base, map, 0],
+            in_setup: AtomicUsize::new(0),
+            sweep_owed: AtomicUsize::new(0),
         }));
         registry().push(Registered(stack));
         if tls::set(stack) {
@@ -552,6 +577,9 @@ mod native {
             DIRTY_STACKS.fetch_add(1, Ordering::SeqCst);
         } else if clean {
             stack.wipe_all();
+        }
+        if clean {
+            stack.in_setup.store(1, Ordering::Relaxed);
         }
         stack.lower_to(
             stack
@@ -658,9 +686,32 @@ mod native {
             {
                 return;
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if self.in_setup.load(Ordering::Relaxed) != 0 {
+                self.note_setup_depth();
+            }
             self.wipe_all();
             self.state.store(0, Ordering::SeqCst);
             DIRTY_STACKS.fetch_sub(1, Ordering::SeqCst);
+            self.in_setup.store(0, Ordering::Relaxed);
+            // Keys retired inside the set-up that has just returned: this stack is wiped; the
+            // others are swept now, once.
+            if self.sweep_owed.swap(0, Ordering::Relaxed) != 0 {
+                retire();
+            }
+        }
+
+        /// Test support: how deep the set-up that is returning dirtied the stack, exactly.
+        #[cfg(any(test, feature = "test-support"))]
+        fn note_setup_depth(&self) {
+            // SAFETY: the calling thread holds the stack and is not on it.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(self.base as *const u8, self.top - self.base) };
+            let used = bytes
+                .iter()
+                .position(|&byte| byte != 0)
+                .map_or(0, |lowest| bytes.len() - lowest);
+            DEEPEST_SETUP.fetch_max(used, Ordering::Relaxed);
         }
 
         /// Wipes everything the operations since the last wipe may have left. The caller
@@ -669,9 +720,15 @@ mod native {
             let low = self.low_water.load(Ordering::Relaxed);
             let trip = low.saturating_sub(TRIPWIRE).max(self.base);
             // SAFETY: `[trip, low)` is in the usable mapping, and the caller holds the stack.
+            // Folded without an early exit, eight bytes at a time (both ends are 16-byte
+            // aligned): a loop that stops at the first non-zero byte reads a byte at a time,
+            // which cost more than the fill itself.
             let within = unsafe { std::slice::from_raw_parts(trip as *const u8, low - trip) }
+                .as_chunks::<8>()
+                .0
                 .iter()
-                .all(|&byte| byte == 0);
+                .fold(0u64, |any, word| any | u64::from_ne_bytes(*word))
+                == 0;
             let from = if within {
                 low
             } else {
@@ -735,6 +792,15 @@ mod native {
 
     pub(super) fn retire() {
         if DIRTY_STACKS.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        // Inside a key set-up of this thread (a temporary key of a derivation dropped there):
+        // the set-up wipes this stack when it returns and sweeps the others then, once,
+        // instead of once per temporary key.
+        if let Some(stack) = nested()
+            && stack.in_setup.load(Ordering::Relaxed) != 0
+        {
+            stack.sweep_owed.store(1, Ordering::Relaxed);
             return;
         }
         for known in registry().iter() {
@@ -1142,28 +1208,21 @@ mod native {
         #[cfg(all(target_arch = "x86_64", not(windows)))]
         #[unsafe(naked)]
         pub(super) unsafe extern "C" fn zero_below(low: usize) {
+            // `rep stosq`: the string store does not read a cache line before it overwrites
+            // it whole, which a loop of ordinary stores does. With such a loop over 16 KiB
+            // the SRTP set-up rows were 8 to 17 % slower than with the 32 KiB `memset`s the
+            // private stack replaced (bench run 46401936349); the loop is the likely cause,
+            // not a measured one. The count is
+            // whole quadwords: `low` is 16-byte aligned and the stack pointer 8-byte aligned.
             naked_asm!(
                 ".cfi_startproc",
-                "mov rdx, rsp",
-                "pxor xmm0, xmm0",
+                "mov rcx, rsp",
+                "sub rcx, rdi",
+                "jbe 2f",
+                "shr rcx, 3",
+                "xor eax, eax",
+                "rep stosq",
                 "2:",
-                "mov rax, rdx",
-                "sub rax, rdi",
-                "jbe 4f",
-                "cmp rax, 64",
-                "jb 3f",
-                "movups [rdi], xmm0",
-                "movups [rdi + 16], xmm0",
-                "movups [rdi + 32], xmm0",
-                "movups [rdi + 48], xmm0",
-                "add rdi, 64",
-                "jmp 2b",
-                "3:",
-                "mov qword ptr [rdi], 0",
-                "add rdi, 8",
-                "cmp rdi, rdx",
-                "jb 3b",
-                "4:",
                 "ret",
                 ".cfi_endproc",
             )
@@ -1172,29 +1231,20 @@ mod native {
         #[cfg(all(target_arch = "x86_64", windows))]
         #[unsafe(naked)]
         pub(super) unsafe extern "C" fn zero_below(low: usize) {
-            // A leaf: it changes no non-volatile register and does not move the stack
-            // pointer, so it needs no unwind information.
+            // As above. `rdi` is put back before returning; nothing in between can raise an
+            // exception that would be unwound through here (a fault in the store ends the
+            // process), so the frame carries no unwind information.
             naked_asm!(
-                "mov rdx, rsp",
-                "pxor xmm0, xmm0",
+                "mov r8, rdi",
+                "mov rdi, rcx",
+                "mov rcx, rsp",
+                "sub rcx, rdi",
+                "jbe 2f",
+                "shr rcx, 3",
+                "xor eax, eax",
+                "rep stosq",
                 "2:",
-                "mov rax, rdx",
-                "sub rax, rcx",
-                "jbe 4f",
-                "cmp rax, 64",
-                "jb 3f",
-                "movups [rcx], xmm0",
-                "movups [rcx + 16], xmm0",
-                "movups [rcx + 32], xmm0",
-                "movups [rcx + 48], xmm0",
-                "add rcx, 64",
-                "jmp 2b",
-                "3:",
-                "mov qword ptr [rcx], 0",
-                "add rcx, 8",
-                "cmp rcx, rdx",
-                "jb 3b",
-                "4:",
+                "mov rdi, r8",
                 "ret",
             )
         }
@@ -1254,6 +1304,8 @@ mod native {
 
     pub(super) const AVAILABLE: bool = false;
     pub(super) static DEPTH_EXCEEDED: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) static DEEPEST_SETUP: AtomicUsize = AtomicUsize::new(0);
 
     /// Never made here.
     pub(super) enum Stack {}

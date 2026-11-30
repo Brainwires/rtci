@@ -21,7 +21,7 @@
 /// earlier record operations left anything on it, so the bytes of a value `work` builds that no
 /// field writes (padding, the room of a smaller variant) carry nothing of another key into the
 /// heap; and it is wiped again when `work` has returned, down to the depth declared for key
-/// set-up (`record_depth::KEY_SETUP`, 16 KiB optimised, 128 KiB unoptimised) and wholly if
+/// set-up (`record_depth::KEY_SETUP`, 8 KiB optimised, 128 KiB unoptimised) and wholly if
 /// `work` went deeper. Called from the private stack itself (nested), `work` runs in place and
 /// the stack below is wiped afterwards. A panic in `work` is caught there and resumed on the
 /// caller's stack after the wipe.

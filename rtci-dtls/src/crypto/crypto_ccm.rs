@@ -52,29 +52,34 @@ impl CryptoCcm {
         remote_key: &[u8],
         remote_write_iv: &[u8],
     ) -> Result<Self> {
-        let algorithm = match tag_len {
-            CryptoCcmTagLen::CryptoCcmTagLength => AeadAlgorithm::Aes128Ccm,
-            CryptoCcmTagLen::CryptoCcm8TagLength => AeadAlgorithm::Aes128Ccm8,
-        };
-        // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
-        crypto::scrub_stack();
-        let local_ccm = provider
-            .crypto()
-            .new_aead(algorithm, local_key)
-            .map_err(crypto_error)?;
-        // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
-        crypto::scrub_stack();
-        let remote_ccm = provider
-            .crypto()
-            .new_aead(algorithm, remote_key)
-            .map_err(crypto_error)?;
-        crypto::scrub_stack();
-        Ok(CryptoCcm {
-            provider,
-            local_ccm,
-            local_write_iv: local_write_iv.to_vec(),
-            remote_ccm,
-            remote_write_iv: remote_write_iv.to_vec(),
+        // One key set-up (`crypto::on_erased_stack`): on the private stack where there is one,
+        // wiped when it returns; the `scrub_stack` calls inside then wipe that stack below
+        // them, in place, between the key objects.
+        crypto::on_erased_stack(|| {
+            let algorithm = match tag_len {
+                CryptoCcmTagLen::CryptoCcmTagLength => AeadAlgorithm::Aes128Ccm,
+                CryptoCcmTagLen::CryptoCcm8TagLength => AeadAlgorithm::Aes128Ccm8,
+            };
+            // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
+            crypto::scrub_stack();
+            let local_ccm = provider
+                .crypto()
+                .new_aead(algorithm, local_key)
+                .map_err(crypto_error)?;
+            // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
+            crypto::scrub_stack();
+            let remote_ccm = provider
+                .crypto()
+                .new_aead(algorithm, remote_key)
+                .map_err(crypto_error)?;
+            crypto::scrub_stack();
+            Ok(CryptoCcm {
+                provider,
+                local_ccm,
+                local_write_iv: local_write_iv.to_vec(),
+                remote_ccm,
+                remote_write_iv: remote_write_iv.to_vec(),
+            })
         })
     }
 

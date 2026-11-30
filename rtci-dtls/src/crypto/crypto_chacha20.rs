@@ -39,24 +39,29 @@ impl CryptoChaCha20 {
         remote_key: &[u8],
         remote_write_iv: &[u8],
     ) -> Result<Self> {
-        // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
-        crypto::scrub_stack();
-        let local_cc = provider
-            .crypto()
-            .new_aead(AeadAlgorithm::ChaCha20Poly1305, local_key)
-            .map_err(crypto_error)?;
-        // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
-        crypto::scrub_stack();
-        let remote_cc = provider
-            .crypto()
-            .new_aead(AeadAlgorithm::ChaCha20Poly1305, remote_key)
-            .map_err(crypto_error)?;
-        crypto::scrub_stack();
-        Ok(CryptoChaCha20 {
-            local_cc,
-            local_write_iv: local_write_iv.to_vec(),
-            remote_cc,
-            remote_write_iv: remote_write_iv.to_vec(),
+        // One key set-up (`crypto::on_erased_stack`): on the private stack where there is one,
+        // wiped when it returns; the `scrub_stack` calls inside then wipe that stack below
+        // them, in place, between the key objects.
+        crypto::on_erased_stack(|| {
+            // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
+            crypto::scrub_stack();
+            let local_cc = provider
+                .crypto()
+                .new_aead(AeadAlgorithm::ChaCha20Poly1305, local_key)
+                .map_err(crypto_error)?;
+            // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
+            crypto::scrub_stack();
+            let remote_cc = provider
+                .crypto()
+                .new_aead(AeadAlgorithm::ChaCha20Poly1305, remote_key)
+                .map_err(crypto_error)?;
+            crypto::scrub_stack();
+            Ok(CryptoChaCha20 {
+                local_cc,
+                local_write_iv: local_write_iv.to_vec(),
+                remote_cc,
+                remote_write_iv: remote_write_iv.to_vec(),
+            })
         })
     }
 

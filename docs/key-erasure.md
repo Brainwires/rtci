@@ -37,7 +37,8 @@ where nothing can pick them up, and erased at retirement. The private stack is t
 | A DTLS 1.3 record: building the nonce (the write IV XORed with the sequence number, so the IV itself for sequence number 0) and the AEAD call | the private stack, with every provider (`crypto::key_stack::record_operation`) |
 | Key set-up: `crypto::on_erased_stack` (an SRTP context and its re-derivation, the DTLS PRF, cookie MACs, the DTLS 1.3 key schedule's `expand_label`, both HKDF-Extract steps, Finished, exporter; SFrame key contexts), and the SRTP key derivation's AES block on the portable path | the private stack, wiped first if record operations left anything on it and wiped again when the work returns |
 | `crypto::scrub_stack()` called from work that is on the private stack | wipes the private stack below the caller, in place |
-| `crypto::scrub_stack()` called on an ordinary stack (the DTLS record ciphers' constructors, key agreement, ticket sealing) | the 32 KiB (128 KiB unoptimised) overwrite of the ordinary stack, unchanged |
+| The DTLS record ciphers' constructors (1.2: AES-GCM, AES-CCM, ChaCha20-Poly1305, AES-CBC; 1.3: `RecordKeys::new`) | one key set-up each (`on_erased_stack`); the `scrub_stack` calls between their key objects wipe the private stack in place |
+| `crypto::scrub_stack()` called on an ordinary stack (key agreement, ticket sealing) | the 32 KiB (128 KiB unoptimised) overwrite of the ordinary stack, unchanged |
 
 **The guarantee.** (1) While a covered operation runs, every frame of it, the provider's
 included, is inside the thread's private stack; what comes back to the ordinary stack is `()`
@@ -47,12 +48,14 @@ private stack of the process has been wiped or belongs to a thread that is insid
 operation at that instant; such a thread wipes its stack before that operation returns. It is
 called when a keyed object of a built-in provider is dropped and where the engine retires
 keys: an SRTP context dropped, a master key removed, a DTLS association dropped, a DTLS 1.3
-epoch dropped, an SFrame key removed; a key set-up wipes when it returns. (3) A thread's stack
+epoch dropped, an SFrame key removed; a key set-up wipes when it returns. A call made inside
+a key set-up (the temporary keys of a derivation are dropped there) is carried out when that
+set-up returns: its own stack is wiped then, and the others are swept once. (3) A thread's stack
 is wiped and unmapped when the thread ends. The argument for (2), with the state word that
 decides who may touch a stack's memory, is the module documentation of `key_stack`.
 
 What a wipe covers: from the lowest address the operations since the last wipe declared
-(`record_depth`: each path's measured depth, as the overwrite used; 16 KiB for key set-up,
+(`record_depth`: each path's measured depth, as the overwrite used; 8 KiB for key set-up,
 128 KiB for everything in an unoptimised build) up to the top. The kilobyte below that mark is
 read first, and if any byte of it is not zero the whole stack is wiped
 (`crypto::key_stack::depth_exceeded()` counts those). The depth probe

@@ -117,6 +117,63 @@ pub mod endpoint;
 pub mod extension;
 /// The flight state machine, which drives the handshake and its retransmissions.
 pub mod flight;
+/// Benchmark support: DTLS 1.3 record protection by itself, which the crate otherwise reaches
+/// only through an association (`benches/record_protection.rs`). Not part of the supported API.
+#[doc(hidden)]
+pub mod bench_support {
+    use crate::cipher_suite::CipherSuiteId;
+    use crate::dtls13::key_schedule::TrafficKeys;
+    use crate::dtls13::record::{HeaderForm, RecordKeys, RecordNumber, UnifiedHeader};
+    use crate::dtls13::suite::Suite13;
+    use shared::error::{Error, Result};
+
+    /// The keys of one direction of one DTLS 1.3 epoch.
+    pub struct Dtls13Records(RecordKeys);
+
+    impl Dtls13Records {
+        /// Record keys of `suite` from a traffic key, IV and record-number key.
+        ///
+        /// # Errors
+        ///
+        /// Fails when `suite` is not a TLS 1.3 suite or a key has the wrong length.
+        pub fn new(
+            provider: &dyn crypto::RTCCryptoProvider,
+            suite: CipherSuiteId,
+            key: &[u8],
+            iv: &[u8],
+            sequence_number_key: &[u8],
+        ) -> Result<Self> {
+            let suite = Suite13::for_id(suite).ok_or(Error::ErrInvalidCipherSuite)?;
+            let keys = TrafficKeys {
+                key: crypto::SecretVec::new(key.to_vec()),
+                iv: crypto::SecretVec::new(iv.to_vec()),
+                sequence_number_key: crypto::SecretVec::new(sequence_number_key.to_vec()),
+            };
+            RecordKeys::new(provider.crypto(), suite, &keys).map(Self)
+        }
+
+        /// One protected application-data record of the application epoch.
+        ///
+        /// # Errors
+        ///
+        /// Fails as record protection does.
+        pub fn seal(&mut self, sequence: u64, content: &[u8]) -> Result<Vec<u8>> {
+            let number = RecordNumber { epoch: 3, sequence };
+            self.0.seal(number, &[], HeaderForm::FULL, 23, content, 0)
+        }
+
+        /// The content of a record [`Self::seal`] made.
+        ///
+        /// # Errors
+        ///
+        /// Fails when the record does not authenticate.
+        pub fn open(&mut self, record: &[u8], expected_sequence: u64) -> Result<Vec<u8>> {
+            let header = UnifiedHeader::parse(record, 0)?;
+            let (_, _, content) = self.0.open(&header, record, expected_sequence)?;
+            Ok(content)
+        }
+    }
+}
 /// Reassembly of handshake messages fragmented across datagrams.
 pub mod fragment_buffer;
 /// The checks the fuzz targets in `fuzz/` run, shared with the replay test of

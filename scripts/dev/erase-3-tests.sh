@@ -17,6 +17,8 @@
 #              (the mutation bundle's residue-level test: with_aws_lc_key_handling_...)
 #   soft       the depth probe and the key derivation test with RustCrypto's portable AES
 #              (--cfg aes_force_soft)
+#   bench      the benchmarks the change moves, compared with ERASE3_BASE (a commit) through
+#              scripts/bench-compare.sh with both providers
 #   aarch64-linux  the same tests for aarch64-unknown-linux-gnu under qemu-user (ubuntu: installs
 #              the cross linker and qemu-user; built without a provider, so no C is cross-compiled)
 #
@@ -24,7 +26,7 @@
 # and exits 1 when any failed or when a filter matched no test.
 set -uo pipefail
 if [ $# -eq 0 ]; then
-    sed -n '2,25p' "$0" >&2
+    sed -n '2,27p' "$0" >&2
     exit 2
 fi
 log=${CARGO_TARGET_DIR:-target}/erase-3-tests.log
@@ -94,11 +96,16 @@ for group in "$@"; do
             export RUSTFLAGS="${RUSTFLAGS:-} --cfg aes_force_soft"
             export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/aes-force-soft
             for profile in "" --release; do
+                # The crypto probe and key derivation test only, as the key_residue CI job runs
+                # it: the SRTP measurement's needles follow the CPU, not this cfg, so on AES
+                # hardware it does not model the forced portable schedule (run 46401916372).
                 t $profile -p rtci-crypto --features crypto-aws-lc-rs,test-support --lib record_stack_erasure_tests -- --nocapture --test-threads=1
-                t $profile -p rtci-srtp --features crypto-aws-lc-rs --test key_residue -- --nocapture
             done
             exit "$status"
         ) || status=1
+        ;;
+    bench)
+        BENCH_FEATURES=crypto-aws-lc-rs bash scripts/bench-compare.sh "${ERASE3_BASE:?the base commit}" rtci-srtp:bench rtci-dtls:record_protection || status=1
         ;;
     aarch64-linux)
         sudo apt-get update -q >/dev/null && sudo apt-get install -y -q gcc-aarch64-linux-gnu qemu-user >/dev/null || status=1

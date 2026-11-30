@@ -39,38 +39,43 @@ impl CryptoCbc {
         remote_key: &[u8],
         remote_mac: &[u8],
     ) -> Result<Self> {
-        // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
-        crypto::scrub_stack();
-        let local_cipher = provider
-            .crypto()
-            .new_cbc(CbcAlgorithm::Aes256Cbc, local_key)
-            .map_err(crypto_error)?;
-        // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
-        crypto::scrub_stack();
-        let remote_cipher = provider
-            .crypto()
-            .new_cbc(CbcAlgorithm::Aes256Cbc, remote_key)
-            .map_err(crypto_error)?;
-        // Key the record MACs once per epoch, alongside the ciphers.
-        // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
-        crypto::scrub_stack();
-        let write_mac = provider
-            .crypto()
-            .new_hmac(HmacAlgorithm::Sha1, local_mac)
-            .map_err(crypto_error)?;
-        // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
-        crypto::scrub_stack();
-        let read_mac = provider
-            .crypto()
-            .new_hmac(HmacAlgorithm::Sha1, remote_mac)
-            .map_err(crypto_error)?;
-        crypto::scrub_stack();
-        Ok(CryptoCbc {
-            provider,
-            local_cipher,
-            write_mac,
-            remote_cipher,
-            read_mac,
+        // One key set-up (`crypto::on_erased_stack`): on the private stack where there is one,
+        // wiped when it returns; the `scrub_stack` calls inside then wipe that stack below
+        // them, in place, between the key objects.
+        crypto::on_erased_stack(|| {
+            // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
+            crypto::scrub_stack();
+            let local_cipher = provider
+                .crypto()
+                .new_cbc(CbcAlgorithm::Aes256Cbc, local_key)
+                .map_err(crypto_error)?;
+            // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
+            crypto::scrub_stack();
+            let remote_cipher = provider
+                .crypto()
+                .new_cbc(CbcAlgorithm::Aes256Cbc, remote_key)
+                .map_err(crypto_error)?;
+            // Key the record MACs once per epoch, alongside the ciphers.
+            // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
+            crypto::scrub_stack();
+            let write_mac = provider
+                .crypto()
+                .new_hmac(HmacAlgorithm::Sha1, local_mac)
+                .map_err(crypto_error)?;
+            // Each key schedule is built on the stack before it is boxed: see `scrub_stack`.
+            crypto::scrub_stack();
+            let read_mac = provider
+                .crypto()
+                .new_hmac(HmacAlgorithm::Sha1, remote_mac)
+                .map_err(crypto_error)?;
+            crypto::scrub_stack();
+            Ok(CryptoCbc {
+                provider,
+                local_cipher,
+                write_mac,
+                remote_cipher,
+                read_mac,
+            })
         })
     }
 

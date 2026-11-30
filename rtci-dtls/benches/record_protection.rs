@@ -292,10 +292,53 @@ fn benchmark_handshake(group: &mut BenchmarkGroup<WallTime>) {
     }
 }
 
+/// DTLS 1.3 record protection (RFC 9147 section 4): the unified header, the AEAD and the
+/// record-number mask. Each record's nonce and AEAD call run on the private stack of keyed
+/// operations with every provider (docs/key-erasure.md), which is what these rows watch.
+fn benchmark_dtls13_records(group: &mut BenchmarkGroup<WallTime>) {
+    use rtci_dtls::bench_support::Dtls13Records;
+    use rtci_dtls::cipher_suite::CipherSuiteId;
+    let suites = [
+        ("AES-128-GCM", CipherSuiteId::Tls_Aes_128_Gcm_Sha256, 16),
+        (
+            "CHACHA20-POLY1305",
+            CipherSuiteId::Tls_ChaCha20_Poly1305_Sha256,
+            32,
+        ),
+    ];
+    let content: Vec<u8> = (0..PAYLOAD_LEN).map(|index| index as u8).collect();
+    for (name, provider) in providers() {
+        for (suite_name, suite, key_len) in suites {
+            let key = [0x42u8; 32];
+            let iv = [0x17u8; 12];
+            let mut records = Dtls13Records::new(
+                provider.as_ref(),
+                suite,
+                &key[..key_len],
+                &iv,
+                &key[..key_len],
+            )
+            .unwrap();
+            let mut sequence = 0u64;
+            group.bench_function(format!("Encrypt/DTLS-1.3/{suite_name}/{name}"), |b| {
+                b.iter(|| {
+                    sequence = (sequence + 1) & 0xffff;
+                    records.seal(sequence, &content).unwrap()
+                });
+            });
+            let sealed = records.seal(7, &content).unwrap();
+            group.bench_function(format!("Decrypt/DTLS-1.3/{suite_name}/{name}"), |b| {
+                b.iter(|| records.open(&sealed, 7).unwrap());
+            });
+        }
+    }
+}
+
 fn benches() {
     let mut criterion = Criterion::default().configure_from_args();
     let mut group = criterion.benchmark_group("DTLS");
     benchmark_gcm(&mut group);
+    benchmark_dtls13_records(&mut group);
     benchmark_cbc(&mut group);
     benchmark_ccm(&mut group);
     benchmark_chacha20(&mut group);

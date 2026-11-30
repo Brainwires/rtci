@@ -209,6 +209,42 @@ fn a_key_retired_on_another_thread_wipes_an_idle_stack() {
     worker.join().expect("the worker");
 }
 
+/// A key retired inside a key set-up (a temporary key of a derivation) is carried out when the
+/// set-up returns: the other threads' stacks are swept then, once.
+#[test]
+fn a_key_retired_inside_a_setup_is_carried_out_when_the_setup_returns() {
+    let _serial = serial();
+    if clean_stack("retired inside a set-up").is_none() {
+        return;
+    }
+    let (ready, at) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let range = stacks::this_thread().expect("a private stack");
+        stacks::record(leave_marks::<1024>);
+        ready.send(range).expect("the test thread");
+        wait.recv().expect("the test thread");
+    });
+    let range = at.recv().expect("the worker");
+    let inside = stacks::setup(|| {
+        leave_marks::<64>();
+        key_stack::key_retired();
+        held_in(&range)
+    });
+    let (marks, _) = inside.expect("an idle stack");
+    assert!(
+        marks >= 1024,
+        "{marks} marks on the idle worker's stack while the set-up was still running"
+    );
+    assert_eq!(
+        held_in(&range),
+        Some((0, 0)),
+        "the idle worker's private stack after the set-up that retired a key returned"
+    );
+    release.send(()).expect("the worker");
+    worker.join().expect("the worker");
+}
+
 /// A key retired while a thread is inside an operation cannot wipe that thread's stack from
 /// outside; the thread wipes it before the operation returns.
 #[test]

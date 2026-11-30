@@ -86,7 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   material of its own. Per record the cost is the switch (a thread-local read, two
   compare-and-swaps, a call), with no fill, allocation or system call. Covered: every path the
   overwrite covered, `rtci_crypto::on_erased_stack` (key set-up starts on a clean private stack
-  and wipes it when it returns), and each DTLS 1.3 record, whose nonce is built and whose AEAD
+  and wipes it when it returns; the DTLS record ciphers' constructors are one set-up each; a
+  key retired inside a set-up is carried out when the set-up returns), and each DTLS 1.3 record, whose nonce is built and whose AEAD
   is called there with every provider (the nonce of sequence number 0 is the write IV). Paths
   measured to leave nothing on their hardware code (ring's AES-GCM, RustCrypto's AES-CTR and
   AES-CBC, the ring provider's HMAC-SHA1) are still called directly.

@@ -259,9 +259,12 @@ pub(crate) mod record_depth {
     /// Key set-up on the private stack ([`crate::on_erased_stack`]: an SRTP context, the DTLS
     /// PRF and key schedule, a cookie MAC): how deep the work is declared to reach there, and
     /// so what the wipe after it covers. Building an SRTP context was measured at about 3 KiB
-    /// optimised; the probe of `rtci-srtp/tests/key_residue.rs` prints what each step used.
-    /// (On an ordinary stack the overwrite after key set-up is [`super::SCRUB_STACK_BYTES`].)
-    pub(crate) const KEY_SETUP: usize = optimised(16 * 1024);
+    /// optimised on an ordinary stack; the residue measurements print the deepest set-up they
+    /// ran, measured exactly on the private stack (`KEY SETUP DEPTH`), and
+    /// `key_stack::depth_exceeded` counts a set-up that went deeper (its wipe then covers the
+    /// whole stack). (On an ordinary stack the overwrite after key set-up is
+    /// [`super::SCRUB_STACK_BYTES`].)
+    pub(crate) const KEY_SETUP: usize = optimised(8 * 1024);
     /// A record operation the engine itself puts on the private stack
     /// ([`crate::key_stack::record_operation`]): its own frames and a provider call that is
     /// otherwise made directly. The deepest provider record path measured is 5.3 KiB.
