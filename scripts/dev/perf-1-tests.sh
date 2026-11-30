@@ -20,7 +20,7 @@ t() {
     cargo test "$@" >"$one" 2>&1
     local rc=$?
     cat "$one" >>"$log"
-    grep -E '^running|^test |test result|panicked|assertion' "$one" || tail -n 20 "$one"
+    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound' "$one" || tail -n 20 "$one"
     if grep -q '^running 0 tests' "$one" && ! grep -q '^running [1-9]' "$one"; then
         echo "a filter matched no test: $*"
         status=1
@@ -37,8 +37,9 @@ py() {
 }
 
 # SCTP: out-of-order fragments and repeated Gap Ack Blocks (review S1, S2).
-t -p rtci-sctp --lib reassembly_cost_test::
-t -p rtci-sctp --lib sack_gap_cost_test::
+# --nocapture: each prints its measured count against its bound, on every commit.
+t -p rtci-sctp --lib reassembly_cost_test:: -- --nocapture
+t -p rtci-sctp --lib sack_gap_cost_test:: -- --nocapture
 if [ "${1:-}" = sctp-cost ]; then
     exit "$status"
 fi
