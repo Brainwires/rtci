@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 629; rows that
   apply: 5131.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5101 of 5131 (99.4 %).
-- Tested as the default (`tested`): 5061 of 5131 (98.6 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 30: 21 untested, 8 partial, 1 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5102 of 5131 (99.4 %).
+- Tested as the default (`tested`): 5062 of 5131 (98.7 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 29: 21 untested, 7 partial, 1 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 21 | 0 |
-| C | partly implemented | 8 | 0 |
+| C | partly implemented | 7 | 0 |
 | D | not implemented | 1 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 70 | 26 |
+| all | | 69 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 30 rows, 24 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 29 rows, 23 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-3 | 21 | 8 | 1 | 0 | 0 | 30 | 24 | 6 | 0 |
+| truth-3 | 21 | 7 | 1 | 0 | 0 | 29 | 23 | 6 | 0 |
 
 ## Rows
 
@@ -94,7 +94,6 @@ Sorted by class, then owner, size and ID.
 | WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
 | RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | partial | C | Write side keeps only what a direction uses (tested); receive side to check (truth-3) | S | truth-3 |
-| WEBRTC-4.4.1.4-3 | `w3c-webrtc-pc.md` | Local description: never gather from administratively prohibited ... | partial | C | Fetch bad ports not applied to STUN/TURN server addresses (truth-3) | S | truth-3 |
 | WEBRTC-4.9-16 | `w3c-webrtc-pc.md` | [[Origin]] is recorded and the certificate is unusable from another ... | partial | C | Origin recorded by serialize, never checked by deserialize (truth-3) | S | truth-3 |
 | RFC6184-8.2.2-11 | `rfc6184.md` | Out-of-band parameter sets (sprop-*) are used or ignored per the ... | partial | C | Peer's sprop sets decoded for the application, never written; level rules for using or ignoring them not applied (truth-3) | M | truth-3 |
 | RFC6762-10.2-1 | `rfc6762.md` | Announcements after (re)connection, with the cache-flush bit on ... | partial | C | As RFC6762-8-1 (truth-3) | M | truth-3 |
@@ -117,7 +116,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-67 rows: 14 of class B, 31 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+68 rows: 14 of class B, 32 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -164,6 +163,7 @@ Sorted by class, then owner, size and ID.
 | RFC9429-5.3.1-9 | `rfc9429.md` | Reject under balanced when not the first of its media type and not ... | C | tested |
 | RFC9429-8-2 | `rfc9429.md` | Hiding the public IP address is done by configuring relay-only ... | C | tested |
 | RFC9605-X-6 | `rfc9605.md` | A forwarder can route frames without reading the payload (dependency ... | C | tested |
+| WEBRTC-4.4.1.4-3 | `w3c-webrtc-pc.md` | Local description: never gather from administratively prohibited ... | C | tested |
 | WEBRTC-4.4.1.5-10 | `w3c-webrtc-pc.md` | The ICE agent's transports setting follows iceTransportPolicy, from ... | C | tested |
 | WEBRTC-4.4.2-64 | `w3c-webrtc-pc.md` | Connections to ports on the Fetch bad-port list are prohibited | C | tested |
 | FLEXFEC03-4.2-17 | `draft-ietf-payload-flexible-fec-scheme-03.md` | Mask bit j set means the packet SN base + j + 1 is protected (literal ... | D | n/a |

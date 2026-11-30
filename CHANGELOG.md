@@ -528,6 +528,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A STUN or TURN server on a Fetch bad port is not contacted** (`conf/truth-3-rtp-sdp-jsep`).
+  W3C webrtc-pc 4.4.1.4 / 4.4.2: a server is a remote gathering source, and connections to the
+  bad-port list are prohibited; the list applied to remote candidates only. Row
+  WEBRTC-4.4.1.4-3.
+
 - **A connectivity check from a Fetch bad port no longer makes a peer-reflexive candidate**
   (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.4.2: "The UA MUST prohibit connections to
   addresses on the [Fetch] block bad port list". A check arriving from such a port taught the
