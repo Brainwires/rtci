@@ -76,6 +76,8 @@ fn the_portable_aes_model_is_found_in_live_cipher_objects() {
     }
     for len in LENGTHS {
         // A varied key (a constant key's schedule could be legitimately low in variety).
+        // The needles are windows that determine the key (`portable_aes`): one round key for
+        // AES-128, two consecutive ones for AES-192 and AES-256.
         let key: Vec<u8> = (0..len as u8)
             .map(|b| b.wrapping_mul(29).wrapping_add(len as u8) ^ 0x6d)
             .collect();
@@ -103,26 +105,24 @@ fn the_portable_aes_model_is_found_in_live_cipher_objects() {
                 .count()
         };
         // The needles are the key's own: none occurs anywhere (at any offset) in the live
-        // schedule of a key one bit away.
-        let mut other = key.clone();
-        other[0] ^= 1;
-        let in_other = |needle: &key_material::Needle| match len {
-            16 => needle.found_in(bytes_of(
-                &aes::Aes128::new_from_slice(&other).expect("a key"),
-            )),
-            24 => needle.found_in(bytes_of(
-                &aes::Aes192::new_from_slice(&other).expect("a key"),
-            )),
-            32 => needle.found_in(bytes_of(
-                &aes::Aes256::new_from_slice(&other).expect("a key"),
-            )),
-            _ => unreachable!("LENGTHS"),
+        // schedule of any key one bit away, for every bit of the key.
+        let schedule_of = |other: &[u8]| -> Vec<u8> {
+            match len {
+                16 => bytes_of(&aes::Aes128::new_from_slice(other).expect("a key")).to_vec(),
+                24 => bytes_of(&aes::Aes192::new_from_slice(other).expect("a key")).to_vec(),
+                32 => bytes_of(&aes::Aes256::new_from_slice(other).expect("a key")).to_vec(),
+                _ => unreachable!("LENGTHS"),
+            }
         };
-        let shared: Vec<&str> = needles
-            .iter()
-            .filter(|n| in_other(n))
-            .map(|n| n.form)
-            .collect();
+        let mut shared: Vec<String> = Vec::new();
+        for bit in 0..len * 8 {
+            let mut other = key.clone();
+            other[bit / 8] ^= 1 << (bit % 8);
+            let schedule = schedule_of(&other);
+            for needle in needles.iter().filter(|n| n.found_in(&schedule)) {
+                shared.push(format!("{} (key bit {bit} flipped)", needle.form));
+            }
+        }
         assert!(
             shared.is_empty(),
             "{}-bit key: fixsliced needles found in another key's schedule: {shared:?}",

@@ -21,8 +21,10 @@
 #[path = "../../../rtci-srtp/tests/portable_aes/mod.rs"]
 mod portable_aes;
 
-/// The longest needle: a DTLS 1.2 master secret is 48 bytes, an HMAC-SHA-256 key up to 64.
-pub const MAX_NEEDLE: usize = 64;
+/// The longest needle: two consecutive round keys of RustCrypto's fixsliced AES schedule, 128
+/// bytes (`rtci-srtp/tests/portable_aes`); a DTLS 1.2 master secret is 48, an HMAC-SHA-256 key
+/// up to 64.
+pub const MAX_NEEDLE: usize = 128;
 
 /// One byte string to look for, kept inverted.
 #[derive(Clone, Copy)]

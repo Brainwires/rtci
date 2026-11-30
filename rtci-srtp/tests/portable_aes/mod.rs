@@ -64,19 +64,32 @@ fn scrub_below() {
 /// search could not see it (the liveness check of `key_residue.rs` failed on the portable pass,
 /// run 46318613275; for AES-192 too while only AES-128 and AES-256 were modelled, runs
 /// 46327650639 / 46327656694). The schedule is taken from the crate itself, built on this CPU:
-/// each 32-byte block of the object with at least four distinct byte values, not made of 0x00
-/// and 0xff alone, is a needle. (The 64-bit fixslice schedule loads the key as four identical
-/// blocks before bitslicing, so its bytes take few distinct values: a filter of ten distinct
-/// values, as for the other schedules, dropped every block, runs 46326618661 / 46326623673.
-/// For the same reason each 64-bit word carries only 16 bits of the schedule, so a 16-byte
-/// block is a 32-bit value: such needles matched by chance, at unaligned offsets inside the
-/// other live fixsliced schedules of a process searched whole (run 46360657980: single blocks
-/// at odd addresses). A 32-byte block carries 64 bits.)
+/// each window of the object that determines the key, with at least four distinct byte values
+/// and not made of 0x00 and 0xff alone, is a needle.
+///
+/// Which windows determine the key: the schedule holds, per round, the round key as eight
+/// 64-bit bit planes (64 bytes; each fixsliced round key is a bijective rearrangement of the
+/// FIPS-197 one). The FIPS-197 words satisfy `w[i] = w[i - Nk] ^ f(w[i - 1])`, so any `Nk`
+/// consecutive words give back `w[i - Nk] = w[i] ^ f(w[i - 1])` and from there the key: a
+/// window of at least `Nk` consecutive words is a bijection of the key, and two different keys
+/// never share one. AES-128 (`Nk` = 4): one round key (4 words, 64 bytes). AES-192 (`Nk` = 6)
+/// and AES-256 (`Nk` = 8): two consecutive round keys (8 words, 128 bytes). A single round key
+/// of a longer key is not enough: AES-256's round keys 0 and 1 are the two halves of the key,
+/// and a key one bit away in the other half shares one (run 46385817387). Every copy of a
+/// schedule holds these windows, so the larger needles leave no copy unseen; a fragment shorter
+/// than a window cannot be told from another key's.
+///
+/// (Earlier models, each refuted on the portable pass: a filter of ten distinct byte values,
+/// as for the other schedules, dropped every block, since the 64-bit fixslice schedule loads
+/// the key as four identical blocks before bitslicing, so its bytes take few values (runs
+/// 46326618661 / 46326623673); 16-byte blocks carry 32 bits and matched by chance at unaligned
+/// offsets in other live schedules (run 46360657980); 32-byte blocks hold four of a round
+/// key's eight bit planes and a one-bit neighbour shared some (run 46379543442).)
 #[cfg(target_arch = "x86_64")]
 fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
     use aes::cipher::KeyInit;
 
-    fn add_blocks<T>(push: &mut dyn FnMut(&'static str, &[u8]), value: &T) -> usize {
+    fn add_blocks<T>(push: &mut dyn FnMut(&'static str, &[u8]), value: &T, span: usize) -> usize {
         // SAFETY: called only on a CPU without AES-NI, where `aes` keeps its portable schedule:
         // that arm of its union is the larger (704 bytes for AES-128 against 352, 832 for
         // AES-192 against 416, 960 for AES-256 against 480) and is written in full, and the
@@ -85,8 +98,10 @@ fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
         let bytes = unsafe {
             std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
         };
+        let round_keys = bytes.len() / 64;
         let mut pushed = 0;
-        for (i, block) in bytes.as_chunks::<32>().0.iter().enumerate() {
+        for i in 0..=round_keys - span {
+            let block = &bytes[i * 64..(i + span) * 64];
             let mut seen = [false; 256];
             for &b in block {
                 seen[usize::from(b)] = true;
@@ -96,8 +111,15 @@ fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
                 continue;
             }
             let form: &'static str = Box::leak(
-                format!("portable AES schedule (RustCrypto, fixsliced), 32-byte block {i}")
-                    .into_boxed_str(),
+                if span == 1 {
+                    format!("portable AES schedule (RustCrypto, fixsliced), round key {i}")
+                } else {
+                    format!(
+                        "portable AES schedule (RustCrypto, fixsliced), round keys {i} to {}",
+                        i + span - 1
+                    )
+                }
+                .into_boxed_str(),
             );
             push(form, block);
             pushed += 1;
@@ -106,9 +128,9 @@ fn rustcrypto_schedule(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
     }
     // The cipher objects are dropped here (the `zeroize` feature erases them).
     let pushed = match key.len() {
-        16 => add_blocks(push, &aes::Aes128::new_from_slice(key).expect("a key")),
-        24 => add_blocks(push, &aes::Aes192::new_from_slice(key).expect("a key")),
-        32 => add_blocks(push, &aes::Aes256::new_from_slice(key).expect("a key")),
+        16 => add_blocks(push, &aes::Aes128::new_from_slice(key).expect("a key"), 1),
+        24 => add_blocks(push, &aes::Aes192::new_from_slice(key).expect("a key"), 2),
+        32 => add_blocks(push, &aes::Aes256::new_from_slice(key).expect("a key"), 2),
         n => panic!("no fixsliced model for an AES key of {n} bytes"),
     };
     assert!(
