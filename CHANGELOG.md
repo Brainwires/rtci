@@ -30,6 +30,15 @@ A security patch release: one fix, no API or default change.
   recorded as tested in 0.4.0 while this defect violated them; their tests did not send a forged
   ChangeCipherSpec.
 
+### Fixed
+
+- **AES-CCM record keys left in dead stack frames in an optimised build.** With the fix above in
+  place, the DTLS key residue measurement found two round keys of a DTLS 1.3 AES-128-CCM record
+  key in dead stack frames (rustc 1.100.0; 0.4.0 left none, the change moved the compiler's
+  inlining). Every AES-CCM record now runs in a frame of its own and the stack below it is
+  overwritten afterwards in optimised builds too (24 KiB per record; ledger row `ccm-1`).
+  AES-GCM, ChaCha20-Poly1305 and SRTP records are untouched.
+
 ## [0.4.0] - 2026-11-29
 
 The first release of the 0.4 line: train 37, the SHOULD pass of the clause-by-clause conformance

@@ -134,6 +134,35 @@ pub fn scrub_stack() {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// How much stack [`scrub_ccm_record_stack`] overwrites: 24 KiB, in an optimised build.
+///
+/// The deepest AES-CCM record-key form measured in an optimised build lay 17,016 bytes below
+/// the DTLS key residue measurement's floor (rustc 1.100.0, run 46343497438). Every record
+/// call's own frame lies below that floor, so what the record work leaves lies less than that
+/// below the call; 24 KiB is that depth times 1.4.
+#[cfg(not(debug_assertions))]
+const SCRUB_CCM_RECORD_STACK_BYTES: usize = 24 * 1024;
+
+/// Overwrites the stack below the caller's frame after one AES-CCM record's work, in an
+/// optimised build (an unoptimised build has [`scrub_record_stack`] for every RustCrypto AES
+/// record).
+#[cfg(not(debug_assertions))]
+#[inline(never)]
+pub(crate) fn scrub_ccm_record_stack() {
+    let mut area = std::mem::MaybeUninit::<[u8; SCRUB_CCM_RECORD_STACK_BYTES]>::uninit();
+    // SAFETY: the pointer is to a local buffer of exactly `SCRUB_CCM_RECORD_STACK_BYTES` bytes,
+    // written as bytes and never read as anything else.
+    unsafe {
+        std::ptr::write_bytes(
+            area.as_mut_ptr().cast::<u8>(),
+            0,
+            SCRUB_CCM_RECORD_STACK_BYTES,
+        )
+    };
+    std::hint::black_box(&mut area);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// How much stack [`scrub_record_stack`] overwrites: 48 KiB, in an unoptimised build only.
 ///
 /// The deepest record-key form measured in an unoptimised build lay 31,288 bytes below the
