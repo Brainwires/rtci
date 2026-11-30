@@ -17,6 +17,8 @@ mod rfc3711_rows_test;
 #[cfg(test)]
 mod rfc7714_test;
 #[cfg(test)]
+mod send_index_test;
+#[cfg(test)]
 mod srtcp_test;
 #[cfg(test)]
 mod srtp_test;
@@ -57,6 +59,10 @@ const SEQ_NUM_MAX: u16 = u16::MAX;
 /// 3.3.1, RFC 7714 Section 8.1): the same packet again is protected again (the output is the
 /// same), a different one is refused, and so is any index older than this window.
 pub(crate) const SRTP_SEND_INDEX_WINDOW: usize = 1024;
+/// How many changes of the sending key and of the Cryptex and header extension encryption
+/// settings a context remembers, so that a packet protected before them can be recognised when
+/// it is sent again (see [`SentIndexes`]). One sent again from further back is refused.
+pub(crate) const MAX_SEND_EPOCHS: usize = 16;
 /// How many SSRCs one context keeps SRTP state for, and separately SRTCP state for. Packets for
 /// a further SSRC are refused (existing state is never evicted).
 pub(crate) const MAX_SSRC_STATES: usize = 1024;
@@ -79,18 +85,37 @@ pub(crate) struct SrtpSsrcState {
 pub(crate) enum SendIndexUse {
     /// Not used yet: protect the packet and record it.
     New,
-    /// Already used for this very packet: protecting it again yields the same bytes.
-    SamePacket,
-    /// Used for a different packet, or too old to tell: refuse.
+    /// Already used, for the packet this slot recorded: the same packet may be protected again
+    /// (it yields the same bytes), any other is refused.
+    Used(SentSlot),
+    /// Too old to tell: refuse.
     Refused,
 }
 
+/// What a sending context recorded of the packet an index protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SentSlot {
+    pub(crate) index: u64,
+    /// Tells this packet from any other protected under the same index: the first 64 bits of
+    /// its authentication tag, which the protection computed anyway (profiles whose tag has 64
+    /// bits or more), or a keyed digest of the plaintext (the 32-bit tag profiles). See
+    /// [`Context::encrypt_rtp_with_header`].
+    pub(crate) fingerprint: u64,
+    /// The sending key and settings the packet was protected under ([`SendEpoch`]): its tag is
+    /// that of those. Unused with a digest.
+    pub(crate) epoch: u32,
+}
+
 /// The packet indexes a sending context protected within [`SRTP_SEND_INDEX_WINDOW`] of the
-/// highest one, each with a digest of the packet it protected.
+/// highest one, each with what tells the packet it protected from another one.
+///
+/// RFC 3711 section 9.1 and RFC 7714 section 8.1: one index under one key is one keystream,
+/// which two different packets must never share. Protecting the same packet again (a
+/// retransmission) yields the same bytes and is allowed.
 pub(crate) struct SentIndexes {
     highest: Option<u64>,
-    /// `(index, digest)` by `index % SRTP_SEND_INDEX_WINDOW`; `None` when never written.
-    slots: Vec<Option<(u64, u64)>>,
+    /// By `index % SRTP_SEND_INDEX_WINDOW`; `None` when never written.
+    slots: Vec<Option<SentSlot>>,
 }
 
 impl SentIndexes {
@@ -105,18 +130,14 @@ impl SentIndexes {
         (index % SRTP_SEND_INDEX_WINDOW as u64) as usize
     }
 
-    /// Whether `index` may protect the packet whose digest is `digest`.
-    pub(crate) fn check(&self, index: u64, digest: u64) -> SendIndexUse {
+    /// Whether `index` is unused, used (by the packet the slot names), or too old to tell.
+    pub(crate) fn check(&self, index: u64) -> SendIndexUse {
         // Within the window every index has a slot of its own, so a slot holding another index
         // holds an older one, and `index` is unused.
-        if let Some((used, used_digest)) = self.slots[Self::slot(index)]
-            && used == index
+        if let Some(slot) = self.slots[Self::slot(index)]
+            && slot.index == index
         {
-            return if used_digest == digest {
-                SendIndexUse::SamePacket
-            } else {
-                SendIndexUse::Refused
-            };
+            return SendIndexUse::Used(slot);
         }
         match self.highest {
             Some(highest) if index + SRTP_SEND_INDEX_WINDOW as u64 <= highest => {
@@ -126,13 +147,34 @@ impl SentIndexes {
         }
     }
 
-    /// Records that `index` protected the packet whose digest is `digest`.
-    pub(crate) fn record(&mut self, index: u64, digest: u64) {
-        self.slots[Self::slot(index)] = Some((index, digest));
+    /// Records that `index` protected the packet `fingerprint` names, under `epoch`.
+    pub(crate) fn record(&mut self, index: u64, fingerprint: u64, epoch: u32) {
+        self.slots[Self::slot(index)] = Some(SentSlot {
+            index,
+            fingerprint,
+            epoch,
+        });
         if self.highest.is_none_or(|highest| index > highest) {
             self.highest = Some(index);
         }
     }
+}
+
+/// What a packet's authentication tag depends on besides the packet and its index: the master
+/// key it was protected with and the Cryptex and RFC 6904 settings (the bytes the tag covers).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SendSettings {
+    /// [`MasterKey::serial`] of the sending key.
+    pub(crate) key_serial: u64,
+    pub(crate) cryptex_send: bool,
+    pub(crate) header_extensions: EncryptedHeaderExtensions,
+}
+
+/// A span of packets protected under one [`SendSettings`].
+#[derive(Clone, Copy)]
+pub(crate) struct SendEpoch {
+    pub(crate) id: u32,
+    pub(crate) settings: SendSettings,
 }
 
 /// Encrypt/Decrypt state for a single SRTCP SSRC
@@ -149,6 +191,9 @@ pub(crate) struct SrtcpSsrcState {
 /// One master key of a context, as the session keys derived from it, with the number of
 /// packets processed under it (RFC 3711 section 3.2.1).
 struct MasterKey {
+    /// Names this key for the context's lifetime, whatever keys are added or removed: what a
+    /// recorded packet was protected under ([`SendSettings::key_serial`]).
+    serial: u64,
     /// The key's MKI; empty when the context uses none.
     mki: Vec<u8>,
     cipher: Box<dyn Cipher>,
@@ -262,8 +307,17 @@ pub struct Context {
     events: VecDeque<ContextEvent>,
     /// Received packets discarded as replays or for failed authentication, by reason.
     discarded: [u64; 2],
-    /// Keys the digests of protected packets kept per sending SSRC (see [`SentIndexes`]).
+    /// Keys the digests of protected packets kept per sending SSRC with the 32-bit tag
+    /// profiles (see [`SentIndexes`]).
     sent_digest_hasher: RandomState,
+    /// The sending key and settings of the latest packets protected, newest last, at most
+    /// [`MAX_SEND_EPOCHS`].
+    send_epochs: VecDeque<SendEpoch>,
+    /// The serial the next master key added gets.
+    next_key_serial: u64,
+    /// Plaintext digests computed when protecting, to test that a new packet costs none.
+    #[cfg(test)]
+    digests_computed: u64,
 }
 
 impl Context {
@@ -366,7 +420,7 @@ impl Context {
         Ok(Context {
             profile,
             mki_len: keying.mki.as_ref().map(Vec::len),
-            keys: vec![MasterKey::new(keying.mki.unwrap_or_default(), cipher)],
+            keys: vec![MasterKey::new(0, keying.mki.unwrap_or_default(), cipher)],
             sending_key: 0,
             key_derivation_rate: keying.key_derivation_rate,
             provider,
@@ -384,6 +438,10 @@ impl Context {
             events: VecDeque::new(),
             discarded: [0; 2],
             sent_digest_hasher: RandomState::new(),
+            send_epochs: VecDeque::new(),
+            next_key_serial: 1,
+            #[cfg(test)]
+            digests_computed: 0,
         })
     }
 
@@ -580,7 +638,9 @@ impl Context {
             self.key_derivation_rate,
             Some(provider.clone()),
         )?;
-        self.keys.push(MasterKey::new(mki.to_vec(), cipher));
+        let serial = self.next_key_serial;
+        self.next_key_serial += 1;
+        self.keys.push(MasterKey::new(serial, mki.to_vec(), cipher));
         Ok(())
     }
 
@@ -793,7 +853,7 @@ impl Context {
         Context {
             profile,
             mki_len: None,
-            keys: vec![MasterKey::new(Vec::new(), cipher)],
+            keys: vec![MasterKey::new(0, Vec::new(), cipher)],
             sending_key: 0,
             key_derivation_rate: KeyDerivationRate::ZERO,
             provider: None,
@@ -809,13 +869,18 @@ impl Context {
             events: VecDeque::new(),
             discarded: [0; 2],
             sent_digest_hasher: RandomState::new(),
+            send_epochs: VecDeque::new(),
+            next_key_serial: 1,
+            #[cfg(test)]
+            digests_computed: 0,
         }
     }
 }
 
 impl MasterKey {
-    fn new(mki: Vec<u8>, cipher: Box<dyn Cipher>) -> Self {
+    fn new(serial: u64, mki: Vec<u8>, cipher: Box<dyn Cipher>) -> Self {
         Self {
+            serial,
             mki,
             cipher,
             packets: [0; 2],

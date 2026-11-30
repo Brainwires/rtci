@@ -215,70 +215,101 @@ fn benchmark_context_setup(g: &mut BenchmarkGroup<WallTime>) {
     }
 }
 
-/// AEAD-AES-128-GCM packet path, per provider.
+/// AEAD-AES-128-GCM packet path, per provider: 1200-byte and 160-byte (audio) payloads.
 fn benchmark_aead_aes_128_gcm(g: &mut BenchmarkGroup<WallTime>) {
-    benchmark_packet_path(g, ProtectionProfile::AeadAes128Gcm, "AEAD-AES-128-GCM");
+    for size in [1200, 160] {
+        benchmark_packet_path(
+            g,
+            ProtectionProfile::AeadAes128Gcm,
+            "AEAD-AES-128-GCM",
+            size,
+        );
+    }
+}
+
+/// AEAD-AES-256-GCM packet path, per provider: the profile engine peers negotiate first
+/// (`default_srtp_protection_profiles`).
+fn benchmark_aead_aes_256_gcm(g: &mut BenchmarkGroup<WallTime>) {
+    for size in [1200, 160] {
+        benchmark_packet_path(
+            g,
+            ProtectionProfile::AeadAes256Gcm,
+            "AEAD-AES-256-GCM",
+            size,
+        );
+    }
 }
 
 /// AES-CM with HMAC-SHA1-80 packet path, per provider: the HMAC is the provider's (AWS-LC's
 /// `HMAC_CTX`, or RustCrypto's `hmac` with the ring provider), so this is where the record
 /// overwrite after each AWS-LC HMAC shows (`crypto::set_record_stack_erasure`).
 fn benchmark_aes_128_cm_hmac_sha1_per_provider(g: &mut BenchmarkGroup<WallTime>) {
-    benchmark_packet_path(
-        g,
-        ProtectionProfile::Aes128CmHmacSha1_80,
-        "AES-CM-HMAC-SHA1-80",
-    );
+    for size in [1200, 160] {
+        benchmark_packet_path(
+            g,
+            ProtectionProfile::Aes128CmHmacSha1_80,
+            "AES-CM-HMAC-SHA1-80",
+            size,
+        );
+    }
 }
 
-/// Protecting and unprotecting 1200-byte RTP packets with `profile`, per provider.
+/// An RTP packet of `payload_size` bytes of payload under `seq`.
+fn rtp_packet(seq: u16, payload_size: usize) -> BytesMut {
+    let payload: Vec<u8> = (0..payload_size).map(|i| i as u8).collect();
+    rtp::packet::Packet {
+        header: rtp::header::Header {
+            sequence_number: seq,
+            timestamp: seq.into(),
+            ssrc: 0xcafebabe,
+            ..Default::default()
+        },
+        payload: payload.into(),
+    }
+    .marshal()
+    .unwrap()
+}
+
+/// Protecting and unprotecting RTP packets with `profile`, per provider: `Encrypt/RTP/...` and
+/// `Decrypt/RTP/...` with 1200-byte payloads, `.../RTP-160B/...` with 160-byte ones. Protection
+/// once had a fixed cost per payload byte besides the cipher's (a digest of every plaintext,
+/// to recognise a packet sent again under its index), which the two sizes show.
 fn benchmark_packet_path(
     g: &mut BenchmarkGroup<WallTime>,
     profile: ProtectionProfile,
     label: &str,
+    payload_size: usize,
 ) {
+    let path = if payload_size == 1200 {
+        "RTP".to_string()
+    } else {
+        format!("RTP-{payload_size}B")
+    };
     for (name, provider) in providers() {
+        let key = master_key_for(profile);
         let salt = master_salt_for(profile);
-        let mut encrypt_ctx = Context::new(
-            MASTER_KEY,
-            &salt,
-            profile,
-            Some(srtp_no_replay_protection()),
-            Some(srtcp_no_replay_protection()),
-            provider.crypto(),
-        )
-        .unwrap();
-        let mut decrypt_ctx = Context::new(
-            MASTER_KEY,
-            &salt,
-            profile,
-            Some(srtp_no_replay_protection()),
-            Some(srtcp_no_replay_protection()),
-            provider.crypto(),
-        )
-        .unwrap();
-
-        let mut pld = BytesMut::new();
-        for i in 0..1200 {
-            pld.extend_from_slice(&[i as u8]);
-        }
+        let new_context = || {
+            Context::new(
+                &key,
+                &salt,
+                profile,
+                Some(srtp_no_replay_protection()),
+                Some(srtcp_no_replay_protection()),
+                provider.crypto(),
+            )
+            .unwrap()
+        };
+        let mut encrypt_ctx = new_context();
+        let mut decrypt_ctx = new_context();
 
         // One counter for every sample: the context refuses to reuse an SRTP index.
         let mut seq: u16 = 1;
-        g.bench_function(format!("Encrypt/RTP/{label}/{name}"), |b| {
+        g.bench_function(format!("Encrypt/{path}/{label}/{name}"), |b| {
             b.iter_batched(
                 || {
-                    let pkt = rtp::packet::Packet {
-                        header: rtp::header::Header {
-                            sequence_number: seq,
-                            timestamp: seq.into(),
-                            ssrc: 0xcafebabe,
-                            ..Default::default()
-                        },
-                        payload: pld.clone().freeze(),
-                    };
+                    let raw = rtp_packet(seq, payload_size);
                     seq = seq.wrapping_add(1);
-                    pkt.marshal().unwrap()
+                    raw
                 },
                 |raw| encrypt_ctx.encrypt_rtp(&raw).unwrap(),
                 criterion::BatchSize::SmallInput,
@@ -288,39 +319,42 @@ fn benchmark_packet_path(
         // Pre-encrypt a run of packets so decryption never replays an index, which the replay
         // detector would reject. A fresh sender: the one above already used these indexes, and
         // a context refuses an index for a different packet.
-        let mut setup_ctx = Context::new(
-            MASTER_KEY,
-            &salt,
-            profile,
-            Some(srtp_no_replay_protection()),
-            Some(srtcp_no_replay_protection()),
-            provider.crypto(),
-        )
-        .unwrap();
-        let mut encrypted = Vec::new();
-        for seq in 1..=1024u16 {
-            let pkt = rtp::packet::Packet {
-                header: rtp::header::Header {
-                    sequence_number: seq,
-                    timestamp: seq.into(),
-                    ssrc: 0xcafebabe,
-                    ..Default::default()
-                },
-                payload: pld.clone().freeze(),
-            };
-            let raw = pkt.marshal().unwrap();
-            encrypted.push(setup_ctx.encrypt_rtp(&raw).unwrap());
-        }
+        let mut setup_ctx = new_context();
+        let encrypted: Vec<_> = (1..=1024u16)
+            .map(|seq| {
+                setup_ctx
+                    .encrypt_rtp(&rtp_packet(seq, payload_size))
+                    .unwrap()
+            })
+            .collect();
 
         let mut index = 0usize;
-        g.bench_function(format!("Decrypt/RTP/{label}/{name}"), |b| {
+        g.bench_function(format!("Decrypt/{path}/{label}/{name}"), |b| {
             b.iter(|| {
                 let packet = &encrypted[index % encrypted.len()];
                 index += 1;
                 let _ = decrypt_ctx.decrypt_rtp(packet);
             });
         });
+
+        // The same packet protected again under its index (a retransmission), 1200 bytes:
+        // recognised by protecting it again and comparing the tags.
+        if payload_size == 1200 && profile != ProtectionProfile::AeadAes256Gcm {
+            let mut again_ctx = new_context();
+            let raw = rtp_packet(7, payload_size);
+            again_ctx.encrypt_rtp(&raw).unwrap();
+            g.bench_function(format!("Encrypt/RTP-again/{label}/{name}"), |b| {
+                b.iter(|| again_ctx.encrypt_rtp(&raw).unwrap());
+            });
+        }
     }
+}
+
+/// The master key length differs per protection profile.
+fn master_key_for(profile: ProtectionProfile) -> Vec<u8> {
+    let mut key = MASTER_KEY.to_vec();
+    key.resize(profile.key_len(), 0xa5);
+    key
 }
 
 /// The master salt length differs per protection profile.
@@ -339,6 +373,7 @@ fn benches() {
     benchmark_encrypt_rtcp_aes_128_cm_hmac_sha1(&mut g);
     benchmark_decrypt_rtcp_aes_128_cm_hmac_sha1(&mut g);
     benchmark_aead_aes_128_gcm(&mut g);
+    benchmark_aead_aes_256_gcm(&mut g);
     benchmark_aes_128_cm_hmac_sha1_per_provider(&mut g);
     benchmark_context_setup(&mut g);
 

@@ -583,6 +583,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   import the key are held in `Zeroizing` and overwritten before they are freed. (rcgen's own copy
   inside the `KeyPair` is rcgen's, freed unerased when the pair is dropped: docs/key-erasure.md.)
 
+### Performance
+
+- **Protecting an SRTP packet no longer computes a digest of its whole plaintext**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 3711 sections 3.3.1 and 9.1, RFC 7714 section 8.1;
+  audit row RFC3711-4.1.1-5). Since `srtp: protect each packet index once` (2fc315f22) and
+  `protect a retransmitted packet again under its index` (75d8aeed2), every packet sent was
+  hashed whole with SipHash to tell a retransmission of the same packet (protected again) from
+  a different packet under a used index (refused: one keystream for two packets). The benchmark
+  history shows `SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring` about 1.5x slower since, with decrypt
+  flat. Now the packet's own authentication tag tells them apart: its first 64 bits are
+  recorded, which costs nothing for a new packet, and a packet under a used index is protected
+  again and its tag compared (the same key, index and bytes give the same tag; two different
+  packets the same 64 bits about once in 2^64, as with the digest). The 32-bit tag profiles
+  (`*_HMAC_SHA1_32`) keep the digest. A packet first protected under another sending key or
+  other Cryptex / RFC 6904 settings is compared under those, so a retransmission across an MKI
+  switch or a renegotiation is still protected again. **One case changes**: once the master key a
+  packet was first protected with is removed (`remove_master_key`), or after more than 16
+  changes of the sending key and those settings, a packet sent again under its index can no
+  longer be recognised and is refused (`SrtpIndexReused`), where the digest accepted it; the
+  engine (DTLS-SRTP, no MKI) never removes a key. A retransmission costs one more protection
+  than before. New benchmarks: `SRTP/{Encrypt,Decrypt}/RTP/AEAD-AES-256-GCM/*`,
+  `SRTP/{Encrypt,Decrypt}/RTP-160B/*` (160-byte payloads, three profiles) and
+  `SRTP/Encrypt/RTP-again/*` (the same packet protected again). Tests:
+  `rtci-srtp/src/context/send_index_test.rs`.
+  Performance: srtp-send-digest
+
 ### Documentation
 
 - **Every default that is not the RFC text states its ground, in a fixed order**
