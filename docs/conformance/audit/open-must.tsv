@@ -108,3 +108,13 @@ RFC9429-5.5-3	B	S	jsep	As 5.5-1 / 5.5-2: a test that a local description of the 
 RFC9429-5.3.1-16	A	S	jsep (running)	`setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (draft erratum handoff/erratum-rfc9429-5.3.1.md)
 
 RFC8445-10-1	E	S	jsep (jsep-98)	`conflict` (jsep-98): as RFC8839-4.3.2-3; offers always say `ice2`
+
+# truth-5 (2026-11-30): n/a rows of the Media group whose reason was stale
+RFC4588-4-5	B	S	rtcp (truth-5)	A test that a collision of the media SSRC sends no BYE for the RTX SSRC, checked by mutation
+RFC6679-7.2.1-11	C	M	ecn (truth-5)	The full group procedure after the fallback: success only when membership has been stable for an interval after three reporting intervals and every CNAME seen confirmed the probes
+RFC6904-4.1-3	B	S	sdp (truth-5)	A test that `Encrypted` offers the encrypted form alone, checked by mutation
+RFC6904-5-2	B	S	srtp (truth-5)	The default-profile test checked by mutation (a 32-bit tag in the default list)
+RFC8108-5.4.1-2	C	S	cc (truth-5)	TMMBN sent from the SSRC each TMMBR named, with a test and mutation
+RFC8108-5.4.1-4	C	S	cc (truth-5)	The TMMBR source SSRC kept while it exists, with a test and mutation
+RFC8108-5.4.2-3	B	S	rtcp (truth-5)	A test with several remote SSRCs of one CNAME, checked by mutation
+RFC8285-7-13	B	S	sdp (truth-5)	A test that every id names one configuration across a BUNDLE group, checked by mutation

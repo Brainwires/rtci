@@ -646,6 +646,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Audit (truth-5): the `n/a` rows of the media group that the first sweep judged from their note
+  alone were checked against the code. Ten had a reason that is false today and now carry their
+  true verdict: `RFC8108-5.4.1-2` is `violated` (the TMMBN goes from the first local SSRC, not
+  from the one the TMMBR named), `RFC8108-5.4.1-4` and `RFC6679-7.2.1-11` are `partial` (the
+  engine's own TMMBR source SSRC can change between setting and lifting a limit; after the ECN
+  fallback for a second CNAME the full group procedure is missing), `RFC8285-7-13`,
+  `RFC6904-4.1-3`, `RFC6904-5-2`, `RFC8108-5.4.2-3` and `RFC4588-4-5` are `untested`,
+  `RFC7160-4.2-1` is `setting` (RTCP goes off with `b=RS:0` and `b=RR:0`) and `RFC7587-8-1` is
+  `tested`. The notes of 23 rows that stay `n/a` now give their true reason.
+
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
   `iceCandidatePoolSize`) said "application gathers; no pool"; the engine gathers server-reflexive and

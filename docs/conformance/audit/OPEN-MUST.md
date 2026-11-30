@@ -6,25 +6,25 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 647; rows that
-  apply: 5113.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5113 (100.0 %).
-- Tested as the default (`tested`): 5073 of 5113 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 639; rows that
+  apply: 5121.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5121 (99.8 %).
+- Tested as the default (`tested`): 5073 of 5121 (99.1 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 8: 5 untested, 2 partial, 0 missing, 1 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 0 | 0 |
-| C | partly implemented | 0 | 0 |
+| B | implemented, lacking a test that fails without it | 5 | 0 |
+| C | partly implemented | 3 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 40 | 26 |
+| all | | 48 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 8 rows, 7 of size S, 1 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,6 +36,11 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
+| cc (truth-5) | 0 | 2 | 0 | 0 | 0 | 2 | 2 | 0 | 0 |
+| ecn (truth-5) | 0 | 1 | 0 | 0 | 0 | 1 | 0 | 1 | 0 |
+| rtcp (truth-5) | 2 | 0 | 0 | 0 | 0 | 2 | 2 | 0 | 0 |
+| sdp (truth-5) | 2 | 0 | 0 | 0 | 0 | 2 | 2 | 0 | 0 |
+| srtp (truth-5) | 1 | 0 | 0 | 0 | 0 | 1 | 1 | 0 | 0 |
 
 ## Rows
 
@@ -71,6 +76,14 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
+| RFC4588-4-5 | `rfc4588.md` | No BYE for the associated stream when only the other collided | untested | B | A test that a collision of the media SSRC sends no BYE for the RTX SSRC, checked by mutation | S | rtcp (truth-5) |
+| RFC8108-5.4.2-3 | `rfc8108.md` | It is not decided by connection type or by the number of SSRCs | untested | B | A test with several remote SSRCs of one CNAME, checked by mutation | S | rtcp (truth-5) |
+| RFC6904-4.1-3 | `rfc6904.md` | Offer best-effort only when lack of confidentiality is acceptable | untested | B | A test that `Encrypted` offers the encrypted form alone, checked by mutation | S | sdp (truth-5) |
+| RFC8285-7-13 | `rfc8285.md` | Differently configured instances of one extension in a BUNDLE group ... | untested | B | A test that every id names one configuration across a BUNDLE group, checked by mutation | S | sdp (truth-5) |
+| RFC6904-5-2 | `rfc6904.md` | Strong authentication where forged guessable header bits could matter | untested | B | The default-profile test checked by mutation (a 32-bit tag in the default list) | S | srtp (truth-5) |
+| RFC8108-5.4.1-2 | `rfc8108.md` | Notifications about RTP data an endpoint processed (TMMBN, and so on) ... | violated | C | TMMBN sent from the SSRC each TMMBR named, with a test and mutation | S | cc (truth-5) |
+| RFC8108-5.4.1-4 | `rfc8108.md` | Feedback that needs a consistent SSRC (TMMBR set and remove) uses the ... | partial | C | The TMMBR source SSRC kept while it exists, with a test and mutation | S | cc (truth-5) |
+| RFC6679-7.2.1-11 | `rfc6679.md` | Group membership is stable after three reporting intervals with ECT ... | partial | C | The full group procedure after the fallback: success only when membership has been stable for an interval after three reporting intervals and every CNAME seen confirmed the probes | M | ecn (truth-5) |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
