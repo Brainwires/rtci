@@ -13,7 +13,8 @@
 #   mut-d  mutation pairs: VP8 max-fr / max-fs, reduced-size ECN CE, circuit-breaker DSCP
 #          groups, codec parameters read by direction
 #   mut-e  mutation pairs: lite update bad port (2), peer-reflexive bad port (2), H.264
-#          parameter sets by level, in-band offer answered without sets
+#          parameter sets by level, in-band offer answered without sets, RED level (2),
+#          reduced-size ECN CE (2)
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -58,6 +59,8 @@ mut-e)
     run 'cargo test -p rtci --lib a_check_from_a_bad_port_teaches_no_peer_reflexive_candidate' 27c79d14738a3c3e9f271627aa84208c35616a94
     run 'cargo test -p rtci --lib the_peers_parameter_sets_are_used_or_ignored_by_the_level_to_use' 8e7b799bbc9c8d6eb05938073edb0ffa96cd2678
     run 'cargo test -p rtci --test jsep_answer_fmtp an_offer_asking_for_in_band_parameter_sets_is_answered_without_any' 2236f6f77cd30c5f9e1682cc1c2ab7673589827d
+    run 'cargo test -p rtci-interceptor --lib a_rebuilt_packet_takes_the_audio_levels_of_the_red_packet_that_carried_it' 9ff627576dbfbf363f96ccc9599d83ceb4f04eb4
+    run 'cargo test -p rtci-interceptor --test circuit_breaker ce_marks_in_reduced_size_ecn_feedback_do_not_trip_the_congestion_breaker' 2b04c12d50304e1154f5c18c32b095ab298914dc
     ;;
 tests)
     status=0
@@ -86,7 +89,7 @@ ws)
     exit $w
     ;;
 *)
-    sed -n '2,17p' "$0" >&2
+    sed -n '2,18p' "$0" >&2
     exit 2
     ;;
 esac

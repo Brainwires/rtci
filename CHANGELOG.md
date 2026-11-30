@@ -876,7 +876,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bad-port tests that can fail** (`conf/truth-3-rtp-sdp-jsep`): the peer-reflexive bad-port
   test took 5061 (on the Fetch list) as an allowed port and failed at the head; the lite-update
   test could pass on an empty pair list and did not catch its mutation. It now pairs a
-  candidate on an allowed port first. Row WEBRTC-4.4.2-64 (mutations re-made).
+  candidate on an allowed port first. Row WEBRTC-4.4.2-64 (mutations re-made). The RED
+  audio-level test set the levels on the RED packet after the sender built it (now on the
+  primary: RFC6464-3-7); the reduced-size ECN test always had a report take the "loss" back
+  (now also seven seconds of ECN feedback alone: RFC8083-5-4).
 
 - **Audit rows whose cited code no test called** (`conf/audit-14-cited-code-is-tested`).
   RFC8834-7.1-1 cited `configure_circuit_breaker` as the way the default chain installs the RTP
