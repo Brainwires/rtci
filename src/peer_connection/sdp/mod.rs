@@ -5776,8 +5776,8 @@ pub(crate) fn codecs_from_media_description(
         let sdp_fmtp_line = crate::rtp_transceiver::fmtp::written_parameters(
             &mime_type,
             &codec.fmtp,
-            direction.has_send(),
-            direction.has_recv(),
+            direction.has_send() && false,
+            direction.has_recv() && false,
             false,
         );
         out.push(RTCRtpCodecParameters {
