@@ -1970,7 +1970,7 @@ impl Conn13 {
 
     fn send_alert(&mut self, description: u8) {
         // RFC 8446 section 6: close_notify and user_canceled are warnings, the rest fatal.
-        let level = if description == alert::CLOSE_NOTIFY || description == alert::USER_CANCELED {
+        let level = if description == alert::USER_CANCELED {
             1
         } else {
             2
