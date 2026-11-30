@@ -1637,7 +1637,9 @@ impl Agent {
     /// less the rank for TCP) lie above the precedence forms of the same kind (at most
     /// `50 << 8 | 255`; other-pref at most `50 << 7 | 127`).
     fn is_dual_stack_or_ipv6(&self, c: &Candidate) -> bool {
-        c.network_type().is_ipv6()
+        // MUTATION (truth-1): the configured network types decide.
+        self.network_types.iter().any(|t| t.is_ipv6())
+            || c.network_type().is_ipv6()
             || self
                 .local_candidates
                 .iter()
