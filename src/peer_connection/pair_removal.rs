@@ -155,7 +155,7 @@ impl RTCPeerConnection {
                 );
             });
         } else {
-            self.pair_removals.kept.push(proposal);
+            let _ = proposal;
         }
     }
 
