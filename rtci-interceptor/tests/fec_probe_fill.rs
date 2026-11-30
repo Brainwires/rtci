@@ -566,7 +566,9 @@ fn ulpfec_in_red_fills_a_probe_cluster_between_frames_in_the_next_sequence_numbe
 
 /// The same chain inside a frame (the last packet written had no marker bit): a FEC packet in
 /// the media stream's sequence numbers would split the frame, so no FEC goes and the NACK
-/// responder pads the cluster on the RTX stream.
+/// responder pads the cluster on the RTX stream. No FEC for the blocks either
+/// (`with_num_fec_packets(0)`): block FEC held for the frame's end would keep the cluster from
+/// FEC by itself, and the frame boundary is what this test is about.
 #[test]
 fn ulpfec_in_red_inside_a_frame_leaves_the_cluster_to_padding() {
     let epoch = Instant::now();
@@ -576,6 +578,7 @@ fn ulpfec_in_red_inside_a_frame_leaves_the_cluster_to_padding() {
             Slot::FecEncoder,
             UlpfecSendBuilder::red(116, 117)
                 .with_red_placement(RedPlacement::OwnPacket)
+                .with_num_fec_packets(0)
                 .build(),
         )
         .build();
