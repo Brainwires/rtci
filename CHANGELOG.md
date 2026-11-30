@@ -10,9 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.5.0] - 2026-11-30
 
 The first release of the 0.5 line: train 38 of the clause-by-clause conformance work, which closes
-the last open MUST and SHOULD rows of the audit. No public API was removed or changed (additions
-only; `AgentConfig::insecure_skip_verify` is deprecated, not removed); the version is a new 0.x
-minor line because twenty-four defaults change, each listed under "Behaviour changes" with the
+the last open MUST and SHOULD rows of the audit, and then re-reads every row marked "not
+applicable" and every narrow "tested" row against today's code: six fix branches made those rows
+true, several with real defects fixed. No public API was removed (`AgentConfig::insecure_skip_verify`
+is deprecated, not removed); two additions break exhaustive code: `RTCCertificate` gains a public
+`origin` field (a struct literal needs it), and `RTCLocalCandidatesNeededReason` gains `RolledBack`
+before `DiscardedBySetting` (a numeric cast of that variant changes). The version is a new 0.x
+minor line because fifty-two defaults change, each listed under "Behaviour changes" with the
 setting that gives the 0.4 form where there is one: keys left in dead stack frames by the record
 paths are overwritten (on by default, `rtci_crypto::set_record_stack_erasure`), ICE and TURN
 passwords are erased, the TURN client refuses unsigned success responses and redirections it cannot
@@ -20,7 +24,13 @@ follow, STUN and TURN requests answered with a 5xx error are resent, rtci-dtls r
 and malformed DTLS 1.2 handshake messages and reads the old association's records while a new one
 forms, mDNS queries carry one question each, stronger FEC waits for the source rate to be reduced,
 audio that negotiated RED uses it on reported loss, data channels share the media's congestion
-estimate, and more. Security: an ICE restart into the "relay" policy no longer keeps using a host or
+estimate, engine gathering starts at the first local description (`with_gathering_before_local_description`
+for the old order), TURN allocates from every interface and keeps a 3 s grace, a rolled-back
+restart releases what it allocated, DTLS 1.2 prefers AEAD suites and refuses MD5 / SHA-1 chains,
+STUN is DSCP-marked, RTX order follows the last answer, freed candidate pairs are announced and
+removed, audio on a disabled track is dropped, and more; the `StrictRfc` profile's deterministic
+ECDSA needs the `ecdsa-rfc6979` feature, and the TLS 1.3 rows are checked against RFC 9846, which
+obsoletes RFC 8446. Security: an ICE restart into the "relay" policy no longer keeps using a host or
 server-reflexive pair, and a FORWARD TSN that repeats one stream costs one pass over its queue; the
 forged-ChangeCipherSpec fix of 0.4.1 is in this line too. New: the PR-SCTP priority policy and a
 bounded send buffer, DATA bundled with the COOKIE ECHO and a deferred FORWARD TSN (options), RFC
