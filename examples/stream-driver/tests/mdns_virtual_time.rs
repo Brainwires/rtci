@@ -397,3 +397,186 @@ fn every_mdns_datagram_to_the_group_leaves_from_port_5353() -> Result<()> {
     );
     Ok(())
 }
+
+/// An mDNS probe (RFC 6762 section 8.1, sent QM so that the defence is multicast) for `name`
+/// that proposes `proposed` as its address: a question of type ANY and, in the Authority
+/// section, the A record the prober wants.
+fn probe_for(name: &str, proposed: Ipv4Addr) -> Vec<u8> {
+    // Header: id 0, a query, one question, one authority record.
+    let mut m = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0];
+    for label in name.trim_end_matches('.').split('.') {
+        m.push(label.len() as u8);
+        m.extend_from_slice(label.as_bytes());
+    }
+    m.push(0);
+    m.extend_from_slice(&[0, 255, 0, 1]); // QTYPE ANY, QCLASS IN, QM
+    m.extend_from_slice(&[0xc0, 12]); // the question's name
+    m.extend_from_slice(&[0, 1, 0, 1]); // TYPE A, CLASS IN
+    m.extend_from_slice(&120u32.to_be_bytes());
+    m.extend_from_slice(&[0, 4]);
+    m.extend_from_slice(&proposed.octets());
+    m
+}
+
+/// Every datagram waiting in `socket`: its sender and bytes.
+fn drain(socket: &dyn rtci_stream_driver::runtime::AsyncUdpSocket) -> Vec<(SocketAddr, Vec<u8>)> {
+    use rtci_stream_driver::runtime::RecvMeta;
+    let mut out = vec![];
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        let mut buf = [0u8; 1500];
+        let mut meta = [RecvMeta::default()];
+        let mut bufs = [std::io::IoSliceMut::new(&mut buf)];
+        match socket.poll_recv(&mut cx, &mut bufs, &mut meta) {
+            std::task::Poll::Ready(Ok(_)) => out.push((meta[0].addr, buf[..meta[0].len].to_vec())),
+            _ => return out,
+        }
+    }
+}
+
+/// Whether `datagram` is an mDNS response from `from` with an A record for `address` under
+/// `name` (its first label, the name's UUID, and the address are in it).
+fn defends(datagram: &(SocketAddr, Vec<u8>), from: IpAddr, address: Ipv4Addr, name: &str) -> bool {
+    let (sender, bytes) = datagram;
+    let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    sender.ip() == from
+        && bytes.len() > 12
+        && bytes[2] & 0x80 != 0
+        && contains(name.split('.').next().unwrap_or_default().as_bytes())
+        && contains(&address.octets())
+}
+
+/// Both drivers stepped for `duration` of the runtime's time (at most 100 000 steps each),
+/// keeping `a`'s `.local` names with their candidates' ports. No candidate is carried to the
+/// other side: nobody queries for `a`'s names, so the only answers about them are its
+/// announcements and its defences.
+async fn named_rounds(
+    duration: Duration,
+    a: &mut Peer,
+    b: &mut Peer,
+    names: &mut Vec<(String, u16)>,
+) -> Result<()> {
+    let until = a.now() + duration;
+    for _ in 0..100_000 {
+        if a.now() >= until {
+            break;
+        }
+        a.driver.step(STEP).await?;
+        b.driver.step(STEP).await?;
+        a.collect();
+        b.collect();
+        for candidate in std::mem::take(&mut a.outgoing) {
+            let fields: Vec<&str> = candidate.candidate.split_whitespace().collect();
+            if let (Some(name), Some(Ok(port))) = (
+                fields.get(4).filter(|n| n.ends_with(".local")),
+                fields.get(5).map(|p| p.parse::<u16>()),
+            ) && !names.iter().any(|(n, _)| n == name)
+            {
+                names.push(((*name).to_owned(), port));
+            }
+        }
+        b.outgoing.clear();
+    }
+    Ok(())
+}
+
+/// RFC 6762 section 14: "A host SHOULD defend its dot-local host name on all active interfaces
+/// on which it is answering Multicast DNS queries." `a` publishes a name for each of its two
+/// addresses, on two links that do not reach each other (10.0.0.0/24, the default multicast
+/// interface's, and 192.168.1.0/24, shared with `b`). A host on each link probes for the name
+/// of `a`'s address there, proposing its own address: `a` hears each probe on its link and
+/// defends the name there at once. Nothing of the kind arrives in a quiet stretch before the
+/// probes, so what arrives after them is the defence. (A driver that heard only its default
+/// interface, or sent the defence by it, leaves the 192.168.1.0/24 name undefended.)
+#[test]
+fn a_multi_homed_driver_defends_each_name_on_the_link_of_its_address() -> Result<()> {
+    use rtci_stream_driver::runtime::{MulticastConfig, Transmit};
+    const A0: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    const A1: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
+    const B1: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 2);
+    const P0: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
+    const P1: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 9);
+    let runtime = MockRuntime::new();
+    runtime.net().set_default_multicast_interface(A0.into());
+    for (x, y) in [(A0, B1), (A0, P1), (P0, A1), (P0, B1), (P0, P1)] {
+        cut(&runtime, x.into(), y.into());
+    }
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let mut a = Peer::with_config(
+        shared.clone(),
+        publishing(),
+        PeerDriverConfig::on(vec![A0.into(), A1.into()]),
+    )?;
+    let mut b = Peer::with_settings(shared.clone(), B1.into(), publishing())?;
+    let group = SocketAddr::new(MDNS_MULTICAST_IPV4.into(), MDNS_PORT);
+    let prober = |ip: Ipv4Addr| {
+        shared.bind_udp_multicast(&MulticastConfig::mdns(
+            MDNS_MULTICAST_IPV4.into(),
+            vec![ip.into()],
+        ))
+    };
+    let probers = [(prober(P0)?, P0, A0), (prober(P1)?, P1, A1)];
+    let mut names: Vec<(String, u16)> = vec![];
+    let mut probed: Vec<(Ipv4Addr, String)> = vec![];
+    let (quiet, defences) = runtime.run(async {
+        negotiate(&mut a, &mut b)?;
+        // Gathered, announced, and past the one-second spacing of multicast answers.
+        named_rounds(Duration::from_secs(4), &mut a, &mut b, &mut names).await?;
+        let locals = a.driver.local_addresses();
+        for (socket, _, _) in &probers {
+            drain(socket.as_ref());
+        }
+        named_rounds(Duration::from_millis(300), &mut a, &mut b, &mut names).await?;
+        let quiet: Vec<_> = probers.iter().map(|(s, _, _)| drain(s.as_ref())).collect();
+        for (socket, ip, address) in &probers {
+            // The name of `a`'s candidate on the socket of `address`.
+            let Some((name, _)) = names
+                .iter()
+                .find(|(_, port)| locals.contains(&SocketAddr::new((*address).into(), *port)))
+            else {
+                continue;
+            };
+            probed.push((*address, name.clone()));
+            let probe = probe_for(name, *ip);
+            std::future::poll_fn(|cx| {
+                socket.poll_send(
+                    cx,
+                    &Transmit {
+                        destination: group,
+                        contents: &probe,
+                        traffic_class: 0,
+                        segment_size: None,
+                        source: Some((*ip).into()),
+                    },
+                )
+            })
+            .await?;
+        }
+        named_rounds(Duration::from_millis(300), &mut a, &mut b, &mut names).await?;
+        let defences: Vec<_> = probers.iter().map(|(s, _, _)| drain(s.as_ref())).collect();
+        Ok::<_, Box<dyn std::error::Error>>((quiet, defences))
+    })?;
+    assert_eq!(
+        probed
+            .iter()
+            .map(|(address, _)| *address)
+            .collect::<Vec<_>>(),
+        vec![A0, A1],
+        "a published a name for each address ({names:?} on {:?})",
+        a.driver.local_addresses()
+    );
+    for (((address, name), before), after) in probed.iter().zip(&quiet).zip(&defences) {
+        let from = IpAddr::V4(*address);
+        assert!(
+            !before.iter().any(|d| defends(d, from, *address, name)),
+            "{address}: no answer for its name before the probe"
+        );
+        assert!(
+            after.iter().any(|d| defends(d, from, *address, name)),
+            "{address}: a defended {name} on its link: {} datagrams there, from {:?}",
+            after.len(),
+            after.iter().map(|(from, _)| *from).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}

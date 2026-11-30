@@ -12,6 +12,14 @@
 //! The engine's `set_local_description` is synchronous, so the example's `makingOffer` (an
 //! offer whose `setLocalDescription` has not finished) never holds here: a collision is an
 //! offer that arrives while the signalling state is not `stable`.
+//!
+//! As in the example, what is sent is the connection's `localDescription` after it was set
+//! (with the candidates gathered so far), and the signalling channel must keep each
+//! direction's order: a description, then the candidates gathered after it. A candidate that
+//! overtakes the description it belongs to finds no remote description
+//! (`ErrNoRemoteDescription`) and is an error unless this side ignores the peer's offer; the
+//! candidates the impolite side drops with an ignored offer reach it again in the polite
+//! side's answer, which carries them.
 
 use rtci::peer_connection::RTCPeerConnection;
 use rtci::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
@@ -50,7 +58,8 @@ impl PerfectNegotiation {
     }
 
     /// The connection needs negotiation (`OnNegotiationNeededEvent`): in the `stable` state an
-    /// offer is created and set as the local description; send it to the peer. `None` while a
+    /// offer is created and set as the local description; send it (the local description,
+    /// with the candidates gathered so far) to the peer, before any candidate gathered after. `None` while a
     /// negotiation is under way (the connection says so again once it is back in `stable`).
     ///
     /// # Errors
@@ -66,7 +75,7 @@ impl PerfectNegotiation {
         }
         let offer = pc.create_offer(None)?;
         pc.set_local_description(now, offer.clone())?;
-        Ok(Some(offer))
+        Ok(Some(pc.local_description().unwrap_or(offer)))
     }
 
     /// A description from the peer. An offer that collides with this side's own is ignored
@@ -101,15 +110,17 @@ impl PerfectNegotiation {
         }
         let answer = pc.create_answer(None)?;
         pc.set_local_description(now, answer.clone())?;
-        Ok(Some(answer))
+        Ok(Some(pc.local_description().unwrap_or(answer)))
     }
 
-    /// A candidate from the peer. One that fails while this side ignores the peer's offer
-    /// belongs to that offer and is dropped, as the W3C example does.
+    /// A candidate from the peer, delivered after the description it follows. One that fails
+    /// while this side ignores the peer's offer belongs to that offer and is dropped, as the
+    /// W3C example does.
     ///
     /// # Errors
     ///
-    /// The connection refused the candidate otherwise.
+    /// The connection refused the candidate otherwise (`ErrNoRemoteDescription` for one
+    /// delivered ahead of the peer's description: the signalling reordered them).
     pub fn on_remote_candidate(
         &mut self,
         pc: &mut RTCPeerConnection,

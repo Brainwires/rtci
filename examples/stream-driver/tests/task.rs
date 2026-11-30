@@ -1,16 +1,19 @@
 //! Two drivers run as tasks (`task::task`), driven only through their handles and event
 //! channels, negotiating with `negotiation::PerfectNegotiation` while both offer at once
-//! (glare): the polite side rolls back and answers, both data channels open. On `MockRuntime`:
-//! virtual time, the in-memory network.
+//! (glare): the polite side rolls back and answers, both data channels open. Signalling keeps
+//! each direction's order (a candidate follows the description it belongs to), as the W3C
+//! pattern assumes. On `MockRuntime`: virtual time, the in-memory network.
 
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
 use rtci::peer_connection::sdp::RTCSessionDescription;
+use rtci::peer_connection::transport::RTCIceCandidateInit;
 use rtci_stream_driver::negotiation::PerfectNegotiation;
 use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
 use rtci_stream_driver::runtime::{self, MockRuntime, Runtime};
 use rtci_stream_driver::task::{PeerEvents, PeerHandle, PeerTaskEvent, task};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,20 +51,28 @@ fn side(runtime: &Arc<dyn Runtime>, ip: IpAddr, polite: bool, label: &str) -> Re
     })
 }
 
-/// Hands `description` to `to`'s negotiation; what it answers.
-async fn deliver(
-    to: &Side,
-    description: RTCSessionDescription,
-) -> Result<Option<RTCSessionDescription>> {
+/// What one side signals to the other.
+enum Signal {
+    Description(Box<RTCSessionDescription>),
+    Candidate(RTCIceCandidateInit),
+}
+
+/// Hands `signal` to `to`'s negotiation; the answer it makes to an offer.
+async fn deliver(to: &Side, signal: Signal) -> Result<Option<RTCSessionDescription>> {
     let negotiation = to.negotiation.clone();
     Ok(to
         .handle
         .call(move |d| {
             let now = d.runtime().now();
-            negotiation
-                .lock()
-                .unwrap()
-                .on_remote_description(d.pc_mut(), now, description)
+            let mut negotiation = negotiation.lock().unwrap();
+            match signal {
+                Signal::Description(description) => {
+                    negotiation.on_remote_description(d.pc_mut(), now, *description)
+                }
+                Signal::Candidate(candidate) => negotiation
+                    .on_remote_candidate(d.pc_mut(), candidate)
+                    .map(|()| None),
+            }
         })
         .await??)
 }
@@ -76,9 +87,14 @@ fn two_tasks_negotiate_through_glare_with_perfect_negotiation_and_open_both_chan
         side(&runtime, B, false, "from-b")?,
     ];
     mock.run(async {
+        // Each direction's signalling, in the order it was sent (an ordered channel, as the
+        // W3C pattern assumes): a candidate never overtakes the description it follows.
+        let mut outboxes: [VecDeque<Signal>; 2] = [VecDeque::new(), VecDeque::new()];
+        // Nothing is delivered until both sides have offered: the first offers always cross,
+        // whichever task reports its negotiation-needed first.
+        let mut offered = [false; 2];
         for _ in 0..3_000 {
-            // Everything both sides reported, then the offers of both (so that they cross).
-            let mut offers: Vec<(usize, RTCSessionDescription)> = Vec::new();
+            // Everything both sides reported (their offers too) before anything is delivered.
             for i in 0..2 {
                 while let Some(event) = sides[i].events.try_recv() {
                     let PeerTaskEvent::Connection(event) = event else {
@@ -97,24 +113,14 @@ fn two_tasks_negotiate_through_glare_with_perfect_negotiation_and_open_both_chan
                                         .on_negotiation_needed(d.pc_mut(), now)
                                 })
                                 .await??;
-                            offers.extend(offer.map(|o| (i, o)));
+                            offered[i] |= offer.is_some();
+                            outboxes[i].extend(offer.map(|o| Signal::Description(Box::new(o))));
                         }
                         RTCPeerConnectionEvent::OnIceCandidateEvent(event) => {
                             let Some(candidate) = event.candidate else {
                                 continue;
                             };
-                            let init = candidate.to_json()?;
-                            let other = &sides[1 - i];
-                            let negotiation = other.negotiation.clone();
-                            other
-                                .handle
-                                .call(move |d| {
-                                    negotiation
-                                        .lock()
-                                        .unwrap()
-                                        .on_remote_candidate(d.pc_mut(), init)
-                                })
-                                .await??;
+                            outboxes[i].push_back(Signal::Candidate(candidate.to_json()?));
                         }
                         RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(_)) => {
                             sides[i].open += 1;
@@ -123,9 +129,15 @@ fn two_tasks_negotiate_through_glare_with_perfect_negotiation_and_open_both_chan
                     }
                 }
             }
-            for (from, offer) in offers {
-                if let Some(answer) = deliver(&sides[1 - from], offer).await? {
-                    deliver(&sides[from], answer).await?;
+            // Then each direction in order; an answer joins its sender's queue behind what
+            // that side sent before it.
+            while offered.iter().all(|o| *o) && outboxes.iter().any(|o| !o.is_empty()) {
+                for from in 0..2 {
+                    while let Some(signal) = outboxes[from].pop_front() {
+                        if let Some(answer) = deliver(&sides[1 - from], signal).await? {
+                            outboxes[1 - from].push_back(Signal::Description(Box::new(answer)));
+                        }
+                    }
                 }
             }
             if sides.iter().all(|s| s.open >= 2) {

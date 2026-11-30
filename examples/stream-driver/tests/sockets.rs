@@ -278,7 +278,9 @@ fn the_mdns_socket_sends_with_hop_limit_255() {
 /// RFC 6679 section 7.2.1: receivers "listen for ECT/CE". The tokio runtime's UDP sockets ask
 /// the system for each datagram's TOS / Traffic Class byte (`IP_RECVTOS`, `IPV6_RECVTCLASS`)
 /// and report its ECN field: datagrams sent over loopback with ECT(0), ECT(1) and CE arrive
-/// with those codepoints, and one sent Not-ECT with 0. Unix only (Windows reports none).
+/// with those codepoints, and one sent Not-ECT with 0. Sends and receives wait for the socket
+/// (as the driver's read loop does), so nothing depends on the reactor having polled the new
+/// sockets first. Unix only (Windows reports none).
 #[cfg(unix)]
 #[tokio::test]
 async fn a_received_datagram_reports_the_ecn_field_it_was_sent_with() {
@@ -292,15 +294,20 @@ async fn a_received_datagram_reports_the_ecn_field_it_was_sent_with() {
         let sender = runtime.bind_udp(local.parse().unwrap()).unwrap();
         let to = receiver.local_addr().unwrap();
         for ecn in [0b10u8, 0b01, 0b11, 0b00] {
-            sender
-                .try_send(&Transmit {
-                    destination: to,
-                    contents: b"ecn",
-                    // EF with the codepoint under test.
-                    traffic_class: (46 << 2) | ecn,
-                    segment_size: None,
-                    source: None,
-                })
+            let transmit = Transmit {
+                destination: to,
+                contents: b"ecn",
+                // EF with the codepoint under test.
+                traffic_class: (46 << 2) | ecn,
+                segment_size: None,
+                source: None,
+            };
+            // Waits for room: a socket just registered with the reactor is not known writable
+            // until the reactor has seen it (`try_send` would say `WouldBlock`).
+            let sent = std::future::poll_fn(|cx| sender.poll_send(cx, &transmit));
+            tokio::time::timeout(Duration::from_secs(5), sent)
+                .await
+                .expect("the socket takes the datagram")
                 .unwrap();
             let mut buf = [0u8; 64];
             let meta = std::future::poll_fn(|cx| {

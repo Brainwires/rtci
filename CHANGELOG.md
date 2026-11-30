@@ -112,7 +112,16 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
 - **stream-driver: `negotiation::PerfectNegotiation`**: W3C webrtc-pc section 10.7's perfect
   negotiation (polite / impolite sides, rollback on glare), sans I/O over an
   `RTCPeerConnection`. Tests: `src/negotiation.rs`, `tests/task.rs` (two tasks negotiating
-  through glare on the mock network).
+  through glare on the mock network). The descriptions it returns are the connection's local
+  description once set (with the candidates gathered so far), as the W3C example sends
+  `pc.localDescription`: the candidates the impolite side drops with an ignored offer reach it
+  in the polite side's answer. The signalling must keep each direction's order; `tests/task.rs`
+  now does (it had carried candidates ahead of the offers they follow, which failed
+  intermittently with `ErrNoRemoteDescription` whenever the driver's gathering won the race).
+- **stream-driver tests**: `tests/sockets.rs`'s ECN test waits for the new socket to be
+  writable instead of `try_send` (which said `WouldBlock` before tokio's reactor had seen the
+  socket); `tests/mdns_virtual_time.rs` gains the name-defence test of RFC 6762 section 14 (a
+  probe on each link of a multi-homed driver is answered on that link).
 - **stream-driver: address selection from the host's interfaces** (`conf/driver-1-unified-udp`).
   `sockets::AddressSelection` and `sockets::select_addresses` choose the addresses a `PeerDriver`
   gathers on (`PeerDriverConfig::on_interfaces`, or the new `address_selection` field), read
