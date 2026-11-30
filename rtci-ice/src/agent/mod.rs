@@ -1610,7 +1610,8 @@ impl Agent {
         // one opens the connection of an active-to-passive pair, RFC 6544 Section 6.1).
         if self.lite && self.is_dual_stack_or_ipv6(c) {
             let precedence = rfc6724_precedence(c.addr().ip());
-            let local_preference = if c.network_type().is_tcp() {
+            // MUTATION (truth-1): a TCP candidate takes the UDP form (no direction-pref).
+            let local_preference = if c.network_type().is_tcp() && false {
                 (1u16 << 13) * c.tcp_direction_pref()
                     + ((u16::from(precedence) << 7) | (127 - rank.min(127)))
             } else {
