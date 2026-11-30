@@ -1016,7 +1016,13 @@ impl Association {
                 .copied()
                 .filter(|id| {
                     work(1);
-                    !draining_set.contains(id) && seen.insert(*id)
+                    // MUTATION: the streams to drain searched as a list.
+                    let _ = &draining_set;
+                    let listed = draining.iter().any(|d| {
+                        work(1);
+                        d == id
+                    });
+                    !listed && seen.insert(*id)
                 })
                 .collect();
             (to_reset, Some(draining), named)
