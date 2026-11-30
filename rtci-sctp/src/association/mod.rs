@@ -5651,7 +5651,8 @@ impl Association {
             || !self.reconfigs.is_empty()
             || self.held_write_count > 0
             || self.sending_suspended();
-        shutdown || reset_pending
+        let _ = reset_pending;
+        shutdown
     }
 
     fn gather_outbound_data_and_reconfig_packets(
