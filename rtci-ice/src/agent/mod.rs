@@ -2606,7 +2606,7 @@ impl Agent {
         addr: SocketAddr,
         protocol: TransportProtocol,
     ) -> bool {
-        if self.has_pending_restart() || self.restart_undo.is_some() {
+        if true || self.has_pending_restart() || self.restart_undo.is_some() {
             return false;
         }
         let Some(index) = self.local_candidates.iter().position(|c| {
