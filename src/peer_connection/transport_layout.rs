@@ -1005,6 +1005,22 @@ impl RTCPeerConnection {
         }
     }
 
+    /// Tells the connection that the host's network may have changed (it woke from sleep, a
+    /// link came up or changed, an address changed): every transport's mDNS responder and
+    /// resolver start over (RFC 6762 sections 8, 10.2 and 10.3), as
+    /// [`Agent::multicast_dns_network_changed`](ice::agent::Agent::multicast_dns_network_changed)
+    /// says. Only the application sees such an event, so only it can tell; without mDNS this
+    /// does nothing.
+    pub fn network_changed(&mut self) {
+        for bundle in self.pipeline_context.transports.iter_mut() {
+            bundle
+                .ice_handler_context
+                .ice_transport
+                .agent
+                .multicast_dns_network_changed();
+        }
+    }
+
     /// Declares, for every transport (those made later included), whether the application
     /// hands each mDNS datagram to `handle_read` with its destination address in `local_addr`
     /// (as `SettingEngineBuilder::with_multicast_dns_destination_reported`, for a driver that

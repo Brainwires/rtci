@@ -1780,6 +1780,21 @@ impl Agent {
         self.read_datagram(msg, mdns_socket.then_some(destination))
     }
 
+    /// The host's network may have changed: it woke from sleep, a link came up or changed, an
+    /// address changed. The agent's mDNS responder and resolver start over
+    /// (`Mdns::network_changed` of rtci-mdns): the address cache is
+    /// emptied (RFC 6762 section 10.3, "cache flush on topology change"), and every published
+    /// name is probed for again and announced (section 8: "whenever a Multicast DNS responder
+    /// starts up, wakes up from sleep, receives an indication of a network interface 'Link
+    /// Change' event, or has any other reason to believe that its network connectivity may
+    /// have changed in some relevant way, it MUST perform the two startup steps"; section
+    /// 10.2: the announcements after reconnection). A no-op without mDNS.
+    pub fn multicast_dns_network_changed(&mut self) {
+        if let Some(mdns) = self.mdns.as_mut() {
+            mdns.network_changed();
+        }
+    }
+
     /// Sets the subnets of the link the mDNS socket is on, as (address, prefix length) pairs
     /// (the driver enumerates the interfaces; the agent cannot know their prefixes). RFC 6762
     /// section 5.5: a responder checks "that the source address in the query packet matches
