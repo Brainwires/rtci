@@ -358,6 +358,23 @@ pub(crate) struct EngineTurn {
     /// 5-tuples whose release ended: (base, server, the instant a new Allocate may leave from
     /// it: the end plus `SettingEngine::turn_reallocation_delay`).
     freed: Vec<(SocketAddr, SocketAddr, Instant)>,
+    /// Servers an Allocate was refused by in a way RFC 8656 section 7.4 (and 7.3) says not to
+    /// retry "until it believes the problem has been fixed": no link allocates on them again,
+    /// in any later ICE generation, from any new client ([`TurnRefusal`]).
+    refused: Vec<TurnRefusal>,
+}
+
+/// A server the engine does not ask for an allocation again (RFC 8656 sections 7.3 and 7.4).
+/// A refusal of the credentials (401 after they were sent, 441) lasts while the configuration
+/// gives that server the same user name and password (RFC 8489 section 9.2.5: no retry
+/// "without changing the username, realm, or password"); the others (400, 403, 440, 442, an
+/// allocation of a family that was not asked for) last until the application sets a
+/// configuration again (`set_servers`), which is its way of saying the problem is fixed.
+struct TurnRefusal {
+    server: SocketAddr,
+    username: String,
+    password: String,
+    of_credentials: bool,
 }
 
 impl EngineTurn {
@@ -382,6 +399,7 @@ impl EngineTurn {
             releases: vec![],
             mismatched: vec![],
             freed: vec![],
+            refused: vec![],
         }
     }
 
@@ -437,6 +455,16 @@ impl EngineTurn {
     /// on them (W3C webrtc-pc "set the configuration", RFC 9429 section 4.1.18).
     pub(crate) fn set_servers(&mut self, urls: &[Url]) {
         self.servers.set(turn_servers(urls));
+        self.refused.retain(|r| r.of_credentials);
+    }
+
+    /// Whether `server` refused an allocation to `url`'s credentials for good
+    /// ([`TurnRefusal`]).
+    fn is_refused(&self, server: SocketAddr, url: &Url) -> bool {
+        self.refused.iter().any(|r| {
+            r.server == server
+                && (!r.of_credentials || (r.username == url.username && r.password == url.password))
+        })
     }
 
     /// The links of `transport` for its generation `ufrag`, one per server of the list that
@@ -897,6 +925,17 @@ impl RTCPeerConnection {
                     }
                     continue;
                 }
+                if self
+                    .streams
+                    .turn
+                    .is_refused(addr, &self.streams.turn.links[index].url)
+                {
+                    debug!("TURN server {addr} refused this allocation for good: not asked again");
+                    if let Some(r) = self.streams.turn.links[index].race.as_mut() {
+                        r.failed();
+                    }
+                    continue;
+                }
                 if self.streams.turn.links[index].carrier == Carrier::Udp {
                     if !self.start_udp_attempt(now, index, addr)
                         && let Some(r) = self.streams.turn.links[index].race.as_mut()
@@ -1311,6 +1350,63 @@ impl RTCPeerConnection {
                 link.state = LinkState::Connecting;
                 self.drive_turn_races(now);
                 return;
+            }
+        }
+        // RFC 8656 section 7.4: after a 400, 403, 441 or 442 "the client SHOULD NOT retry the
+        // request with this server until it believes the problem has been fixed"; after a 401
+        // to the credentials "the client SHOULD NOT send any further requests to this server
+        // until it believes the problem has been fixed"; after a 440 "the client MUST NOT
+        // retry"; and section 7.3, after an allocation of a family it did not ask for, "the
+        // client MUST NOT ... retry" on that server "until it believes the mismatch has been
+        // fixed". The client that saw it is dropped below and a later ICE generation makes a
+        // new one, so the engine remembers the server itself.
+        let link = &self.streams.turn.links[index];
+        let of_credentials = matches!(code, Some(ErrorCode(401)) | Some(ErrorCode(441)));
+        let for_good = of_credentials
+            || matches!(
+                code,
+                Some(ErrorCode(400))
+                    | Some(ErrorCode(403))
+                    | Some(ErrorCode(440))
+                    | Some(ErrorCode(442))
+            )
+            || link
+                .client
+                .as_ref()
+                .is_some_and(turn::client::Client::answered_another_family);
+        if for_good && let Some(server) = server {
+            debug!("TURN server {server} refused the allocation ({code:?}): not asked again");
+            let (username, password) = (link.url.username.clone(), link.url.password.clone());
+            self.streams.turn.refused.push(TurnRefusal {
+                server,
+                username,
+                password,
+                of_credentials,
+            });
+        }
+        // RFC 8656 section 7.3: an allocation the client cannot use is deleted with a Refresh
+        // of LIFETIME 0, which the client sent; over UDP it is a transaction with
+        // retransmissions, followed to its end as a release (`UdpRelease`) rather than dropped
+        // with the client.
+        let link = &mut self.streams.turn.links[index];
+        if link.carrier == Carrier::Udp
+            && code.is_none()
+            && let (Some(base), Some(server)) = (link.link_local, server)
+            && let Some(mut client) = link.client.take()
+        {
+            if client.poll_timeout().is_some() {
+                let url = link.url_string();
+                self.streams.turn.releases.push(UdpRelease {
+                    url,
+                    base,
+                    server,
+                    client,
+                    relay: None,
+                    signed: true,
+                    done: false,
+                });
+            } else {
+                link.client = Some(client);
             }
         }
         // The connection (or association) to the refusing server is of no further use.

@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 625; rows that
   apply: 5135.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5107 of 5135 (99.5 %).
-- Tested as the default (`tested`): 5067 of 5135 (98.7 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 28: 14 untested, 10 partial, 3 missing, 1 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5112 of 5135 (99.6 %).
+- Tested as the default (`tested`): 5072 of 5135 (98.8 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 23: 14 untested, 5 partial, 3 missing, 1 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 6 | 0 |
-| C | partly implemented | 9 | 0 |
+| C | partly implemented | 4 | 0 |
 | D | not implemented | 3 | 0 |
 | E | cannot be met or observed inside this engine | 13 | 6 |
 | F | stale note: already tested on this tree | 9 | 0 |
-| all | | 68 | 26 |
+| all | | 63 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 27 rows, 17 of size S, 10 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 22 rows, 16 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 1 row.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| ice (truth-1) | 6 | 9 | 3 | 1 | 9 | 28 | 18 | 10 | 0 |
+| ice (truth-1) | 6 | 4 | 3 | 1 | 9 | 23 | 17 | 6 | 0 |
 
 ## Rows
 
@@ -79,13 +79,8 @@ Sorted by class, then owner, size and ID.
 | RFC8839-5.4-2 | `rfc8839.md` | Every data stream has an ice-ufrag and an ice-pwd | untested | B | A generation test (every section not bundled into another carries ice-ufrag / ice-pwd), mutation-checked | S | ice (truth-1) |
 | RFC9443-3-6 | `rfc9443.md` | First byte 64 to 79 from a responding TURN server's address: TURN ... | untested | B | As RFC7983-7-4 | S | ice (truth-1) |
 | RFC8656-3.7-1 | `rfc8656.md` | Application not using DF assumes a path MTU of 1280 | partial | C | Compute the largest TURN-carried datagram against 1280 and test it | S | ice (truth-1) |
-| RFC8656-7.3-2 | `rfc8656.md` | If not, delete the allocation | partial | C | Keep the client until its deleting Refresh over UDP is answered or times out | S | ice (truth-1) |
 | RFC8489-10-3 | `rfc8489.md` | Certificate checked against ALTERNATE-DOMAIN (or the original domain) ... | violated | C | Verify an alternate server's certificate against ALTERNATE-DOMAIN when the 300 carries one | M | ice (truth-1) |
-| RFC8489-9.2.5-10 | `rfc8489.md` | No retry without changing username, realm or password | partial | C | Remember a final 401 per server and credentials across ICE generations (with RFC8656-7.4-6) | M | ice (truth-1) |
 | RFC8656-21.1.6-1 | `rfc8656.md` | If the username reveals the user, use USERHASH or (D)TLS to the server | partial | C | Over UDP / TCP to a server without USERHASH: tell the application, or refuse unless it allows a clear user name | M | ice (truth-1) |
-| RFC8656-7.3-3 | `rfc8656.md` | And do not allocate on that server again until the mismatch is fixed | partial | C | Hold the family-mismatch block per server in the engine, across clients and ICE generations | M | ice (truth-1) |
-| RFC8656-7.3-5 | `rfc8656.md` | ADDRESS-ERROR-CODE 440: do not retry that address type | partial | C | As RFC8656-7.3-3 for a 440 | M | ice (truth-1) |
-| RFC8656-7.4-9 | `rfc8656.md` | 440: do not retry | partial | C | As RFC8656-7.3-5 | M | ice (truth-1) |
 | RFC8828-5.2-1 | `rfc8828.md` | Mode 1: use all network interfaces to reach STUN servers, TURN ... | partial | C | TURN over UDP from every UDP base, not only the first of the server's family | M | ice (truth-1) |
 | RFC6544-4.5-4 | `rfc6544.md` | TCP default candidate: include a=setup and a=connection (RFC 4145) | missing | D | Write `a=connection` (RFC 4145) when the default candidate is TCP; the answerer's `a=setup` already meets RFC 4145 as the DTLS role | M | ice (truth-1) |
 | RFC6544-9.1-1 | `rfc6544.md` | Updated offer uses RFC 4145 attributes to say the existing connection ... | missing | D | `a=connection:existing` in an updated offer whose TCP default connection stays (with RFC6544-4.5-4) | M | ice (truth-1) |
@@ -115,7 +110,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-60 rows: 14 of class B, 23 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+65 rows: 14 of class B, 28 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -150,6 +145,11 @@ Sorted by class, then owner, size and ID.
 | RFC8445-5.1.2-1 | `rfc8445.md` | Each candidate of a stream has a unique priority in 1..2^31-1 | C | tested |
 | RFC8445-5.1.2.1-5 | `rfc8445.md` | Several candidates of one type: each has a unique local preference | C | tested |
 | RFC8445-5.1.2.2-3 | `rfc8445.md` | Candidates from several TURN servers have unique local preferences | C | tested |
+| RFC8489-9.2.5-10 | `rfc8489.md` | No retry without changing username, realm or password | C | tested |
+| RFC8656-7.3-2 | `rfc8656.md` | If not, delete the allocation | C | tested |
+| RFC8656-7.3-3 | `rfc8656.md` | And do not allocate on that server again until the mismatch is fixed | C | tested |
+| RFC8656-7.3-5 | `rfc8656.md` | ADDRESS-ERROR-CODE 440: do not retry that address type | C | tested |
+| RFC8656-7.4-9 | `rfc8656.md` | 440: do not retry | C | tested |
 | RFC8842-5.1-1 | `rfc8842.md` | New association over UDP: at least one endpoint allocates a new ... | C | tested |
 | RFC8842-5.1-2 | `rfc8842.md` | Offerer needing a new association allocates a new 3-tuple for the ... | C | tested |
 | RFC8842-5.1-3 | `rfc8842.md` | Answerer needing a new association allocates one if the offerer did ... | C | tested |

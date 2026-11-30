@@ -72,6 +72,10 @@ struct Server {
     relay_per_base: bool,
     /// Addresses whose requests are held unanswered until `release`.
     silent: HashSet<SocketAddr>,
+    /// Allocates get an IPv6 relayed address (a family the engine did not ask for).
+    other_family: bool,
+    /// Refresh requests go unanswered.
+    ignore_refresh: bool,
     held: Vec<(SocketAddr, SocketAddr, Message)>,
     /// What the server sends back: (from server address, to base, bytes).
     out: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
@@ -94,6 +98,8 @@ impl Server {
             relay_per_base: false,
             channel_data: vec![],
             silent: HashSet::new(),
+            other_family: false,
+            ignore_refresh: false,
             held: vec![],
             out: vec![],
         })
@@ -153,6 +159,9 @@ impl Server {
                 if self.relay_per_base {
                     relay.set_port(relay.port() + from.port().saturating_sub(4000));
                 }
+                if self.other_family {
+                    relay = a("[2001:db8::20]:50000");
+                }
                 vec![
                     Box::new(RelayedAddress {
                         ip: relay.ip(),
@@ -190,6 +199,9 @@ impl Server {
         }
         if self.silent.contains(&to) {
             self.held.push((to, from, m));
+            return Ok(());
+        }
+        if self.ignore_refresh && m.typ.method == METHOD_REFRESH {
             return Ok(());
         }
         let reply = self.answer(to, from, &m)?;
@@ -476,6 +488,42 @@ fn relayed_candidates_from_two_turn_servers_have_unique_priorities() -> Result<(
         priorities.contains(&(65535 * 256 + 255)),
         "the first keeps 65535: {priorities:?}"
     );
+    Ok(())
+}
+
+/// RFC 8656 section 7.3: an allocation of a family the client cannot handle (IPv6, when IPv4
+/// was asked for) "MUST" be deleted: a Refresh with LIFETIME 0, which over UDP is a transaction
+/// that is retransmitted until answered (RFC 8489 section 6.2.1). The server does not answer
+/// it here: the engine sends it again, and no relayed candidate is announced.
+#[test]
+fn the_refresh_deleting_an_allocation_of_another_family_is_retransmitted() -> Result<()> {
+    let mut h = Harness::new(&format!("turn:{SERVER}"))?;
+    h.server.other_family = true;
+    h.server.ignore_refresh = true;
+    h.add_host(HOST)?;
+    h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    h.run(h.now + Duration::from_secs(5))?;
+    let deletes: Vec<_> = h
+        .server
+        .requests_of(METHOD_REFRESH)
+        .into_iter()
+        .filter(|(_, m)| {
+            let mut lifetime = Lifetime::default();
+            lifetime.get_from(m).is_ok() && lifetime.0.is_zero()
+        })
+        .collect();
+    assert!(
+        deletes.len() >= 2,
+        "the deleting Refresh is retransmitted: {} sent",
+        deletes.len()
+    );
+    assert!(
+        deletes
+            .iter()
+            .all(|(_, m)| m.transaction_id == deletes[0].1.transaction_id),
+        "one transaction"
+    );
+    assert!(h.relayed().is_empty(), "{:?}", h.relayed());
     Ok(())
 }
 

@@ -58,6 +58,8 @@ struct Harness {
     unsigned_400: bool,
     /// Every connection the engine closed or reset, in order.
     closed: Vec<StreamId>,
+    /// The relayed address a successful Allocate gives, in place of the server's IP.
+    relay_ip: Option<std::net::IpAddr>,
     events: Vec<RTCPeerConnectionEvent>,
 }
 
@@ -67,6 +69,15 @@ impl Harness {
     }
 
     fn with(refuse: &[(SocketAddr, u16, Option<SocketAddr>)], unsigned_400: bool) -> Result<Self> {
+        Self::with_relay_ip(refuse, unsigned_400, None)
+    }
+
+    /// As [`Harness::with`], the server's allocations on `relay_ip` when given.
+    fn with_relay_ip(
+        refuse: &[(SocketAddr, u16, Option<SocketAddr>)],
+        unsigned_400: bool,
+        relay_ip: Option<std::net::IpAddr>,
+    ) -> Result<Self> {
         common::install_crypto_provider();
         let now = Instant::now();
         let mut pc = RTCPeerConnectionBuilder::new()
@@ -106,6 +117,7 @@ impl Harness {
             refuse: refuse.iter().map(|(s, c, alt)| (*s, (*c, *alt))).collect(),
             unsigned_400,
             closed: vec![],
+            relay_ip,
             events: vec![],
         };
         h.negotiate()?;
@@ -208,7 +220,7 @@ impl Harness {
         let attrs: Vec<Box<dyn Setter>> = if request.typ.method == METHOD_ALLOCATE {
             vec![
                 Box::new(RelayedAddress {
-                    ip: server.ip(),
+                    ip: self.relay_ip.unwrap_or(server.ip()),
                     port: 50000,
                 }),
                 Box::new(XorMappedAddress {
@@ -393,11 +405,12 @@ fn a_redirection_back_to_a_server_already_tried_is_not_followed() -> Result<()> 
 
 /// RFC 5928 section 3: "After an allocation succeeds or all the allocations fail, the
 /// resolution context MUST be discarded, and the resolution algorithm MUST be restarted from
-/// the beginning for any subsequent allocation." A server refusing with 403 fails the link;
-/// the next ICE generation runs it again from the start.
+/// the beginning for any subsequent allocation." A server refusing with a 300 that names no
+/// alternate fails the link (a refusal RFC 8656 section 7.4 does not forbid retrying: a 403,
+/// say, is not retried, below); the next ICE generation runs it again from the start.
 #[test]
 fn after_every_allocation_failed_a_new_ice_generation_resolves_again() -> Result<()> {
-    let mut h = Harness::new(&[(a(SERVER), 403, None)])?;
+    let mut h = Harness::new(&[(a(SERVER), 300, None)])?;
     assert_eq!(h.connects_to(SERVER), 1);
     assert!(h.relayed().is_empty());
     h.advance(Duration::from_secs(1))?;
@@ -452,5 +465,96 @@ fn an_unsigned_400_to_the_first_allocate_fails_the_server_when_the_allocate_time
         h.closed
     );
     assert!(h.relayed().is_empty());
+    Ok(())
+}
+
+/// The configuration again, with `password` for the server: what an application does when it
+/// believes the problem is fixed.
+fn reconfigure(h: &mut Harness, password: &str) -> Result<()> {
+    h.pc.set_configuration(
+        RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![RTCIceServer {
+                urls: vec![format!("turn:{SERVER}?transport=tcp")],
+                username: USER.to_owned(),
+                credential: password.to_owned(),
+            }])
+            .build(),
+    )?;
+    Ok(())
+}
+
+/// RFC 8656 section 7.4: after a 400, 403, 440 or 442 to an Allocate the client does not retry
+/// it with this server "until it believes the problem has been fixed" (440: "MUST NOT
+/// retry"). The client that saw the refusal is gone at the next ICE generation; the engine
+/// still asks that server nothing, until the application sets a configuration again.
+#[test]
+fn a_server_that_refused_for_good_is_not_asked_again_until_the_configuration_is_set() -> Result<()>
+{
+    for code in [400u16, 403, 440, 442] {
+        let mut h = Harness::new(&[(a(SERVER), code, None)])?;
+        assert_eq!(h.connects_to(SERVER), 1, "{code}");
+        h.restart()?;
+        h.advance(Duration::from_secs(1))?;
+        assert_eq!(
+            h.connects_to(SERVER),
+            1,
+            "{code}: not asked again by a new generation"
+        );
+        h.advance(Duration::from_secs(120))?;
+        h.restart()?;
+        assert_eq!(h.connects_to(SERVER), 1, "{code}: nor after minutes");
+        reconfigure(&mut h, PASS)?;
+        h.restart()?;
+        assert_eq!(
+            h.connects_to(SERVER),
+            2,
+            "{code}: asked again once configured again"
+        );
+    }
+    Ok(())
+}
+
+/// RFC 8656 section 7.4, 401 after the credentials were sent: "the client SHOULD NOT send any
+/// further requests to this server until it believes the problem has been fixed"; RFC 8489
+/// section 9.2.5: the client "MUST NOT retry the request ... without changing the username,
+/// realm, or password". A new ICE generation, and a configuration with the same credentials,
+/// send nothing; a new password does.
+#[test]
+fn a_401_to_the_credentials_is_not_retried_until_they_change() -> Result<()> {
+    let mut h = Harness::new(&[(a(SERVER), 401, None)])?;
+    assert_eq!(h.connects_to(SERVER), 1);
+    h.restart()?;
+    assert_eq!(h.connects_to(SERVER), 1, "not by a new generation");
+    reconfigure(&mut h, PASS)?;
+    h.restart()?;
+    assert_eq!(h.connects_to(SERVER), 1, "not with the same credentials");
+    reconfigure(&mut h, "another")?;
+    h.restart()?;
+    assert_eq!(h.connects_to(SERVER), 2, "with a new password");
+    Ok(())
+}
+
+/// RFC 8656 section 7.3: an allocation of an address family that was not asked for is deleted,
+/// and "the client MUST NOT ... retry" on that server "until it believes the mismatch has been
+/// fixed". The engine asks for IPv4; the server gives an IPv6 relayed address; no later ICE
+/// generation allocates there, until the configuration is set again.
+#[test]
+fn a_server_that_answered_another_family_is_not_asked_again() -> Result<()> {
+    let mut h = Harness::with_relay_ip(&[], false, Some("2001:db8::40".parse()?))?;
+    assert_eq!(h.connects_to(SERVER), 1);
+    assert!(h.relayed().is_empty(), "{:?}", h.relayed());
+    h.restart()?;
+    assert_eq!(
+        h.connects_to(SERVER),
+        1,
+        "not asked again by a new generation"
+    );
+    reconfigure(&mut h, PASS)?;
+    h.restart()?;
+    assert_eq!(
+        h.connects_to(SERVER),
+        2,
+        "asked again once configured again"
+    );
     Ok(())
 }

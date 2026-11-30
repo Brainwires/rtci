@@ -68,6 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A TURN server that refused an allocation for good is not asked again at the next ICE
+  restart** (`conf/truth-1-ice-turn`, RFC 8656 sections 7.3 and 7.4, RFC 8489 section 9.2.5).
+  The "do not retry" state lived in the TURN client, which the engine drops; every ICE
+  restart made a new client and allocated again. The engine now remembers the server: after a
+  401 to the credentials (or 441) until the configuration gives it another user name or
+  password; after a 400, 403, 440, 442, or an allocation of a family that was not asked for,
+  until the application calls `set_configuration` again. 486 / 508 / 437 keep their timed
+  hold-backs. `rtci_turn::client::Client::answered_another_family` tells a caller that
+  replaces a client about the family mismatch.
+
 - **STUN carries the data packets' DSCP marking** (`conf/truth-1-ice-turn`, RFC 8445 sections
   7.2.3 and 7.3, RFC 7675 section 6). Connectivity checks, their responses, consent checks and
   the engine's requests to STUN / TURN servers went with Default Forwarding (DSCP 0) while
@@ -527,6 +537,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   docs/conformance.md, "Standing departures from a SHOULD"). No change for a default peer.
 
 ### Fixed
+
+- **The Refresh deleting an unusable TURN allocation is retransmitted over UDP**
+  (`conf/truth-1-ice-turn`, RFC 8656 section 7.3). When a server answered an Allocate with an
+  allocation the client cannot use (a family not asked for, an address no peer can send to),
+  the engine dropped the client right after the deleting Refresh (LIFETIME 0) left once; a
+  lost datagram left the allocation in place until it expired. The client now goes on as a
+  release until the Refresh is answered or times out.
 
 - **Server-reflexive bindings are kept alive** (`conf/truth-1-ice-turn`, RFC 8445 section
   5.1.1.4: "the bindings MUST be kept alive by additional Binding requests to the server").
