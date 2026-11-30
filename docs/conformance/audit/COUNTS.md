@@ -13,11 +13,11 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
-| MUST | 5073 | 28 | 12 | 2 | 0 | 0 | 0 | 645 | 5760 |
+| MUST | 5075 | 28 | 12 | 0 | 0 | 0 | 0 | 645 | 5760 |
 | SHOULD | 973 | 10 | 3 | 0 | 0 | 0 | 1 | 326 | 1313 |
 | MAY | 507 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 782 |
 | PROC | 75 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 81 |
-| all | 6628 | 40 | 16 | 14 | 25 | 69 | 1 | 1143 | 7936 |
+| all | 6630 | 40 | 16 | 12 | 25 | 69 | 1 | 1143 | 7936 |
 
 ## RFC behaviour tested
 
@@ -26,7 +26,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
-| MUST | 5115 | 5113 | 100.0 | 5073 | 99.2 |
+| MUST | 5115 | 5115 | 100.0 | 5075 | 99.2 |
 | SHOULD | 987 | 986 | 99.9 | 973 | 98.6 |
 | MAY | 611 | 510 | 83.5 | 507 | 83.0 |
 | PROC | 80 | 75 | 93.8 | 75 | 93.8 |
@@ -279,13 +279,13 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc8838.md` | MUST | 31 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 34 |
 | `rfc8838.md` | SHOULD | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 13 |
 | `rfc8838.md` | MAY | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 8 |
-| `rfc8839.md` | MUST | 79 | 0 | 4 | 1 | 0 | 0 | 0 | 13 | 97 |
+| `rfc8839.md` | MUST | 80 | 0 | 4 | 0 | 0 | 0 | 0 | 13 | 97 |
 | `rfc8839.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 8 |
 | `rfc8839.md` | MAY | 8 | 0 | 0 | 0 | 0 | 1 | 0 | 3 | 12 |
 | `rfc8841.md` | MUST | 46 | 0 | 0 | 0 | 0 | 0 | 0 | 7 | 53 |
 | `rfc8841.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 3 |
 | `rfc8841.md` | MAY | 3 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 4 |
-| `rfc8842.md` | MUST | 40 | 0 | 0 | 1 | 0 | 0 | 0 | 5 | 46 |
+| `rfc8842.md` | MUST | 41 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 46 |
 | `rfc8842.md` | MAY | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 3 |
 | `rfc8842.md` | PROC | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | `rfc8851.md` | MUST | 24 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 27 |
