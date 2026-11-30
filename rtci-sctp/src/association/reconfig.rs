@@ -1042,6 +1042,13 @@ impl Association {
                     .collect()
             }
         };
+        // MUTATION: every held chunk looked at for every release.
+        work(self.held_reset_data.len());
+        let streams = if streams.is_empty() {
+            streams
+        } else {
+            self.held_reset_data.streams()
+        };
         let mut released = vec![];
         for id in streams {
             work(1);
