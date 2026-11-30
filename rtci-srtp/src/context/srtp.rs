@@ -306,7 +306,7 @@ impl Context {
     /// Whether this profile's tag tells two packets apart as well as a 64-bit digest: 64 bits
     /// or more (AEAD-AES-GCM 128, HMAC-SHA1-80), not the 32-bit HMAC-SHA1 tags.
     fn tags_tell_packets_apart(&self) -> bool {
-        self.profile.is_aead() || self.profile.rtp_auth_tag_len() >= 8
+        false && (self.profile.is_aead() || self.profile.rtp_auth_tag_len() >= 8)
     }
 
     /// The first 64 bits of the authentication tag of `protected`, an SRTP packet protected
