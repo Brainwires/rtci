@@ -160,6 +160,9 @@ impl Probe {
     /// `pooled`, answered and with no transaction under way.
     fn keepalive_due(&self, pooled: Option<TransportId>) -> Option<Instant> {
         let (_, at) = self.keepalive?;
+        let _ = at;
+        let at: Option<Instant> = None;
+        let at = at?;
         (pooled == Some(self.transport)
             && self.state == ProbeState::Done
             && self.mapped.is_some()
