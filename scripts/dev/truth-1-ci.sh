@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # conf/truth-1-ice-turn: the mutation bundles, one group per CI run (agent-test.yml).
 #
-#   scripts/dev/truth-1-ci.sh <g1..g8|g3r|g5r|g6r|g3s|g5s|g9|glite>
+#   scripts/dev/truth-1-ci.sh <g1..g13|g3r|g5r|g6r|g3s|g5s|glite>
 #
 # Each group runs its tests at the commits the group's mutations were made on (expected: pass)
 # and at each mutation commit (expected: fail), through scripts/dev/run-at-commits.sh, then
@@ -92,6 +92,20 @@ f2002a04d51d986a966216e1039eaa36a7c8d19d 5235bd3421280d684bb3b2ab984c327a64fcf98
 g9) # RFC8445-5.2-8: an IPv4-only lite agent keeps 65535 (dual stack from its candidates)
     cmd="cargo test -p rtci-ice lite && cargo test -p rtci --test ice_tcp_streams_rtc2rtc two_lite_agents"
     commits="4e57e4d2b1d236c4ea47eb7c0e78efca3071bd5c 252fb3f7fc9a4a718e3f4bcd80e6faf8f15d19b1" ;;
+g10) # RFC6544-9.2-3: the S-O reuse test now runs the restarted generation (-r3 survived)
+    cmd="cargo test -p rtci --test ice_tcp_streams_rtc2rtc"
+    commits="884aa737e55bf2287aed69665433f2b038e5cd01 923ee95dd7a178b69abdc1fbe7414454441bbcd0" ;;
+# g11..g13: named tests that cargo never reached at their mutant (an earlier test binary
+# failed first), each run alone at the mutation's own base and at the mutation.
+g11) # RFC8489-8.1-3: the race test at happy-eyeballs-failed-r3
+    cmd="cargo test -p rtci --test turn_streams_race"
+    commits="630715c9f6bd15f2d3d780a2e863221525eac840 e6a2b6dd44f5df8a693f50360698b865c2111d0f" ;;
+g12) # RFC8839-5.4-2: the multi-transport test at media-section-no-credentials
+    cmd="cargo test -p rtci --test multi_transport_rtc2rtc unbundled_sections_run_on_transports_of_their_own"
+    commits="83a40258981ba6ab5ba1dbfbdb4c1414bac25f06 fdde928fa0dd564058ce8ee029d457eca69e91c5" ;;
+g13) # RFC8445-5.1.2.2-3 (and the TURN half of -5.1.2-1 / -5.1.2.1-5): engine-priority
+    cmd="cargo test -p rtci --test turn_udp relayed_candidates_from_two_turn_servers_have_unique_priorities"
+    commits="59e293006906847135eba7a75689d998bbad347f 77b0e3abe9ade94ef7efc4468155fde827b7df83" ;;
 *)
     sed -n '2,8p' "$0" >&2
     exit 2 ;;
