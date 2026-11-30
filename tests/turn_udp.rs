@@ -78,6 +78,14 @@ struct Server {
     ignore_refresh: bool,
     /// The signed Allocate is answered with this error code.
     refuse_allocate: Option<u16>,
+    /// So many ChannelBind requests are answered with 400 (Bad Request) before the server
+    /// binds channels again.
+    refuse_channel_binds: usize,
+    /// Each allocation gets a relayed address of its own: the port of the n-th allocation is
+    /// the usual one plus n.
+    fresh_relay: bool,
+    /// The relayed addresses of the allocations made, in order.
+    relays: Vec<SocketAddr>,
     held: Vec<(SocketAddr, SocketAddr, Message)>,
     /// What the server sends back: (from server address, to base, bytes).
     out: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
@@ -103,6 +111,9 @@ impl Server {
             other_family: false,
             ignore_refresh: false,
             refuse_allocate: None,
+            refuse_channel_binds: 0,
+            fresh_relay: false,
+            relays: vec![],
             held: vec![],
             out: vec![],
         })
@@ -133,7 +144,7 @@ impl Server {
         Ok(m.raw)
     }
 
-    fn answer(&self, to: SocketAddr, from: SocketAddr, request: &Message) -> Result<Vec<u8>> {
+    fn answer(&mut self, to: SocketAddr, from: SocketAddr, request: &Message) -> Result<Vec<u8>> {
         // A Binding request needs no credential (RFC 8489 section 9: the usage decides).
         if request.typ.method == rtci::stun::message::METHOD_BINDING {
             return self.reply(
@@ -175,6 +186,18 @@ impl Server {
                 signed,
             );
         }
+        if request.typ.method == METHOD_CHANNEL_BIND && self.refuse_channel_binds > 0 {
+            self.refuse_channel_binds -= 1;
+            return self.reply(
+                request,
+                CLASS_ERROR_RESPONSE,
+                vec![Box::new(ErrorCodeAttribute {
+                    code: rtci::stun::error_code::CODE_BAD_REQUEST,
+                    reason: b"Bad Request".to_vec(),
+                })],
+                signed,
+            );
+        }
         let attrs: Vec<Box<dyn Setter>> = match request.typ.method {
             METHOD_ALLOCATE => {
                 let mut relay = a(if to == a(SERVER6) {
@@ -190,6 +213,11 @@ impl Server {
                 if self.other_family {
                     relay = a("[2001:db8::20]:50000");
                 }
+                if self.fresh_relay {
+                    let n = u16::try_from(self.relays.len()).unwrap_or(u16::MAX);
+                    relay.set_port(relay.port() + n);
+                }
+                self.relays.push(relay);
                 vec![
                     Box::new(RelayedAddress {
                         ip: relay.ip(),
@@ -555,20 +583,56 @@ fn the_refresh_deleting_an_allocation_of_another_family_is_retransmitted() -> Re
     Ok(())
 }
 
-/// RFC 8656 sections 9 to 12, RFC 8445 section 5.1.1.2: two peer connections connect through
-/// the engine's allocation alone. A has the relay policy and a `turn:` server; the scripted
-/// server relays for it (Send indications and ChannelData out, Data indications in) to B,
-/// which has its host candidate only. A's checks leave through the allocation once a
-/// CreatePermission for B's address was granted, nothing of A's leaves around the server, and
-/// the data channel opens. RFC 8445 section 7.2.1 ("it is RECOMMENDED that the agent defer
-/// creation of a TURN channel until ICE completes") and 12.1 (then bind one to the remote
-/// candidate): the checks go as Send indications, and the ChannelBind leaves only once A's
-/// ICE has selected the relayed pair.
-#[test]
-fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
+/// What [`run_relayed`] saw.
+struct RelayedRun {
+    server: Server,
+    /// Channels A bound (the server granted them): number to peer.
+    channels: Vec<(u16, SocketAddr)>,
+    /// ChannelBind requests A sent while its ICE had not selected a pair.
+    early_binds: usize,
+    /// Send indications A sent that carry a STUN message (its checks).
+    relayed_checks: usize,
+    /// Datagrams of B's that reached A as ChannelData.
+    inbound_channel_data: usize,
+    /// Send indications A sent that carry data (DTLS), not a check.
+    data_indications: usize,
+    /// Datagrams of A's that went elsewhere than to the server.
+    around: usize,
+    /// Whether the data channel opened at A and at B.
+    opened: [bool; 2],
+    /// Whether B received the message A sent on the open channel.
+    message_through: bool,
+    /// The `a=ice-ufrag` of each offer A made.
+    offer_ufrags: Vec<String>,
+    /// Index in `server.requests` of the ChannelBind the server refused, if it refused one.
+    refused_bind: Option<usize>,
+    /// Whether A asked for a negotiation after the refusal.
+    negotiation_needed_after_refusal: bool,
+}
+
+fn ufrag_of(sdp: &str) -> String {
+    sdp.lines()
+        .find_map(|line| line.strip_prefix("a=ice-ufrag:"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Two peer connections that connect through the engine's UDP allocation alone. A has the
+/// relay policy and a `turn:` server; the scripted server relays for it (Send indications and
+/// ChannelData out, Data indications and ChannelData in) to B, which has its host candidate
+/// only. The run ends once the data channel is open at both peers and a message A sent on it
+/// reached B.
+///
+/// With `refuse_first_channel_bind`, the server answers the first ChannelBind with 400 (Bad
+/// Request) and gives every allocation a relayed address of its own. When A then asks for a
+/// negotiation, A offers again (the application's answer to `negotiationneeded`), and both
+/// peers signal their candidates again.
+fn run_relayed(refuse_first_channel_bind: bool) -> Result<RelayedRun> {
     use dtls_sdp_common::{Peer, World};
     use rtci::peer_connection::configuration::RTCIceTransportPolicy;
     use rtci::peer_connection::event::RTCDataChannelEvent;
+    use rtci::peer_connection::message::RTCMessage;
+    use rtci::peer_connection::state::RTCIceConnectionState;
     common::install_crypto_provider();
     let b_addr = a("10.0.0.2:5000");
     let config = RTCConfigurationBuilder::new()
@@ -584,7 +648,7 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
         Peer::new("10.0.0.2:5000", SettingEngineBuilder::new().build())?,
     );
     world.peers[0].pc.create_data_channel("relayed", None)?;
-    world.exchange(0)?;
+    let (offer, _) = world.exchange(0)?;
     let host_a = world.peers[0].candidate()?;
     world.peers[0].pc.add_local_candidate(host_a)?;
     let host_b = world.peers[1].candidate()?;
@@ -592,20 +656,35 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
     world.peers[0].pc.add_remote_candidate(host_b)?;
 
     let mut server = Server::new()?;
-    // Channels the engine bound: number to peer.
-    let mut channels: Vec<(u16, SocketAddr)> = vec![];
-    // ChannelBind requests A sent while its ICE had not selected a pair.
-    let mut early_binds = 0usize;
-    // Send indications A sent that carry a STUN message (its checks).
-    let mut relayed_checks = 0usize;
-    // Datagrams of B's that reached A as ChannelData.
-    let mut inbound_channel_data = 0usize;
-    // Send indications A sent that carry data (DTLS), not a check.
-    let mut data_indications = 0usize;
-    let mut around = 0usize;
+    if refuse_first_channel_bind {
+        server.refuse_channel_binds = 1;
+        server.fresh_relay = true;
+    }
+    let mut run = RelayedRun {
+        server: Server::new()?,
+        channels: vec![],
+        early_binds: 0,
+        relayed_checks: 0,
+        inbound_channel_data: 0,
+        data_indications: 0,
+        around: 0,
+        opened: [false, false],
+        message_through: false,
+        offer_ufrags: vec![ufrag_of(&offer)],
+        refused_bind: None,
+        negotiation_needed_after_refusal: false,
+    };
+    let mut restarted = false;
+    let mut channel_a = None;
+    let mut message_sent = false;
+    let message = b"through the relay".to_vec();
     let mut now = world.now;
-    let end = now + Duration::from_secs(30);
-    let mut opened = [false, false];
+    let end = now
+        + if refuse_first_channel_bind {
+            Duration::from_secs(90)
+        } else {
+            Duration::from_secs(30)
+        };
     let read = |pc: &mut RTCPeerConnection, now, local, peer, data: &[u8]| {
         let _ = pc.handle_read(TaggedBytesMut {
             now,
@@ -618,11 +697,13 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
             message: BytesMut::from(data),
         });
     };
-    while now < end && !(opened[0] && opened[1]) {
+    while now < end && !run.message_through {
+        // The relayed address of the allocation the server holds for A now.
+        let relay = server.relays.last().copied().unwrap_or(a(RELAYED));
         // A: everything to the server; anything else goes around it.
         while let Some(w) = world.peers[0].pc.poll_write() {
             if w.transport.peer_addr != a(SERVER) {
-                around += 1;
+                run.around += 1;
                 continue;
             }
             let data = w.message.to_vec();
@@ -632,8 +713,8 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
                     ..Default::default()
                 };
                 cd.decode()?;
-                if let Some((_, peer)) = channels.iter().find(|(n, _)| *n == cd.number.0) {
-                    read(&mut world.peers[1].pc, now, *peer, a(RELAYED), &cd.data);
+                if let Some((_, peer)) = run.channels.iter().find(|(n, _)| *n == cd.number.0) {
+                    read(&mut world.peers[1].pc, now, *peer, relay, &cd.data);
                 }
                 continue;
             }
@@ -646,9 +727,9 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
                 payload.get_from(&m)?;
                 let to = SocketAddr::new(peer.ip, peer.port);
                 if payload.0.first().is_some_and(|b| *b < 4) {
-                    relayed_checks += 1;
+                    run.relayed_checks += 1;
                 } else {
-                    data_indications += 1;
+                    run.data_indications += 1;
                 }
                 if server
                     .requests_of(METHOD_CREATE_PERMISSION)
@@ -658,21 +739,25 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
                         p.get_from(r).is_ok() && p.ip == to.ip()
                     })
                 {
-                    read(&mut world.peers[1].pc, now, to, a(RELAYED), &payload.0);
+                    read(&mut world.peers[1].pc, now, to, relay, &payload.0);
                 }
             }
             if m.typ.method == METHOD_CHANNEL_BIND && m.typ.class == CLASS_REQUEST {
-                use rtci::peer_connection::state::RTCIceConnectionState;
                 if !matches!(
                     world.peers[0].pc.ice_connection_state(),
                     RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
                 ) {
-                    early_binds += 1;
+                    run.early_binds += 1;
                 }
-                let mut number = rtci::turn::proto::channum::ChannelNumber::default();
-                let mut peer = PeerAddress::default();
-                if number.get_from(&m).is_ok() && peer.get_from(&m).is_ok() {
-                    channels.push((number.0, SocketAddr::new(peer.ip, peer.port)));
+                if server.refuse_channel_binds > 0 {
+                    run.refused_bind = Some(server.requests.len());
+                } else {
+                    let mut number = rtci::turn::proto::channum::ChannelNumber::default();
+                    let mut peer = PeerAddress::default();
+                    if number.get_from(&m).is_ok() && peer.get_from(&m).is_ok() {
+                        run.channels
+                            .push((number.0, SocketAddr::new(peer.ip, peer.port)));
+                    }
                 }
             }
             server.read(w.transport.local_addr, a(SERVER), &data)?;
@@ -680,12 +765,14 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
         for (from, to, data) in std::mem::take(&mut server.out) {
             read(&mut world.peers[0].pc, now, to, from, &data);
         }
-        // B: to the relayed address, through the server: as ChannelData on the channel A
-        // bound to B once there is one (RFC 8656 section 12.4; RFC 7983 / RFC 9443: first byte
-        // 64 to 79 from the TURN server), else as a Data indication.
+        // B: to the relayed address of the allocation the server holds, through the server:
+        // as ChannelData on the channel A bound to B once there is one (RFC 8656 section 12.4;
+        // RFC 7983 / RFC 9443: first byte 64 to 79 from the TURN server), else as a Data
+        // indication. A deleted allocation relays nothing.
+        let relay = server.relays.last().copied().unwrap_or(a(RELAYED));
         while let Some(w) = world.peers[1].pc.poll_write() {
-            if w.transport.peer_addr == a(RELAYED) {
-                let message = match channels.iter().find(|(_, p)| *p == b_addr) {
+            if w.transport.peer_addr == relay {
+                let message = match run.channels.iter().find(|(_, p)| *p == b_addr) {
                     Some((number, _)) => {
                         let mut cd = ChannelData {
                             data: w.message.to_vec(),
@@ -693,7 +780,7 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
                             ..Default::default()
                         };
                         cd.encode()?;
-                        inbound_channel_data += 1;
+                        run.inbound_channel_data += 1;
                         cd.raw
                     }
                     None => Harness::data_indication(b_addr, &w.message)?,
@@ -702,6 +789,7 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
             }
         }
         let mut relayed = vec![];
+        let mut negotiate = false;
         for (i, peer) in world.peers.iter_mut().enumerate() {
             while let Some(e) = peer.pc.poll_event() {
                 match e {
@@ -712,44 +800,171 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
                             relayed.push(init);
                         }
                     }
-                    RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(_)) => {
-                        opened[i] = true;
+                    RTCPeerConnectionEvent::OnNegotiationNeededEvent
+                        if i == 0 && run.refused_bind.is_some() =>
+                    {
+                        run.negotiation_needed_after_refusal = true;
+                        negotiate = !restarted;
+                    }
+                    RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(id)) => {
+                        run.opened[i] = true;
+                        if i == 0 {
+                            channel_a = Some(id);
+                        }
                     }
                     _ => {}
+                }
+            }
+            while let Some(m) = peer.pc.poll_read() {
+                if i == 1
+                    && let RTCMessage::DataChannelMessage(_, m) = m.message
+                    && m.data[..] == message[..]
+                {
+                    run.message_through = true;
                 }
             }
         }
         for mut init in relayed {
             init.url = None;
-            world.peers[1].pc.add_remote_candidate(init)?;
+            if restarted {
+                // A candidate of the generation B has left is refused; that is as it should be.
+                let _ = world.peers[1].pc.add_remote_candidate(init);
+            } else {
+                world.peers[1].pc.add_remote_candidate(init)?;
+            }
+        }
+        if negotiate {
+            // The application answers `negotiationneeded`: A offers again, B answers, and both
+            // signal their candidates for the new generation.
+            restarted = true;
+            world.now = now;
+            let (offer, _) = world.exchange(0)?;
+            run.offer_ufrags.push(ufrag_of(&offer));
+            let host_a = world.peers[0].candidate()?;
+            world.peers[0].pc.add_local_candidate(host_a)?;
+            let host_b = world.peers[1].candidate()?;
+            world.peers[1].pc.add_local_candidate(host_b.clone())?;
+            world.peers[0].pc.add_remote_candidate(host_b)?;
+        }
+        // Once the channel is open at both peers (after the restart, when there is one), A
+        // sends a message on it.
+        if run.opened == [true, true]
+            && !message_sent
+            && (restarted || !refuse_first_channel_bind)
+            && let Some(id) = channel_a
+            && let Some(mut channel) = world.peers[0].pc.data_channel(id)
+        {
+            channel.send(now, BytesMut::from(&message[..]))?;
+            message_sent = true;
         }
         now += Duration::from_millis(20);
         for peer in world.peers.iter_mut() {
             let _ = peer.pc.handle_timeout(now);
         }
     }
-    let permissions = server.requests_of(METHOD_CREATE_PERMISSION);
+    run.server = server;
+    Ok(run)
+}
+
+/// RFC 8656 sections 9 to 12, RFC 8445 section 5.1.1.2: two peer connections connect through
+/// the engine's allocation alone ([`run_relayed`]). A's checks leave through the allocation
+/// once a CreatePermission for B's address was granted, nothing of A's leaves around the
+/// server, and the data channel opens and carries a message. RFC 8445 section 7.2.1 ("it is
+/// RECOMMENDED that the agent defer creation of a TURN channel until ICE completes") and 12.1
+/// (then bind one to the remote candidate): the checks go as Send indications, and the
+/// ChannelBind leaves only once A's ICE has selected the relayed pair.
+#[test]
+fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
+    let run = run_relayed(false)?;
+    let permissions = run.server.requests_of(METHOD_CREATE_PERMISSION);
     assert!(!permissions.is_empty(), "a permission for B");
     let mut peer = PeerAddress::default();
     peer.get_from(&permissions[0].1)?;
-    assert_eq!(peer.ip, b_addr.ip());
-    assert_eq!(around, 0, "nothing of A's went around the server");
-    assert!(relayed_checks > 0, "the checks went as Send indications");
-    assert_eq!(early_binds, 0, "no channel before ICE selected the pair");
+    assert_eq!(peer.ip, a("10.0.0.2:5000").ip());
+    assert_eq!(run.around, 0, "nothing of A's went around the server");
+    assert!(
+        run.relayed_checks > 0,
+        "the checks went as Send indications"
+    );
+    assert_eq!(
+        run.early_binds, 0,
+        "no channel before ICE selected the pair"
+    );
     // RFC 8656 section 3.7: data waits for the channel and goes as ChannelData, which fits a
     // 1280-byte path MTU where a Send indication of a 1200-byte DTLS record would not.
-    assert_eq!(data_indications, 0, "data went as Send indications");
+    assert_eq!(run.data_indications, 0, "data went as Send indications");
     assert!(
-        inbound_channel_data > 0,
+        run.inbound_channel_data > 0,
         "B's datagrams reached A as ChannelData too"
     );
     assert!(
-        !channels.is_empty(),
+        !run.channels.is_empty(),
         "a channel to B once the pair is selected"
     );
     assert!(
-        opened[0] && opened[1],
+        run.opened[0] && run.opened[1],
         "the data channel opened through the relay"
+    );
+    assert!(run.message_through, "a message went through the relay");
+    Ok(())
+}
+
+/// RFC 8656 section 12.3: "If the client receives a 400 response to a ChannelBind request,
+/// then it is recommended that the allocation be deleted, and the client start afresh with a
+/// new allocation." The server answers A's first ChannelBind (sent once ICE selected the
+/// relayed pair) with 400: A deletes the allocation (a Refresh with LIFETIME 0), allocates
+/// afresh (a new signed Allocate), and, as the lost relayed candidate carried the session,
+/// restarts ICE (RFC 6544 section 11.2: "restart ICE"; A asks for a negotiation and its next
+/// offer has a new ufrag). The new generation pairs the new relayed candidate, a channel is
+/// bound on the new allocation, the data channel opens and a message gets through.
+#[test]
+fn a_400_to_a_channel_bind_deletes_the_allocation_and_the_session_starts_afresh() -> Result<()> {
+    let run = run_relayed(true)?;
+    let requests = &run.server.requests;
+    let Some(refused) = run.refused_bind else {
+        panic!("no ChannelBind was sent");
+    };
+    let is_request = |m: &Message, method| m.typ.method == method && m.typ.class == CLASS_REQUEST;
+    let delete = requests[refused..].iter().position(|(_, m)| {
+        let mut lifetime = Lifetime::default();
+        is_request(m, METHOD_REFRESH) && lifetime.get_from(m).is_ok() && lifetime.0.is_zero()
+    });
+    let Some(delete) = delete.map(|i| i + refused) else {
+        panic!("no Refresh with LIFETIME 0 after the 400");
+    };
+    assert!(
+        requests[delete..]
+            .iter()
+            .any(|(_, m)| is_request(m, METHOD_ALLOCATE) && m.contains(ATTR_MESSAGE_INTEGRITY)),
+        "no new signed Allocate after the deleting Refresh"
+    );
+    assert_eq!(
+        run.server.relays.len(),
+        2,
+        "a second allocation: {:?}",
+        run.server.relays
+    );
+    assert!(
+        run.negotiation_needed_after_refusal,
+        "A asked for no negotiation after the 400"
+    );
+    assert_eq!(run.offer_ufrags.len(), 2, "A offered again");
+    assert_ne!(
+        run.offer_ufrags[0], run.offer_ufrags[1],
+        "the second offer restarts ICE"
+    );
+    assert_eq!(run.around, 0, "nothing of A's went around the server");
+    assert!(
+        !run.channels.is_empty(),
+        "a channel to B on the new allocation"
+    );
+    assert!(
+        run.opened[0] && run.opened[1],
+        "the data channel opened through the new allocation"
+    );
+    assert!(
+        run.message_through,
+        "a message went through the new allocation"
     );
     Ok(())
 }
