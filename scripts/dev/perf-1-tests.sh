@@ -20,7 +20,7 @@ t() {
     cargo test "$@" >"$one" 2>&1
     local rc=$?
     cat "$one" >>"$log"
-    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound|steps for' "$one" || tail -n 20 "$one"
+    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound|steps for|reset work units' "$one" || tail -n 20 "$one"
     if grep -q '^running 0 tests' "$one" && ! grep -q '^running [1-9]' "$one"; then
         echo "a filter matched no test: $*"
         status=1
@@ -46,6 +46,9 @@ t -p rtci-sctp --lib queue::recent_tsns::
 # Batch A: the receiver's TSNs above a gap (payload queue) and the Gap Ack Blocks per SACK.
 t -p rtci-sctp --lib gap_report_cost_test:: -- --nocapture
 t -p rtci-sctp --lib queue::tsn_ranges::
+# Batch B: the peer's RE-CONFIG requests (stream lists, DATA held for a reset).
+t -p rtci-sctp --lib reconfig_cost_test:: -- --nocapture
+t -p rtci-sctp --lib association::held_reset::
 if [ "${1:-}" = sctp-cost ]; then
     exit "$status"
 fi

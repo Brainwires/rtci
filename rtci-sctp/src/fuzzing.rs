@@ -625,6 +625,25 @@ pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usiz
     queue.get_num_bytes()
 }
 
+/// Benchmarks (perf-1, Batch B): `held` DATA chunks held back on a stream for a peer's reset
+/// whose TSN is not reached, then `performed` requests for that stream performed at once.
+/// Returns the chunks still held (`held`).
+pub fn reconfig_performed_with_held(held: u32, performed: u32) -> Result<usize> {
+    crate::Association::bench_reset_requests_with_held(held, performed, std::time::Instant::now())
+}
+
+/// Benchmarks (perf-1, Batch B): `requests` stored reset requests of the peer naming `named`
+/// streams each, then `n` DATA chunks past their TSN on another stream. Returns the requests
+/// stored.
+pub fn reconfig_data_past_stored_requests(requests: u32, named: u16, n: u32) -> Result<usize> {
+    crate::Association::bench_data_past_stored_requests(
+        requests,
+        named,
+        n,
+        std::time::Instant::now(),
+    )
+}
+
 /// Benchmarks (perf-1, Batch A): `n` received TSNs put in a fresh payload queue above a gap at
 /// the cumulative TSN plus one, each followed by the Gap Ack Blocks of the SACK that answers it
 /// (at most `room`). `alternate`: every other TSN, ascending (as many runs as TSNs); otherwise

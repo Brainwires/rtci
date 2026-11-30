@@ -115,6 +115,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci-sctp/src/queue/tsn_ranges.rs` (the runs against the sorted list, across the wrap of the
   TSN space); bench `SCTP/recv-gap-blocks/*`.
   Performance: sctp-peer-cost
+- **An SCTP peer's stream reset requests no longer cost the receiver a search of their stream
+  lists per DATA chunk, or a pass over the DATA held back per request**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 6525 sections 5.2.2 and 5.2.3). rtci 0.4.1 and earlier
+  are affected. An Outgoing or Incoming SSN Reset Request lists its streams (about 8,000 in a
+  16 KB chunk), and up to 64 Outgoing ones are stored while they wait for the peer's TSN or for
+  the application to read. Every DATA chunk was checked against each stored request by a search
+  of its list (64 x 4,000 comparisons per chunk); a request's streams were each searched for in
+  the list of streams still to drain (n^2 per request), and the streams a FORWARD TSN had
+  skipped before they existed were each searched for in the request's list (a pass over all of
+  them per request); an Incoming SSN Reset Request's streams were each searched for in the list
+  of this side's request in flight, and in the list of the streams' generations when it was
+  answered; and each request performed sorted every DATA chunk held back for another reset and
+  checked each against every stored request, though nothing could be released (1,024 such
+  requests with 4,096 chunks held: about 4 million checks). Now the stored requests keep their
+  streams as sets, those lookups are by key, and the held DATA is kept per stream by TSN: a
+  request performed looks only at the streams it names and takes out the chunks no stored
+  request holds (one arc of TSNs per stream). What is answered and delivered, and when, is
+  unchanged. Tests: `rtci-sctp/src/association/reconfig_cost_test.rs` (six cases, each printing
+  its count against its bound), `rtci-sctp/src/association/held_reset.rs` (the TSNs released
+  against `sna32gt`); benches `SCTP/reconfig-performed-with-held/*`,
+  `SCTP/reconfig-data-past-requests/*`.
+  Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
   RFC9260-3.3.4-3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that

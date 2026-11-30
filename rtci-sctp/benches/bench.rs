@@ -17,6 +17,11 @@
 //! * `SCTP/orphan-looks/N`: N fragments held, N looks for orphans (cumulative TSN jumps).
 //! * `SCTP/renege-largest/N`: the largest TSN held for reordering found and dropped N times.
 //! * `SCTP/sack-duplicate-tsns/N-x300`: a SACK listing 300 Duplicate TSNs.
+//! * `SCTP/reconfig-performed-with-held/N-x256`: N DATA chunks held back for a peer's reset
+//!   whose TSN is not reached, then 256 requests for the stream performed at once. Each looked
+//!   at every chunk held (sorted them and checked each against every request).
+//! * `SCTP/reconfig-data-past-requests/64x4000-N`: 64 stored requests naming 4,000 streams
+//!   each, then N DATA chunks past them on another stream. Each chunk searched every list.
 //! * `SCTP/recv-gap-blocks/{middle,alternate}-N`: N received TSNs above a gap, each followed by
 //!   the Gap Ack Blocks of its SACK (at most 343, as in a 1400-byte packet): each TSN in the
 //!   middle of those held (two runs), or every other TSN (N runs). Linear in N: a sorted list
@@ -25,7 +30,8 @@
 use criterion::{Criterion, criterion_main};
 use rtci_sctp::fuzzing::{
     SackGapBlocks, payload_queue_gap_blocks, reassembly_orphan_looks, reassembly_part_candidate,
-    reassembly_renege_largest, reassembly_reverse_fragments,
+    reassembly_renege_largest, reassembly_reverse_fragments, reconfig_data_past_stored_requests,
+    reconfig_performed_with_held,
 };
 
 fn benches() {
@@ -58,6 +64,26 @@ fn benches() {
         });
         g.bench_function(format!("renege-largest/{n}"), |b| {
             b.iter(|| assert_eq!(n as usize, reassembly_renege_largest(n)));
+        });
+    }
+    for held in [1024u32, 4096] {
+        g.bench_function(format!("reconfig-performed-with-held/{held}-x256"), |b| {
+            b.iter(|| {
+                assert_eq!(
+                    held as usize,
+                    reconfig_performed_with_held(held, 256).expect("requests taken")
+                )
+            });
+        });
+    }
+    for n in [1024u32, 4096] {
+        g.bench_function(format!("reconfig-data-past-requests/64x4000-{n}"), |b| {
+            b.iter(|| {
+                assert_eq!(
+                    64,
+                    reconfig_data_past_stored_requests(64, 4000, n).expect("requests taken")
+                )
+            });
         });
     }
     for (kind, alternate) in [("middle", false), ("alternate", true)] {

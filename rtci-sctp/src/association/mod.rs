@@ -73,6 +73,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub(crate) mod bundling;
+pub(crate) mod held_reset;
 pub(crate) mod interleaving;
 pub(crate) mod pmtud;
 use pmtud::PathMtuState;
@@ -486,6 +487,9 @@ pub struct Association {
     /// The peer's Outgoing SSN Reset Requests not performed yet: its TSN is not reached, or
     /// the application has not read what the streams hold.
     reconfig_requests: HashMap<u32, ParamOutgoingResetRequest>,
+    /// The stream numbers of each request in `reconfig_requests`, as a set: whether a request
+    /// names a stream is asked for each DATA chunk (perf-1: it was a pass over the list).
+    reconfig_request_streams: FxHashMap<u32, FxHashSet<u16>>,
     /// The peer's requests answered for good, each with the chunk it was answered with: a
     /// retransmission gets the same chunk again (RFC 6525 5.2.1).
     completed_reconfig_requests: VecDeque<(u32, ChunkReconfig)>,
@@ -500,7 +504,7 @@ pub struct Association {
     /// DATA held back while a reset of its stream is deferred, or while this side's SSN/TSN
     /// reset is in flight: it belongs to the stream as it is after the reset (RFC 6525 5.2.2
     /// E2). Its bytes count against the receive window.
-    held_reset_data: Vec<ChunkPayloadData>,
+    held_reset_data: held_reset::HeldResetData,
     /// DATA fragments dropped because they could never be part of a complete message
     /// (`ReassemblyQueue::discard_orphans`).
     pub(crate) orphans_dropped: usize,
@@ -808,11 +812,12 @@ impl Default for Association {
             reconfig_in_progress: false,
             reconfig_queue: VecDeque::new(),
             reconfig_requests: HashMap::default(),
+            reconfig_request_streams: FxHashMap::default(),
             completed_reconfig_requests: VecDeque::new(),
             peer_rsn_window: None,
             peer_supports_reconfig: true,
             incoming_resets_waiting: HashMap::default(),
-            held_reset_data: vec![],
+            held_reset_data: held_reset::HeldResetData::default(),
             orphans_dropped: 0,
             last_orphan_tsn: None,
             tsn_reset_requested: false,
@@ -7555,6 +7560,106 @@ impl Association {
         now: Instant,
     ) -> Result<()> {
         self.handle_sack(sack, now).map(|_| ())
+    }
+
+    /// An established association that receives, with a peer's reset requests taken as new.
+    fn bench_receiver(now: Instant) -> Result<Association> {
+        let mut a = Association::new(
+            None,
+            Arc::new(TransportConfig::default()),
+            1400,
+            0,
+            SocketAddr::from_str("0.0.0.0:0").map_err(|e| Error::Other(e.to_string()))?,
+            SocketAddr::from_str("0.0.0.0:0").map_err(|e| Error::Other(e.to_string()))?,
+            TransportProtocol::UDP,
+            now,
+            crate::util::RandomSource::default(),
+        );
+        a.control_queue.clear();
+        a.timers.stop(Timer::T1Init);
+        a.set_state(AssociationState::Established);
+        a.peer_rsn_window = None;
+        Ok(a)
+    }
+
+    fn bench_reset_request(rsn: u32, slt: u32, streams: Vec<u16>) -> ChunkReconfig {
+        ChunkReconfig {
+            param_a: Some(Box::new(
+                crate::param::param_outgoing_reset_request::ParamOutgoingResetRequest {
+                    reconfig_request_sequence_number: rsn,
+                    reconfig_response_sequence_number: 0,
+                    sender_last_tsn: slt,
+                    stream_identifiers: streams,
+                },
+            )),
+            param_b: None,
+        }
+    }
+
+    fn bench_message(tsn: u32, stream: u16) -> ChunkPayloadData {
+        ChunkPayloadData {
+            tsn,
+            stream_identifier: stream,
+            unordered: true,
+            beginning_fragment: true,
+            ending_fragment: true,
+            payload_type: PayloadProtocolIdentifier::Binary,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        }
+    }
+
+    /// `held` DATA chunks held back on stream 1 for a reset whose TSN is not reached, then
+    /// `performed` requests for stream 1, each performed at once. Returns the chunks held.
+    pub(crate) fn bench_reset_requests_with_held(
+        held: u32,
+        performed: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        let base = a.peer_last_tsn;
+        let slt = base.wrapping_add(10);
+        a.handle_reconfig(&Self::bench_reset_request(
+            base.wrapping_add(1),
+            slt,
+            vec![1],
+        ))?;
+        for i in 0..held {
+            a.handle_data(&Self::bench_message(slt.wrapping_add(1 + i), 1))?;
+        }
+        for i in 0..performed {
+            a.handle_reconfig(&Self::bench_reset_request(
+                base.wrapping_add(2 + i),
+                base,
+                vec![1],
+            ))?;
+        }
+        Ok(a.held_reset_data.len())
+    }
+
+    /// `requests` stored reset requests naming `named` streams each (not stream 1), then `n`
+    /// DATA chunks on stream 1 past their TSN. Returns the requests stored.
+    pub(crate) fn bench_data_past_stored_requests(
+        requests: u32,
+        named: u16,
+        n: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        let base = a.peer_last_tsn;
+        let slt = base.wrapping_add(100);
+        let streams: Vec<u16> = (1000..1000 + named).collect();
+        for i in 0..requests {
+            a.handle_reconfig(&Self::bench_reset_request(
+                base.wrapping_add(1 + i),
+                slt,
+                streams.clone(),
+            ))?;
+        }
+        for i in 0..n {
+            a.handle_data(&Self::bench_message(base.wrapping_add(101 + i), 1))?;
+        }
+        Ok(a.reconfig_requests.len())
     }
 }
 

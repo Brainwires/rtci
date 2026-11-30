@@ -2455,6 +2455,9 @@ mod sack_gap_cost_test;
 #[path = "gap_report_cost_test.rs"]
 mod gap_report_cost_test;
 
+#[path = "reconfig_cost_test.rs"]
+mod reconfig_cost_test;
+
 #[path = "sack_validation_test.rs"]
 mod sack_validation_test;
 
