@@ -224,13 +224,16 @@ fn a_key_retired_while_a_stack_is_in_use_is_wiped_when_the_operation_returns() {
         // The retired key's operation: it has returned, its marks are on the stack.
         stacks::record(leave_marks::<1024>);
         // Another operation, in which the thread stays while the key is retired.
-        let inside = (ready.clone(), range);
+        let inside = (ready.clone(), range, &wait);
         stacks::record(move || {
             leave_marks::<512>();
             inside.0.send(Some(inside.1)).expect("the test thread");
-            wait.recv().is_ok()
+            inside.2.recv().is_ok()
         });
         ready.send(None).expect("the test thread");
+        // Idle, and alive, until the test has read the stack: a thread that ends takes its
+        // stack with it.
+        wait.recv().expect("the test thread");
     });
     let range = at.recv().expect("the worker").expect("the range");
     assert_eq!(held_in(&range), None, "the worker is on its stack");
@@ -248,6 +251,7 @@ fn a_key_retired_while_a_stack_is_in_use_is_wiped_when_the_operation_returns() {
         "the worker's private stack after its operation returned: a key was retired while it \
          was in use, so it must have wiped it on the way out"
     );
+    release.send(()).expect("the worker");
     worker.join().expect("the worker");
 }
 
