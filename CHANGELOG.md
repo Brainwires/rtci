@@ -68,6 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Simulcast encodings too short of rate to be usable are given none** (`conf/truth-3-rtp-sdp-jsep`).
+  The target was divided among a sender's encodings by priority alone, however small the
+  shares. Now, when a share would fall under 30 kbps (libwebrtc's minimum for a simulcast
+  layer), the last encodings in the `a=simulcast` order get 0 and the first ones share the rate;
+  the first is always sent (RFC 8853 section 7.1, W3C webrtc-pc 5.4.1). Rows RFC8853-7.1-1,
+  WEBRTC-5.4.1-6.
+
 - **RTCP: a stream's MID / RtpStreamId / RepairedRtpStreamId SDES items go in the first three
   regular reports after they are given, then in every third** (`conf/truth-3-rtp-sdp-jsep`).
   They went in every compound packet. RFC 3551 section 2: "other items SHOULD only be sent every

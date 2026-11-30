@@ -14,10 +14,10 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
 | MUST | 5065 | 28 | 12 | 21 | 6 | 1 | 0 | 627 | 5760 |
-| SHOULD | 969 | 10 | 3 | 9 | 6 | 3 | 0 | 313 | 1313 |
+| SHOULD | 971 | 10 | 3 | 9 | 6 | 1 | 0 | 313 | 1313 |
 | MAY | 507 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 782 |
 | PROC | 75 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 81 |
-| all | 6616 | 40 | 16 | 42 | 37 | 73 | 0 | 1112 | 7936 |
+| all | 6618 | 40 | 16 | 42 | 37 | 71 | 0 | 1112 | 7936 |
 
 ## RFC behaviour tested
 
@@ -27,7 +27,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
 | MUST | 5133 | 5105 | 99.5 | 5065 | 98.7 |
-| SHOULD | 1000 | 982 | 98.2 | 969 | 96.9 |
+| SHOULD | 1000 | 984 | 98.4 | 971 | 97.1 |
 | MAY | 611 | 510 | 83.5 | 507 | 83.0 |
 | PROC | 80 | 75 | 93.8 | 75 | 93.8 |
 
@@ -294,7 +294,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc8852.md` | MUST | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 11 |
 | `rfc8852.md` | SHOULD | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 5 |
 | `rfc8853.md` | MUST | 27 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 30 |
-| `rfc8853.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 1 | 0 | 2 | 7 |
+| `rfc8853.md` | SHOULD | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 7 |
 | `rfc8853.md` | MAY | 3 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 5 |
 | `rfc8854.md` | MUST | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 4 |
 | `rfc8854.md` | SHOULD | 12 | 2 | 0 | 0 | 0 | 0 | 0 | 3 | 17 |
@@ -347,7 +347,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `w3c-webrtc-extensions.md` | SHOULD | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 2 |
 | `w3c-webrtc-extensions.md` | MAY | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | `w3c-webrtc-pc.md` | MUST | 869 | 0 | 0 | 5 | 0 | 0 | 0 | 56 | 930 |
-| `w3c-webrtc-pc.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 2 | 0 | 4 | 10 |
+| `w3c-webrtc-pc.md` | SHOULD | 5 | 0 | 0 | 0 | 0 | 1 | 0 | 4 | 10 |
 | `w3c-webrtc-pc.md` | MAY | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 18 |
 | `w3c-webrtc-priority.md` | MUST | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 14 |
 | `w3c-webrtc-priority.md` | MAY | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 |
