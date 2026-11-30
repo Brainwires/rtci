@@ -570,6 +570,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A transport an answer closes sends the goodbyes of its mDNS names**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 6762 section 10.1: the closed transport's ICE agent was
+  closed, which queued a TTL-0 goodbye for each name it had published, and then dropped with
+  the transport, so the goodbyes never went out and neighbours kept the names cached. They now
+  go out with the connection's next writes. Row RFC6762-10.1-1.
+
 - **H.264 Level 1b is ordered and written as RFC 6184 section 8.1 signals it**
   (`conf/truth-3-rtp-sdp-jsep`). Levels were compared by their level_idc byte: Level 1b
   (Baseline/Main/Extended: level_idc 11 with constraint_set3_flag; other profiles: level_idc 9)
@@ -777,6 +783,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conformant receiver.
 
 ### Documentation
+
+- **Audit: undecided rows of the RTP / SDP / mDNS area decided** (`conf/truth-3-rtp-sdp-jsep`):
+  RFC9429-5.2.2-7 (relay-first default tested), MDNSICE-3.1.2.4-4 (a CI test of the local
+  description), RFC6762-8.4-2 and RFC8853-5.2-12 (`n/a` with true reasons). RFC3611-4.7.1-1
+  re-marked `partial` (XR's discard rate ignores the engine's opt-in jitter buffers) and
+  RFC3611-4.7.1-2 `untested`; both open.
 
 - **Audit: SDP / BUNDLE / imageattr / gathering rows tested** (`conf/truth-3-rtp-sdp-jsep`):
   RFC8858-4.2-3, RFC8859-A-12, RFC9143-7.1.2-1, -7.2.1-1, -9.3.1.1-3, RFC9429-3.6.2-3..6,

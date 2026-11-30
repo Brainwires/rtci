@@ -19,6 +19,7 @@
 #          initial-offer destinations, bundle-only tag, b= sums
 #   mut-g  mutation pairs: imageattr par / sar / minimum, end of gathering with STUN, new
 #          servers taken, restart asks again
+#   mut-h  mutation pairs: relay-first default candidate, mDNS name kept in the description
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -82,6 +83,10 @@ mut-g)
     run 'cargo test -p rtci --test srflx_gathering servers_set_by_set_configuration_are_asked_from_the_next_gathering_phase' c2af813a699bb7c8d729600fe5913d0fa0358dfc
     run 'cargo test -p rtci --test srflx_gathering an_ice_restart_asks_the_server_again' 0a629a3fbdcbe4beaaabd68c45783e6bf79d9a20
     ;;
+mut-h)
+    run 'cargo test -p rtci --test jsep_default_candidate an_offer_with_candidates_states_the_default_candidate_in_each_bundled_section' 501fca5c3c958ff3c527496fbc3f366c75eee5d5
+    run 'cargo test -p rtci --test ice_mdns_candidate_order' e118290bccda116a8e345f9131245bdeb39c4305
+    ;;
 tests)
     status=0
     one() {
@@ -93,7 +98,7 @@ tests)
     for t in jsep_bundle_policy fec_session_rtc2rtc multi_transport_rtc2rtc set_configuration_needs_ice_restart \
         ice_mdns_candidate_order mdns_network_changed ice_address_policy jsep_selected_pair_sdp \
         jsep_voice_activity_detection jsep_codec_parameters bandwidth_allocation_rtc2rtc \
-        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering; do
+        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering jsep_default_candidate mdns_goodbye_on_transport_close; do
         one cargo test -p rtci --test "$t"
     done
     one cargo test -p rtci --lib
@@ -109,7 +114,7 @@ ws)
     exit $w
     ;;
 *)
-    sed -n '2,21p' "$0" >&2
+    sed -n '2,22p' "$0" >&2
     exit 2
     ;;
 esac

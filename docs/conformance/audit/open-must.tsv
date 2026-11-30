@@ -152,3 +152,4 @@ RFC8838-13-6	C	S	truth-3	mDNS rename re-announces candidates after end-of-candid
 RFC8838-13-8	C	S	truth-3	As RFC8838-13-6 (truth-3)
 RFC8838-13-10	C	S	truth-3	As RFC8838-13-6, after nomination (truth-3)
 WEBRTC-EXT-7-4	C	M	truth-3	The engine frees unselected TCP connections and unused TURN links after completion with no icecandidatepairremove (cancelable) and the pairs stay listed; route the freeing through a removal proposal (truth-3)
+RFC3611-4.7.1-1	C	M	truth-3	XR discard rate is 0 while the engine's opt-in jitter buffers discard late/overflowing packets; share their discard counts with the XR generator, test with both (truth-3)

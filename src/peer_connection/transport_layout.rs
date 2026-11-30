@@ -269,7 +269,16 @@ impl RTCPeerConnection {
             closed
         };
         if let Some(mut bundle) = closed {
-            let _ = sansio::Protocol::close(&mut bundle.ice_handler_context.ice_transport.agent);
+            let agent = &mut bundle.ice_handler_context.ice_transport.agent;
+            let _ = sansio::Protocol::close(agent);
+            // RFC 6762 section 10.1: the names the closed agent published stop being answered
+            // for, so their records are about to become invalid, and the host "SHOULD send an
+            // unsolicited Multicast DNS response packet ... with the TTL set to zero". Its
+            // close queued those goodbyes: they go out with the connection's next writes,
+            // not with the dropped transport.
+            while let Some(datagram) = sansio::Protocol::poll_write(agent) {
+                self.pipeline_context.write_outs.push_back(datagram);
+            }
         }
         Ok(())
     }
