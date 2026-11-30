@@ -918,7 +918,7 @@ impl<'a>
             // `DtlsTransportInternalImpl::OnWritableState` -> `MaybeStartDtls`): the flights
             // follow the path ICE sends on, to the selected pair once there is one. Not a path
             // change of the association (`on_new_path` counts from the first selection).
-            self.connect_client(now, false)?;
+            // MUTATION: the client waits for the selected pair.
         } else {
             self.ctx.event_outs.push_back(evt);
         }
