@@ -2934,9 +2934,7 @@ impl Agent {
     /// caller that sizes what it sends by what lies under it (address family, transport,
     /// relaying) before a pair is selected. `None` whenever that path is `None`.
     pub fn pair_before_selection(&self) -> Option<(&Candidate, &Candidate)> {
-        if self.media_path_before_selection().is_none() {
-            return None;
-        }
+        self.media_path_before_selection()?;
         let pair_index = if self.nominating_media_path().is_some() {
             self.nominated_pair?
         } else if self.valid_media_path().is_some() {

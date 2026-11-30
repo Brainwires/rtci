@@ -344,7 +344,8 @@ impl RTCPeerConnection {
             match found {
                 Some((_, pair, false)) => ctx.pre_selection_pair = Some(pair),
                 Some((_, pair, true)) => {
-                    if ctx.pre_selection_pair.take() == Some(pair) {
+                    let same_pair = ctx.pre_selection_pair.take() == Some(pair);
+                    if same_pair {
                         ctx.forget_path_change();
                     }
                 }
