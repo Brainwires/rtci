@@ -713,7 +713,7 @@ impl DTLSConn {
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_2);
                     return VersionOutcome::Dtls12;
                 }
-                if hello.selected_version() == Some(crate::dtls13::DTLS1_3_WIRE_VERSION) {
+                if hello.legacy_version == crate::dtls13::DTLS1_3_WIRE_VERSION {
                     // RFC 9147 5.2: DTLS 1.3 has no HelloVerifyRequest; a server that sent
                     // one and now selects DTLS 1.3 is no server of either version.
                     let client_hello = self.cache.pull_and_merge(&[HandshakeCachePullRule {
