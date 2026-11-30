@@ -3,17 +3,11 @@ use crate::{
     StreamCipher, StreamCipherAlgorithm,
 };
 use ::hmac::Mac as RustCryptoMac;
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockCipher, BlockDecrypt, BlockEncrypt, BlockSizeUser, InnerIvInit, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use ccm::Ccm;
-use ccm::aead::AeadInPlace;
 use ccm::consts::{U8, U12, U16};
-use ctr::CtrCore;
-use ctr::cipher::StreamCipher as CtrStreamCipher;
-use ctr::cipher::StreamCipherCoreWrapper;
-use ctr::flavors::Ctr128BE;
 use md5::{Digest, Md5};
+use rc::{BlockDec, BlockEnc, CcmInPlace, CtrBlock, KeyInit};
 use sha1::Sha1;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -23,6 +17,109 @@ const CCM_NONCE_LEN: usize = 12;
 
 type Aes128Ccm = Ccm<Aes128, U16, U12>;
 type Aes128Ccm8 = Ccm<Aes128, U8, U12>;
+
+/// RustCrypto's AES generation in use, behind one interface: `aes` 0.9 / `ctr` 0.10 / `ccm` 0.6
+/// (`cipher` 0.5, `hybrid-array`) on AArch64, where its ARMv8 backend needs no configuration;
+/// `aes` 0.8 / `ctr` 0.9 / `ccm` 0.5 (`cipher` 0.4, `generic-array`) everywhere else (why:
+/// rtci-crypto's Cargo.toml). The rest of this file names only what is here: the array type of
+/// a slice, the block traits, key set-up, and counter mode over a borrowed cipher.
+#[cfg(not(target_arch = "aarch64"))]
+mod rc {
+    use aes::cipher::consts::U16;
+    use aes::cipher::generic_array::{ArrayLength, GenericArray};
+    use aes::cipher::{
+        BlockCipher, BlockSizeUser, InnerIvInit, StreamCipher, StreamCipherCoreWrapper,
+    };
+    pub(super) use aes::cipher::{BlockDecrypt as BlockDec, BlockEncrypt as BlockEnc, KeyInit};
+    pub(super) use ccm::aead::AeadInPlace as CcmInPlace;
+
+    /// `s` as the array type of `N` bytes (`s` has that length: checked by the caller).
+    pub(super) fn arr<N: ArrayLength<u8>>(s: &[u8]) -> &GenericArray<u8, N> {
+        GenericArray::from_slice(s)
+    }
+
+    pub(super) fn arr_mut<N: ArrayLength<u8>>(s: &mut [u8]) -> &mut GenericArray<u8, N> {
+        GenericArray::from_mut_slice(s)
+    }
+
+    /// AES counter mode with a big-endian 128-bit counter over a cipher used by reference.
+    pub(super) trait CtrBlock: Send {
+        fn ctr_apply(&self, iv: &[u8], data: &mut [u8]);
+    }
+
+    impl<C: Send> CtrBlock for C
+    where
+        for<'a> &'a C: BlockEnc + BlockCipher + BlockSizeUser<BlockSize = U16>,
+    {
+        fn ctr_apply(&self, iv: &[u8], data: &mut [u8]) {
+            let mut stream =
+                StreamCipherCoreWrapper::from_core(
+                    ctr::CtrCore::<&C, ctr::flavors::Ctr128BE>::inner_iv_init(self, arr(iv)),
+                );
+            stream.apply_keystream(data);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod rc {
+    use aes::cipher::array::{Array, ArraySize};
+    use aes::cipher::consts::U16;
+    pub(super) use aes::cipher::{
+        BlockCipherDecrypt as BlockDec, BlockCipherEncrypt as BlockEnc, KeyInit,
+    };
+    use aes::cipher::{BlockSizeUser, InnerIvInit, StreamCipher, StreamCipherCoreWrapper};
+    use ccm::aead::{AeadInOut, Nonce, Tag};
+
+    /// `s` as the array type of `N` bytes (`s` has that length: checked by the caller).
+    pub(super) fn arr<N: ArraySize>(s: &[u8]) -> &Array<u8, N> {
+        <&Array<u8, N>>::try_from(s).expect("a slice of the array's length")
+    }
+
+    pub(super) fn arr_mut<N: ArraySize>(s: &mut [u8]) -> &mut Array<u8, N> {
+        <&mut Array<u8, N>>::try_from(s).expect("a slice of the array's length")
+    }
+
+    /// AES counter mode with a big-endian 128-bit counter over a cipher used by reference.
+    pub(super) trait CtrBlock: Send {
+        fn ctr_apply(&self, iv: &[u8], data: &mut [u8]);
+    }
+
+    impl<C: Send + Sync + BlockEnc + BlockSizeUser<BlockSize = U16>> CtrBlock for C {
+        fn ctr_apply(&self, iv: &[u8], data: &mut [u8]) {
+            let mut stream =
+                StreamCipherCoreWrapper::from_core(
+                    ctr::CtrCore::<&C, ctr::flavors::Ctr128BE>::inner_iv_init(self, arr(iv)),
+                );
+            stream.apply_keystream(data);
+        }
+    }
+
+    /// AES-CCM in place with a detached tag: `aead` 0.6's in-out form, under the names the
+    /// `aead` 0.5 trait has (its in-place trait is deprecated in 0.6).
+    pub(super) trait CcmInPlace: AeadInOut {
+        fn encrypt_in_place_detached(
+            &self,
+            nonce: &Nonce<Self>,
+            aad: &[u8],
+            buffer: &mut [u8],
+        ) -> ccm::aead::Result<Tag<Self>> {
+            self.encrypt_inout_detached(nonce, aad, buffer.into())
+        }
+
+        fn decrypt_in_place_detached(
+            &self,
+            nonce: &Nonce<Self>,
+            aad: &[u8],
+            buffer: &mut [u8],
+            tag: &Tag<Self>,
+        ) -> ccm::aead::Result<()> {
+            self.decrypt_inout_detached(nonce, aad, buffer.into(), tag)
+        }
+    }
+
+    impl<T: AeadInOut> CcmInPlace for T {}
+}
 
 /// Fills `output` from the thread-local CSPRNG shared by the built-in providers.
 ///
@@ -95,19 +192,19 @@ pub(crate) fn block_encrypt_work(
             check_key_len(16, key.len())?;
             Aes128::new_from_slice(key)
                 .map_err(|_| invalid_key(16, key.len()))?
-                .encrypt_block(GenericArray::from_mut_slice(block));
+                .encrypt_block(rc::arr_mut(block));
         }
         BlockCipherAlgorithm::Aes256 => {
             check_key_len(32, key.len())?;
             Aes256::new_from_slice(key)
                 .map_err(|_| invalid_key(32, key.len()))?
-                .encrypt_block(GenericArray::from_mut_slice(block));
+                .encrypt_block(rc::arr_mut(block));
         }
         BlockCipherAlgorithm::Aes192 => {
             check_key_len(24, key.len())?;
             Aes192::new_from_slice(key)
                 .map_err(|_| invalid_key(24, key.len()))?
-                .encrypt_block(GenericArray::from_mut_slice(block));
+                .encrypt_block(rc::arr_mut(block));
         }
     }
     Ok(())
@@ -133,15 +230,9 @@ pub(crate) fn new_stream_cipher(
 #[inline(never)]
 fn expanded_stream_cipher(algorithm: StreamCipherAlgorithm, key: &[u8]) -> Box<dyn StreamCipher> {
     match algorithm {
-        StreamCipherAlgorithm::Aes128Ctr => {
-            Box::new(AesCtr::new(Aes128::new(GenericArray::from_slice(key))))
-        }
-        StreamCipherAlgorithm::Aes256Ctr => {
-            Box::new(AesCtr::new(Aes256::new(GenericArray::from_slice(key))))
-        }
-        StreamCipherAlgorithm::Aes192Ctr => {
-            Box::new(AesCtr::new(Aes192::new(GenericArray::from_slice(key))))
-        }
+        StreamCipherAlgorithm::Aes128Ctr => Box::new(AesCtr::new(Aes128::new(rc::arr(key)))),
+        StreamCipherAlgorithm::Aes256Ctr => Box::new(AesCtr::new(Aes256::new(rc::arr(key)))),
+        StreamCipherAlgorithm::Aes192Ctr => Box::new(AesCtr::new(Aes192::new(rc::arr(key)))),
     }
 }
 
@@ -195,13 +286,13 @@ impl ExpandedAesKey {
 
     fn encrypt(&self, block: &mut [u8; AES_BLOCK_LEN]) {
         match self {
-            Self::Aes256(cipher) => cipher.encrypt_block(GenericArray::from_mut_slice(block)),
+            Self::Aes256(cipher) => cipher.encrypt_block(rc::arr_mut(block)),
         }
     }
 
     fn decrypt(&self, block: &mut [u8; AES_BLOCK_LEN]) {
         match self {
-            Self::Aes256(cipher) => cipher.decrypt_block(GenericArray::from_mut_slice(block)),
+            Self::Aes256(cipher) => cipher.decrypt_block(rc::arr_mut(block)),
         }
     }
 }
@@ -300,20 +391,13 @@ impl<C> Drop for AesCtr<C> {
     }
 }
 
-impl<C> StreamCipher for AesCtr<C>
-where
-    C: Send,
-    for<'a> &'a C: BlockEncrypt + BlockCipher + BlockSizeUser<BlockSize = U16>,
-{
+impl<C: CtrBlock> StreamCipher for AesCtr<C> {
     fn apply_keystream(&mut self, iv: &[u8], data: &mut [u8]) -> Result<(), CryptoError> {
         record_work(|| {
             check_nonce_len(AES_BLOCK_LEN, iv.len())?;
             // SRTP counter mode (RFC 3711 section 4.1.1) is AES-CTR with a big-endian 128-bit
             // counter.
-            let mut stream = StreamCipherCoreWrapper::from_core(
-                CtrCore::<&C, Ctr128BE>::inner_iv_init(&*self.cipher, GenericArray::from_slice(iv)),
-            );
-            stream.apply_keystream(data);
+            self.cipher.ctr_apply(iv, data);
             Ok(())
         })
     }
@@ -398,21 +482,13 @@ impl AeadCipher for CommonCcm {
             match self {
                 Self::Full(cipher) => {
                     let tag = cipher
-                        .encrypt_in_place_detached(
-                            GenericArray::from_slice(nonce),
-                            aad,
-                            plaintext_and_ciphertext,
-                        )
+                        .encrypt_in_place_detached(rc::arr(nonce), aad, plaintext_and_ciphertext)
                         .map_err(|_| CryptoError::AuthenticationFailed)?;
                     tag_out.copy_from_slice(&tag);
                 }
                 Self::Short(cipher) => {
                     let tag = cipher
-                        .encrypt_in_place_detached(
-                            GenericArray::from_slice(nonce),
-                            aad,
-                            plaintext_and_ciphertext,
-                        )
+                        .encrypt_in_place_detached(rc::arr(nonce), aad, plaintext_and_ciphertext)
                         .map_err(|_| CryptoError::AuthenticationFailed)?;
                     tag_out.copy_from_slice(&tag);
                 }
@@ -434,18 +510,18 @@ impl AeadCipher for CommonCcm {
             match self {
                 Self::Full(cipher) => cipher
                     .decrypt_in_place_detached(
-                        GenericArray::from_slice(nonce),
+                        rc::arr(nonce),
                         aad,
                         ciphertext_and_plaintext,
-                        GenericArray::from_slice(tag),
+                        rc::arr(tag),
                     )
                     .map_err(|_| CryptoError::AuthenticationFailed),
                 Self::Short(cipher) => cipher
                     .decrypt_in_place_detached(
-                        GenericArray::from_slice(nonce),
+                        rc::arr(nonce),
                         aad,
                         ciphertext_and_plaintext,
-                        GenericArray::from_slice(tag),
+                        rc::arr(tag),
                     )
                     .map_err(|_| CryptoError::AuthenticationFailed),
             }

@@ -265,13 +265,15 @@ pub(crate) mod record_depth {
 }
 
 /// Whether RustCrypto's `aes` uses AES hardware on this CPU, by the test it makes itself
-/// (aes 0.8.4: `cpufeatures::new!(aes_intrinsics, "aes")` on x86 / x86-64; on AArch64 only when
-/// built with `--cfg aes_armv8`, then the `aes` feature). Without it `aes` runs its portable,
+/// (aes 0.8.4, every architecture but AArch64: `cpufeatures::new!(aes_intrinsics, "aes")` on x86 /
+/// x86-64; aes 0.9.4 on AArch64: `aes::hardware_accelerated()`, the `aes` feature, with no
+/// configuration; rtci-crypto's Cargo.toml says why the split). Without it `aes` runs its portable,
 /// fixsliced code, which leaves key schedule copies in stack frames (the portable pass of
 /// `rtci-srtp/tests/key_residue.rs`); the record operations are then followed by an overwrite.
 ///
 /// Built with `--cfg aes_force_soft` (a CI step of its own), `aes` runs its portable code on any
 /// CPU, and this says so.
+#[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
 pub(crate) fn rustcrypto_aes_hardware() -> bool {
     if cfg!(aes_force_soft) {
         return false;
@@ -282,7 +284,8 @@ pub(crate) fn rustcrypto_aes_hardware() -> bool {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        cfg!(aes_armv8) && std::arch::is_aarch64_feature_detected!("aes")
+        // aes 0.9: also false when built with `--cfg aes_backend="soft"`.
+        aes::hardware_accelerated()
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -537,6 +540,39 @@ mod record_stack_erasure_tests {
                 "{algorithm:?}: the key derivation left its key's schedule in dead stack frames"
             );
         }
+    }
+
+    /// On AArch64 a build of this crate takes RustCrypto's hardware AES (SRTP AES-CM, AES-CBC,
+    /// AES-CCM, the key derivation) whenever the CPU has the AES extension, with no
+    /// configuration: what any dependent gets, since a `--cfg` in a repository's
+    /// `.cargo/config.toml` never reaches its dependents (with `aes` 0.8 every downstream build
+    /// on Apple silicon, Graviton or Android ran the portable fixsliced code, and under the
+    /// record overwrite; this repository no longer has such a file). Apple's AArch64 CPUs all
+    /// have the extension, so on them the test cannot pass vacuously; the macOS arm64 CI jobs
+    /// run it. The opposite assertion, portable code on a CPU without the instructions, is
+    /// `tests/portable_paths.rs` under qemu.
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+    ))]
+    #[test]
+    fn rustcrypto_aes_hardware_on_aarch64() {
+        let cpu = std::arch::is_aarch64_feature_detected!("aes");
+        println!(
+            "AARCH64 AES: CPU {cpu}, RustCrypto aes hardware {}",
+            rustcrypto_aes_hardware()
+        );
+        if cfg!(target_vendor = "apple") {
+            assert!(cpu, "an Apple AArch64 CPU without the AES extension");
+        }
+        if cfg!(aes_force_soft) {
+            return;
+        }
+        assert_eq!(
+            rustcrypto_aes_hardware(),
+            cpu,
+            "RustCrypto's AES does not take its hardware path on a CPU with the AES extension"
+        );
     }
 
     fn aead_key_len(algorithm: crate::AeadAlgorithm) -> usize {

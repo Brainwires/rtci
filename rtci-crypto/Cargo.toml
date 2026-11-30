@@ -27,10 +27,7 @@ openssl = ["dep:openssl"]
 vendored-openssl = ["openssl", "openssl/vendored"]
 
 [dependencies]
-aes = { workspace = true, optional = true }
-ctr = { workspace = true, optional = true }
 rand.workspace = true
-ccm = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
@@ -43,6 +40,26 @@ ring = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 openssl = { version = "0.10.72", optional = true }
 
+# RustCrypto's AES (AES-CTR for SRTP AES-CM, AES-CBC, AES-CCM, the SRTP key derivation), by
+# architecture. On AArch64, `aes` 0.9 uses the ARMv8 AES instructions whenever the CPU has them,
+# with no configuration (`aes` 0.8 uses them only when the crate is built with
+# `--cfg aes_armv8`, which a Cargo build script cannot pass to another crate, so every
+# dependent of this crate got the portable fixsliced code: Apple silicon, Graviton, Android).
+# Everywhere else `aes` 0.8 stays: on x86-64, `aes` 0.9 adds VAES backends that copy every round
+# key, widened to 256 bits, into a stack frame on each call (`x86_vaes256.rs` `broadcast_keys`,
+# read in the generated code), which would leave the AES-CTR key in a dead frame after every SRTP
+# packet on CPUs with VAES; `aes` 0.8 has none, and its AES-NI path leaves nothing there
+# (docs/key-erasure.md). The two lines use the same API through `common::rc`.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+aes = { version = "0.9.4", features = ["zeroize"], optional = true }
+ctr = { version = "0.10.1", features = ["zeroize"], optional = true }
+ccm = { version = "0.6.1", default-features = false, optional = true }
+
+[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
+aes = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+ccm = { workspace = true, optional = true }
+
 [dev-dependencies]
 pem.workspace = true
 # Reads the Wycheproof JSON files (tests/wycheproof.rs).
@@ -54,10 +71,7 @@ sha2 = { workspace = true, features = ["compress"] }
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(fuzzing)',
-    # RustCrypto's `aes` uses the ARMv8 instructions only with this cfg (.cargo/config.toml):
-    # `secret::rustcrypto_aes_hardware` asks the same question.
-    'cfg(aes_armv8)',
-    # ... and only its portable code with this one (the CI step that forces it on hardware):
-    # `secret::rustcrypto_aes_hardware` says so.
+    # RustCrypto's `aes` 0.8 (every architecture but AArch64) runs only its portable code with
+    # this cfg (the CI step that forces it on hardware): `secret::rustcrypto_aes_hardware` says so.
     'cfg(aes_force_soft)',
 ] }

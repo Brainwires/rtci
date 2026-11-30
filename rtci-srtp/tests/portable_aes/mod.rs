@@ -7,6 +7,11 @@
 //!
 //! Every AES key length (16, 24 and 32 bytes) is modelled; any other length is a test bug and
 //! panics, so that no key is ever searched for without its portable forms.
+//!
+//! Which `aes`: the model is built with the `aes` this test crate depends on, the workspace's
+//! `aes` 0.8.4, which is the one rtci-crypto uses on x86-64 (on AArch64 rtci-crypto uses `aes`
+//! 0.9.4, and nothing here is modelled: no AArch64 portable pass exists; rtci-crypto's
+//! Cargo.toml says why the split). Change the two together.
 
 #![allow(dead_code)]
 

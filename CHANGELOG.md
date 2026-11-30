@@ -68,6 +68,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **AArch64 dependents get hardware AES with no configuration** (`conf/erase-2-provider-level`).
+  RustCrypto's `aes` 0.8 uses the ARMv8 AES instructions only when built with `--cfg aes_armv8`,
+  which this repository passed in its own `.cargo/config.toml`, a file Cargo never applies to a
+  dependent's build: on Apple silicon, Graviton and Android every application ran the portable
+  fixsliced AES for SRTP AES-CM (both providers), AES-CBC, AES-CCM and the SRTP key derivation
+  (about 13x slower, measured on Apple silicon), plus a 4 KiB stack overwrite per AES-CM packet.
+  rtci-crypto now takes `aes` 0.9.4 / `ctr` 0.10.1 / `ccm` 0.6.1 on AArch64 (hardware whenever
+  the CPU has the AES extension; MSRV 1.89, the workspace's), and the repository's
+  `.cargo/config.toml` (`aes_armv8`, and `polyval_armv8` for a crate no member uses) is removed,
+  so CI builds what a dependent builds. Other architectures keep `aes` 0.8.4: on x86-64 `aes`
+  0.9's VAES backends copy every round key into a stack frame per call, which would leave the
+  SRTP key in dead frames on VAES CPUs. New test
+  `secret.rs::rustcrypto_aes_hardware_on_aarch64` (macOS arm64 jobs);
+  `scripts/check-provider-versions.py` resolves every target and cites both lines.
+  Performance: erase-2-aarch64-aes
 - **The AWS-LC provider's DTLS 1.3 AES record-number mask no longer overwrites 4 KiB of stack
   per record on AES hardware** (`conf/erase-2-provider-level`; audit row RFC7714-13.1-3 stays
   `tested`). AWS-LC's `AES_encrypt` takes its hardware path there (`aes_hw_encrypt`, round keys

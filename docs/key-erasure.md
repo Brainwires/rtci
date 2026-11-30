@@ -156,6 +156,20 @@ keys are mostly hidden under the SRTCP ones in this table.
   `hmac` 0.12, as in 0.2.0, each MAC was computed on a copy of the whole keyed object in a
   stack frame: with everything else of this change in place that alone left 42 key forms in an
   optimised build on x86-64 Linux and 36 on AArch64 macOS.
+- RustCrypto's AES on AArch64 (since erase-2): rtci-crypto uses `aes` 0.9.4 there, which takes
+  the ARMv8 AES instructions whenever the CPU has them with no configuration; with `aes` 0.8.4
+  they needed `--cfg aes_armv8`, which only this repository's own `.cargo/config.toml` passed, so
+  every dependent's build on Apple silicon, Graviton or Android ran the portable fixsliced AES for
+  each AES-CM packet, under the record overwrite of that path (`RUSTCRYPTO_AES_PORTABLE`). The
+  repository no longer has that file, so its CI builds what a dependent builds;
+  `secret.rs::rustcrypto_aes_hardware_on_aarch64` asserts the hardware path on the macOS arm64
+  jobs. x86-64 and every other architecture keep `aes` 0.8.4: `aes` 0.9 adds VAES backends that
+  copy all the round keys, widened to 256 bits, into a stack frame on every call (`x86_vaes256.rs`
+  `broadcast_keys`, spilled to the stack in the generated code: `vbroadcastf128 48(%rdi), %ymm0;
+  vmovups %ymm0, 400(%rsp)` and on), which would leave the AES-CTR key in a dead frame after every
+  SRTP packet on CPUs with VAES (GitHub's x86-64 runners among them) and put the overwrite back on
+  that path. The AArch64 backend of `aes` 0.9.4 reads its round keys from the cipher object
+  (generated code: only zeros and a keystream block are stored to the stack).
 - ring's AES-GCM `seal` / `open` were measured to leave no form of the key in a stack frame
   (x86-64 with AES-NI, AArch64 with the ARMv8 extensions): nothing to do there. On its portable
   path (no AES-NI / CLMUL: vpaes or no-hardware AES, fallback GHASH) they leave the GHASH key
@@ -559,7 +573,7 @@ the application's responsibility. The format is unchanged.
 Owner ruling, 2026-11-29 (`docs/conformance/audit/RULES.md`, "Key erasure inside a dependency"):
 memory inside a provider is covered when the provider overwrites it before releasing it, at the
 version the workspace resolves. Versions cited (checked by `scripts/check-provider-versions.py`):
-`rtci-ring` 0.17.14 (rtci's fork of ring 0.17.14, library name `ring`), `aws-lc-sys` 0.47.0, `aws-lc-rs` 1.19.0, `aes` 0.8.4, `ctr` 0.9.2, `ccm` 0.5.0,
+`rtci-ring` 0.17.14 (rtci's fork of ring 0.17.14, library name `ring`), `aws-lc-sys` 0.47.0, `aws-lc-rs` 1.19.0, `aes` 0.8.4, `ctr` 0.9.2, `ccm` 0.5.0 (every architecture but AArch64), `aes` 0.9.4, `ctr` 0.10.1, `ccm` 0.6.1 (AArch64; since erase-2, rtci-crypto's Cargo.toml says why),
 `hmac` 0.13.0, `sha1` 0.11.0, `openssl-sys` 0.9.118, `openssl-src` 300.6.1+3.6.3. Classes:
 observed (a test sees the memory when it is released), from source. AWS-LC's C heap is observed
 since run 46320241307 (`rtci-crypto/tests/aws_lc_heap_erasure.rs`: 1,609 blocks released, unoptimised,
@@ -574,9 +588,9 @@ and 1,911, optimised, none holding a non-zero byte; its control passed).
 | AEAD keys (`LessSafeKey`), record-number keys (`HeaderProtectionKey`), HMAC keys (`hmac::Key`), ECDH private keys (`EphemeralPrivateKey`), Ed25519 and ECDSA key pairs | ring | inline in ring's types; ring implements no erasing `Drop` (its only `impl Drop` is in `src/testutil.rs`) | yes, by the engine | `rtci-crypto/src/providers/ring.rs` `ErasedOnDrop`: the value dropped in place, then its whole slot overwritten with volatile writes before the box is freed | observed: `ring_key_object_erasure.rs::ring_key_objects_are_erased_when_dropped`, `ring_ecdhe_private_key_and_shared_secret_are_erased`, `ring_signing_key_objects_are_erased_when_dropped` |
 | C allocations | ring | none: ring's C and assembly allocate nothing (no `malloc` in `crypto/`) | n/a | `crypto/` | from source |
 | RSA key pair (`RsaKeyPair`: primes, CRT exponents, `qInv`, private-operation intermediates) | `rtci-ring` 0.17.14 | ring's Rust heap: `BoxedLimbs` (`src/arithmetic/bigint/boxed_limbs.rs`), `PrivateExponent` (`private_exponent.rs`) | yes, by the fork (ring 0.17.14 itself: no `Drop`) | rtci-ring `boxed_limbs.rs` `impl<M> Drop for BoxedLimbs<M>` and `private_exponent.rs` `impl Drop for PrivateExponent`: volatile zeroing and a compiler fence before the allocation is freed (https://github.com/Brainwires/rtci-ring, tag `v0.17.14-rtci.1`; the fork's `tests/rsa_erasure_tests.rs` fails on ring 0.17.14 and passes on the fork, Linux, macOS, Windows) | observed: `ring_key_object_erasure.rs::ring_rsa_signing_key_limbs_are_erased_when_dropped` (Linux 46320241307, macOS 46320245317, Windows 46320251231; fails with upstream ring: `mut/must-4-test-only-ring-rsa-limbs`, run 46320255121) |
-| AES key schedules (AES-CM, AES-CBC, AES-CCM, SRTP key derivation) | RustCrypto `aes` | inline in our cipher objects | yes (`zeroize` feature, workspace `Cargo.toml`) | `aes-0.8.4/src/ni.rs:195`, `soft.rs:119` `zeroize::Zeroize::zeroize(...)`; `armv8.rs:127` `ZeroizeOnDrop` | observed: `key_schedule_erasure.rs`, `key_erasure.rs` |
-| CTR keystream state | RustCrypto `ctr` | inline | yes (`zeroize`) | `ctr-0.9.2/src/ctr_core.rs:148` `impl ZeroizeOnDrop for CtrCore` | observed: as above |
-| CCM | RustCrypto `ccm` | holds the block cipher only | yes, through `aes` | `ccm-0.5.0/src/lib.rs:98` `pub struct Ccm<C, M, N>` (the cipher `C`) | observed: `dtls_secret_erasure.rs` (AES-CCM) |
+| AES key schedules (AES-CM, AES-CBC, AES-CCM, SRTP key derivation) | RustCrypto `aes` | inline in our cipher objects | yes (`zeroize` feature, workspace `Cargo.toml`; rtci-crypto's Cargo.toml for AArch64) | `aes-0.8.4/src/ni.rs:195`, `soft.rs:119` `zeroize::Zeroize::zeroize(...)`; `aes-0.9.4/src/lib.rs:419` `impl Drop for $name { ... zeroize::zeroize_flat_type(self); }` (the whole value, both arms of its union) | observed: `key_schedule_erasure.rs`, `key_erasure.rs` |
+| CTR keystream state | RustCrypto `ctr` | inline | yes (`zeroize`) | `ctr-0.9.2/src/ctr_core.rs:148` `impl ZeroizeOnDrop for CtrCore`; `ctr-0.10.1/src/flavors/ctr128.rs:26` `impl Drop for CtrNonce128 { ... self.ctr.zeroize(); self.nonce.zeroize(); }` | observed: as above |
+| CCM | RustCrypto `ccm` | holds the block cipher only | yes, through `aes` | `ccm-0.5.0/src/lib.rs:98`, `ccm-0.6.1/src/lib.rs:145` `pub struct Ccm<C, M, N>` (the cipher `C`) | observed: `dtls_secret_erasure.rs` (AES-CCM) |
 | HMAC-SHA1 states (ring provider; AWS-LC provider on SHA hardware outside FIPS mode) | RustCrypto `hmac`, `sha1` | inline in our boxed `RustCryptoHmacSha1` | yes (`zeroize`) | `sha1-0.11.0/src/block_api.rs:95` `impl Drop for Sha1Core { ... self.h.zeroize(); ... }`; `hmac-0.13.0/Cargo.toml:44` `zeroize = ["digest/zeroize"]` | observed: `key_schedule_erasure.rs::with_ring_no_key_is_left_in_freed_rust_memory` |
 | AES-CTR context (rtci-srtp's `openssl` feature, vendored) | OpenSSL 3.6.3 | OpenSSL's C heap | yes | `crypto/evp/evp_enc.c:84` `EVP_CIPHER_CTX_reset(ctx); OPENSSL_free(ctx);`; `providers/implementations/ciphers/cipher_aes.c:27` `aes_freectx`: `OPENSSL_clear_free(ctx, sizeof(*ctx));` | from source; a system OpenSSL (the feature without `vendored-openssl`) has no version the workspace can cite and is not claimed |
 

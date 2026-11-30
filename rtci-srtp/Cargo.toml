@@ -32,8 +32,6 @@ bytes.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-# tests/key_residue.rs: the live form of an AES key in RustCrypto's portable (fixsliced) schedule.
-aes.workspace = true
 criterion.workspace = true
 lazy_static.workspace = true
 
@@ -46,6 +44,12 @@ aws-lc-sys = "0.47.0"
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
+
+# tests/key_residue.rs, tests/portable_aes: the live form of an AES key in RustCrypto's portable
+# (fixsliced) schedule, modelled on x86-64 only, where rtci-crypto uses this same `aes` 0.8
+# (on AArch64 it uses `aes` 0.9, whose portable path is not measured: rtci-crypto's Cargo.toml).
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+aes.workspace = true
 
 [[bench]]
 name = "bench"
