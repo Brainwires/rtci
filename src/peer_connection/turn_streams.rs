@@ -2208,8 +2208,8 @@ impl RTCPeerConnection {
             return;
         };
         // Data, not a STUN check (RFC 7983: 0 to 3), for a peer whose channel is not bound yet.
-        let wait_for_channel =
-            channel && msg.message.first().is_some_and(|b| *b > 3) && !r.channel_ready(now, peer);
+        let wait_for_channel = // MUTATION (truth-1): data never held
+            false && channel && msg.message.first().is_some_and(|b| *b > 3) && !r.channel_ready(now, peer);
         let sent = if wait_for_channel {
             r.bind_channel(now, peer)
         } else if channel {
