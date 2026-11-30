@@ -131,6 +131,10 @@ impl CryptoGcm {
     pub(crate) fn decrypt_with(&mut self, r: &[u8], cid: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut reader = Cursor::new(r);
         let h = RecordLayerHeader::unmarshal(&mut reader)?;
+        // MUTATION (sec-9): the ChangeCipherSpec exemption restored in AES-GCM.
+        if h.content_type == crate::content::ContentType::ChangeCipherSpec {
+            return Ok(r.to_vec());
+        }
         // Every record handed here is opened and authenticated, whatever its content type. A
         // ChangeCipherSpec is sent under the current cipher state (RFC 5246 section 7.1): the
         // handshake's one is an epoch-0 record and never reaches a cipher, so one that claims
