@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **TURN channels wait until ICE selects the relayed pair** (`conf/truth-1-ice-turn`, RFC 8445
+  section 7.2.1: "it is RECOMMENDED that the agent defer creation of a TURN channel until ICE
+  completes"). The engine's TURN client bound a channel to a peer at the first datagram sent
+  to it, so every connectivity check through a relay bound one. Checks (and anything else
+  relayed before a pair is selected) now go as Send indications; once the pair from the
+  relayed candidate to a peer is selected, the channel to that peer is bound (section 12.1).
+  New: `rtci_turn::client::Relay::send_indication_to` sends without binding a channel.
+
 - **A TURN server that refused an allocation for good is not asked again at the next ICE
   restart** (`conf/truth-1-ice-turn`, RFC 8656 sections 7.3 and 7.4, RFC 8489 section 9.2.5).
   The "do not retry" state lived in the TURN client, which the engine drops; every ICE

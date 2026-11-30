@@ -1659,8 +1659,10 @@ impl RTCPeerConnection {
             if let (Some(relay), Some(client)) = (link.relay, link.client.as_mut()) {
                 for ip in granted {
                     for (peer, data) in link.held.remove(&ip).unwrap_or_default() {
+                        // Held for the permission: sent before a pair through the relay
+                        // can be selected, so as a Send indication (`turn_channel_wanted`).
                         if let Ok(mut r) = client.relay(relay) {
-                            let _ = r.send_to(now, &data, peer);
+                            let _ = r.send_indication_to(now, &data, peer);
                         }
                     }
                 }
@@ -1810,6 +1812,7 @@ impl RTCPeerConnection {
     pub(crate) fn send_via_turn(&mut self, index: usize, msg: TaggedBytesMut) {
         let now = msg.now.max(self.pipeline_context.now);
         let peer = msg.transport.peer_addr;
+        let channel = self.turn_channel_wanted(index, peer);
         let link = &mut self.streams.turn.links[index];
         let (Some(relay), Some(client)) = (link.relay, link.client.as_mut()) else {
             return;
@@ -1817,7 +1820,12 @@ impl RTCPeerConnection {
         let Ok(mut r) = client.relay(relay) else {
             return;
         };
-        match r.send_to(now, &msg.message, peer) {
+        let sent = if channel {
+            r.send_to(now, &msg.message, peer)
+        } else {
+            r.send_indication_to(now, &msg.message, peer)
+        };
+        match sent {
             Ok(()) => {}
             Err(shared::error::Error::ErrNoPermission) => {
                 let first = !link.held.contains_key(&peer.ip());
@@ -1832,6 +1840,23 @@ impl RTCPeerConnection {
             Err(err) => debug!("TURN send to {peer}: {err}"),
         }
         self.pump_turn(now);
+    }
+
+    /// Whether what link `index` relays to `peer` may go on a TURN channel: only once ICE of
+    /// its transport has selected the pair from the link's relayed candidate to `peer`. RFC
+    /// 8445 section 7.2.1: "it is RECOMMENDED that the agent defer creation of a TURN channel
+    /// until ICE completes", and section 12.1 (RECOMMENDED) then binds one to the remote
+    /// candidate of the selected pair. Until then the checks, and anything else relayed, go
+    /// as Send indications, which need a permission only.
+    fn turn_channel_wanted(&self, index: usize, peer: SocketAddr) -> bool {
+        let link = &self.streams.turn.links[index];
+        let Some(relay) = link.relay else {
+            return false;
+        };
+        self.ice_transport_of(link.transport)
+            .agent
+            .get_selected_candidate_pair()
+            .is_some_and(|(local, remote)| local.addr() == relay && remote.addr() == peer)
     }
 
     /// A new DTLS association needs a new 3-tuple (RFC 8842 section 5.1), the relayed one

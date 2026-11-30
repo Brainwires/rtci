@@ -350,6 +350,43 @@ impl Relay<'_> {
         self.send(now, p, peer_addr)
     }
 
+    /// Sends `p` to `peer_addr` in a Send indication (RFC 8656 §11.1), never as ChannelData,
+    /// and binds no channel for the peer. For a caller that defers channels, as RFC 8445
+    /// §7.2.1 recommends an ICE agent do "until ICE completes": its connectivity checks go
+    /// this way, and [`Self::send_to`] (which binds a channel to the peer) once a pair through
+    /// the allocation is selected. A channel already bound to the peer is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_to`].
+    pub fn send_indication_to(
+        &mut self,
+        now: Instant,
+        p: &[u8],
+        peer_addr: SocketAddr,
+    ) -> Result<()> {
+        let Some(relay) = self.client.relays.get(&self.relayed_addr) else {
+            return Err(Error::ErrConnClosed);
+        };
+        if relay.releasing {
+            return Err(Error::ErrConnClosed);
+        }
+        if relay.transport == RelayTransport::Tcp {
+            return Err(not_a_udp_allocation());
+        }
+        if !relay
+            .perm_map
+            .get(&peer_addr.ip())
+            .is_some_and(|perm| perm.is_permitted(now))
+        {
+            return Err(Error::ErrNoPermission);
+        }
+        if !relay.relays_family_of(&peer_addr.ip()) {
+            return Err(peer_family_mismatch(peer_addr));
+        }
+        self.send_indication(now, p, peer_addr, false)
+    }
+
     /// Sends `p` to `peer_addr` in a Send indication carrying DONT-FRAGMENT, which asks the
     /// server to set the DF bit on the datagram it sends the peer (RFC 8656 §11.1). The data
     /// never goes as ChannelData, which cannot say so.

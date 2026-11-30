@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 625; rows that
   apply: 5135.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5112 of 5135 (99.6 %).
-- Tested as the default (`tested`): 5072 of 5135 (98.8 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 23: 14 untested, 5 partial, 3 missing, 1 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5116 of 5135 (99.6 %).
+- Tested as the default (`tested`): 5076 of 5135 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 19: 10 untested, 5 partial, 3 missing, 1 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 6 | 0 |
+| B | implemented, lacking a test that fails without it | 4 | 0 |
 | C | partly implemented | 4 | 0 |
 | D | not implemented | 3 | 0 |
 | E | cannot be met or observed inside this engine | 13 | 6 |
-| F | stale note: already tested on this tree | 9 | 0 |
-| all | | 63 | 26 |
+| F | stale note: already tested on this tree | 7 | 0 |
+| all | | 59 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 22 rows, 16 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 18 rows, 12 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 1 row.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| ice (truth-1) | 6 | 4 | 3 | 1 | 9 | 23 | 17 | 6 | 0 |
+| ice (truth-1) | 4 | 4 | 3 | 1 | 7 | 19 | 13 | 6 | 0 |
 
 ## Rows
 
@@ -72,12 +72,10 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| RFC7983-7-4 | `rfc7983.md` | First byte 64 to 79: the packet is a TURN channel | untested | B | A CI test that sends inbound ChannelData from the engine's TURN server and sees the payload reach ICE / DTLS (the env test is `#[ignore]`d) | S | ice (truth-1) |
 | RFC8445-7.2.1-4 | `rfc8445.md` | Keep the permission alive until ICE concludes | untested | B | An engine-level test that the permission is refreshed while ICE runs, mutation-checked | S | ice (truth-1) |
 | RFC8489-11-2 | `rfc8489.md` | DTLS never with RFC 3489; cookie-less messages over DTLS invalid | untested | B | A test on the TURN-over-DTLS path that a cookie-less message is dropped | S | ice (truth-1) |
 | RFC8489-6.2.3-3 | `rfc8489.md` | Verify the server certificate and identity (RFC 6125) before sending | partial | B | A test with a certificate for another name, mutation-checked | S | ice (truth-1) |
 | RFC8839-5.4-2 | `rfc8839.md` | Every data stream has an ice-ufrag and an ice-pwd | untested | B | A generation test (every section not bundled into another carries ice-ufrag / ice-pwd), mutation-checked | S | ice (truth-1) |
-| RFC9443-3-6 | `rfc9443.md` | First byte 64 to 79 from a responding TURN server's address: TURN ... | untested | B | As RFC7983-7-4 | S | ice (truth-1) |
 | RFC8656-3.7-1 | `rfc8656.md` | Application not using DF assumes a path MTU of 1280 | partial | C | Compute the largest TURN-carried datagram against 1280 and test it | S | ice (truth-1) |
 | RFC8489-10-3 | `rfc8489.md` | Certificate checked against ALTERNATE-DOMAIN (or the original domain) ... | violated | C | Verify an alternate server's certificate against ALTERNATE-DOMAIN when the 300 carries one | M | ice (truth-1) |
 | RFC8656-21.1.6-1 | `rfc8656.md` | If the username reveals the user, use USERHASH or (D)TLS to the server | partial | C | Over UDP / TCP to a server without USERHASH: tell the application, or refuse unless it allows a clear user name | M | ice (truth-1) |
@@ -99,8 +97,6 @@ Sorted by class, then owner, size and ID.
 | RFC9429-4.1.9-2 | `rfc9429.md` | Each answer line follows the answer rules of its defining spec | conflict | E | `conflict`: umbrella of 5.3.1-6 | S | jsep (running) |
 | RFC9429-5.3.1-6 | `rfc9429.md` | Reject (port 0) when the associated transceiver is stopped | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
 | RFC8445-11-7 | `rfc8445.md` | Stop keepalives for a removed data stream | untested | F | Mutation-check `multi_transport_rtc2rtc.rs::a_rejected_section_releases_its_own_transport_at_once` | S | ice (truth-1) |
-| RFC8445-7.2.1-1 | `rfc8445.md` | Create a TURN permission before a check from a relayed candidate | untested | F | Mutation-check `turn_udp.rs::two_peers_connect_through_the_engine_udp_allocation` against `send_via_turn` holding the check for the permission | S | ice (truth-1) |
-| RFC8445-7.2.1-2 | `rfc8445.md` | The permission is towards the remote candidate's IP address | untested | F | As RFC8445-7.2.1-1, the permission's peer IP | S | ice (truth-1) |
 | RFC8489-6.2.3-2 | `rfc8489.md` | Prefer PFS suites; no DES / RC4; TLS compression off; follow BCP 195 | untested | F | Mutation-check the TLS and DTLS ClientHello tests | S | ice (truth-1) |
 | RFC8489-8.1-2 | `rfc8489.md` | A domain name is resolved with SRV (RFC 2782); next SRV target on ... | untested | F | Mutation-check the SRV tests | S | ice (truth-1) |
 | RFC8489-8.1-3 | `rfc8489.md` | A dual-stack client queries A and AAAA and tries all addresses (RFC ... | untested | F | Mutation-check the dual-stack tests | S | ice (truth-1) |
@@ -110,7 +106,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-65 rows: 14 of class B, 28 of class C, 9 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+69 rows: 16 of class B, 28 of class C, 9 of class D, 7 of class E, 9 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -120,6 +116,7 @@ Sorted by class, then owner, size and ID.
 | RFC6544-7-1 | `rfc6544.md` | TCP and UDP pairs share one checklist, checked in priority order | B | tested |
 | RFC7874-3-12 | `rfc7874.md` | Received tones/events are at least dropped gracefully | B | tested |
 | RFC7941-6-2 | `rfc7941.md` | The protection of the header extension is of commensurate strength ... | B | tested |
+| RFC7983-7-4 | `rfc7983.md` | First byte 64 to 79: the packet is a TURN channel | B | tested |
 | RFC8108-5.3.2-5 | `rfc8108.md` | T_rr_interval suppression is not used in the step b calculation | B | tested |
 | RFC8852-5-2 | `rfc8852.md` | The identifiers have integrity and source authentication | B | tested |
 | RFC9335-4-5 | `rfc9335.md` | Subsequent offers / answers use the same procedure for including the ... | B | tested |
@@ -127,6 +124,7 @@ Sorted by class, then owner, size and ID.
 | RFC9429-5.5-1 | `rfc9429.md` | setLocal(offer) only in stable or have-local-offer | B | tested |
 | RFC9429-5.5-2 | `rfc9429.md` | setLocal(pranswer or answer) only in have-remote-offer or ... | B | tested |
 | RFC9429-5.5-3 | `rfc9429.md` | Wrong type for the state: stop with an error | B | tested |
+| RFC9443-3-6 | `rfc9443.md` | First byte 64 to 79 from a responding TURN server's address: TURN ... | B | tested |
 | RFC9605-X-4 | `rfc9605.md` | Per-packet SFrame: an application can encrypt each RTP payload and ... | B | tested |
 | RFC4585-3.5.4-2 | `rfc4585.md` | avg_rtcp_size is updated for every RTCP packet sent or received, ... | C | tested |
 | RFC6544-9.2-1 | `rfc6544.md` | Close the selected pair's connection after an ICE restart | C | tested |
@@ -177,5 +175,7 @@ Sorted by class, then owner, size and ID.
 | RFC7496-3-1 | `rfc7496.md` | RFC 3758 is REQUIRED to be implemented to implement these policies. | F | tested |
 | RFC7742-5-2 | `rfc7742.md` | Both mandatory codecs are available for negotiation | F | tested |
 | RFC7941-4.1-2 | `rfc7941.md` | A sender places the SDES item (MID) in the header extension of its ... | F | tested |
+| RFC8445-7.2.1-1 | `rfc8445.md` | Create a TURN permission before a check from a relayed candidate | F | tested |
+| RFC8445-7.2.1-2 | `rfc8445.md` | The permission is towards the remote candidate's IP address | F | tested |
 | RFC8852-3.3-1 | `rfc8852.md` | The identifiers are carried in RTP header extensions per RFC 7941, in ... | F | tested |
 | RFC9605-X-5 | `rfc9605.md` | Use of SFrame is signalled in SDP so both ends and an SFU agree | F | tested |

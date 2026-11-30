@@ -532,7 +532,10 @@ fn the_refresh_deleting_an_allocation_of_another_family_is_retransmitted() -> Re
 /// server relays for it (Send indications and ChannelData out, Data indications in) to B,
 /// which has its host candidate only. A's checks leave through the allocation once a
 /// CreatePermission for B's address was granted, nothing of A's leaves around the server, and
-/// the data channel opens.
+/// the data channel opens. RFC 8445 section 7.2.1 ("it is RECOMMENDED that the agent defer
+/// creation of a TURN channel until ICE completes") and 12.1 (then bind one to the remote
+/// candidate): the checks go as Send indications, and the ChannelBind leaves only once A's
+/// ICE has selected the relayed pair.
 #[test]
 fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
     use dtls_sdp_common::{Peer, World};
@@ -563,6 +566,12 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
     let mut server = Server::new()?;
     // Channels the engine bound: number to peer.
     let mut channels: Vec<(u16, SocketAddr)> = vec![];
+    // ChannelBind requests A sent while its ICE had not selected a pair.
+    let mut early_binds = 0usize;
+    // Send indications A sent that carry a STUN message (its checks).
+    let mut relayed_checks = 0usize;
+    // Datagrams of B's that reached A as ChannelData.
+    let mut inbound_channel_data = 0usize;
     let mut around = 0usize;
     let mut now = world.now;
     let end = now + Duration::from_secs(30);
@@ -606,6 +615,9 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
                 let mut payload = Data::default();
                 payload.get_from(&m)?;
                 let to = SocketAddr::new(peer.ip, peer.port);
+                if payload.0.first().is_some_and(|b| *b < 4) {
+                    relayed_checks += 1;
+                }
                 if server
                     .requests_of(METHOD_CREATE_PERMISSION)
                     .iter()
@@ -618,6 +630,13 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
                 }
             }
             if m.typ.method == METHOD_CHANNEL_BIND && m.typ.class == CLASS_REQUEST {
+                use rtci::peer_connection::state::RTCIceConnectionState;
+                if !matches!(
+                    world.peers[0].pc.ice_connection_state(),
+                    RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+                ) {
+                    early_binds += 1;
+                }
                 let mut number = rtci::turn::proto::channum::ChannelNumber::default();
                 let mut peer = PeerAddress::default();
                 if number.get_from(&m).is_ok() && peer.get_from(&m).is_ok() {
@@ -629,11 +648,25 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
         for (from, to, data) in std::mem::take(&mut server.out) {
             read(&mut world.peers[0].pc, now, to, from, &data);
         }
-        // B: to the relayed address, through the server as a Data indication.
+        // B: to the relayed address, through the server: as ChannelData on the channel A
+        // bound to B once there is one (RFC 8656 section 12.4; RFC 7983 / RFC 9443: first byte
+        // 64 to 79 from the TURN server), else as a Data indication.
         while let Some(w) = world.peers[1].pc.poll_write() {
             if w.transport.peer_addr == a(RELAYED) {
-                let indication = Harness::data_indication(b_addr, &w.message)?;
-                read(&mut world.peers[0].pc, now, a(HOST), a(SERVER), &indication);
+                let message = match channels.iter().find(|(_, p)| *p == b_addr) {
+                    Some((number, _)) => {
+                        let mut cd = ChannelData {
+                            data: w.message.to_vec(),
+                            number: rtci::turn::proto::channum::ChannelNumber(*number),
+                            ..Default::default()
+                        };
+                        cd.encode()?;
+                        inbound_channel_data += 1;
+                        cd.raw
+                    }
+                    None => Harness::data_indication(b_addr, &w.message)?,
+                };
+                read(&mut world.peers[0].pc, now, a(HOST), a(SERVER), &message);
             }
         }
         let mut relayed = vec![];
@@ -669,6 +702,16 @@ fn two_peers_connect_through_the_engine_udp_allocation() -> Result<()> {
     peer.get_from(&permissions[0].1)?;
     assert_eq!(peer.ip, b_addr.ip());
     assert_eq!(around, 0, "nothing of A's went around the server");
+    assert!(relayed_checks > 0, "the checks went as Send indications");
+    assert_eq!(early_binds, 0, "no channel before ICE selected the pair");
+    assert!(
+        inbound_channel_data > 0,
+        "B's datagrams reached A as ChannelData too"
+    );
+    assert!(
+        !channels.is_empty(),
+        "a channel to B once the pair is selected"
+    );
     assert!(
         opened[0] && opened[1],
         "the data channel opened through the relay"
