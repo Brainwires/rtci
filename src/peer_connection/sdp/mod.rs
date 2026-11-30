@@ -1823,11 +1823,13 @@ impl RTCPeerConnection {
         // RFC 8866 sections 6.4, 6.5 (RFC 7587 section 7 for Opus): the packet times this
         // endpoint wants to receive.
         if transceiver.kind() == RtpCodecKind::Audio && !codecs.is_empty() {
+            // RFC 3264 section 5.1: the value of a ptime "MUST be greater than zero"; a
+            // packet time of zero is not stated.
             let packet_time = media_engine.audio_packet_time;
-            if let Some(ptime) = packet_time.ptime {
+            if let Some(ptime) = packet_time.ptime.filter(|ptime| *ptime > 0) {
                 media = media.with_value_attribute(ATTR_KEY_PTIME.to_owned(), ptime.to_string());
             }
-            if let Some(maxptime) = packet_time.maxptime {
+            if let Some(maxptime) = packet_time.maxptime.filter(|maxptime| *maxptime > 0) {
                 media =
                     media.with_value_attribute(ATTR_KEY_MAXPTIME.to_owned(), maxptime.to_string());
             }

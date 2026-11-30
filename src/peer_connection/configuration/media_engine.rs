@@ -1518,7 +1518,8 @@ impl MediaEngine {
     /// ptime": each side states what it wants to receive, RFC 3264 section 5). Neither is
     /// stated by default. What the remote side states is
     /// [`RTCRtpTransceiver::remote_packet_time`](crate::rtp_transceiver::RTCRtpTransceiver::remote_packet_time),
-    /// which an application that packetizes audio follows.
+    /// which an application that packetizes audio follows. A value of zero is not stated
+    /// (RFC 3264 section 5.1: a ptime "MUST be greater than zero").
     pub fn set_audio_packet_time(&mut self, packet_time: RTCPacketTime) {
         self.audio_packet_time = packet_time;
     }
