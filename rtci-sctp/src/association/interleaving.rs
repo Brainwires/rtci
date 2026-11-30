@@ -115,12 +115,12 @@ impl Association {
         // (stream, U flag) is visited once, for the largest Message Identifier the chunk names
         // for it (RFC 8260 2.3.1: the entry reports "the largest MID" skipped), so a chunk that
         // repeats one costs no more than one pass over the stream's queue.
-        let forwarded = largest_per_stream(
-            c.streams
-                .iter()
-                .map(|forwarded| ((forwarded.identifier, forwarded.unordered), forwarded.mid)),
-            sna32lt,
-        );
+        // MUTATION (sec-9): the reduction removed; every entry is applied.
+        let forwarded: Vec<_> = c
+            .streams
+            .iter()
+            .map(|forwarded| ((forwarded.identifier, forwarded.unordered), forwarded.mid))
+            .collect();
         for ((identifier, unordered), mid) in forwarded {
             if let Some(s) = self.streams.get_mut(&identifier) {
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();

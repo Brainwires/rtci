@@ -4548,12 +4548,12 @@ impl Association {
         // names for it (RFC 3758 3.5: an entry carries "the largest stream sequence number in
         // this stream being skipped"): a chunk that names one stream thousands of times
         // would otherwise cost a pass over its reassembly queue per entry.
-        let forwarded = largest_per_stream(
-            c.streams
-                .iter()
-                .map(|forwarded| (forwarded.identifier, forwarded.sequence)),
-            sna16lt,
-        );
+        // MUTATION (sec-9): the reduction removed; every entry is applied.
+        let forwarded: Vec<_> = c
+            .streams
+            .iter()
+            .map(|forwarded| (forwarded.identifier, forwarded.sequence))
+            .collect();
         for (identifier, sequence) in forwarded {
             if let Some(s) = self.streams.get_mut(&identifier) {
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
