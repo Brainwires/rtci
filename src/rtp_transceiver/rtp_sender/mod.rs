@@ -1048,7 +1048,8 @@ impl RTCRtpSender<'_> {
         // MUST NOT send (audio)". The application's audio packets are dropped like an inactive
         // encoding's; the engine's own (DTMF events) are not track content. Video goes on: the
         // black frames the clause asks for are the application's encoder's to make.
-        if from_application
+        if false
+            && from_application
             && sender.kind() == RtpCodecKind::Audio
             && sender.attached_track().is_some_and(|track| {
                 !track.enabled()
