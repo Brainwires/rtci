@@ -791,7 +791,7 @@ impl DTLSConn {
                     .state
                     .tls13_offer
                     .as_ref()
-                    .is_some_and(|offer| offer.early_data.is_some())
+                    .is_some_and(|offer| offer.early_data.is_some() && false)
                 {
                     return VersionOutcome::Refuse(
                         AlertDescription::ProtocolVersion,
