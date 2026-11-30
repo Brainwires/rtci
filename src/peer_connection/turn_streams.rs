@@ -1120,12 +1120,12 @@ impl RTCPeerConnection {
                 // RFC 8445 section 5.1.1.2: "the agent SHOULD NOT generate transactions more
                 // frequently than one every Ta milliseconds", shared with the server-reflexive
                 // Binding requests (`srflx.rs`). A server's first attempt waits for the gate;
-                // the attempts after it within one race are paced by Happy Eyeballs (250 ms).
+                // the attempts after it within one race are paced by Happy Eyeballs (250 ms), and
+                // one that follows a failed attempt starts at once (RFC 8305 section 5): "first"
+                // is the race's first start, not an empty list of attempts after a failure.
                 let first = {
                     let l = &self.streams.turn.links[index];
-                    l.attempts.is_empty()
-                        && l.udp_attempts.is_empty()
-                        && l.dtls_attempts.is_empty()
+                    !l.race.as_ref().is_some_and(HappyEyeballs::started)
                         && l.client.is_none()
                         && l.redirects == 0
                 };

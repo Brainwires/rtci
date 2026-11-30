@@ -1601,9 +1601,21 @@ impl Agent {
         // it orders the candidates, and the rank the low one, so that two candidates of one
         // precedence still have unique priorities (Section 5.2: "each candidate MUST have a
         // unique priority").
+        //
+        // A TCP candidate keeps RFC 6544 section 4.2's form, "local preference = (2^13) *
+        // direction-pref + other-pref", the precedence going into other-pref ("the preference
+        // for the particular IP address from which the candidate was obtained"), followed by
+        // the rank: an active and a passive candidate on one address must not share a priority
+        // (two lite agents pick their pair by it, RFC 8445 Section 8.2, and the controlling
+        // one opens the connection of an active-to-passive pair, RFC 6544 Section 6.1).
         if self.lite && self.is_dual_stack_or_ipv6(c) {
             let precedence = rfc6724_precedence(c.addr().ip());
-            let local_preference = (u16::from(precedence) << 8) | (255 - rank.min(255));
+            let local_preference = if c.network_type().is_tcp() {
+                (1u16 << 13) * c.tcp_direction_pref()
+                    + ((u16::from(precedence) << 7) | (127 - rank.min(127)))
+            } else {
+                (u16::from(precedence) << 8) | (255 - rank.min(255))
+            };
             c.priority_override = (u32::from(c.type_preference(c.candidate_type())) << 24)
                 + (u32::from(local_preference) << 8)
                 + 256u32.saturating_sub(u32::from(c.component()));

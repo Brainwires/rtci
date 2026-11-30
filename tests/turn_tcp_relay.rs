@@ -144,6 +144,13 @@ impl Harness {
             closed: vec![],
         };
         h.pump()?;
+        // RFC 8445 section 5.1.1.2: the second link's first attempt (the TCP allocation's
+        // control connection) starts one Ta (50 ms) after the first's.
+        for _ in 0..4 {
+            h.now += Duration::from_millis(50);
+            h.pc.handle_timeout(h.now)?;
+            h.pump()?;
+        }
         Ok(h)
     }
 

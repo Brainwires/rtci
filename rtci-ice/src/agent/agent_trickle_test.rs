@@ -144,6 +144,82 @@ fn test_dual_stack_lite_agent_takes_local_preference_from_rfc6724_precedence() {
     );
 }
 
+/// Section 5.2 with RFC 6544 section 4.2: a dual-stack lite agent's TCP candidates keep the
+/// direction-pref of their local preference ("(2^13) * direction-pref + other-pref"), the
+/// precedence going into other-pref. Engine-gathered TCP candidates come without a priority
+/// (the agent ranks them): an active and a passive one on one address get different
+/// priorities, the active one above (6 against 4), and of two passive ones the global IPv6
+/// address (precedence 40) is above the IPv4 one (35). Two lite agents pick their pair by
+/// these priorities (Section 8.2); equal ones made the controlling agent pick a pair whose
+/// connection it could not open.
+#[test]
+fn test_dual_stack_lite_agent_keeps_the_tcp_direction_preference() {
+    use crate::candidate::candidate_host::CandidateHostConfig;
+    use crate::tcp_type::TcpType;
+    let now = Instant::now();
+    let mut a = lite_with(
+        now,
+        vec![
+            NetworkType::Udp4,
+            NetworkType::Udp6,
+            NetworkType::Tcp4,
+            NetworkType::Tcp6,
+        ],
+    );
+    let tcp = |ip: &str, port: u16, tcp_type: TcpType| {
+        CandidateHostConfig {
+            base_config: CandidateConfig {
+                network: "tcp".to_owned(),
+                address: ip.to_owned(),
+                port,
+                component: 1,
+                ..Default::default()
+            },
+            tcp_type,
+        }
+        .new_candidate_host()
+        .unwrap()
+    };
+    assert!(
+        a.add_local_candidate(tcp("10.0.0.1", 9, TcpType::Active))
+            .unwrap()
+    );
+    assert!(
+        a.add_local_candidate(tcp("10.0.0.1", 5001, TcpType::Passive))
+            .unwrap()
+    );
+    assert!(
+        a.add_local_candidate(tcp("2a01:4f8::1", 5001, TcpType::Passive))
+            .unwrap()
+    );
+    let priority = |ip: &str, tcp_type: TcpType| {
+        a.get_local_candidates()
+            .iter()
+            .find(|c| c.addr().ip().to_string() == ip && c.tcp_type() == tcp_type)
+            .unwrap()
+            .priority()
+    };
+    let local_preference = |p: u32| (p >> 8) & 0xffff;
+    let active = priority("10.0.0.1", TcpType::Active);
+    let passive = priority("10.0.0.1", TcpType::Passive);
+    let passive6 = priority("2a01:4f8::1", TcpType::Passive);
+    assert_eq!(
+        local_preference(active) >> 13,
+        6,
+        "direction-pref of active"
+    );
+    assert_eq!(
+        local_preference(passive) >> 13,
+        4,
+        "direction-pref of passive"
+    );
+    assert!(active > passive && active > passive6);
+    assert!(
+        passive6 > passive,
+        "precedence 40 above 35 within a direction"
+    );
+}
+
 /// Section 14: an agent "MAY wait for [higher-priority] candidates before nominating", and the
 /// end-of-candidates indication ends the wait. With a ten-second wait for host pairs, the
 /// controlling agent does not nominate its valid pair in the first second; once both sides

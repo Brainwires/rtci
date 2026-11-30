@@ -271,6 +271,11 @@ impl HappyEyeballs {
         .into();
     }
 
+    /// Whether an attempt was started.
+    pub fn started(&self) -> bool {
+        self.last_start.is_some()
+    }
+
     /// When the attempt on `address` was started, if it was.
     pub fn started_at(&self, address: SocketAddr) -> Option<Instant> {
         self.started

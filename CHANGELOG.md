@@ -633,6 +633,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two lite agents pick the TCP pair whose connection they can open again**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.2, RFC 6544 section 4.2). A lite agent whose
+  network types include IPv6 (the default) gives its candidates the RFC 6724 precedence as local
+  preference; for TCP candidates that formula dropped the direction-pref, so an active and a
+  passive candidate on one address had the same priority. While the engine's TCP candidates
+  came with a priority of their own this did not show; since they are ranked by the agent
+  (unique priorities, this branch) the controlling lite agent could pick the pair whose local
+  candidate is passive, open no connection and send no updated offer. A lite agent's TCP
+  candidate now keeps `2^13 * direction-pref + other-pref`, the precedence going into
+  other-pref.
+- **A TURN connection attempt that follows a failed one starts at once again**
+  (`conf/truth-1-ice-turn`, RFC 8305 section 5). The Ta pacing of a server's first attempt
+  (RFC 8445 section 5.1.1.2) also held the attempt on the next address after a refused
+  connection, which then waited for the gate instead of starting immediately.
+
 - **Engine TURN links: three defects found by the truth-1 mutation runs**
   (`conf/truth-1-ice-turn`). A `turn:` link over UDP or DTLS to a server given by address
   started on the transport's first host base of any family, so with the IPv6 host candidate
