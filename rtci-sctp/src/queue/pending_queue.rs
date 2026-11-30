@@ -424,8 +424,9 @@ impl Waiting {
 /// stream went would have.
 fn number_from_retired(retired: &mut Retired, message: &mut QueuedMessage, unordered: bool) {
     let (ssn, mid) = retired.next.take(unordered);
+    // MUTATION: an unordered message takes the SSN counter an SSN/TSN reset moved.
     let ssn = if unordered {
-        retired.unordered_ssn
+        ssn
     } else {
         retired.unordered_ssn = retired.unordered_ssn.wrapping_add(1);
         ssn
