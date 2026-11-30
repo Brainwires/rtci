@@ -291,6 +291,18 @@ impl RTCPeerConnection {
         interceptor: Box<dyn Interceptor>,
     ) -> Result<Self> {
         configuration.validate()?;
+        // W3C webrtc-pc 4.4.1.1: "If certificate.[[Origin]] is not same origin with
+        // connection.[[DocumentOrigin]], throw an InvalidAccessError."
+        if let Some(document_origin) = &setting_engine.document_origin
+            && configuration.certificates.iter().any(|certificate| {
+                certificate
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin != document_origin)
+            })
+        {
+            return Err(Error::InvalidAccessError);
+        }
         let streams_settings = setting_engine.streams;
         let turn_tls = setting_engine.turn_tls.clone();
 

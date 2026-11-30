@@ -432,6 +432,8 @@ pub struct SettingEngine {
     /// The wall clock paired with the engine's clock ([`SettingEngineBuilder::with_wall_clock`]);
     /// `None`: read once when the peer connection is built.
     pub(crate) wall_clock: Option<shared::time::SystemInstant>,
+    /// W3C webrtc-pc 4.4.1.1 `[[DocumentOrigin]]` ([`SettingEngineBuilder::with_document_origin`]).
+    pub(crate) document_origin: Option<String>,
     pub(crate) timeout: Timeout,
     pub(crate) data_channel: DataChannel,
     pub(crate) turn_allocation_refresh_interval_cap: Option<Duration>,
@@ -738,6 +740,7 @@ impl SettingEngine {
             behaviour_profile: BehaviourProfile::Rfc,
             crypto_provider: Default::default(),
             wall_clock: None,
+            document_origin: None,
             timeout: Default::default(),
             data_channel: Default::default(),
             turn_allocation_refresh_interval_cap: Default::default(),
@@ -1054,6 +1057,19 @@ impl SettingEngineBuilder {
     /// `o=` session id) the `o=` line is then the same in every run.
     pub fn with_wall_clock(mut self, wall_clock: shared::time::SystemInstant) -> Self {
         self.0.wall_clock = Some(wall_clock);
+        self
+    }
+
+    /// W3C webrtc-pc 4.4.1.1 `[[DocumentOrigin]]`: the origin of the document the peer
+    /// connection belongs to, for an embedder that has one (a script runtime). The constructor
+    /// then refuses, with `InvalidAccessError`, a certificate whose `[[Origin]]`
+    /// ([`RTCCertificate::origin`](crate::peer_connection::certificate::RTCCertificate::origin))
+    /// is another origin: "If certificate.[[Origin]] is not same origin with
+    /// connection.[[DocumentOrigin]], throw an InvalidAccessError". Origins are compared as
+    /// the strings given (their serializations). `None` (the default): the connection has no
+    /// origin and takes any certificate.
+    pub fn with_document_origin(mut self, origin: impl Into<String>) -> Self {
+        self.0.document_origin = Some(origin.into());
         self
     }
 
