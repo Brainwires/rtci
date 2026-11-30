@@ -4507,7 +4507,9 @@ impl RTCPeerConnection {
         // change of the ICE candidate policy). The bit is W3C's
         // [[LocalIceCredentialsToReplace]] (what restartIce sets): the next createOffer
         // restarts ICE, and the negotiation-needed flag is updated. A gathering phase has
-        // started once a local description was applied.
+        // started once a local description was applied, or before one once candidates are
+        // gathered (the application's host candidates, the engine's server probes): the
+        // gathering state has left "new".
         let servers_changed = {
             let urls = |servers: &[crate::peer_connection::transport::RTCIceServer]| -> Result<Vec<ice::url::Url>> {
                 let mut urls = vec![];
@@ -4526,7 +4528,9 @@ impl RTCPeerConnection {
                     .zip(&new)
                     .any(|(a, b)| !crate::peer_connection::servers_in_force::same_url(a, b))
         };
-        let needs_ice_restart = self.local_description_was_set
+        let gathering_started = self.local_description_was_set
+            || self.ice_gathering_state() != RTCIceGatheringState::New;
+        let needs_ice_restart = gathering_started
             && (servers_changed
                 || configuration.ice_transport_policy != self.configuration.ice_transport_policy);
 
@@ -4580,6 +4584,23 @@ impl RTCPeerConnection {
         self.configuration.ice_servers = configuration.ice_servers;
         if needs_ice_restart {
             self.restart_ice();
+            // Before any local description there are no described credentials to replace:
+            // the ones the agents gathered with are (the first offer then has new ones).
+            if !self.local_description_was_set {
+                self.ice_credentials_to_replace = self
+                    .pipeline_context
+                    .transports
+                    .ids()
+                    .into_iter()
+                    .map(|id| {
+                        self.ice_transport_of(id)
+                            .agent
+                            .get_local_credentials()
+                            .ufrag
+                            .clone()
+                    })
+                    .collect();
+            }
         }
 
         Ok(())
