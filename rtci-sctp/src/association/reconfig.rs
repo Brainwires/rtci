@@ -1307,9 +1307,8 @@ impl Association {
             }
             // Only streams with a chunk in the TSNs gained that no request naming them holds
             // can have one released, and the first such chunk of each is a rep.
-            ReleaseCandidates::Widened { before, after } => self
-                .held_reset_data
-                .streams_with_reps_in(&after.gained_over(before), || work(1)),
+            // MUTATION: every stream holding DATA looked at for a widening.
+            ReleaseCandidates::Widened { .. } => self.held_reset_data.streams(),
             ReleaseCandidates::Streams(named) => {
                 let mut seen = FxHashSet::default();
                 named
