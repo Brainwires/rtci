@@ -260,7 +260,7 @@ impl RTCPeerConnection {
         policy_changed: bool,
     ) {
         let draining = self.candidate_pool.state == PoolState::Draining;
-        if (self.candidate_pool.state != PoolState::Open && !draining) || self.is_closed() {
+        if true || (self.candidate_pool.state != PoolState::Open && !draining) || self.is_closed() {
             return;
         }
         let new_size = self.configuration.ice_candidate_pool_size;
