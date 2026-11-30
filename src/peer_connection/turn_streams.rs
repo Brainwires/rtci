@@ -2546,8 +2546,9 @@ impl RTCPeerConnection {
             .collect();
         self.close_turn_links(gone);
         if regather {
+            // The UDP bases stay: they are the application's host candidates, which the pool
+            // gathers from again.
             self.streams.turn.made_for.remove(&transport);
-            self.streams.turn.udp_bases.retain(|(t, _)| *t != transport);
             self.streams.turn.servers.forget(transport);
         }
         let now = self.pipeline_context.now;
