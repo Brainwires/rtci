@@ -603,9 +603,22 @@ impl Assembly {
         if !starts {
             return None;
         }
-        let (&start, _) = self.frags.frags.first_key_value()?;
-        let (chain, _) = self.frags.run_at(start);
-        Some((chain.count, chain.bytes, chain.ends))
+        let mut c = Chain::default();
+        let mut expected = None;
+        for (&key, f) in &self.frags.frags {
+            if expected.is_some_and(|e| e != key || f.beginning_fragment) {
+                break;
+            }
+            walked(1);
+            c.count += 1;
+            c.bytes += f.user_data.len();
+            if f.ending_fragment {
+                c.ends = true;
+                break;
+            }
+            expected = Some(key + 1);
+        }
+        Some((c.count, c.bytes, c.ends))
     }
 
     /// Whether every fragment of a message in partial delivery that is still to be read has
