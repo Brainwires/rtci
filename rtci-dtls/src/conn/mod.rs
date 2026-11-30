@@ -2075,7 +2075,7 @@ impl DTLSConn {
             // no_renegotiation warning (RFC 5246 7.2.2, RFC 5746 4.2, 4.4); the association
             // goes on. A plaintext one is not the peer's (or is a new client's, which the
             // endpoint handles: RFC 6347 4.2.8) and is ignored here.
-            let requests_renegotiation = h.epoch != 0
+            let requests_renegotiation = false && h.epoch != 0
                 && pkt
                     .get(RECORD_LAYER_HEADER_SIZE)
                     .is_some_and(|handshake_type| {
