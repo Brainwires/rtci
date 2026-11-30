@@ -602,10 +602,10 @@ pub struct SackGapBlocks {
 }
 
 impl SackGapBlocks {
-    /// `in_flight` one-byte messages sent, and a SACK of `blocks` blocks over all of them.
-    pub fn new(in_flight: u32, blocks: usize) -> Result<Self> {
+    /// `in_flight` one-byte messages sent at `now`, and a SACK of `blocks` blocks over all of
+    /// them.
+    pub fn new(in_flight: u32, blocks: usize, now: std::time::Instant) -> Result<Self> {
         use crate::chunk::chunk_selective_ack::GapAckBlock;
-        let now = std::time::Instant::now();
         let (association, first) = crate::Association::bench_with_in_flight(in_flight, now)?;
         let every = GapAckBlock {
             start: 1,

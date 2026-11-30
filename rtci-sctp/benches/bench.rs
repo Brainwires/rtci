@@ -22,7 +22,8 @@ fn benches() {
         }
     }
     for in_flight in [1000u32, 4000] {
-        let mut sack = SackGapBlocks::new(in_flight, 300).expect("TSNs in flight");
+        let mut sack =
+            SackGapBlocks::new(in_flight, 300, std::time::Instant::now()).expect("TSNs in flight");
         g.bench_function(format!("sack-overlapping-blocks/{in_flight}-x300"), |b| {
             b.iter(|| sack.handle().expect("a SACK of TSNs sent"));
         });
