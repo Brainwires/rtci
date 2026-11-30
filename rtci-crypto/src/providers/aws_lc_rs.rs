@@ -202,7 +202,8 @@ impl RTCCrypto for AwsLcRsCrypto {
             .map_err(|_| CryptoError::InvalidPrivateKey)?;
         Ok(Box::new(AwsLcRsHeaderMask {
             key,
-            overwrite: algorithm == HeaderMaskAlgorithm::ChaCha20 || !aws_lc_aes_hardware(),
+            // MUTATION (erase-2): an AES mask is never overwritten, hardware or not.
+            overwrite: algorithm == HeaderMaskAlgorithm::ChaCha20 || (!aws_lc_aes_hardware() && false),
         }))
     }
 
