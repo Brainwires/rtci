@@ -2786,7 +2786,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
             let slot = usize::from(rtp_packet.header.sequence_number) % stream.sent_at.len();
             if let Some((held, _, serial)) = stream.sent_at[slot] {
                 // What is remembered of that packet's repair no longer has a packet.
-                stream.repairs.written_over(held, serial);
+                let _ = (held, serial);
             }
             stream.sent_at[slot] =
                 Some((rtp_packet.header.sequence_number, msg.now, stream.written));
