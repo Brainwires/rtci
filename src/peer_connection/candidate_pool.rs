@@ -204,7 +204,7 @@ impl RTCPeerConnection {
         self.candidate_pool.state = PoolState::Spent;
         let held = std::mem::take(&mut self.candidate_pool.held);
         log::debug!("the candidate pool hands out {} candidate(s)", held.len());
-        self.pipeline_context.event_outs.extend(held);
+        drop(held);
         if std::mem::take(&mut self.candidate_pool.end_held) {
             let transport = self.candidate_pool.transport;
             if self
