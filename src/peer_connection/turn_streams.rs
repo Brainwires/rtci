@@ -2113,7 +2113,7 @@ impl RTCPeerConnection {
         self.streams
             .turn
             .servers
-            .revert(transport, abandoned, restored);
+            .taken_by(transport);
         let servers: Vec<Url> = self
             .streams
             .turn
