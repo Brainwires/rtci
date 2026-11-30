@@ -56,6 +56,17 @@ driver hands back the answers, so the application runs no STUN or TURN client.
 engine's TURN allocations are deleted (a Refresh of LIFETIME 0, RFC 8656 section 8), so a
 server holds nothing for a process that has gone; call it from a SIGTERM / SIGINT handler.
 
+With an address selection the driver also watches the interfaces (every 2 s by default): when
+the host's addresses change it closes the sockets of those that went and restarts ICE, and on a
+wake from sleep it tells the connection (mDNS starts over, asking QU first, RFC 6762 section
+5.4). A lite connection gets one address per family; Mode 2 takes the route to the connection's
+TURN server when it has one (RFC 8828 section 5.2).
+
+`task::task` runs a `PeerDriver` as a task driven through channels (`PeerHandle::call` /
+`call_blocking`, `PeerEvents::recv` / `recv_blocking`): from tokio, smol, or a plain OS thread.
+`negotiation::PerfectNegotiation` is W3C perfect negotiation (polite / impolite, rollback on
+glare) for applications that renegotiate in both directions.
+
 A connection with mDNS on gets its mDNS carried too: at its first mDNS datagram the driver
 binds the host's mDNS sockets (port 5353, the IPv4 and, where available, IPv6 groups), and
 every driver of the process sends its mDNS within one message budget

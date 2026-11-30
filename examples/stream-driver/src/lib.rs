@@ -80,6 +80,9 @@
 //! and [`peer::PeerDriver::shutdown`] waits for its TURN allocations to be deleted before the
 //! sockets close.
 //!
+//! [`task`] runs a [`peer::PeerDriver`] as a task driven through channels, from any runtime
+//! or an OS thread; [`negotiation`] is W3C perfect negotiation over a peer connection.
+//!
 //! # Runtime
 //!
 //! The driver's sockets, tasks, timers and name lookups belong to the [`runtime::Runtime`] it

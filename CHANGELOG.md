@@ -13,17 +13,31 @@ These are `rtci-stream-driver` breaks for 0.6.0 (the unified driver, `conf/drive
 design in the branch notes): the release that moves ParolNet and reachmydevice onto `PeerDriver`.
 
 - **stream-driver**: `PeerDriverConfig` has a new public field `address_selection` (`None`: the
-  addresses given, as before). Migration: a struct literal adds `address_selection: None`, or
-  builds on `..PeerDriverConfig::on(addresses)`.
+  addresses given, as before) and `interface_check_interval`. Migration: see the
+  `#[non_exhaustive]` entry below (builders).
 - **stream-driver**: `runtime::mock::LinkConfig` has four new public fields, `jitter`, `reorder`,
-  `rate_bps` and `queue` (their defaults leave a link as before). Migration: a struct literal adds
-  `..Default::default()`.
+  `rate_bps` and `queue` (their defaults leave a link as before). Migration: see the
+  `#[non_exhaustive]` entry below (`LinkConfig::new().with_..`).
 - **stream-driver**: `runtime::mock::Fate` has a new variant, `QueueFull` (a rate-limited link's
   full queue). Migration: an exhaustive `match` adds an arm.
 - **stream-driver**: `PeerDriver::shutdown` waits, within its `linger`, for the engine's TURN
   allocations over UDP to be deleted before it closes the sockets (see "Behaviour changes"): a
   shutdown of a connection that used TURN can take up to one round trip to the server longer
   (more with loss, at most `linger`).
+- **stream-driver**: the public configuration structs are `#[non_exhaustive]` with builders:
+  `PeerDriverConfig`, `DriverConfig`, `sockets::AddressFilter`, `runtime::MulticastConfig`,
+  `runtime::mock::LinkConfig` (and the new `AddressSelection`, `LocalInterface`). A struct
+  literal no longer compiles, even with `..Default::default()`. Migration:
+  `PeerDriverConfig::on(addresses).with_retired_socket_linger(..)`,
+  `DriverConfig::default().with_tcp_port_range(..)`, `AddressFilter::new().with_include_loopback(true)`,
+  `MulticastConfig::new(group, port).with_interfaces(..)` (or `MulticastConfig::mdns`),
+  `LinkConfig::new().with_delay(..)`; or build the default and assign fields (`config.x = ..`),
+  which stays allowed.
+- **stream-driver**: `peer::PeerDriverEvent` is `#[non_exhaustive]` and has two new variants,
+  `AddressesChanged` and `NetworkChanged`. Migration: a `match` adds a `_` arm.
+- **stream-driver**: `sockets::select_addresses` takes the addresses in use (`in_use`) before the
+  selection, and `AddressSelection::select` takes them too; `AddressSelection::all_interfaces`
+  is now `user_consent` (`with_user_consent`). Both were added on this branch, unreleased.
 
 ### Behaviour changes
 
@@ -40,6 +54,42 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
   `examples/stream-driver/tests/engine_gathering.rs::shutdown_waits_for_the_turn_release_to_be_answered`.
 
 ### Added
+
+- **stream-driver: interface monitor** (`PeerDriverConfig::interface_check_interval`, every 2 s
+  with `on_interfaces`; RFC 8445 section 5.1.1.4, RFC8445-5.1.1.4-3). When the selected
+  addresses change the driver closes the sockets of the addresses that went, restarts ICE (the
+  application answers negotiation-needed) and reports `PeerDriverEvent::AddressesChanged`; a wake
+  from sleep (wall clock against monotonic clock) or `PeerDriver::network_changed` (the
+  application's word) tells the connection (`RTCPeerConnection::network_changed`,
+  `PeerDriverEvent::NetworkChanged`). Test:
+  `tests/engine_gathering.rs::the_interface_monitor_follows_a_host_that_moves_and_restarts_ice`.
+- **mdns: the first questions after a network change ask for a unicast response** (RFC 6762
+  section 5.4, RFC6762-5.4-1): `Mdns::network_changed` (what the driver calls on wake and
+  interface changes) sets the QU bit on the next questions sent, queries under way included.
+  `MdnsConfig::with_unicast_response_after_network_change` (default on, the RFC's form). Test:
+  `rtci-mdns/src/proto/mdns_resolver_test.rs::test_rfc6762_5_4_1_the_first_questions_after_a_network_change_ask_for_unicast`.
+- **stream-driver: RFC 8828 Mode 2 follows the routing table towards the TURN server**
+  (RFC8828-5.2-2, -3): `Runtime::route_source(destination)` (the source the routing table picks,
+  a connected UDP socket; `MockNet::set_route`), `AddressSelection::route_via`; a `PeerDriver`
+  adds its connection's `turn:` / `turns:` server IP addresses by itself. Mode 1 needs the user's
+  consent (`AddressSelection::user_consent`, `PeerDriver::set_user_consent`: from the next
+  gathering on, RFC8828-5.2-7).
+- **stream-driver: a lite connection gathers on one address per family** (RFC 8445 section 5.2,
+  RFC8445-5.2-2; `AddressSelection::one_per_family`), from the new
+  `RTCPeerConnection::is_ice_lite`.
+- **stream-driver: deprecated temporary IPv6 addresses are discarded unless in use** (RFC 8835
+  section 3.3, RFC8835-3.3-2): `LocalInterface::deprecated`, read by
+  `rtci_shared::ifaces::deprecated_ipv6_addresses` (new: Linux `IFA_F_DEPRECATED`, macOS
+  `IN6_IFF_DEPRECATED`; Windows and others unsupported).
+- **stream-driver: `task`**: a `PeerDriver` as a task driven through channels (`task::task` ->
+  `PeerTask`, `PeerHandle`, `PeerEvents`): `PeerHandle::call` runs a closure on the driver inside
+  the loop, `shutdown` ends it in order, each with a `_blocking` form for an OS thread outside any
+  runtime; events (`PeerTaskEvent`) with `recv` / `recv_blocking`. `PeerTask::spawn` on the
+  driver's runtime, or `PeerTask::run` awaited where the application wants it.
+- **stream-driver: `negotiation::PerfectNegotiation`**: W3C webrtc-pc section 10.7's perfect
+  negotiation (polite / impolite sides, rollback on glare), sans I/O over an
+  `RTCPeerConnection`. Tests: `src/negotiation.rs`, `tests/task.rs` (two tasks negotiating
+  through glare on the mock network).
 
 - **stream-driver: address selection from the host's interfaces** (`conf/driver-1-unified-udp`).
   `sockets::AddressSelection` and `sockets::select_addresses` choose the addresses a `PeerDriver`
