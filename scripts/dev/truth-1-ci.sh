@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# conf/truth-1-ice-turn: the mutation bundles, one group per CI run (agent-test.yml).
+#
+#   scripts/dev/truth-1-ci.sh <g1|g2|g3|g4|g5|g6>
+#
+# Each group runs its tests at the commits the group's mutations were made on (expected: pass)
+# and at each mutation commit (expected: fail), through scripts/dev/run-at-commits.sh, then
+# prints the VERDICT lines and, for every commit, the names of the tests that failed.
+set -uo pipefail
+
+root=$(git rev-parse --show-toplevel) || exit 2
+out=${RUN_AT_OUT:-$root/target/run-at-commits-out}
+export RUN_AT_OUT=$out
+
+t() { printf -- '--test %s ' "$@"; }
+case "${1:-}" in
+g1) # priorities, STUN DSCP, srflx keepalive, TURN refusals and the deleting Refresh
+    cmd="cargo test -p rtci $(t srflx_gathering turn_udp priority_dscp_rtc2rtc turn_resolution)"
+    commits="59e293006906847135eba7a75689d998bbad347f 77b0e3abe9ade94ef7efc4468155fde827b7df83
+8e5d20f738865050dee0e1033abcb7eddc20edf7 cdcff1d2d6f678521971db21693393049045a087
+097a91556b6a4dd7370319e89a053b80af98fb24 41ab14f2ee3e23c1d34e94442b500304a49e21ce
+228c433c5336b89ce672e67a3d0fa73fc2d323af d057e8bb8631c53c5c92cb0278b41b9f7aaf9257
+17d7b11c4ec2a92d08365dd1f91566ed8f2a1de6" ;;
+g2) # TURN permissions and inbound ChannelData; ALTERNATE-DOMAIN; TLS verification
+    cmd="cargo test -p rtci $(t turn_udp turn_dtls) && cargo test -p rtci --lib turn_tls"
+    commits="c04b5c033cfdc5fe73c72c6ad64f16a272bd492f 341ad5aee7bf096cc03ffc1cacc6a73337430e77
+24ddeee204b97938b4e0da10a06e1ec5d69486f3 5003aaddb2a0563c7df9ee581d38fcd37b626c49
+4aa05c904f3b888e0f6ca81368501c2e3e325bfe 43dc1afcb40a4fa360b731197bab43a916c775ba
+c0f5ff6b2e8018c253693c244eed57b4fe962e5a" ;;
+g3) # rows whose behaviour existed (base 0c3719aa), first half
+    cmd="cargo test -p rtci $(t turn_udp turn_dtls srv_discovery turn_streams_race) && cargo test -p rtci-stun test_message_cookie"
+    commits="0c3719aa3055c483d47f7590716859846442a48c d9640dd257b244521f8150229bb022a9d1691490
+50d531c05b2fbaff7b293ab97e125c268d8416aa 678ba0dfec38b250be7c230e86a137a1a1b8b8f0
+424e08874456f2e44f365b978fed76c96543ac7f bf2c4626c53d624cb0f5a75b472946ffef26a80e" ;;
+g4) # rows whose behaviour existed, second half; RFC8839-5.4-2
+    cmd="cargo test -p rtci $(t multi_transport_rtc2rtc jsep_default_candidate)"
+    commits="0c3719aa3055c483d47f7590716859846442a48c 5a4577183d40000c4edb08fff5bd0911ac82438b
+50006bbcd48123ad16f7ad4ab0f71d114441b141 1766f3c0356fcedd13b5af88b250e765b7c5d5d4
+83a40258981ba6ab5ba1dbfbdb4c1414bac25f06 fdde928fa0dd564058ce8ee029d457eca69e91c5" ;;
+g5) # a=connection, S-O reuse, answer a=setup, conclusion grace
+    cmd="cargo test -p rtci $(t jsep_default_candidate ice_tcp_streams_rtc2rtc dtls_answer_setup_role turn_tcp_relay)"
+    commits="4c226c0fade2eb7ba30f92d082b7cdd9994df7c0 62abb2215935f8a5e41816eaae6bc1b578115063
+ff8c5773e35623cc67c41e9fd23d5551b6d3801f 91455f69aa7e205bea3dd9659ce2f909e598c5c3
+0ac4b461cf817ad505a13370f2df7fcaf0c01f5f fb1b520d3926d0febe690f813205e4c23a672606" ;;
+g6) # USERHASH requirement, a TURN allocation per base, data held for the channel
+    cmd="cargo test -p rtci $(t turn_udp) && cargo test -p rtci-turn test_a_name_that_may_not_go_in_the_clear"
+    commits="63c6a46be8797ecd103bfbe7040d2e7c96536585 dae8e2605eb6c6835c6bcb304b9bbbee4de7fd4a
+8841d9d2e0d154e50b8ede463f94f65e0904956f b1af7ebdfb5ad7c16bd4264e5b3641ca1caef24e
+3ede81a86ff75f176efc483be1f2f313e53f2942 33e483875bf2f372d3c980beb2d34d6de34265c1" ;;
+*)
+    sed -n '2,8p' "$0" >&2
+    exit 2 ;;
+esac
+
+# shellcheck disable=SC2086
+"$root/scripts/dev/run-at-commits.sh" "$cmd" $commits | tee "$out.verdicts"
+status=${PIPESTATUS[0]}
+echo "--- failing tests per commit"
+for c in $commits; do
+    failed=$(grep -hE '^test .* \.\.\. FAILED$|^---- .* stdout ----$' "$out/$c.log" 2>/dev/null \
+        | sed -E 's/^test (.*) \.\.\. FAILED$/\1/; s/^---- (.*) stdout ----$/\1/' | sort -u | tr '\n' ' ')
+    echo "FAILED-AT $c: ${failed:-none}"
+done
+exit "$status"
