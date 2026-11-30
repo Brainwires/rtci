@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::runtime::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, Runtime};
+pub use crate::selection::{AddressSelection, select_addresses};
 
 /// An inclusive range of ports for the sockets a peer connection gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

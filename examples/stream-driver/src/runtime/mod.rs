@@ -147,6 +147,125 @@ pub trait Runtime: Send + Sync + Debug + 'static {
     fn virtual_clock(&self) -> bool {
         false
     }
+
+    /// Every address of every interface of the host that is up, unfiltered: what address
+    /// selection ([`crate::sockets::AddressSelection`]) chooses from. The default reads the
+    /// operating system's list ([`host_interfaces`]); a runtime with a network of its own (a
+    /// mock's) answers with that network's.
+    ///
+    /// # Errors
+    ///
+    /// The list could not be read.
+    fn interfaces(&self) -> io::Result<Vec<LocalInterface>> {
+        host_interfaces()
+    }
+
+    /// The source address the system would use towards a global destination of the family
+    /// (IPv6 when `ipv6`): the default route's address, `None` without a route. With IPv6
+    /// privacy extensions (RFC 8981) it is the temporary address (RFC 6724 rule 7). The
+    /// default asks the system with an unconnected UDP socket connected to a documentation
+    /// address (RFC 5737, RFC 3849): connecting a UDP socket sends nothing.
+    fn preferred_source(&self, ipv6: bool) -> Option<IpAddr> {
+        host_preferred_source(ipv6)
+    }
+}
+
+/// One address of one interface of the host ([`Runtime::interfaces`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LocalInterface {
+    /// The interface's name (`en0`, `eth0`, an adapter name on Windows).
+    pub name: String,
+    /// The address.
+    pub ip: IpAddr,
+    /// The length of its network prefix, when known (IPv6 addresses of one interface in one
+    /// prefix are one network: address selection keeps one of them).
+    pub prefix_len: Option<u8>,
+    /// Whether the system flags it as an RFC 8981 (RFC 4941) temporary IPv6 address.
+    pub temporary: bool,
+}
+
+impl LocalInterface {
+    /// `ip` on the interface `name`, prefix unknown, not temporary.
+    pub fn new(name: impl Into<String>, ip: IpAddr) -> Self {
+        Self {
+            name: name.into(),
+            ip,
+            prefix_len: None,
+            temporary: false,
+        }
+    }
+
+    /// With a prefix length.
+    #[must_use]
+    pub fn with_prefix_len(mut self, prefix_len: u8) -> Self {
+        self.prefix_len = Some(prefix_len);
+        self
+    }
+
+    /// Flagged temporary (RFC 8981) or not.
+    #[must_use]
+    pub fn with_temporary(mut self, temporary: bool) -> Self {
+        self.temporary = temporary;
+        self
+    }
+}
+
+/// The operating system's interface addresses, with their prefix lengths and the temporary
+/// flag (`shared::ifaces::temporary_ipv6_addresses`: Linux, Android, macOS and iOS report it;
+/// elsewhere nothing is marked).
+///
+/// # Errors
+///
+/// The list could not be read.
+pub fn host_interfaces() -> io::Result<Vec<LocalInterface>> {
+    let temporary = shared::ifaces::temporary_ipv6_addresses().unwrap_or_default();
+    let mut out: Vec<LocalInterface> = Vec::new();
+    for interface in shared::ifaces::ifaces()? {
+        let Some(addr) = interface.addr else {
+            continue;
+        };
+        let ip = addr.ip();
+        if out.iter().any(|i| i.ip == ip && i.name == interface.name) {
+            continue;
+        }
+        let prefix_len = interface.mask.map(|mask| prefix_length(mask.ip()));
+        out.push(LocalInterface {
+            name: interface.name,
+            ip,
+            prefix_len,
+            temporary: matches!(ip, IpAddr::V6(v6) if temporary.contains(&v6)),
+        });
+    }
+    Ok(out)
+}
+
+/// The number of leading one bits of a netmask.
+fn prefix_length(mask: IpAddr) -> u8 {
+    let ones = match mask {
+        IpAddr::V4(m) => u32::from(m).leading_ones(),
+        IpAddr::V6(m) => u128::from(m).leading_ones(),
+    };
+    u8::try_from(ones).unwrap_or(u8::MAX)
+}
+
+/// [`Runtime::preferred_source`] on the operating system.
+pub fn host_preferred_source(ipv6: bool) -> Option<IpAddr> {
+    let (bind, target): (SocketAddr, SocketAddr) = if ipv6 {
+        (
+            (Ipv6Addr::UNSPECIFIED, 0).into(),
+            (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 9).into(),
+        )
+    } else {
+        (
+            (Ipv4Addr::UNSPECIFIED, 0).into(),
+            (Ipv4Addr::new(198, 51, 100, 1), 9).into(),
+        )
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(target).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
 }
 
 /// A task spawned with [`Runtime::spawn`]. Dropping it detaches the task.

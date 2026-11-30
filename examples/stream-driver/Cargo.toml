@@ -58,6 +58,10 @@ libc = "0.2"
 [dev-dependencies]
 env_logger.workspace = true
 tokio.workspace = true
+# The in-memory TURN server of the `rtci` crate's tests (`tests/engine_gathering.rs` includes
+# `../../tests/common/turn_server.rs`).
+anyhow.workspace = true
+base64.workspace = true
 
 # The `peer` module's tests need the feature (on by default; off in the workspace jobs that
 # build with `--no-default-features`), and these tests run on tokio.
@@ -112,3 +116,11 @@ required-features = ["peer", "runtime-tokio"]
 [[test]]
 name = "mdns_temporary"
 required-features = ["peer", "runtime-tokio"]
+
+[[test]]
+name = "engine_gathering"
+required-features = ["peer", "runtime-mock"]
+
+[[test]]
+name = "impaired_network"
+required-features = ["peer", "runtime-mock"]

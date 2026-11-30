@@ -18,6 +18,23 @@
 //! ICE-TCP listener is kept (RFC 8842 asks a new 3-tuple of unordered transports only), and
 //! its server-reflexive and TURN gathering follow the new host candidates by themselves.
 //!
+//! # Addresses
+//!
+//! The UDP sockets are bound on [`PeerDriverConfig::addresses`], or, with
+//! [`PeerDriverConfig::address_selection`], on the addresses selected from the runtime's
+//! interface list ([`crate::runtime::Runtime::interfaces`], [`crate::sockets::select_addresses`])
+//! at every gathering: an ICE restart, even one that keeps the DTLS association, gathers on the
+//! addresses the host has then, retiring the sockets of addresses it no longer has.
+//!
+//! # STUN and TURN
+//!
+//! The engine gathers server-reflexive and relayed (TURN over UDP) candidates itself, sending
+//! from the bases of the driver's host candidates; the driver sends what it writes from the
+//! socket of that base and hands back what arrives. A socket the engine's TURN client still
+//! uses (`RTCPeerConnection::turn_local_addresses_in_use`: an allocation, an Allocate, a
+//! release under way) is kept open after ICE is done with it, and
+//! [`PeerDriver::shutdown`] waits for the releases (RFC 8656 section 8).
+//!
 //! With `SettingEngineBuilder::with_dtls_new_association_on_previous_addresses(true)` the
 //! engine keeps the candidates and fires no event: the driver keeps its sockets and gives their
 //! candidates to each new ICE generation again.
@@ -111,7 +128,7 @@ pub use crate::mdns_io::{
     MDNS_MULTICAST_IPV6, process_mdns_rate_limit, set_process_mdns_rate_limit,
 };
 use crate::runtime::{self, AsyncUdpSocket, JoinHandle, Runtime, Transmit};
-use crate::sockets::{self, PortRange};
+use crate::sockets::{self, AddressSelection, PortRange};
 use crate::{DriverConfig, DriverInput, StreamDriver};
 use bytes::BytesMut;
 use rtci::ice::mdns::{MulticastDnsMode, MulticastDnsPublishing};
@@ -177,6 +194,14 @@ pub struct PeerDriverConfig {
     /// addresses get no mDNS and their `.local` names are not published. `true` does what other
     /// systems always do, with one warning per process. Ignored on other systems.
     pub mdns_on_loopback_on_windows: bool,
+    /// Choose [`addresses`](Self::addresses) from the host's interfaces
+    /// ([`crate::runtime::Runtime::interfaces`]) instead, again at every gathering: the first
+    /// local description's, each ICE restart's, each new set of candidates a transport needs.
+    /// An ICE restart then gathers on the addresses the host has at that moment (a laptop that
+    /// moved to another network). A selection that finds no address, or an interface list that
+    /// cannot be read, keeps the previous addresses. `None` (the default of [`Self::on`]): the
+    /// addresses given.
+    pub address_selection: Option<AddressSelection>,
 }
 
 impl PeerDriverConfig {
@@ -193,6 +218,17 @@ impl PeerDriverConfig {
             mdns_rate_limit: None,
             mdns_sockets: true,
             mdns_on_loopback_on_windows: false,
+            address_selection: None,
+        }
+    }
+
+    /// Host candidates on the addresses `selection` chooses from the host's interfaces, read
+    /// again at every gathering ([`address_selection`](Self::address_selection)), any free
+    /// port.
+    pub fn on_interfaces(selection: AddressSelection) -> Self {
+        Self {
+            address_selection: Some(selection),
+            ..Self::on(Vec::new())
         }
     }
 
@@ -427,6 +463,14 @@ struct HostSocket {
     /// datagrams leave unmarked).
     counted_unmarked: bool,
     reader: Box<dyn JoinHandle>,
+}
+
+impl HostSocket {
+    /// Whether it serves its transport's current generation: not retired, and not closing
+    /// (a rolled-back generation's socket kept open only for the engine's TURN release).
+    fn serves(&self) -> bool {
+        self.retired_for.is_none() && self.close_at.is_none()
+    }
 }
 
 impl Drop for HostSocket {
@@ -683,9 +727,17 @@ impl PeerDriver {
     /// Ends the connection and the driver in order: closes the connection, sends what it
     /// writes on closing (the mDNS goodbyes of its published names, RFC 6762 section 10.1:
     /// records with TTL 0, so that the link's caches drop them at once instead of holding them
-    /// for their 120 s; draft-ietf-mmusic-mdns-ice-candidates section 7.1), waiting up to
-    /// `linger` for the mDNS budget to let them go, then closes every socket of the driver,
-    /// which leaves the mDNS groups. The driver is not to be stepped afterwards.
+    /// for their 120 s; draft-ietf-mmusic-mdns-ice-candidates section 7.1; and the deletion of
+    /// each of the engine's TURN allocations over UDP, a Refresh of LIFETIME 0, RFC 8656
+    /// section 8), waiting up to `linger` for the mDNS budget to let the goodbyes go and for
+    /// the TURN releases to be answered (the closed connection retransmits them, RFC 8489
+    /// section 6.2.1, and reads their answers from the driver's sockets:
+    /// `OnTurnAllocationReleased` for each, in [`poll_event`](Self::poll_event)), then closes
+    /// every socket of the driver, which leaves the mDNS groups. A server whose allocation is
+    /// deleted at once accepts a new one from the same address and port at once (RFC 8656
+    /// section 7.2: a live allocation on a 5-tuple refuses another with 437). An application
+    /// that ends on a signal (SIGTERM, SIGINT) calls this from its handler. The driver is not
+    /// to be stepped afterwards.
     ///
     /// Dropping a driver that was not shut down does what can be done without waiting (see
     /// [`Drop`](#impl-Drop-for-PeerDriver)).
@@ -701,13 +753,16 @@ impl PeerDriver {
         loop {
             self.flush()?;
             let now = self.runtime.now();
-            let Some(next) = self.mdns_egress.next_ready(now) else {
-                break;
-            };
-            if now >= until {
+            let mdns_waiting = self.mdns_egress.next_ready(now).is_some();
+            // The closed connection keeps a timer exactly while a TURN transaction is left.
+            let turn_waiting = self.pc.poll_timeout().is_some()
+                && !self.pc.turn_local_addresses_in_use().is_empty();
+            if now >= until || !(mdns_waiting || turn_waiting) {
                 break;
             }
-            self.runtime.sleep_until(next.min(until)).await;
+            // Reads the sockets (the releases' answers), runs the timers (their
+            // retransmissions), and lets the budget's goodbyes go.
+            self.step(until - now).await?;
         }
         // Closing a socket leaves its groups (the system drops its memberships).
         self.mdns_sockets = None;
@@ -771,8 +826,7 @@ impl PeerDriver {
         // The engine's timers; one that fails is the connection's to report (its states).
         let now = self.runtime.now();
         let _ = self.pc.handle_timeout(now);
-        self.sockets
-            .retain(|s| s.close_at.is_none_or(|close_at| close_at > now));
+        self.close_due_sockets(now);
         self.flush()
     }
 
@@ -1182,7 +1236,7 @@ impl PeerDriver {
             let on: Vec<SocketAddr> = self
                 .sockets
                 .iter()
-                .filter(|s| s.retired_for.is_none() && needed.mids.contains(&s.mid))
+                .filter(|s| s.serves() && needed.mids.contains(&s.mid))
                 .map(|s| s.local)
                 .collect();
             if !on.is_empty() {
@@ -1229,14 +1283,23 @@ impl PeerDriver {
             held.iter()
                 .any(|(address, port)| names_socket(address, *port, *local))
         };
+        let in_use = self.pc.turn_local_addresses_in_use();
+        let now = self.runtime.now();
         for host in self.sockets.iter_mut() {
             if host.retired_for.is_some() && holds(&host.local) {
                 host.retired_for = None;
                 host.close_at = None;
+            } else if host.retired_for.is_none()
+                && !holds(&host.local)
+                && in_use.contains(&host.local)
+            {
+                // The abandoned generation's socket carries a TURN release (or an Allocate the
+                // engine deletes) of the rollback: it closes once that is done.
+                host.close_at = Some(now);
             }
         }
         self.sockets
-            .retain(|s| s.retired_for.is_some() || holds(&s.local));
+            .retain(|s| s.retired_for.is_some() || holds(&s.local) || s.close_at.is_some());
     }
 
     /// A transport begins gathering an ICE generation the driver was not told about: the
@@ -1257,10 +1320,25 @@ impl PeerDriver {
         }) else {
             return Ok(());
         };
+        // With an address selection, the restart gathers on the addresses the host has now:
+        // the sockets of addresses no longer selected are retired for the transport (closed
+        // once a pair on a new one is selected, as on `OnLocalCandidatesNeeded`), and new
+        // addresses get sockets.
+        self.reselect_addresses();
+        let addresses = self.config.addresses.clone();
+        for host in self.sockets.iter_mut().filter(|s| {
+            s.retired_for.is_none()
+                && !addresses.contains(&s.local.ip())
+                && held
+                    .iter()
+                    .any(|c| names_socket(&c.address, c.port, s.local))
+        }) {
+            host.retired_for = Some(ice_transport);
+        }
         let kept: Vec<(SocketAddr, String)> = self
             .sockets
             .iter()
-            .filter(|s| s.retired_for.is_none())
+            .filter(|s| s.serves())
             .filter(|s| {
                 held.iter()
                     .any(|c| names_socket(&c.address, c.port, s.local))
@@ -1275,6 +1353,11 @@ impl PeerDriver {
             self.pc
                 .add_local_candidate(host_candidate(*local, &mid, None)?)?;
         }
+        for ip in addresses {
+            if !kept.iter().any(|(local, _)| local.ip() == ip) {
+                self.open_host_socket(ip, &mid, None)?;
+            }
+        }
         self.end_of_candidates(&mid, None)
     }
 
@@ -1286,11 +1369,7 @@ impl PeerDriver {
     /// As [`flush`](Self::flush).
     pub fn gather(&mut self) -> Result<()> {
         for (mid, index) in self.pc.ice_transport_sections() {
-            if self
-                .sockets
-                .iter()
-                .any(|s| s.retired_for.is_none() && s.mid == mid)
-            {
+            if self.sockets.iter().any(|s| s.serves() && s.mid == mid) {
                 continue;
             }
             self.gather_section(&mid, Some(index))?;
@@ -1301,31 +1380,57 @@ impl PeerDriver {
     /// New sockets, one per configured address, for the transport of section `mid`: their
     /// host candidates, then the end of the generation.
     fn gather_section(&mut self, mid: &str, index: Option<u16>) -> Result<()> {
+        self.reselect_addresses();
         self.prepare_mdns_publishing();
         self.mark_temporary_addresses();
         for ip in self.config.addresses.clone() {
-            let (socket, local) = self.bind_unique_port(ip).map_err(io_error)?;
-            let tx = self.datagrams_tx.clone();
-            let reader = self.runtime.spawn(Box::pin(read_loop(
-                socket.clone(),
-                local,
-                false,
-                move |received| tx.try_send(received).is_ok(),
-                2048,
-            )));
-            self.sockets.push(HostSocket {
-                socket,
-                local,
-                mid: mid.to_owned(),
-                retired_for: None,
-                close_at: None,
-                counted_unmarked: false,
-                reader,
-            });
-            self.pc
-                .add_local_candidate(host_candidate(local, mid, index)?)?;
+            self.open_host_socket(ip, mid, index)?;
         }
         self.end_of_candidates(mid, index)
+    }
+
+    /// A new UDP socket on `ip` for the transport of section `mid`, and its host candidate.
+    fn open_host_socket(&mut self, ip: IpAddr, mid: &str, index: Option<u16>) -> Result<()> {
+        let (socket, local) = self.bind_unique_port(ip).map_err(io_error)?;
+        let tx = self.datagrams_tx.clone();
+        let reader = self.runtime.spawn(Box::pin(read_loop(
+            socket.clone(),
+            local,
+            false,
+            move |received| tx.try_send(received).is_ok(),
+            2048,
+        )));
+        self.sockets.push(HostSocket {
+            socket,
+            local,
+            mid: mid.to_owned(),
+            retired_for: None,
+            close_at: None,
+            counted_unmarked: false,
+            reader,
+        });
+        self.pc
+            .add_local_candidate(host_candidate(local, mid, index)?)
+    }
+
+    /// With [`PeerDriverConfig::address_selection`]: the addresses the host has now. When they
+    /// changed, the mDNS sockets (joined on the previous addresses' interfaces) are bound again
+    /// at their next use. No address found, or no list: the previous addresses stay.
+    fn reselect_addresses(&mut self) {
+        let Some(selection) = self.config.address_selection.as_ref() else {
+            return;
+        };
+        match selection.select(self.runtime.as_ref()) {
+            Ok(addresses) if !addresses.is_empty() => {
+                if addresses != self.config.addresses {
+                    log::debug!("addresses now {addresses:?}");
+                    self.config.addresses = addresses;
+                    self.mdns_sockets = None;
+                }
+            }
+            Ok(_) => log::debug!("address selection found no address; keeping the previous ones"),
+            Err(e) => log::debug!("interfaces not listed ({e}); keeping the previous addresses"),
+        }
     }
 
     /// A UDP socket on `ip`; with `QueryAndGather`, one whose port no other socket of the
@@ -1369,9 +1474,38 @@ impl PeerDriver {
         })
     }
 
-    /// Closes the sockets retired for `transport` (it is closed: nothing travels over them).
+    /// Closes the sockets retired for `transport` (it is closed: nothing of ICE travels over
+    /// them), except those the engine's TURN client still uses
+    /// (`RTCPeerConnection::turn_local_addresses_in_use`: a release under way, RFC 8656
+    /// section 8): those are closed by [`step`](Self::step) once it is done.
     fn release(&mut self, transport: RTCTransportId) {
-        self.sockets.retain(|s| s.retired_for != Some(transport));
+        let in_use = self.pc.turn_local_addresses_in_use();
+        let now = self.runtime.now();
+        self.sockets.retain_mut(|s| {
+            if s.retired_for != Some(transport) {
+                return true;
+            }
+            if in_use.contains(&s.local) {
+                s.close_at = Some(now);
+                return true;
+            }
+            false
+        });
+    }
+
+    /// Closes the sockets whose time has come ([`HostSocket::close_at`]) and that the engine's
+    /// TURN client no longer uses.
+    fn close_due_sockets(&mut self, now: Instant) {
+        if !self
+            .sockets
+            .iter()
+            .any(|s| s.close_at.is_some_and(|at| at <= now))
+        {
+            return;
+        }
+        let in_use = self.pc.turn_local_addresses_in_use();
+        self.sockets
+            .retain(|s| s.close_at.is_none_or(|at| at > now) || in_use.contains(&s.local));
     }
 
     /// `transport` selected a pair on a new socket: its retired sockets are closed after

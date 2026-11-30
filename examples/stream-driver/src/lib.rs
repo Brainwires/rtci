@@ -74,6 +74,12 @@
 //! (`OnLocalCandidatesNeeded`: a new DTLS association runs on a new 3-tuple, RFC 8842 section
 //! 5.1), closing the previous sockets once a pair on the new ones is selected.
 //!
+//! Its addresses are the ones given, or chosen from the host's interfaces at every gathering
+//! ([`sockets::AddressSelection`]: RFC 8445 section 5.1.1.1's rules for whoever owns the
+//! sockets). STUN and TURN over UDP are the engine's own: it sends from the driver's sockets,
+//! and [`peer::PeerDriver::shutdown`] waits for its TURN allocations to be deleted before the
+//! sockets close.
+//!
 //! # Runtime
 //!
 //! The driver's sockets, tasks, timers and name lookups belong to the [`runtime::Runtime`] it
@@ -86,7 +92,8 @@
 //! - `runtime-tokio` (default): `runtime::TokioRuntime`, and `StreamDriver::new` /
 //!   `default` and `PeerDriver::new` on it.
 //! - `runtime-smol`: `runtime::SmolRuntime`.
-//! - `runtime-mock`: `runtime::MockRuntime`, virtual time and an in-memory network.
+//! - `runtime-mock`: `runtime::MockRuntime`, virtual time and an in-memory network (delay,
+//!   loss, jitter, reordering, a rate cap, interfaces for address selection).
 //! - `peer` (default): [`peer`], with a dependency on `rtci`.
 //! - `dns-records`: SRV and NAPTR lookups (RFC 5928, RFC 8489 section 8) and AAAA / A answered
 //!   apart (RFC 8305 section 3) in `TokioRuntime`, with hickory-resolver (MIT OR Apache-2.0);
@@ -109,6 +116,7 @@ pub mod nat_mapping;
 #[cfg(feature = "peer")]
 pub mod peer;
 pub mod runtime;
+mod selection;
 pub mod sockets;
 
 use runtime::{AsyncTcpListener, AsyncTcpStream, JoinHandle, Runtime};

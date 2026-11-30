@@ -9,9 +9,11 @@
 //! - **Executor.** Tasks run on the thread that calls `run`, in the order they were woken.
 //! - **Network** ([`MockNet`]). UDP sockets (multicast included) and TCP listeners and
 //!   connections between mock sockets, by address: no file descriptor, nothing leaves the
-//!   process. Each direction between two IP addresses is a link with a delay, a loss rate and a
-//!   block switch ([`LinkConfig`]); loss draws from a seeded generator, so a run is the same
-//!   every time. A filter can drop chosen datagrams ([`MockNet::set_filter`]), and every
+//!   process. Each direction between two IP addresses is a link with a delay, a loss rate, a
+//!   jitter (with or without reordering), a rate cap with a drop-tail queue and a block switch
+//!   ([`LinkConfig`]); loss and jitter draw from a seeded generator, so a run is the same
+//!   every time. The host's interfaces, for address selection, are set by the test
+//!   ([`MockNet::set_interfaces`]). A filter can drop chosen datagrams ([`MockNet::set_filter`]), and every
 //!   datagram is logged with its traffic class and fate ([`MockNet::log`]). Names resolve from
 //!   a table ([`MockNet::add_host`]). TCP is reliable: its bytes take the link's delay, never
 //!   its loss, and a blocked link holds a connection attempt forever.
@@ -523,6 +525,19 @@ impl Runtime for MockRuntime {
     fn virtual_clock(&self) -> bool {
         true
     }
+
+    fn interfaces(&self) -> io::Result<Vec<crate::runtime::LocalInterface>> {
+        Ok(lock(&self.shared.state).net.interfaces.clone())
+    }
+
+    fn preferred_source(&self, ipv6: bool) -> Option<IpAddr> {
+        lock(&self.shared.state)
+            .net
+            .preferred_sources
+            .iter()
+            .copied()
+            .find(|ip| ip.is_ipv6() == ipv6)
+    }
 }
 
 fn unspecified(ip: IpAddr) -> IpAddr {
@@ -541,14 +556,32 @@ pub struct LinkConfig {
     pub loss: f64,
     /// Nothing passes: datagrams are lost, connection attempts never complete.
     pub blocked: bool,
+    /// Extra delay per datagram, uniform between zero and this, drawn from the runtime's
+    /// seed. UDP only (TCP takes `delay`).
+    pub jitter: Duration,
+    /// Whether jitter may reorder datagrams. Off: a datagram never arrives before one sent
+    /// earlier on the link (the delay variation of one queue); on: each is delayed on its own
+    /// (several paths).
+    pub reorder: bool,
+    /// The link's capacity in bits per second (`None`: unlimited): each datagram takes its
+    /// size at this rate to leave, after those before it. UDP only.
+    pub rate_bps: Option<u64>,
+    /// With a rate: how long a datagram may wait for the link before it is dropped
+    /// ([`Fate::QueueFull`], a drop-tail queue), as time at the link's rate.
+    pub queue: Duration,
 }
 
 impl Default for LinkConfig {
+    /// No delay, no loss, no jitter, no rate limit (a 300 ms queue once a rate is set).
     fn default() -> Self {
         Self {
             delay: Duration::ZERO,
             loss: 0.0,
             blocked: false,
+            jitter: Duration::ZERO,
+            reorder: false,
+            rate_bps: None,
+            queue: Duration::from_millis(300),
         }
     }
 }
@@ -582,6 +615,9 @@ pub enum Fate {
     /// The sending socket's system refused it ([`MockNet::set_send_error`]): the send
     /// returned the error.
     SendError,
+    /// Dropped at the tail of a rate-limited link's full queue ([`LinkConfig::rate_bps`],
+    /// [`LinkConfig::queue`]).
+    QueueFull,
 }
 
 /// One datagram of the [`MockNet::log`].
@@ -682,6 +718,24 @@ impl MockNet {
     pub fn log(&self) -> Vec<DatagramRecord> {
         lock(&self.shared.state).net.log.clone()
     }
+
+    /// The host's interface addresses, as [`Runtime::interfaces`] of the runtime reports them
+    /// (none until set): what a driver's address selection
+    /// ([`crate::sockets::AddressSelection`]) sees. Setting them again mid-run is a host that
+    /// moved to another network: the next gathering (an ICE restart's) selects from the new
+    /// list. Sockets already bound stay bound.
+    pub fn set_interfaces(&self, interfaces: Vec<crate::runtime::LocalInterface>) {
+        lock(&self.shared.state).net.interfaces = interfaces;
+    }
+
+    /// The address [`Runtime::preferred_source`] reports for its family (the default route's
+    /// source address); `None` for neither family before one is set.
+    pub fn set_preferred_source(&self, ip: IpAddr) {
+        let mut state = lock(&self.shared.state);
+        let preferred = &mut state.net.preferred_sources;
+        preferred.retain(|other| other.is_ipv4() != ip.is_ipv4());
+        preferred.push(ip);
+    }
 }
 
 struct Net {
@@ -700,6 +754,12 @@ struct Net {
     hosts: HashMap<String, Vec<IpAddr>>,
     log: Vec<DatagramRecord>,
     rng: u64,
+    interfaces: Vec<crate::runtime::LocalInterface>,
+    preferred_sources: Vec<IpAddr>,
+    /// Per direction: when the link's last datagram arrives (no reordering) and when a
+    /// rate-limited link is free again.
+    last_arrival: HashMap<(IpAddr, IpAddr), Instant>,
+    busy_until: HashMap<(IpAddr, IpAddr), Instant>,
 }
 
 impl Net {
@@ -719,6 +779,10 @@ impl Net {
             log: Vec::new(),
             // xorshift64 needs a state other than 0.
             rng: seed.max(1),
+            interfaces: Vec::new(),
+            preferred_sources: Vec::new(),
+            last_arrival: HashMap::new(),
+            busy_until: HashMap::new(),
         }
     }
 
@@ -727,6 +791,43 @@ impl Net {
             .get(&(from, to))
             .copied()
             .unwrap_or(self.default_link)
+    }
+
+    /// When a datagram of `len` bytes sent at `now` on `link` (from `from` to `to`) arrives:
+    /// after the rate-limited link is free and has carried it, the delay and a draw of the
+    /// jitter, never before the link's previous datagram unless the link reorders. `None`:
+    /// the rate-limited link's queue is full.
+    fn arrival(
+        &mut self,
+        link: &LinkConfig,
+        from: IpAddr,
+        to: IpAddr,
+        now: Instant,
+        len: usize,
+    ) -> Option<Instant> {
+        let key = (from, to);
+        let mut departs = now;
+        if let Some(rate) = link.rate_bps.filter(|r| *r > 0) {
+            let start = self.busy_until.get(&key).copied().unwrap_or(now).max(now);
+            if start.duration_since(now) > link.queue {
+                return None;
+            }
+            let bits = (len as u64).saturating_mul(8);
+            let carry = Duration::from_nanos(bits.saturating_mul(1_000_000_000) / rate);
+            departs = start + carry;
+            self.busy_until.insert(key, departs);
+        }
+        let mut at = departs + link.delay;
+        if !link.jitter.is_zero() {
+            at += link.jitter.mul_f64(self.draw());
+        }
+        if !link.reorder {
+            if let Some(last) = self.last_arrival.get(&key) {
+                at = at.max(*last);
+            }
+            self.last_arrival.insert(key, at);
+        }
+        Some(at)
     }
 
     /// A uniform draw in [0, 1) (xorshift64).
@@ -901,7 +1002,7 @@ impl AsyncUdpSocket for MockUdp {
         };
         let to = transmit.destination;
         let mut deliveries = Vec::new();
-        let delay;
+        let mut arrival = now;
         {
             let mut state = lock(&self.runtime.shared.state);
             let net = &mut state.net;
@@ -917,7 +1018,6 @@ impl AsyncUdpSocket for MockUdp {
                 return Poll::Ready(Err(kind.into()));
             }
             let link = net.link(from.ip(), to.ip());
-            delay = link.delay;
             let receivers = net.receivers(from.ip(), to);
             let fate = if link.blocked {
                 Fate::Blocked
@@ -935,7 +1035,13 @@ impl AsyncUdpSocket for MockUdp {
             } else if receivers.is_empty() {
                 Fate::Unbound
             } else {
-                Fate::Delivered(receivers.len())
+                match net.arrival(&link, from.ip(), to.ip(), now, transmit.contents.len()) {
+                    Some(at) => {
+                        arrival = at;
+                        Fate::Delivered(receivers.len())
+                    }
+                    None => Fate::QueueFull,
+                }
             };
             net.log.push(DatagramRecord {
                 at: now,
@@ -951,11 +1057,11 @@ impl AsyncUdpSocket for MockUdp {
         }
         for receiver in deliveries {
             let data = transmit.contents.to_vec();
-            if delay.is_zero() {
+            if arrival <= now {
                 receiver.deliver(from, to.ip(), data);
             } else {
                 self.runtime.schedule_timer(
-                    now + delay,
+                    arrival,
                     Timer::Datagram {
                         to: receiver,
                         from,
