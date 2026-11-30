@@ -4763,11 +4763,9 @@ impl Association {
         // and checked again for parts; perf-1): it was announced when its data became
         // readable, and its parts are checked again below if the chunk moved the threshold.
         let reached = self.index_key(c.new_cumulative_tsn);
-        let changed: Vec<StreamId> = self
-            .forward_index
-            .range(..=(reached, StreamId::MAX))
-            .map(|&(_, id)| id)
-            .collect();
+        // MUTATION: every stream holding data visited again.
+        let _ = reached;
+        let changed: Vec<StreamId> = self.streams_with_data.iter().copied().collect();
         for id in changed {
             self.forward_visits += 1;
             if let Some(s) = self.streams.get_mut(&id) {
