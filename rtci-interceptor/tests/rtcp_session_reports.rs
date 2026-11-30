@@ -1284,7 +1284,8 @@ fn identifiers(sent: &Sent) -> Vec<(u32, SdesType, String)> {
 /// interval, other items SHOULD only be sent every third reporting interval". Each SSRC's
 /// items go in the first three regular compound packets after they were given, then in every
 /// third (packets 1, 2, 3, 4, 7, 10, ...), with what each SSRC was given; the CNAME goes in
-/// every one. All `None` takes the items back.
+/// every one, and the identifiers take no more than 20 % of the RTCP octets (RFC 3550 section
+/// 6.3.9). All `None` takes the items back.
 #[test]
 fn stream_identifiers_go_in_the_first_three_reports_then_every_third() {
     let mut chain = chain(builder().with_bandwidth(busy_session()));
@@ -1328,6 +1329,24 @@ fn stream_identifiers_go_in_the_first_three_reports_then_every_third() {
             );
         }
     }
+    // RFC 3550 section 6.3.9: "it is RECOMMENDED that the fraction of RTCP bandwidth used
+    // for non-CNAME SDES items be no more than 20%"; the identifiers' share of the octets sent.
+    let octets = |sent: &&Sent| -> (usize, usize) {
+        let total: usize = sent.packets.iter().map(|p| p.marshal_size()).sum();
+        let items: usize = identifiers(sent)
+            .iter()
+            .map(|(_, _, text)| 2 + text.len())
+            .sum();
+        (items, total)
+    };
+    let (items, total) = compound
+        .iter()
+        .map(octets)
+        .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+    assert!(
+        items * 5 <= total,
+        "the identifiers take {items} of {total} RTCP octets, over 20 %"
+    );
 
     let later = base + secs(60.0);
     for ssrc in [100, 101] {

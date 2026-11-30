@@ -2000,3 +2000,35 @@ fn grouped_flows_cease_together() {
         harness.handle.ceased()
     );
 }
+/// RFC 8083 section 8: "RTP media streams with different DSCP values SHOULD NOT be considered
+/// as a group when evaluating the RTP circuit breaker conditions." Grouped, with the peer
+/// connection's codepoints (`FlowCodepoints`) marking video AF41 (34) and audio EF (46), the
+/// video's media timeout ceases the video only; with one codepoint for both, both cease.
+#[test]
+fn grouped_flows_of_different_codepoints_cease_apart() {
+    for (audio_dscp, both) in [(46u8, false), (34, true)] {
+        let mut harness = Harness::new(CircuitBreakerBuilder::new().with_grouped_flows(true));
+        let codepoints =
+            rtci_interceptor::FlowCodepoints::new(vec![(VIDEO, 34), (AUDIO, audio_dscp)])
+                .into_packet(harness.epoch);
+        harness.chain.handle_write(codepoints).expect("write");
+        harness.drain();
+        for second in 0..8u64 {
+            harness.send_for(ms(second * 1000), ms(second * 1000 + 1000), VIDEO, 10);
+            harness.send_for(ms(second * 1000), ms(second * 1000 + 1000), AUDIO, 10);
+            harness.report(ms(second * 1000 + 998), VIDEO, 0, 10);
+            harness.report(ms(second * 1000 + 999), AUDIO, 0, (second as u32 + 1) * 10);
+        }
+        let ceased: Vec<u32> = harness
+            .handle
+            .ceased()
+            .iter()
+            .map(|(ssrc, _)| *ssrc)
+            .collect();
+        if both {
+            assert_eq!(ceased, vec![VIDEO, AUDIO], "one codepoint: one group");
+        } else {
+            assert_eq!(ceased, vec![VIDEO], "different codepoints: not a group");
+        }
+    }
+}
