@@ -120,3 +120,6 @@ RFC8108-5.4.2-3	B	S	rtcp (truth-5)	A test with several remote SSRCs of one CNAME
 RFC8285-7-13	B	S	sdp (truth-5)	A test that every id names one configuration across a BUNDLE group, checked by mutation
 RFC5104-4.2.1.2-8	C	S	cc (truth-5)	One bounding set per local media sender, with a test and mutation
 RFC5104-4.2.2.2-3	C	S	cc (truth-5)	As 4.2.1.2-8: the TMMBN of each media sender carries its own set
+# truth-5 (2026-11-30): n/a rows of the W3C group whose reason was stale
+WEBRTC-5.2-6	C	S	sender (truth-5)	No audio sent for an ended, disabled or muted track, with a test and mutation
+WEBRTC-5.2-35	B	S	sender (truth-5)	A test that replace_track after close is an InvalidStateError and keeps the track, checked by mutation
