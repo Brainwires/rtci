@@ -244,14 +244,20 @@ impl PayloadQueue {
     /// `MAX_RECEIVE_TSN_WINDOW` above the cumulative TSN, so each offset fits its 16 bits and
     /// two runs are never adjacent in them: the blocks are those a walk of every TSN held made.
     pub(crate) fn get_gap_ack_blocks(&self, cumulative_tsn: u32, max: usize) -> Vec<GapAckBlock> {
-        self.tsns
-            .runs()
-            .take(max)
-            .map(|(first, last)| GapAckBlock {
-                start: first.wrapping_sub(cumulative_tsn) as u16,
-                end: last.wrapping_sub(cumulative_tsn) as u16,
-            })
-            .collect()
+        // MUTATION: every TSN held walked per SACK again.
+        let mut blocks: Vec<GapAckBlock> = vec![];
+        for tsn in self.tsns.iter() {
+            let diff = tsn.wrapping_sub(cumulative_tsn) as u16;
+            match blocks.last_mut() {
+                Some(b) if b.end.checked_add(1) == Some(diff) => b.end += 1,
+                _ => blocks.push(GapAckBlock {
+                    start: diff,
+                    end: diff,
+                }),
+            }
+        }
+        blocks.truncate(max);
+        blocks
     }
 
     /// Whether any TSN is held, so that a SACK would carry a Gap Ack Block.
