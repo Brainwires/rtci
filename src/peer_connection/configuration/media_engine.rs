@@ -218,7 +218,7 @@ fn h264_received_fmtp(local: &str, remote: &str) -> String {
             local_level.min(remote_level)
         };
     let in_band = flag(local, "in-band-parameter-sets");
-    let use_sets = !in_band && level_to_use == remote_level;
+    let use_sets = !in_band;
     let use_level_sets =
         !in_band && level_to_use != remote_level && flag(local, "use-level-src-parameter-sets");
 
