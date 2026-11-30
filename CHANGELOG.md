@@ -528,6 +528,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An offer with `voice_activity_detection: true` has comfort noise at each codec's clock
+  rate** (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section 5.2.3.2 asks CN "for each offered audio
+  codec, as specified in [RFC3389], Section 5.1"; only the registered CN formats (CN/8000 by
+  default) were offered, so a 16 kHz codec had none. Default codecs are unchanged (all their
+  rates already have CN or have their own DTX). Row RFC9429-5.2.3.2-1.
+
 - **`a=ptime:0` is no longer written** (`conf/truth-3-rtp-sdp-jsep`). RFC 3264 section 5.1: a
   ptime "MUST be greater than zero"; `MediaEngine::set_audio_packet_time` with 0 wrote one. A
   packet time of zero now states nothing, for `a=ptime` and `a=maxptime`. Row RFC3264-5.1-13.
