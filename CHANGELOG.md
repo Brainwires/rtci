@@ -646,6 +646,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Audit (truth-3, RTP / RTCP / SDP / JSEP / mDNS / W3C rows): the rows `handoff/na-rows-check.md`
+  found marked `n/a` for reasons no longer true, or `tested` on a test narrower than the clause, are
+  re-marked to what the code does today. The engine writes `a=rtcp`, `a=ptime`, `b=`, bundle-only
+  sections, MID/RID SDES items and audio RED itself, works out the send resolution from imageattr,
+  drops frames over `max-fs` / `max-fr`, allocates bitrate across encodings, and gathers server
+  candidates itself, so those rows bind it. Defects found this way are `violated` or `partial` until
+  fixed (RFC9429-5.3.1-9, RFC9429-3.5.3-2, RFC8838-13-6/-8/-10, RFC3551-2-7 among them). Rows whose
+  behaviour lives only in `rtci-video` (encoders, decoders, scaler, playout timing) are `n/a`:
+  `rtci-video` is not part of the published engine; the six rows that were `tested` on its tests
+  alone (RFC7742-6-2, RFC3550-5.1-13, RFC4585-6.3.1.1-2, RFC5104-4.3.1.2-4, RFC8834-5.1.4-1, and
+  RFC4588-6.3-2, now judged on the published NACK generator) are re-judged on the published crates.
+
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
   `iceCandidatePoolSize`) said "application gathers; no pool"; the engine gathers server-reflexive and

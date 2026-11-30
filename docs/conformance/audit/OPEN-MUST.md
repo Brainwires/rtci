@@ -6,25 +6,25 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 647; rows that
-  apply: 5113.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5113 (100.0 %).
-- Tested as the default (`tested`): 5073 of 5113 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 629; rows that
+  apply: 5131.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5089 of 5131 (99.2 %).
+- Tested as the default (`tested`): 5049 of 5131 (98.4 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 42: 21 untested, 15 partial, 1 missing, 5 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 0 | 0 |
-| C | partly implemented | 0 | 0 |
-| D | not implemented | 0 | 0 |
+| B | implemented, lacking a test that fails without it | 21 | 0 |
+| C | partly implemented | 20 | 0 |
+| D | not implemented | 1 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 40 | 26 |
+| all | | 82 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 42 rows, 36 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,6 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
+| truth-3 | 21 | 20 | 1 | 0 | 0 | 42 | 36 | 6 | 0 |
 
 ## Rows
 
@@ -71,6 +72,48 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
+| RFC2198-3-9 | `rfc2198.md` | Redundant encoding MUST NOT use more bandwidth than the primary | untested | B | Implemented (audio RED replaces a copy larger than the primary); mutation of the cited test to record (truth-3 re-mark, 2026-11-30) | S | truth-3 |
+| RFC3551-4.1-1 | `rfc3551.md` | Receivers assume senders may suppress silence (gaps in timestamps ... | untested | B | Jitter-buffer interceptors order by sequence number; a test with a silence gap (timestamp jump, consecutive sequence numbers) that is not loss (truth-3) | S | truth-3 |
+| RFC6464-3-4 | `rfc6464.md` | Digital silence (a muted source) is sent as 127 | untested | B | Level 0 / NaN maps to 127; a test that writes level 0 and reads 127 on the wire (truth-3) | S | truth-3 |
+| RFC6464-3-7 | `rfc6464.md` | With RFC 2198 redundancy the level describes the primary encoding | untested | B | Implemented (RED carries the primary's extensions); mutation of the cited test to record (truth-3) | S | truth-3 |
+| RFC7742-6.1-2 | `rfc7742.md` | VP8 encoders respect the receiver's max-fr and max-fs | untested | B | max-fs / max-fr drops implemented and tested; mutation to record (truth-3) | S | truth-3 |
+| RFC8083-5-4 | `rfc8083.md` | ECN-CE counts from reduced-size ECN feedback without SR/RR are ignored | untested | B | Circuit breaker reads only SR/RR; a test that reduced-size ECN feedback with CE counts does not trip it (truth-3) | S | truth-3 |
+| RFC8858-4.2-3 | `rfc8858.md` | With rtcp-mux-only, an a=rtcp attribute carries the RTP port's ... | untested | B | a=rtcp carries the m= port and address; mutation to record (truth-3) | S | truth-3 |
+| RFC8859-A-12 | `rfc8859.md` | rtcp (port attribute): TRANSPORT | untested | B | a=rtcp is a TRANSPORT attribute; test and mutation (truth-3) | S | truth-3 |
+| RFC9143-7.1.2-1 | `rfc9143.md` | b= lines in bundled sections follow RFC 8859 | untested | B | b= written and read; a bundled-section test per RFC 8859 and its mutation (truth-3) | S | truth-3 |
+| RFC9143-7.2.1-1 | `rfc9143.md` | A bundle-only section is not suggested as the offerer-tagged one | untested | B | Bundle-only sections exist; the tagged section is never one; mutation to record (truth-3) | S | truth-3 |
+| RFC9143-9.3.1.1-3 | `rfc9143.md` | Initial offer: the RTCP address:port is unique per bundled RTP section | untested | B | a=rtcp written per section; uniqueness test and mutation (truth-3) | S | truth-3 |
+| RFC9429-3.6.2-3 | `rfc9429.md` | Values other than the x / y limits (e.g. par) are ignored; unrotated ... | untested | B | imageattr reads x, y, q, sar only; a test with par / other values and a rotated case (truth-3) | S | truth-3 |
+| RFC9429-3.6.2-4 | `rfc9429.md` | An attribute with sar other than 1.0 is not used | untested | B | `square_pixels` tested; mutation to record (truth-3) | S | truth-3 |
+| RFC9429-3.6.2-6 | `rfc9429.md` | No upscaling to satisfy a minimum; such an attribute is not used | untested | B | No upscaling; mutation to record (truth-3) | S | truth-3 |
+| RFC9429-5.2.2-13 | `rfc9429.md` | a=end-of-candidates once gathering for the section is complete | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
+| RFC9429-5.9-3 | `rfc9429.md` | New local ICE credentials start gathering (or an ICE restart) | untested | B | Re-cite the engine's gathering on new credentials with a mutation (truth-3) | S | truth-3 |
+| WEBRTC-4.4.1.5-12 | `w3c-webrtc-pc.md` | The ICE agent's server list becomes iceServers | untested | B | Re-cite a test of the engine's gatherers with a mutation (truth-3) | S | truth-3 |
+| WEBRTC-5.6-4 | `w3c-webrtc-pc.md` | Gathering finished: add a=end-of-candidates to the pending and ... | untested | B | Re-cite a test with STUN/TURN servers with a mutation (truth-3) | S | truth-3 |
+| WEBRTC-5.6-5 | `w3c-webrtc-pc.md` | Gathering finished: an icecandidate event with an empty candidate ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
+| WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
+| WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | untested | B | As WEBRTC-5.6-4 (truth-3) | S | truth-3 |
+| RFC3264-5.1-13 | `rfc3264.md` | A ptime attribute is greater than zero | partial | C | `set_audio_packet_time` accepts 0 and writes ptime:0; refuse 0 (truth-3) | S | truth-3 |
+| RFC7798-7.2.2-18 | `rfc7798.md` | Table 1: parameters not usable for a direction are ignored; those ... | partial | C | Write side keeps only what a direction uses (tested); receive side to check (truth-3) | S | truth-3 |
+| RFC8838-13-10 | `rfc8838.md` | Trickle new candidates after a pair has been nominated | violated | C | As RFC8838-13-6, after nomination (truth-3) | S | truth-3 |
+| RFC8838-13-6 | `rfc8838.md` | Convey more candidates after end-of-candidates | violated | C | mDNS rename re-announces candidates after end-of-candidates (truth-3) | S | truth-3 |
+| RFC8838-13-8 | `rfc8838.md` | Trickle new candidates in this session once end-of-candidates was ... | violated | C | As RFC8838-13-6 (truth-3) | S | truth-3 |
+| RFC9429-3.5.3-1 | `rfc9429.md` | The ICE candidate policy can be changed mid-session | partial | C | As RFC9429-3.5.3-2 (truth-3) | S | truth-3 |
+| RFC9429-3.5.3-2 | `rfc9429.md` | Candidates the policy disallows are not exposed, used for checks, or ... | violated | C | set_configuration gives the policy to the first transport only (truth-3) | S | truth-3 |
+| RFC9429-4.1.18-3 | `rfc9429.md` | New STUN/TURN servers or a new ICE candidate policy once a gathering ... | partial | C | needs-ice-restart requires a local description although gathering can run before one (truth-3) | S | truth-3 |
+| RFC9429-5.2.3.2-1 | `rfc9429.md` | VoiceActivityDetection true: CN codecs offered for each audio codec ... | partial | C | No CN added at other non-DTX codecs' clock rates (truth-3) | S | truth-3 |
+| RFC9429-5.3.1-9 | `rfc9429.md` | Reject under balanced when not the first of its media type and not ... | violated | C | Under balanced an answer gave a section outside the first of its type's group a transport (truth-3) | S | truth-3 |
+| RFC9429-8-2 | `rfc9429.md` | Hiding the public IP address is done by configuring relay-only ... | partial | C | As RFC9429-3.5.3-2 (truth-3) | S | truth-3 |
+| WEBRTC-4.4.1.4-3 | `w3c-webrtc-pc.md` | Local description: never gather from administratively prohibited ... | partial | C | Fetch bad ports not applied to STUN/TURN server addresses (truth-3) | S | truth-3 |
+| WEBRTC-4.4.1.5-10 | `w3c-webrtc-pc.md` | The ICE agent's transports setting follows iceTransportPolicy, from ... | partial | C | As RFC9429-3.5.3-2 (truth-3) | S | truth-3 |
+| WEBRTC-4.4.2-64 | `w3c-webrtc-pc.md` | Connections to ports on the Fetch bad-port list are prohibited | partial | C | Lite-agent remote update skips the bad-port check (truth-3) | S | truth-3 |
+| WEBRTC-4.9-16 | `w3c-webrtc-pc.md` | [[Origin]] is recorded and the certificate is unusable from another ... | partial | C | Origin recorded by serialize, never checked by deserialize (truth-3) | S | truth-3 |
+| RFC6184-8.2.2-11 | `rfc6184.md` | Out-of-band parameter sets (sprop-*) are used or ignored per the ... | partial | C | Peer's sprop sets decoded for the application, never written; level rules for using or ignoring them not applied (truth-3) | M | truth-3 |
+| RFC6762-10.2-1 | `rfc6762.md` | Announcements after (re)connection, with the cache-flush bit on ... | partial | C | As RFC6762-8-1 (truth-3) | M | truth-3 |
+| RFC6762-10.3 | `rfc6762.md` | Cache flush on topology change, reconfirmation queries, passive ... | partial | C | As RFC6762-8-1 (truth-3) | M | truth-3 |
+| RFC6762-8-1 | `rfc6762.md` | Probe and announce at start-up, wake and link change | partial | C | Mdns::network_changed unreachable through the engine (truth-3) | M | truth-3 |
+| WEBRTC-4.4.2-67 | `w3c-webrtc-pc.md` | With every candidate prohibited, connect to none and gather from no ... | partial | C | A refuse-all policy leaves ICE-TCP listeners and TCP host candidates (inferred; truth-3) | M | truth-3 |
+| WEBRTC-EXT-7-5 | `w3c-webrtc-extensions.md` | A cancelled removal keeps the pair and its connectivity checks | missing | D | The engine withdraws candidates and closes TURN links with no cancelable removal event (truth-3) | M | truth-3 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
