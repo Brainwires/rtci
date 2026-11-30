@@ -814,7 +814,7 @@ impl crate::peer_connection::RTCPeerConnection {
     ) {
         let dscp = self.data_dscp();
         let previous = std::mem::replace(&mut self.last_data_dscp, dscp);
-        if previous.is_none() || previous == dscp {
+        if previous.is_none() || previous == dscp || dscp.is_some() {
             return;
         }
         for association in self.sctp_transport_mut().sctp_associations.values_mut() {
