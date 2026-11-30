@@ -409,6 +409,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`SettingEngineBuilder::with_document_origin` and `RTCCertificate::origin`**
+  (`conf/truth-3-rtp-sdp-jsep`). W3C webrtc-pc 4.9 / 4.4.1.1: a certificate keeps the
+  `[[Origin]]` it was serialized for (`deserialize` used to drop it), and a connection given its
+  document's origin refuses a certificate of another origin with `InvalidAccessError`. For
+  embedders with origins (script runtimes); without one, any certificate is taken as before.
+  `RTCCertificate` gains a public field, so a struct literal of it needs `origin: None`. Rows
+  WEBRTC-4.9-16, WEBRTC-4.4.1.1-2, -4.4.1.1-4.
+
 - `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
   `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
   `UlpfecSendBuilder` (`rtci-interceptor`). Additive
