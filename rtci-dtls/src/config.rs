@@ -962,7 +962,7 @@ impl ConfigBuilder {
             return Err(Error::ErrNoAvailableSignatureSchemes);
         }
 
-        let local_named_curves: Vec<_> = [NamedCurve::P256, NamedCurve::X25519, NamedCurve::P384]
+        let local_named_curves: Vec<_> = [NamedCurve::P256, NamedCurve::X25519, NamedCurve::P384, NamedCurve::P256]
             .into_iter()
             .filter(|curve| {
                 curve.crypto_algorithm().is_ok_and(|algorithm| {
