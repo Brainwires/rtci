@@ -1055,9 +1055,17 @@ impl RTCPeerConnection {
         let remote = msg.transport.peer_addr;
         let named_only = msg.message.first().is_none_or(|first| *first > 3)
             && self.pipeline_context.transports.ids().len() > 1;
+        // MUTATION (truth-1): an S-O check never takes an open connection.
+        let so_local = self
+            .streams
+            .gathers
+            .iter()
+            .flat_map(|g| g.listeners.iter())
+            .any(|l| l.tcp_type == TcpType::SimultaneousOpen && l.bound == Some(local));
         let id = match self
             .streams
             .connection_for(local, remote, on, named_only)
+            .filter(|_| !so_local)
             .or_else(|| self.lite_pair_connection(on, local, remote))
         {
             Some(id) => Some(id),
