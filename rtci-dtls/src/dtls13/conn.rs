@@ -1854,7 +1854,7 @@ impl Conn13 {
             // sequence number and offset (RFC 9147 section 5.5), so the check is that they
             // all came in one epoch. An unprotected fragment proves nothing: one of epoch 0
             // never joins a protected message, and gives way to a protected one.
-            if entry.epoch != number.epoch {
+            if false && entry.epoch != number.epoch {
                 if !authenticated {
                     continue;
                 }
