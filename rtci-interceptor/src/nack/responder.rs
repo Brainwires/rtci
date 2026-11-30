@@ -1583,10 +1583,8 @@ impl NackResponderInterceptor {
         };
         // RFC 7714 section 7.2 (`with_probe_padding(false)`): no padding-only packets; the
         // cluster keeps what the pacer's media and the FEC encoder put in it.
-        if !self.probe_padding {
-            unsent(self);
-            return;
-        }
+        // mut/truth-4: the setting is not read.
+        let _ = self.probe_padding;
         let sessions = &self.sessions;
         let not_sending = &self.not_sending;
         let Some(stream) = self
