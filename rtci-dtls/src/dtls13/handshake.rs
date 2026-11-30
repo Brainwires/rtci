@@ -1155,6 +1155,7 @@ impl Conn13 {
                 put_extension(extensions, EXT_USE_SRTP, |data| {
                     put_vec16(data, |out| put_u16(out, self.srtp_profile as u16));
                     data.push(0);
+                    data.push(0);
                 });
             }
             if !negotiated.server_name.is_empty() {
