@@ -1464,13 +1464,11 @@ impl Association {
             }
         }
 
-        if wanted.is_empty() {
-            self.handle_incoming_reset_of_every_stream(rsn, answer);
-            return;
-        }
-
-        // The streams of the request this side holds and sends on.
-        let mut held: Vec<u16> = {
+        // MUTATION: a request for every stream lists, checks, flags and queues a marker on
+        // each stream.
+        let mut held: Vec<u16> = if wanted.is_empty() {
+            self.streams.keys().copied().inspect(|_| work(1)).collect()
+        } else {
             let mut seen = FxHashSet::default();
             wanted
                 .iter()
