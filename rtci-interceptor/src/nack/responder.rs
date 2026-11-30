@@ -715,6 +715,8 @@ impl Repairs {
     /// the report wait `wait`), and turns the waits for a report that ran out into
     /// [`RepairState::Overdue`]: what a pass over every entry did, visiting only these.
     fn expire(&mut self, sent_at: &[Option<(u16, Instant, u64)>], now: Instant, wait: Duration) {
+        // Mutation: a pass over every entry, as before.
+        self.expiry_visits += self.entries.len() as u64;
         // Outside the pacer an entry ends with its packet.
         for seq in std::mem::take(&mut self.written_over) {
             self.expiry_visits += 1;
