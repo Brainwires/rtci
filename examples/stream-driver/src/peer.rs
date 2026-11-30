@@ -914,6 +914,14 @@ impl PeerDriver {
             *self.sent_by_traffic_class.entry(applied).or_default() += 1;
         } else {
             self.unsent += 1;
+            // W3C webrtc-stats 8.20: `packetsDiscardedOnSend` / `bytesDiscardedOnSend` count
+            // the pair's packets "discarded due to socket errors". What the engine sends on
+            // other candidate pairs is STUN only (connectivity checks; RFC 7983 first byte 0
+            // to 3); everything else (DTLS, SRTP / SRTCP, SCTP) is on the selected pair, which
+            // `on_send_discarded` charges. A discard before a pair is selected counts nowhere.
+            if !is_stun(&datagram.message) {
+                self.pc.on_send_discarded(datagram.message.len());
+            }
         }
         if too_big {
             let now = self.runtime.now();
@@ -1586,6 +1594,11 @@ enum Woke {
     Mdns(Received),
     Stream(DriverInput),
     Timer,
+}
+
+/// Whether a datagram is a STUN message by its first byte (RFC 7983 section 7: 0 to 3).
+fn is_stun(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|b| *b <= 3)
 }
 
 /// Whether a send was refused because the datagram is larger than the system sends

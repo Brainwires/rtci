@@ -8,6 +8,7 @@ use common::{Peer, Result, connect_and_exchange, run_until};
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::state::{RTCIceConnectionState, RTCPeerConnectionState};
 use rtci::peer_connection::transport::RTCIceCandidateType;
+use rtci::statistics::StatsSelector;
 use rtci_stream_driver::peer::PeerDriverConfig;
 use rtci_stream_driver::runtime::mock::{Fate, LinkConfig, MockDatagram};
 use rtci_stream_driver::runtime::{MockRuntime, Runtime};
@@ -231,5 +232,45 @@ fn the_driver_gathers_only_on_the_addresses_it_is_given() -> Result<()> {
             "a sent only from {addresses:?}: {log:?}"
         );
     }
+    Ok(())
+}
+
+/// W3C webrtc-stats 8.20: `packetsDiscardedOnSend` / `bytesDiscardedOnSend`, the candidate
+/// pair's packets "discarded due to socket errors". Once connected, a's socket refuses every
+/// send to b; the data channel message (SCTP over DTLS, on the selected pair) it then writes is
+/// counted on the selected pair, packets and bytes. Before that the members are absent.
+#[test]
+fn sends_the_socket_refuses_are_counted_as_discarded_on_the_selected_pair() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let (mut a, mut b) = peers(&runtime)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    let discarded = |a: &mut Peer| {
+        let now = a.now();
+        let report = a.driver.pc_mut().get_stats(now, StatsSelector::None);
+        report
+            .candidate_pairs()
+            .filter_map(|p| Some((p.packets_discarded_on_send?, p.bytes_discarded_on_send?)))
+            .fold((0u32, 0u64), |(n, b), (pn, pb)| (n + pn, b + pb))
+    };
+    assert_eq!(
+        discarded(&mut a),
+        (0, 0),
+        "nothing discarded while sends go through"
+    );
+    runtime
+        .net()
+        .set_send_error(B, Some(std::io::ErrorKind::ConnectionRefused));
+    let before = a.driver.unsent_datagrams();
+    a.send(b"refused by the socket")?;
+    assert!(
+        a.driver.unsent_datagrams() > before,
+        "the socket refused the send"
+    );
+    let (packets, bytes) = discarded(&mut a);
+    assert!(packets >= 1, "counted on the pair: {packets} packets");
+    assert!(
+        bytes > b"refused by the socket".len() as u64,
+        "{bytes} bytes"
+    );
     Ok(())
 }
