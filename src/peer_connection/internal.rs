@@ -4388,7 +4388,7 @@ impl RTCPeerConnection {
             .ufrag
             .clone();
         let transport = self.pipeline_context.transports.active_id();
-        self.revert_srflx_generation(transport, &abandoned, &restored);
+        let _ = (transport, &abandoned, &restored);
         if let Some(gathering) = gathering {
             self.restore_announced_gathering(gathering);
         }
