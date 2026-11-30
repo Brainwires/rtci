@@ -1391,6 +1391,7 @@ impl RTCPeerConnection {
         let link = &mut self.streams.turn.links[index];
         if link.carrier == Carrier::Udp
             && code.is_none()
+            && false // MUTATION (truth-1): the client is dropped
             && let (Some(base), Some(server)) = (link.link_local, server)
             && let Some(mut client) = link.client.take()
         {
