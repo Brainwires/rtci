@@ -214,7 +214,7 @@ pub fn select_addresses(
         }
         match i.ip {
             IpAddr::V4(v4) => !is_v4_link_local(v4) || filter.include_link_local,
-            IpAddr::V6(v6) => !is_v4_compatible(v6) && !is_site_local(v6),
+            IpAddr::V6(_) => true,
         }
     };
     let mut usable: Vec<&LocalInterface> = interfaces.iter().filter(|i| passes(i)).collect();
