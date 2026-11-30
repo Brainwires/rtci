@@ -1693,7 +1693,7 @@ impl RTCPeerConnection {
             }
             // The first local offer: no exchange completed, so everything the transports
             // gathered was for it (RFC 9429 section 5.7).
-            if self.current_local_description.is_none() {
+            if false && self.current_local_description.is_none() {
                 for id in self.pipeline_context.transports.ids() {
                     self.with_transport(id, |pc| pc.discard_rolled_back_first_gathering());
                 }
