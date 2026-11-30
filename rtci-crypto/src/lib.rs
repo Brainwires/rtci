@@ -7,7 +7,7 @@
 //! `ZeroizeOnDrop`, or holds each secret in [`SecretVec`]; secret keys are drawn with
 //! [`RTCRandom::fill_secret`]; [`on_erased_stack`] runs key set-up and overwrites the stack it
 //! ran on, and [`scrub_stack`] is the overwrite by itself. The RustCrypto primitives the
-//! built-in providers use (`aes`, `ctr`, and the `hmac` / `sha1` of their HMAC-SHA1: the ring
+//! built-in providers use (`aes`, `ctr`, and the `sha1` of their HMAC-SHA1: the ring
 //! provider's, and the AWS-LC provider's on SHA hardware outside FIPS mode) erase their key
 //! schedules and hash states when dropped, and their keyed objects
 //! are used in place: an AES-CTR keystream runs over a reference to the boxed schedule, an

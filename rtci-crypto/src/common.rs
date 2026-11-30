@@ -2,7 +2,6 @@ use crate::{
     AeadAlgorithm, AeadCipher, BlockCipherAlgorithm, CbcAlgorithm, CbcCipher, CryptoError,
     StreamCipher, StreamCipherAlgorithm,
 };
-use ::hmac::Mac as RustCryptoMac;
 use aes::{Aes128, Aes192, Aes256};
 use ccm::Ccm;
 use ccm::consts::{U8, U12, U16};
@@ -529,11 +528,9 @@ impl AeadCipher for CommonCcm {
     }
 }
 
-type HmacSha1 = ::hmac::HmacReset<Sha1>;
-
-/// HMAC-SHA1 backed by RustCrypto (`hmac`, `sha1`), keyed once and computed in place: the ring
-/// provider's HMAC-SHA1 always, the AWS-LC provider's where `sha1` uses SHA instructions and
-/// AWS-LC is not in FIPS mode (`providers::aws_lc_rs`, `new_hmac`).
+/// HMAC-SHA1 (RFC 2104) over RustCrypto's SHA-1 compression function (`sha1::block_api::compress`),
+/// keyed once: the ring provider's HMAC-SHA1 always, the AWS-LC provider's where `sha1` uses SHA
+/// instructions and AWS-LC is not in FIPS mode (`providers::aws_lc_rs`, `new_hmac`).
 ///
 /// `ring` exposes SHA-1 only as `HMAC_SHA1_FOR_LEGACY_USE_ONLY` and does not use the SHA
 /// instructions for it, measuring 4469 ns against RustCrypto's 1373 ns over a 1212-byte SRTP
@@ -547,30 +544,138 @@ type HmacSha1 = ::hmac::HmacReset<Sha1>;
 ///
 /// The keyed state is the key in another form: the SHA-1 states after `key XOR ipad` and
 /// `key XOR opad` compute any MAC under it (RFC 7714 section 13.1 for SRTP; the record MAC keys
-/// of the DTLS CBC suite). Where it lives:
+/// of the DTLS CBC suite). Where it lives, and why the composition is this crate's:
 ///
-/// * This object is boxed by `new_hmac`, and a MAC is computed in it, in place
-///   (`HmacReset`: `update`, then `finalize_reset`, which puts the inner state back from the
-///   copy the object keeps). No copy of the object is made per MAC. Until 0.2 each MAC was
-///   computed on a clone of the keyed object in a stack frame, which left both states in a
-///   dead frame for every packet (found by `rtci-srtp/tests/key_residue.rs`).
-/// * `finalize_reset` works on one copy of the outer state, in its own frame; with the
-///   `zeroize` features of `hmac` and `sha1` that copy, like every hash state of the object,
-///   is overwritten when it is dropped. That is the crates' doing, not this one's.
-/// * Without SHA instructions `sha1` runs its portable code, which leaves copies of the states
-///   in its stack frames: each MAC then runs under the record overwrite of its measured depth
-///   (`record_depth::RUSTCRYPTO_SHA1_PORTABLE`), whichever provider made the object.
+/// * The two states live in this object, which `new_hmac` boxes, and are erased when it is
+///   dropped (`Zeroize`, `ZeroizeOnDrop`).
+/// * A MAC copies the inner state into a local, runs the compression function over it and the
+///   message, then over a copy of the outer state; every local that held a state, a padded key
+///   or a block is overwritten before `sign` returns (volatile writes, compiler fence). No
+///   other copy is made. `hmac` 0.13's `HmacReset` (used until erase-2) made one more: its
+///   `reset` builds the inner state in a stack temporary (`self.digest =
+///   self.ipad_digest.clone()`) and moves it into the object, leaving the temporary unerased;
+///   whether a later call happened to overwrite it depended on the layout, and with `aes` 0.9 on
+///   AArch64 nothing did (the NULL profiles' SRTP / SRTCP and the DTLS CBC suite's HMAC inner
+///   states, optimised builds, macOS arm64, run 46375229220).
+/// * The compression function's own temporaries: on SHA hardware (SHA-NI, the AArch64 SHA
+///   extension) an optimised build keeps the state in vector registers; without SHA
+///   instructions `sha1` runs its portable code, which leaves the message schedule and state
+///   copies in its frames, and in an unoptimised build every temporary has a stack slot: both
+///   run each MAC under the record overwrite (`record_depth::RUSTCRYPTO_SHA1_PORTABLE`, 128 KiB
+///   unoptimised), whichever provider made the object.
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub(crate) struct RustCryptoHmacSha1 {
-    keyed: HmacSha1,
+    inner: [u32; 5],
+    outer: [u32; 5],
+}
+
+const SHA1_BLOCK: usize = 64;
+const SHA1_INIT: [u32; 5] = [
+    0x6745_2301,
+    0xefcd_ab89,
+    0x98ba_dcfe,
+    0x1032_5476,
+    0xc3d2_e1f0,
+];
+
+/// Overwrites `bytes` with zeros, with volatile writes and a compiler fence, so that the
+/// optimiser cannot remove the writes as stores to a local about to die.
+fn erase_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn erase_words(words: &mut [u32; 5]) {
+    for word in words.iter_mut() {
+        // SAFETY: `word` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(word, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 impl RustCryptoHmacSha1 {
     pub(crate) fn new(key: &[u8]) -> Self {
-        Self {
-            // HMAC accepts any key length: it hashes longer keys and zero-pads shorter ones.
-            keyed: <HmacSha1 as ::hmac::KeyInit>::new_from_slice(key)
-                .expect("HMAC accepts keys of any length"),
+        // K0 (RFC 2104 section 2): the key, hashed first when longer than a block, zero-padded.
+        let mut k0 = [0u8; SHA1_BLOCK];
+        if key.len() > SHA1_BLOCK {
+            let mut digest = <Sha1 as sha1::Digest>::digest(key);
+            k0[..digest.len()].copy_from_slice(&digest);
+            erase_bytes(&mut digest);
+        } else {
+            k0[..key.len()].copy_from_slice(key);
         }
+        let mut pad = [0u8; SHA1_BLOCK];
+        let mut keyed = Self {
+            inner: SHA1_INIT,
+            outer: SHA1_INIT,
+        };
+        for (p, k) in pad.iter_mut().zip(k0) {
+            *p = k ^ 0x36;
+        }
+        sha1::block_api::compress(&mut keyed.inner, std::slice::from_ref(&pad));
+        for (p, k) in pad.iter_mut().zip(k0) {
+            *p = k ^ 0x5c;
+        }
+        sha1::block_api::compress(&mut keyed.outer, std::slice::from_ref(&pad));
+        erase_bytes(&mut pad);
+        erase_bytes(&mut k0);
+        keyed
+    }
+
+    /// The MAC of the concatenation of `input` into `output` (20 bytes).
+    fn mac(&self, input: &[&[u8]], output: &mut [u8]) {
+        let mut state = self.inner;
+        let mut block = [0u8; SHA1_BLOCK];
+        let mut filled = 0usize;
+        // The key block is already in `inner`.
+        let mut total = SHA1_BLOCK as u64;
+        for part in input {
+            total += part.len() as u64;
+            let mut rest: &[u8] = part;
+            if filled > 0 {
+                let take = rest.len().min(SHA1_BLOCK - filled);
+                block[filled..filled + take].copy_from_slice(&rest[..take]);
+                filled += take;
+                rest = &rest[take..];
+                if filled == SHA1_BLOCK {
+                    sha1::block_api::compress(&mut state, std::slice::from_ref(&block));
+                    filled = 0;
+                }
+            }
+            let (whole, tail) = rest.as_chunks::<SHA1_BLOCK>();
+            if !whole.is_empty() {
+                sha1::block_api::compress(&mut state, whole);
+            }
+            block[..tail.len()].copy_from_slice(tail);
+            filled += tail.len();
+        }
+        // SHA-1 padding (FIPS 180-4 section 5.1.1): 0x80, zeros, the length in bits.
+        block[filled] = 0x80;
+        block[filled + 1..].fill(0);
+        if filled + 1 > SHA1_BLOCK - 8 {
+            sha1::block_api::compress(&mut state, std::slice::from_ref(&block));
+            block.fill(0);
+        }
+        block[SHA1_BLOCK - 8..].copy_from_slice(&(total * 8).to_be_bytes());
+        sha1::block_api::compress(&mut state, std::slice::from_ref(&block));
+        // The outer hash: the outer key block (in `outer`) and the 20-byte inner hash.
+        let mut outer = self.outer;
+        block.fill(0);
+        for (chunk, word) in block[..20].as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        block[20] = 0x80;
+        block[SHA1_BLOCK - 8..].copy_from_slice(&(((SHA1_BLOCK + 20) as u64) * 8).to_be_bytes());
+        sha1::block_api::compress(&mut outer, std::slice::from_ref(&block));
+        for (chunk, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(outer) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        erase_words(&mut state);
+        erase_words(&mut outer);
+        erase_bytes(&mut block);
     }
 }
 
@@ -581,16 +686,11 @@ impl crate::Mac for RustCryptoHmacSha1 {
 
     fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
         check_tag_len(20, output.len())?;
-        let keyed = &mut self.keyed;
-        let mut mac = || {
-            for part in input {
-                keyed.update(part);
-            }
-            output.copy_from_slice(&keyed.finalize_reset().into_bytes());
-        };
-        // Without SHA instructions `sha1` runs its portable code, which leaves the HMAC states'
-        // copies in its stack frames: overwritten after the call (`record_depth`).
-        if crate::secret::rustcrypto_sha1_hardware() {
+        let mut mac = || self.mac(input, output);
+        // Without SHA instructions `sha1` runs its portable code, and in an unoptimised build
+        // every temporary of the compression function has a stack slot: both leave copies of
+        // the states in its frames, overwritten after the call (`record_depth`).
+        if crate::secret::rustcrypto_sha1_hardware() && !cfg!(debug_assertions) {
             mac();
         } else {
             crate::secret::erased_record_call::<

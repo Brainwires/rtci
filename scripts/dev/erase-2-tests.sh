@@ -3,7 +3,11 @@
 # overwrite: AWS-LC HMAC-SHA1 in place, the AWS-LC AES record-number mask, AArch64 hardware AES,
 # rtci-ring's ChaCha20-Poly1305), for its mutation bundles:
 #
-#   bash scripts/dev/run-at-commits.sh 'bash $GITHUB_WORKSPACE/scripts/dev/erase-2-tests.sh' <head> <mutation> ...
+#   bash scripts/dev/erase-2-tests.sh bundle <head sha> <mutation sha> ...
+#
+# which runs scripts/dev/run-at-commits.sh with this script at every commit and exits 1 unless
+# the head's VERDICT is pass and every mutation's is fail (run-at-commits.sh itself exits 0
+# whatever the verdicts). `bundle-qemu64` does the same with the qemu64 mode at every commit.
 #
 # Modes (first argument):
 #   (none)        the bundle below, optimised builds.
@@ -25,6 +29,29 @@ one=${log%.log}.one
 here=$(cd "$(dirname "$0")" && pwd)
 mode=${1:-}
 case "$mode" in
+    bundle | bundle-qemu64)
+        shift
+        [ "$#" -ge 1 ] || { echo "usage: $0 $mode <head sha> [<mutation sha> ...]" >&2; exit 2; }
+        inner=
+        [ "$mode" = bundle-qemu64 ] && inner=qemu64
+        head=$1
+        shift
+        verdicts=$(mktemp)
+        bash "$here/run-at-commits.sh" "bash $here/erase-2-tests.sh $inner" "$head" "$@" | tee "$verdicts"
+        rc=0
+        if ! grep -q "^VERDICT $head pass" "$verdicts"; then
+            echo "BUNDLE: the head $head did not pass"
+            rc=1
+        fi
+        for mutation in "$@"; do
+            if ! grep -q "^VERDICT $mutation fail" "$verdicts"; then
+                echo "BUNDLE: the mutation $mutation was not caught"
+                rc=1
+            fi
+        done
+        [ "$rc" -eq 0 ] && echo "BUNDLE: head passed, every mutation caught"
+        exit "$rc"
+        ;;
     qemu64)
         exec bash "$here/portable-residue.sh" 'qemu64|aes,pclmulqdq,sha,avx,ssse3,vaes,vpclmulqdq'
         ;;
@@ -67,7 +94,7 @@ t -p rtci-crypto --features "$f" --lib record_stack_erasure_tests -- --nocapture
 # HMAC-SHA1 of both providers against RFC 2202, keyed objects reused.
 t -p rtci-crypto --features "$f" --test hmac_sha1_vectors
 t -p rtci-crypto --features "$f" --test cross_provider
-t -p rtci-crypto --features "$f" --test conformance
+t -p rtci-crypto --features "$f,test-support" --test conformance
 # The heap: nothing left in freed memory by either provider.
 t -p rtci-srtp --features "$f" --test key_schedule_erasure
 t -p rtci-srtp --features "$f" --test key_erasure

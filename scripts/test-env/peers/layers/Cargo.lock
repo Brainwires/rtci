@@ -1610,7 +1610,6 @@ dependencies = [
  "ccm 0.6.1",
  "ctr 0.10.1",
  "ctr 0.9.2",
- "hmac",
  "md-5 0.10.6",
  "num-bigint",
  "rand 0.10.4",

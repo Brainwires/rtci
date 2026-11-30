@@ -99,10 +99,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own stack frames, so since must-3 every SRTP / SRTCP packet of the AES-CM and NULL
   profiles and every DTLS AES-CBC record with that provider ran under an 8 KiB stack overwrite.
   Where RustCrypto's `sha1` has SHA instructions (SHA-NI on x86-64, the SHA extension on
-  AArch64) and AWS-LC is not in FIPS mode, the provider now computes HMAC-SHA1 with RustCrypto's
-  `hmac` / `sha1` in the keyed object, in place, as the ring provider has since 0.2: measured to
-  leave no key form in dead stack frames on those CPUs (`rtci-srtp/tests/key_residue.rs`,
-  `rtci-dtls/tests/key_residue.rs`), so no overwrite. On CPUs without SHA instructions AWS-LC's
+  AArch64) and AWS-LC is not in FIPS mode, the provider now uses the ring provider's
+  HMAC-SHA1, which no longer uses `hmac` 0.13: its `HmacReset::reset` built the inner state in a
+  stack temporary it moved into the keyed object and never erased (left in dead frames by the
+  NULL profiles and the DTLS AES-CBC suite in optimised builds on macOS arm64, run 46375229220,
+  once nothing later overwrote it). It is now rtci-crypto's own RFC 2104 composition over
+  `sha1`'s compression function: both padded-key states in the boxed object (erased on drop),
+  every per-MAC local overwritten before `sign` returns (the RFC 2202 vectors and the SRTP,
+  DTLS and STUN vectors hold it), measured to leave no key form in dead stack frames on SHA
+  hardware (`rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`), so no
+  overwrite; `rtci-crypto` no longer depends on `hmac`. On CPUs without SHA instructions AWS-LC's
   own HMAC-SHA1 (its SSSE3 / AVX2 assembly, faster there than RustCrypto's portable code) stays
   with its overwrite, and in FIPS mode (aws-lc-rs's `fips` feature turned on by a dependent) the
   MAC stays in the validated module. The type moved to `common::RustCryptoHmacSha1` and its

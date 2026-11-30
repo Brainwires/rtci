@@ -102,7 +102,7 @@ run() { # tree crate bench output [criterion filter]
 
 in_base() {
   local t
-  for t in "${base_has[@]}"; do [ "$t" = "$1" ] && return 0; done
+  for t in ${base_has[@]+"${base_has[@]}"}; do [ "$t" = "$1" ] && return 0; done
   return 1
 }
 
@@ -173,8 +173,13 @@ total=$rounds
 
 # The separated benches, measured again alone (criterion takes one regular expression).
 round_files 1 "$rounds"
+# A read loop, not `mapfile`: macOS's /bin/bash is 3.2, which has no `mapfile` (the arm64 bench,
+# run 46375235784, measured both rounds and then stopped here).
+suspect=()
 # shellcheck disable=SC2086
-mapfile -t suspect < <(python3 "$root/scripts/bench-compare.py" --base "${base_files[@]}" \
+while IFS= read -r name; do
+  [ -n "$name" ] && suspect+=("$name")
+done < <(python3 "$root/scripts/bench-compare.py" --base "${base_files[@]}" \
   --head "${head_files[@]}" --suspects ${BENCH_COMPARE_ARGS:-})
 confirm_args=()
 if [ "${#suspect[@]}" -gt 0 ] && [ "$confirm_rounds" -gt 0 ]; then
@@ -208,4 +213,4 @@ summary=()
 [ -n "${GITHUB_STEP_SUMMARY:-}" ] && summary=(--summary "$GITHUB_STEP_SUMMARY")
 # shellcheck disable=SC2086
 python3 "$root/scripts/bench-compare.py" --base "${base_files[@]}" --head "${head_files[@]}" \
-  "${summary[@]}" "${confirm_args[@]}" ${BENCH_COMPARE_ARGS:-}
+  ${summary[@]+"${summary[@]}"} ${confirm_args[@]+"${confirm_args[@]}"} ${BENCH_COMPARE_ARGS:-}

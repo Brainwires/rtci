@@ -254,7 +254,7 @@ pub(crate) mod record_depth {
     /// 46339769787: 4,968 / 5,240 / 5,224), less with `--cfg aes_force_soft` on AES hardware;
     /// 8 KiB is that depth times 1.5.
     pub(crate) const RUSTCRYPTO_AES_KEY_SETUP: usize = optimised(8 * 1024);
-    /// RustCrypto's HMAC-SHA1 (`hmac` / `sha1`, `common::RustCryptoHmacSha1`: the ring
+    /// RustCrypto's SHA-1 under the crate's HMAC-SHA1 (`common::RustCryptoHmacSha1`: the ring
     /// provider's, and the AWS-LC provider's on SHA hardware) on a CPU without SHA
     /// instructions, where `sha1` runs its portable code ([`super::rustcrypto_sha1_hardware`]).
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
