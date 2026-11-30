@@ -2643,7 +2643,7 @@ impl MediaEngine {
                 let forms: &[bool] = match ext.encryption {
                     RTCRtpHeaderExtensionEncryption::Clear => &[false],
                     RTCRtpHeaderExtensionEncryption::BestEffort => &[false, true],
-                    RTCRtpHeaderExtensionEncryption::Encrypted => &[true],
+                    RTCRtpHeaderExtensionEncryption::Encrypted => &[false, true],
                 };
                 for &encrypted in forms {
                     let negotiated_id = self
