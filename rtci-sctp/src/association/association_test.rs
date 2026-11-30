@@ -2443,6 +2443,9 @@ mod forward_tsn_unseen_stream_test;
 #[path = "forward_tsn_duplicate_entries_test.rs"]
 mod forward_tsn_duplicate_entries_test;
 
+#[path = "drift_test.rs"]
+mod drift_test;
+
 #[path = "sack_validation_test.rs"]
 mod sack_validation_test;
 
