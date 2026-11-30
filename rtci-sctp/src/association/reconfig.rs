@@ -1453,9 +1453,13 @@ impl Association {
                             *sent
                         })
                         .collect();
+                    // MUTATION: each stream wanted searched for in the list sent.
+                    let _ = &sent;
                     wanted.iter().all(|id| {
-                        work(1);
-                        sent.contains(id)
+                        streams.iter().any(|(s, _)| {
+                            work(1);
+                            s == id
+                        })
                     })
                 };
             if covered {
