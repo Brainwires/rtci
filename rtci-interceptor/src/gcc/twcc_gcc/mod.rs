@@ -34,7 +34,7 @@
 //! [`Gcc`]: crate::Gcc
 //! [`Gcc::with_feedback_timeout`]: crate::Gcc::with_feedback_timeout
 //! [`ReceivedRateBound`]: crate::ReceivedRateBound
-//! [`configure_congestion_control`]: https://docs.rs/rtc
+//! [`configure_congestion_control`]: https://docs.rs/rtci
 //!
 //! # In a peer connection: use the default interceptors' handle instead
 //!

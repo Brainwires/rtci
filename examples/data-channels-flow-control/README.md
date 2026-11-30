@@ -1,22 +1,31 @@
 # data-channels-flow-control
 
-This example demonstrates how to use the following property / methods.
+This example demonstrates how to pace a data channel's sender with its buffered amount:
 
-* pub fn set_buffered_amount_low_threshold(&self, th: usize)
-* pub fn buffered_amount_low_threshold(&self) -> usize
-* pub fn on_buffered_amount_low(&self, f: OnBufferedAmountLowFn)
-* pub fn set_buffered_amount_high_threshold(&self, th: usize)
-* pub fn buffered_amount_high_threshold(&self) -> usize
-* pub fn on_buffered_amount_high(&self, f: OnBufferedAmountHighFn)
+* `RTCDataChannel::set_buffered_amount_low_threshold(&mut self, threshold: u32)` and
+  `buffered_amount_low_threshold(&self) -> u32` (0 on a new channel)
+* `RTCDataChannel::set_buffered_amount_high_threshold(&mut self, threshold: u32)` and
+  `buffered_amount_high_threshold(&self) -> u32` (`u32::MAX`, effectively off, on a new channel)
+* `RTCDataChannel::buffered_amount(&self) -> u64`
+* the events `RTCDataChannelEvent::OnBufferedAmountLow(channel_id)`, when the buffered amount falls from above the
+  low threshold to at or below it, and `RTCDataChannelEvent::OnBufferedAmountHigh(channel_id)`, when it rises from
+  below the high threshold to at or above it; both arrive through `RTCPeerConnection::poll_event` as
+  `RTCPeerConnectionEvent::OnDataChannel(..)`
 
-These methods are equivalent to that of JavaScript WebRTC API.
+The low threshold and its event are those of the JavaScript WebRTC API (`bufferedAmountLowThreshold`,
+`bufferedamountlow`); the high threshold has no JavaScript counterpart.
 See <https://developer.mozilla.org/en-US/docs/Web/API/RTCDataChannel> for more details.
+
+The requester opens an unordered channel without retransmissions (`ordered: false`, `max_retransmits: Some(0)`), sets
+the low threshold to 512 KiB and the high one to 1 MiB, and sends 1024-byte messages on every turn of its event loop
+while it may: it stops on `OnBufferedAmountHigh` and starts again on `OnBufferedAmountLow`. The responder counts what
+it receives and prints the throughput once a second.
 
 ## When do we need it?
 
-send or send_text methods are called on DataChannel to send data to the connected peer.
-The methods return immediately, but it does not mean the data was actually sent onto
-the wire. Instead, it is queued in a buffer until it actually gets sent out to the wire.
+`send` or `send_text` is called on an `RTCDataChannel` to send data to the connected peer.
+The call returns immediately, but that does not mean the data was sent onto the wire: it is
+queued in a buffer, and leaves through `poll_write` as SCTP's congestion and flow control allow.
 
 When you have a large amount of data to send, it is an application's responsibility to
 control the buffered amount in order not to indefinitely grow the buffer size to eventually

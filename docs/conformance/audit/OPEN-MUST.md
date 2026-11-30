@@ -25,8 +25,8 @@ Verdicts and classes are defined in `RULES.md`.
 ## What 100 % takes
 
 - Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
-- Owner decisions (class E with a proposal: `n/a`, or an engine-side guarantee to test): 1 rows.
-- Never testable inside this engine (class E, reason stated): 0 rows:
+- Owner decisions (class E with a proposal: `n/a`, or an engine-side guarantee to test): 1 row.
+- Never testable inside this engine (class E, reason stated): 0 rows.
 
 Class C rows that say "Owner decision" are implemented as a setting whose default differs
 for a reason that is not a failing cell or peer (measured performance, a design rule); they

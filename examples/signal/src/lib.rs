@@ -22,7 +22,7 @@
 //! ```
 //!
 //! It is a support crate for the examples, not part of the WebRTC API — nothing here is
-//! needed to use [`rtci`](https://docs.rs/rtc) or [`webrtc`](https://docs.rs/webrtc).
+//! needed to use [`rtci`](https://docs.rs/rtci) or [`webrtc`](https://docs.rs/webrtc).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;

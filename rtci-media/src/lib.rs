@@ -41,7 +41,7 @@
 //! ```
 //!
 //! Most applications do not depend on this crate directly — the
-//! [`rtci`](https://docs.rs/rtc) crate re-exports it as `rtci::media`.
+//! [`rtci`](https://docs.rs/rtci) crate re-exports it as `rtci::media`.
 
 /// Audio sample types and multi-channel buffers.
 pub mod audio;

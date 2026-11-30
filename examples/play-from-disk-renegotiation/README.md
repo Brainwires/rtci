@@ -2,7 +2,7 @@
 
 play-from-disk-renegotiation demonstrates WebRTC.rs's renegotiation abilities.
 
-For a simpler example of playing a file from disk we also have [examples/play-from-disk](/examples/play-from-disk)
+For a simpler example of playing a file from disk we also have [examples/play-from-disk-vpx](../play-from-disk-vpx)
 
 ## Instructions
 

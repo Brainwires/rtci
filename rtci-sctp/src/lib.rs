@@ -38,14 +38,14 @@
 //! # let _ = endpoint_config;
 //! ```
 //!
-//! Most applications do not depend on this crate directly — the [`rtci`](https://docs.rs/rtc)
+//! Most applications do not depend on this crate directly — the [`rtci`](https://docs.rs/rtci)
 //! crate drives it as one layer of the peer-connection pipeline and exposes data channels,
 //! and [`webrtc`](https://docs.rs/webrtc) wraps that in an async API.
 //!
 //! [RFC 4960]: https://datatracker.ietf.org/doc/html/rfc4960
 //! [RFC 3758]: https://datatracker.ietf.org/doc/html/rfc3758
 //! [RFC 6525]: https://datatracker.ietf.org/doc/html/rfc6525
-//! [`rtci-datachannel`]: https://docs.rs/rtc-datachannel
+//! [`rtci-datachannel`]: https://docs.rs/rtci-datachannel
 
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]

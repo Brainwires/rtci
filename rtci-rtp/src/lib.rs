@@ -54,7 +54,7 @@
 //! ```
 //!
 //! Most applications do not depend on this crate directly — the
-//! [`rtci`](https://docs.rs/rtc) crate re-exports it as `rtci::rtp`, and an application
+//! [`rtci`](https://docs.rs/rtci) crate re-exports it as `rtci::rtp`, and an application
 //! usually meets these types when reading or writing media on a track.
 //!
 //! [RFC 3550]: https://datatracker.ietf.org/doc/html/rfc3550
