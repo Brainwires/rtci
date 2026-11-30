@@ -377,3 +377,32 @@ fn by_default_drivers_on_loopback_send_no_mdns_there_on_windows_only() -> Result
     }
     Ok(())
 }
+
+/// RFC 6762 section 5.2: a continuous querier's queries "MUST be sent from UDP source port
+/// 5353". The engine names 5353 as the flow's local port; the driver's mDNS socket is bound to
+/// it, so every datagram the two publishing drivers send to the group (queries, probes and
+/// announcements alike) leaves from port 5353.
+#[test]
+fn every_mdns_datagram_to_the_group_leaves_from_port_5353() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let mut a = Peer::with_settings(shared.clone(), A, publishing())?;
+    let mut b = Peer::with_settings(shared, B, publishing())?;
+    assert!(
+        resolve_and_connect(&runtime, &mut a, &mut b)?,
+        "resolved and connected"
+    );
+    let to_group: Vec<SocketAddr> = runtime
+        .net()
+        .log()
+        .iter()
+        .filter(|d| d.to == SocketAddr::new(MDNS_MULTICAST_IPV4.into(), MDNS_PORT))
+        .map(|d| d.from)
+        .collect();
+    assert!(!to_group.is_empty(), "mDNS was sent to the group");
+    assert!(
+        to_group.iter().all(|from| from.port() == MDNS_PORT),
+        "sources: {to_group:?}"
+    );
+    Ok(())
+}
