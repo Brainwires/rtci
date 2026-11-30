@@ -409,6 +409,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   step (1 % of the target) was never given back while the controller's target stood still:
   the open link ended at 2480 kbit/s, not the 2500 maximum; a reservation that falls to
   nothing now always announces the whole target.
+- **The RFC 8627 FlexFEC decoder never rebuilds a packet from a retransmitted image**
+  (`conf/fec-19-flexfec-offered-by-default`; RFC 8627 sections 4.2.2.3 and 6.3). A FlexFEC
+  retransmission (R=1) carries the source packet as the sender's retransmission buffer had it;
+  the engine's NACK responder sits above the TWCC sender, so that image lacks the header
+  extension written below it, while the repair packets protect the image that left. The
+  decoder held the retransmitted image and XORed parity with it: with probe clusters filled
+  with FlexFEC repair packets, a lost packet rebuilt beside a retransmitted one came out
+  corrupt and reached the application (an SFrame-protected call failed authentication on it;
+  diagnostic run 46341015789: the same call passed with probe fill off, or with R=1 off). A
+  retransmitted packet is now delivered but counts as missing for the parity, and a repair
+  packet that misses only it rebuilds its true image without delivering it twice.
 - **`SessionDescription::marshal_bytes` writes a description in the character set it names**
   (`conf/fuzz-3-corpora-oracles-regressions`; RFC 8866 section 6.10; audit rows RFC8866-6.10-1,
   6.10-2). `unmarshal` decodes the bytes it reads by `a=charset` (ISO-8859-1, US-ASCII, an
