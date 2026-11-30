@@ -13,7 +13,8 @@
 #   latency     WEBRTC-EXT-16-1    arrival   RFC8888-3-3
 #   ecn         RFC6679-7.2.1-7    df        RFC9260-6.9-7 (driver part)
 #   mdns-port   RFC6762-5.2-9      symmetric RFC8834-4.7-1
-#   alternate   RFC8489-10-2       new       every added test, at HEAD
+#   alternate   RFC8489-10-2       defend    RFC6762-14-1
+#   new         every added test, at HEAD
 set -uo pipefail
 
 root=$(git rev-parse --show-toplevel) || exit 2
@@ -42,9 +43,15 @@ arrival)
     cmd="$sd --test virtual_time a_datagram_is_stamped_when"
     commits="de63245f91f47c99b52a11b5c88700a66b91634e 149673f49ca598f604650fb4233f3b1c790b6667" ;;
 ecn)
+    # driver-3: re-cut on 69c9a8b9, whose socket test waits for writability (the first pair, on
+    # de63245f, failed the head with WouldBlock at the send).
     cmd="{ $sd --lib the_reader_stamps; a=\$?; $sd --test sockets a_received_datagram_reports_the_ecn; b=\$?; [ \$a -eq 0 ] && [ \$b -eq 0 ]; }"
-    commits="de63245f91f47c99b52a11b5c88700a66b91634e 4fd357ac2cfe3d2638c88f93068c853a487f2d4a
-f87395acd77811027b1a80b93b3c5ccc029b57f4" ;;
+    commits="69c9a8b96f95c8731ee145db855dea31d96975a6 dc47ab687c4cf0207f4b76710e2ac5571bc2757a
+84b6d4c76a3822fdbd564967263009f6971f21ee" ;;
+defend)
+    cmd="$sd --test mdns_virtual_time a_multi_homed_driver_defends_each_name_on_the_link_of_its_address"
+    commits="69c9a8b96f95c8731ee145db855dea31d96975a6 f41517dbd407e1d82dd1f8cddd51f837677a0820
+1013b77675bb6444194185a3b516ae86082743a2" ;;
 df)
     cmd="$sd --test virtual_time each_datagram_leaves_with_the_dont_fragment"
     commits="378af83dc045bb952964ce58c790bf711a5e617b 65b659ccbf839ac257b927c44bd81d62d557122b" ;;
@@ -61,7 +68,7 @@ new)
     cmd="{ $sd; a=\$?; cargo test -p rtci --lib webrtc_ext_16_1; b=\$?; [ \$a -eq 0 ] && [ \$b -eq 0 ]; }"
     commits=$(git rev-parse HEAD) ;;
 *)
-    sed -n '2,18p' "$0" >&2
+    sed -n '2,17p' "$0" >&2
     exit 2 ;;
 esac
 
