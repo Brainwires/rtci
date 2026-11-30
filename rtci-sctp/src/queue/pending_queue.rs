@@ -1036,6 +1036,11 @@ impl PendingQueue {
         let mut streams: BTreeSet<u16> = self.numbered_heads.clone();
         streams.extend(self.retired.keys().map(|(stream, _)| *stream));
         let mut next_counters = Vec::with_capacity(streams.len());
+        // MUTATION: every queued message walked, as numbering each again did.
+        #[cfg(test)]
+        {
+            self.numbering_walked += self.streams.values().map(|q| q.entries.len()).sum::<usize>();
+        }
         for stream in streams {
             #[cfg(test)]
             {
