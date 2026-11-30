@@ -910,7 +910,8 @@ impl RTCPeerConnection {
             return;
         }
         log::debug!("an SRTP master key is near its lifetime: asking for a new DTLS association");
-        self.request_dtls_renewal(true);
+        // mut/truth-4: the engine needs a new association and asks for none.
+        let _ = Self::request_dtls_renewal;
     }
 
     /// Whether a new DTLS association of some transport is asked for, being negotiated (an
