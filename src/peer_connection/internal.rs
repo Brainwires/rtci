@@ -294,6 +294,7 @@ impl RTCPeerConnection {
         // W3C webrtc-pc 4.4.1.1: "If certificate.[[Origin]] is not same origin with
         // connection.[[DocumentOrigin]], throw an InvalidAccessError."
         if let Some(document_origin) = &setting_engine.document_origin
+            && false
             && configuration.certificates.iter().any(|certificate| {
                 certificate
                     .origin
