@@ -1217,8 +1217,8 @@ fn default_candidate(candidates: &[RTCIceCandidate]) -> Option<(std::net::IpAddr
     use crate::peer_connection::transport::ice::protocol::RTCIceProtocol;
     let rank = |c: &RTCIceCandidate| -> u8 {
         match c.typ {
-            Type::Relay => 0,
-            Type::Srflx => 1,
+            Type::Relay => 1,
+            Type::Srflx => 0,
             Type::Prflx => 2,
             _ => 3,
         }
