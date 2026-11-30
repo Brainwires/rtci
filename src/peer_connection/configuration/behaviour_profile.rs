@@ -586,6 +586,18 @@ governed_behaviours! {
         apply_setting: |b: SettingEngineBuilder, v| b.with_dtls_session_resumption(v),
         read: |s: &SettingEngine| s.dtls_session_resumption,
     },
+    {
+        id: "dtls.cookie-exchange",
+        setting: "SettingEngineBuilder::with_dtls_cookie_exchange",
+        clause: "RFC 9147 5.1 (MAY under ICE; SHOULD by default), RFC 6347 4.2.1",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "BoringSSL ssl/tls13_server.cc::do_send_hello_retry_request @ a003590712db258f80de823b660ee788589c98cf (main, read 2026-11-30; \"Although a server could HelloRetryRequest with PAKEs to request a cookie, we never do so\"; a HelloRetryRequest only for a key share, need_hrr) and ssl/handshake_server.cc at the same revision (no HelloVerifyRequest: DTLS1_MT_HELLO_VERIFY_REQUEST appears only in ssl/handshake_client.cc, and a DTLS 1.3 ClientHello with a legacy cookie is refused with illegal_parameter); libwebrtc rtc_base/openssl_stream_adapter.cc @ cf19ca96a60c694cfc23bac3c08672bf904b9786 (main, 2026-11-30) installs no cookie callback (BoringSSL has none). Off in `Rfc` too: RFC 9147 5.1 names ICE as the environment where a server \"MAY be configured not to perform a cookie exchange\", and the peer connection's DTLS server takes datagrams only from the remote candidate of a valid pair (RFC 8445 12.2); one round trip less on each handshake this side serves (tests/dtls_cookie_exchange_rtc2rtc.rs). `StrictRfc` runs the exchange, RFC 9147 5.1's \"The default SHOULD be that the exchange is performed\"",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_dtls_cookie_exchange(v),
+        read: |s: &SettingEngine| s.dtls_cookie_exchange,
+    },
     // ---- JSEP / SDP ----
     {
         id: "sdp.bundle-attributes-repeated",

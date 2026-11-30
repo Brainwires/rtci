@@ -4249,18 +4249,28 @@ fn connected_count(peer: &Peer) -> usize {
         .count()
 }
 
+// The session tests run with the DTLS server's cookie exchange on, as they were measured
+// (review 2, before the peer connection left it out over ICE): the round trips they count
+// include the exchange's (a HelloRetryRequest), and what they compare, the session on against
+// off, is the same either way.
+
 fn resumption_on() -> SettingEngineBuilder {
-    SettingEngineBuilder::new().with_dtls_session_resumption(true)
+    SettingEngineBuilder::new()
+        .with_dtls_session_resumption(true)
+        .with_dtls_cookie_exchange(true)
 }
 
 fn resumption_off() -> SettingEngineBuilder {
-    SettingEngineBuilder::new().with_dtls_session_resumption(false)
+    SettingEngineBuilder::new()
+        .with_dtls_session_resumption(false)
+        .with_dtls_cookie_exchange(true)
 }
 
 /// DTLS 1.2 only (an ECDHE suite, no DTLS 1.3 suite).
 fn dtls12_only(resumption: bool) -> SettingEngineBuilder {
     SettingEngineBuilder::new()
         .with_dtls_session_resumption(resumption)
+        .with_dtls_cookie_exchange(true)
         .with_dtls_cipher_suites(vec![
             dtls::cipher_suite::CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
         ])

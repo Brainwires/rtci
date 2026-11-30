@@ -109,6 +109,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A peer connection's DTLS server answers the first ClientHello: no cookie exchange over
+  ICE, one round trip less per handshake** (`conf/perf-2-faster-dtls-start`; RFC 9147
+  section 5.1, RFC 6347 section 4.2.1; audit rows RFC9147-5.1-7, RFC6347-4.2.1-15). The peer
+  connection's DTLS server (the offerer, as a rule: an answer to `actpass` takes `active`)
+  answered every first ClientHello with a HelloRetryRequest carrying a cookie (DTLS 1.3) or a
+  HelloVerifyRequest (DTLS 1.2), and the client had to send its ClientHello again. RFC 9147
+  section 5.1: "If the server is being operated in an environment where amplification is not
+  a problem, e.g., where ICE [RFC8445] has been used to establish bidirectional connectivity,
+  the server MAY be configured not to perform a cookie exchange." The connection's DTLS runs
+  over ICE and its server takes datagrams only from the remote candidate of a valid pair, an
+  address an ICE check was answered from with the peer's password (RFC 8445 section 12.2),
+  which is what the cookie proves. libwebrtc's server never runs the exchange (BoringSSL
+  `ssl/tls13_server.cc` `do_send_hello_retry_request`: "Although a server could
+  HelloRetryRequest with PAKEs to request a cookie, we never do so"; no HelloVerifyRequest
+  anywhere in `ssl/handshake_server.cc`, BoringSSL `main` at `a0035907`, read 2026-11-30).
+  Now DTLS 1.3 completes at the client one round trip after its ClientHello instead of two,
+  DTLS 1.2 two instead of three, and the ClientHello (about 1.4 KB with the post-quantum key
+  share) is sent once. `SettingEngineBuilder::with_dtls_cookie_exchange(true)` and the
+  `StrictRfc` profile keep the exchange; `rtci-dtls` used on its own keeps it on by default
+  (`ConfigBuilder::with_cookie_exchange`), as RFC 9147 section 5.1's "The default SHOULD be
+  that the exchange is performed" asks of a server that knows nothing of its transport. A
+  client is prepared for the exchange either way. Tests:
+  `tests/dtls_cookie_exchange_rtc2rtc.rs`.
+  Performance: dtls-cookie-over-ice
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
