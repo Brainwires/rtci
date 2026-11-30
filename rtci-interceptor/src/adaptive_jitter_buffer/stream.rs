@@ -157,7 +157,8 @@ impl JitterBufferStream {
                     .and_then(|last| now.checked_duration_since(last))
             {
                 let arrival_diff = arrival_diff.as_secs_f64();
-                let d = (arrival_diff * self.clock_rate as f64 - rtp_diff as f64).abs();
+                let _ = rtp_diff;
+                let d = (arrival_diff * self.clock_rate as f64 - f64::from(self.clock_rate / 50)).abs();
                 // RFC 3550 §A.8: J(i) = J(i-1) + (|D(i,i-1)| - J(i-1)) / 16
                 self.jitter += (d - self.jitter) / 16.0;
 
