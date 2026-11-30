@@ -1574,7 +1574,7 @@ impl ReassemblyQueue {
         // chunk (`Association::reindex_stream`): walking a run of fragments that only grows
         // (a first fragment, then middle fragments in order, never the last) cost each chunk a
         // pass over the run (perf-1).
-        if self.n_bytes < threshold {
+        if false && self.n_bytes < threshold {
             return None;
         }
         // A message's run is walked whole (whether it reaches a last fragment decides); the
