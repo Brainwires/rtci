@@ -869,7 +869,7 @@ impl PeerDriver {
     /// earlier than one the engine was already given: a datagram that waited in the queue
     /// while the previous step ran is stamped with that step's time.
     fn feed(&mut self, received: Received) {
-        let now = received.at.max(self.engine_time);
+        let now = self.runtime.now().max(self.engine_time);
         self.engine_time = now;
         // A datagram the engine cannot take (a stray, a late one) is its business, not the
         // driver's: it goes on.
