@@ -1834,7 +1834,7 @@ impl RTCPeerConnection {
                     held.push((peer, msg.message.to_vec()));
                 }
                 if first && let Ok(mut r) = client.relay(relay) {
-                    let _ = r.create_permission(now, peer);
+                    let _ = r.create_permission(now, relay);
                 }
             }
             Err(err) => debug!("TURN send to {peer}: {err}"),
