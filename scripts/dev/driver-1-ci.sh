@@ -29,7 +29,7 @@ tests() {
         cargo test "$@" >"$one" 2>&1
         local rc=$?
         cat "$one" >>"$log"
-        grep -E '^running|^test |test result|panicked' "$one" || tail -n 20 "$one"
+        grep -E '^running|^test |test result|panicked|^Error|^---- |left:|right:' "$one" || tail -n 20 "$one"
         [ "$rc" -eq 0 ] || status=1
     }
     case "$1" in

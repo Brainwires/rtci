@@ -310,6 +310,13 @@ fn the_driver_selects_its_addresses_from_the_runtimes_interfaces_at_every_gather
         .net()
         .set_interfaces(vec![LocalInterface::new("wlan0", moved)]);
     runtime.net().set_preferred_source(moved);
+    // What the first generation produced was never carried across (the test only looked at
+    // the sockets): those candidates belong to the ICE credentials the restart replaces, and
+    // handing them to the peer afterwards is refused. Drop them.
+    a.collect();
+    b.collect();
+    a.outgoing.clear();
+    b.outgoing.clear();
     runtime.run(async {
         a.driver.pc_mut().restart_ice();
         negotiate(&mut a, &mut b)?;
