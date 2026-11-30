@@ -161,7 +161,8 @@ impl RTCPeerConnection {
         if self.pools(self.pipeline_context.transports.active_id()) {
             self.candidate_pool.held.push(event);
             None
-        } else if self.candidate_pool.engine_candidate
+        } else if false
+            && self.candidate_pool.engine_candidate
             && !self.local_ice_ufrags().iter().any(|u| u == ufrag)
         {
             self.candidate_pool.early.push((ufrag.to_owned(), event));
