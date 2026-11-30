@@ -432,6 +432,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `NackResponderBuilder::with_probe_padding` and `DefaultInterceptorOptions::probe_padding`:
+  whether a bandwidth-probe cluster that media and FEC leave unfilled is filled with padding-only
+  RTX packets. On by default, as libwebrtc; off is RFC 7714 section 7.2's form (RTP padding only to
+  disguise a length) and is the `StrictRfc` profile's value. Audit row `RFC7714-7.2-1` is
+  `setting` (it was `n/a` for a false reason, then `violated`).
+
 - `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
   `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
   `UlpfecSendBuilder` (`rtci-interceptor`). Additive
@@ -676,6 +682,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conformant receiver.
 
 ### Documentation
+
+- Audit (truth-4): the SCTP rows (43 of RFC 9260 and RFC 6525 judged from their note) were checked;
+  every reason holds (single-homed over DTLS, RFC 8261 6.1) and eight notes were made exact. Of the 56
+  ICE / STUN / TURN / mDNS rows, five reasons were false: `RFC8489-6.2.2-6` (an ICE-TCP passive
+  candidate answers only on connections it accepted, new test), `RFC7350-4-6` (cookie-less STUN
+  over DTLS is refused), `RFC8421-3-2` and `RFC8421-5-3` (application ranks of unreliable
+  interfaces exist) are now `tested`; `RFC8489-16-1` names RFC 8489 9.2.5 as the client's form
+  of RFC 7616 section 5. RULES.md: the `setting` verdict takes the grounds of its "Grounds for a
+  default that is not the RFC text" section (libwebrtc source among them).
+
+- Audit (truth-4): the 130 SDP and offer/answer rows marked `n/a` that an earlier sweep judged
+  from their note alone were checked against the code. Five reasons were false.
+  `RFC8866-4.1-1` ("JSEP writes port 9 and 0.0.0.0") and `RFC8827-9.2-1` (the privacy-preserving
+  CNAME) are `tested`: the engine writes the default candidate and generates the CNAME itself.
+  `RFC8842-3.1-4` (the engine asks for a new DTLS association by offer/answer when an SRTP key
+  nears its lifetime) and `RFC8839-5.6-2` (`ice2` is used only when the peer lists it) are
+  `untested` until their mutations run. `RFC7714-7.2-1` is `violated`: bandwidth probing pads
+  probe clusters with padding-only RTX packets under the default AEAD_AES_256_GCM profile.
 
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows

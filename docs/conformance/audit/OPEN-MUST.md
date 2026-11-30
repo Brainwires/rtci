@@ -6,15 +6,15 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 643; rows that
-  apply: 5117.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5117 of 5117 (100.0 %).
-- Tested as the default (`tested`): 5077 of 5117 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 639; rows that
+  apply: 5121.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5121 of 5121 (100.0 %).
+- Tested as the default (`tested`): 5081 of 5121 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
 - Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
-| A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
+| A | RFC behaviour tested, a setting; the default differs on a cited ground (standards work, libwebrtc, a cell or peer, a measurement) | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 0 | 0 |
 | C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
@@ -86,7 +86,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-55 rows: 14 of class B, 19 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+57 rows: 14 of class B, 19 of class C, 8 of class D, 7 of class E, 9 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -143,5 +143,7 @@ Sorted by class, then owner, size and ID.
 | RFC7496-3-1 | `rfc7496.md` | RFC 3758 is REQUIRED to be implemented to implement these policies. | F | tested |
 | RFC7742-5-2 | `rfc7742.md` | Both mandatory codecs are available for negotiation | F | tested |
 | RFC7941-4.1-2 | `rfc7941.md` | A sender places the SDES item (MID) in the header extension of its ... | F | tested |
+| RFC8839-5.6-2 | `rfc8839.md` | An extension is used only when both sides list it | F | tested |
+| RFC8842-3.1-4 | `rfc8842.md` | An entity that needs a new association starts an offer/answer exchange | F | tested |
 | RFC8852-3.3-1 | `rfc8852.md` | The identifiers are carried in RTP header extensions per RFC 7941, in ... | F | tested |
 | RFC9605-X-5 | `rfc9605.md` | Use of SFrame is signalled in SDP so both ends and an SFU agree | F | tested |
