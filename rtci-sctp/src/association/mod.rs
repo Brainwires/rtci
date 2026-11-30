@@ -681,6 +681,10 @@ pub struct Association {
     /// The TSNs the last SACK showed the peer reneged on: they got their one miss indication
     /// there (RFC 9260 6.2.1 D iii), not another from the same SACK's Fast Retransmit count.
     reneged_in_last_sack: Vec<u32>,
+    /// The work the Gap Ack Blocks of received SACKs cost: a TSN a block's walk visits, a block
+    /// a TSN is checked against for a renege, a block put in order. What a peer's SACKs cost
+    /// beyond the TSNs they acknowledge.
+    pub(crate) gap_block_work: usize,
     /// A SHUTDOWN's Cumulative TSN Ack is being taken as a SACK without Gap Ack Blocks.
     acknowledging_by_shutdown: bool,
     /// The a_rwnd of the last SACK sent (of the INIT or INIT ACK before any).
@@ -885,6 +889,7 @@ impl Default for Association {
             zero_window_probe_at: None,
             zero_window_probe_tsn: None,
             reneged_in_last_sack: vec![],
+            gap_block_work: 0,
             acknowledging_by_shutdown: false,
             last_advertised_window: 0,
             received_since_sack: 0,
@@ -4852,16 +4857,19 @@ impl Association {
         } else {
             self.inflight_queue.gap_acknowledged()
         };
+        let mut comparisons = 0;
         let reneged: Vec<u32> = gap_acknowledged
             .into_iter()
             .filter(|tsn| {
                 sna32gt(*tsn, d.cumulative_tsn_ack)
                     && !d.gap_ack_blocks.iter().any(|g| {
+                        comparisons += 1;
                         let offset = tsn.wrapping_sub(d.cumulative_tsn_ack);
                         offset >= u32::from(g.start) && offset <= u32::from(g.end)
                     })
             })
             .collect();
+        self.gap_block_work += comparisons;
         for tsn in &reneged {
             if self.inflight_queue.renege(*tsn) {
                 debug!("[{}] SACK: the peer reneged on TSN {}", self.side, tsn);
@@ -4884,6 +4892,7 @@ impl Association {
         // Record peer acknowledgments independently of local payload release.
         for g in &d.gap_ack_blocks {
             for i in g.start..=g.end {
+                self.gap_block_work += 1;
                 let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
                 // Offset 0 is the Cumulative TSN Ack itself, which the SACK has acknowledged
                 // already: a TSN this side sent, so no reason to abort (RFC 9260 12.4 is for
