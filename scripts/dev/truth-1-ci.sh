@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # conf/truth-1-ice-turn: the mutation bundles, one group per CI run (agent-test.yml).
 #
-#   scripts/dev/truth-1-ci.sh <g1|g2|g3|g4|g5|g6|g7>
+#   scripts/dev/truth-1-ci.sh <g1..g7|g3r|g5r|g6r|glite>
 #
 # Each group runs its tests at the commits the group's mutations were made on (expected: pass)
 # and at each mutation commit (expected: fail), through scripts/dev/run-at-commits.sh, then
@@ -50,8 +50,30 @@ g6) # USERHASH requirement, a TURN allocation per base, data held for the channe
 3ede81a86ff75f176efc483be1f2f313e53f2942 33e483875bf2f372d3c980beb2d34d6de34265c1" ;;
 g7) # 12.3 ChannelBind 400 restart, dual-family allocation, address history (head) and the
     # history-across-interfaces mutation
-    cmd="cargo test -p rtci $(t srflx_gathering turn_udp) && cargo test -p rtci-shared happy_eyeballs"
-    commits="2d4f6ea000144ab466d2672635945c3bd2f9a5a3 bb2d5babb2f55257aa170e1afaca9fede987c070" ;;
+    cmd="{ cargo test -p rtci $(t srflx_gathering turn_udp); a=\$?; cargo test -p rtci-shared happy_eyeballs; b=\$?; [ \$a -eq 0 ] && [ \$b -eq 0 ]; }"
+    commits="90b472c901b338767baeecfce03b2ab65f91cd50 a1bbc7278ef8103e3e61d947011f148cd3bd540b" ;;
+g3r) # g3 re-cut on 90b472c9 (its base failed its own tests at 0c3719aa); every step runs
+    cmd="{ cargo test -p rtci $(t turn_udp turn_dtls srv_discovery turn_streams_race); a=\$?; cargo test -p rtci-stun test_message_cookie; b=\$?; [ \$a -eq 0 ] && [ \$b -eq 0 ]; }"
+    commits="90b472c901b338767baeecfce03b2ab65f91cd50
+11408d5cae94fa9505df9c1d422537b620f72ee1 d297ece5095166765b0a51338eb46c3e7b93c032
+192c9b05e8bed130f8d0e58cc11b6db7a610acb3 29672780a49bfaef8d545289cc83522f43b9562b
+c2d76236ba85f1cb531d2b13321e51a5f9606915 0216167eee61280941c0751d6a28e94dfa135ecd" ;;
+g5r) # g5 re-cut on 90b472c9; the two-lite-agent tests are skipped (bisected in glite)
+    cmd="cargo test -p rtci $(t jsep_default_candidate ice_tcp_streams_rtc2rtc dtls_answer_setup_role turn_tcp_relay) -- --skip two_lite_agents"
+    commits="90b472c901b338767baeecfce03b2ab65f91cd50
+8618944874e411e1bd236461fb9ea210d3723635 b88864a786f31e63da98a726537e42b7f4a29e24
+2a057e8721eb9684602c5de8641a5ff53f4b4903 6cd58cc5ed3875814afae8eeb3e33ce08a437423" ;;
+g6r) # g6 re-cut on 90b472c9; every step runs
+    cmd="{ cargo test -p rtci $(t turn_udp); a=\$?; cargo test -p rtci-turn test_a_name_that_may_not_go_in_the_clear; b=\$?; [ \$a -eq 0 ] && [ \$b -eq 0 ]; }"
+    commits="90b472c901b338767baeecfce03b2ab65f91cd50
+80306fb8b2ac3b8ee05775199b0852bb3a583f71 230d06d27d3ad37e95323a4c5582fe6956198c71
+abe252039de326d96cf515cb0dff1836fc069661" ;;
+glite) # diagnosis, not a mutation run: which commit since train/38 first fails the
+    # two-lite-agent tests of ice_tcp_streams_rtc2rtc (failing from 4c226c0f on)
+    cmd="cargo test -p rtci --test ice_tcp_streams_rtc2rtc two_lite_agents"
+    commits="d329ca96b9065722b458c51e328b70c6f0430da3 59e293006906847135eba7a75689d998bbad347f
+83a40258981ba6ab5ba1dbfbdb4c1414bac25f06 4c226c0fade2eb7ba30f92d082b7cdd9994df7c0
+90b472c901b338767baeecfce03b2ab65f91cd50" ;;
 *)
     sed -n '2,8p' "$0" >&2
     exit 2 ;;

@@ -792,6 +792,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **Audit: two stale `n/a` notes re-judged** (`conf/truth-1-ice-turn`). RFC8656-7.1-2 (pick
+  UDP to the TURN server unless there is a reason) is `tested`: the engine runs the TURN client
+  and reaches a `turn:` server over UDP unless the configured URL names another transport.
+  RFC8489-9.1.3-9 (no integrity attribute or USERNAME in the error response to a failed check)
+  is `tested`: the ICE agent does send those 400 / 401 responses, and the test now checks all
+  three attributes are absent.
+
 - **Audit: the ICE / STUN / TURN rows re-judged against the engine as it is**
   (`conf/truth-1-ice-turn`). About 60 rows of `rfc8445.md`, `rfc8489.md`, `rfc8656.md`,
   `rfc6544.md`, `rfc8305.md`, `rfc8828.md`, `rfc8839.md`, `rfc7675.md`, `rfc7983.md` and
