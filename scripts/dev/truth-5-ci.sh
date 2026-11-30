@@ -3,6 +3,7 @@
 #
 #   bash scripts/dev/truth-5-ci.sh media        # the mutation bundle of the media rows
 #   bash scripts/dev/truth-5-ci.sh media2       # the second media bundle (ECN group, TMMBR sets)
+#   bash scripts/dev/truth-5-ci.sh w3c          # the W3C bundle
 #   bash scripts/dev/truth-5-ci.sh tests-media  # the media rows' tests in the current tree
 #
 # A bundle group runs its tests at the branch head and at each mutation commit through
@@ -50,6 +51,11 @@ tests() {
         t -p rtci-interceptor --test tmmbr_receiver
         t -p rtci-interceptor --lib cc::tmmbr
         ;;
+    w3c)
+        # WEBRTC-5.2-6 (with the other audio send tests), WEBRTC-5.2-35 (the object model file)
+        t -p rtci --test audio_formats_rtc2rtc
+        t -p rtci --test rtp_object_model
+        ;;
     *)
         echo "unknown test group $1" >&2
         return 2
@@ -93,11 +99,18 @@ media2)
         34e26c87bbf64f75f9bcf556aa00e62f019b18db \
         8becca97a02eb4136bb642e3546557590e40809c
     ;;
+w3c)
+    mkdir -p "$root/target"
+    # head, then the mutations (conf/truth-5 at the W3C rows' commit plus one break each)
+    bundle w3c "$(git -C "$root" rev-parse HEAD)" \
+        f3176998f8ac74b255db91eb8cd87fe58abef524 \
+        7a96e47042eb7364607dfa40811a2f21e7e56a05
+    ;;
 tests-*)
     tests "${1#tests-}"
     ;;
 *)
-    sed -n '2,10p' "$0" >&2
+    sed -n '2,11p' "$0" >&2
     exit 2
     ;;
 esac
