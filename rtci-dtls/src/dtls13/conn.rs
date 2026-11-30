@@ -744,8 +744,8 @@ impl Conn13 {
         // each write (the peer connection: one SCTP packet each) sends every one two bytes
         // shorter; records written together before the datagrams are taken no longer share
         // one. Handshake, alert and ACK records keep their length and still share datagrams.
-        let ends_datagram = self.cfg.length_omitted_from_last_record
-            && content_type == CONTENT_TYPE_APPLICATION_DATA;
+        // MUTATION: the length is always written.
+        let ends_datagram = false && content_type == CONTENT_TYPE_APPLICATION_DATA;
         let form = if ends_datagram {
             HeaderForm::LAST_IN_DATAGRAM
         } else {
