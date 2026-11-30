@@ -399,7 +399,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retransmissions; the encoder says so); the FEC asked for is that of a source at most the
   target; and a reservation that goes is announced on the next inbound packet, as a lowering
   is. Chains whose FEC is sent (the round trip above the budget, or a stream without
-  retransmission) keep the RFC 8627 section 8 rule.
+  retransmission) keep the RFC 8627 section 8 rule. Two more from the same timeline (the
+  default chain's open-link climb): before the first receiver report the encoder sent its
+  configured amount (two FlexFEC repair packets, 2472 octets) on a stream retransmission can
+  repair, and the application's target was the start rate less 19.8 kbit/s; now such a stream
+  gets no FEC before a report tells the loss (section 8: "only the amount of FEC needed to
+  protect against the observed packet loss"; a stream without retransmission, or no latency
+  budget, keeps the configured amount). And a reservation smaller than the re-announcement
+  step (1 % of the target) was never given back while the controller's target stood still:
+  the open link ended at 2480 kbit/s, not the 2500 maximum; a reservation that falls to
+  nothing now always announces the whole target.
 - **`SessionDescription::marshal_bytes` writes a description in the character set it names**
   (`conf/fuzz-3-corpora-oracles-regressions`; RFC 8866 section 6.10; audit rows RFC8866-6.10-1,
   6.10-2). `unmarshal` decodes the bytes it reads by `a=charset` (ISO-8859-1, US-ASCII, an
