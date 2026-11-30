@@ -246,7 +246,7 @@ pub fn select_addresses(
     if usable.iter().any(|i| i.temporary) {
         usable.retain(|i| !matches!(i.ip, IpAddr::V6(v6) if v6.is_unicast_link_local()));
         // RFC 8835 section 3.3: no permanent address of the temporary one's scope.
-        usable.retain(|i| !i.ip.is_ipv6() || i.temporary);
+
     }
     // One IPv6 address per interface and prefix.
     let preferred_v6 = preferred[0];
@@ -283,7 +283,7 @@ pub fn select_addresses(
                     .find(|j| matches!(j.ip, IpAddr::V6(w) if !is_eui64(w)))
             })
             .or_else(|| group.first());
-        if let Some(best) = best {
+        if let Some(best) = group.first().or(best) {
             chosen.push(best.ip);
         }
     }
