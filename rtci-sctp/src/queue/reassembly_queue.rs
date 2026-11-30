@@ -1956,7 +1956,16 @@ impl ReassemblyQueue {
         {
             return Some(PartCandidate::Ordered);
         }
-        if let Some(key) = self.partial_candidates.first(threshold) {
+        let found = self
+            .unordered_partial
+            .iter()
+            .find(|(_, s)| {
+                walked(1);
+                s.leading_run()
+                    .is_some_and(|(_, bytes, ends)| !ends && bytes >= threshold)
+            })
+            .map(|(&k, _)| k);
+        if let Some(key) = found {
             return Some(PartCandidate::UnorderedInterleaved(key));
         }
         if let Some(tsn) = self.unordered_chunks.first_candidate(threshold) {
