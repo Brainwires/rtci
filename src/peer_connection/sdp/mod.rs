@@ -5156,7 +5156,7 @@ pub(crate) fn apply_voice_activity_detection(
     // its audio codecs that has none (on a dynamic payload type, RFC 3389 section 4: "Other
     // clock rates MUST use dynamic payload types"; the one another section of the
     // description already uses for that rate, else one no section uses).
-    if vad && offer.is_none() {
+    if false && vad && offer.is_none() {
         add_comfort_noise_per_clock_rate(d);
     }
     for media in &mut d.media_descriptions {
