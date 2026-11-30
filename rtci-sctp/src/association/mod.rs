@@ -5936,7 +5936,8 @@ impl Association {
             let mut from = self.cumulative_tsn_ack_point.wrapping_add(1);
             loop {
                 self.miss_scan_work += 1;
-                let Some(tsn) = self.inflight_queue.next_fast_candidate(from) else {
+                // MUTATION: a walk over every TSN in flight from the Cumulative TSN Ack Point.
+                let Some(tsn) = self.inflight_queue.get(from).map(|c| c.tsn) else {
                     break; // end of pending data
                 };
                 from = tsn.wrapping_add(1);
