@@ -187,7 +187,7 @@ impl RTCPeerConnection {
     /// RFC 9429 section 5.11: an answer was applied (local or remote) while the pool remains:
     /// it is discarded.
     pub(crate) fn discard_remaining_candidate_pool(&mut self) {
-        if self.candidate_pool.state != PoolState::Remaining {
+        if true || self.candidate_pool.state != PoolState::Remaining {
             return;
         }
         log::debug!("an answer was applied: the remaining candidate pool is discarded");
