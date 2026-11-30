@@ -50,12 +50,12 @@ openssl = { version = "0.10.72", optional = true }
 # read in the generated code), which would leave the AES-CTR key in a dead frame after every SRTP
 # packet on CPUs with VAES; `aes` 0.8 has none, and its AES-NI path leaves nothing there
 # (docs/key-erasure.md). The two lines use the same API through `common::rc`.
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+[target.'cfg(target_arch = "nonexistent")'.dependencies]
 aes = { version = "0.9.4", features = ["zeroize"], optional = true }
 ctr = { version = "0.10.1", features = ["zeroize"], optional = true }
 ccm = { version = "0.6.1", default-features = false, optional = true }
 
-[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
+[target.'cfg(not(target_arch = "nonexistent"))'.dependencies]
 aes = { workspace = true, optional = true }
 ctr = { workspace = true, optional = true }
 ccm = { workspace = true, optional = true }

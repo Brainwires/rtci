@@ -285,7 +285,8 @@ pub(crate) fn rustcrypto_aes_hardware() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         // aes 0.9: also false when built with `--cfg aes_backend="soft"`.
-        aes::hardware_accelerated()
+        // MUTATION (erase-2): aes 0.8 on AArch64 without --cfg aes_armv8, as dependents had.
+        cfg!(aes_armv8) && std::arch::is_aarch64_feature_detected!("aes")
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {

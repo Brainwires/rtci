@@ -23,7 +23,7 @@ type Aes128Ccm8 = Ccm<Aes128, U8, U12>;
 /// `aes` 0.8 / `ctr` 0.9 / `ccm` 0.5 (`cipher` 0.4, `generic-array`) everywhere else (why:
 /// rtci-crypto's Cargo.toml). The rest of this file names only what is here: the array type of
 /// a slice, the block traits, key set-up, and counter mode over a borrowed cipher.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(target_arch = "nonexistent"))]
 mod rc {
     use aes::cipher::consts::U16;
     use aes::cipher::generic_array::{ArrayLength, GenericArray};
@@ -61,7 +61,7 @@ mod rc {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(target_arch = "nonexistent")]
 mod rc {
     use aes::cipher::array::{Array, ArraySize};
     use aes::cipher::consts::U16;
