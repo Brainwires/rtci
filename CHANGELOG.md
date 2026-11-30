@@ -45,6 +45,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   I-FORWARD-TSN), in serial-number order, and each stream is visited once. A well-formed chunk
   lists each stream once and is handled as before. No API change. Tests:
   `rtci-sctp/src/association/forward_tsn_duplicate_entries_test.rs`.
+- **Fragments sent out of order no longer cost the SCTP receiver time quadratic in the
+  fragments held** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 6.5 and 6.9, RFC 8260
+  section 2.2.3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that completed
+  the association, so a data channel peer) may send up to 65,535 DATA chunks past the cumulative
+  TSN, each with one byte of user data (65 KB of the receive window), and choose their order.
+  The reassembly queue kept every set of fragments in a sorted vector: middle fragments of a
+  message (neither B nor E, so it never completes) sent in descending TSN order each went to the
+  front and moved every fragment held, unordered (`unordered_chunks`) or ordered (the fragments
+  of one Stream Sequence Number) alike, and with I-DATA by Fragment Sequence Number; and
+  messages of distinct numbers sent so that each lands in the middle moved half of the messages
+  held (`ordered`, by SSN or MID; the unordered I-DATA messages by MID). For 65,535 fragments of
+  about 100 bytes that is on the order of 10^11 bytes moved, for one association, at no cost to
+  the peer. Now the fragments of each message, the unordered DATA fragments (with their
+  beginning and ending fragments and the runs of consecutive TSNs held, which find and check the
+  message a fragment completes) and the messages by number are kept in ordered maps keyed by
+  the sequence number extended to 64 bits: a fragment or a message is put in its place without
+  shifting anything. What is delivered, and when, is unchanged. `Chunks` (the message handed to
+  the application) is unchanged; its crate-internal `push` and `is_complete` moved to the type
+  the queue builds messages with. Tests: `rtci-sctp/src/association/reassembly_cost_test.rs`
+  (4,096 fragments in reverse order, or messages landing in the middle, for unordered and
+  ordered DATA and I-DATA; on the old code each moves millions of entries against a bound of
+  8,192).
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
   RFC9260-3.3.4-3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that

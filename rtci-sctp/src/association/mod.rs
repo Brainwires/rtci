@@ -4226,8 +4226,8 @@ impl Association {
                      messages, {} unordered fragments, in partial delivery: {}",
                     q.get_num_bytes(),
                     q.ordered
-                        .iter()
-                        .map(|c| (c.ssn, c.mid, c.chunks.len(), c.is_complete()))
+                        .values()
+                        .map(|c| (c.ssn, c.mid, c.fragment_count(), c.is_complete()))
                         .collect::<Vec<_>>(),
                     q.next_ssn,
                     q.next_mid,
