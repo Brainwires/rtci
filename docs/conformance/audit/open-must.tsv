@@ -1,8 +1,8 @@
 # Classes of the open MUST rows, read by scripts/open-must.py, which writes OPEN-MUST.md.
 # One line per row: ID, class, size, owner, what would close it (tab-separated). Classes:
-#   A  RFC behaviour implemented and tested, a named setting, not the default because a named
-#      browser cell or deployed peer cannot interoperate, or a named repository test measured
-#      it worse (verdict `setting`)
+#   A  RFC behaviour implemented and tested, a named setting, not the default on a cited ground
+#      (standards-body work, libwebrtc as shipped in Chrome, a browser cell or deployed peer
+#      that cannot interoperate, or a named repository test that measured it worse) (`setting`)
 #   B  implemented, lacking a test that fails without it
 #   C  partly implemented (the close column says what is missing)
 #   D  not implemented

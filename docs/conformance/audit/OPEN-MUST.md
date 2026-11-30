@@ -14,7 +14,7 @@ Verdicts and classes are defined in `RULES.md`.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
-| A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
+| A | RFC behaviour tested, a setting; the default differs on a cited ground (standards work, libwebrtc, a cell or peer, a measurement) | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 0 | 0 |
 | C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
