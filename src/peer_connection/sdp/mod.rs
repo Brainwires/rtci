@@ -3187,7 +3187,16 @@ impl RTCPeerConnection {
                 // type or in the same bundle group as the first 'm=' section for this media
                 // type". (An offer with no group is the `BundleMode::Answer(_)` arm below, by
                 // section 4.1.1's "reject all but the first 'm=' section of each type".)
-                let balanced_unbundled = matches!(&params.bundle, BundleMode::Answer(offered) if !offered.is_empty())
+                // An FEC session's section (RFC 5109 section 14, RFC 5956 section 4.1: the
+                // repair flow in an RTP session of its own, grouped with the media section by
+                // `a=group:FEC-FR` / `FEC`) is not a section of its media type for this rule:
+                // it carries no media of that type, and the offerer keeps it out of the BUNDLE
+                // group on purpose (a second RTP session). RFC 5109 section 14.3 has the
+                // answerer accept it "by including the same grouping in the answer"; rejecting
+                // it under `balanced` would refuse every FEC session. It neither counts as the
+                // first section of its type nor is rejected as a later one.
+                let balanced_unbundled = m.fec.is_none()
+                    && matches!(&params.bundle, BundleMode::Answer(offered) if !offered.is_empty())
                     && matches!(
                         params.bundle_policy,
                         RTCBundlePolicy::Balanced | RTCBundlePolicy::Unspecified
