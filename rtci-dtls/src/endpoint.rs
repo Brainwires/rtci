@@ -563,7 +563,7 @@ impl Endpoint {
                 send(
                     self,
                     CONTENT_TYPE_ALERT,
-                    &[2, messages::alert::PROTOCOL_VERSION],
+                    &[2, messages::alert::HANDSHAKE_FAILURE],
                 );
                 return Ok(Some(Admission::Done));
             }
