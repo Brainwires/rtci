@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 629; rows that
   apply: 5131.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5094 of 5131 (99.3 %).
-- Tested as the default (`tested`): 5054 of 5131 (98.5 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 37: 21 untested, 12 partial, 1 missing, 3 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5095 of 5131 (99.3 %).
+- Tested as the default (`tested`): 5055 of 5131 (98.5 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 36: 21 untested, 11 partial, 1 missing, 3 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
 | B | implemented, lacking a test that fails without it | 21 | 0 |
-| C | partly implemented | 15 | 0 |
+| C | partly implemented | 14 | 0 |
 | D | not implemented | 1 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 77 | 26 |
+| all | | 76 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 37 rows, 31 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 36 rows, 30 of size S, 6 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| truth-3 | 21 | 15 | 1 | 0 | 0 | 37 | 31 | 6 | 0 |
+| truth-3 | 21 | 14 | 1 | 0 | 0 | 36 | 30 | 6 | 0 |
 
 ## Rows
 
@@ -98,7 +98,6 @@ Sorted by class, then owner, size and ID.
 | RFC8838-13-10 | `rfc8838.md` | Trickle new candidates after a pair has been nominated | violated | C | As RFC8838-13-6, after nomination (truth-3) | S | truth-3 |
 | RFC8838-13-6 | `rfc8838.md` | Convey more candidates after end-of-candidates | violated | C | mDNS rename re-announces candidates after end-of-candidates (truth-3) | S | truth-3 |
 | RFC8838-13-8 | `rfc8838.md` | Trickle new candidates in this session once end-of-candidates was ... | violated | C | As RFC8838-13-6 (truth-3) | S | truth-3 |
-| RFC9429-4.1.18-3 | `rfc9429.md` | New STUN/TURN servers or a new ICE candidate policy once a gathering ... | partial | C | needs-ice-restart requires a local description although gathering can run before one (truth-3) | S | truth-3 |
 | RFC9429-5.2.3.2-1 | `rfc9429.md` | VoiceActivityDetection true: CN codecs offered for each audio codec ... | partial | C | No CN added at other non-DTX codecs' clock rates (truth-3) | S | truth-3 |
 | WEBRTC-4.4.1.4-3 | `w3c-webrtc-pc.md` | Local description: never gather from administratively prohibited ... | partial | C | Fetch bad ports not applied to STUN/TURN server addresses (truth-3) | S | truth-3 |
 | WEBRTC-4.4.2-64 | `w3c-webrtc-pc.md` | Connections to ports on the Fetch bad-port list are prohibited | partial | C | Lite-agent remote update skips the bad-port check (truth-3) | S | truth-3 |
@@ -124,7 +123,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-60 rows: 14 of class B, 24 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+61 rows: 14 of class B, 25 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -162,6 +161,7 @@ Sorted by class, then owner, size and ID.
 | RFC9335-9.1-1 | `rfc9335.md` | a=cryptex: property attribute, no value, mux category TRANSPORT | C | tested |
 | RFC9429-3.5.3-1 | `rfc9429.md` | The ICE candidate policy can be changed mid-session | C | tested |
 | RFC9429-3.5.3-2 | `rfc9429.md` | Candidates the policy disallows are not exposed, used for checks, or ... | C | tested |
+| RFC9429-4.1.18-3 | `rfc9429.md` | New STUN/TURN servers or a new ICE candidate policy once a gathering ... | C | tested |
 | RFC9429-5.3.1-9 | `rfc9429.md` | Reject under balanced when not the first of its media type and not ... | C | tested |
 | RFC9429-8-2 | `rfc9429.md` | Hiding the public IP address is done by configuring relay-only ... | C | tested |
 | RFC9605-X-6 | `rfc9605.md` | A forwarder can route frames without reading the payload (dependency ... | C | tested |

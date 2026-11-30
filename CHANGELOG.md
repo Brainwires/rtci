@@ -520,6 +520,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **New STUN/TURN servers or a new ICE policy while gathering before any local description
+  give the first offer new ICE credentials** (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section
+  4.1.18 sets 'needs-ice-restart' "If an ICE gathering phase has already started or completed";
+  the bit required an applied local description, though gathering starts before one (the
+  application's host candidates, the engine's server probes). Row RFC9429-4.1.18-3.
+
 - **A mid-session `iceTransportPolicy` change reaches every transport** (`conf/truth-3-rtp-sdp-jsep`).
   `set_configuration` gave the new candidate types to the first transport's ICE agent only, while
   the new servers went to every transport: a section outside the BUNDLE group kept `all` under a
