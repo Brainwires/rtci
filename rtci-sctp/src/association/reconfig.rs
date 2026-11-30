@@ -903,11 +903,11 @@ impl Association {
             } else {
                 // Each stream named is taken out by key (perf-1: a pass over every stream
                 // remembered, each looked for in the list).
-                for id in &p.stream_identifiers {
+                // MUTATION: a pass over every stream remembered.
+                self.skipped_on_absent_streams.retain(|(id, _), _| {
                     work(1);
-                    self.skipped_on_absent_streams.remove(&(*id, false));
-                    self.skipped_on_absent_streams.remove(&(*id, true));
-                }
+                    !p.stream_identifiers.contains(id)
+                });
             }
             debug!(
                 "[{}] resetStream(): senderLastTSN={} <= peer_last_tsn={}",
