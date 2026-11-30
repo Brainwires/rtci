@@ -76,6 +76,8 @@ struct Server {
     other_family: bool,
     /// Refresh requests go unanswered.
     ignore_refresh: bool,
+    /// The signed Allocate is answered with this error code.
+    refuse_allocate: Option<u16>,
     held: Vec<(SocketAddr, SocketAddr, Message)>,
     /// What the server sends back: (from server address, to base, bytes).
     out: Vec<(SocketAddr, SocketAddr, Vec<u8>)>,
@@ -100,6 +102,7 @@ impl Server {
             silent: HashSet::new(),
             other_family: false,
             ignore_refresh: false,
+            refuse_allocate: None,
             held: vec![],
             out: vec![],
         })
@@ -131,6 +134,18 @@ impl Server {
     }
 
     fn answer(&self, to: SocketAddr, from: SocketAddr, request: &Message) -> Result<Vec<u8>> {
+        // A Binding request needs no credential (RFC 8489 section 9: the usage decides).
+        if request.typ.method == rtci::stun::message::METHOD_BINDING {
+            return self.reply(
+                request,
+                CLASS_SUCCESS_RESPONSE,
+                vec![Box::new(XorMappedAddress {
+                    ip: a("203.0.113.40:41000").ip(),
+                    port: 41000,
+                })],
+                false,
+            );
+        }
         let signed = request.contains(ATTR_MESSAGE_INTEGRITY);
         if !signed && !self.open {
             return self.reply(
@@ -145,6 +160,19 @@ impl Server {
                     Box::new(Realm::new(ATTR_REALM, REALM.to_owned())),
                 ],
                 false,
+            );
+        }
+        if request.typ.method == METHOD_ALLOCATE
+            && let Some(code) = self.refuse_allocate
+        {
+            return self.reply(
+                request,
+                CLASS_ERROR_RESPONSE,
+                vec![Box::new(ErrorCodeAttribute {
+                    code: rtci::stun::error_code::ErrorCode(code),
+                    reason: b"refused".to_vec(),
+                })],
+                signed,
             );
         }
         let attrs: Vec<Box<dyn Setter>> = match request.typ.method {
@@ -831,6 +859,92 @@ fn a_turn_server_is_allocated_on_from_every_interface() -> Result<()> {
         "{relayed:?}"
     );
     assert!(h.gathering_complete());
+    Ok(())
+}
+
+/// RFC 8445 section 5.1.1.2: "the agent SHOULD NOT generate transactions more frequently
+/// than one every Ta milliseconds", across server-reflexive and relayed gathering. A STUN and
+/// a `turn:` server: the Binding request and the Allocate leave 50 ms apart.
+#[test]
+fn a_binding_request_and_an_allocate_start_one_ta_apart() -> Result<()> {
+    let stun = a("192.0.2.30:3478");
+    let mut h = Harness::with_servers(
+        &["stun:192.0.2.30:3478", &format!("turn:{SERVER}")],
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .build(),
+        vec![a(SERVER)],
+    )?;
+    let t0 = h.now;
+    h.add_host(HOST)?;
+    let sent = |h: &Harness| {
+        let binding = h
+            .other
+            .iter()
+            .filter(|w| w.transport.peer_addr == stun)
+            .count();
+        // The first transaction to each server (the Allocate's 401 exchange counts once).
+        (
+            binding.min(1),
+            h.server.requests_of(METHOD_ALLOCATE).len().min(1),
+        )
+    };
+    h.run(t0 + Duration::from_millis(49))?;
+    let (binding, allocate) = sent(&h);
+    assert_eq!(
+        binding + allocate,
+        1,
+        "one transaction within Ta: {binding} {allocate}"
+    );
+    h.run(t0 + Duration::from_millis(60))?;
+    let (binding, allocate) = sent(&h);
+    assert!(
+        binding >= 1 && allocate >= 1,
+        "the other one Ta later: {binding} {allocate}"
+    );
+    Ok(())
+}
+
+/// RFC 8445 section 5.1.1.2: "If an Allocate request is rejected because the server lacks
+/// resources to fulfill it, the agent SHOULD instead send a Binding request to obtain a
+/// server-reflexive candidate." The `turn:` server answers the signed Allocate with 486 and
+/// 508: the engine sends it a Binding request from the base and announces the mapped address
+/// as a server-reflexive candidate; the end of gathering waits for it.
+#[test]
+fn a_turn_server_without_resources_is_asked_for_a_server_reflexive_candidate() -> Result<()> {
+    for code in [486u16, 508] {
+        let mut h = Harness::new(&format!("turn:{SERVER}"))?;
+        h.server.refuse_allocate = Some(code);
+        h.add_host(HOST)?;
+        h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+        h.run(h.now + Duration::from_secs(5))?;
+        assert!(
+            h.server
+                .requests_of(rtci::stun::message::METHOD_BINDING)
+                .iter()
+                .any(|(to, _)| *to == a(SERVER)),
+            "{code}: a Binding request to the server"
+        );
+        let srflx: Vec<String> = h
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                RTCPeerConnectionEvent::OnIceCandidateEvent(ev) => {
+                    ev.candidate.as_ref()?.to_json().ok().map(|i| i.candidate)
+                }
+                _ => None,
+            })
+            .filter(|c| c.contains("typ srflx"))
+            .collect();
+        assert!(
+            srflx
+                .iter()
+                .any(|c| c.contains("203.0.113.40 41000 typ srflx raddr 10.0.0.1 rport 4000")),
+            "{code}: {srflx:?}"
+        );
+        assert!(h.relayed().is_empty());
+        assert!(h.gathering_complete());
+    }
     Ok(())
 }
 

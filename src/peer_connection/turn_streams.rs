@@ -503,6 +503,11 @@ impl EngineTurn {
         })
     }
 
+    /// How many links there are (RFC 8445 section 14.3, `gathering_rto`).
+    pub(crate) fn link_count(&self) -> usize {
+        self.links.len()
+    }
+
     /// Whether `server` is held back at `now`.
     fn is_held_back(&self, server: SocketAddr, now: Instant) -> bool {
         self.held_back
@@ -1020,11 +1025,32 @@ impl RTCPeerConnection {
                     _ => continue,
                 }
             }
-            while let Some(addr) = self.streams.turn.links[index]
-                .race
-                .as_mut()
-                .and_then(|r| r.next_attempt(now))
-            {
+            loop {
+                // RFC 8445 section 5.1.1.2: "the agent SHOULD NOT generate transactions more
+                // frequently than one every Ta milliseconds", shared with the server-reflexive
+                // Binding requests (`srflx.rs`). A server's first attempt waits for the gate;
+                // the attempts after it within one race are paced by Happy Eyeballs (250 ms).
+                let first = {
+                    let l = &self.streams.turn.links[index];
+                    l.attempts.is_empty()
+                        && l.udp_attempts.is_empty()
+                        && l.dtls_attempts.is_empty()
+                        && l.client.is_none()
+                        && l.redirects == 0
+                };
+                if first && self.streams.srflx.ta_gate_closed(now) {
+                    break;
+                }
+                let Some(addr) = self.streams.turn.links[index]
+                    .race
+                    .as_mut()
+                    .and_then(|r| r.next_attempt(now))
+                else {
+                    break;
+                };
+                if first {
+                    self.streams.srflx.transaction_started(now);
+                }
                 if !self.address_allowed(addr, ice::AddressPurpose::StunTurnServer) {
                     debug!("TURN server {addr}: the address policy refuses it, not used");
                     if let Some(r) = self.streams.turn.links[index].race.as_mut() {
@@ -1550,6 +1576,12 @@ impl RTCPeerConnection {
             Some(ErrorCode(437)) => Some(Duration::from_secs(120)),
             _ => None,
         };
+        if matches!(code, Some(ErrorCode(486)) | Some(ErrorCode(508)))
+            && carrier == Carrier::Udp
+            && let (Some(base), Some(server)) = (base, server)
+        {
+            self.fall_back_to_binding(now, transport, base, server);
+        }
         if let (Some(hold), Some(server)) = (hold, server) {
             debug!("TURN server {server} held back for {hold:?}");
             self.streams
@@ -2092,7 +2124,18 @@ impl RTCPeerConnection {
 
     /// The TURN clients' and races' next timer.
     pub(crate) fn turn_poll_timeout(&mut self) -> Option<Instant> {
-        let mut next: Option<Instant> = None;
+        let now = self.pipeline_context.now;
+        // A first attempt held by the Ta gate is due when the gate opens.
+        let mut next: Option<Instant> = self.streams.srflx.ta_gate().filter(|gate| {
+            *gate > now
+                && self.streams.turn.links.iter().any(|l| {
+                    l.state == LinkState::Connecting
+                        && l.attempts.is_empty()
+                        && l.udp_attempts.is_empty()
+                        && l.dtls_attempts.is_empty()
+                        && l.client.is_none()
+                })
+        });
         for link in self.streams.turn.links.iter_mut() {
             let t = match link.state {
                 LinkState::Discovering(_) => link.discovery.as_ref().and_then(|d| d.poll_timeout()),
@@ -2621,6 +2664,7 @@ impl RTCPeerConnection {
     /// A DTLS handshake of link `index` completed: the race is won, the TURN client starts
     /// over the association, with UDP's retransmissions (RFC 7350 section 4).
     fn turn_dtls_won(&mut self, now: Instant, index: usize, base: SocketAddr, remote: SocketAddr) {
+        let gathering_rto = self.gathering_rto();
         let link = &mut self.streams.turn.links[index];
         if link.state != LinkState::Connecting {
             return;
@@ -2657,7 +2701,8 @@ impl RTCPeerConnection {
             username: link.url.username.clone(),
             password: link.url.password.clone(),
             realm: String::new(),
-            rto_in_ms: 0,
+            // RFC 8445 section 14.3 (`gathering_rto`).
+            rto_in_ms: u64::try_from(gathering_rto.as_millis()).unwrap_or(u64::MAX),
             allocation_refresh_interval_cap: self
                 .setting_engine
                 .turn_allocation_refresh_interval_cap,
@@ -2907,6 +2952,7 @@ impl RTCPeerConnection {
     /// Starts an unauthenticated Allocate to `addr` for the UDP link `index`, from the
     /// transport's UDP base of that family (RFC 8656 section 3.9). Returns whether it started.
     fn start_udp_attempt(&mut self, now: Instant, index: usize, addr: SocketAddr) -> bool {
+        let gathering_rto = self.gathering_rto();
         let transport = self.streams.turn.links[index].transport;
         let base = if self.streams.turn.links[index].extra_base {
             // Only a base no other link to the server uses: one allocation per interface.
@@ -2936,7 +2982,8 @@ impl RTCPeerConnection {
             username: link.url.username.clone(),
             password: link.url.password.clone(),
             realm: String::new(),
-            rto_in_ms: 0,
+            // RFC 8445 section 14.3 (`gathering_rto`).
+            rto_in_ms: u64::try_from(gathering_rto.as_millis()).unwrap_or(u64::MAX),
             allocation_refresh_interval_cap: self
                 .setting_engine
                 .turn_allocation_refresh_interval_cap,

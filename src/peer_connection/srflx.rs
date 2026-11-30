@@ -205,6 +205,22 @@ fn rejected_by_rfc8489(url: &Url) -> bool {
 }
 
 impl EngineSrflx {
+    /// When the next gathering transaction may start (RFC 8445 section 5.1.1.2, Ta), across
+    /// the engine's Binding requests and TURN Allocates.
+    pub(crate) fn ta_gate(&self) -> Option<Instant> {
+        self.last_start.map(|last| last + TA)
+    }
+
+    /// Whether a gathering transaction may not start at `now`.
+    pub(crate) fn ta_gate_closed(&self, now: Instant) -> bool {
+        self.ta_gate().is_some_and(|gate| now < gate)
+    }
+
+    /// A gathering transaction (a TURN Allocate) started at `now`.
+    pub(crate) fn transaction_started(&mut self, now: Instant) {
+        self.last_start = Some(now);
+    }
+
     pub(crate) fn new(
         urls: &[Url],
         mode: ReflexiveGathering,
@@ -424,6 +440,57 @@ impl RTCPeerConnection {
     }
 
     /// The local ufrag of `transport`'s current ICE generation.
+    /// RFC 8445 section 5.1.1.2: "If an Allocate request is rejected because the server lacks
+    /// resources to fulfill it, the agent SHOULD instead send a Binding request to obtain a
+    /// server-reflexive candidate." A `turn:` server over UDP that answered 486 or 508 is
+    /// asked for the mapped address of `base` with a Binding request, as a `stun:` server
+    /// would be (the end of gathering waits for it).
+    pub(crate) fn fall_back_to_binding(
+        &mut self,
+        now: Instant,
+        transport: TransportId,
+        base: SocketAddr,
+        server: SocketAddr,
+    ) {
+        if self.streams.srflx.mode != ReflexiveGathering::Engine
+            || self.streams.srflx.application_bases.contains(&base)
+        {
+            return;
+        }
+        let host = match server.ip() {
+            IpAddr::V6(ip) => format!("[{ip}]"),
+            IpAddr::V4(ip) => ip.to_string(),
+        };
+        let Ok(url) = Url::parse_url(&format!("stun:{host}:{}", server.port())) else {
+            return;
+        };
+        let ufrag = self.ice_username_fragment_of(transport);
+        if self.streams.srflx.probes.iter().any(|p| {
+            p.transport == transport && p.base == base && same_url(&p.url, &url) && p.ufrag == ufrag
+        }) {
+            return;
+        }
+        debug!("{server}: no resources for an allocation; a Binding request from {base}");
+        self.streams.srflx.probes.push(Probe {
+            transport,
+            base,
+            kind: Base::Udp,
+            url,
+            tls: false,
+            state: ProbeState::Pending,
+            race: None,
+            attempts: vec![],
+            query: None,
+            mapped: None,
+            discovery: None,
+            ufrag,
+            kept: None,
+            error: None,
+            refresh: None,
+        });
+        self.drive_srflx(now);
+    }
+
     fn ice_username_fragment_of(&self, transport: TransportId) -> String {
         self.ice_transport_of(transport)
             .agent
@@ -822,6 +889,15 @@ impl RTCPeerConnection {
         }
     }
 
+    /// RFC 8445 section 14.3: "During the ICE gathering phase, ICE agents SHOULD calculate the
+    /// RTO value using the following formula: RTO = MAX (500ms, Ta * (Num-Of-Cands))",
+    /// Num-Of-Cands being the server-reflexive and relay candidates: here the engine's
+    /// server-reflexive probes and TURN links, one candidate each at least.
+    pub(crate) fn gathering_rto(&self) -> Duration {
+        let candidates = self.streams.srflx.probes.len() + self.streams.turn.link_count();
+        Duration::from_millis(500).max(TA * u32::try_from(candidates).unwrap_or(u32::MAX))
+    }
+
     /// A client for one Binding transaction from `base` to `server`, its request written:
     /// the client and the request's transaction id.
     fn binding_client(
@@ -832,7 +908,9 @@ impl RTCPeerConnection {
         protocol: TransportProtocol,
     ) -> shared::error::Result<(Client, [u8; 12])> {
         let software = self.setting_engine.srflx_software();
-        let mut client = ClientBuilder::new().build(now, base, server, protocol)?;
+        let mut client = ClientBuilder::new()
+            .with_rto(self.gathering_rto())
+            .build(now, base, server, protocol)?;
         let request = binding_request(software.as_deref())?;
         let transaction = request.transaction_id.0;
         client.handle_write(TaggedMessage {

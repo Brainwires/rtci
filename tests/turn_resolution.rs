@@ -503,6 +503,8 @@ fn a_server_that_refused_for_good_is_not_asked_again_until_the_configuration_is_
         h.advance(Duration::from_secs(120))?;
         h.restart()?;
         assert_eq!(h.connects_to(SERVER), 1, "{code}: nor after minutes");
+        // A new server transaction waits one Ta (RFC 8445 section 5.1.1.2).
+        h.advance(Duration::from_millis(100))?;
         reconfigure(&mut h, PASS)?;
         h.restart()?;
         assert_eq!(
@@ -525,9 +527,13 @@ fn a_401_to_the_credentials_is_not_retried_until_they_change() -> Result<()> {
     assert_eq!(h.connects_to(SERVER), 1);
     h.restart()?;
     assert_eq!(h.connects_to(SERVER), 1, "not by a new generation");
+    // A new server transaction waits one Ta (RFC 8445 section 5.1.1.2).
+    h.advance(Duration::from_millis(100))?;
     reconfigure(&mut h, PASS)?;
     h.restart()?;
     assert_eq!(h.connects_to(SERVER), 1, "not with the same credentials");
+    // A new server transaction waits one Ta (RFC 8445 section 5.1.1.2).
+    h.advance(Duration::from_millis(100))?;
     reconfigure(&mut h, "another")?;
     h.restart()?;
     assert_eq!(h.connects_to(SERVER), 2, "with a new password");
@@ -549,6 +555,8 @@ fn a_server_that_answered_another_family_is_not_asked_again() -> Result<()> {
         1,
         "not asked again by a new generation"
     );
+    // A new server transaction waits one Ta (RFC 8445 section 5.1.1.2).
+    h.advance(Duration::from_millis(100))?;
     reconfigure(&mut h, PASS)?;
     h.restart()?;
     assert_eq!(

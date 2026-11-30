@@ -355,6 +355,27 @@ fn an_unanswered_request_is_retransmitted_and_gathering_ends_when_it_fails() -> 
     Ok(())
 }
 
+/// RFC 8445 section 14.3: "During the ICE gathering phase, ICE agents SHOULD calculate the
+/// RTO value using the following formula: RTO = MAX (500ms, Ta * (Num-Of-Cands))". Twelve STUN
+/// servers, one host candidate: twelve server-reflexive candidates on their way, so the RTO is
+/// 12 x 50 = 600 ms, and the first request is sent again 600 ms after it left, not 500.
+#[test]
+fn the_gathering_rto_grows_with_the_candidates_gathered() -> Result<()> {
+    let urls: Vec<String> = (10..22).map(|i| format!("stun:192.0.2.{i}:3478")).collect();
+    let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let mut h = Harness::new(&urls, SettingEngine::default())?;
+    let t0 = h.now;
+    h.add_host(HOST)?;
+    h.advance_to(t0 + Duration::from_millis(700));
+    let at: Vec<u128> = h
+        .requests_to(a("192.0.2.10:3478"))
+        .iter()
+        .map(|(t, _, _)| t.duration_since(t0).as_millis())
+        .collect();
+    assert_eq!(at, vec![0, 600], "RTO = 12 x Ta");
+    Ok(())
+}
+
 /// RFC 8445 section 5.1.1.2: gathering transactions start no faster than one per Ta (50 ms):
 /// two servers, the second request leaves 50 ms after the first.
 #[test]
