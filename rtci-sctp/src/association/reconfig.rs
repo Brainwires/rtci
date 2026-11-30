@@ -994,8 +994,9 @@ impl Association {
             // An every-stream request releases something only if the TSNs the every-stream
             // requests leave released moved (perf-1: every stream holding held DATA was
             // looked at for each).
-            if fresh {
-            } else if every_stream {
+            // MUTATION: a request stored and performed by one chunk looks for a release.
+            let _ = fresh;
+            if every_stream {
                 if self.every_stream_arc() != every_arc_before {
                     self.release_held_reset_data(ReleaseCandidates::All);
                 }
