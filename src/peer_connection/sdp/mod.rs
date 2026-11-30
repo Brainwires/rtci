@@ -1826,7 +1826,7 @@ impl RTCPeerConnection {
             // RFC 3264 section 5.1: the value of a ptime "MUST be greater than zero"; a
             // packet time of zero is not stated.
             let packet_time = media_engine.audio_packet_time;
-            if let Some(ptime) = packet_time.ptime.filter(|ptime| *ptime > 0) {
+            if let Some(ptime) = packet_time.ptime {
                 media = media.with_value_attribute(ATTR_KEY_PTIME.to_owned(), ptime.to_string());
             }
             if let Some(maxptime) = packet_time.maxptime.filter(|maxptime| *maxptime > 0) {
