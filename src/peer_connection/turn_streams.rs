@@ -733,16 +733,21 @@ fn any_of_family(addr: SocketAddr) -> SocketAddr {
 }
 
 impl RTCPeerConnection {
-    /// Starts the links not started yet, once there is a local description, and announces
-    /// the relayed candidates again for a new ICE generation.
+    /// Starts the links not started yet, once there is a local description (before one, the
+    /// pooled transport's while the ICE candidate pool is open: `candidate_pool`), and
+    /// announces the relayed candidates again for a new ICE generation.
     pub(crate) fn start_turn_links(&mut self) {
+        let pre_gathering = self.pre_gathering();
         if !(self.streams.turn.enabled
             || self.streams.turn.relay_gathering == RelayGathering::Engine)
             || self.is_closed()
-            || self.local_description().is_none()
+            || (self.local_description().is_none() && !pre_gathering)
         {
             return;
         }
+        // RFC 9429 section 4.1.1: before a local description the engine allocates only for
+        // the pool the application asked for.
+        let only = (self.local_description().is_none()).then_some(self.candidate_pool.transport);
         self.release_retired_turn_links();
         // Again for the links already retiring: an ICE restart taken back
         // (`Agent::revert_restart`) restores a session as it was before the withdrawal.
@@ -759,6 +764,9 @@ impl RTCPeerConnection {
         }
         let mut dropped = vec![];
         for transport in self.pipeline_context.transports.ids() {
+            if only.is_some_and(|pooled| pooled != transport) {
+                continue;
+            }
             let ufrag = self
                 .ice_transport_of(transport)
                 .agent
@@ -1694,6 +1702,30 @@ impl RTCPeerConnection {
         self.finish_deferred_gathering();
     }
 
+    /// Announces again the relayed candidates of `transport`'s links that have an allocation
+    /// (a pool filtered by a new candidate policy: the candidate is made under the policy in
+    /// force, its related address hidden under `relay`).
+    pub(crate) fn announce_relay_candidates_of(&mut self, transport: TransportId) {
+        for index in 0..self.streams.turn.links.len() {
+            let link = &self.streams.turn.links[index];
+            if link.transport == transport && link.relay.is_some() && !link.retiring {
+                self.announce_relay_candidate(index);
+            }
+        }
+    }
+
+    /// The relayed address(es) of `transport`'s links that have an allocation, with whether
+    /// each is a TCP allocation's.
+    pub(crate) fn relays_of(&self, transport: TransportId) -> Vec<(SocketAddr, bool)> {
+        self.streams
+            .turn
+            .links
+            .iter()
+            .filter(|l| l.transport == transport && !l.retiring)
+            .filter_map(|l| l.relay.map(|r| (r, l.relay_tcp)))
+            .collect()
+    }
+
     fn announce_relay_candidate(&mut self, index: usize) {
         let link = &self.streams.turn.links[index];
         let (Some(relay), Some(local)) = (link.relay, link.link_local) else {
@@ -1855,6 +1887,42 @@ impl RTCPeerConnection {
         for id in ended {
             self.streams.table.close(id);
         }
+    }
+
+    /// Takes the links of `transport` out of the engine and closes them (allocations over UDP
+    /// deleted with a Refresh of LIFETIME 0, RFC 8656 section 8), and forgets the servers its
+    /// generation took when `regather`, so that its links are made again from the
+    /// configuration's list (otherwise none is made again for the generation): a discarded
+    /// candidate pool (`candidate_pool`). Returns the relayed addresses the links had, and
+    /// whether each was a TCP allocation's.
+    pub(crate) fn forget_turn_links_of(
+        &mut self,
+        transport: TransportId,
+        regather: bool,
+    ) -> Vec<(SocketAddr, bool)> {
+        let mut gone = vec![];
+        let mut i = 0;
+        while i < self.streams.turn.links.len() {
+            if self.streams.turn.links[i].transport == transport
+                && !self.streams.turn.links[i].retiring
+            {
+                gone.push(self.streams.turn.links.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        let relays = gone
+            .iter()
+            .filter_map(|l| l.relay.map(|r| (r, l.relay_tcp)))
+            .collect();
+        self.close_turn_links(gone);
+        if regather {
+            self.streams.turn.made_for.remove(&transport);
+            self.streams.turn.servers.forget(transport);
+        }
+        let now = self.pipeline_context.now;
+        self.pump_turn_releases(now);
+        relays
     }
 
     /// Drops the links of transports a description removed, and their connections.

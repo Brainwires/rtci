@@ -408,6 +408,17 @@
 //! server-reflexive candidates of the STUN servers, the TURN allocations, the ICE-TCP
 //! candidates (through the stream interface).
 //!
+//! ### Pre-gathering: the ICE candidate pool
+//!
+//! With [`RTCConfigurationBuilder::with_ice_candidate_pool_size`](peer_connection::configuration::RTCConfigurationBuilder::with_ice_candidate_pool_size)
+//! above zero (W3C `iceCandidatePoolSize`, RFC 9429 section 3.5.4) the engine starts its STUN
+//! requests and TURN allocations before the first `set_local_description`, from the host
+//! candidates the application adds before it, and hands everything gathered so far out at
+//! once when the description is set. To use it, add the host candidates of the connection's
+//! first transport right after building it (no `sdp_mid` is needed; nothing is surfaced
+//! until the description), then create and set the description when the call starts. The
+//! TURN allocations' two round trips and the STUN round trip leave the call set-up.
+//!
 //! ### A transport that needs new candidates
 //!
 //! A new DTLS association over UDP runs on a new 3-tuple (RFC 8842 section 5.1: "a new

@@ -195,6 +195,19 @@ impl EngineStreams {
             || self.srflx.pending(transport, driver)
     }
 
+    /// The engine's bound passive and simultaneous-open ICE-TCP listeners of `transport`.
+    pub(crate) fn bound_tcp_listeners(&self, transport: TransportId) -> Vec<(SocketAddr, TcpType)> {
+        self.gathers
+            .iter()
+            .filter(|g| g.transport == transport)
+            .flat_map(|g| {
+                g.listeners
+                    .iter()
+                    .filter_map(|l| l.bound.map(|a| (a, l.tcp_type)))
+            })
+            .collect()
+    }
+
     /// Whether a listener of `transport` is still being bound.
     fn pending_listeners(&self, transport: TransportId) -> bool {
         self.gathers
@@ -639,6 +652,11 @@ impl RTCPeerConnection {
     /// listeners are being bound for a driver that serves them, so their candidates are not
     /// refused (RFC 8838 section 13); given at once otherwise.
     pub(crate) fn finish_local_gathering_after_streams(&mut self) {
+        // While the transport's candidates are pooled the end follows them out
+        // (`candidate_pool`).
+        if self.hold_end_of_candidates_in_pool() {
+            return;
+        }
         if !self.defer_end_of_gathering() {
             self.release_unserved_tcp_listeners();
             self.finish_local_gathering();

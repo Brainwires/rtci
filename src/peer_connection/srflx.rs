@@ -150,9 +150,23 @@ struct Probe {
     kept: Option<(StreamId, SocketAddr)>,
     /// The last error response a server address gave (code, reason), for `icecandidateerror`.
     error: Option<(u16, String)>,
+    /// Over UDP, the server address that answered, and when the Binding keep-alive of a pooled
+    /// candidate is due (`candidate_pool::POOL_KEEPALIVE`).
+    keepalive: Option<(SocketAddr, Instant)>,
 }
 
 impl Probe {
+    /// When this probe's Binding keep-alive is due: a UDP candidate of the pooled transport
+    /// `pooled`, answered and with no transaction under way.
+    fn keepalive_due(&self, pooled: Option<TransportId>) -> Option<Instant> {
+        let (_, at) = self.keepalive?;
+        (pooled == Some(self.transport)
+            && self.state == ProbeState::Done
+            && self.mapped.is_some()
+            && self.attempts.is_empty())
+        .then_some(at)
+    }
+
     fn url_string(&self) -> String {
         let host = if self.url.host.contains(':') {
             format!("[{}]", self.url.host)
@@ -311,9 +325,39 @@ impl EngineSrflx {
                 ufrag: ufrag.to_owned(),
                 kept: None,
                 error: None,
+                keepalive: None,
             });
         }
         found
+    }
+
+    /// Ends every probe of `transport` and forgets the servers its generation took (a
+    /// discarded candidate pool gathers anew from the configuration's list, RFC 9429 section
+    /// 4.1.18). Returns the connections to close and the mapped addresses announced for it,
+    /// each with whether it is a TCP candidate's.
+    fn forget_transport(
+        &mut self,
+        transport: TransportId,
+    ) -> (Vec<StreamId>, Vec<(SocketAddr, bool)>) {
+        let mut streams = vec![];
+        self.probes.retain(|p| {
+            if p.transport != transport {
+                return true;
+            }
+            streams.extend(p.attempts.iter().filter_map(|a| a.stream));
+            streams.extend(p.kept.map(|(id, _)| id));
+            false
+        });
+        let mut announced = vec![];
+        self.announced.retain(|(t, mapped, kind, _)| {
+            if *t != transport {
+                return true;
+            }
+            announced.push((*mapped, *kind != Base::Udp));
+            false
+        });
+        self.servers.forget(transport);
+        (streams, announced)
     }
 
     /// The application gathers for `base` itself: the engine's probes from it stop.
@@ -503,6 +547,49 @@ impl RTCPeerConnection {
         let bases = self.ice_transport().previous_association_addresses.clone();
         if !bases.is_empty() {
             self.streams.srflx.forget_bases(on, &bases);
+        }
+    }
+
+    /// Ends the probes of `transport` and closes their connections; the servers it took are
+    /// forgotten. Returns the mapped addresses announced for it, each with whether it is a
+    /// TCP candidate's (`candidate_pool`: the pool's candidates are gathered anew).
+    pub(crate) fn forget_srflx_of_transport(
+        &mut self,
+        transport: TransportId,
+    ) -> Vec<(SocketAddr, bool)> {
+        let (streams, announced) = self.streams.srflx.forget_transport(transport);
+        for id in streams {
+            self.streams.table.close(id);
+        }
+        announced
+    }
+
+    /// Probes again from every base of the active transport: its UDP host candidates and the
+    /// engine's bound passive and simultaneous-open ICE-TCP listeners (after
+    /// [`Self::forget_srflx_of_transport`], with the servers in force now).
+    pub(crate) fn gather_srflx_again(&mut self) {
+        if !self.srflx_wanted() {
+            return;
+        }
+        let on = self.pipeline_context.transports.active_id();
+        let hosts: Vec<ice::candidate::Candidate> = self
+            .ice_transport()
+            .agent
+            .get_local_candidates()
+            .iter()
+            .filter(|c| {
+                c.candidate_type() == ice::candidate::CandidateType::Host
+                    && !c.network_type().is_tcp()
+            })
+            .cloned()
+            .collect();
+        self.report_rejected_srflx_servers_after(|pc| {
+            for host in &hosts {
+                pc.gather_srflx_for_base(host);
+            }
+        });
+        for (addr, tcp_type) in self.streams.bound_tcp_listeners(on) {
+            self.gather_srflx_tcp(on, addr, tcp_type);
         }
     }
 
@@ -899,6 +986,14 @@ impl RTCPeerConnection {
         probe.state = ProbeState::Done;
         probe.mapped = Some(mapped);
         let winner = probe.attempts.remove(attempt);
+        // Over UDP, the server that answered keeps the NAT binding alive while the candidate
+        // is pooled (`candidate_pool`).
+        probe.keepalive = winner.stream.is_none().then(|| {
+            (
+                winner.server,
+                now + crate::peer_connection::candidate_pool::POOL_KEEPALIVE,
+            )
+        });
         let losers: Vec<Attempt> = std::mem::take(&mut probe.attempts);
         let (transport, base, kind, url) =
             (probe.transport, probe.base, probe.kind, probe.url_string());
@@ -1226,7 +1321,11 @@ impl RTCPeerConnection {
     pub(crate) fn srflx_poll_timeout(&mut self) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         let gate = self.streams.srflx.last_start.map(|last| last + TA);
+        let pooled = self.pooled_transport();
         for probe in self.streams.srflx.probes.iter_mut() {
+            if let Some(t) = probe.keepalive_due(pooled) {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
             if let ProbeState::Discovering(_) = probe.state
                 && let Some(t) = probe.discovery.as_ref().and_then(|d| d.poll_timeout())
             {
@@ -1256,6 +1355,24 @@ impl RTCPeerConnection {
     pub(crate) fn srflx_handle_timeout(&mut self, now: Instant) {
         if self.streams.srflx.probes.is_empty() {
             return;
+        }
+        // The Binding keep-alives of the pooled server-reflexive candidates that are due: a
+        // new transaction to the server that answered; a changed mapping is a new candidate.
+        let pooled = self.pooled_transport();
+        for index in 0..self.streams.srflx.probes.len() {
+            let probe = &mut self.streams.srflx.probes[index];
+            if probe.keepalive_due(pooled).is_none_or(|t| t > now) {
+                continue;
+            }
+            let Some((server, _)) = probe.keepalive else {
+                continue;
+            };
+            probe.keepalive = Some((
+                server,
+                now + crate::peer_connection::candidate_pool::POOL_KEEPALIVE,
+            ));
+            debug!("pooled srflx from {}: keep-alive to {server}", probe.base);
+            self.start_srflx_attempt(now, index, server);
         }
         for index in 0..self.streams.srflx.probes.len() {
             for attempt in (0..self.streams.srflx.probes[index].attempts.len()).rev() {

@@ -58,6 +58,13 @@ impl ServersInForce {
         !self.latest.is_empty() || self.taken.iter().any(|(_, _, l)| !l.is_empty())
     }
 
+    /// Forgets the list `transport`'s generation took: its next call takes the latest list
+    /// (a discarded candidate pool gathers anew from the new servers, RFC 9429 section
+    /// 4.1.18).
+    pub(crate) fn forget(&mut self, transport: TransportId) {
+        self.taken.retain(|(t, _, _)| *t != transport);
+    }
+
     /// Forgets the transports not in `ids`.
     pub(crate) fn retain_transports(&mut self, ids: &[TransportId]) {
         self.taken.retain(|(t, _, _)| ids.contains(t));
