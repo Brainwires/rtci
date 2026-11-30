@@ -1211,7 +1211,14 @@ impl ReassemblyQueue {
             self.note_ordered(key);
         }
         let limit = self.tsn_keys.key32(tsn);
-        while let Some(later) = self.ordered_lowest.first_after_below(key, limit) {
+        walked(self.ordered.len());
+        let found: Vec<u64> = self
+            .ordered
+            .range(key + 1..)
+            .filter(|(_, s)| s.lowest_tsn().is_some_and(|t| self.tsn_keys.key32(t) < limit))
+            .map(|(&k, _)| k)
+            .collect();
+        for later in found {
             if let Some(set) = self.ordered.remove(&later) {
                 dropped += set.fragment_count();
                 dropped_bytes += set.len();
