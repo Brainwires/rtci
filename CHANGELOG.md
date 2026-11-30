@@ -609,6 +609,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci-srtp/src/context/send_index_test.rs`.
   Performance: srtp-send-digest
 
+- **A NACK no longer costs a pass over everything the NACK responder remembers of earlier
+  repairs** (`conf/perf-1-gate-and-hot-paths`; `rtci-interceptor` `NackResponderInterceptor`).
+  Every NACK, every timeout, every pacer notice and every retransmission report ran
+  `expire_repairs`, a pass over what is remembered of each retransmission (up to the send
+  buffer's 1024 places, and the memory stays near full: without a round trip an entry ends only
+  when its packet's place is written again or after 4 s). The bench
+  `Interceptor/NackResponder/buffer+answer` measured 22 us per answer, and a connected peer can
+  put about 75 NACKs in one 1200-byte RTCP datagram: about 75 x 1024 entry visits per datagram
+  per video stream. What is remembered is now kept in a queue per state ordered by the instant
+  the state counts from, plus a note of the entries whose packet's place was written again, so
+  expiry visits an entry only when it ends or changes state; what it leaves is exactly what the
+  pass left (tested against a full pass over a copy). Every limit and behaviour is unchanged.
+  New bench: `Interceptor/NackResponder/nack-75-full-memory` (one datagram of 75 NACKs against
+  a full memory). Tests: `responder.rs`
+  `expiry_visits_an_entry_only_when_it_ends_or_changes_state_however_many_nacks_come`,
+  `expiry_leaves_what_a_pass_over_every_entry_leaves`.
+  Performance: nack-expiry-queue
+
 ### Documentation
 
 - **Every default that is not the RFC text states its ground, in a fixed order**

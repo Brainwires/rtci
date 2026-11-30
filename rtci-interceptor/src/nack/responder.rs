@@ -10,7 +10,7 @@ use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Builder for the NackResponderInterceptor.
@@ -506,7 +506,7 @@ struct LocalStream {
     /// Each entry names its packet by the serial, so the packet that has the 16-bit number a
     /// cycle later does not inherit it, and each ends by the clock (see [`RepairState`]).
     /// Never more entries than the send buffer has places.
-    repairs: HashMap<u16, Repair>,
+    repairs: Repairs,
     /// The sequence number each recent RTX packet of this stream was given → the packet it
     /// repairs and when the retransmission was made, oldest first in `repairs_order`: how
     /// RFC 8888 feedback, which reports the RTX stream under its own sequence numbers, names
@@ -521,7 +521,7 @@ struct LocalStream {
 }
 
 /// What is remembered of the retransmissions of one packet.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Repair {
     /// The packet: its serial in the stream.
     packet: u64,
@@ -552,6 +552,252 @@ enum RepairState {
     Overdue { left: Instant },
     /// Reported received at `reported`: requests are declined for [`DELIVERED_MEMORY`].
     Delivered { reported: Instant },
+}
+
+/// The packet the send buffer holds under `seq` (its serial), if any.
+fn held_packet(sent_at: &[Option<(u16, Instant, u64)>], seq: u16) -> Option<u64> {
+    sent_at[usize::from(seq) % sent_at.len()]
+        .filter(|(held, _, _)| *held == seq)
+        .map(|(_, _, serial)| serial)
+}
+
+/// What is remembered of the retransmissions of a stream's packets ([`Repair`] by sequence
+/// number), kept so that what ends by the clock or with its packet is ended without a pass over
+/// every entry.
+///
+/// An entry ends ([`NackResponderInterceptor::repair_ended`]) either by the clock, at an
+/// instant its state counts from plus a duration the same for every entry in that state at a
+/// given moment (the made instant plus [`IN_PACER_LIFETIME`], the departure plus the report
+/// wait or horizon, the report plus [`DELIVERED_MEMORY`]), or, outside the pacer, when the send
+/// buffer's place of its packet is written again. So each state keeps its entries ordered by
+/// that instant, and expiry takes them from the front while they are due: an entry is visited
+/// when it ends or changes state, not at every request. The entries whose place was written
+/// again are noted when it is ([`Repairs::written_over`]) and ended at the next expiry; one
+/// still in the pacer stays until its time (the pacer holds one retransmission per number,
+/// whatever packet has it) and is noted apart, for [`Repairs::retain_held`]. What expiry leaves
+/// is exactly what a pass over every entry left (review perf-1 item H2: that pass cost about
+/// 22 us per NACK with a full memory of 1024 entries, and a datagram can carry 75 NACKs).
+#[derive(Default)]
+struct Repairs {
+    entries: HashMap<u16, Repair>,
+    /// `(made, seq)` of the entries [`RepairState::InPacer`].
+    in_pacer: BTreeSet<(Instant, u16)>,
+    /// `(left, seq)` of the entries [`RepairState::Unreported`].
+    unreported: BTreeSet<(Instant, u16)>,
+    /// `(left, seq)` of the entries [`RepairState::Overdue`].
+    overdue: BTreeSet<(Instant, u16)>,
+    /// `(reported, seq)` of the entries [`RepairState::Delivered`].
+    delivered: BTreeSet<(Instant, u16)>,
+    /// Entries whose packet's place in the send buffer was written again since the last expiry.
+    written_over: Vec<u16>,
+    /// Entries in the pacer whose packet's place was written again: no longer of a packet held.
+    stale_in_pacer: HashSet<u16>,
+    /// Entries visited by [`Repairs::expire`]: the work expiry costs, which tests bound.
+    expiry_visits: u64,
+}
+
+impl Repairs {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, seq: u16) -> bool {
+        self.entries.contains_key(&seq)
+    }
+
+    fn get(&self, seq: u16) -> Option<&Repair> {
+        self.entries.get(&seq)
+    }
+
+    /// The queue of entries in `state`, and the instant the entry counts from there.
+    fn queue(&mut self, repair: &Repair) -> (&mut BTreeSet<(Instant, u16)>, Instant) {
+        match repair.state {
+            RepairState::InPacer => (&mut self.in_pacer, repair.made),
+            RepairState::Unreported { left } => (&mut self.unreported, left),
+            RepairState::Overdue { left } => (&mut self.overdue, left),
+            RepairState::Delivered { reported } => (&mut self.delivered, reported),
+        }
+    }
+
+    fn unqueue(&mut self, seq: u16, repair: &Repair) {
+        let (queue, at) = self.queue(repair);
+        queue.remove(&(at, seq));
+    }
+
+    fn enqueue(&mut self, seq: u16, repair: &Repair) {
+        let (queue, at) = self.queue(repair);
+        queue.insert((at, seq));
+    }
+
+    fn insert(&mut self, seq: u16, repair: Repair) {
+        if let Some(old) = self.entries.insert(seq, repair) {
+            self.unqueue(seq, &old);
+        }
+        self.stale_in_pacer.remove(&seq);
+        self.enqueue(seq, &repair);
+    }
+
+    fn remove(&mut self, seq: u16) -> Option<Repair> {
+        let repair = self.entries.remove(&seq)?;
+        self.unqueue(seq, &repair);
+        self.stale_in_pacer.remove(&seq);
+        Some(repair)
+    }
+
+    fn set_state(&mut self, seq: u16, state: RepairState) {
+        let Some(repair) = self.entries.get(&seq).copied() else {
+            return;
+        };
+        self.unqueue(seq, &repair);
+        let repair = Repair { state, ..repair };
+        self.entries.insert(seq, repair);
+        self.enqueue(seq, &repair);
+    }
+
+    fn clear(&mut self) {
+        let visits = self.expiry_visits;
+        *self = Repairs {
+            expiry_visits: visits,
+            ..Repairs::default()
+        };
+    }
+
+    /// The send buffer's place of `seq`, which held the packet `serial`, is written again: an
+    /// entry of that packet is no longer of a packet held.
+    fn written_over(&mut self, seq: u16, serial: u64) {
+        if let Some(repair) = self.entries.get(&seq)
+            && repair.packet == serial
+        {
+            self.written_over.push(seq);
+            if repair.state == RepairState::InPacer {
+                self.stale_in_pacer.insert(seq);
+            }
+        }
+    }
+
+    /// `repair` of `seq` brought up to `now` ([`NackResponderInterceptor::repair_ended`]):
+    /// ended (removed, `None`) or kept, in the state it is in now.
+    fn bring_up_to_date(
+        &mut self,
+        seq: u16,
+        packet: Option<u64>,
+        now: Instant,
+        wait: Duration,
+    ) -> Option<Repair> {
+        let mut repair = *self.entries.get(&seq)?;
+        let before = repair.state;
+        if NackResponderInterceptor::repair_ended(&mut repair, packet, now, wait) {
+            self.remove(seq);
+            return None;
+        }
+        if repair.state != before {
+            self.set_state(seq, repair.state);
+        }
+        Some(repair)
+    }
+
+    /// Takes from the front of `queue` the entries due at `now`: counted from `at`, `after`
+    /// has passed.
+    fn due(queue: &mut BTreeSet<(Instant, u16)>, now: Instant, after: Duration) -> Vec<u16> {
+        let mut due = Vec::new();
+        while let Some(&(at, seq)) = queue.first() {
+            // `now.saturating_duration_since(at) >= after`, for a positive `after`.
+            if at.checked_add(after).is_none_or(|end| now < end) {
+                break;
+            }
+            queue.pop_first();
+            due.push(seq);
+        }
+        due
+    }
+
+    /// Ends every entry that ran out by `now` ([`NackResponderInterceptor::repair_ended`] with
+    /// the report wait `wait`), and turns the waits for a report that ran out into
+    /// [`RepairState::Overdue`]: what a pass over every entry did, visiting only these.
+    fn expire(&mut self, sent_at: &[Option<(u16, Instant, u64)>], now: Instant, wait: Duration) {
+        // Outside the pacer an entry ends with its packet.
+        for seq in std::mem::take(&mut self.written_over) {
+            self.expiry_visits += 1;
+            if let Some(repair) = self.entries.get(&seq)
+                && repair.state != RepairState::InPacer
+                && held_packet(sent_at, seq) != Some(repair.packet)
+            {
+                self.remove(seq);
+            }
+        }
+        let horizon = crate::RETRANSMISSION_REPORT_HORIZON.max(wait);
+        let queues = [
+            (Self::due(&mut self.in_pacer, now, IN_PACER_LIFETIME), false),
+            // The wait for the report is never longer than the horizon: an entry not due here
+            // has not ended by the clock either.
+            (Self::due(&mut self.unreported, now, wait), true),
+            (Self::due(&mut self.overdue, now, horizon), false),
+            (Self::due(&mut self.delivered, now, DELIVERED_MEMORY), false),
+        ];
+        for (due, may_go_on) in queues {
+            for seq in due {
+                self.expiry_visits += 1;
+                // Out of its queue already; back in the right one if it goes on.
+                let Some(mut repair) = self.entries.get(&seq).copied() else {
+                    continue;
+                };
+                if may_go_on
+                    && !NackResponderInterceptor::repair_ended(
+                        &mut repair,
+                        held_packet(sent_at, seq),
+                        now,
+                        wait,
+                    )
+                {
+                    self.entries.insert(seq, repair);
+                    self.enqueue(seq, &repair);
+                } else {
+                    self.entries.remove(&seq);
+                    self.stale_in_pacer.remove(&seq);
+                }
+            }
+        }
+    }
+
+    /// Drops every entry whose packet the send buffer no longer holds under its number,
+    /// whatever its state.
+    fn retain_held(&mut self, sent_at: &[Option<(u16, Instant, u64)>]) {
+        let candidates: Vec<u16> = std::mem::take(&mut self.written_over)
+            .into_iter()
+            .chain(self.stale_in_pacer.iter().copied())
+            .collect();
+        for seq in candidates {
+            if let Some(repair) = self.entries.get(&seq)
+                && held_packet(sent_at, seq) != Some(repair.packet)
+            {
+                self.remove(seq);
+            }
+        }
+        self.stale_in_pacer.clear();
+    }
+
+    /// Every entry, in no order (tests).
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (&u16, &Repair)> {
+        self.entries.iter()
+    }
+
+    /// Whether every entry is in the queue of its state under its instant, and nothing else is.
+    #[cfg(test)]
+    fn consistent(&self) -> bool {
+        let queued =
+            self.in_pacer.len() + self.unreported.len() + self.overdue.len() + self.delivered.len();
+        queued == self.entries.len()
+            && self.entries.iter().all(|(seq, repair)| {
+                let key = |at: Instant| (at, *seq);
+                match repair.state {
+                    RepairState::InPacer => self.in_pacer.contains(&key(repair.made)),
+                    RepairState::Unreported { left } => self.unreported.contains(&key(left)),
+                    RepairState::Overdue { left } => self.overdue.contains(&key(left)),
+                    RepairState::Delivered { reported } => self.delivered.contains(&key(reported)),
+                }
+            })
+    }
 }
 
 impl LocalStream {
@@ -650,16 +896,10 @@ impl LocalStream {
     /// send buffer's places: when they are all taken, those whose packet the buffer no longer
     /// holds go (there is one, since a packet the buffer holds is being added).
     fn remember_repair(&mut self, sequence_number: u16, repair: Repair) {
-        if self.repairs.len() >= self.sent_at.len() && !self.repairs.contains_key(&sequence_number)
-        {
-            let sent_at = &self.sent_at;
-            self.repairs.retain(|sequence_number, repair| {
-                sent_at[usize::from(*sequence_number) % sent_at.len()].is_some_and(
-                    |(held, _, serial)| held == *sequence_number && serial == repair.packet,
-                )
-            });
+        if self.repairs.len() >= self.sent_at.len() && !self.repairs.contains_key(sequence_number) {
+            self.repairs.retain_held(&self.sent_at);
         }
-        if self.repairs.len() < self.sent_at.len() || self.repairs.contains_key(&sequence_number) {
+        if self.repairs.len() < self.sent_at.len() || self.repairs.contains_key(sequence_number) {
             self.repairs.insert(sequence_number, repair);
         }
     }
@@ -1256,7 +1496,7 @@ impl NackResponderInterceptor {
                 return None;
             }
             let stream = self.streams.get(&entry.ssrc)?;
-            let repair = stream.repairs.get(&entry.sequence_number)?;
+            let repair = stream.repairs.get(entry.sequence_number)?;
             match repair.state {
                 RepairState::Unreported { left }
                     if stream.packet(entry.sequence_number) == Some(repair.packet) =>
@@ -1633,7 +1873,7 @@ impl NackResponderInterceptor {
                     self.originals.forget(at, packet.marshal_size());
                     stream.sent_at[slot] = None;
                 }
-                stream.repairs.remove(&seq);
+                stream.repairs.remove(seq);
             }
         }
         let before = self.pending.len();
@@ -1838,16 +2078,18 @@ impl NackResponderInterceptor {
                 continue;
             };
             let packet = stream.packet(seq);
-            if let Some(repair) = stream.repairs.get_mut(&seq)
+            if let Some(repair) = stream.repairs.get(seq).copied()
                 && repair.state == RepairState::InPacer
             {
                 if packet == Some(repair.packet) {
-                    repair.state = RepairState::Unreported { left: now };
+                    stream
+                        .repairs
+                        .set_state(seq, RepairState::Unreported { left: now });
                     stream.last_retransmit.insert(seq, now);
                 } else {
                     // The packet it repaired is no longer held: nothing of it is asked for
                     // again, and the packet that has the number now starts afresh.
-                    stream.repairs.remove(&seq);
+                    stream.repairs.remove(seq);
                 }
             }
         }
@@ -1857,10 +2099,10 @@ impl NackResponderInterceptor {
                 .and_then(|media| self.streams.get_mut(&media))
                 && stream
                     .repairs
-                    .get(&seq)
+                    .get(seq)
                     .is_some_and(|repair| repair.state == RepairState::InPacer)
             {
-                stream.repairs.remove(&seq);
+                stream.repairs.remove(seq);
             }
         }
         // A pacer drops what waited its queue time bound and says so; anything older than
@@ -1878,12 +2120,7 @@ impl NackResponderInterceptor {
         let wait = self.report_wait();
         let stream = self.streams.get_mut(&ssrc)?;
         let packet = stream.packet(seq);
-        let repair = stream.repairs.get_mut(&seq)?;
-        if Self::repair_ended(repair, packet, now, wait) {
-            stream.repairs.remove(&seq);
-            return None;
-        }
-        Some(*repair)
+        stream.repairs.bring_up_to_date(seq, packet, now, wait)
     }
 
     /// Brings `repair`, of the packet `packet` holds now, up to `now`; whether it is over.
@@ -1918,13 +2155,7 @@ impl NackResponderInterceptor {
         let wait = self.report_wait();
         let horizon = IN_PACER_LIFETIME + crate::RETRANSMISSION_REPORT_HORIZON.max(wait);
         for stream in self.streams.values_mut() {
-            let sent_at = &stream.sent_at;
-            stream.repairs.retain(|seq, repair| {
-                let packet = sent_at[usize::from(*seq) % sent_at.len()]
-                    .filter(|(held, _, _)| held == seq)
-                    .map(|(_, _, serial)| serial);
-                !Self::repair_ended(repair, packet, now, wait)
-            });
+            stream.repairs.expire(&stream.sent_at, now, wait);
             while let Some(&(rtx_sequence, made)) = stream.repairs_order.front() {
                 if now.saturating_duration_since(made) < horizon {
                     break;
@@ -2016,12 +2247,12 @@ impl NackResponderInterceptor {
                 && self.holds(media, seq, repair.packet)
                 && reported.sent >= repair.first_made
                 && !matches!(repair.state, RepairState::Delivered { .. })
-                && let Some(repair) = self
-                    .streams
-                    .get_mut(&media)
-                    .and_then(|stream| stream.repairs.get_mut(&seq))
+                && let Some(stream) = self.streams.get_mut(&media)
+                && stream.repairs.contains_key(seq)
             {
-                repair.state = RepairState::Delivered { reported: now };
+                stream
+                    .repairs
+                    .set_state(seq, RepairState::Delivered { reported: now });
                 delivered.push((media, seq));
             }
         }
@@ -2040,7 +2271,7 @@ impl NackResponderInterceptor {
                 )
                 && let Some(stream) = self.streams.get_mut(&media)
             {
-                stream.repairs.remove(&seq);
+                stream.repairs.remove(seq);
             }
         }
         if !delivered.is_empty() {
@@ -2553,6 +2784,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
             stream.last_sent = Some((rtp_packet.header.sequence_number, msg.now));
             stream.written += 1;
             let slot = usize::from(rtp_packet.header.sequence_number) % stream.sent_at.len();
+            if let Some((held, _, serial)) = stream.sent_at[slot] {
+                // What is remembered of that packet's repair no longer has a packet.
+                stream.repairs.written_over(held, serial);
+            }
             stream.sent_at[slot] =
                 Some((rtp_packet.header.sequence_number, msg.now, stream.written));
             stream.retransmit_budget =
@@ -2650,7 +2885,7 @@ impl Interceptor for NackResponderInterceptor {
                     retransmit_budget_max: usize::from(self.size),
                     sent_at: vec![None; usize::from(self.size).max(1)],
                     written: 0,
-                    repairs: HashMap::new(),
+                    repairs: Repairs::default(),
                     repairs_by_rtx: HashMap::new(),
                     repairs_order: VecDeque::new(),
                     video: !info.mime_type.to_ascii_lowercase().starts_with("audio/"),
@@ -2841,6 +3076,231 @@ mod tests {
         assert_eq!([0; 5], remembered(&responder));
     }
 
+    /// A responder with a send buffer of `size` places, retransmitting without a rate limit.
+    fn responder_of(size: u16) -> NackResponderInterceptor {
+        let mut responder = NackResponderBuilder::new()
+            .with_size(size)
+            .with_rate_limit(RetransmissionRateLimit::Unlimited)
+            .build();
+        responder.bind_local_stream(&StreamInfo {
+            ssrc: SSRC,
+            ssrc_rtx: Some(RTX_SSRC),
+            payload_type_rtx: Some(97),
+            payload_type: 96,
+            rtcp_feedback: vec![RTCPFeedback {
+                typ: "nack".to_string(),
+                parameter: String::new(),
+            }],
+            ..Default::default()
+        });
+        responder
+    }
+
+    fn nack_of(now: Instant, asked: &[u16]) -> TaggedPacket {
+        tagged(
+            now,
+            AttributedPacket::new(Packet::Rtcp(vec![Box::new(TransportLayerNack {
+                sender_ssrc: 1,
+                media_ssrc: SSRC,
+                nacks: nack_pairs_from_sequence_numbers(asked),
+            })])),
+        )
+    }
+
+    /// One datagram with a NACK of its own for each of `asked` (a compound RTCP packet).
+    fn nacks_of(now: Instant, asked: impl Iterator<Item = u16>) -> TaggedPacket {
+        tagged(
+            now,
+            AttributedPacket::new(Packet::Rtcp(
+                asked
+                    .map(|seq| {
+                        Box::new(TransportLayerNack {
+                            sender_ssrc: 1,
+                            media_ssrc: SSRC,
+                            nacks: nack_pairs_from_sequence_numbers(&[seq]),
+                        }) as Box<dyn rtcp::Packet>
+                    })
+                    .collect(),
+            )),
+        )
+    }
+
+    fn expiry_visits(responder: &NackResponderInterceptor) -> u64 {
+        responder.streams[&SSRC].repairs.expiry_visits
+    }
+
+    /// With what is remembered of repairs filling every place of a 1024-packet send buffer, a
+    /// datagram of 75 NACKs (about what a 1200-byte compound RTCP packet holds) and timeouts
+    /// cost expiry no pass over that memory: an entry is visited when it ends or changes state,
+    /// and only then. Each NACK and each timeout used to visit every entry (review perf-1 H2:
+    /// about 22 us an answer, 75 x 1024 visits a datagram).
+    #[test]
+    fn expiry_visits_an_entry_only_when_it_ends_or_changes_state_however_many_nacks_come() {
+        const SIZE: u16 = 1024;
+        let mut responder = responder_of(SIZE);
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        for seq in 0..SIZE {
+            original(&mut responder, at(0), seq);
+        }
+        while responder.poll_write().is_some() {}
+        // Every packet asked for and retransmitted: a repair remembered in every place.
+        for chunk in (0..SIZE).collect::<Vec<_>>().chunks(64) {
+            responder.handle_read(nack_of(at(10), chunk)).unwrap();
+            while responder.poll_write().is_some() {}
+        }
+        let remembered = responder.streams[&SSRC].repairs.len();
+        assert_eq!(
+            usize::from(SIZE),
+            remembered,
+            "precondition: the memory is full"
+        );
+
+        let before = expiry_visits(&responder);
+        // 75 NACKs in one datagram, eight times, and timeouts between them: nothing ends.
+        for round in 0..8u16 {
+            responder
+                .handle_read(nacks_of(
+                    at(20 + u64::from(round)),
+                    (0..75).map(|i| (i * 13 + round) % SIZE),
+                ))
+                .unwrap();
+            responder.handle_timeout(at(20 + u64::from(round))).unwrap();
+            while responder.poll_write().is_some() {}
+        }
+        assert_eq!(
+            usize::from(SIZE),
+            responder.streams[&SSRC].repairs.len(),
+            "nothing ended yet"
+        );
+        let nacks_cost = expiry_visits(&responder) - before;
+        assert!(
+            nacks_cost == 0,
+            "600 NACKs and 8 timeouts visited {nacks_cost} remembered repairs, none of which ended"
+        );
+
+        // The clock: past the wait for a report (1 s without a round trip) every entry becomes
+        // overdue, past the horizon (4 s) every one ends. Each is visited once for each.
+        responder.handle_timeout(at(1_500)).unwrap();
+        responder.handle_timeout(at(10_000)).unwrap();
+        assert_eq!(0, responder.streams[&SSRC].repairs.len());
+        let total = expiry_visits(&responder) - before;
+        assert!(
+            total <= 2 * u64::from(SIZE),
+            "{total} visits to end {SIZE} entries"
+        );
+    }
+
+    /// What a pass over every entry leaves, computed from a copy: the old `expire_repairs`.
+    fn expired_by_a_full_pass(
+        responder: &NackResponderInterceptor,
+        now: Instant,
+    ) -> HashMap<u16, Repair> {
+        let wait = responder.report_wait();
+        let stream = &responder.streams[&SSRC];
+        let mut entries: HashMap<u16, Repair> = stream
+            .repairs
+            .iter()
+            .map(|(seq, repair)| (*seq, *repair))
+            .collect();
+        entries.retain(|seq, repair| {
+            !NackResponderInterceptor::repair_ended(
+                repair,
+                held_packet(&stream.sent_at, *seq),
+                now,
+                wait,
+            )
+        });
+        entries
+    }
+
+    /// Expiry leaves exactly what a pass over every entry left, through requests, reports
+    /// (received and lost, true and not), the pacer's notices, round trips that move the report
+    /// wait, packets written over and timeouts at any instant: checked against a full pass over
+    /// a copy before each timeout. And every entry whose packet is no longer held is one expiry
+    /// or `retain_held` will find.
+    #[test]
+    fn expiry_leaves_what_a_pass_over_every_entry_leaves() {
+        let mut responder = responder_of(SIZE);
+        let base = Instant::now();
+        let mut checked = 0;
+        let mut removed = 0;
+        for step in 0..6_000u32 {
+            let now = base + Duration::from_micros(700) * step;
+            let seq = step as u16;
+            original(&mut responder, now, seq);
+            if step % 2 == 0 {
+                let asked: Vec<u16> = (1..20u16)
+                    .map(|back| seq.wrapping_sub(back * 3 + (step as u16 % 5)))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                responder.handle_read(nack_of(now, &asked)).unwrap();
+            }
+            let mut message = AttributedPacket::new(Packet::Rtcp(vec![]));
+            let reported = |back: u16| crate::ReportedRetransmission {
+                ssrc: RTX_SSRC,
+                sequence_number: seq.wrapping_sub(back),
+                sent: now - Duration::from_millis(u64::from(back % 7) * 20),
+            };
+            if step % 3 == 1 {
+                message.add(Attribute::Custom(Arc::new(
+                    crate::RetransmissionsReported {
+                        received: (5..15).map(reported).collect(),
+                        lost: (15..25).map(reported).collect(),
+                    },
+                )));
+            }
+            if step % 5 == 2 && step < 4_000 {
+                message.add(Attribute::Custom(Arc::new(crate::RetransmissionsLeft {
+                    departed: (3..30)
+                        .map(|back| (RTX_SSRC, seq.wrapping_sub(back)))
+                        .collect(),
+                    dropped: vec![(RTX_SSRC, seq.wrapping_sub(31))],
+                })));
+            }
+            responder.handle_read(tagged(now, message)).unwrap();
+            if step % 400 == 0 {
+                // The report wait follows the round trip.
+                responder.round_trip_time =
+                    Some(Duration::from_millis(u64::from(step % 1_200) / 2 + 1));
+            }
+            while responder.poll_write().is_some() {}
+            while responder.poll_read().is_some() {}
+
+            let stream = &responder.streams[&SSRC];
+            for (seq, repair) in stream.repairs.iter() {
+                if held_packet(&stream.sent_at, *seq) != Some(repair.packet) {
+                    assert!(
+                        stream.repairs.written_over.contains(seq)
+                            || stream.repairs.stale_in_pacer.contains(seq),
+                        "step {step}: the repair of {seq} has no packet and nothing notes it"
+                    );
+                }
+            }
+            if step % 7 == 3 {
+                // Now and then far ahead, the clock alone ending much.
+                let later = now + Duration::from_millis(u64::from(step % 11) * 450);
+                let expected = expired_by_a_full_pass(&responder, later);
+                let before = responder.streams[&SSRC].repairs.len();
+                responder.expire_repairs(later);
+                let repairs = &responder.streams[&SSRC].repairs;
+                let left: HashMap<u16, Repair> = repairs
+                    .iter()
+                    .map(|(seq, repair)| (*seq, *repair))
+                    .collect();
+                assert_eq!(expected, left, "step {step}");
+                assert!(repairs.consistent(), "step {step}");
+                checked += 1;
+                removed += before - left.len();
+            }
+        }
+        assert!(
+            checked > 800 && removed > 100,
+            "{checked} checks, {removed} ended"
+        );
+    }
+
     /// What is remembered of a repair ends with the engine's clock at a timeout, with no
     /// request and no report to end it: a retransmission reported received is forgotten four
     /// seconds after the report.
@@ -2880,7 +3340,7 @@ mod tests {
         let state = |responder: &NackResponderInterceptor| {
             responder.streams[&SSRC]
                 .repairs
-                .get(&3)
+                .get(3)
                 .map(|repair| repair.state)
         };
         assert_eq!(

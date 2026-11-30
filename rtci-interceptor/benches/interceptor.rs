@@ -10,7 +10,11 @@
 //!   the figure is the pacer's bookkeeping, not its schedule (`tests/pacing.rs` holds that).
 //! * `NackResponder/buffer` is the cost the responder adds to every packet sent: it keeps a copy
 //!   for retransmission. `NackResponder/buffer+answer` adds a NACK for a packet sent 16 packets
-//!   earlier and the retransmission it makes.
+//!   earlier and the retransmission it makes. `NackResponder/nack-75-full-memory` is a datagram
+//!   of 75 NACKs (about what a 1200-byte compound RTCP packet holds), each for a packet 128
+//!   packets back, with what is remembered of earlier repairs filling the send buffer's 1024
+//!   places, with the 75 packets written before it: each NACK used to cost a pass over every
+//!   remembered repair.
 //! * `Gcc/feedback-10` is the estimator's handling of one feedback report naming ten packets (a
 //!   100 ms feedback interval at about 1 Mbit/s).
 //! * `Ulpfec/encode-10x1200` makes one ULPFEC packet over ten 1200-byte media packets.
@@ -67,6 +71,28 @@ fn nack(now: Instant, sequence_number: u16) -> TaggedPacket {
                 lost_packets: 0,
             }],
         })])),
+    }
+}
+
+/// One compound RTCP packet with a NACK of its own for each of `sequence_numbers`.
+fn nacks(now: Instant, sequence_numbers: impl Iterator<Item = u16>) -> TaggedPacket {
+    TaggedPacket {
+        now,
+        transport: TransportContext::default(),
+        message: AttributedPacket::new(Packet::Rtcp(
+            sequence_numbers
+                .map(|packet_id| {
+                    Box::new(TransportLayerNack {
+                        sender_ssrc: 1,
+                        media_ssrc: SSRC,
+                        nacks: vec![NackPair {
+                            packet_id,
+                            lost_packets: 0,
+                        }],
+                    }) as Box<dyn rtcp::Packet>
+                })
+                .collect(),
+        )),
     }
 }
 
@@ -183,6 +209,50 @@ fn nack_responder(c: &mut Criterion) {
     });
 }
 
+/// 75 NACKs in one datagram against a full memory of repairs (see the module documentation).
+fn nack_responder_full_memory(c: &mut Criterion) {
+    const PER_DATAGRAM: u16 = 75;
+    const BACK: u16 = 128;
+    let payload = Bytes::from(vec![0u8; 100]);
+    let mut chain = NackResponderBuilder::new()
+        .with_rate_limit(rtci_interceptor::RetransmissionRateLimit::Unlimited)
+        .build();
+    chain.bind_local_stream(&video_stream());
+    let mut now = Instant::now();
+    let mut sequence_number = 0u16;
+    let mut round = |chain: &mut rtci_interceptor::NackResponderInterceptor, now: &mut Instant| {
+        *now += Duration::from_millis(1);
+        for _ in 0..PER_DATAGRAM {
+            sequence_number = sequence_number.wrapping_add(1);
+            chain
+                .handle_write(video_packet(*now, sequence_number, &payload))
+                .unwrap();
+        }
+        drain(chain);
+        let newest = sequence_number;
+        chain
+            .handle_read(nacks(
+                *now,
+                (0..PER_DATAGRAM).map(|i| newest.wrapping_sub(BACK + i)),
+            ))
+            .unwrap();
+        drain(chain)
+    };
+    // Fill the memory: every place of the send buffer has a repair remembered.
+    for _ in 0..40 {
+        round(&mut chain, &mut now);
+    }
+    assert_eq!(
+        usize::from(PER_DATAGRAM),
+        round(&mut chain, &mut now),
+        "every NACK was answered"
+    );
+
+    c.bench_function("Interceptor/NackResponder/nack-75-full-memory", |b| {
+        b.iter(|| round(&mut chain, &mut now));
+    });
+}
+
 fn gcc(c: &mut Criterion) {
     const PACKETS: u64 = 10;
     const SPACING: Duration = Duration::from_millis(10);
@@ -248,5 +318,12 @@ fn ulpfec(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, pacer, nack_responder, gcc, ulpfec);
+criterion_group!(
+    benches,
+    pacer,
+    nack_responder,
+    nack_responder_full_memory,
+    gcc,
+    ulpfec
+);
 criterion_main!(benches);
