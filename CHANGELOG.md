@@ -68,26 +68,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
-- **Video offers RFC 8627 FlexFEC by default** (`conf/fec-19-flexfec-offered-by-default`; RFC
-  8854 sections 5.1 and 5.2; audit rows RFC8854-5.1-1 and -5.2-1 `partial` -> `tested`):
-  `DefaultInterceptorOptions::video_flexfec` is `true` (the `Chrome` profile keeps `false`), so
-  the default set registers `video/flexfec` (49, `repair-window=10000000`) and the RFC 8627
-  coder, and every video offer lists it beside RTX with an `a=ssrc-group:FEC-FR`. RFC 8627
-  section 1.1.7 is kept: two engines with the default answer each other with FlexFEC alone, so
-  between them there is no RTX stream: a lost packet is retransmitted as a FlexFEC
-  retransmission (R=1, RFC 8627 section 4.2.2.3) on the repair stream, by the NACK responder
-  with everything it does for RTX (rate limit, give-up at a collapse, pacer accounting,
-  duplicate suppression; the pacer and the transport-wide sequence numbering read such a
-  packet's source SSRC and sequence number), FEC is sent only beyond the 150 ms latency
-  budget (RFC 8854 section 8), probe clusters are filled with FlexFEC, and an application that
-  reads RTX (`encodings[].rtx`, the RTX statistics) finds none. Before (a retransmission under
-  the media SSRC) the congestion controller read each repaired loss as a late arrival: the
-  retransmission keeps the original's transport-wide number. Browsers do not know `flexfec` and answer RTX as before. The
-  repair stream's first sequence number and timestamp are drawn from `rand`, as the RTX
-  stream's first sequence number is (the seeded `DefaultInterceptorOptions::rtcp_random` is
-  for the RTCP report times). A FlexFEC retransmission carries the packet as it left (Fixed,
-  below).
-  Performance: flexfec-default
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
@@ -421,6 +401,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **RFC 8627 FlexFEC with FlexFEC retransmission, behind `DefaultInterceptorOptions::video_flexfec`**
+  (`conf/fec-19-flexfec-offered-by-default`; RFC 8854 sections 5.1, 5.2 and 8, RFC 8627 sections
+  1.1.7 and 4.2.2.3; audit rows RFC8854-5.1-1 and -5.2-1 `partial` -> `setting`, measured). With
+  the setting (on in `StrictRfc`; off by default and in `Chrome`) video offers `video/flexfec` (49,
+  `repair-window=10000000`) beside RTX with an `a=ssrc-group:FEC-FR`; two engines with it answer
+  each other FlexFEC alone (RFC 8627 1.1.7), and a stream so negotiated is now repaired by FlexFEC
+  retransmissions (R=1) on the repair stream: the NACK responder sends them with everything it
+  does for RTX (rate limit, give-up at a collapse, pacer accounting, duplicate suppression), the
+  pacer and the transport-wide numbering key them by the source packet they carry, and the repair
+  stream's sequence numbers are one space with the encoder's repair packets. Before, such a stream
+  was retransmitted under the media SSRC, which kept the original's transport-wide number, so the
+  congestion controller read each repaired loss as a late arrival. Not the default: libwebrtc
+  offers no FlexFEC (field trial only), and with it as the default the capacity instrument broke
+  the merge-point rule (run 46361759550; docs/performance.md row `flexfec-default`;
+  docs/conformance.md, "Standing departures from a SHOULD"). No change for a default peer.
 - `FecRate::with_source_rate_first`, `source_rate_first`, `on_media_sent`, `media_bitrate`;
   `with_source_rate_first` on `FlexFecSendBuilder`, `FlexFec03SendBuilder` and
   `UlpfecSendBuilder` (`rtci-interceptor`). Additive

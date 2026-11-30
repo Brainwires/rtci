@@ -518,16 +518,15 @@ pub struct DefaultInterceptorOptions {
     /// exact (those values zero) instead of carrying XOR noise in them.
     pub ulpfec_zero_mutable_extensions: bool,
     /// Whether video offers RFC 8627 FlexFEC (`video/flexfec`) and the chain sends and
-    /// recovers it ([`configure_video_flexfec`]). `true` by default and in the `StrictRfc`
-    /// profile; `false` in the `Chrome` profile (libwebrtc advertises only `flexfec-03`, under
-    /// a field trial).
+    /// recovers it ([`configure_video_flexfec`]). `false` by default; `true` in the
+    /// `StrictRfc` profile.
     ///
     /// RFC 8854 section 5.2: support for an SSRC-multiplexed FlexFEC stream "SHOULD be
     /// indicated by including video/flexfec ... in the SDP offer". RFC 8627 section 1.1.7: an
     /// answerer that supports FlexFEC and RTX and is offered both "MUST respond with an Answer
     /// containing only FLEX FEC", so with this on at both ends RTX is not negotiated for video
-    /// (repair of what FEC cannot rebuild is then by retransmission on the media SSRC, and
-    /// probe clusters are filled with FEC). A browser does not know `flexfec` and keeps RTX.
+    /// (repair of what FEC cannot rebuild is then by retransmission on the media SSRC). The
+    /// default keeps RTX: it is not offered.
     pub video_flexfec: bool,
     /// The application's latency budget for the FEC encoders of [`Self::video_red_ulpfec`] and
     /// [`Self::video_flexfec`] (RFC 8854 section 8: retransmission is preferred to FEC "when the
@@ -798,7 +797,7 @@ impl DefaultInterceptorOptions {
             video_red_ulpfec: false,
             fec_probe_fill: true,
             ulpfec_zero_mutable_extensions: false,
-            video_flexfec: true,
+            video_flexfec: false,
             fec_latency_budget: Some(interceptor::FEC_DEFAULT_LATENCY_BUDGET),
             circuit_breaker_packet_size: interceptor::CircuitBreakerPacketSize::default(),
             circuit_breaker: true,
@@ -3065,9 +3064,6 @@ mod slot_order_tests {
             vec![
                 Slot::RtcpSession,
                 Slot::CongestionControl,
-                // RFC 8627 FlexFEC (RFC 8854 section 5.1, the default): its wire tap, encoder
-                // and decoder.
-                Slot::Custom(FLEXFEC_WIRE_IMAGE_SLOT),
                 Slot::Custom(interceptor::NTP_TIMESTAMP_SLOT),
                 Slot::Custom(interceptor::ABS_SEND_TIME_SLOT),
                 Slot::TwccSender,
@@ -3075,12 +3071,10 @@ mod slot_order_tests {
                 Slot::CircuitBreaker,
                 Slot::Pacer,
                 Slot::NackResponder,
-                Slot::Custom(FLEXFEC_ENCODER_SLOT),
                 Slot::TwccReceiver,
                 Slot::Rfc8888,
                 Slot::Custom(interceptor::REMB_GENERATOR_SLOT),
                 Slot::ExtendedReports,
-                Slot::Custom(FLEXFEC_DECODER_SLOT),
                 Slot::NackGenerator,
                 Slot::KeyFrameRequests,
                 Slot::TradeoffNotifications,
@@ -3240,10 +3234,6 @@ mod slot_order_tests {
                     "CongestionControlInterceptor<Gcc>".to_owned()
                 ),
                 (
-                    Slot::Custom(FLEXFEC_WIRE_IMAGE_SLOT),
-                    "WireImageTap".to_owned()
-                ),
-                (
                     Slot::Custom(interceptor::NTP_TIMESTAMP_SLOT),
                     "NtpTimestampInterceptor".to_owned()
                 ),
@@ -3259,10 +3249,6 @@ mod slot_order_tests {
                 (Slot::CircuitBreaker, "CircuitBreakerInterceptor".to_owned()),
                 (Slot::Pacer, "PacerInterceptor".to_owned()),
                 (Slot::NackResponder, "NackResponderInterceptor".to_owned()),
-                (
-                    Slot::Custom(FLEXFEC_ENCODER_SLOT),
-                    "FlexFecSendInterceptor".to_owned()
-                ),
                 (Slot::TwccReceiver, "TwccReceiverInterceptor".to_owned()),
                 (Slot::Rfc8888, "Rfc8888Interceptor".to_owned()),
                 (
@@ -3270,10 +3256,6 @@ mod slot_order_tests {
                     "RembGeneratorInterceptor".to_owned()
                 ),
                 (Slot::ExtendedReports, "XrReportInterceptor".to_owned()),
-                (
-                    Slot::Custom(FLEXFEC_DECODER_SLOT),
-                    "FlexFecReceiveInterceptor".to_owned()
-                ),
                 (Slot::NackGenerator, "NackGeneratorInterceptor".to_owned()),
                 (
                     Slot::KeyFrameRequests,
@@ -3320,9 +3302,7 @@ mod slot_order_tests {
 
     /// RFC 8888 section 6: an offer may name RFC 8888 beside another congestion control
     /// feedback mechanism, so the standard set offers `ack ccfb` and `transport-cc` on every
-    /// media codec and carries a recorder for each. A repair format (FlexFEC, which the
-    /// default set registers for RFC 8854 section 5.2) carries no feedback of its own: the
-    /// streams it repairs are reported under their media codec, as RTX's are. Which one reports a stream is decided per stream
+    /// codec and carries a recorder for each. Which one reports a stream is decided per stream
     /// (`a_stream_is_reported_in_one_feedback_format` in `rtci-interceptor`).
     #[test]
     fn the_default_set_offers_rfc8888_beside_transport_cc() {
@@ -3337,15 +3317,7 @@ mod slot_order_tests {
         assert_eq!(vec![Slot::TwccReceiver, Slot::Rfc8888], recorders);
 
         for kind in [RtpCodecKind::Video, RtpCodecKind::Audio] {
-            for codec in media_engine
-                .get_codecs_by_kind(kind)
-                .into_iter()
-                .filter(|codec| {
-                    !codec.rtp_codec.mime_type.eq_ignore_ascii_case(
-                        crate::peer_connection::configuration::media_engine::MIME_TYPE_FLEX_FEC,
-                    )
-                })
-            {
+            for codec in media_engine.get_codecs_by_kind(kind) {
                 let has = |typ: &str, parameter: &str| {
                     codec
                         .rtp_codec

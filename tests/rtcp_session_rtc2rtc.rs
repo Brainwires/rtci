@@ -12,7 +12,8 @@ use rtci::interceptor::{
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
-    DefaultInterceptorOptions, register_default_interceptors_with_options,
+    DefaultInterceptorOptions, register_default_interceptors,
+    register_default_interceptors_with_options,
 };
 use rtci::peer_connection::configuration::media_engine::{
     MIME_TYPE_FLEX_FEC03, MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine,
@@ -225,15 +226,7 @@ impl Peer {
     /// (`flexfec-03`) too, its encoder and decoder in the chain.
     fn new(addr: &str, fec: bool) -> Result<Self> {
         let mut media_engine = Self::media_engine(fec)?;
-        let mut registry = {
-            let options = rtx_form(&media_engine);
-            rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_options(
-                Registry::new(),
-                &mut media_engine,
-                &options,
-            )?
-            .0
-        };
+        let mut registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
         if fec {
             // A fixed amount of repair: by default it follows the receiver's reported loss
             // (draft-03 section 8), and on a lossless path the first receiver report can stop
@@ -274,7 +267,6 @@ impl Peer {
     ) -> Result<(Self, Tap)> {
         let mut media_engine = Self::media_engine(false)?;
         let mut options = DefaultInterceptorOptions::for_profile(media_engine.behaviour_profile());
-        options.video_flexfec = false;
         edit(&mut options);
         options.wall_clock = Some(SystemInstant::at(
             Instant::now(),
@@ -371,15 +363,7 @@ impl Peer {
     /// (`RTCPeerConnectionBuilder::with_rtcp_cname`).
     fn with_cname(addr: &str, cname: &str) -> Result<Self> {
         let mut media_engine = Self::media_engine(false)?;
-        let registry = {
-            let options = rtx_form(&media_engine);
-            rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_options(
-                Registry::new(),
-                &mut media_engine,
-                &options,
-            )?
-            .0
-        };
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
         Self::built_from(
             addr,
             RTCPeerConnectionBuilder::new()
@@ -1155,15 +1139,7 @@ impl Interceptor for DeliverExtendedReports {
 /// ([`DeliverExtendedReports`], application-most).
 fn reading_extended_reports(addr: &str) -> Result<Peer> {
     let mut media_engine = Peer::media_engine(false)?;
-    let registry = {
-            let options = rtx_form(&media_engine);
-            rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_options(
-                Registry::new(),
-                &mut media_engine,
-                &options,
-            )?
-            .0
-        }
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?
         .with(Slot::Custom(20_000), DeliverExtendedReports::default());
     Peer::built(
         addr,
@@ -1924,7 +1900,6 @@ impl Peer {
             });
         let mut media_engine = Self::media_engine(false)?;
         let mut options = DefaultInterceptorOptions::default();
-        options.video_flexfec = false;
         options.rtcp_random = Some(provider.clone());
         let (registry, _handles) = register_default_interceptors_with_options(
             Registry::new(),
@@ -3170,15 +3145,7 @@ fn a_sender_without_a_track_says_bye_for_an_ssrc_that_collided() -> Result<()> {
     let target = Arc::new(Mutex::new(None));
     let rewritten = Arc::new(Mutex::new(0usize));
     let mut media_engine = Peer::media_engine(false)?;
-    let registry = {
-            let options = rtx_form(&media_engine);
-            rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_options(
-                Registry::new(),
-                &mut media_engine,
-                &options,
-            )?
-            .0
-        }.with(
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?.with(
         Slot::Custom(100),
         Impersonator {
             target: target.clone(),
@@ -3237,20 +3204,4 @@ fn a_sender_without_a_track_says_bye_for_an_ssrc_that_collided() -> Result<()> {
     );
     assert_eq!(Vec::<u32>::new(), heard_after_bye(&tap));
     Ok(())
-}
-
-/// The default interceptor options with RTX for video instead of RFC 8627 FlexFEC
-/// (`video_flexfec` off, the `Chrome` profile's form). FlexFEC is offered by default (RFC 8854
-/// section 5.2), and between two engines with the default RFC 8627 section 1.1.7 leaves FlexFEC
-/// alone negotiated (`tests/flexfec_offer_rfc8854.rs`); what this file tests is RTX repair,
-/// RTCP over the repair streams or ULPFEC, so its peers keep RTX.
-fn rtx_form(
-    media_engine: &rtci::peer_connection::configuration::media_engine::MediaEngine,
-) -> rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions {
-    let mut options =
-        rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions::for_profile(
-            media_engine.behaviour_profile(),
-        );
-    options.video_flexfec = false;
-    options
 }
