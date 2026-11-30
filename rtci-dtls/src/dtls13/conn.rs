@@ -1780,7 +1780,7 @@ impl Conn13 {
             // RFC 9846 section 6.1 (which obsoletes RFC 8446): after a close_notify "Any data
             // received ... MUST be ignored" (RFC 9147 section 5.10); the answer is this
             // side's own close_notify.
-            alert::CLOSE_NOTIFY => {
+            alert::CLOSE_NOTIFY | alert::USER_CANCELED => {
                 self.closed_by_peer = true;
                 self.closed = true;
                 self.send_alert(alert::CLOSE_NOTIFY);
