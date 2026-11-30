@@ -194,7 +194,7 @@ impl EngineStreams {
         let driver = self.driver_seen;
         (driver && self.pending_listeners(transport))
             || self.turn.pending(transport, driver)
-            || self.srflx.pending(transport, driver)
+            || (driver && self.srflx.pending(transport, driver))
     }
 
     /// Whether a listener of `transport` is still being bound.
