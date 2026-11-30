@@ -1604,7 +1604,7 @@ impl MediaEngine {
         if codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_VP8) {
             let mut vp8 = rtp::codec::vp8::Vp8Payloader::default();
             vp8.enable_picture_id = true;
-            vp8.ignore_partitions = self.vp8_ignore_partitions;
+            vp8.ignore_partitions = true;
             return Ok(Box::new(vp8));
         }
         codec.payloader()
