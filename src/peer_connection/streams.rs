@@ -167,7 +167,7 @@ pub(crate) struct EngineStreams {
 /// candidates. ... The three-second delay handles cases when aggressive nomination is used,
 /// and the selected pairs can quickly change after ICE has completed." RFC 6544 section 8 then
 /// closes the TCP connections that are not the selected pair's, for the same race.
-pub(crate) const CONCLUSION_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const CONCLUSION_GRACE: std::time::Duration = std::time::Duration::from_secs(0); // MUTATION (truth-1)
 
 impl EngineStreams {
     pub(crate) fn new(
