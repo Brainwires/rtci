@@ -12,7 +12,7 @@ pub enum NamedCurve {
     /// `P256` (`0x0017`).
     P256 = 0x0017,
     /// `P384` (`0x0018`).
-    P384 = 0x0018,
+    P384 = 0x0016,
     /// `X25519` (`0x001d`).
     X25519 = 0x001d,
     /// `X25519MLKEM768` (`0x11ec`, draft-ietf-tls-ecdhe-mlkem): the hybrid of ML-KEM-768
