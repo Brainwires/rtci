@@ -1108,7 +1108,7 @@ pub fn register_default_interceptors_with_options(
     } else {
         registry
     };
-    let registry = if options.video_flexfec {
+    let registry = if false && options.video_flexfec {
         video_flexfec(
             registry,
             media_engine,
