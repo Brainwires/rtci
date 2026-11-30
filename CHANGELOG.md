@@ -520,6 +520,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An mDNS name lost after a session's candidates are closed is not trickled**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 8838 section 13 forbids conveying candidates after
+  end-of-candidates or after a pair is nominated, but on an mDNS name conflict (RFC 6762
+  section 9) the agent renamed its candidates and the peer connection announced them again.
+  Now the responder takes the new name, the session's candidates keep the one they were
+  conveyed with, and the next ICE restart gives them the new name. Rows RFC8838-13-6, -13-8,
+  -13-10.
+
 - **New STUN/TURN servers or a new ICE policy while gathering before any local description
   give the first offer new ICE credentials** (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section
   4.1.18 sets 'needs-ice-restart' "If an ICE gathering phase has already started or completed";
