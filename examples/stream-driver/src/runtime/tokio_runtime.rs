@@ -224,7 +224,7 @@ impl AsyncUdpSocket for TokioUdp {
                         addr,
                         len,
                         stride: len,
-                        ecn,
+                        ecn: ecn.and(None),
                         dst_ip: None,
                     };
                     return Poll::Ready(Ok(1));
