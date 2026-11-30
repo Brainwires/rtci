@@ -6,11 +6,11 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 647; rows that
-  apply: 5113.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5113 (100.0 %).
-- Tested as the default (`tested`): 5073 of 5113 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 645; rows that
+  apply: 5115.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5115 (100.0 %).
+- Tested as the default (`tested`): 5073 of 5115 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 2: 2 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
@@ -19,12 +19,12 @@ Verdicts and classes are defined in `RULES.md`.
 | C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
-| F | stale note: already tested on this tree | 0 | 0 |
-| all | | 40 | 26 |
+| F | stale note: already tested on this tree | 2 | 0 |
+| all | | 42 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 2 rows, 2 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,6 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
+| sdp (truth-4) | 0 | 0 | 0 | 0 | 2 | 2 | 2 | 0 | 0 |
 
 ## Rows
 
@@ -83,6 +84,8 @@ Sorted by class, then owner, size and ID.
 | RFC8839-4.4.1.2.2-2 | `rfc8839.md` | After nomination, list candidates other than the nominated pair's ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
 | RFC9429-4.1.9-2 | `rfc9429.md` | Each answer line follows the answer rules of its defining spec | conflict | E | `conflict`: umbrella of 5.3.1-6 | S | jsep (running) |
 | RFC9429-5.3.1-6 | `rfc9429.md` | Reject (port 0) when the associated transceiver is stopped | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
+| RFC8839-5.6-2 | `rfc8839.md` | An extension is used only when both sides list it | untested | F | The cited ice2 test, checked by mutation (`needs_alignment_offer` taking ice2 as listed) | S | sdp (truth-4) |
+| RFC8842-3.1-4 | `rfc8842.md` | An entity that needs a new association starts an offer/answer exchange | untested | F | The cited rekeying tests, checked by mutation (negotiation-needed not raised by `request_dtls_renewal`) | S | sdp (truth-4) |
 
 ## Closed since classified
 

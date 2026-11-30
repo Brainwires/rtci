@@ -646,6 +646,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Audit (truth-4): the 130 SDP and offer/answer rows marked `n/a` that an earlier sweep judged
+  from their note alone were checked against the code. Five reasons were false.
+  `RFC8866-4.1-1` ("JSEP writes port 9 and 0.0.0.0") and `RFC8827-9.2-1` (the privacy-preserving
+  CNAME) are `tested`: the engine writes the default candidate and generates the CNAME itself.
+  `RFC8842-3.1-4` (the engine asks for a new DTLS association by offer/answer when an SRTP key
+  nears its lifetime) and `RFC8839-5.6-2` (`ice2` is used only when the peer lists it) are
+  `untested` until their mutations run. `RFC7714-7.2-1` is `violated`: bandwidth probing pads
+  probe clusters with padding-only RTX packets under the default AEAD_AES_256_GCM profile.
+
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
   `iceCandidatePoolSize`) said "application gathers; no pool"; the engine gathers server-reflexive and
