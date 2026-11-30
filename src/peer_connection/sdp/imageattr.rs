@@ -166,6 +166,12 @@ pub(crate) fn imageattr_send_resolution(
         if !square_pixels(set) {
             continue;
         }
+        if let Some((low, high)) = set.par {
+            let aspect = f64::from(width) / f64::from(height);
+            if aspect < low || aspect > high {
+                continue;
+            }
+        }
         let (min_x, max_x) = bounds(&set.x);
         let (min_y, max_y) = bounds(&set.y);
         if width < min_x || height < min_y {
