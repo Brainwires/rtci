@@ -7,13 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
+The first release of the 0.5 line: train 38 of the clause-by-clause conformance work, which closes
+the last open MUST and SHOULD rows of the audit. No public API was removed or changed (additions
+only; `AgentConfig::insecure_skip_verify` is deprecated, not removed); the version is a new 0.x
+minor line because twenty-four defaults change, each listed under "Behaviour changes" with the
+setting that gives the 0.4 form where there is one: keys left in dead stack frames by the record
+paths are overwritten (on by default, `rtci_crypto::set_record_stack_erasure`), ICE and TURN
+passwords are erased, the TURN client refuses unsigned success responses and redirections it cannot
+follow, STUN and TURN requests answered with a 5xx error are resent, rtci-dtls refuses out-of-order
+and malformed DTLS 1.2 handshake messages and reads the old association's records while a new one
+forms, mDNS queries carry one question each, stronger FEC waits for the source rate to be reduced,
+audio that negotiated RED uses it on reported loss, data channels share the media's congestion
+estimate, and more. Security: an ICE restart into the "relay" policy no longer keeps using a host or
+server-reflexive pair, and a FORWARD TSN that repeats one stream costs one pass over its queue; the
+forged-ChangeCipherSpec fix of 0.4.1 is in this line too. New: the PR-SCTP priority policy and a
+bounded send buffer, DATA bundled with the COOKIE ECHO and a deferred FORWARD TSN (options), RFC
+8627 FlexFEC with retransmission behind `DefaultInterceptorOptions::video_flexfec`, a stretching
+congestion-feedback interval, RPSI in rtci-video. Testing: Wycheproof vectors for every provider and
+a vector registry, fuzz seed corpora and round-trip oracles, a mutation-testing gate, SCTP
+peer-misbehaviour and DTLS handshake-order tables, key residue measured on Windows and on the
+providers' portable paths. Audit: 0 MUST rows open (0.4.0: 3) and 0 SHOULD rows open (0.4.0: 17),
+none violated.
+
 ### Security
 
 - **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
   of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
   RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the
   same class as upstream webrtc-rs GHSA-wgcr-c3r4-mr53; audit rows RFC6347-4.1.2.1-3,
-  -4.1.2.1-5, -4.1.2.7-1, -4.1.2.7-3, RFC9146-3-6, -6-1, -6-2). rtci 0.4.0 and earlier are affected. The
+  -4.1.2.1-5, -4.1.2.7-1, -4.1.2.7-3, RFC9146-3-6, -6-1, -6-2). rtci 0.4.0 and earlier are affected; 0.4.1 carries the same fix. The
   four DTLS 1.2 record ciphers (AES-GCM, AES-CCM and CCM-8, ChaCha20-Poly1305, AES-CBC; the
   ECDHE and the PSK suites) handed a record of content type ChangeCipherSpec back unopened,
   and the connection-id check let one without the connection id through. So anyone who can
@@ -219,7 +243,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   browser offers and the default codec list does not: the default wire is unchanged.
 - **Keys left in dead stack frames by the record paths are erased** (`conf/must-3-last-open-rows`;
   RFC 7714 section 13.1: "All keys MUST be properly erased when no longer needed"; audit row
-  RFC7714-13.1-3, still `partial`). Each record call of the paths measured to leave key copies in
+  RFC7714-13.1-3, `partial` at that point; `tested` in this release, see the key-erasure scope entry). Each record call of the paths measured to leave key copies in
   stack frames of code the crate cannot change now runs in a frame of its own with the stack
   below overwritten afterwards: the AWS-LC provider's AEAD (SRTP AES-GCM, DTLS AES-GCM /
   ChaCha20-Poly1305), its DTLS 1.3 record-number mask and HMAC (SRTP HMAC-SHA1, the DTLS AES-CBC suites' MAC, every HMAC-based
@@ -232,7 +256,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci_crypto::set_record_stack_erasure(bool)` (process-wide, on by default) and
   `record_stack_erasure()`; `scripts/bench-compare.sh` takes `BENCH_FEATURES`. The residue tests
   assert every record key with both providers and every compiler (the AWS-LC known-limit tests are
-  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone). Accepted cost, per record: AWS-LC AES-GCM DTLS x1.14 to
+  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone). This replaces 0.4.1's 24 KiB overwrite
+  after every AES-CCM record (`crypto::scrub_ccm_record_stack`, ledger row `ccm-1`). Accepted cost, per record: AWS-LC AES-GCM DTLS x1.14 to
   x1.16, SRTP AES-GCM with AWS-LC x1.07 to x1.13, ring ChaCha20-Poly1305 DTLS x1.08, AWS-LC
   AES-256-CBC x1.05 (bench runs 46287911133, 46295133610).
   Performance: must-3-record-erasure
@@ -854,7 +879,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every provider of the build, the `base_key`, the derived `sframe_key` and `sframe_salt` (needles
   checked against RFC 9605 appendix C.4) and the ratchet's next base key are in no block freed
   while contexts are keyed, frames sealed and opened, a key removed and a ratchet advanced. No
-  code change. The audit of every struct holding key material (RFC7714-13.1-3, still `partial`)
+  code change. The audit of every struct holding key material (RFC7714-13.1-3, `partial` at that point; `tested` in this release)
   is in docs/key-erasure.md; the ICE password is recorded there as a plain `String`.
 - **The capacity instrument can measure redundant audio turned on by loss** (RFC 8854
   section 7 / 8, audit row RFC8854-7-3, which stays `partial` until the measurement is read):
