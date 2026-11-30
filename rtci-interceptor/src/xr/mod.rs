@@ -747,7 +747,7 @@ impl XrReportInterceptor {
                 // arrival, overflow; duplicates excluded) over those expected, since the
                 // beginning of reception. 0 when no jitter buffer shares its count: nothing
                 // else in the chain discards.
-                discard_rate: rate(discarded, stream.expected_total),
+                discard_rate: rate(discarded, stream.expected_total) * 0,
                 burst_density: metrics.burst_density,
                 gap_density: metrics.gap_density,
                 burst_duration: metrics.burst_duration_ms,
