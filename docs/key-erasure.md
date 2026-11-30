@@ -55,7 +55,7 @@ is wiped and unmapped when the thread ends. The argument for (2), with the state
 decides who may touch a stack's memory, is the module documentation of `key_stack`.
 
 What a wipe covers: from the lowest address the operations since the last wipe declared
-(`record_depth`: each path's measured depth, as the overwrite used; 8 KiB for key set-up,
+(`record_depth`: each path's measured depth, as the overwrite used; 12 KiB for key set-up,
 128 KiB for everything in an unoptimised build) up to the top. The kilobyte below that mark is
 read first, and if any byte of it is not zero the whole stack is wiped
 (`crypto::key_stack::depth_exceeded()` counts those). The depth probe

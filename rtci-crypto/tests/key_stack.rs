@@ -474,7 +474,8 @@ fn a_threads_stack_goes_when_the_thread_ends() {
     if clean_stack("thread exit").is_none() {
         return;
     }
-    let before = stacks::stacks().len();
+    // By its range, not by counting stacks: the thread of the test that ran before this one
+    // may still be ending, and its stack goes whenever it does (macOS, run 46407745962).
     let (ready, at) = mpsc::channel();
     let (release, wait) = mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
@@ -484,13 +485,15 @@ fn a_threads_stack_goes_when_the_thread_ends() {
         wait.recv().expect("the test thread");
     });
     let range = at.recv().expect("the worker");
-    assert_eq!(stacks::stacks().len(), before + 1);
-    assert!(stacks::stacks().iter().any(|(known, ..)| *known == range));
+    let registered =
+        |range: &Range<usize>| stacks::stacks().iter().any(|(known, ..)| known == range);
+    assert!(registered(&range), "the worker's stack is registered");
     release.send(()).expect("the worker");
     worker.join().expect("the worker");
-    assert_eq!(
-        stacks::stacks().len(),
-        before,
+    // No thread makes a stack meanwhile (the other tests wait for this one), so the range is
+    // not one a new stack took.
+    assert!(
+        !registered(&range),
         "the ended thread's stack is still registered"
     );
     // Nothing dirty is left behind in the count either: a retirement has nothing to do.

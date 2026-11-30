@@ -264,7 +264,13 @@ pub(crate) mod record_depth {
     /// `key_stack::depth_exceeded` counts a set-up that went deeper (its wipe then covers the
     /// whole stack). (On an ordinary stack the overwrite after key set-up is
     /// [`super::SCRUB_STACK_BYTES`].)
-    pub(crate) const KEY_SETUP: usize = optimised(8 * 1024);
+    ///
+    /// Measured (run 46407716839 Linux, 46407745962 macOS, the deepest set-up of the SRTP and
+    /// DTLS measurements): optimised 7,160 bytes on x86-64 Linux and 8,488 on AArch64 macOS;
+    /// unoptimised 32,528 and 33,568, under the 128 KiB every depth is there. So 12 KiB
+    /// optimised, the deepest measured times 1.4; both measurements assert that the deepest
+    /// set-up they ran stays a kilobyte under what is declared.
+    pub(crate) const KEY_SETUP: usize = optimised(12 * 1024);
     /// A record operation the engine itself puts on the private stack
     /// ([`crate::key_stack::record_operation`]): its own frames and a provider call that is
     /// otherwise made directly. The deepest provider record path measured is 5.3 KiB.

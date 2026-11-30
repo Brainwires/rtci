@@ -1544,11 +1544,30 @@ mod residue_tests {
         }
         // What `record_depth::KEY_SETUP` has to cover, and whether any wipe found an operation
         // deeper than it had declared (its wipe then covered the whole stack).
+        let deepest = crypto::key_stack::test_support::deepest_setup();
+        let declared = crypto::key_stack::test_support::setup_depth_declared();
         println!(
-            "KEY SETUP DEPTH: the deepest key set-up used {} bytes of private stack; {} wipes \
-             found an operation deeper than declared",
-            crypto::key_stack::test_support::deepest_setup(),
+            "KEY SETUP DEPTH: the deepest key set-up used {deepest} bytes of private stack, \
+             {declared} declared ({} build); {} wipes found an operation deeper than declared",
+            if cfg!(debug_assertions) {
+                "unoptimised"
+            } else {
+                "optimised"
+            },
             crypto::key_stack::depth_exceeded()
+        );
+        // The wipe after a key set-up covers what is declared: the deepest set-up measured
+        // stays a kilobyte under it, and no wipe of this process found an operation deeper
+        // than it had declared (its wipe would then have covered the whole stack).
+        assert!(
+            deepest + 1024 <= declared || deepest == 0,
+            "a key set-up used {deepest} bytes of private stack, {declared} are declared \
+             (`record_depth::KEY_SETUP`): raise it"
+        );
+        assert_eq!(
+            0,
+            crypto::key_stack::depth_exceeded(),
+            "wipes that found an operation deeper than it had declared"
         );
         println!(
             "INVENTORY dtls {name}: {} key forms in dead stack frames {:?}, digest {digest:016x}, {} build",

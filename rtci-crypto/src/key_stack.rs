@@ -305,6 +305,13 @@ pub mod test_support {
         native::DEEPEST_SETUP.load(Ordering::Relaxed)
     }
 
+    /// How deep a key set-up is declared to reach on the private stack, from the top, in this
+    /// build: what the wipe after it covers ([`deepest_setup`] must stay under it).
+    #[must_use]
+    pub fn setup_depth_declared() -> usize {
+        native::SETUP_OVERHEAD + crate::secret::record_depth::KEY_SETUP
+    }
+
     /// Makes every operation use the overwrite fallback (`true`) or the target's mechanism.
     pub fn force_overwrite(forced: bool) {
         FORCE_OVERWRITE.store(forced, Ordering::Relaxed);
@@ -396,6 +403,9 @@ mod native {
     /// What the frames between the switch and the work use (the callback, `catch_unwind`, the
     /// closure), added to every depth declared from the top.
     const SWITCH_FRAMES: usize = 256;
+    /// What every depth declared from the top is raised by.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) const SETUP_OVERHEAD: usize = ENTRY + SWITCH_FRAMES;
     /// How much stack below the declared mark a wipe reads to see that nothing went deeper.
     const TRIPWIRE: usize = 1024;
 
@@ -1306,6 +1316,8 @@ mod native {
     pub(super) static DEPTH_EXCEEDED: AtomicUsize = AtomicUsize::new(0);
     #[cfg(any(test, feature = "test-support"))]
     pub(super) static DEEPEST_SETUP: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) const SETUP_OVERHEAD: usize = 0;
 
     /// Never made here.
     pub(super) enum Stack {}
