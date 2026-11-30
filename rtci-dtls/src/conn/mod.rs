@@ -777,7 +777,7 @@ impl DTLSConn {
                 }
                 if !cfg.supports_dtls12() {
                     return VersionOutcome::Refuse(
-                        AlertDescription::ProtocolVersion,
+                        AlertDescription::HandshakeFailure,
                         Error::ErrUnsupportedProtocolVersion,
                     );
                 }
