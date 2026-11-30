@@ -227,7 +227,7 @@ impl RTCPeerConnection {
         servers_changed: bool,
         policy_changed: bool,
     ) {
-        if self.candidate_pool.state != PoolState::Open || self.is_closed() {
+        if true || self.candidate_pool.state != PoolState::Open || self.is_closed() {
             return;
         }
         let new_size = self.configuration.ice_candidate_pool_size;
