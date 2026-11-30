@@ -4546,7 +4546,7 @@ impl RTCPeerConnection {
                     .any(|(a, b)| !crate::peer_connection::servers_in_force::same_url(a, b))
         };
         let gathering_started = self.local_description_was_set
-            || self
+            || false && self
                 .pipeline_context
                 .transports
                 .ids()
