@@ -60,13 +60,35 @@ fn fragment(
     }
 }
 
+/// The stream's placement work so far; 0 before its first chunk creates it.
 fn placement_work(a: &Association) -> usize {
-    a.streams[&STREAM].reassembly_queue.placement_work
+    a.streams
+        .get(&STREAM)
+        .map_or(0, |s| s.reassembly_queue.placement_work)
 }
 
 fn held(a: &Association) -> usize {
-    a.streams[&STREAM].get_num_bytes_in_reassembly_queue()
+    a.streams
+        .get(&STREAM)
+        .map_or(0, |s| s.get_num_bytes_in_reassembly_queue())
 }
+
+/// Prints what the case cost, then bounds it: the log shows the measured count against the
+/// bound and against what shifting a sorted vector costs (`quadratic`).
+fn bound(case: &str, work: usize, quadratic: usize) {
+    eprintln!(
+        "{case}: {work} placement units for {N} chunks (bound {BOUND}; a sorted vector moves about {quadratic})"
+    );
+    assert!(
+        work <= BOUND,
+        "{case}: {work} placement units for {N} chunks, bound {BOUND} (a sorted vector moves about {quadratic})"
+    );
+}
+
+/// About n^2 / 2: each insertion at the front of n held.
+const REVERSE: usize = (N as usize) * (N as usize) / 2;
+/// About n^2 / 4: each insertion in the middle of n held (a deque moves the shorter half).
+const MIDDLE: usize = (N as usize) * (N as usize) / 4;
 
 /// 1..=n in the order that puts each one in the middle of those already sent: 1, n, 2, n-1, ...
 fn middle_first(n: u32) -> Vec<u32> {
@@ -110,11 +132,8 @@ fn unordered_fragments_in_reverse_order_cost_no_shifting() -> Result<()> {
         ))?;
     }
     let work = placement_work(&a) - before;
+    bound("unordered DATA fragments in reverse order", work, REVERSE);
     assert_eq!(held(&a), N as usize, "every middle fragment is held");
-    assert!(
-        work <= BOUND,
-        "{N} fragments in reverse order cost {work} placement units"
-    );
     a.handle_data(&fragment(
         base.wrapping_add(1),
         0,
@@ -156,11 +175,8 @@ fn ordered_fragments_of_one_message_in_reverse_order_cost_no_shifting() -> Resul
         ))?;
     }
     let work = placement_work(&a) - before;
+    bound("ordered DATA fragments in reverse order", work, REVERSE);
     assert_eq!(held(&a), N as usize);
-    assert!(
-        work <= BOUND,
-        "{N} fragments in reverse order cost {work} placement units"
-    );
     a.handle_data(&fragment(
         base.wrapping_add(1),
         0,
@@ -202,11 +218,8 @@ fn ordered_messages_in_middle_first_order_cost_no_shifting() -> Result<()> {
         ))?;
     }
     let work = placement_work(&a) - before;
+    bound("ordered DATA messages middle first", work, MIDDLE);
     assert_eq!(held(&a), N as usize);
-    assert!(
-        work <= BOUND,
-        "{N} messages in middle-first order cost {work} placement units"
-    );
     Ok(())
 }
 
@@ -229,11 +242,8 @@ fn interleaved_fragments_in_reverse_order_cost_no_shifting() -> Result<()> {
         ))?;
     }
     let work = placement_work(&a) - before;
+    bound("I-DATA fragments in reverse order", work, REVERSE);
     assert_eq!(held(&a), N as usize);
-    assert!(
-        work <= BOUND,
-        "{N} fragments in reverse order cost {work} placement units"
-    );
     a.handle_data(&fragment(
         base.wrapping_add(1),
         0,
@@ -276,11 +286,13 @@ fn interleaved_messages_in_middle_first_order_cost_no_shifting() -> Result<()> {
             ))?;
         }
         let work = placement_work(&a) - before;
+        let case = if unordered {
+            "unordered I-DATA messages middle first"
+        } else {
+            "ordered I-DATA messages middle first"
+        };
+        bound(case, work, MIDDLE);
         assert_eq!(held(&a), N as usize, "unordered: {unordered}");
-        assert!(
-            work <= BOUND,
-            "unordered: {unordered}: {N} messages in middle-first order cost {work} placement units"
-        );
     }
     Ok(())
 }
