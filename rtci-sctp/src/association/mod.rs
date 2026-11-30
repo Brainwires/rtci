@@ -4988,7 +4988,8 @@ impl Association {
         // over every TSN in flight as often as the chunk holds blocks.
         let mut walked = BTreeMap::new();
         for g in &d.gap_ack_blocks {
-            for (start, end) in not_yet_walked(&mut walked, g.start, g.end) {
+            let _ = not_yet_walked(&mut walked, g.start, g.end);
+            for (start, end) in [(g.start, g.end)].into_iter().filter(|(s, e)| s <= e) {
                 for i in start..=end {
                     self.gap_block_work += 1;
                     let tsn = d.cumulative_tsn_ack.wrapping_add(i as u32);
