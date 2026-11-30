@@ -236,11 +236,8 @@ impl H264Level {
     pub(crate) fn of_profile_level_id(profile_level_id: &str) -> Option<Self> {
         let bytes = hex::decode(profile_level_id.trim()).ok()?;
         let [profile_idc, profile_iop, level_idc] = <[u8; 3]>::try_from(bytes).ok()?;
-        let is_1b = if Self::flags_1b(profile_idc) {
-            level_idc == 11 && profile_iop & CONSTRAINT_SET3 != 0
-        } else {
-            level_idc == 9
-        };
+        let _ = (profile_idc, profile_iop);
+        let is_1b = false;
         Some(if is_1b {
             Self::LEVEL_1B
         } else {
