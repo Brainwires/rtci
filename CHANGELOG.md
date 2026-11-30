@@ -1425,6 +1425,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **rtci-video's capacity-cap call: no pause at a flush, a later one allowed**
+  (`conf/fix-38-video-pause`). `video_keeps_playing_through_a_capacity_cap_that_comes_and_goes`
+  asserted no pause in the whole call; the pacer's rule is that a collapse flushes and does not
+  pause, while the queue the key frame and the frames after it fill "is a pause, not a
+  collapse, and is delivered". Since the SDES stream identifiers go in every third report (RFC
+  3551 section 2, audit row RFC3551-2-7) the reports come more often and this seed pauses at
+  21.80 s, a second after its second flush (run 46484093706; without that change, none). The
+  test now asserts that no pause is in force at a flush or begins within 100 ms of one; its
+  other checks are unchanged.
 - **Bad-port tests that can fail** (`conf/truth-3-rtp-sdp-jsep`): the peer-reflexive bad-port
   test took 5061 (on the Fetch list) as an allowed port and failed at the head; the lite-update
   test could pass on an empty pair list and did not catch its mutation. It now pairs a
