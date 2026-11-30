@@ -2853,7 +2853,12 @@ impl Agent {
         if !self.send_data_before_nomination {
             return None;
         }
-        let pair = &self.candidate_pairs[self.get_best_valid_candidate_pair()?];
+        // MUTATION: the least valid pair, not the best: data never moves to a better one.
+        let pair = self
+            .candidate_pairs
+            .iter()
+            .filter(|p| p.state == CandidatePairState::Succeeded && p.valid)
+            .min_by_key(|p| p.priority())?;
         Some(self.path_of(pair.local_index, pair.remote_index))
     }
 
