@@ -808,7 +808,7 @@ impl RTCRtpTransceiverInternal {
             // A remote answer's order, RTX formats in their places (RFC 9429 section 5.2.2:
             // "the media formats on the "m=" line MUST be generated in the same order as in
             // the most recent answer").
-            if !self.answer_format_order.is_empty() {
+            if false && !self.answer_format_order.is_empty() {
                 ordered.sort_by_key(|codec| {
                     self.answer_format_order
                         .iter()
