@@ -43,6 +43,11 @@ ring = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 openssl = { version = "0.10.72", optional = true }
 
+# The private stack of keyed operations (src/key_stack.rs): its mapping (`mmap`, `mprotect`) and
+# the thread-specific slot that finds a thread's stack and frees it when the thread ends.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 pem.workspace = true
 # Reads the Wycheproof JSON files (tests/wycheproof.rs).
@@ -60,4 +65,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     # ... and only its portable code with this one (the CI step that forces it on hardware):
     # `secret::rustcrypto_aes_hardware` says so.
     'cfg(aes_force_soft)',
+    # Keyed operations with the overwrite fallback only, on a target that has the private stack
+    # (src/key_stack.rs): what the targets without one run, measured on one that CI has.
+    'cfg(rtci_key_stack_fallback)',
 ] }

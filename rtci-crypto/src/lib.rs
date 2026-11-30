@@ -18,6 +18,7 @@ mod algorithm;
 mod erased_stack;
 mod error;
 mod hkdf;
+pub mod key_stack;
 #[cfg(feature = "openssl")]
 mod openssl_ctr;
 mod provider;
@@ -44,6 +45,7 @@ pub use algorithm::*;
 pub use erased_stack::on_erased_stack;
 pub use error::CryptoError;
 pub use hkdf::{hkdf_expand, hkdf_expand_label, hkdf_extract};
+pub use key_stack::key_retired;
 #[cfg(feature = "openssl")]
 pub use openssl_ctr::openssl_aes_ctr;
 pub use provider::default_provider;
