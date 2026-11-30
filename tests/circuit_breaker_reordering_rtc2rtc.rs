@@ -35,10 +35,14 @@ thread_local! {
 /// The packets a peer's interceptor chain handed to SRTP, marshalled, in order.
 type Wire = Arc<Mutex<Vec<Vec<u8>>>>;
 
-/// The media and RTX SSRCs of the sender of a recorded run: drawn by the engine from `rand`
-/// otherwise, which no seed reaches.
+/// The media, RTX and FEC SSRCs of the sender of a recorded run: drawn by the engine from
+/// `rand` otherwise, which no seed reaches. (The FEC flow is the RFC 8627 FlexFEC stream the
+/// default offers since fec-19: between two engines it is what section 1.1.7 leaves, its
+/// repair packets and FlexFEC retransmissions are on the wire under this SSRC, and its first
+/// sequence number and timestamp come from `DefaultInterceptorOptions::rtcp_random`.)
 const RECORDED_SSRC: u32 = 0x1234_5678;
 const RECORDED_RTX_SSRC: u32 = 0x1234_5679;
+const RECORDED_FEC_SSRC: u32 = 0x1234_567a;
 
 /// At the wire end of the chain (below the RTCP session): records every RTCP compound packet
 /// and every RTP packet of the media stream as it goes to SRTP. SRTP itself is keyed from the
@@ -170,7 +174,8 @@ use rtci::peer_connection::transport::{
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtp::header::Header;
 use rtci::rtp_transceiver::rtp_sender::{
-    RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpRtxParameters, RtpCodecKind,
+    RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpFecParameters, RTCRtpRtxParameters,
+    RtpCodecKind,
 };
 use rtci::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtci::sansio::Protocol;
@@ -588,6 +593,9 @@ impl World {
                             ssrc: Some(RECORDED_SSRC),
                             rtx: Some(RTCRtpRtxParameters {
                                 ssrc: RECORDED_RTX_SSRC,
+                            }),
+                            fec: Some(RTCRtpFecParameters {
+                                ssrc: RECORDED_FEC_SSRC,
                             }),
                             ..Default::default()
                         }
