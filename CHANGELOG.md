@@ -520,6 +520,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Under `balanced`, an answer rejects a section outside its media type's first group**
+  (`conf/truth-3-rtp-sdp-jsep`). RFC 9429 section 5.3.1 rejects a section when "The bundle
+  policy is 'balanced', and this is not the first 'm=' section for this media type or in the
+  same bundle group as the first 'm=' section for this media type". With a BUNDLE group in the
+  offer, such a section got a transport of its own; it is now answered with port 0, as under
+  `must-bundle`. `max-compat` still takes every section (RFC9429-5.3.1-9).
+
 - **The coverage job measures the whole of every file, and the clippy job lints every member**
   (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
   (and `--excl-br-start`) with no stop, and grcov excludes from a start marker to the end of
