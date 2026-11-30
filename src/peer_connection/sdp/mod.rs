@@ -1234,7 +1234,7 @@ fn default_candidate(candidates: &[RTCIceCandidate]) -> Option<(std::net::IpAddr
                 std::cmp::Reverse(c.priority),
             )
         })
-        .map(|(c, ip)| (ip, c.port))
+        .map(|(c, ip)| (ip, c.port.wrapping_add(1))) // MUTATION (truth-1)
 }
 
 /// Puts a default destination in a section: the `m=` port and `c=` address, and the `a=rtcp`
