@@ -289,6 +289,9 @@ pub(crate) fn negotiate(
 ) -> std::result::Result<Negotiated, Refusal> {
     // RFC 9147 section 5.3: a legacy_cookie in a DTLS 1.3 ClientHello is an
     // illegal_parameter. RFC 8446 section 4.1.2: so is any compression but null.
+    if hello.extension(17).is_some() {
+        return Err(illegal(Error::ErrLengthMismatch));
+    }
     if !hello.legacy_cookie.is_empty() {
         return Err(illegal(Error::ErrCookieMismatch));
     }
