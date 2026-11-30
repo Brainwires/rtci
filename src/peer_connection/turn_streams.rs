@@ -358,7 +358,16 @@ pub(crate) struct EngineTurn {
     /// 5-tuples whose release ended: (base, server, the instant a new Allocate may leave from
     /// it: the end plus `SettingEngine::turn_reallocation_delay`).
     freed: Vec<(SocketAddr, SocketAddr, Instant)>,
+    /// The credentials servers accepted an allocation with (realm, nonce, password
+    /// algorithm, per server address and login): RFC 8489 section 9.2.3.2, "The client
+    /// SHOULD cache the username, password, realm, and nonce for subsequent communications
+    /// with the server". A later allocation to the same server with the same login starts
+    /// with them (`seed_turn_client`), one round trip less than the first request's 401.
+    accepted_credentials: Vec<turn::client::CachedCredential>,
 }
+
+/// Most credentials `EngineTurn::accepted_credentials` keeps (one per server and login).
+const MAX_CACHED_CREDENTIALS: usize = 16;
 
 impl EngineTurn {
     /// The links of the `turn:...?transport=tcp` and `turns:` URLs among `urls`.
@@ -382,7 +391,34 @@ impl EngineTurn {
             releases: vec![],
             mismatched: vec![],
             freed: vec![],
+            accepted_credentials: vec![],
         }
+    }
+
+    /// Has `client` start its Allocate with the credential its server accepted an earlier
+    /// allocation of this connection with, when one with its login is cached (RFC 8489
+    /// section 9.2.3.2); the client checks the server and the login itself.
+    pub(crate) fn seed_turn_client(&self, client: &mut turn::client::Client) {
+        for cached in self.accepted_credentials.iter().rev() {
+            if client.use_cached_credential(cached) {
+                debug!(
+                    "TURN {}: the Allocate carries the cached realm and nonce",
+                    cached.server()
+                );
+                return;
+            }
+        }
+    }
+
+    /// Caches the credential a server accepted an allocation with, replacing the one of the
+    /// same server and login.
+    pub(crate) fn remember_turn_credential(&mut self, cached: turn::client::CachedCredential) {
+        self.accepted_credentials
+            .retain(|c| !c.is_for_same_server_and_login(&cached));
+        if self.accepted_credentials.len() >= MAX_CACHED_CREDENTIALS {
+            self.accepted_credentials.remove(0);
+        }
+        self.accepted_credentials.push(cached);
     }
 
     /// Whether the engine runs links over `carrier`: over UDP when it gathers relayed
@@ -1151,9 +1187,11 @@ impl RTCPeerConnection {
         let tcp = link.relay_tcp;
         let resends = self.setting_engine.stun_server_error_resends;
         let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
-        match turn::client::Client::new(config, provider).and_then(|mut client| {
+        let engine_turn = &self.streams.turn;
+        let made = turn::client::Client::new(config, provider).and_then(|mut client| {
             client.set_server_error_resends(resends);
             client.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut client);
             if tcp {
                 // RFC 6062 section 4.1: REQUESTED-TRANSPORT TCP.
                 client.allocate_with(now, tcp_relay::tcp_allocation())?;
@@ -1161,7 +1199,9 @@ impl RTCPeerConnection {
                 client.allocate(now)?;
             }
             Ok(client)
-        }) {
+        });
+        let link = &mut self.streams.turn.links[index];
+        match made {
             Ok(client) => link.client = Some(client),
             Err(err) => {
                 debug!("TURN client for {}: {err}", link.url);
@@ -1477,6 +1517,7 @@ impl RTCPeerConnection {
         let mut failed_peers = vec![];
         let mut refused = vec![];
         let mut rejected = vec![];
+        let mut accepted = vec![];
         for index in 0..self.streams.turn.links.len() {
             let link = &mut self.streams.turn.links[index];
             let id = match link.state {
@@ -1494,6 +1535,11 @@ impl RTCPeerConnection {
                     turn::client::Event::AllocateResponse(_, relayed) => {
                         link.relay = Some(relayed);
                         announce.push(index);
+                        // RFC 8489 section 9.2.3.2: what the server accepted is cached for
+                        // the connection's later allocations to it.
+                        if let Some(cached) = client.cached_credential() {
+                            accepted.push(cached);
+                        }
                     }
                     turn::client::Event::AllocateError(_, err) => {
                         debug!("TURN allocation on {} refused: {err:?}", link.url);
@@ -1595,6 +1641,9 @@ impl RTCPeerConnection {
                     }
                 }
             }
+        }
+        for cached in accepted {
+            self.streams.turn.remember_turn_credential(cached);
         }
         for index in announce {
             self.announce_relay_candidate(index);
@@ -2389,12 +2438,16 @@ impl RTCPeerConnection {
         };
         let resends = self.setting_engine.stun_server_error_resends;
         let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
-        match turn::client::Client::new(config, provider).and_then(|mut client| {
+        let engine_turn = &self.streams.turn;
+        let made = turn::client::Client::new(config, provider).and_then(|mut client| {
             client.set_server_error_resends(resends);
             client.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut client);
             client.allocate(now)?;
             Ok(client)
-        }) {
+        });
+        let link = &mut self.streams.turn.links[index];
+        match made {
             Ok(client) => link.client = Some(client),
             Err(err) => {
                 debug!("TURN client for {}: {err}", link.url);
@@ -2659,9 +2712,11 @@ impl RTCPeerConnection {
         let sent = !self.streams.turn.five_tuple_in_release(base, addr, now);
         let resends = self.setting_engine.stun_server_error_resends;
         let unauthenticated = self.setting_engine.turn_unauthenticated_allocations;
+        let engine_turn = &self.streams.turn;
         let mut client = match turn::client::Client::new(config, provider).and_then(|mut c| {
             c.set_server_error_resends(resends);
             c.set_unauthenticated_allocations(unauthenticated);
+            engine_turn.seed_turn_client(&mut c);
             if sent {
                 c.allocate(now)?;
             }
