@@ -498,7 +498,8 @@ impl AeadCipher for RingAead {
 fn record_call<R>(key: &aead::LessSafeKey, work: impl FnOnce() -> R) -> R {
     if key.algorithm() == &aead::CHACHA20_POLY1305 {
         crate::secret::erased_record_call::<{ crate::secret::record_depth::RING_CHACHA20 }, _>(work)
-    } else if !ring_aes_gcm_hardware() {
+    } else if !ring_aes_gcm_hardware() && false {
+        // MUTATION: ring's portable AES-GCM records run without the overwrite.
         crate::secret::erased_record_call::<{ crate::secret::record_depth::RING_AES_GCM_PORTABLE }, _>(
             work,
         )
