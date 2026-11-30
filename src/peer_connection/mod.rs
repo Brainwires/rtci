@@ -2466,6 +2466,22 @@ impl RTCPeerConnection {
                             .ok()
                             .map(|ip| std::net::SocketAddr::new(ip, port))
                     });
+                // W3C webrtc-pc 4.4.2: no connection to an administratively prohibited
+                // candidate (a Fetch bad port; a name under the relay policy) or to one the
+                // embedder's address policy refuses, on this path as on
+                // `add_signalled_remote_candidate`.
+                let policy = self.configuration.ice_transport_policy;
+                let candidates: Vec<_> = candidates
+                    .into_iter()
+                    .filter(|candidate| {
+                        let refused = candidate.address().parse::<std::net::IpAddr>().is_ok()
+                            && !self.address_allowed(
+                                candidate.addr(),
+                                ice::AddressPurpose::RemoteCandidate,
+                            );
+                        !refused && !prohibited::is_administratively_prohibited(candidate, policy)
+                    })
+                    .collect();
                 self.ice_transport_mut()
                     .agent
                     .replace_remote_candidates_pinning(now, candidates, pinned);
