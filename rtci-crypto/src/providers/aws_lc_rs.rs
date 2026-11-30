@@ -148,7 +148,8 @@ impl RTCCrypto for AwsLcRsCrypto {
     }
 
     fn new_hmac(&self, algorithm: HmacAlgorithm, key: &[u8]) -> Result<Box<dyn Mac>, CryptoError> {
-        if algorithm == HmacAlgorithm::Sha1 && rustcrypto_hmac_sha1() {
+        // MUTATION (erase-2): AWS-LC's own HMAC-SHA1 again, and below without its overwrite.
+        if algorithm == HmacAlgorithm::Sha1 && rustcrypto_hmac_sha1() && false {
             return Ok(Box::new(common::RustCryptoHmacSha1::new(key)));
         }
         Ok(Box::new(AwsLcRsHmac {
@@ -307,15 +308,13 @@ impl Mac for AwsLcRsHmac {
         // own stack frames: overwritten after the call (`set_record_stack_erasure`). Per packet
         // only for HMAC-SHA1 without SHA instructions or in FIPS mode (`rustcrypto_hmac_sha1`);
         // the SHA-2 HMACs key the DTLS PRF, HKDF and cookies, and SFrame's HMAC suites.
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HMAC }, _>(
-            || {
-                let mut context = hmac::Context::with_key(&self.key);
-                for part in input {
-                    context.update(part);
-                }
-                output.copy_from_slice(context.sign().as_ref());
-            },
-        );
+        (|| {
+            let mut context = hmac::Context::with_key(&self.key);
+            for part in input {
+                context.update(part);
+            }
+            output.copy_from_slice(context.sign().as_ref());
+        })();
         Ok(())
     }
 
