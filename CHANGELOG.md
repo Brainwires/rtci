@@ -86,6 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Gathering transactions are paced together and their RTO follows RFC 8445 section 14.3**
+  (`conf/truth-1-ice-turn`, RFC 8445 sections 5.1.1.2 and 14.3). A TURN server's first
+  Allocate now waits for the same Ta (50 ms) as the server-reflexive Binding requests; the
+  initial RTO of the engine's gathering transactions is MAX(500 ms, 50 ms x the
+  server-reflexive and relayed candidates under way). A `turn:` server over UDP that answers
+  486 or 508 is asked for a server-reflexive candidate with a Binding request instead.
+
 - **TURN over UDP and DTLS allocates from every UDP host base** (`conf/truth-1-ice-turn`, RFC
   8828 section 5.2, Mode 1: "use all network interfaces to attempt communication with ... TURN
   servers"). With host candidates on several interfaces, each `turn:` (UDP) and
