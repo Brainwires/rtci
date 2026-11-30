@@ -416,11 +416,10 @@ impl Endpoint {
 
         let Some(hello) = ClientHelloPrefix::parse(data) else {
             // Not a ClientHello. With no association there is nothing it could belong to.
-            return Ok(if existing.is_some() {
-                Admission::Deliver
-            } else {
-                Admission::Done
-            });
+            if existing.is_none() {
+                return Err(Error::Other("a record before any ClientHello".to_owned()));
+            }
+            return Ok(Admission::Deliver);
         };
 
         // RFC 6347 4.2.8: a ClientHello on an established association may be a client that
