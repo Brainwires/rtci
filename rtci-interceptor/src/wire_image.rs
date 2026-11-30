@@ -190,9 +190,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireImageTap {
         let retransmission = msg.message.has(&crate::Attribute::Retransmission);
         if let Packet::Rtp(rtp_packet) = &mut msg.message.packet {
             let mut shared = lock(&self.shared);
-            if let Some(image) = shared.retransmitted_image(rtp_packet) {
-                rtp_packet.payload = image;
-            }
+            if let Some(_image) = shared.retransmitted_image(rtp_packet) {}
             if shared.watched.contains(&rtp_packet.header.ssrc)
                 && !shared.retransmission_streams.is_empty()
                 && !retransmission
