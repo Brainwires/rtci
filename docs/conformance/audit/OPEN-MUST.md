@@ -8,23 +8,23 @@ Verdicts and classes are defined in `RULES.md`.
 
 - MUST rows: 5760; `n/a` (the clause does not bind this engine): 637; rows that
   apply: 5123.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5121 of 5123 (100.0 %).
-- Tested as the default (`tested`): 5081 of 5123 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 2: 1 untested, 1 partial, 0 missing, 0 violated.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5123 of 5123 (100.0 %).
+- Tested as the default (`tested`): 5083 of 5123 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 1 | 0 |
-| C | partly implemented | 1 | 0 |
+| B | implemented, lacking a test that fails without it | 0 | 0 |
+| C | partly implemented | 0 | 0 |
 | D | not implemented | 0 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
 | F | stale note: already tested on this tree | 0 | 0 |
-| all | | 42 | 26 |
+| all | | 40 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 2 rows, 2 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,7 +36,6 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
-| sender (truth-5) | 1 | 1 | 0 | 0 | 0 | 2 | 2 | 0 | 0 |
 
 ## Rows
 
@@ -72,8 +71,6 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
-| WEBRTC-5.2-35 | `w3c-webrtc-pc.md` | replaceTrack: runs on the operations chain; no-op once the connection ... | untested | B | A test that replace_track after close is an InvalidStateError and keeps the track, checked by mutation | S | sender (truth-5) |
-| WEBRTC-5.2-6 | `w3c-webrtc-pc.md` | An ended, disabled or muted track: black frames (video), nothing ... | partial | C | No audio sent for an ended, disabled or muted track, with a test and mutation | S | sender (truth-5) |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -89,7 +86,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-65 rows: 19 of class B, 24 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
+67 rows: 20 of class B, 25 of class C, 8 of class D, 7 of class E, 7 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -112,6 +109,7 @@ Sorted by class, then owner, size and ID.
 | RFC9429-5.5-2 | `rfc9429.md` | setLocal(pranswer or answer) only in have-remote-offer or ... | B | tested |
 | RFC9429-5.5-3 | `rfc9429.md` | Wrong type for the state: stop with an error | B | tested |
 | RFC9605-X-4 | `rfc9605.md` | Per-packet SFrame: an application can encrypt each RTP payload and ... | B | tested |
+| WEBRTC-5.2-35 | `w3c-webrtc-pc.md` | replaceTrack: runs on the operations chain; no-op once the connection ... | B | tested |
 | RFC4585-3.5.4-2 | `rfc4585.md` | avg_rtcp_size is updated for every RTCP packet sent or received, ... | C | tested |
 | RFC5104-4.2.1.2-8 | `rfc5104.md` | Media sender computes the bounding set with an algorithm at least as ... | C | tested |
 | RFC5104-4.2.2.2-3 | `rfc5104.md` | TMMBN carries the bounding set current at transmission time | C | tested |
@@ -136,6 +134,7 @@ Sorted by class, then owner, size and ID.
 | RFC8842-5.2-4 | `rfc8842.md` | Offerer is ready for a ClientHello before the answer arrives | C | tested |
 | RFC9335-9.1-1 | `rfc9335.md` | a=cryptex: property attribute, no value, mux category TRANSPORT | C | tested |
 | RFC9605-X-6 | `rfc9605.md` | A forwarder can route frames without reading the payload (dependency ... | C | tested |
+| WEBRTC-5.2-6 | `w3c-webrtc-pc.md` | An ended, disabled or muted track: black frames (video), nothing ... | C | tested |
 | FLEXFEC03-4.2-17 | `draft-ietf-payload-flexible-fec-scheme-03.md` | Mask bit j set means the packet SN base + j + 1 is protected (literal ... | D | n/a |
 | RFC5109-14.1-2 | `rfc5109.md` | SSRC of a separate FEC stream equals the protected stream's SSRC | D | tested |
 | RFC5109-14.1-5 | `rfc5109.md` | Separate-stream SDP: own m= line, a=rtpmap:<pt> ulpfec/<rate>, ... | D | tested |

@@ -13,11 +13,11 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
-| MUST | 5081 | 28 | 12 | 1 | 1 | 0 | 0 | 637 | 5760 |
+| MUST | 5083 | 28 | 12 | 0 | 0 | 0 | 0 | 637 | 5760 |
 | SHOULD | 972 | 11 | 3 | 0 | 0 | 0 | 0 | 327 | 1313 |
 | MAY | 507 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 782 |
 | PROC | 75 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 81 |
-| all | 6635 | 41 | 16 | 13 | 26 | 69 | 0 | 1136 | 7936 |
+| all | 6637 | 41 | 16 | 12 | 25 | 69 | 0 | 1136 | 7936 |
 
 ## RFC behaviour tested
 
@@ -26,7 +26,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
-| MUST | 5123 | 5121 | 100.0 | 5081 | 99.2 |
+| MUST | 5123 | 5123 | 100.0 | 5083 | 99.2 |
 | SHOULD | 986 | 986 | 100.0 | 972 | 98.6 |
 | MAY | 611 | 510 | 83.5 | 507 | 83.0 |
 | PROC | 80 | 75 | 93.8 | 75 | 93.8 |
@@ -346,7 +346,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `w3c-webrtc-extensions.md` | MUST | 59 | 0 | 0 | 0 | 0 | 0 | 0 | 14 | 73 |
 | `w3c-webrtc-extensions.md` | SHOULD | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 2 |
 | `w3c-webrtc-extensions.md` | MAY | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| `w3c-webrtc-pc.md` | MUST | 869 | 0 | 0 | 1 | 1 | 0 | 0 | 59 | 930 |
+| `w3c-webrtc-pc.md` | MUST | 871 | 0 | 0 | 0 | 0 | 0 | 0 | 59 | 930 |
 | `w3c-webrtc-pc.md` | SHOULD | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 10 |
 | `w3c-webrtc-pc.md` | MAY | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 11 | 18 |
 | `w3c-webrtc-priority.md` | MUST | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 14 |

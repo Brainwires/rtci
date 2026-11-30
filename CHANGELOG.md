@@ -68,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- `RTCRtpSender::write_rtp` drops an audio packet while the sender's track is ended, disabled or
+  muted (W3C webrtc-pc 5.2, `RTCRtpSender.track`: the sender "MUST NOT send (audio)"). It
+  returns `Ok` and nothing goes out, as for an inactive encoding; video packets still go out
+  (the black frames the clause asks for are the encoder's). truth-5.
+
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
@@ -676,7 +681,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `untested`, `violated` and `partial` rows were given tests (each with a mutation branch
   `mut/truth-5-*`) and are `tested`; the RFC 8108 and RFC 6679 defects are fixed (see Fixed).
   `RFC5104-4.2.1.2-8` and `-4.2.2.2-3` were `tested` for one sending stream only (one bounding
-  set for every local SSRC); fixed and `tested` again.
+  set for every local SSRC); fixed and `tested` again. The W3C group's n/a rows (71) were
+  checked the same way: `WEBRTC-5.2-6` (audio sent for a disabled track) and `WEBRTC-5.2-35`
+  (`replace_track` after close) were wrongly `n/a` and are now `tested`; 13 more notes give
+  their true reason.
 
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
