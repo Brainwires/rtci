@@ -31,6 +31,7 @@
 //! [`Slot::JitterBuffer`](crate::Slot::JitterBuffer). The compiled example is on the builder
 //! (exported as `AdaptiveJitterBufferBuilder`; this module is not public).
 
+use crate::jitterbuffer::discards::JitterBufferDiscards;
 use crate::stream_info::StreamInfo;
 use crate::{Interceptor, Packet, TaggedPacket, interceptor};
 use log::error;
@@ -100,6 +101,7 @@ pub struct JitterBufferBuilder<P> {
     min_delay: Duration,
     max_delay: Duration,
     initial_delay: Duration,
+    discards: Option<JitterBufferDiscards>,
     _phantom: PhantomData<P>,
 }
 
@@ -109,6 +111,7 @@ impl<P> Default for JitterBufferBuilder<P> {
             min_delay: Duration::from_millis(20),
             max_delay: Duration::from_millis(500),
             initial_delay: Duration::from_millis(50),
+            discards: None,
             _phantom: PhantomData,
         }
     }
@@ -139,6 +142,14 @@ impl<P> JitterBufferBuilder<P> {
         self
     }
 
+    /// Counts what each stream's buffer discards into `discards`, for the discard rate of the
+    /// XR VoIP Metrics block (RFC 3611 section 4.7.1): give the same handle to
+    /// [`XrReportBuilder::with_jitter_buffer_discards`](crate::XrReportBuilder::with_jitter_buffer_discards).
+    pub fn with_discard_count(mut self, discards: &JitterBufferDiscards) -> Self {
+        self.discards = Some(discards.clone());
+        self
+    }
+
     /// The interceptor factory: a closure that takes the inner interceptor `P` and returns
     /// the [`JitterBufferInterceptor`] around it, for
     /// [`Interceptor::with`](crate::Interceptor::with).
@@ -148,6 +159,7 @@ impl<P> JitterBufferBuilder<P> {
             min_delay: self.min_delay,
             max_delay: self.max_delay,
             initial_delay: self.initial_delay,
+            discards: self.discards,
             streams: HashMap::new(),
             targets: HashMap::new(),
             last_now: None,
@@ -168,6 +180,9 @@ pub struct JitterBufferInterceptor<P> {
     min_delay: Duration,
     max_delay: Duration,
     initial_delay: Duration,
+
+    /// Where each stream's discards are counted, when the application asked for them.
+    discards: Option<JitterBufferDiscards>,
 
     /// Per-SSRC jitter buffer state, created in `bind_remote_stream`.
     streams: HashMap<u32, JitterBufferStream>,
@@ -192,7 +207,14 @@ impl<P: Interceptor> JitterBufferInterceptor<P> {
             && let Some(stream) = self.streams.get_mut(&rtp.header.ssrc)
         {
             // insert() returns false for already-released sequences or duplicates; drop those.
+            let ssrc = rtp.header.ssrc;
             stream.insert(msg.now, msg);
+            // RFC 3611 section 4.7.1: the arrival discarded, when its turn has passed or the
+            // buffer is full.
+            let discarded = stream.take_discards();
+            if let Some(discards) = &self.discards {
+                discards.add(ssrc, discarded);
+            }
             return Ok(());
         }
         // RTCP, or RTP from an unbound SSRC → forward without delay.
@@ -271,6 +293,9 @@ impl<P: Interceptor> JitterBufferInterceptor<P> {
             self.max_delay,
         );
         stream.set_application_target(self.targets.get(&info.ssrc).copied());
+        if let Some(discards) = &self.discards {
+            discards.reset(info.ssrc);
+        }
         self.streams.insert(info.ssrc, stream);
         self.inner.bind_remote_stream(info);
     }

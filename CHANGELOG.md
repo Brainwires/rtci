@@ -570,6 +570,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The XR VoIP Metrics block reports the jitter buffer's discards, and a late packet is no
+  longer counted lost** (`conf/truth-3-rtp-sdp-jsep`; RFC 3611 section 4.7.1; audit rows
+  RFC3611-4.7.1-1, -4.7.1-2). The discard rate was always 0, though the engine's jitter
+  buffers (`JitterBufferInterceptor`, `AdaptiveJitterBufferInterceptor`) drop packets that
+  arrive after their turn and packets that overflow them. New `JitterBufferDiscards`, a
+  per-SSRC count given to the jitter buffer (`with_discard_count` on both builders) and to the
+  XR generator (`XrReportBuilder::with_jitter_buffer_discards`): the discard rate is the
+  packets discarded (copies of a packet excluded) over the packets expected. Without the
+  handle the rate stays 0. The loss rate since the beginning of reception now takes back a
+  packet reported lost that arrives later (among the last 4096 reported lost), so a packet is
+  lost only when it never comes, well after a jitter buffer would discard it.
+
 - **A transport an answer closes sends the goodbyes of its mDNS names**
   (`conf/truth-3-rtp-sdp-jsep`). RFC 6762 section 10.1: the closed transport's ICE agent was
   closed, which queued a TTL-0 goodbye for each name it had published, and then dropped with

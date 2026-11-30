@@ -1,3 +1,4 @@
+use crate::jitterbuffer::discards::PlayedOut;
 use crate::{Packet, TaggedPacket};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -59,6 +60,11 @@ pub(crate) struct JitterBufferStream {
     applied: Option<(Duration, Instant)>,
     /// The application's target changed: the delay moves to the new one at [`TARGET_RAMP`].
     ramping: bool,
+    /// The sequence numbers released most recently: a late packet with one of them is a copy.
+    played_out: PlayedOut,
+    /// Packets discarded since [`Self::take_discards`] last asked, duplicates excluded (RFC
+    /// 3611 section 4.7.1, discard rate).
+    discards: u64,
 }
 
 impl JitterBufferStream {
@@ -84,6 +90,8 @@ impl JitterBufferStream {
             application_target: None,
             applied: None,
             ramping: false,
+            played_out: PlayedOut::default(),
+            discards: 0,
         }
     }
 
@@ -204,6 +212,11 @@ impl JitterBufferStream {
         if let Some(last) = self.last_released
             && !Self::seq_is_after(seq, last)
         {
+            // A copy of a packet released is a duplicate; any other packet missed its turn
+            // and is discarded (RFC 3611 section 4.7.1, "late ... arrival").
+            if !self.played_out.contains(u64::from(seq)) {
+                self.discards += 1;
+            }
             return false;
         }
 
@@ -233,6 +246,10 @@ impl JitterBufferStream {
 
         // A full buffer takes nothing more until its head is released.
         if self.buffer.len() >= MAX_BUFFERED_PACKETS {
+            // Overflow (RFC 3611 section 4.7.1), unless the packet is a copy of one held.
+            if !self.buffer.iter().any(|(s, _, _, _)| *s == seq) {
+                self.discards += 1;
+            }
             return false;
         }
 
@@ -261,10 +278,18 @@ impl JitterBufferStream {
             if ready {
                 let (seq, _, _, pkt) = self.buffer.pop_front().unwrap();
                 self.last_released = Some(seq);
+                self.played_out.record(u64::from(seq));
                 return Some(pkt);
             }
         }
         None
+    }
+
+    /// The packets discarded since the last call, a second copy of a packet excluded: those
+    /// that arrived after a later one was released and those a full buffer refused (RFC 3611
+    /// section 4.7.1, discard rate).
+    pub(crate) fn take_discards(&mut self) -> u64 {
+        std::mem::take(&mut self.discards)
     }
 
     /// Earliest instant at which the driver should wake up to service this stream.

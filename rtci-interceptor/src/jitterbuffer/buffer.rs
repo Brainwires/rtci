@@ -3,6 +3,7 @@
 //! This is the data structure only. Deciding *when* a packet is due — the playout policy — is the
 //! interceptor's job, and lives above this.
 
+use super::discards::PlayedOut;
 use super::sequence::SequenceExtender;
 use crate::{Packet, TaggedPacket};
 use std::collections::BTreeMap;
@@ -81,6 +82,11 @@ pub struct JitterBuffer {
     capacity: usize,
     state: State,
     stats: JitterBufferStats,
+    /// The positions played out most recently: a late packet at one of them is a copy.
+    played_out: PlayedOut,
+    /// Packets discarded since [`Self::take_discards`] last asked, duplicates excluded (RFC
+    /// 3611 section 4.7.1, discard rate).
+    discards: u64,
 }
 
 /// Summarises the buffer rather than dumping its contents: `TaggedPacket` is not `Debug`, and a
@@ -110,6 +116,8 @@ impl JitterBuffer {
             capacity: capacity.max(1),
             state: State::Buffering,
             stats: JitterBufferStats::default(),
+            played_out: PlayedOut::default(),
+            discards: 0,
         }
     }
 
@@ -167,6 +175,11 @@ impl JitterBuffer {
             .is_some_and(|released| extended <= released)
         {
             self.stats.late += 1;
+            // A copy of a packet played out is a duplicate; any other packet missed its turn
+            // and is discarded (RFC 3611 section 4.7.1, "late ... arrival").
+            if !self.played_out.contains(extended) {
+                self.discards += 1;
+            }
             return Err(Rejected::Late);
         }
 
@@ -186,10 +199,12 @@ impl JitterBuffer {
                 .expect("capacity is at least 1, so a full buffer is non-empty");
             if extended < oldest {
                 self.stats.overflow += 1;
+                self.discards += 1;
                 return Err(Rejected::Overflow);
             }
             self.packets.remove(&oldest);
             self.stats.overflow += 1;
+            self.discards += 1;
         }
 
         self.packets.insert(extended, packet);
@@ -325,13 +340,24 @@ impl JitterBuffer {
     /// Used when a stream restarts: the ordering anchors are meaningless across a discontinuity,
     /// but what the buffer has coped with so far is still worth reporting.
     pub fn reset(&mut self) {
+        // What was held is never played out: discarded (RFC 3611 section 4.7.1).
+        self.discards += self.packets.len() as u64;
+        self.played_out.clear();
         self.packets.clear();
         self.extender = SequenceExtender::new();
         self.released_through = None;
         self.state = State::Buffering;
     }
 
+    /// The packets discarded since the last call, a second copy of a packet excluded: those
+    /// that arrived after their position was played past, those a full buffer dropped and
+    /// those [`Self::reset`] dropped unplayed (RFC 3611 section 4.7.1, discard rate).
+    pub(crate) fn take_discards(&mut self) -> u64 {
+        std::mem::take(&mut self.discards)
+    }
+
     fn mark_released(&mut self, extended: u64) {
+        self.played_out.record(extended);
         self.released_through = Some(match self.released_through {
             Some(previous) => previous.max(extended),
             None => extended,
