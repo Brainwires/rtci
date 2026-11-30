@@ -4528,8 +4528,7 @@ impl RTCPeerConnection {
                     .zip(&new)
                     .any(|(a, b)| !crate::peer_connection::servers_in_force::same_url(a, b))
         };
-        let gathering_started = self.local_description_was_set
-            || self.ice_gathering_state() != RTCIceGatheringState::New;
+        let gathering_started = self.local_description_was_set;
         let needs_ice_restart = gathering_started
             && (servers_changed
                 || configuration.ice_transport_policy != self.configuration.ice_transport_policy);
