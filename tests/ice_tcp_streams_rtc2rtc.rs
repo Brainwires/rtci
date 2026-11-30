@@ -168,6 +168,14 @@ fn with_udp_blocked_the_engine_gathers_tcp_candidates_and_connects_over_them() -
         active_connects.iter().all(|l| l.port() == 0),
         "{active_connects:?}"
     );
+    // RFC 6544 section 9.1 (with 4.5): an updated offer whose default destination is the
+    // selected TCP pair's connection says it is reused: `a=connection:existing` (RFC 4145).
+    let reoffer = peers[0].pc.create_offer(None)?.sdp;
+    let tcp_default = reoffer
+        .lines()
+        .any(|l| l.starts_with("a=connection:existing"));
+    assert!(tcp_default, "{reoffer}");
+    assert!(!reoffer.contains("a=connection:new"), "{reoffer}");
     Ok(())
 }
 
@@ -272,8 +280,9 @@ fn an_ice_restart_does_not_close_the_selected_tcp_connection() -> Result<()> {
         |_, _| {},
     )?;
     // The connections of pairs that were not selected close once ICE has completed (RFC
-    // 6544 section 8); what stays open carries the selected pair.
-    let until = net.elapsed() + Duration::from_secs(3);
+    // 6544 section 8), three seconds after the selection (RFC 8445 section 8.3.1); what stays
+    // open carries the selected pair.
+    let until = net.elapsed() + Duration::from_secs(5);
     while net.elapsed() < until {
         net.step(&mut peers);
         net.advance(&mut peers);
@@ -653,6 +662,121 @@ fn simultaneous_open_candidates_connect_when_passive_ones_cannot() -> Result<()>
             "the S-O / S-O pair (RFC 6544 6.2)"
         );
     }
+    Ok(())
+}
+
+/// RFC 6544 section 9.2: "If both agents do this, the result will be a simultaneous-open
+/// candidate pair matching an existing TCP connection. In this case, the agents MUST NOT
+/// attempt to open a new connection (or start new TLS or DTLS-SRTP procedures). Instead, that
+/// existing connection is reused, and STUN checks are performed." Two peers connected over an
+/// S-O / S-O pair (passive listeners refused) restart ICE; the new generation's S-O
+/// candidates are the same listeners, so their pair matches the open connection: no new
+/// connection between the same two addresses is opened, and data keeps flowing.
+#[test]
+fn after_a_restart_a_matching_simultaneous_open_pair_reuses_its_connection() -> Result<()> {
+    let mut net = Net::new();
+    net.refuse_plain_listeners = true;
+    let mut peers = peers(&net, SettingEngine::default);
+    let channel = negotiate(&mut peers, &net)?;
+    exchange(
+        &mut peers,
+        &mut net,
+        channel,
+        &[b"before".to_vec()],
+        Duration::from_secs(60),
+        |_, _| {},
+    )?;
+    let open: Vec<(std::net::SocketAddr, std::net::SocketAddr)> = net
+        .conns
+        .iter()
+        .filter(|c| c.open)
+        .filter_map(|c| c.b.as_ref().map(|b| (c.a.local, b.local)))
+        .collect();
+    assert!(!open.is_empty(), "the S-O connection");
+    let before = net.conns.len();
+    let marks: Vec<usize> = peers.iter().map(|p| p.events.len()).collect();
+    let now = net.now;
+    peers[0].pc.restart_ice();
+    let offer = peers[0].pc.create_offer(None)?;
+    peers[0].pc.set_local_description(now, offer.clone())?;
+    peers[1].pc.set_remote_description(now, offer)?;
+    let answer = peers[1].pc.create_answer(None)?;
+    peers[1].pc.set_local_description(now, answer.clone())?;
+    peers[0].pc.set_remote_description(now, answer)?;
+    // `exchange` stops once the receiver holds as many messages as it was given, which
+    // "before" already satisfies: the new generation is run here until both agents have
+    // selected its pair and "after" has arrived, then past the 3 s conclusion grace (RFC 8445
+    // section 8.3.1), so a connection the restart's checks opened would be seen.
+    let reselected = |peers: &[Peer]| {
+        peers.iter().zip(&marks).all(|(p, mark)| {
+            p.events[*mark..]
+                .iter()
+                .any(|e| matches!(e, RTCPeerConnectionEvent::OnSelectedCandidatePairChange(_)))
+        })
+    };
+    let deadline = net.elapsed() + Duration::from_secs(60);
+    let mut sent = false;
+    while net.elapsed() < deadline {
+        net.step(&mut peers);
+        if !sent {
+            let mut dc = peers[0].pc.data_channel(channel).expect("open channel");
+            dc.send(net.now, BytesMut::from(&b"after"[..]))?;
+            sent = true;
+        }
+        if reselected(&peers) && peers[1].received.len() >= 2 {
+            break;
+        }
+        net.advance(&mut peers);
+    }
+    assert!(
+        reselected(&peers),
+        "both agents selected a pair of the new generation: connections {:?}",
+        net.conns
+    );
+    assert_eq!(
+        peers[1].received,
+        vec![b"before".to_vec(), b"after".to_vec()],
+        "data across the restart"
+    );
+    let until = net.elapsed() + Duration::from_secs(4);
+    while net.elapsed() < until {
+        net.step(&mut peers);
+        net.advance(&mut peers);
+    }
+    let now = net.now;
+    for p in peers.iter_mut() {
+        let report = p.pc.get_stats(now, StatsSelector::None);
+        let pair = report.candidate_pairs().find(|p| p.nominated).unwrap();
+        let local = report
+            .iter()
+            .find_map(|e| match e {
+                RTCStatsReportEntry::LocalCandidate(c) if c.stats.id == pair.local_candidate_id => {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(local.protocol, "tcp");
+        assert_eq!(
+            local.tcp_type,
+            rtci::peer_connection::transport::RTCIceTcpCandidateType::SimultaneousOpen,
+            "the new generation's pair is the S-O / S-O pair matching the open connection"
+        );
+    }
+    let duplicates: Vec<&stream_net::Conn> = net.conns[before..]
+        .iter()
+        .filter(|c| {
+            c.b.as_ref().is_some_and(|b| {
+                open.iter().any(|(x, y)| {
+                    (*x == c.a.local && *y == b.local) || (*y == c.a.local && *x == b.local)
+                })
+            })
+        })
+        .collect();
+    assert!(
+        duplicates.is_empty(),
+        "a new connection for an open S-O pair: {duplicates:?}"
+    );
     Ok(())
 }
 
@@ -1241,10 +1365,17 @@ fn rtp_and_rtcp_of_two_ssrcs_share_one_tcp_connection() -> Result<()> {
                 for p in peers.iter_mut() {
                     assert_eq!(nominated_protocol(&mut p.pc, now).as_deref(), Some("tcp"));
                 }
+                // RFC 8445 section 8.3.1: the connections of the other pairs are let go three
+                // seconds after the selection (`CONCLUSION_GRACE`).
+                let until = net.elapsed() + Duration::from_secs(4);
+                while net.elapsed() < until {
+                    net.step(&mut peers);
+                    net.advance(&mut peers);
+                }
                 assert_eq!(
                     net.open_connections(),
                     1,
-                    "everything on one TCP connection"
+                    "everything on one TCP connection once the others were let go"
                 );
                 return Ok(());
             }

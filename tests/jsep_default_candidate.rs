@@ -132,3 +132,75 @@ fn answers_and_later_offers_have_no_rtcp_line_and_the_default_candidate() -> Tes
     );
     Ok(())
 }
+
+const TCP_PASSIVE: &str = "candidate:3 1 tcp 1518280447 10.0.0.1 5001 typ host tcptype passive";
+
+/// The section's `a=connection` values.
+fn connection(section: &[String]) -> Vec<&str> {
+    section
+        .iter()
+        .filter_map(|l| l.strip_prefix("a=connection:"))
+        .collect()
+}
+
+/// RFC 6544 section 4.5: "If the default candidate is TCP-based, the agent MUST include the
+/// a=setup and a=connection attributes from RFC 4145, following the procedures defined there
+/// as if ICE were not in use." With only a TCP candidate the default destination is TCP: the
+/// section says `a=setup` (the DTLS role) and `a=connection:new` (no connection yet, RFC 4145
+/// section 5).
+#[test]
+fn a_tcp_default_candidate_brings_a_connection_attribute() -> TestResult {
+    let mut pc = default_peer()?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    add_candidate(&mut pc, TCP_PASSIVE)?;
+    let offer = pc.create_offer(None)?.sdp;
+    let section = &media_sections(&offer)[0];
+    assert_eq!(
+        5001,
+        port_of(section),
+        "the TCP candidate is the default: {offer}"
+    );
+    assert!(section.iter().any(|l| l.starts_with("a=setup:")), "{offer}");
+    assert_eq!(vec!["new"], connection(section), "{offer}");
+    Ok(())
+}
+
+/// RFC 6544 section 4.3: "When media streams supporting mixed modes (both TCP and UDP) are
+/// used with ICE, it is RECOMMENDED that, for real-time streams (such as RTP), the default
+/// candidates be UDP-based." With a UDP and a TCP candidate the UDP one is the default (even
+/// with the TCP one added first), and no `a=connection` is written.
+#[test]
+fn with_udp_and_tcp_candidates_the_default_is_udp() -> TestResult {
+    let mut pc = default_peer()?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    add_candidate(&mut pc, TCP_PASSIVE)?;
+    add_candidate(&mut pc, HOST)?;
+    let offer = pc.create_offer(None)?.sdp;
+    let section = &media_sections(&offer)[0];
+    assert_eq!(5000, port_of(section), "the UDP candidate: {offer}");
+    assert!(connection(section).is_empty(), "{offer}");
+    Ok(())
+}
+
+/// RFC 6544 section 4.3: "the default SHOULD NOT be a simultaneous-open candidate". With only
+/// TCP candidates, a server-reflexive simultaneous-open one (which outranks the host candidate
+/// by type, and has the highest direction-pref of its type) is passed over for the host
+/// passive one.
+#[test]
+fn a_simultaneous_open_candidate_is_not_the_default() -> TestResult {
+    let mut pc = default_peer()?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    add_candidate(&mut pc, TCP_PASSIVE)?;
+    add_candidate(
+        &mut pc,
+        "candidate:4 1 tcp 1694498815 203.0.113.7 6001 typ srflx raddr 10.0.0.1 rport 5001 tcptype so",
+    )?;
+    let offer = pc.create_offer(None)?.sdp;
+    let section = &media_sections(&offer)[0];
+    assert_eq!(
+        5001,
+        port_of(section),
+        "the passive host candidate: {offer}"
+    );
+    Ok(())
+}

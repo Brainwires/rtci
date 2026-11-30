@@ -1753,6 +1753,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "a NAT keep-alive need of the deployment",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_turn_username_identifies_user",
+        class: NotGovernedClass::Input,
+        note: "whether the deployment's TURN user names reveal the user (RFC 8656 21.1.6)",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_turn_reallocation_delay",
         class: NotGovernedClass::Input,
         note: "a TURN server that keeps a deleted allocation's 5-tuple after answering (coturn: about a second); zero, RFC 8656 section 8.2, in every profile",

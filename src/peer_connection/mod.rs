@@ -1606,6 +1606,8 @@ impl RTCPeerConnection {
             // description (the server-reflexive probes that waited for it start).
             self.release_early_candidates();
             if sdp_type != RTCSdpType::Rollback {
+                // An IPv6-only host's NAT64 prefix query waited for the description too.
+                self.nat64_ask_if_due();
                 self.drive_srflx(now);
                 self.start_turn_links();
             }
@@ -4289,6 +4291,15 @@ impl RTCPeerConnection {
             return Err(Error::InvalidStateError);
         }
         if !candidate_value.is_empty() {
+            // RFC 8305 section 4: a host address not seen before means the network changed,
+            // and the history of server addresses is flushed.
+            if is_host
+                && let Ok(c) = ice::candidate::unmarshal_candidate(candidate_value)
+                && let Ok(ip) = c.address().parse::<std::net::IpAddr>()
+            {
+                self.streams.history.interface(ip);
+                self.nat64_note_host(ip);
+            }
             self.add_ice_local_candidate(
                 candidate_value,
                 local_candidate.url.as_deref(),

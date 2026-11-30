@@ -12,6 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - rtci-dtls: a client that sent DTLS 1.3 0-RTT data with its ClientHello now ends the
   association with protocol_version when the server answers with a DTLS 1.2 ServerHello (RFC 8446
   appendix D.2, a MUST); before, it went on in DTLS 1.2 with its 0-RTT data unaccounted for.
+- **A TURN user name that identifies the user can be kept out of the clear**
+  (`conf/truth-1-ice-turn`, RFC 8656 section 21.1.6). New
+  `SettingEngineBuilder::with_turn_username_identifies_user(true)`: the engine then sends the
+  name to a `turn:` server over UDP or TCP only as USERHASH, and a server that does not offer
+  USERHASH gets no request with the credential. Underneath, new
+  `rtci_turn::client::ClientConfig::username_anonymity_required` and
+  `rtci_stun::long_term::LongTermCredentials::with_username_anonymity_required`. Off by default
+  (the application knows whether its names identify anyone).
+
+- **An alternate TURN server's certificate is checked against the ALTERNATE-DOMAIN**
+  (`conf/truth-1-ice-turn`, RFC 8489 section 10). When an authenticated 300 (Try Alternate)
+  redirected a `turns:` link, the engine verified the alternate server's TLS or DTLS
+  certificate against the original URI's host even when the response named the
+  ALTERNATE-DOMAIN it must be checked against: a redirect to a server with another
+  certificate failed, and the identity the server vouched for was never the one checked. The
+  link now checks the ALTERNATE-DOMAIN of an authenticated redirect, and the previous
+  request's name when there is none.
 
 - **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
   of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
@@ -71,6 +88,110 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/ice_restart_into_relay_policy_rtc2rtc.rs`.
 
 ### Behaviour changes
+
+- **An IPv4-only lite agent keeps local preference 65535** (`conf/truth-1-ice-turn`, RFC 8445
+  section 5.2: "If a host is IPv4 only, the local preference value SHOULD be set to 65535").
+  Whether a lite agent is dual stack was taken from its configured network types, which by
+  default allow IPv6, so every lite agent used the RFC 6724 precedence form. It is now judged
+  from the candidates the agent holds when a candidate is ranked. A signalled priority does
+  not change: when an IPv6 candidate comes after IPv4 ones, the IPv4 candidates keep their
+  priorities and the new candidate (and those after it) take the precedence form; priorities
+  stay unique.
+
+- **Relayed data waits for its TURN channel** (`conf/truth-1-ice-turn`, RFC 8656 section 3.7:
+  "the application MUST assume a Path MTU (PMTU) of 1280 bytes"). Once ICE selects a pair
+  through the engine's allocation, data (DTLS, SRTP) to the peer is held until the channel is
+  bound and goes as ChannelData; a 1200-byte DTLS record as an IPv6 Send indication would make
+  a 1304-byte IP packet. A refused channel sends it as Send indications. New:
+  `rtci_turn::client::Relay::channel_ready`, `Relay::bind_channel`.
+
+- **NAT64: STUN and TURN servers given by IPv4 address are reached from an IPv6-only host**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.1.1.2, RFC 8305 section 7.1). When every host
+  candidate is IPv6 and a configured server is an IPv4 literal, the engine asks the driver's
+  resolver for the AAAA records of `ipv4only.arpa` (RFC 7050; given up after 2 s, gathering
+  waiting meanwhile), and reaches the server at the IPv6 addresses synthesized with each prefix
+  found (RFC 6052), put before the IPv4 one. The server-reflexive candidate so gathered is IPv4
+  with the IPv6 base; a TURN allocation gives its IPv4 relayed address. A host with an IPv4
+  address asks nothing. Not done: IPv4 remote candidates are not reached through NAT64 (ICE pairs
+  one family). New in `rtci-shared`: `stream::nat64` (`discover_prefixes`, `Nat64Prefix`,
+  `synthesize_all`, `IPV4ONLY_ARPA`).
+
+- **Server addresses are tried in the order their history earns** (`conf/truth-1-ice-turn`,
+  RFC 8305 section 4). The engine now remembers, per local address, how long each STUN or TURN
+  server address took to answer and whether its last attempt failed. Within each family an
+  address that failed last time goes last and the faster-answering one goes first (a used
+  address before an unused one); the families still alternate. The history covers STUN
+  Binding probes (UDP and TCP) and TURN over UDP and DTLS; TURN over TCP and TLS keeps the
+  resolver's order, because the operating system picks that connection's interface. History
+  is never read across interfaces, and a host candidate on an interface not seen before
+  flushes it (a change of network). New in `rtci-shared`: `AddressHistory`, `AddressRank`,
+  `sort_addresses_ranked`, `HappyEyeballs::answer_ranked`, `HappyEyeballs::started_at`.
+
+- **A host without IPv6 also asks its TURN server for an IPv6 relayed address**
+  (`conf/truth-1-ice-turn`, RFC 6544 section 5: "If the local network or host does not support
+  IPv6 addressing, then clients SHOULD make use of other techniques, e.g., TURN-IPv6 ... for
+  obtaining IPv6 candidates"). When every host candidate the application gave for a transport
+  is IPv4, the engine's Allocates over UDP, DTLS, TCP and TLS (UDP relaying) carry
+  ADDITIONAL-ADDRESS-FAMILY (RFC 8656 section 7.1); a server that gives both addresses yields
+  two relayed candidates, and the engine routes the IPv6 one's checks and data through the same
+  allocation and its replies back onto it. A server without IPv6 relaying gives the IPv4 address
+  alone (ADDRESS-ERROR-CODE), as before. Allocations for relayed TCP candidates (RFC 6062) are
+  unchanged.
+
+- **A lost TURN allocation that carries the session is replaced** (`conf/truth-1-ice-turn`, RFC
+  8656 section 12.3). An allocation the server deleted (a 400 to a ChannelBind, a failed
+  Refresh) left its link failed; now, when its relayed candidate is the selected pair's, the
+  link allocates again and ICE restarts, as for a lost TURN connection (RFC 6544 section
+  11.2). Tested end to end: two peers relayed through the engine's UDP allocation, the
+  server answering the first ChannelBind with 400 (`turn_udp.rs::
+  a_400_to_a_channel_bind_deletes_the_allocation_and_the_session_starts_afresh`: the
+  deleting Refresh, a new signed Allocate, a restart offer with a new ufrag, a channel on the
+  new allocation, data through it).
+
+- **Gathering transactions are paced together and their RTO follows RFC 8445 section 14.3**
+  (`conf/truth-1-ice-turn`, RFC 8445 sections 5.1.1.2 and 14.3). A TURN server's first
+  Allocate now waits for the same Ta (50 ms) as the server-reflexive Binding requests; the
+  initial RTO of the engine's gathering transactions is MAX(500 ms, 50 ms x the
+  server-reflexive and relayed candidates under way). A `turn:` server over UDP that answers
+  486 or 508 is asked for a server-reflexive candidate with a Binding request instead.
+
+- **TURN over UDP and DTLS allocates from every UDP host base** (`conf/truth-1-ice-turn`, RFC
+  8828 section 5.2, Mode 1: "use all network interfaces to attempt communication with ... TURN
+  servers"). With host candidates on several interfaces, each `turn:` (UDP) and
+  `turns:...?transport=udp` server gets an allocation from each base of its family, and a
+  relayed candidate per base; before, only from the first base. The links after the first
+  start once the first has its allocation.
+
+- **Unselected TCP connections and TURN allocations are let go three seconds after ICE selects a
+  pair** (`conf/truth-1-ice-turn`, RFC 8445 section 8.3.1: "the agent SHOULD wait an additional
+  three seconds"). They were closed as soon as a pair was selected (RFC 6544 section 8, RFC
+  6544 section 11.2); a pair selected anew starts the wait over.
+
+- **TURN channels wait until ICE selects the relayed pair** (`conf/truth-1-ice-turn`, RFC 8445
+  section 7.2.1: "it is RECOMMENDED that the agent defer creation of a TURN channel until ICE
+  completes"). The engine's TURN client bound a channel to a peer at the first datagram sent
+  to it, so every connectivity check through a relay bound one. Checks (and anything else
+  relayed before a pair is selected) now go as Send indications; once the pair from the
+  relayed candidate to a peer is selected, the channel to that peer is bound (section 12.1).
+  New: `rtci_turn::client::Relay::send_indication_to` sends without binding a channel.
+
+- **A TURN server that refused an allocation for good is not asked again at the next ICE
+  restart** (`conf/truth-1-ice-turn`, RFC 8656 sections 7.3 and 7.4, RFC 8489 section 9.2.5).
+  The "do not retry" state lived in the TURN client, which the engine drops; every ICE
+  restart made a new client and allocated again. The engine now remembers the server: after a
+  401 to the credentials (or 441) until the configuration gives it another user name or
+  password; after a 400, 403, 440, 442, or an allocation of a family that was not asked for,
+  until the application calls `set_configuration` again. 486 / 508 / 437 keep their timed
+  hold-backs. `rtci_turn::client::Client::answered_another_family` tells a caller that
+  replaces a client about the family mismatch.
+
+- **STUN carries the data packets' DSCP marking** (`conf/truth-1-ice-turn`, RFC 8445 sections
+  7.2.3 and 7.3, RFC 7675 section 6). Connectivity checks, their responses, consent checks and
+  the engine's requests to STUN / TURN servers went with Default Forwarding (DSCP 0) while
+  media and data were marked. `RTCPeerConnection::dscp` now gives every STUN datagram the
+  codepoint of the highest-priority flow whose marking the network does not block (audio
+  first among equals; DF while nothing is marked), as libwebrtc does where it marks
+  (`StunDscpValue()`). `with_dscp_marking(RTCDscpMarking::Off)` still sends everything DF.
 
 - **No STUN or TURN request before the first `set_local_description`, and a candidate the
   engine gathers waits for a local description of its ICE generation** (`conf/pool-2-for-train38`;
@@ -685,6 +806,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two lite agents pick the TCP pair whose connection they can open again**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.2, RFC 6544 section 4.2). A lite agent whose
+  network types include IPv6 (the default) gives its candidates the RFC 6724 precedence as local
+  preference; for TCP candidates that formula dropped the direction-pref, so an active and a
+  passive candidate on one address had the same priority. While the engine's TCP candidates
+  came with a priority of their own this did not show; since they are ranked by the agent
+  (unique priorities, this branch) the controlling lite agent could pick the pair whose local
+  candidate is passive, open no connection and send no updated offer. A lite agent's TCP
+  candidate now keeps `2^13 * direction-pref + other-pref`, the precedence going into
+  other-pref.
+- **A TURN connection attempt that follows a failed one starts at once again**
+  (`conf/truth-1-ice-turn`, RFC 8305 section 5). The Ta pacing of a server's first attempt
+  (RFC 8445 section 5.1.1.2) also held the attempt on the next address after a refused
+  connection, which then waited for the gate instead of starting immediately.
+- **A TURN server skipped unasked no longer holds back the next transaction**
+  (`conf/truth-1-ice-turn`, RFC 8445 section 5.1.1.2). A server the engine does not ask
+  (refused for good, held back after 486 / 508, or refused by the address policy) took the Ta
+  slot of the gathering transactions although nothing was sent to it, so the Allocate of a
+  new ICE generation started within 50 ms of that skip waited for the next timer. Only an
+  attempt that sends now takes the slot. Seen in the whole suite (`turn_resolution` tests);
+  the tests of four other files followed this branch's earlier changes (srflx keepalive,
+  one TURN allocation per UDP base).
+- **A restart's TURN allocation waits for a 5-tuple instead of breaking the one a rollback
+  needs** (`conf/merge-truth-1`, RFC 9429 section 5.7, RFC 8656 section 2.2). With an
+  allocation per UDP base (RFC 8828 section 5.2) every base can be held by a retiring link
+  while the restart offer is not answered. The new generation's Allocate took the first base
+  and released its allocation at once, which a rollback could not bring back and which could
+  be the one carrying the data. It now prefers the base of a retiring allocation that carries
+  no data and, until the offer is answered, waits for that 5-tuple to be let go (at the
+  answer); afterwards it releases the holder as before. A socket the application binds
+  meanwhile (for the restart) is used at once: the waiting Allocate moves to its free 5-tuple.
+- **A rolled-back ICE restart keeps the server-reflexive keepalive**
+  (`conf/merge-truth-1`, RFC 8445 section 5.1.1.4). A probe taken by the restart stopped its
+  Binding keepalive; the rollback restored the probe and its address but not the keepalive.
+- **The NAT64 prefix query waits for the first local description** (`conf/merge-truth-1`,
+  RFC 9429 sections 3.5.4 and 4.1.1), like the rest of the engine's gathering.
+
+- **Engine TURN links: three defects found by the truth-1 mutation runs**
+  (`conf/truth-1-ice-turn`). A `turn:` link over UDP or DTLS to a server given by address
+  started on the transport's first host base of any family, so with the IPv6 host candidate
+  added first it failed for good and the IPv4 one added next allocated nothing; such a link now
+  waits for a base of the server's family. The links made for further interfaces (RFC 8828
+  section 5.2) resolved the server's name each on their own, and a driver that answered only
+  one query left the first link unresolved; they now take the address the first link reached.
+  An allocation lost with the session on it (RFC 8656 section 12.3) left its relayed candidate
+  in the agent: the old selected pair and the restart's new pairs wrote from it, and those
+  writes left the application's socket as plain UDP from the relayed address; the candidate is
+  now withdrawn and its writes dropped.
+
+- **A TCP default candidate carries `a=connection`; a simultaneous-open candidate is never the
+  default** (`conf/truth-1-ice-turn`, RFC 6544 sections 4.3, 4.5 and 9.1). A section whose
+  `m=` / `c=` destination is a TCP candidate now says `a=connection:new`, or
+  `a=connection:existing` once the selected pair's TCP connection is the destination of an
+  updated offer (RFC 4145); a UDP default carries none. With TCP candidates only, an S-O
+  candidate is taken last.
+
+- **The Refresh deleting an unusable TURN allocation is retransmitted over UDP**
+  (`conf/truth-1-ice-turn`, RFC 8656 section 7.3). When a server answered an Allocate with an
+  allocation the client cannot use (a family not asked for, an address no peer can send to),
+  the engine dropped the client right after the deleting Refresh (LIFETIME 0) left once; a
+  lost datagram left the allocation in place until it expired. The client now goes on as a
+  release until the Refresh is answered or times out.
+
+- **Server-reflexive bindings are kept alive** (`conf/truth-1-ice-turn`, RFC 8445 section
+  5.1.1.4: "the bindings MUST be kept alive by additional Binding requests to the server").
+  The engine ran one Binding transaction per server-reflexive candidate over UDP and never
+  refreshed it, so a NAT could drop the mapping while ICE was still running. It now sends a
+  Binding request from the base to the server that answered every 15 s (Tr) until a pair of
+  the transport is selected; a failed refresh ends them. Over TCP the binding already lived
+  with the Binding connection, which is kept open until then.
+
+- **The engine's own candidates get unique priorities** (`conf/truth-1-ice-turn`, RFC 8445
+  sections 5.1.2, 5.1.2.1 and 5.1.2.2). Server-reflexive, relayed and TCP candidates the engine
+  gathers were handed to the ICE agent as strings that already carried the priority of a lone
+  candidate of their type, and the agent keeps a given priority as the application's: two
+  relayed candidates from two TURN servers, or two server-reflexive candidates from two host
+  addresses, had the same priority (local preference 65535). They now go to the agent without
+  a priority and are ranked like the application's unranked candidates (the first of a type
+  keeps 65535, the others get unique, interleaved values). A single candidate of a type is
+  unchanged.
+
 - ECN: a session with more than one RTCP CNAME follows RFC 6679 section 7.2.1's full initiation
   procedure: a stream marks every packet only after three reporting intervals of probing, a
   complete interval without a change of membership, and ECN reports from every participant
@@ -988,6 +1190,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conformant receiver.
 
 ### Documentation
+
+- **Audit: two stale `n/a` notes re-judged** (`conf/truth-1-ice-turn`). RFC8656-7.1-2 (pick
+  UDP to the TURN server unless there is a reason) is `tested`: the engine runs the TURN client
+  and reaches a `turn:` server over UDP unless the configured URL names another transport.
+  RFC8489-9.1.3-9 (no integrity attribute or USERNAME in the error response to a failed check)
+  is `tested`: the ICE agent does send those 400 / 401 responses, and the test now checks all
+  three attributes are absent.
+
+- **Audit: the ICE / STUN / TURN rows re-judged against the engine as it is**
+  (`conf/truth-1-ice-turn`). About 60 rows of `rfc8445.md`, `rfc8489.md`, `rfc8656.md`,
+  `rfc6544.md`, `rfc8305.md`, `rfc8828.md`, `rfc8839.md`, `rfc7675.md`, `rfc7983.md` and
+  `rfc9443.md` were `n/a` because "the application gathers / runs TURN / owns the sockets", or
+  `tested` by a test narrower than the clause. The engine gathers server-reflexive and relayed
+  candidates itself, runs the STUN and TURN clients, resolves names, runs (D)TLS to `turns:`
+  servers, owns its ICE-TCP connections and marks DSCP, so those rows now carry the verdict the
+  code earns: several are `violated` (the engine's own candidates share one local preference;
+  checks go out unmarked while media is marked; a TURN channel is bound at the first check; an
+  alternate server's certificate is checked against the original host), others `missing`,
+  `partial` or `untested` until a mutation-checked test exists. The header of `rfc8828.md` no
+  longer says the engine sends no STUN or TURN request. Rows whose behaviour was already there
+  (TURN permissions and their refresh, SRV and dual-stack resolution, the TURN (D)TLS
+  ClientHello, the magic-cookie check on the DTLS path, rejected and added sections' own
+  transports, the default candidate) are `tested` with mutation branches `mut/truth-1-*`.
 
 - Audit (truth-4): the SCTP rows (43 of RFC 9260 and RFC 6525 judged from their note) were checked;
   every reason holds (single-homed over DTLS, RFC 8261 6.1) and eight notes were made exact. Of the 56

@@ -32,8 +32,10 @@ use std::time::Instant;
 /// ```
 ///
 /// This endpoint speaks STUN, DTLS and SRTP on the transport. It has no ZRTP and no QUIC, and
-/// TURN channel framing never reaches it (the caller's TURN client removes it before
-/// `handle_read`), so every other value is dropped here: "If the value does not match any
+/// TURN channel framing never reaches it: ChannelData from the server of one of the engine's
+/// own TURN links is taken out of `handle_read` before demultiplexing (`take_turn_udp`), and an
+/// application that runs its own TURN client removes it before `handle_read`. So every other
+/// value, a 64-79 from anyone else included, is dropped here: "If the value does not match any
 /// known range, then the packet MUST be dropped".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Demuxed {

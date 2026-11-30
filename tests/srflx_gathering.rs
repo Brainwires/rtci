@@ -249,6 +249,89 @@ fn a_binding_request_from_the_host_candidate_yields_a_server_reflexive_candidate
     Ok(())
 }
 
+/// RFC 8445 section 5.1.2.1: "If there are multiple candidates for a particular component
+/// for a particular data stream that have the same type, the local preference MUST be unique
+/// for each one" (section 5.1.2: each candidate's priority unique). Two host candidates, one
+/// STUN server: the two server-reflexive candidates the engine gathers from them are ranked by
+/// the agent, so their priorities differ, and the first keeps local preference 65535 (srflx
+/// type preference 100: priority 100 x 2^24 + 65535 x 2^8 + 255).
+#[test]
+fn server_reflexive_candidates_of_two_bases_have_unique_priorities() -> Result<()> {
+    let server = a("192.0.2.10:3478");
+    let (host1, host2) = (a("10.0.0.1:4000"), a("10.0.0.2:4000"));
+    let mut h = Harness::new(&["stun:192.0.2.10:3478"], SettingEngine::default())?;
+    let t0 = h.now;
+    h.add_host("10.0.0.1:4000")?;
+    h.add_host("10.0.0.2:4000")?;
+    h.end_of_candidates()?;
+    h.advance_to(t0 + Duration::from_millis(100));
+    let requests = h.requests_to(server);
+    assert_eq!(requests.len(), 2, "one Binding request from each base");
+    for (_, local, request) in requests {
+        let mapped = if local == host1 {
+            "203.0.113.5:61000"
+        } else {
+            assert_eq!(local, host2);
+            "203.0.113.6:61001"
+        };
+        h.answer(&request, server, local, mapped);
+    }
+    let priorities: Vec<u32> = h
+        .srflx()
+        .iter()
+        .map(|c| {
+            c.candidate
+                .split_whitespace()
+                .nth(3)
+                .and_then(|p| p.parse().ok())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(priorities.len(), 2, "{:?}", h.srflx());
+    assert_ne!(priorities[0], priorities[1], "{:?}", h.srflx());
+    assert!(
+        priorities.contains(&((100 << 24) + (65535 << 8) + 255)),
+        "the first keeps 65535: {priorities:?}"
+    );
+    Ok(())
+}
+
+/// RFC 8445 section 5.1.1.4: "For server-reflexive candidates learned through a Binding
+/// request, the bindings MUST be kept alive by additional Binding requests to the server",
+/// until ICE has completed. With no peer yet (ICE has not completed), the engine sends a
+/// Binding request from the base to the server that answered every 15 s (Tr); an answer
+/// keeps the binding and announces nothing more.
+#[test]
+fn a_server_reflexive_binding_is_kept_alive_with_binding_requests() -> Result<()> {
+    let server = a("192.0.2.10:3478");
+    let mut h = Harness::new(&["stun:192.0.2.10:3478"], SettingEngine::default())?;
+    let t0 = h.now;
+    h.add_host(HOST)?;
+    h.end_of_candidates()?;
+    let request = h.requests_to(server)[0].2.clone();
+    h.answer(&request, server, a(HOST), MAPPED);
+    assert_eq!(h.srflx().len(), 1);
+    assert!(h.gathering_complete());
+
+    h.advance_to(t0 + Duration::from_millis(14_900));
+    assert_eq!(h.requests_to(server).len(), 1, "nothing before Tr");
+    h.advance_to(t0 + Duration::from_millis(15_100));
+    let requests = h.requests_to(server);
+    assert_eq!(requests.len(), 2, "a keepalive Binding request at 15 s");
+    assert_eq!(requests[1].1, a(HOST), "from the candidate's base");
+    assert_ne!(
+        requests[1].2.transaction_id, requests[0].2.transaction_id,
+        "a new transaction"
+    );
+    let keepalive = requests[1].2.clone();
+    h.answer(&keepalive, server, a(HOST), MAPPED);
+    assert_eq!(h.srflx().len(), 1, "the answer announces nothing");
+
+    h.advance_to(t0 + Duration::from_millis(30_100));
+    assert_eq!(h.requests_to(server).len(), 3, "and again 15 s later");
+    Ok(())
+}
+
 /// RFC 8489 section 6.2.1: over UDP an unanswered request is sent again at RTO, 2 RTO, 4
 /// RTO ... (RTO 500 ms, Rc 7 sends) and the transaction fails Rm x RTO (16 x 500 ms) after
 /// the last: 39.5 s. Gathering then ends without the candidate.
@@ -270,6 +353,27 @@ fn an_unanswered_request_is_retransmitted_and_gathering_ends_when_it_fails() -> 
     h.advance_to(t0 + Duration::from_millis(39_600));
     assert!(h.gathering_complete(), "the transaction failed at 39.5 s");
     assert!(h.srflx().is_empty());
+    Ok(())
+}
+
+/// RFC 8445 section 14.3: "During the ICE gathering phase, ICE agents SHOULD calculate the
+/// RTO value using the following formula: RTO = MAX (500ms, Ta * (Num-Of-Cands))". Twelve STUN
+/// servers, one host candidate: twelve server-reflexive candidates on their way, so the RTO is
+/// 12 x 50 = 600 ms, and the first request is sent again 600 ms after it left, not 500.
+#[test]
+fn the_gathering_rto_grows_with_the_candidates_gathered() -> Result<()> {
+    let urls: Vec<String> = (10..22).map(|i| format!("stun:192.0.2.{i}:3478")).collect();
+    let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let mut h = Harness::new(&urls, SettingEngine::default())?;
+    let t0 = h.now;
+    h.add_host(HOST)?;
+    h.advance_to(t0 + Duration::from_millis(700));
+    let at: Vec<u128> = h
+        .requests_to(a("192.0.2.10:3478"))
+        .iter()
+        .map(|(t, _, _)| t.duration_since(t0).as_millis())
+        .collect();
+    assert_eq!(at, vec![0, 600], "RTO = 12 x Ta");
     Ok(())
 }
 
@@ -841,6 +945,283 @@ fn servers_set_by_set_configuration_are_asked_from_the_next_gathering_phase() ->
         "{:?}",
         h.srflx()
     );
+    Ok(())
+}
+
+/// Answers every name the engine asked the driver for with `addresses`, once each.
+fn resolve_all(
+    h: &mut Harness,
+    answered: &mut std::collections::HashSet<u64>,
+    addresses: &[SocketAddr],
+) -> Result<()> {
+    let queries: Vec<u64> = h
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            StreamCommand::Resolve { query, .. } => Some(*query),
+            _ => None,
+        })
+        .filter(|q| !answered.contains(q))
+        .collect();
+    assert!(!queries.is_empty(), "the engine resolves the name");
+    for query in queries {
+        answered.insert(query);
+        h.pc.handle_stream_event(
+            h.now,
+            StreamEvent::Resolved {
+                query,
+                addresses: addresses.to_vec(),
+            },
+        )?;
+    }
+    h.pump();
+    Ok(())
+}
+
+/// The server of the first Binding request sent from `base` after the first `since` writes.
+fn first_server_from(h: &Harness, since: usize, base: SocketAddr) -> Option<SocketAddr> {
+    h.sent[since..].iter().find_map(|(_, w)| {
+        let mut m = Message::new();
+        (w.transport.local_addr == base
+            && m.unmarshal_binary(&w.message).is_ok()
+            && m.typ == BINDING_REQUEST)
+            .then_some(w.transport.peer_addr)
+    })
+}
+
+/// Answers the last Binding request sent from `base` to `server`.
+fn answer_last(h: &mut Harness, base: SocketAddr, server: SocketAddr, mapped: &str) {
+    let request = h
+        .requests_to(server)
+        .into_iter()
+        .rev()
+        .find(|(_, local, _)| *local == base)
+        .map(|(_, _, m)| m)
+        .expect("a request from the base");
+    h.answer(&request, server, base, mapped);
+}
+
+/// A new ICE generation whose gathering starts from `hosts` again.
+fn restart_with(h: &mut Harness, hosts: &[&str]) -> Result<()> {
+    h.pc.restart_ice();
+    let offer = h.pc.create_offer(None)?;
+    h.pc.set_local_description(h.now, offer)?;
+    h.pump();
+    for host in hosts {
+        h.add_host(host)?;
+    }
+    Ok(())
+}
+
+/// The STUN server's two addresses: the first never answers, the second does.
+const SILENT: &str = "192.0.2.10:3478";
+const ANSWERS: &str = "192.0.2.11:3478";
+
+/// A name that resolves to `SILENT` then `ANSWERS`, asked from `HOST`: `SILENT` first (the
+/// resolver's order), `ANSWERS` 250 ms later (RFC 8305 section 5), which answers.
+fn learn_the_answering_address(
+    extra_hosts: &[&str],
+) -> Result<(Harness, std::collections::HashSet<u64>)> {
+    let mut h = Harness::new(
+        &["stun:stun.rtc.test:3478"],
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .build(),
+    )?;
+    h.serve_streams = true;
+    let mut answered = std::collections::HashSet::new();
+    h.add_host(HOST)?;
+    for host in extra_hosts {
+        h.add_host(host)?;
+    }
+    resolve_all(&mut h, &mut answered, &[a(SILENT), a(ANSWERS)])?;
+    h.advance_to(h.now + Duration::from_millis(50));
+    assert_eq!(
+        first_server_from(&h, 0, a(HOST)),
+        Some(a(SILENT)),
+        "nothing known yet: the resolver's order"
+    );
+    Ok((h, answered))
+}
+
+/// RFC 8305 section 4: "If the client is stateful and has a history of expected round-trip
+/// times (RTTs) for the routes to access each address, it SHOULD add a Destination Address
+/// Selection rule ... that prefers addresses with lower RTTs. If the client keeps track of
+/// which addresses it used in the past, it SHOULD add another Destination Address Selection
+/// rule ..., which prefers used addresses over unused ones." The STUN server's first address
+/// never answered, its second did: the next ICE generation's Binding request goes to the
+/// second first.
+#[test]
+fn an_address_that_answered_is_tried_first_by_the_next_generation() -> Result<()> {
+    let (mut h, mut answered) = learn_the_answering_address(&[])?;
+    h.advance_to(h.now + Duration::from_millis(300));
+    answer_last(&mut h, a(HOST), a(ANSWERS), MAPPED);
+    assert_eq!(h.srflx().len(), 1, "{:?}", h.srflx());
+
+    let mark = h.sent.len();
+    restart_with(&mut h, &[HOST])?;
+    resolve_all(&mut h, &mut answered, &[a(SILENT), a(ANSWERS)])?;
+    h.advance_to(h.now + Duration::from_millis(100));
+    assert_eq!(
+        first_server_from(&h, mark, a(HOST)),
+        Some(a(ANSWERS)),
+        "the address that answered goes first"
+    );
+    Ok(())
+}
+
+/// RFC 8305 section 4: "This historical data MUST NOT be used across different network
+/// interfaces". Two interfaces ask the same two addresses: from `HOST` only the second
+/// answers (the first after the Connection Attempt Delay), from the other interface the first
+/// answers at once. In the next ICE generation each interface goes by its own history: `HOST`
+/// starts with the second address, the other with the first.
+#[test]
+fn the_address_history_of_one_interface_is_not_used_by_another() -> Result<()> {
+    const OTHER: &str = "10.0.1.1:4000";
+    let (mut h, mut answered) = learn_the_answering_address(&[OTHER])?;
+    h.advance_to(h.now + Duration::from_millis(50));
+    assert_eq!(
+        first_server_from(&h, 0, a(OTHER)),
+        Some(a(SILENT)),
+        "the other interface starts with the first address too"
+    );
+    answer_last(&mut h, a(OTHER), a(SILENT), "203.0.113.5:61001");
+    h.advance_to(h.now + Duration::from_millis(300));
+    answer_last(&mut h, a(HOST), a(ANSWERS), MAPPED);
+    assert_eq!(h.srflx().len(), 2, "{:?}", h.srflx());
+
+    let mark = h.sent.len();
+    restart_with(&mut h, &[HOST, OTHER])?;
+    resolve_all(&mut h, &mut answered, &[a(SILENT), a(ANSWERS)])?;
+    h.advance_to(h.now + Duration::from_millis(150));
+    assert_eq!(
+        first_server_from(&h, mark, a(HOST)),
+        Some(a(ANSWERS)),
+        "HOST goes by its own history"
+    );
+    assert_eq!(
+        first_server_from(&h, mark, a(OTHER)),
+        Some(a(SILENT)),
+        "the other interface goes by its own history, not HOST's"
+    );
+    Ok(())
+}
+
+/// RFC 8305 section 4: the history "SHOULD be flushed whenever a device changes the network to
+/// which it is attached". After the second address answered, the application gives a host
+/// candidate of an interface not seen before: the history is gone, and the next generation
+/// starts with the resolver's order again.
+#[test]
+fn a_new_interface_flushes_the_address_history() -> Result<()> {
+    let (mut h, mut answered) = learn_the_answering_address(&[])?;
+    h.advance_to(h.now + Duration::from_millis(300));
+    answer_last(&mut h, a(HOST), a(ANSWERS), MAPPED);
+    h.add_host("10.0.2.1:4000")?;
+
+    let mark = h.sent.len();
+    restart_with(&mut h, &[HOST])?;
+    resolve_all(&mut h, &mut answered, &[a(SILENT), a(ANSWERS)])?;
+    h.advance_to(h.now + Duration::from_millis(100));
+    assert_eq!(
+        first_server_from(&h, mark, a(HOST)),
+        Some(a(SILENT)),
+        "the history was flushed"
+    );
+    Ok(())
+}
+
+/// The query the engine sent for the NAT64 prefix (RFC 7050: `ipv4only.arpa`), if any.
+fn nat64_query(h: &Harness) -> Option<u64> {
+    h.commands.iter().find_map(|c| match c {
+        StreamCommand::Resolve { query, host, .. } if host == "ipv4only.arpa" => Some(*query),
+        _ => None,
+    })
+}
+
+const HOST6: &str = "[2001:db8::1]:4000";
+/// 192.0.2.10 under the well-known prefix 64:ff9b::/96 (RFC 6052).
+const SYNTHESIZED: &str = "[64:ff9b::c000:20a]:3478";
+
+fn nat64_harness() -> Result<Harness> {
+    let mut h = Harness::new(
+        &["stun:192.0.2.10:3478"],
+        SettingEngineBuilder::new()
+            .with_tcp_candidate_gathering(false)
+            .build(),
+    )?;
+    h.serve_streams = true;
+    Ok(h)
+}
+
+/// RFC 8445 section 5.1.1.2: "IPv6-only agents SHOULD also utilize IPv6 prefix discovery
+/// [RFC7050] to discover the IPv6 prefix used by NAT64 (if any) and generate server-reflexive
+/// candidates for each IPv6-only interface, accordingly. The NAT64 server-reflexive candidates
+/// are prioritized like IPv4 server-reflexive candidates." RFC 8305 section 7.1: for an IPv4
+/// address literal "the device queries the network for the NAT64 prefix ... and then
+/// synthesizes an appropriate IPv6 address". An IPv6-only host and a STUN server given by
+/// IPv4 address: the engine asks for the AAAA records of ipv4only.arpa (gathering waits), takes
+/// the prefix from the synthesized well-known address, sends the Binding request from the IPv6
+/// base to the synthesized address, and announces the IPv4 mapped address as a
+/// server-reflexive candidate of that base.
+#[test]
+fn an_ipv6_only_host_reaches_an_ipv4_stun_server_through_nat64() -> Result<()> {
+    let mut h = nat64_harness()?;
+    h.add_host(HOST6)?;
+    let query = nat64_query(&h).expect("the NAT64 prefix is asked for");
+    h.end_of_candidates()?;
+    assert!(!h.gathering_complete(), "gathering waits for the prefix");
+    assert!(h.requests_to(a("192.0.2.10:3478")).is_empty());
+    h.pc.handle_stream_event(
+        h.now,
+        StreamEvent::Resolved {
+            query,
+            addresses: vec![a("[64:ff9b::c000:aa]:0"), a("[64:ff9b::c000:ab]:0")],
+        },
+    )?;
+    h.pump();
+    h.advance_to(h.now + Duration::from_millis(50));
+    let requests = h.requests_to(a(SYNTHESIZED));
+    assert_eq!(
+        requests.len(),
+        1,
+        "a Binding request to the synthesized address"
+    );
+    assert_eq!(requests[0].1, a(HOST6), "from the IPv6 base");
+    let request = requests[0].2.clone();
+    h.answer(&request, a(SYNTHESIZED), a(HOST6), MAPPED);
+    let srflx = h.srflx();
+    assert!(
+        srflx.iter().any(|c| c
+            .candidate
+            .contains("203.0.113.5 61000 typ srflx raddr 2001:db8::1 rport 4000")),
+        "{srflx:?}"
+    );
+    assert!(h.gathering_complete());
+    Ok(())
+}
+
+/// RFC 8305 section 7: the NAT64 features "SHOULD only be enabled when the host detects one of
+/// these networks": with an IPv4 host candidate the prefix is not asked for, and the server
+/// is reached over IPv4. And an unanswered prefix query is given up (2 s): the probe goes on
+/// with the IPv4 address alone, which an IPv6 base cannot reach, and gathering ends.
+#[test]
+fn nat64_is_used_on_an_ipv6_only_host_only_and_an_unanswered_query_is_given_up() -> Result<()> {
+    let mut h = nat64_harness()?;
+    h.add_host(HOST)?;
+    h.add_host(HOST6)?;
+    assert!(nat64_query(&h).is_none(), "a host with IPv4 asks nothing");
+    h.advance_to(h.now + Duration::from_millis(100));
+    assert_eq!(h.requests_to(a("192.0.2.10:3478")).len(), 1, "over IPv4");
+
+    let mut h = nat64_harness()?;
+    h.add_host(HOST6)?;
+    assert!(nat64_query(&h).is_some());
+    h.end_of_candidates()?;
+    h.advance_to(h.now + Duration::from_millis(1_900));
+    assert!(!h.gathering_complete(), "still waiting");
+    h.advance_to(h.now + Duration::from_millis(300));
+    assert!(h.requests_to(a(SYNTHESIZED)).is_empty());
+    assert!(h.gathering_complete(), "given up; gathering ends");
     Ok(())
 }
 

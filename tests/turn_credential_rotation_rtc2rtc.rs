@@ -783,14 +783,28 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
     } else {
         connected(&[A_HOST, A_HOST_2])?
     };
-    let first_relay = world
+    world.ping_and_wait(Duration::from_secs(10))?;
+    // With both sockets bound from the start A has an allocation from each (RFC 8828 section
+    // 5.2, Mode 1); the session runs through the selected pair's, `first_relay`. The other one
+    // carries nothing: it is kept while the rotation's offer is not answered (a rollback
+    // brings the session back whole), let go at the answer, and its 5-tuple then serves the
+    // new allocation.
+    let first_relay = world.server.relayed.last().map(|r| r.0).expect("relayed");
+    let first_client = world
         .server
         .allocations
-        .values()
-        .next()
-        .map(|al| al.relayed)
-        .expect("allocated");
-    world.ping_and_wait(Duration::from_secs(10))?;
+        .iter()
+        .find(|(_, al)| al.relayed == first_relay)
+        .map(|(t, _)| t.0)
+        .expect("the allocation carrying the session");
+    let other_client = if first_client == a(A_HOST) {
+        a(A_HOST_2)
+    } else {
+        a(A_HOST)
+    };
+    let mut session_clients: Vec<SocketAddr> =
+        world.server.allocations.keys().map(|k| k.0).collect();
+    session_clients.sort();
     let states_before: Vec<usize> = world.peers.iter().map(|p| p.states.len()).collect();
     world.sent.clear();
     let t0 = world.now;
@@ -836,24 +850,37 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
         world.timeline(t0)
     );
     assert!(
-        world.server.deleted.iter().all(|d| d.0 != a(A_HOST))
-            && world.released().iter().all(|r| r.0 != a(A_HOST)),
+        !world.server.deleted.iter().any(|d| d.2 == first_relay)
+            && !world.released().iter().any(|r| r.1 == Some(first_relay)),
         "the old allocation carries the session and is not released: deleted {:?}, released {:?}\n{}",
         world.server.deleted,
         world.released(),
         world.timeline(t0)
     );
-    assert!(
-        !world.server.deleted.is_empty() && world.server.deleted.iter().all(|d| d.0 == a(A_HOST_2)),
-        "the allocation the abandoned offer made is released: deleted {:?}\n{}",
-        world.server.deleted,
-        world.timeline(t0)
-    );
-    let live: Vec<SocketAddr> = world.server.allocations.keys().map(|k| k.0).collect();
+    if second_socket_while_staged {
+        assert!(
+            !world.server.deleted.is_empty()
+                && world.server.deleted.iter().all(|d| d.0 == a(A_HOST_2)),
+            "the allocation the abandoned offer made is released: deleted {:?}\n{}",
+            world.server.deleted,
+            world.timeline(t0)
+        );
+    } else {
+        // Both bases held allocations of the session: while the restart offer was not
+        // answered neither was let go, and the abandoned generation's Allocate waited for a
+        // 5-tuple (`turn_free_udp_base`): nothing was made, nothing is deleted.
+        assert!(
+            world.server.deleted.is_empty(),
+            "nothing of the session is deleted: {:?}\n{}",
+            world.server.deleted,
+            world.timeline(t0)
+        );
+    }
+    let mut live: Vec<SocketAddr> = world.server.allocations.keys().map(|k| k.0).collect();
+    live.sort();
     assert_eq!(
-        live,
-        vec![a(A_HOST)],
-        "only the session's allocation is left"
+        live, session_clients,
+        "only the session's allocations are left"
     );
     for (i, p) in world.peers.iter().enumerate() {
         assert!(
@@ -904,7 +931,7 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
         world
             .released()
             .into_iter()
-            .filter(|r| r.0 == a(A_HOST))
+            .filter(|r| r.0 == first_client)
             .collect::<Vec<_>>()
     };
     while first_released(&world).is_empty() && waited < Duration::from_secs(30) {
@@ -914,7 +941,7 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
     world.stream(Duration::from_secs(2))?;
     assert_eq!(
         first_released(&world),
-        vec![(a(A_HOST), Some(first_relay))],
+        vec![(first_client, Some(first_relay))],
         "the later restart releases the old allocation\n{}",
         world.timeline(t1)
     );
@@ -931,7 +958,7 @@ fn rolled_back_rotation(second_socket_while_staged: bool) -> Result<()> {
         .iter()
         .map(|(t, al)| (t.0, al.username.clone()))
         .collect();
-    assert_eq!(live, vec![(a(A_HOST_2), user)]);
+    assert_eq!(live, vec![(other_client, user)]);
     assert!(
         !world
             .server

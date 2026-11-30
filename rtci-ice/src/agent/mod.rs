@@ -1607,20 +1607,43 @@ impl Agent {
         // it orders the candidates, and the rank the low one, so that two candidates of one
         // precedence still have unique priorities (Section 5.2: "each candidate MUST have a
         // unique priority").
+        //
+        // A TCP candidate keeps RFC 6544 section 4.2's form, "local preference = (2^13) *
+        // direction-pref + other-pref", the precedence going into other-pref ("the preference
+        // for the particular IP address from which the candidate was obtained"), followed by
+        // the rank: an active and a passive candidate on one address must not share a priority
+        // (two lite agents pick their pair by it, RFC 8445 Section 8.2, and the controlling
+        // one opens the connection of an active-to-passive pair, RFC 6544 Section 6.1).
         if self.lite && self.is_dual_stack_or_ipv6(c) {
             let precedence = rfc6724_precedence(c.addr().ip());
-            let local_preference = (u16::from(precedence) << 8) | (255 - rank.min(255));
+            let local_preference = if c.network_type().is_tcp() {
+                (1u16 << 13) * c.tcp_direction_pref()
+                    + ((u16::from(precedence) << 7) | (127 - rank.min(127)))
+            } else {
+                (u16::from(precedence) << 8) | (255 - rank.min(255))
+            };
             c.priority_override = (u32::from(c.type_preference(c.candidate_type())) << 24)
                 + (u32::from(local_preference) << 8)
                 + 256u32.saturating_sub(u32::from(c.component()));
         }
     }
 
-    /// Whether the agent is dual-stack or IPv6-only: its network types include an IPv6 one,
-    /// or it holds (or is given) an IPv6 candidate.
+    /// RFC 8445 Section 5.2: "If a host is IPv6 or dual stack, the local preference value
+    /// SHOULD be set to the precedence value for IP addresses ... If a host is IPv4 only, the
+    /// local preference value SHOULD be set to 65535." Whether the host is IPv6 or dual stack
+    /// is judged from the candidates the agent holds when `c` is ranked, `c` included (not
+    /// from the configured network types, which by default allow IPv6 on any host): an
+    /// IPv6 candidate, or an IPv4 one beside held IPv6 ones.
+    ///
+    /// Candidates come one at a time, and a signalled priority does not change (re-ranking
+    /// would need the candidates conveyed again): an IPv4-only host's candidates keep 65535
+    /// (less their rank) after an IPv6 candidate comes; that candidate, and every one after
+    /// it, take the precedence form. Priorities stay unique ("each candidate MUST be assigned a
+    /// unique priority"): the IPv4-only forms (65535 less the rank for UDP; other-pref 8191
+    /// less the rank for TCP) lie above the precedence forms of the same kind (at most
+    /// `50 << 8 | 255`; other-pref at most `50 << 7 | 127`).
     fn is_dual_stack_or_ipv6(&self, c: &Candidate) -> bool {
-        self.network_types.iter().any(|t| t.is_ipv6())
-            || c.network_type().is_ipv6()
+        c.network_type().is_ipv6()
             || self
                 .local_candidates
                 .iter()
