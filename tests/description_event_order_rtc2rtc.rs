@@ -74,16 +74,19 @@ struct Peer {
 
 impl Peer {
     fn new(addr: &str, role: RTCDtlsRole) -> Result<Self> {
+        Self::with_settings(
+            addr,
+            SettingEngineBuilder::new().with_answering_dtls_role(role),
+        )
+    }
+
+    fn with_settings(addr: &str, settings: SettingEngineBuilder) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
             .with_media_engine(media_engine)
-            .with_setting_engine(
-                SettingEngineBuilder::new()
-                    .with_answering_dtls_role(role)
-                    .build(),
-            )
+            .with_setting_engine(settings.build())
             .build(Instant::now())?;
         Ok(Self {
             pc,
@@ -337,10 +340,17 @@ fn channels_without_an_id_fail_after_the_signaling_state_change_and_before_the_t
 /// (`close` for an open one; `error` then `close` for the one that never opened, which did
 /// not get what it was created for), then the SCTP transport's `statechange`. They are
 /// queued when the description is applied: what the application does next, before it reads
-/// its events, comes after them.
+/// its events, comes after them. The offerer waits for the ACK to open a channel
+/// (`with_data_channel_send_before_ack(false)`), so the third is still connecting; by default
+/// it would be open once its OPEN is sent (RFC 8832 section 6).
 #[test]
 fn the_channels_of_a_rejected_data_section_close_after_the_descriptions_own_events() -> Result<()> {
-    let mut a = Peer::new("127.0.0.1:53020", RTCDtlsRole::Client)?;
+    let mut a = Peer::with_settings(
+        "127.0.0.1:53020",
+        SettingEngineBuilder::new()
+            .with_answering_dtls_role(RTCDtlsRole::Client)
+            .with_data_channel_send_before_ack(false),
+    )?;
     let mut b = Peer::new("127.0.0.1:53021", RTCDtlsRole::Server)?;
     a.pc.add_transceiver_from_kind(RtpCodecKind::Audio, sendrecv())?;
     let b_audio =

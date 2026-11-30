@@ -157,7 +157,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `with_data_channel_send_before_ack` setting now chooses when the channel opens (it used to
   let `send()` through on a "connecting" channel); `false`, the `StrictRfc` profile's value,
   keeps the ACK-wait form, and `with_dcep_handshake_timeout` acts only there: by default a
-  peer that never acknowledges leaves the channel open, as with libwebrtc.
+  peer that never acknowledges leaves the channel open, as with libwebrtc. With the channel
+  open before its OPEN is acknowledged, a fault in the SCTP accounting showed: a DCEP message
+  counted in its stream's buffered amount, so the OPEN's acknowledgement took it to zero and
+  announced `bufferedamountlow` (and lowered the channel's outstanding bytes) while the
+  application's messages were still queued (`buffered_amount_low_fires_when_the_queue_falls_to_the_threshold`).
+  rtci-sctp now leaves DCEP messages (PPI 50) out of a stream's buffered amount and out of
+  what an acknowledgement or abandonment releases (`dcep_accounting_test.rs`).
   Performance: dc-open-before-ack
 - **Regular RTCP reports go about once a second by default: `T_rr_interval` is one second**
   (`conf/perf-3-steady-state`; RFC 4585 section 3.4 (m), "an OPTIONAL minimal interval to be

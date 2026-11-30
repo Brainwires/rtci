@@ -4802,7 +4802,7 @@ impl Association {
                     total_bytes_acked += wire as i64;
                     // A late SACK for a retired stream must not release bytes
                     // belonging to a new channel that reused its SID.
-                    if self.is_current_stream_data(&c) {
+                    if self.counts_as_buffered(&c) {
                         *bytes_acked_per_stream
                             .entry(c.stream_identifier)
                             .or_default() += n_bytes_acked;
@@ -4926,7 +4926,7 @@ impl Association {
                         if newly_acknowledged {
                             newly_acked_data |= c.nsent > 0;
                             total_bytes_acked += wire;
-                            if self.is_current_stream_data(c) {
+                            if self.counts_as_buffered(c) {
                                 *bytes_acked_per_stream
                                     .entry(c.stream_identifier)
                                     .or_default() += n_bytes_acked;
@@ -6261,6 +6261,13 @@ impl Association {
         }
     }
 
+    /// Whether the acknowledgement or abandonment of `c` releases bytes of its stream's
+    /// buffered amount: data of the stream as it is now, and not a DCEP message, which the
+    /// stream never counted (`Stream::packetize`).
+    fn counts_as_buffered(&self, c: &ChunkPayloadData) -> bool {
+        c.payload_type != PayloadProtocolIdentifier::Dcep && self.is_current_stream_data(c)
+    }
+
     fn is_current_stream_data(&self, c: &ChunkPayloadData) -> bool {
         self.streams
             .get(&c.stream_identifier)
@@ -6380,7 +6387,7 @@ impl Association {
                 inflight.push(c.tsn);
                 self.inflight_queue.push_no_check(c);
             } else {
-                if self.is_current_stream_data(&c) {
+                if self.counts_as_buffered(&c) {
                     *released_per_stream.entry(c.stream_identifier).or_default() +=
                         c.user_data.len() as i64;
                 }
@@ -6484,7 +6491,7 @@ impl Association {
         let mut released_per_stream = FxHashMap::default();
         for c in &chunks {
             self.note_dequeued(c);
-            if self.is_current_stream_data(c) {
+            if self.counts_as_buffered(c) {
                 *released_per_stream.entry(c.stream_identifier).or_default() +=
                     c.user_data.len() as i64;
             }

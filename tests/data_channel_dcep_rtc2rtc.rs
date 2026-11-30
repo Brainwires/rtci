@@ -255,6 +255,9 @@ fn a_stream_is_used_again_after_its_channel_closed() -> Result<()> {
 /// Here every DTLS datagram the answerer writes is lost for 35 seconds from the moment the
 /// offerer's association is up (STUN still passes, so ICE stays connected): the ACK arrives
 /// with the OPEN's retransmission after that. The channel opens, and carries data both ways.
+/// The offerer waits for the ACK to open its channel (`with_data_channel_send_before_ack(false)`,
+/// the form this test is about: by default the channel opens once its OPEN is sent, RFC 8832
+/// section 6, and no ACK is waited for).
 #[test]
 fn a_channel_whose_ack_takes_longer_than_thirty_seconds_still_opens() -> Result<()> {
     use rtci::peer_connection::transport::RTCSctpTransportState;
@@ -264,7 +267,14 @@ fn a_channel_whose_ack_takes_longer_than_thirty_seconds_still_opens() -> Result<
 
     const BLACKOUT: Duration = Duration::from_secs(35);
 
-    let mut pair = Pair::new(RTCDtlsRole::Client)?;
+    let mut pair = Pair::with_setting_engines(
+        "127.0.0.1:50010",
+        SettingEngineBuilder::new()
+            .with_answering_dtls_role(RTCDtlsRole::Server)
+            .with_data_channel_send_before_ack(false),
+        "127.0.0.1:50011",
+        SettingEngineBuilder::new().with_answering_dtls_role(RTCDtlsRole::Client),
+    )?;
     let channel = pair.offerer.pc.create_data_channel("slow", None)?.id();
     pair.negotiate()?;
     let mut now = pair.now;

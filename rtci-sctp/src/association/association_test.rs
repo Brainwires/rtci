@@ -2466,3 +2466,6 @@ mod wrap_soak_test;
 
 #[path = "immediate_sack_test.rs"]
 mod immediate_sack_test;
+
+#[path = "dcep_accounting_test.rs"]
+mod dcep_accounting_test;
