@@ -162,6 +162,52 @@ fn a_replayed_client_hello_gets_no_early_data() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8446 section 8 (7.5 of the audit): "The server MUST ensure that any instance of it
+/// (be it a machine, a thread, or any other entity within the relevant serving
+/// infrastructure) would accept 0-RTT for the same 0-RTT handshake at most once." The
+/// instances that can open a ticket are the configurations holding its issuer's keys, which
+/// are random and never leave the process; configurations given one issuer
+/// (`with_session_ticket_issuer`) share its record of tickets used. The ClientHello and 0-RTT
+/// record one of them took get no 0-RTT from another, nor from a third built from the same
+/// issuer later.
+#[test]
+fn configurations_sharing_an_issuer_take_a_0rtt_handshake_once_between_them() -> Result<()> {
+    let store = store();
+    let client = client(&store)?;
+    let issuer = crate::session::SessionTicketIssuer::new(
+        provider().as_ref(),
+        1,
+        Duration::from_secs(3600),
+    )?;
+    let server = |issuer: &crate::session::SessionTicketIssuer| -> Result<Arc<HandshakeConfig>> {
+        Ok(Arc::new(
+            server_builder()
+                .with_session_ticket_issuer(Some(issuer.clone()))
+                .with_max_early_data(1024)
+                .with_cookie_exchange(false)
+                .build(false, None)?,
+        ))
+    };
+    let (first, second) = (server(&issuer)?, server(&issuer)?);
+    let now = Instant::now();
+    let _ = early_pair(client.clone(), first.clone(), now, &[])?.complete();
+    let mut pair = early_pair(client, first, now, b"transfer 100")?;
+    let hello = take(&mut pair.client);
+    pair.deliver_to_server(hello.clone());
+    assert_eq!(early_data(&pair.to_server), [b"transfer 100".to_vec()]);
+
+    let attacker: SocketAddr = "127.0.0.1:7777".parse().unwrap();
+    for other in [second, server(&issuer)?] {
+        let mut instance = Endpoint::new(server_addr(), TransportProtocol::UDP, Some(other));
+        let mut replayed = vec![];
+        for datagram in hello.clone() {
+            replayed.extend(instance.read(now, attacker, None, datagram)?);
+        }
+        assert!(early_data(&replayed).is_empty(), "another instance");
+    }
+    Ok(())
+}
+
 /// RFC 8446 section 4.2.10: a ClientHello after a HelloRetryRequest has no early_data, so
 /// with the cookie exchange the 0-RTT data is not taken, and the resumption goes on.
 #[test]
@@ -175,6 +221,39 @@ fn after_a_hello_retry_request_there_is_no_early_data() -> Result<()> {
     assert_eq!(accepted(&pair), (Some(false), None));
     assert!(pair.server_conn().resumed);
     not_resent(&mut pair, b"too early");
+    Ok(())
+}
+
+/// RFC 8446 section 4.2.2: a server that sends a HelloRetryRequest statelessly may receive
+/// the client's 0-RTT records afterwards, and "Servers operating statelessly MUST ignore these
+/// records." With the cookie exchange this server keeps nothing for the client until a
+/// ClientHello carries its cookie: the 0-RTT record that follows the first ClientHello is
+/// read without an error, makes no association, raises no event and draws nothing; the
+/// ClientHello alone is answered (with the HelloRetryRequest).
+#[test]
+fn a_stateless_server_ignores_0rtt_records() -> Result<()> {
+    let store = store();
+    let (client, server) = (client(&store)?, early_server(1024, true)?);
+    let now = Instant::now();
+    let _ = early_pair(client.clone(), server.clone(), now, &[])?.complete();
+    let mut pair = early_pair(client, server, now, b"too early")?;
+    let first = take(&mut pair.client);
+    assert_eq!(first.len(), 2, "the ClientHello, then the 0-RTT record");
+    let mut stateless = Endpoint::new(
+        server_addr(),
+        TransportProtocol::UDP,
+        Some(early_server(1024, true)?),
+    );
+    let hello = stateless.read(now, client_addr(), None, first[0].clone())?;
+    let answer = take(&mut stateless);
+    assert_eq!(answer.len(), 1, "the HelloRetryRequest");
+    assert!(hello.is_empty());
+    assert!(stateless.get_connection_state(client_addr()).is_none());
+    let early = stateless.read(now, client_addr(), None, first[1].clone())?;
+    assert!(early.is_empty(), "no event: {}", early.len());
+    assert!(take(&mut stateless).is_empty(), "nothing is sent for it");
+    assert!(stateless.get_connection_state(client_addr()).is_none());
+    assert!(!stateless.is_connection_failed(&client_addr()));
     Ok(())
 }
 
@@ -269,6 +348,96 @@ fn accepted_early_data_with_another_identity_is_an_illegal_parameter() -> Result
         pair.client.connection_fatal_alerts(&server_addr()),
         Some((Some(alert::ILLEGAL_PARAMETER), None))
     );
+    Ok(())
+}
+
+/// A server of DTLS 1.2 only, which never takes 0-RTT data.
+fn dtls12_server() -> Result<Arc<HandshakeConfig>> {
+    use crate::config::DtlsVersion::Dtls1_2;
+    Ok(Arc::new(
+        server_builder()
+            .with_protocol_versions(Dtls1_2, Dtls1_2)
+            .with_cookie_exchange(false)
+            .build(false, None)?,
+    ))
+}
+
+/// RFC 8446 appendix D.2: "A client that attempts to send 0-RTT data MUST fail a connection
+/// if it receives a ServerHello with TLS 1.2 or older." A client holding a DTLS 1.3 ticket
+/// that allows 0-RTT sends its data with the ClientHello; a DTLS 1.2 ServerHello ends the
+/// association with protocol_version. The same client without 0-RTT data goes on in DTLS 1.2
+/// with the same server, so it is the 0-RTT data that fails it.
+#[test]
+fn a_client_that_sent_early_data_fails_on_a_dtls_1_2_server_hello() -> Result<()> {
+    use crate::config::DtlsVersion;
+    let store = store();
+    let client = client(&store)?;
+    let now = Instant::now();
+    let _ = early_pair(client.clone(), early_server(1024, false)?, now, &[])?.complete();
+
+    let mut pair = early_pair(client.clone(), dtls12_server()?, now, b"too early")?;
+    let first = take(&mut pair.client);
+    assert_eq!(first.len(), 2, "the ClientHello, then the 0-RTT record");
+    pair.deliver_to_server(first);
+    let flight = take(&mut pair.server);
+    assert!(!flight.is_empty(), "the DTLS 1.2 server answers");
+    pair.deliver_to_client(flight);
+    assert!(pair.client.is_connection_failed(&server_addr()));
+    assert!(!pair.client_complete);
+    assert_eq!(
+        pair.client.connection_fatal_alerts(&server_addr()),
+        Some((Some(alert::PROTOCOL_VERSION), None))
+    );
+
+    // Control: a fresh ticket, no 0-RTT data, the same DTLS 1.2 server.
+    let _ = early_pair(client.clone(), early_server(1024, false)?, now, &[])?.complete();
+    let mut pair = early_pair(client, dtls12_server()?, now, &[])?;
+    assert_eq!(take_and_count(&mut pair), 1, "the ClientHello alone");
+    pair.run();
+    assert!(pair.client_complete && pair.server_complete);
+    assert_eq!(
+        pair.versions(),
+        (Some(DtlsVersion::Dtls1_2), Some(DtlsVersion::Dtls1_2))
+    );
+    Ok(())
+}
+
+/// Delivers what the client has queued to the server and says how many datagrams it was.
+fn take_and_count(pair: &mut Pair) -> usize {
+    let first = take(&mut pair.client);
+    let count = first.len();
+    pair.deliver_to_server(first);
+    count
+}
+
+/// RFC 8446 appendix D.1: "0-RTT data ... SHOULD NOT be sent absent knowledge that the
+/// server supports TLS 1.3." Only a DTLS 1.3 ticket that allows it is that knowledge: a client
+/// that holds only a DTLS 1.2 session (and has never seen the server speak DTLS 1.3) sends its
+/// ClientHello alone, even when the application hands it 0-RTT data.
+#[test]
+fn no_early_data_is_sent_without_a_dtls_1_3_ticket() -> Result<()> {
+    let store = store();
+    let client = client(&store)?;
+    let now = Instant::now();
+    let dtls12_resuming = Arc::new(
+        server_builder()
+            .with_protocol_versions(
+                crate::config::DtlsVersion::Dtls1_2,
+                crate::config::DtlsVersion::Dtls1_2,
+            )
+            .with_cookie_exchange(false)
+            .with_dtls12_resumption(true)
+            .with_session_tickets(1)
+            .build(false, None)?,
+    );
+    let _ = early_pair(client.clone(), dtls12_resuming.clone(), now, &[])?.complete();
+    let session = store
+        .take_dtls12(NAME)
+        .expect("a DTLS 1.2 session is cached");
+    store.put_dtls12(NAME, session);
+    assert!(store.take(NAME).is_none(), "and no DTLS 1.3 ticket");
+    let mut pair = early_pair(client, dtls12_resuming, now, b"nothing yet")?;
+    assert_eq!(take(&mut pair.client).len(), 1, "the ClientHello alone");
     Ok(())
 }
 

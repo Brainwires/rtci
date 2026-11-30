@@ -22,6 +22,7 @@ mod hkdf;
 #[cfg(feature = "openssl")]
 mod openssl_ctr;
 mod provider;
+pub mod rfc6979;
 mod rsa_pkcs1;
 mod secret;
 mod traits;

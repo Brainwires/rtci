@@ -76,6 +76,8 @@ fn the_portable_aes_model_is_found_in_live_cipher_objects() {
     }
     for len in LENGTHS {
         // A varied key (a constant key's schedule could be legitimately low in variety).
+        // The needles are windows that determine the key (`portable_aes`): one round key for
+        // AES-128, two consecutive ones for AES-192 and AES-256.
         let key: Vec<u8> = (0..len as u8)
             .map(|b| b.wrapping_mul(29).wrapping_add(len as u8) ^ 0x6d)
             .collect();
@@ -91,17 +93,50 @@ fn the_portable_aes_model_is_found_in_live_cipher_objects() {
             needles.len()
         );
         #[cfg(target_os = "linux")]
-        assert!(
-            model.iter().any(|n| n.form.contains("vpaes")),
-            "{}-bit key: no vpaes / no-hardware needle",
-            len * 8
-        );
+        {
+            assert!(
+                model.iter().any(|n| n.form.contains("vpaes")),
+                "{}-bit key: no vpaes / no-hardware needle",
+                len * 8
+            );
+            // ring has no AES-192.
+            assert_eq!(
+                len != 24,
+                model
+                    .iter()
+                    .any(|n| n.form.contains("ring no-hardware, compact")),
+                "{}-bit key: ring's no-hardware (compact) needles",
+                len * 8
+            );
+        }
         let found = |bytes: &[u8]| {
             needles
                 .iter()
                 .filter(|n| (0..bytes.len()).any(|at| n.starts(&bytes[at..])))
                 .count()
         };
+        // The needles are the key's own: no needle of any modelled schedule (RustCrypto's,
+        // and on Linux ring's and AWS-LC's) occurs anywhere, at any offset, in any modelled
+        // schedule of a key one bit away, for every bit of the key.
+        let mut shared: Vec<String> = Vec::new();
+        for bit in 0..len * 8 {
+            let mut other = key.clone();
+            other[bit / 8] ^= 1 << (bit % 8);
+            let schedules = key_material::portable_aes::portable_schedules(&other);
+            for needle in &model {
+                if let Some((family, _)) = schedules.iter().find(|(_, s)| needle.found_in(s)) {
+                    shared.push(format!(
+                        "{} in the {family} schedule (key bit {bit} flipped)",
+                        needle.form
+                    ));
+                }
+            }
+        }
+        assert!(
+            shared.is_empty(),
+            "{}-bit key: fixsliced needles found in another key's schedule: {shared:?}",
+            len * 8
+        );
         let seen = match len {
             16 => found(bytes_of(&*Box::new(
                 aes::Aes128::new_from_slice(&key).expect("a key"),

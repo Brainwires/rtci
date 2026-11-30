@@ -770,10 +770,14 @@ impl RTCConfigurationBuilder {
         self
     }
 
-    /// Sets the ICE candidate pool size.
+    /// Sets the ICE candidate pool size (W3C webrtc-pc 4.2.1 `iceCandidatePoolSize`).
     ///
-    /// Specifies the number of ICE candidates to gather before needed.
-    /// Pre-gathering candidates can reduce connection establishment time.
+    /// The size is stored and returned, and cannot change once a local description was set
+    /// (W3C 4.4.1.5). The engine keeps no candidate pool: it pre-gathers nothing, whatever the
+    /// size. It sends nothing to a STUN or TURN server before the first `set_local_description`
+    /// (RFC 9429 section 4.1.1: pre-gathering "MUST only occur upon application request"),
+    /// unless the application asks for its STUN requests to go earlier with
+    /// `SettingEngineBuilder::with_gathering_before_local_description`.
     ///
     /// # Examples
     ///

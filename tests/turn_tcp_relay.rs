@@ -144,6 +144,13 @@ impl Harness {
             closed: vec![],
         };
         h.pump()?;
+        // RFC 8445 section 5.1.1.2: the second link's first attempt (the TCP allocation's
+        // control connection) starts one Ta (50 ms) after the first's.
+        for _ in 0..4 {
+            h.now += Duration::from_millis(50);
+            h.pc.handle_timeout(h.now)?;
+            h.pump()?;
+        }
         Ok(h)
     }
 
@@ -827,6 +834,26 @@ fn turn_connections_follow_the_selected_pair_and_a_lost_one_is_reallocated() -> 
     }
     assert!(selected(&h), "ICE connected on the relayed TCP candidate");
     h.pump()?;
+    let selected_at = h.now;
+    // One second of the grace, the timers running: nothing is closed yet.
+    while h.now < selected_at + Duration::from_secs(1) {
+        answer_checks(&mut h, data, peer, &mut answered)?;
+        h.now += Duration::from_millis(20);
+        h.pc.handle_timeout(h.now)?;
+        h.pump()?;
+    }
+    assert!(
+        !h.closed.contains(&udp),
+        "nothing is closed within three seconds of the selection (RFC 8445 section 8.3.1)"
+    );
+    // RFC 8445 section 8.3.1: three seconds after the pair was selected.
+    let grace = selected_at + Duration::from_millis(3_100);
+    while h.now < grace {
+        answer_checks(&mut h, data, peer, &mut answered)?;
+        h.now += Duration::from_millis(20);
+        h.pc.handle_timeout(h.now)?;
+        h.pump()?;
+    }
     assert!(
         h.closed.contains(&udp),
         "the UDP allocation's connection is closed once ICE has completed"

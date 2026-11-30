@@ -912,9 +912,14 @@ mod tests {
     ) -> Vec<rtp::Packet> {
         let mut delivered = vec![];
         for (i, payload) in payloads.iter().enumerate() {
-            sender.handle_write(opus(1, i as u16 + 1, payload)).unwrap();
-            let mut red = rtp(sender.poll_write().unwrap());
-            extend(i, &mut red.header);
+            // `extend` writes the primary's header (its CSRCs and extensions): what the RED
+            // packet carries of it is the sender's doing.
+            let mut primary = opus(1, i as u16 + 1, payload);
+            if let Packet::Rtp(packet) = &mut primary.message.packet {
+                extend(i, &mut packet.header);
+            }
+            sender.handle_write(primary).unwrap();
+            let red = rtp(sender.poll_write().unwrap());
             if lost.contains(&i) {
                 continue;
             }
@@ -938,7 +943,9 @@ mod tests {
     /// SHOULD account for this and attempt to approximate this information, using an approach
     /// similar to those described in [RFC2198], Section 4". A packet rebuilt from a redundant
     /// block takes the audio levels of the RED packet that carried it (as RFC 2198 section 4
-    /// applies that packet's CSRCs), and no other extension of it.
+    /// applies that packet's CSRCs), and no other extension of it. RFC 6464 section 3: with
+    /// redundancy the level describes the primary encoding: each primary is written with its
+    /// own level, and the RED packet the sender makes of it carries that level.
     #[test]
     fn a_rebuilt_packet_takes_the_audio_levels_of_the_red_packet_that_carried_it() {
         const LEVEL: u8 = 1;

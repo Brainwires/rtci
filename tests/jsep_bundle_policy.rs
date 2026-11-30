@@ -14,6 +14,9 @@ use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCBundlePolicy, RTCConfigurationBuilder};
 use rtci::peer_connection::sdp::RTCSessionDescription;
+use rtci::peer_connection::transport::{
+    CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
+};
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
 
@@ -292,8 +295,11 @@ a=rtpmap:{format}
 
 /// RFC 9429 section 5.3.1: under must-bundle, an offered section that "is not the first 'm='
 /// section and is not in the first section's BUNDLE group" is rejected in the answer; the
-/// group's sections are accepted. Under balanced the section outside the group gets a
-/// transport of its own.
+/// group's sections are accepted. Under balanced, a section that "is not the first 'm='
+/// section for this media type or in the same bundle group as the first 'm=' section for this
+/// media type" is rejected too: the second video and the second audio, both outside the
+/// group their type's first section is in. Max-compat rejects neither: each gets a transport
+/// of its own.
 #[test]
 fn must_bundle_rejects_a_section_outside_the_first_sections_group() -> TestResult {
     let section = |media: &str, mid: &str, format: &str| {
@@ -307,14 +313,20 @@ a=rtpmap:{format}
         )
     };
     let offer = crlf(&format!(
-        "{SESSION}a=group:BUNDLE 0 1\n{}{}{}",
+        "{SESSION}a=group:BUNDLE 0 1\n{}{}{}{}",
         section("audio", "0", "111 opus/48000/2"),
         section("video", "1", "96 VP8/90000"),
         section("video", "2", "97 VP9/90000"),
+        section("audio", "3", "111 opus/48000/2"),
     ));
     for (policy, accepted) in [
-        (Some(RTCBundlePolicy::MustBundle), [true, true, false]),
-        (Some(RTCBundlePolicy::Balanced), [true, true, true]),
+        (
+            Some(RTCBundlePolicy::MustBundle),
+            [true, true, false, false],
+        ),
+        (Some(RTCBundlePolicy::Balanced), [true, true, false, false]),
+        (None, [true, true, false, false]),
+        (Some(RTCBundlePolicy::MaxCompat), [true, true, true, true]),
     ] {
         let mut pc = peer_with(policy, false)?;
         pc.set_remote_description(Instant::now(), RTCSessionDescription::offer(offer.clone())?)?;
@@ -327,5 +339,135 @@ a=rtpmap:{format}
         assert_eq!(group(&answer.sdp), ["a=group:BUNDLE 0 1"], "{}", answer.sdp);
         pc.set_local_description(Instant::now(), answer)?;
     }
+    Ok(())
+}
+
+/// A host candidate at 10.0.0.1:`port` for the transport of section `mid` (index `index`).
+fn host(
+    port: u16,
+    mid: &str,
+    index: u16,
+) -> Result<RTCIceCandidateInit, Box<dyn std::error::Error>> {
+    let candidate = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "10.0.0.1".to_owned(),
+            port,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    let mut init = RTCIceCandidate::from(&candidate).to_json()?;
+    init.sdp_mid = Some(mid.to_owned());
+    init.sdp_mline_index = Some(index);
+    Ok(init)
+}
+
+/// RFC 9143 section 7.2: an initial offer assigns "a unique address:port to each bundled "m="
+/// section ... excluding any bundle-only "m=" sections", and section 9.3.1.1: "the
+/// address:port combination for RTCP MUST be unique in each bundled "m=" section for RTP-based
+/// media (excluding a bundle-only "m=" section), similar to RTP". RFC 8858 section 4.2: with
+/// `a=rtcp-mux-only`, "the address and port values of the SDP 'rtcp' attribute MUST match the
+/// corresponding values for RTP".
+/// RFC 8859 puts `rtcp` in the TRANSPORT category, which RFC 9143 section 7.1.3 keeps out of
+/// bundle-only sections. Under `balanced` the audio, first video and data sections of an
+/// initial offer each have a transport of their own; each transport's candidate (a port of its
+/// own) becomes its section's default destination: `m=`, `c=` and `a=rtcp` name it, and no two
+/// RTP sections share it. The bundle-only second video section has no `a=rtcp`.
+#[test]
+fn each_bundled_rtp_section_of_an_initial_offer_has_its_own_rtcp_destination() -> TestResult {
+    let mut pc = offerer(None)?;
+    let offer = pc.create_offer(None)?;
+    assert!(offer.sdp.contains("a=rtcp-mux-only"), "{}", offer.sdp);
+    pc.set_local_description(Instant::now(), offer)?;
+    let sections = pc.ice_transport_sections();
+    assert_eq!(sections.len(), 3, "{sections:?}");
+    for (k, (mid, index)) in sections.into_iter().enumerate() {
+        pc.add_local_candidate(host(5000 + k as u16, &mid, index)?)?;
+    }
+    let local = pc.local_description().expect("the offer").sdp;
+    let mut destinations = vec![];
+    for section in media_sections(&local) {
+        let rtcp: Vec<&str> = section
+            .iter()
+            .filter_map(|l| l.strip_prefix("a=rtcp:"))
+            .collect();
+        if has(&section, "a=bundle-only") {
+            assert!(rtcp.is_empty(), "{local}");
+            continue;
+        }
+        if section[0].starts_with("m=application") {
+            continue;
+        }
+        let port = port_of(&section);
+        let address = section
+            .iter()
+            .find_map(|l| l.strip_prefix("c=IN IP4 "))
+            .expect("a c= line");
+        assert_ne!(port, 9, "a candidate's port: {local}");
+        assert_eq!(rtcp, vec![format!("{port} IN IP4 {address}")], "{local}");
+        destinations.push((address.to_owned(), port));
+    }
+    assert_eq!(destinations.len(), 2, "{local}");
+    assert_ne!(destinations[0], destinations[1], "{local}");
+    Ok(())
+}
+
+/// RFC 9429 section 5.2.2, a subsequent offer: "If the "m=" section is not bundled into
+/// another "m=" section, for each candidate that has been gathered during the most recent
+/// gathering phase (see Section 3.5.1), an "a=candidate" line MUST be added ... If the "m="
+/// section is bundled into another "m=" section, both "a=candidate" and "a=end-of-candidates"
+/// MUST be omitted." Under `balanced` the audio, first video and data sections each have a
+/// transport of their own, with two candidates each (ports of their own); the offer made in
+/// have-local-offer lists exactly each transport's two candidates in its section, once each,
+/// and none in the bundle-only second video section.
+#[test]
+fn a_subsequent_offer_lists_every_candidate_of_each_sections_transport() -> TestResult {
+    let mut pc = offerer(None)?;
+    let offer = pc.create_offer(None)?;
+    pc.set_local_description(Instant::now(), offer)?;
+    let sections = pc.ice_transport_sections();
+    assert_eq!(sections.len(), 3, "{sections:?}");
+    let mut expected = std::collections::HashMap::new();
+    for (k, (mid, index)) in sections.into_iter().enumerate() {
+        let ports = [5000 + 10 * k as u16, 5001 + 10 * k as u16];
+        for port in ports {
+            pc.add_local_candidate(host(port, &mid, index)?)?;
+        }
+        expected.insert(mid, ports.to_vec());
+    }
+    let again = pc.create_offer(None)?.sdp;
+    let mut listed = 0;
+    for section in media_sections(&again) {
+        let mid = section
+            .iter()
+            .find_map(|l| l.strip_prefix("a=mid:"))
+            .expect("a mid")
+            .to_owned();
+        let mut ports: Vec<u16> = section
+            .iter()
+            .filter_map(|l| l.strip_prefix("a=candidate:"))
+            .map(|c| {
+                c.split(' ')
+                    .nth(5)
+                    .and_then(|p| p.parse().ok())
+                    .expect("a port")
+            })
+            .collect();
+        ports.sort_unstable();
+        if has(&section, "a=bundle-only") {
+            assert!(ports.is_empty(), "a bundled section lists none: {again}");
+            continue;
+        }
+        assert_eq!(
+            Some(&ports),
+            expected.get(&mid),
+            "section {mid} lists its transport's candidates once each: {again}"
+        );
+        listed += 1;
+    }
+    assert_eq!(listed, 3, "{again}");
     Ok(())
 }

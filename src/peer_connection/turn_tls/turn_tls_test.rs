@@ -175,6 +175,31 @@ fn a_server_the_roots_do_not_vouch_for_resets_the_connection() {
     assert!(reset);
 }
 
+/// RFC 8489 section 6.2.3: "the client MUST verify the identity of the server" (RFC 6125)
+/// before it sends anything. A certificate the roots vouch for, but for another name than the
+/// URI's host (`turn.rtc.test`), is refused: the connection is reset and no TURN message
+/// reaches the server.
+#[test]
+fn a_certificate_for_another_name_resets_the_connection() {
+    let (server_config, roots) = server("other.rtc.test");
+    let client = TurnTlsConfig {
+        roots: Some(roots),
+        ..Default::default()
+    }
+    .client_config()
+    .unwrap()
+    .unwrap();
+    let mut pipe = Pipe::new(client, server_config);
+    pipe.table.send(pipe.id, &stun(0, 0)).unwrap();
+    let result = pipe.pump();
+    assert!(result.is_err(), "the name does not match");
+    let mut reset = false;
+    while let Some(c) = pipe.table.poll_command() {
+        reset |= c == StreamCommand::Reset { id: pipe.id };
+    }
+    assert!(reset);
+}
+
 #[test]
 fn without_roots_or_a_verifier_no_tls_configuration_is_made() {
     assert!(TurnTlsConfig::default().client_config().unwrap().is_none());
@@ -304,5 +329,32 @@ fn the_turn_tls_client_hello_meets_bcp_195() {
                 "RFC 5746 signalled"
             );
         }
+    }
+}
+
+/// RFC 5764 section 9: "The use_srtp extension MUST only be used with DTLS, not TLS." The
+/// engine's one TLS stack, the TURN-over-TLS client (rustls), offers no use_srtp extension
+/// (type 14) in either version's ClientHello.
+#[test]
+fn the_turn_tls_client_hello_carries_no_use_srtp() {
+    let (_, roots) = server("turn.rtc.test");
+    for disable_tls12 in [false, true] {
+        let config = TurnTlsConfig {
+            roots: Some(roots.clone()),
+            disable_tls12,
+            ..Default::default()
+        }
+        .client_config()
+        .unwrap()
+        .unwrap();
+        let hello = client_hello(config, "turn.rtc.test");
+        assert!(
+            !hello.extensions.is_empty(),
+            "the ClientHello's extensions were read"
+        );
+        assert!(
+            hello.extensions.iter().all(|(kind, _)| *kind != 14),
+            "use_srtp in a TLS ClientHello"
+        );
     }
 }

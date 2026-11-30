@@ -166,6 +166,9 @@ pub struct TwccSenderInterceptor {
     write_queue: VecDeque<TaggedPacket>,
     /// The retransmission (RTX) SSRCs of the numbered streams.
     repair_flows: HashSet<u32>,
+    /// The RFC 8627 FlexFEC repair SSRCs of the numbered streams: a retransmission there (R=1,
+    /// F=0) carries the whole source packet, whose SSRC and sequence number name it.
+    flexfec_flows: HashSet<u32>,
     /// Transport-wide number → the retransmission it was given to, as
     /// [`RetransmissionsReported`] names it; the numbers with the instant each was
     /// remembered, oldest first, in `retransmission_order`.
@@ -302,8 +305,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccSenderInterceptor {
             // A retransmission with media in it (probe padding has none): remembered under its
             // number, for the feedback to report on.
             if retransmission {
-                let ssrc = rtp_packet.header.ssrc;
-                let repaired = if self.repair_flows.contains(&ssrc) {
+                let mut ssrc = rtp_packet.header.ssrc;
+                let repaired = if self.flexfec_flows.contains(&ssrc) {
+                    // Named by the source packet it carries (RFC 8627 section 4.2.2.3).
+                    rtp_packet.payload.get(..12).map(|source| {
+                        ssrc = u32::from_be_bytes([source[8], source[9], source[10], source[11]]);
+                        u16::from_be_bytes([source[2], source[3]])
+                    })
+                } else if self.repair_flows.contains(&ssrc) {
                     rtp_packet
                         .payload
                         .get(..2)
@@ -380,12 +389,18 @@ impl Interceptor for TwccSenderInterceptor {
                 self.streams.insert(ssrc, LocalStream::new(hdr_ext_id));
             }
             self.repair_flows.extend(info.ssrc_rtx);
+            if info.fec_is_flexfec() {
+                self.flexfec_flows.extend(info.ssrc_fec);
+            }
         }
     }
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
         for ssrc in flow_ssrcs(info) {
             self.streams.remove(&ssrc);
+        }
+        if let Some(ssrc_fec) = info.ssrc_fec {
+            self.flexfec_flows.remove(&ssrc_fec);
         }
         if let Some(ssrc_rtx) = info.ssrc_rtx {
             self.repair_flows.remove(&ssrc_rtx);

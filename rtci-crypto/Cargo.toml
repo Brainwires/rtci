@@ -14,13 +14,17 @@ readme = "README.md"
 exclude = ["tests/vectors/", "tests/wycheproof.rs"]
 
 [package.metadata.docs.rs]
-features = ["crypto-ring", "crypto-aws-lc-rs", "test-support"]
+features = ["crypto-ring", "crypto-aws-lc-rs", "test-support", "ecdsa-rfc6979"]
 
 [features]
 default = ["crypto-ring"]
 crypto-ring = ["dep:ring", "dep:aes", "dep:ctr", "dep:ccm", "dep:md-5", "dep:sha1", "dep:sha2"]
 crypto-aws-lc-rs = ["dep:aws-lc-rs", "dep:aes", "dep:ctr", "dep:ccm", "dep:md-5", "dep:sha1"]
 test-support = []
+# RFC 6979 deterministic ECDSA (P-256 / SHA-256, P-384 / SHA-384) for a signing key that exports
+# its PKCS#8 form: RFC 8446 appendix C.3 (`rfc6979::deterministic_ecdsa`). RustCrypto's p256 and
+# p384, default features off. Off by default.
+ecdsa-rfc6979 = ["dep:p256", "dep:p384"]
 # Kept by the Brainwires fork for rtci-srtp's `openssl` feature: an OpenSSL AES-CTR stream
 # cipher (`openssl_aes_ctr`). See FORK.md.
 openssl = ["dep:openssl"]
@@ -37,6 +41,8 @@ thiserror.workspace = true
 zeroize.workspace = true
 ring = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+p384 = { workspace = true, optional = true }
 openssl = { version = "0.10.72", optional = true }
 
 # RustCrypto's AES (AES-CTR for SRTP AES-CM, AES-CBC, AES-CCM, the SRTP key derivation), by
@@ -66,6 +72,8 @@ serde_json.workspace = true
 # The SHA-2 compression function, to compute the HMAC states ring keeps
 # (tests/ring_key_object_erasure.rs).
 sha2 = { workspace = true, features = ["compress"] }
+# Writes the RFC 6979 A.2.6 key in PKCS#8 (src/rfc6979_test.rs), with `ecdsa-rfc6979`.
+p384 = { workspace = true, features = ["alloc"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [

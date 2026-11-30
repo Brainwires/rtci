@@ -196,6 +196,11 @@ pub struct FecRate {
     granted: Option<f64>,
     /// The target the application was last told on this sender's way.
     announced: Option<f64>,
+    /// Every protected stream can be repaired by retransmission (RTX, or FlexFEC's own: the
+    /// encoder says so, [`FecRate::set_retransmission_repairable`]): while
+    /// [`retransmission_preferred`](Self::retransmission_preferred) no FEC will be sent, so
+    /// none is asked for, held or reserved.
+    retransmission_repairable: bool,
 }
 
 impl FecRate {
@@ -221,7 +226,35 @@ impl FecRate {
             target: None,
             granted: None,
             announced: None,
+            retransmission_repairable: false,
         }
+    }
+
+    /// The encoder's word that every stream it protects can be repaired by retransmission (RTX,
+    /// or FlexFEC retransmissions where RFC 8627 section 1.1.7 left FlexFEC alone), or not.
+    /// While it does and [`retransmission_preferred`](Self::retransmission_preferred) holds, the
+    /// encoder sends no FEC (RFC 8854 section 8), so nothing is asked for, held or taken out of
+    /// the target for FEC that will not be sent.
+    pub(crate) fn set_retransmission_repairable(&mut self, repairable: bool) {
+        self.retransmission_repairable = repairable;
+    }
+
+    /// Whether FEC can be sent now: not while every protected stream is left to retransmission
+    /// within the latency budget.
+    fn fec_expected(&self) -> bool {
+        !(self.retransmission_repairable && self.left_to_retransmission())
+    }
+
+    /// Whether a stream that can be repaired by retransmission gets no FEC now: while
+    /// [`retransmission_preferred`](Self::retransmission_preferred), and, when the amount follows
+    /// the loss within a latency budget, before any receiver report told the loss (RFC 8854
+    /// section 8: retransmission is preferred within the budget, "and otherwise ... only the
+    /// amount of FEC needed to protect against the observed packet loss": none is observed yet,
+    /// and nothing says the round trip is beyond the budget). A stream without retransmission
+    /// has nothing else, and keeps the configured amount until the loss is known.
+    fn left_to_retransmission(&self) -> bool {
+        self.retransmission_preferred()
+            || (self.adaptive && self.latency_budget.is_some() && self.loss.is_none())
     }
 
     /// Whether stronger FEC waits until the source rate has been reduced (RFC 8627 section 8;
@@ -298,7 +331,7 @@ impl FecRate {
     /// Whether the rule of RFC 8627 section 8 applies now: the amount follows the loss, the rule
     /// is on, and a congestion controller's target went by.
     fn gated(&self) -> bool {
-        self.adaptive && self.source_rate_first && self.target.is_some()
+        self.adaptive && self.source_rate_first && self.target.is_some() && self.fec_expected()
     }
 
     /// Repair packets per source packet the loss asks for (the configured shape's whole amount
@@ -366,12 +399,21 @@ impl FecRate {
 
     /// The FEC to take out of the target on its way to the application at `now`: the FEC sent
     /// in the last second, or, while the rule is on, the FEC the loss asks for if that is more.
+    ///
+    /// The FEC asked for is that of a protected source at most the target: after a collapse of
+    /// the target the source rate of the last second is no measure of the FEC to come, and the
+    /// application must not be told to stop for it. None is asked for FEC that will not be sent
+    /// ([`FecRate::set_retransmission_repairable`]).
     fn reserve(&mut self, now: Instant) -> f64 {
         let sent = self.fec_bitrate(now);
-        if !(self.adaptive && self.source_rate_first) {
+        if !(self.adaptive && self.source_rate_first) || !self.fec_expected() {
             return sent;
         }
-        let asked = self.wanted_overhead() * self.protected_bitrate(now);
+        let protected = self.protected_bitrate(now);
+        let source = self
+            .target
+            .map_or(protected, |target| protected.min(target));
+        let asked = self.wanted_overhead() * source;
         sent.max(asked)
     }
 
@@ -411,10 +453,11 @@ impl FecRate {
     }
 
     /// Repair packets for the next block of a stream; `retransmission`: whether the stream can
-    /// be repaired by retransmission. None while [`retransmission_preferred`](Self::retransmission_preferred),
-    /// otherwise [`fec_packets`](Self::fec_packets).
+    /// be repaired by retransmission. None while [`retransmission_preferred`](Self::retransmission_preferred)
+    /// or, for an amount that follows the loss within a latency budget, before any report told
+    /// the loss; otherwise [`fec_packets`](Self::fec_packets).
     pub fn fec_packets_with(&self, retransmission: bool) -> u32 {
-        if retransmission && self.retransmission_preferred() {
+        if retransmission && self.left_to_retransmission() {
             0
         } else {
             self.fec_packets()
@@ -426,7 +469,7 @@ impl FecRate {
     /// decides for a full one, and never more than the block has packets.
     pub fn fec_packets_for(&self, media_packets: u32, retransmission: bool) -> u32 {
         let media_packets = media_packets.max(1);
-        if retransmission && self.retransmission_preferred() {
+        if retransmission && self.left_to_retransmission() {
             return 0;
         }
         let wanted = match self.loss {
@@ -638,6 +681,21 @@ impl FecRate {
                 });
                 self.announced = Some(lowered);
             }
+        } else if !carried && let (Some(target), Some(announced)) = (self.target, self.announced) {
+            // A reservation that went (the loss fell, the FEC stopped, retransmission took
+            // over) gives the room back: the controller's target need not move for the
+            // application to hear of it, so the raised target rides up the same way.
+            // A reservation gone to nothing gives the whole target back however small it was:
+            // the step that keeps small moves quiet must not keep the application under the
+            // controller's target for good while that target stands still.
+            let raised = (target - reserve).max(0.0);
+            if raised > announced + ANNOUNCE_STEP * target || (reserve == 0.0 && raised > announced)
+            {
+                msg.message.add(Attribute::TargetBitrateChanged {
+                    bits_per_second: raised,
+                });
+                self.announced = Some(raised);
+            }
         }
     }
 }
@@ -813,6 +871,124 @@ mod tests {
         let mut again = carrier(at + Duration::from_millis(5), None, None);
         rate.on_read(&mut again, |_| true);
         assert_eq!(target_of(&again), None, "told once");
+    }
+
+    /// RFC 8854 section 8: a stream that retransmission repairs gets no FEC within the latency
+    /// budget, so none is reserved either. Every protected stream repairable by retransmission,
+    /// a 20 ms round trip, 20 % loss: the 800 kbit/s target reaches the application whole and
+    /// no FEC is asked for (the same loss without the encoder's word reserves 320 kbit/s).
+    #[test]
+    fn no_fec_is_reserved_while_retransmission_repairs_every_protected_stream() {
+        let t0 = Instant::now();
+        for repairable in [true, false] {
+            let mut rate = FecRate::new(10, 1, true);
+            rate.set_retransmission_repairable(repairable);
+            rate.on_round_trip_time(Duration::from_millis(20));
+            rate.on_read(&mut carrier(t0, Some(800_000.0), None), |_| true);
+            let at = source(&mut rate, t0, 100, 10);
+            rate.on_fraction_lost(51);
+            let told = rate.media_target(at, 800_000.0);
+            if repairable {
+                assert_eq!(told, 800_000.0, "nothing reserved");
+                assert_eq!(rate.fec_packets_with(true), 0, "no FEC sent");
+            } else {
+                assert!((told - 480_000.0).abs() < 10_000.0, "reserved: {told}");
+            }
+        }
+    }
+
+    /// After a collapse of the target, the FEC asked for is that of a source at the target, not
+    /// at the rate of the second before: a source at 2.4 Mbit/s whose target falls to 300 kbit/s
+    /// at 20 % loss is told 300 kbit/s less four tenths of it (180 kbit/s), not to stop.
+    #[test]
+    fn the_fec_asked_for_is_that_of_a_source_at_the_target() {
+        let t0 = Instant::now();
+        let mut rate = FecRate::new(10, 1, true);
+        rate.on_read(&mut carrier(t0, Some(2_400_000.0), None), |_| true);
+        // 2.4 Mbit/s: 300 packets of 1000 octets in a second.
+        let mut at = t0;
+        for n in 0..300u64 {
+            at = t0 + Duration::from_micros(n * 3_333);
+            rate.on_media_sent(at, 1000, true);
+        }
+        rate.on_fraction_lost(51);
+        let mut collapse = carrier(at, Some(300_000.0), None);
+        rate.on_read(&mut collapse, |_| true);
+        let told = target_of(&collapse).expect("the target");
+        assert!((told - 180_000.0).abs() < 5_000.0, "{told}");
+    }
+
+    /// A reservation that goes gives its room back without waiting for the controller's target
+    /// to move: once retransmission takes the stream over (a round trip within the budget) the
+    /// next inbound packet carries the whole target again.
+    #[test]
+    fn a_released_reservation_gives_the_room_back() {
+        let t0 = Instant::now();
+        let mut rate = FecRate::new(10, 1, true);
+        rate.on_read(&mut carrier(t0, Some(800_000.0), None), |_| true);
+        let at = source(&mut rate, t0, 100, 10);
+        let mut report = carrier(at, None, Some(51));
+        rate.on_read(&mut report, |_| true);
+        let lowered = target_of(&report).expect("the room is asked for");
+        assert!(lowered < 600_000.0, "{lowered}");
+        rate.set_retransmission_repairable(true);
+        rate.on_round_trip_time(Duration::from_millis(20));
+        let mut later = carrier(at + Duration::from_millis(5), None, None);
+        rate.on_read(&mut later, |_| true);
+        assert_eq!(target_of(&later), Some(800_000.0), "the room given back");
+    }
+
+    /// RFC 8854 section 8 before the first receiver report: nothing is observed, so a stream
+    /// that retransmission can repair gets no FEC and none is reserved (the default chain's
+    /// open link sent two repair packets before the first report, and the application's target
+    /// was the start rate less them); a stream without retransmission, or an application that
+    /// named no latency budget, keeps the configured amount; once the loss is reported it
+    /// decides, the round trip still unknown.
+    #[test]
+    fn before_any_report_a_stream_retransmission_repairs_gets_no_fec() {
+        let t0 = Instant::now();
+        let mut rate = FecRate::new(5, 2, true);
+        rate.set_retransmission_repairable(true);
+        assert_eq!(rate.fec_packets_with(true), 0);
+        assert_eq!(rate.fec_packets_for(3, true), 0);
+        assert_eq!(rate.fec_packets_with(false), 2, "no retransmission: FEC");
+        let mut start = carrier(t0, Some(300_000.0), None);
+        rate.on_read(&mut start, |_| true);
+        let at = source(&mut rate, t0, 50, 10);
+        assert_eq!(
+            rate.media_target(at, 300_000.0),
+            300_000.0,
+            "nothing reserved"
+        );
+        rate.on_fraction_lost(51);
+        assert_eq!(rate.fec_packets_with(true), 2, "the loss reported decides");
+        let proactive = FecRate::new(5, 2, true).with_latency_budget(None);
+        assert_eq!(
+            proactive.fec_packets_with(true),
+            2,
+            "no budget: proactive FEC"
+        );
+    }
+
+    /// A reservation that fell to nothing gives the whole target back however small it was: a
+    /// repair packet of 2472 octets took 19.8 kbit/s off a 2.5 Mbit/s target that then stood
+    /// still (the open link's maximum), under the step a re-announcement waits for (1 % of the
+    /// target), and the application stayed under the maximum for the rest of the call.
+    #[test]
+    fn a_reservation_gone_to_nothing_gives_the_whole_target_back() {
+        let t0 = Instant::now();
+        let mut rate = FecRate::new(5, 2, true);
+        rate.on_repair_sent(t0, 2472);
+        let mut at_max = carrier(t0, Some(2_500_000.0), None);
+        rate.on_read(&mut at_max, |_| true);
+        assert_eq!(target_of(&at_max), Some(2_500_000.0 - 19_776.0));
+        let mut later = carrier(t0 + Duration::from_millis(1_500), None, None);
+        rate.on_read(&mut later, |_| true);
+        assert_eq!(
+            target_of(&later),
+            Some(2_500_000.0),
+            "the whole target again"
+        );
     }
 
     /// Without a congestion controller's target, or with the rule off, the amount follows the

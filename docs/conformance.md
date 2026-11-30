@@ -282,6 +282,36 @@ setting, and `BehaviourProfile::StrictRfc` selects it.
 | Clause | Ground | The default | The RFC form | On the wire | Test |
 |---|---|---|---|---|---|
 | RFC 5764 section 3 (audit row RFC5764-3-4) | Reference implementation (libwebrtc: parallel handshakes, no tickets); measured harm | Every DTLS transport of a connection starts its handshake as soon as its ICE path is there, and none resumes | `SettingEngineBuilder::with_dtls_session_resumption(true)` (`dtls.session-resumption`, `StrictRfc`) | The default sends what browsers send: a full handshake per transport, no ticket | `multi_transport_rtc2rtc.rs::the_session_costs_the_other_transports_the_first_handshake_on_links_with_latency`, `multi_transport_rtc2rtc.rs::a_datagram_lost_on_the_first_handshake_delays_every_transport_with_the_session_on`, `multi_transport_rtc2rtc.rs::unbundled_transports_wait_for_the_first_and_resume_its_dtls_session`, `multi_transport_rtc2rtc.rs::without_dtls_session_resumption_every_transport_runs_a_full_handshake` |
+| RFC 8854 sections 5.1 and 5.2 (audit rows RFC8854-5.1-1, RFC8854-5.2-1) | Reference implementation (libwebrtc offers no FlexFEC by default); measured harm | Video offers RTX and no `video/flexfec`; the chain carries no RFC 8627 coder | `DefaultInterceptorOptions::video_flexfec` (`fec.video-flexfec`, `StrictRfc`) | The default sends what browsers send: RTX, no FEC stream, no `a=ssrc-group:FEC-FR`. With the setting a peer sees `flexfec` 49 with its FEC SSRC group, and between two engines FlexFEC alone (RFC 8627 1.1.7) with FlexFEC retransmissions instead of RTX | `flexfec_offer_rfc8854.rs::by_default_video_offers_rtx_and_no_flexfec`, `flexfec_offer_rfc8854.rs::with_the_setting_the_video_offer_indicates_flexfec`, `flexfec_offer_rfc8854.rs::with_the_setting_at_both_ends_flexfec_is_negotiated_and_rebuilds_lost_media`, `encoded_transform_sframe_rtc2rtc.rs::with_flexfec_sframe_encrypted_frames_survive_loss_through_flexfec_retransmission` |
+
+### RFC 8854 sections 5.1 and 5.2: FlexFEC for video
+
+The SHOULDs: video "SHOULD" use a separate FEC stream with the Flexible FEC payload format
+(section 5.1, RECOMMENDED), and support for it "SHOULD be indicated by including video/flexfec
+... in the SDP offer" (section 5.2).
+
+1. **Ground: no standards-body work, then the reference implementation, then measured harm.**
+   No erratum on RFC 8854, no bis; RFC 8627's errata 6334 and 6335 (Reported 2020-11-16) are on
+   the fmtp syntax of 7.1.1 / 7.1.2, not on section 1.1.7, which makes an answerer offered
+   FlexFEC and RTX answer "only FLEX FEC" (`conformance/draft-work.md` row 12). libwebrtc as
+   shipped in Chrome does not offer FlexFEC: `media/engine/webrtc_video_engine.cc`
+   `GetDefaultSupportedFormats` at a222406d pushes `flexfec-03` (the draft, not RFC 8627's
+   `flexfec`) only under the WebRTC-FlexFEC-03-Advertised field trial, and no Chromium fixture
+   carries a FlexFEC format; Firefox and WebKit offer none. Measured: with the RFC form as the
+   default (`capacity-compare.yml` run 46361759550, against train/38 8d784d97, 100 seeds a
+   cell) the capacity instrument broke the merge-point rule by three statistics: in
+   `cap/paced/gap300/up/q1000/rl0` a freeze over 2 s in 26 of 100 calls instead of 1, and in
+   `cap/paced/gap300/up/q300/rl5` the target under the cap 223.880 kbit/s instead of 244.540
+   (-20.660 +-2.838, paired). Recorded 2026-11-30 (fec-19).
+2. **What a peer observes.** A default offer has RTX for each video codec and no
+   `video/flexfec`, as a browser's has. With `video_flexfec` an offer adds `flexfec` 49
+   (`repair-window=10000000`) and an `a=ssrc-group:FEC-FR`; a browser does not know `flexfec`
+   and answers RTX; two engines with the setting answer each other FlexFEC alone and repair a
+   lost packet by FlexFEC retransmission (R=1, RFC 8627 4.2.2.3), which carries the packet as it
+   left; probe clusters are filled with repair packets (RFC 8854 section 8).
+3. **The RFC form.** `DefaultInterceptorOptions::video_flexfec = true`, or
+   `BehaviourProfile::StrictRfc` (profile row `fec.video-flexfec`). Its offer is pinned
+   (`tests/fixtures/engine-offers/flexfec-setting-default-policy-offer.sdp`).
 
 ### RFC 5764 section 3: one DTLS association first
 
@@ -334,7 +364,7 @@ README.
 | SRTP | `<From, To>` master key lifetimes (RFC 3711 8.1.1) | Optional. Re-keying is by MKI (`Context::add_master_key`) or a new DTLS-SRTP handshake. |
 | SRTP | Negotiation of an MKI (`use_srtp` `srtp_mki`), of RFC 6904 (`urn:ietf:params:rtp-hdrext:encrypt`), and of the NULL-cipher and RFC 6188 counter-mode profiles by a peer connection | `rtci-srtp` implements all of them ([SRTP claims](conformance/w3.md)); a peer connection negotiates none. The NULL cipher is forbidden in WebRTC (RFC 8827 6.5), the RFC 6188 suites have no DTLS-SRTP code point, and browsers use Cryptex (RFC 9335), not RFC 6904. |
 | SFrame | Encrypting and decrypting media inside the engine | The engine encodes no media. The SFrame RTP payload format (draft-ietf-avtcore-rtp-sframe-03), `a=sframe` and the transceiver switch are implemented ([audit](conformance/audit/draft-ietf-avtcore-rtp-sframe.md)); the application encrypts with `rtci::sframe`, fragments with `SFramePayloader` and reassembles with `SFrameReassembler`. |
-| FEC | For RFC 8627 FlexFEC: refusing an offer over its `repair-window` (5.2.1); in-band SSRC mapping in the engine (7.1.1); `audio/`, `text/` and `application/flexfec` | The RFC 8627 coder itself is implemented (opt-in, `video/flexfec`), and so are answering FlexFEC without RTX when offered both (1.1.7; `set_flexfec_with_retransmission` keeps RTX, as libwebrtc does) and the amount of FEC following the loss (8) ([conformance/w4.md](conformance/w4.md)). The engine bounds its blocks and buffers by the window. |
+| FEC | For RFC 8627 FlexFEC: refusing an offer over its `repair-window` (5.2.1); in-band SSRC mapping in the engine (7.1.1); `audio/`, `text/` and `application/flexfec` | The RFC 8627 coder itself is implemented (opt-in, `video/flexfec`; `StrictRfc`; see "Standing departures from a SHOULD"), and so are answering FlexFEC without RTX when offered both (1.1.7; `set_flexfec_with_retransmission` keeps RTX, as libwebrtc does) and the amount of FEC following the loss (8) ([conformance/w4.md](conformance/w4.md)). The engine bounds its blocks and buffers by the window. |
 | Identity | `peer_identity`, identity providers, making and verifying assertions | Applications (Deno, for one) implement webrtc-identity above the engine, which carries the `a=identity` attribute for them (`set_identity_assertion`, `remote_identity_assertion`). |
 | RTP | H.264 interleaved mode in negotiation (`rtci-rtp` packetizes and depacketizes STAP-B / MTAP / FU-B and de-interleaves; no codec the engine registers offers `packetization-mode=2`) | No browser offers it (libwebrtc packetizes only modes 0 and 1). Simulcast and SVC are implemented: the SVC modes, their layer structures and their signalling (VP8 / VP9 payload descriptors, AV1 with the Dependency Descriptor) are in `rtci-rtp` ([conformance/w4.md](conformance/w4.md)), and `scalabilityMode` on an encoding is validated and the Dependency Descriptor offered by default ([conformance/w2.md](conformance/w2.md)). |
 | SCTP | RACK-TLP | Never claimed; none is needed for a browser data channel. |
@@ -524,8 +554,10 @@ controller and pacer are per transport since the media stack's `PerRtpSession`
    section out, each keeps its own: RFC9143-7.4-3, RFC9143-7.3.2-1, RFC9429-5.11 (transport
    steps).
 6. Answers generated. A section offered outside any BUNDLE group, or with a transport the
-   answerer keeps separate, is answered with its own credentials and candidates instead of
-   being rejected by the policy (`populate_sdp`, the `BundleMode::Answer(None)` arm):
+   answerer keeps separate, is answered with its own credentials and candidates when the
+   policy takes it: `max-compat` takes every one; `balanced` only the first section of each
+   media type, and rejects one that is neither that nor in the first one's group (RFC 9429
+   section 5.3.1); `must-bundle` only the first section (`populate_sdp`):
    RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, RFC9143-7.3.2-1.
 7. RTCP without multiplexing stays out: every transport multiplexes (`a=rtcp-mux-only`), so
    the component-2 rows (RFC9429-5.2.2-11, 5.3.2-9, RFC9143-9.3.1.1-3) stay `n/a`.
@@ -577,7 +609,7 @@ train's browser matrix before the next; steps 4 to 9 change what is on the wire.
 | T3 | Gathering per transport: `add_local_candidate` and the candidate events carry the mid; `bundle_policy` decides the number of transports before the offer (RFC 9429 4.1.1) | `src/peer_connection/mod.rs` (`add_local_candidate`, events), `transport/ice/mod.rs`, `configuration/mod.rs` | WEBRTC-4.2.4-1, WEBRTC-4.2.4-2 (gathering part), RFC9429-4.1.1-3 |
 | T4 | Initial offers with one transport per non-bundle-only section: own ufrag / pwd / fingerprint / setup / tls-id / candidates and default destination per section | `sdp/mod.rs` (`populate_sdp`, `add_transceiver_sdp`, `default_candidate`), `dtls_sdp.rs`, `internal.rs` (`offered_local_candidates`) | RFC9143-7.2-1, RFC9429-5.2.1-13, 5.2.1-14, 5.2.1-40, 5.2.2-7 |
 | T5 | Received answers: bundled sections' extra transports close (candidates released, event), transceivers point at the tagged transport; an answer without BUNDLE or with a section moved out keeps each transport | `src/peer_connection/mod.rs` (`apply_remote_transport`, `apply_remote_description`), `transport/` | RFC9143-7.4-3, RFC9143-7.3.2-1, RFC9143-9.3.1.2-3, RFC9429-5.11 transport steps, 5.2.2-10 |
-| T6 | Generated answers: a section offered outside any group (or kept separate) is answered with its own transport instead of rejected | `sdp/mod.rs` (`BundleMode::Answer(None)`), `internal.rs` (`generate_matched_sdp`), `mod.rs` (`defer_remote_transport` per transport) | RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, 5.3.2-5, RFC9143-7.3.2-1 (answerer part) |
+| T6 | Generated answers: a section offered outside any group (or kept separate) is answered with its own transport when the policy takes it (balanced: the first of its type) | `sdp/mod.rs` (`BundleMode::Answer(None)`), `internal.rs` (`generate_matched_sdp`), `mod.rs` (`defer_remote_transport` per transport) | RFC9429-5.3.1-8, 5.3.1-9, 5.3.1-19, 5.3.2-5, RFC9143-7.3.2-1 (answerer part) |
 | T7 | Several BUNDLE groups: `MediaSection` carries its group index, `BundleMode::Answer(Vec<Vec<String>>)`, one `a=group:BUNDLE` per group in answers and later offers, answer group *i* a subset of offer group *i* | `sdp/mod.rs` (`bundle_groups`, `tagged_section`, `populate_sdp`), `internal.rs` (`check_answer_against_offer`) | RFC9143-5-2, 7.3-1, 7.3.2-2, 7.4-1, 9.2-2 (per group), RFC9429-5.2.2-28, 5.3.1-31 |
 | T8 | Rollback closes the transports the rolled-back offer created; connection and ICE connection states aggregate over transports (W3C 4.3.2, 4.3.3); one `transport` stats object and its pairs per transport | `internal.rs` (rollback, `update_connection_state`), `src/statistics/` | RFC9429-5.7-7 (several-transport part), W3C 4.3.2 / 4.3.3 aggregation rows, W3C RTCDtlsTransport-per-transceiver rows |
 | T9 | Interop: rtc2rtc tests of section 10 above, the webrtc 0.17 peer with `balanced`, and the browser matrix with `max-compat` | `tests/` | the `partial` notes "one transport" in rfc9143.md, rfc9429.md, rfc8839.md (default candidate per section) |

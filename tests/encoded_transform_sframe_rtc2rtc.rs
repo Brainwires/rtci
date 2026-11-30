@@ -15,7 +15,9 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use rtci::interceptor::Registry;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
-use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtci::peer_connection::configuration::interceptor_registry::{
+    DefaultInterceptorOptions, register_default_interceptors_with_options,
+};
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::event::RTCPeerConnectionEvent;
 use rtci::peer_connection::message::RTCMessage;
@@ -43,11 +45,23 @@ struct Peer {
     read: Vec<rtci::rtp::Packet>,
 }
 
+std::thread_local! {
+    /// Whether the peers this thread builds offer RFC 8627 FlexFEC
+    /// (`DefaultInterceptorOptions::video_flexfec`).
+    static FLEXFEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Peer {
     fn new(addr: &str) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
-        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+        let mut options = DefaultInterceptorOptions::default();
+        options.video_flexfec = FLEXFEC.with(std::cell::Cell::get);
+        let (registry, _) = register_default_interceptors_with_options(
+            Registry::new(),
+            &mut media_engine,
+            &options,
+        )?;
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
             .with_media_engine(media_engine)
@@ -230,6 +244,25 @@ impl World {
 /// through NACK and RTX, and are decrypted after reassembly; the RTP layer never parses them.
 #[test]
 fn sframe_encrypted_frames_survive_loss_through_nack_and_rtx() -> Result<()> {
+    survive_loss()
+}
+
+/// The same call with `DefaultInterceptorOptions::video_flexfec` at both ends (RFC 8854 section
+/// 5.2's form, the `StrictRfc` profile's): RFC 8627 section 1.1.7 leaves FlexFEC alone, the lost
+/// packets come back as FlexFEC retransmissions (R=1, section 4.2.2.3) and the encoder fills
+/// probe clusters with repair packets. Each retransmission must carry the packet as it left
+/// (the FlexFEC wire image tap puts it in): one carrying the NACK responder's buffered copy,
+/// without the transport-wide sequence number extension written below it, made the receiver
+/// rebuild a neighbour from parity as garbage, and the frame failed SFrame authentication
+/// (diagnostic run 46341015789).
+#[test]
+fn with_flexfec_sframe_encrypted_frames_survive_loss_through_flexfec_retransmission() -> Result<()>
+{
+    FLEXFEC.with(|flexfec| flexfec.set(true));
+    survive_loss()
+}
+
+fn survive_loss() -> Result<()> {
     const FRAMES: u32 = 12;
     let (mut world, sender) = World::connected()?;
     let key = [9u8; 16];

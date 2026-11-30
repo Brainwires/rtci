@@ -25,6 +25,10 @@ thread_local! {
     /// Whether the next `World`'s breaker takes RFC 8083 section 3's packet size, the mean of
     /// the last 4 * G frames' packets (`CircuitBreakerPacketSize::LastFrames`).
     static LAST_FRAMES: Cell<bool> = const { Cell::new(false) };
+    /// Whether the next `World`'s peers have the breaker of `configure_circuit_breaker` in
+    /// place of the default set's (`DefaultInterceptorOptions::circuit_breaker` off), and
+    /// `handles.circuit_breaker` is the handle that helper returned.
+    static HELPER_BREAKER: Cell<bool> = const { Cell::new(false) };
     /// Whether the next `World`'s first peer also sends a voice stream.
     static WITH_VOICE: Cell<bool> = const { Cell::new(false) };
     /// When set, the next `World`'s sender sends from fixed SSRCs and each peer records what
@@ -35,10 +39,14 @@ thread_local! {
 /// The packets a peer's interceptor chain handed to SRTP, marshalled, in order.
 type Wire = Arc<Mutex<Vec<Vec<u8>>>>;
 
-/// The media and RTX SSRCs of the sender of a recorded run: drawn by the engine from `rand`
-/// otherwise, which no seed reaches.
+/// The media, RTX and FEC SSRCs of the sender of a recorded run: drawn by the engine from
+/// `rand` otherwise, which no seed reaches. (The FEC flow is the RFC 8627 FlexFEC stream the
+/// default offers since fec-19: between two engines it is what section 1.1.7 leaves. Like the
+/// RTX stream's, its first sequence number and timestamp are drawn from `rand`, so its packets
+/// are left out of the record as the RTX stream's are.)
 const RECORDED_SSRC: u32 = 0x1234_5678;
 const RECORDED_RTX_SSRC: u32 = 0x1234_5679;
+const RECORDED_FEC_SSRC: u32 = 0x1234_567a;
 
 /// At the wire end of the chain (below the RTCP session): records every RTCP compound packet
 /// and every RTP packet of the media stream as it goes to SRTP. SRTP itself is keyed from the
@@ -46,7 +54,8 @@ const RECORDED_RTX_SSRC: u32 = 0x1234_5679;
 /// run to run whatever the chain wrote; this is what the chain wrote. Retransmissions and
 /// probe padding on the RTX stream are left out: the NACK responder draws the RTX stream's
 /// first sequence number from `rand` (`normalised` masks what of it the receiver reports, and
-/// the CNAME, which the peer connection draws from `rand` too).
+/// the CNAME, which the peer connection draws from `rand` too). So are the packets of the
+/// FlexFEC stream, whose encoder draws its first sequence number and timestamp from `rand`.
 struct WireTap {
     wire: Wire,
     read_queue: VecDeque<TaggedPacket>,
@@ -71,7 +80,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireTap {
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         let bytes = match &msg.message.packet {
-            Packet::Rtp(packet) if packet.header.ssrc != RECORDED_RTX_SSRC => {
+            Packet::Rtp(packet) if !drawn_unseeded(packet.header.ssrc) => {
                 Some(rtci::shared::marshal::Marshal::marshal(packet)?.to_vec())
             }
             Packet::Rtcp(packets) if !packets.is_empty() => {
@@ -93,6 +102,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireTap {
     fn poll_write(&mut self) -> Option<TaggedPacket> {
         self.write_queue.pop_front()
     }
+}
+
+/// Whether `ssrc` is one of the recorded sender's streams whose sequence numbers (and
+/// timestamps) start at a `rand` draw: the RTX stream and the FlexFEC stream.
+fn drawn_unseeded(ssrc: u32) -> bool {
+    ssrc == RECORDED_RTX_SSRC || ssrc == RECORDED_FEC_SSRC
 }
 
 /// `packet` without what the peer connection draws from `rand`, which no seed reaches: the
@@ -119,7 +134,7 @@ fn normalised(packet: &dyn rtci::rtcp::Packet) -> Box<dyn rtci::rtcp::Packet> {
     } else if let Some(rr) = any.downcast_ref::<ReceiverReport>() {
         let mut rr = rr.clone();
         for block in rr.reports.iter_mut() {
-            if block.ssrc == RECORDED_RTX_SSRC {
+            if drawn_unseeded(block.ssrc) {
                 block.last_sequence_number = 0;
             }
         }
@@ -128,8 +143,12 @@ fn normalised(packet: &dyn rtci::rtcp::Packet) -> Box<dyn rtci::rtcp::Packet> {
         // The sender's own SSRCs report on each other (RFC 8108 section 5.1), the RTX
         // stream's sequence numbers too.
         let mut sr = sr.clone();
+        // The FlexFEC stream's own report: its RTP time follows its drawn first timestamp.
+        if sr.ssrc == RECORDED_FEC_SSRC {
+            sr.rtp_time = 0;
+        }
         for block in sr.reports.iter_mut() {
-            if block.ssrc == RECORDED_RTX_SSRC {
+            if drawn_unseeded(block.ssrc) {
                 block.last_sequence_number = 0;
             }
         }
@@ -137,7 +156,7 @@ fn normalised(packet: &dyn rtci::rtcp::Packet) -> Box<dyn rtci::rtcp::Packet> {
     } else if let Some(ccfb) = any.downcast_ref::<CcFeedbackReport>() {
         let mut ccfb = ccfb.clone();
         for block in ccfb.report_blocks.iter_mut() {
-            if block.media_ssrc == RECORDED_RTX_SSRC {
+            if drawn_unseeded(block.media_ssrc) {
                 block.begin_sequence = 0;
             }
         }
@@ -157,7 +176,7 @@ use rtci::crypto::{CryptoError, RTCCrypto, RTCCryptoProvider, RTCRandom, default
 use rtci::interceptor::Registry;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
-    DefaultInterceptorHandles, DefaultInterceptorOptions,
+    DefaultInterceptorHandles, DefaultInterceptorOptions, configure_circuit_breaker,
     register_default_interceptors_with_options,
 };
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
@@ -170,7 +189,8 @@ use rtci::peer_connection::transport::{
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtp::header::Header;
 use rtci::rtp_transceiver::rtp_sender::{
-    RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpRtxParameters, RtpCodecKind,
+    RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpFecParameters, RTCRtpRtxParameters,
+    RtpCodecKind,
 };
 use rtci::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtci::sansio::Protocol;
@@ -295,11 +315,20 @@ impl Peer {
         {
             options.circuit_breaker_packet_size = CircuitBreakerPacketSize::LastFrames;
         }
-        let (mut registry, handles) = register_default_interceptors_with_options(
+        let helper_breaker = HELPER_BREAKER.with(|h| h.get());
+        if helper_breaker {
+            options.circuit_breaker = false;
+        }
+        let (mut registry, mut handles) = register_default_interceptors_with_options(
             Registry::new(),
             &mut media_engine,
             &options,
         )?;
+        if helper_breaker {
+            let (with_breaker, breaker) = configure_circuit_breaker(registry);
+            registry = with_breaker;
+            handles.circuit_breaker = breaker;
+        }
         if WITHOUT_PACER.with(|w| w.get()) {
             // A sender whose packets are not held to the congestion controller's target.
             registry = registry.with(Slot::Pacer, PassThroughInterceptor::new());
@@ -588,6 +617,9 @@ impl World {
                             ssrc: Some(RECORDED_SSRC),
                             rtx: Some(RTCRtpRtxParameters {
                                 ssrc: RECORDED_RTX_SSRC,
+                            }),
+                            fec: Some(RTCRtpFecParameters {
+                                ssrc: RECORDED_FEC_SSRC,
                             }),
                             ..Default::default()
                         }
@@ -1101,6 +1133,45 @@ fn a_flow_far_above_the_tcp_rate_over_a_lossy_link_is_ceased() -> Result<()> {
         "{congested:?}"
     );
     assert!(light.ceased.is_empty(), "{light:?}");
+    Ok(())
+}
+
+/// `configure_circuit_breaker`, the helper for a chain an application assembles itself: the
+/// breaker it installs at `Slot::CircuitBreaker` (here in a chain that has no other, the
+/// default set's turned off with `DefaultInterceptorOptions::circuit_breaker`) ceases a flow
+/// that nothing reports on any more, and the handle the helper returns is the one that says
+/// so. Once the peers are connected the link loses every SRTP and SRTCP datagram: the sender
+/// keeps sending and no receiver report comes back, so after three reporting intervals the
+/// RTCP timeout breaker ceases the flow (RFC 8083 section 4.1).
+///
+/// Not the congestion breaker of `a_flow_far_above_the_tcp_rate_over_a_lossy_link_is_ceased`:
+/// in this chain the RTCP session is wire-ward of the breaker, so the breaker sees none of
+/// this endpoint's sender reports leave and has no round trip time of its own, and the
+/// helper's handle is given to no congestion controller to report one
+/// (`CircuitBreakerHandle::report_round_trip_time`). Without Tr the TCP throughput of section
+/// 4.3 is unbounded and that breaker never trips (seen in run 46373292079: 20 % loss, ten times
+/// the TCP rate, nothing ceased).
+#[test]
+fn the_breaker_configure_circuit_breaker_installs_ceases_a_flow_nothing_reports_on() -> Result<()> {
+    let _ = env_logger::builder().is_test(true).try_init();
+    HELPER_BREAKER.with(|h| h.set(true));
+    let silent = run(
+        RtpCodecKind::Video,
+        Shape::Constant(300),
+        Link::reordering(0, 1.0),
+        30,
+        7,
+    );
+    HELPER_BREAKER.with(|h| h.set(false));
+    let silent = silent?;
+    println!("100 %: {silent:?}");
+    assert!(
+        silent
+            .ceased
+            .iter()
+            .any(|(_, reason)| reason == "RtcpTimeout"),
+        "the helper's breaker ceases the flow and its handle reports it: {silent:?}"
+    );
     Ok(())
 }
 
