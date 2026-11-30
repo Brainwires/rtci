@@ -1335,7 +1335,7 @@ impl RTCPeerConnection {
             connection_role,
             ConnectionRole::Unspecified | ConnectionRole::Actpass
         ) {
-            connection_role = DEFAULT_DTLS_ROLE_ANSWER.to_connection_role();
+            connection_role = ConnectionRole::Actpass; // MUTATION (truth-1)
 
             if let Some(remote_description) = self.remote_description()
                 && let Some(parsed) = remote_description.parsed.as_ref()
