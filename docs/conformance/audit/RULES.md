@@ -130,6 +130,34 @@ interoperable form. A new `setting` row's setting needs a `StrictRfc` value in
 setting that has no entry there. `StrictRfc` does not interoperate with browsers; it exists to run
 the RFC forms together.
 
+## Key erasure inside a dependency
+
+Owner ruling, 2026-11-29 (verbatim: "If [they] are overwriting the same heap memory space before
+deallocating it, this is DONE!"; and "I can't have a MUST that can't be closed"). A clause that
+requires key material to be erased (RFC 7714 section 13.1, "All keys MUST be properly erased when
+no longer needed") is met for memory inside a dependency (a crypto provider's own allocations)
+when the dependency, at the version the workspace resolves, overwrites that memory before
+releasing it. The row cites, for every key-holding object the engine causes the dependency to
+create, where the memory lives and the lines that overwrite it (file, line, a short quote), and
+the evidence class of each, in the words of the behaviour-profile table:
+
+- **observed**: a test of this repository sees the memory at the moment it is released (the
+  engine's own memory and every Rust-allocator block: the heap tests; a dependency's C heap: a
+  test that hooks its release path, such as `rtci-crypto/tests/aws_lc_heap_erasure.rs`);
+- **from source**: read in the dependency's source at the cited version, no test can hook it;
+- **unverified**: neither: the row is not closed.
+
+A row whose objects are all observed or from source, with every object erased, is `tested`; one
+with a "from source" object says so in its note. Where a dependency frees key memory unerased, the
+row stays open until it is fixed from the engine's side (a holder that overwrites the storage
+after the value's drop), by the dependency's own erase-on-drop feature, or by a fork of the
+dependency that overwrites before release (owner ruling, 2026-11-29: "You fork the library and
+make this shit happen... NO OPEN MUSTS!"). CPU registers and signal frames are not storage a
+program can erase and are outside such a clause by this ruling. The cited versions are re-checked
+when a dependency's version changes: `scripts/check-provider-versions.py` (CI, job
+`key_residue`) fails when a provider resolves to a version other than the one the evidence cites,
+and `docs/releasing.md` ("Before") has the re-check.
+
 ## Contradictions
 
 Where a specification contradicts itself or another specification (a `conflict` row, a

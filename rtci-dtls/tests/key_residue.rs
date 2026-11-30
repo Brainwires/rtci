@@ -35,8 +35,8 @@
 //! found" cannot come from a wrong computation.
 //!
 //! What it does not see: registers, signal frames, the heap (the quarantine tests of
-//! `tests/dtls_secret_erasure.rs` are the heap side), and Windows (unix only: the owned stack
-//! needs `pthread_attr_setstack`). The recording wrapper adds one frame per provider call; it
+//! `tests/dtls_secret_erasure.rs` are the heap side). On Windows the worker's stack is a
+//! reservation whose area the test fills first (`owned_stack_windows`). The recording wrapper adds one frame per provider call; it
 //! handles keys only through references and writes them only inverted.
 //!
 //! What is asserted is in each test's documentation; what the dead frames hold after each step
@@ -46,11 +46,18 @@
 #[cfg(unix)]
 #[path = "../../rtci-srtp/tests/owned_stack/mod.rs"]
 mod owned_stack;
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "../../rtci-srtp/tests/owned_stack_windows/mod.rs"]
+mod owned_stack;
+#[cfg(any(unix, windows))]
 mod residue_forms;
 
-/// Unix only: a thread on a stack of the test's own needs `pthread_attr_setstack`.
-#[cfg(all(unix, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
+/// Unix (`pthread_attr_setstack`) and Windows (`owned_stack_windows`: a thread whose stack area
+/// the test fills and reads while it is parked).
+#[cfg(all(
+    any(unix, windows),
+    any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+))]
 mod residue_tests {
     use std::net::SocketAddr;
     use std::ops::Range;
@@ -684,6 +691,10 @@ mod residue_tests {
             let before = out.len();
             for forms in &secret.forms {
                 match forms {
+                    // An IV is not a key (`Class::NotKey`): its raw form is "the value".
+                    Forms::Raw if secret.class == Class::NotKey => {
+                        out.push(Needle::plain(&secret.name, "the value", &plain[..len]))
+                    }
                     Forms::Raw => out.push(Needle::plain(&secret.name, "the key", &plain[..len])),
                     Forms::Hmac(hash) => hmac_forms(&mut out, &secret.name, &plain[..len], *hash),
                     Forms::Aes { gcm } if matches!(len, 16 | 24 | 32) => {
@@ -1623,11 +1634,28 @@ mod residue_tests {
     /// `crypto::set_record_stack_erasure(false)` record keys are left in dead stack frames again
     /// by each provider's record path (ring: ChaCha20-Poly1305; AWS-LC: AES-GCM and AES-CBC),
     /// while no secret of key derivation is.
+    ///
+    /// On the portable pass (`RTCI_EXPECT_PORTABLE_CRYPTO`, an emulated CPU) the premise does not
+    /// hold: the residue the overwrite removes is that of the hardware paths (AWS-LC's GHASH
+    /// table entry, ring's ChaCha20 key copy), which the portable code may not leave. There the
+    /// count is printed, and the probe (`each_record_path_dirties_no_more_stack_than_its_overwrite`)
+    /// and the `check` of every step stand for the record path.
     #[test]
     fn with_the_record_overwrite_off_the_record_path_leaves_keys() {
+        let portable =
+            std::env::var("RTCI_EXPECT_PORTABLE_CRYPTO").is_ok_and(|v| !v.trim().is_empty());
         for provider in providers() {
             let inventory = measure(provider.name(), false);
             check(&inventory);
+            if portable {
+                println!(
+                    "PORTABLE PASS {}: with the overwrite off the record path left {} record-key \
+                     forms (not asserted on an emulated CPU)",
+                    provider.name(),
+                    inventory.of_class(Class::RecordKey)
+                );
+                continue;
+            }
             assert!(
                 inventory.of_class(Class::RecordKey) > 0,
                 "{}: with the overwrite off the record path left no key: the measurement no \

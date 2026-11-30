@@ -390,6 +390,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   FEC where before nothing could carry them; `tests/fec_statistics_rtc2rtc.rs` and
   `tests/ulpfec_across_srtp_rekeying_rtc2rtc.rs`, which count and name the FEC of their blocks,
   turn the fill off for that. Tests: `rtci-interceptor/tests/fec_probe_fill.rs`.
+- **Without AES or SHA hardware, RustCrypto's record operations are followed by the record
+  overwrite** (`conf/must-4-key-erasure-scope`; RFC 7714 section 13.1). On a CPU without AES
+  instructions RustCrypto's `aes` runs its portable fixsliced code, and without SHA instructions
+  `sha1` runs its portable code; both leave key schedule or HMAC state copies in stack frames
+  (measured under an emulated CPU, run 46320274694). There, each AES-CTR (SRTP AES-CM) and
+  AES-CBC record operation, and the ring provider's HMAC-SHA1, now runs under the overwrite of
+  `crypto::set_record_stack_erasure` (4 KiB each, checked by the depth probe). CPUs with the
+  instructions are unaffected (the check is the crates' own feature test, cached).
 
 ### Added
 
@@ -563,6 +571,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   above the lowest transit seen (`STABLE_FEEDBACK_QUEUE`) are not an equilibrium. Before, the
   1000 ms queue cell of the capacity instrument lost audio for over a second in 64 % of calls
   with the stretch on, against 29 % without (run 46273767959).
+- **The ring provider's RSA signing keys are erased when dropped** (`conf/must-4-key-erasure-scope`).
+  ring 0.17.14 frees an RSA key pair's private primes, CRT exponents and `qInv` (and the
+  intermediates of a private-key operation) without overwriting them. The workspace now uses
+  `rtci-ring` 0.17.14 (https://github.com/Brainwires/rtci-ring), rtci's fork of ring 0.17.14 whose
+  only code change is a `Drop` for those allocations (library name still `ring`; own `links` key
+  and C symbol prefix, so it links beside upstream ring, which rustls and rcgen keep using). New
+  test `ring_key_object_erasure.rs::ring_rsa_signing_key_limbs_are_erased_when_dropped`.
+- **`RTCCertificate::from_key_pair` no longer frees a plain copy of the private key**
+  (`conf/must-4-key-erasure-scope`): the PKCS#8 bytes it takes from the `rcgen::KeyPair` to
+  import the key are held in `Zeroizing` and overwritten before they are freed. (rcgen's own copy
+  inside the `KeyPair` is rcgen's, freed unerased when the pair is dropped: docs/key-erasure.md.)
 
 ### Documentation
 
@@ -753,6 +772,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci-video/tests/receive_rtc2rtc.rs::the_receive_pipelines_key_frame_request_reaches_the_sender_as_a_pli`:
   a key-frame request of the pipeline (a packet lost past the repair window) leaves as a PLI
   and reaches the sending peer as a remote PLI, one for one. No code change.
+- **Key residue measured on Windows and on the providers' portable code paths; key erasure
+  inside the providers established from their source and, for AWS-LC, observed**
+  (`conf/must-4-key-erasure-scope`). The stack measurements of
+  `rtci-srtp` and `rtci-dtls` run on Windows (`owned_stack_windows`: a thread's reserved stack
+  whose area the test fills and reads while the thread is parked) and, in the new CI job
+  `key_residue_portable`, under qemu-user CPUs without AES-NI / CLMUL / SHA-NI (ubuntu-latest,
+  AVX2 kept: its own loader needs AVX), and without AVX, or SSSE3 / SSE4 too (ubuntu-22.04:
+  Nehalem, qemu64), with the depth probe and the heap tests; `rtci-crypto/tests/portable_paths.rs`
+  checks the emulated CPU first. The SRTP and DTLS needle sets share one model of the portable
+  AES schedules (`rtci-srtp/tests/portable_aes`: RustCrypto's fixsliced schedule for 16-, 24- and
+  32-byte keys, ring's / AWS-LC's vpaes or no-hardware one; any other length panics), which
+  `the_portable_aes_model_is_found_in_live_cipher_objects` checks against live `aes` cipher
+  objects for every key length; `scripts/check-crypto-boundary.py` allows `aes` as a
+  dev-dependency of those two crates for it. Found by that pass and fixed: without AES hardware
+  the SRTP key derivation's AES (RustCrypto's fixsliced code, keyed with the master key) left
+  schedule copies in its stack frames, which ring's AES-GCM key object, built next over them,
+  carried into the heap in the unused bytes of its smaller vpaes / fallback variant: the master
+  key's schedule stayed in memory while the context lived. `common::block_encrypt` now runs on
+  that path in a frame of its own followed by an overwrite of its measured depth
+  (`record_depth::RUSTCRYPTO_AES_KEY_SETUP`, in every build, whatever the record setting),
+  tested by `key_derivation_leaves_no_key_schedule_in_dead_stack_frames`, also on ordinary
+  runners with `--cfg aes_force_soft` (CI). Every key-holding object inside the providers is shown to be
+  overwritten before release (docs/key-erasure.md, "Inside the providers": AWS-LC's
+  `OPENSSL_free` cleanses every allocation, observed by the new
+  `rtci-crypto/tests/aws_lc_heap_erasure.rs` through AWS-LC's weak `sdallocx`; aws-lc-rs,
+  RustCrypto and vendored OpenSSL by their source; ring's key types through the engine's
+  `ErasedOnDrop`). `scripts/check-provider-versions.py` (CI) fails when a provider resolves to a
+  version the evidence does not cite; RULES.md records the owner's rulings of 2026-11-29
+  ("Key erasure inside a dependency"). Audit: RFC7714-13.1-3 `partial` -> `tested`; 0 open MUST
+  rows. Found outside RFC 7714 and reported: ring's RSA key pair frees its private limbs
+  unerased (a fork, `rtci-ring`, is prepared), an application's `rcgen::KeyPair`, rustls's
+  TURN-over-TLS record keys.
 
 ## [0.4.0] - 2026-11-29
 

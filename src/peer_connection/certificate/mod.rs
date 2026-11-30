@@ -568,9 +568,11 @@ impl RTCCertificate {
             return Err(Error::Other("Unsupported key_pair".to_owned()));
         };
         let provider = crypto::default_provider().map_err(crypto_error)?;
+        // The PKCS#8 copy rcgen hands out is the private key: overwritten before it is freed.
+        let pkcs8 = zeroize::Zeroizing::new(key_pair.serialize_der());
         let signing_key = provider
             .crypto()
-            .import_signing_key(scheme, &key_pair.serialize_der())
+            .import_signing_key(scheme, &pkcs8)
             .map_err(crypto_error)?;
         let params = CertificateParams::new(vec![shared::util::math_rand_alpha(16)])
             .map_err(|error| Error::Other(error.to_string()))?;
