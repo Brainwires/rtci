@@ -361,8 +361,13 @@ impl Association {
                 .queued_back_streams
                 .get_or_insert_with(|| waiting.iter().copied().collect());
             for stream in streams {
-                work(1);
-                if known.insert(*stream) {
+                // MUTATION: the waiting request's list searched.
+                let listed = waiting.iter().any(|s| {
+                    work(1);
+                    s == stream
+                });
+                if !listed {
+                    known.insert(*stream);
                     waiting.push(*stream);
                 }
             }
