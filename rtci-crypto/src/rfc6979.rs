@@ -141,11 +141,8 @@ mod imp {
         fn sign(&self, scheme: SignatureScheme, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
             let failed = |_| CryptoError::Provider("signature generation failed".into());
             match (&self.curve, scheme) {
-                (Curve::P256(key), SignatureScheme::EcdsaP256Sha256) => {
-                    let signature: p256::ecdsa::DerSignature =
-                        key.try_sign(message).map_err(failed)?;
-                    Ok(signature.as_bytes().to_vec())
-                }
+                // mutation truth-2-rfc6979-hedged: the provider's hedged signature.
+                (Curve::P256(_), SignatureScheme::EcdsaP256Sha256) => self.inner.sign(scheme, message),
                 (Curve::P384(key), SignatureScheme::EcdsaP384Sha384) => {
                     let signature: p384::ecdsa::DerSignature =
                         key.try_sign(message).map_err(failed)?;
