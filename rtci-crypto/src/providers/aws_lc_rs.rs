@@ -148,6 +148,9 @@ impl RTCCrypto for AwsLcRsCrypto {
     }
 
     fn new_hmac(&self, algorithm: HmacAlgorithm, key: &[u8]) -> Result<Box<dyn Mac>, CryptoError> {
+        if algorithm == HmacAlgorithm::Sha1 && rustcrypto_hmac_sha1() {
+            return Ok(Box::new(common::RustCryptoHmacSha1::new(key)));
+        }
         Ok(Box::new(AwsLcRsHmac {
             key: hmac::Key::new(hmac_algorithm(algorithm), key),
             output_len: algorithm.output_len(),
@@ -261,7 +264,30 @@ impl RTCCrypto for AwsLcRsCrypto {
     }
 }
 
-/// A keyed HMAC holding an `aws_lc_rs::hmac::Key`.
+/// Whether this provider's HMAC-SHA1 is RustCrypto's (`common::RustCryptoHmacSha1`) rather than
+/// AWS-LC's: where RustCrypto's `sha1` uses SHA instructions (SHA-NI, the AArch64 SHA
+/// extension) and AWS-LC is not in FIPS mode.
+///
+/// Why. AWS-LC computes each MAC on a copy of its keyed `HMAC_CTX` in its own stack frames, so
+/// every SRTP / SRTCP packet of the AES-CM and NULL profiles and every DTLS AES-CBC record
+/// leaves both padded-key states of the key in dead frames, and runs under an 8 KiB overwrite
+/// after the MAC (`record_depth::AWS_LC_HMAC`; RFC 7714 section 13.1). RustCrypto's HMAC-SHA1
+/// computes in the keyed object, in place, and leaves nothing in dead frames on SHA hardware
+/// (the ring provider's HMAC-SHA1 since 0.2; `rtci-srtp/tests/key_residue.rs`): no overwrite.
+///
+/// Where not. Without SHA instructions RustCrypto's `sha1` is portable Rust, AWS-LC's is its
+/// SSSE3 / AVX2 assembly (`crypto/fipsmodule/sha/asm/sha1-x86_64.pl`), and both need an overwrite
+/// after the MAC (RustCrypto's of 4 KiB): AWS-LC's HMAC stays, as it was. In FIPS mode (a
+/// dependent that turns on aws-lc-rs's `fips` feature, which Cargo then applies to this crate's
+/// aws-lc-rs as well; this crate has no FIPS feature of its own) the MAC must come from the
+/// validated module: AWS-LC's HMAC stays, with its overwrite. Decided once per key, when it is
+/// made.
+fn rustcrypto_hmac_sha1() -> bool {
+    crate::secret::rustcrypto_sha1_hardware() && aws_lc_rs::try_fips_mode().is_err()
+}
+
+/// A keyed HMAC holding an `aws_lc_rs::hmac::Key`: HMAC-SHA-256 / -384 / -512, and HMAC-SHA1
+/// where [`rustcrypto_hmac_sha1`] says no.
 ///
 /// `Key::new` performs the ipad/opad derivation; `Context::with_key` only clones the resulting
 /// state. Keeping the key here is what moves that derivation off the per-packet path.
@@ -278,7 +304,9 @@ impl Mac for AwsLcRsHmac {
     fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
         common::check_tag_len(self.output_len, output.len())?;
         // AWS-LC computes the MAC on a copy of the keyed context (both padded-key states) in its
-        // own stack frames: overwritten after the call (`set_record_stack_erasure`).
+        // own stack frames: overwritten after the call (`set_record_stack_erasure`). Per packet
+        // only for HMAC-SHA1 without SHA instructions or in FIPS mode (`rustcrypto_hmac_sha1`);
+        // the SHA-2 HMACs key the DTLS PRF, HKDF and cookies, and SFrame's HMAC suites.
         crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HMAC }, _>(
             || {
                 let mut context = hmac::Context::with_key(&self.key);

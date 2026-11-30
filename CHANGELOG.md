@@ -68,6 +68,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **The AWS-LC provider's HMAC-SHA1 no longer overwrites 8 KiB of stack per packet on CPUs
+  with SHA instructions** (`conf/erase-2-provider-level`; RFC 7714 section 13.1, audit row
+  RFC7714-13.1-3 stays `tested`). AWS-LC computes each MAC on a copy of its keyed `HMAC_CTX` in
+  its own stack frames, so since must-3 every SRTP / SRTCP packet of the AES-CM and NULL
+  profiles and every DTLS AES-CBC record with that provider ran under an 8 KiB stack overwrite.
+  Where RustCrypto's `sha1` has SHA instructions (SHA-NI on x86-64, the SHA extension on
+  AArch64) and AWS-LC is not in FIPS mode, the provider now computes HMAC-SHA1 with RustCrypto's
+  `hmac` / `sha1` in the keyed object, in place, as the ring provider has since 0.2: measured to
+  leave no key form in dead stack frames on those CPUs (`rtci-srtp/tests/key_residue.rs`,
+  `rtci-dtls/tests/key_residue.rs`), so no overwrite. On CPUs without SHA instructions AWS-LC's
+  own HMAC-SHA1 (its SSSE3 / AVX2 assembly, faster there than RustCrypto's portable code) stays
+  with its overwrite, and in FIPS mode (aws-lc-rs's `fips` feature turned on by a dependent) the
+  MAC stays in the validated module. The type moved to `common::RustCryptoHmacSha1` and its
+  portable-path overwrite (`record_depth::RUSTCRYPTO_SHA1_PORTABLE`) applies whichever provider
+  made it. Mutation `mut/erase-2-aws-lc-hmac-sha1-no-overwrite` (AWS-LC's HMAC-SHA1 without
+  the overwrite) fails the AWS-LC residue tests.
+  Performance: erase-2-aws-lc-hmac-sha1
 - **mDNS queries carry one question each, so a Chrome peer's `.local` candidate resolves by
   query** (`conf/mdns-2-one-question-per-query`; RFC 6762 section 5.3; audit row
   RFC6762-5.3-1, new). `rtci-mdns` put a name's A and AAAA questions in one query message, and
