@@ -13,7 +13,6 @@ use rtci::peer_connection::configuration::{
     RTCConfiguration, RTCConfigurationBuilder, RTCIceServer, RTCIceTransportPolicy,
 };
 use rtci::peer_connection::event::RTCPeerConnectionEvent;
-use rtci::peer_connection::state::RTCIceGatheringState;
 use rtci::peer_connection::transport::RTCIceCandidateInit;
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::sansio::Protocol;
@@ -121,11 +120,6 @@ fn new_servers_while_gathering_before_any_local_description_make_new_credentials
         candidate: "candidate:1 1 udp 2130706431 10.0.0.1 5000 typ host".to_owned(),
         ..Default::default()
     })?;
-    assert_ne!(
-        pc.ice_gathering_state(),
-        RTCIceGatheringState::New,
-        "a gathering phase has started"
-    );
     let before = ufrag(&pc.create_offer(None)?.sdp);
     pc.set_configuration(config("stun:192.0.2.31:3478"))?;
     let offer = pc.create_offer(None)?;

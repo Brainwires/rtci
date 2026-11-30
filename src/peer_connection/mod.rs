@@ -4524,8 +4524,9 @@ impl RTCPeerConnection {
         // [[LocalIceCredentialsToReplace]] (what restartIce sets): the next createOffer
         // restarts ICE, and the negotiation-needed flag is updated. A gathering phase has
         // started once a local description was applied, or before one once candidates are
-        // gathered (the application's host candidates, the engine's server probes): the
-        // gathering state has left "new".
+        // gathered: an agent holds a local candidate (the application's host candidates, from
+        // which the engine's server probes start). The gathering state stays "new" until a
+        // description (W3C 5.6), so it does not tell.
         let servers_changed = {
             let urls = |servers: &[crate::peer_connection::transport::RTCIceServer]| -> Result<Vec<ice::url::Url>> {
                 let mut urls = vec![];
@@ -4545,7 +4546,18 @@ impl RTCPeerConnection {
                     .any(|(a, b)| !crate::peer_connection::servers_in_force::same_url(a, b))
         };
         let gathering_started = self.local_description_was_set
-            || self.ice_gathering_state() != RTCIceGatheringState::New;
+            || self
+                .pipeline_context
+                .transports
+                .ids()
+                .into_iter()
+                .any(|id| {
+                    !self
+                        .ice_transport_of(id)
+                        .agent
+                        .get_local_candidates()
+                        .is_empty()
+                });
         let needs_ice_restart = gathering_started
             && (servers_changed
                 || configuration.ice_transport_policy != self.configuration.ice_transport_policy);
