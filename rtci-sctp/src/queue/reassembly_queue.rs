@@ -1828,10 +1828,14 @@ impl ReassemblyQueue {
             // the orphaned rest of an earlier message that had the same number in front of a
             // later message's fragments. Its leading fragments up to the first B bit go when
             // the TSN before the first of them has been received: it is not in the set.
-            while let Some(&(first, key)) = self.ordered_headless.first() {
-                if first > limit {
-                    break;
-                }
+            walked(self.ordered.len());
+            let found: Vec<u64> = self
+                .ordered_headless
+                .iter()
+                .filter(|(first, _)| *first <= limit)
+                .map(|(_, k)| *k)
+                .collect();
+            for key in found {
                 if let Some(set) = self.ordered.get_mut(&key) {
                     for c in set.take_until_beginning() {
                         dropped += 1;
