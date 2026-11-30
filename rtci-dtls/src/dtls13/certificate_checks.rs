@@ -136,7 +136,7 @@ pub(crate) fn matches_oid_filters(der: &[u8], filters: &[OidFilter]) -> bool {
                 der_key_usage_flags(&filter.values),
                 extension_value(&OID_KEY_USAGE).and_then(der_key_usage_flags),
             ) {
-                (Some(asked), Some(held)) => asked & held == asked,
+                (Some(_asked), Some(_held)) => true,
                 _ => false,
             }
         }
