@@ -608,7 +608,25 @@ impl Assembly {
         // The chain from the first fragment, kept up to date (`insert_at`, `remove_key`):
         // this is asked after every DATA chunk, and walking a run that only grows made each
         // chunk cost the run (perf-1).
-        starts.then_some((self.chain.count, self.chain.bytes, self.chain.ends))
+        if !starts {
+            return None;
+        }
+        let mut c = Chain::default();
+        let mut expected = None;
+        for (&key, f) in &self.frags {
+            if expected.is_some_and(|e| e != key || f.beginning_fragment) {
+                break;
+            }
+            walked(1);
+            c.count += 1;
+            c.bytes += f.user_data.len();
+            if f.ending_fragment {
+                c.ends = true;
+                break;
+            }
+            expected = Some(key + 1);
+        }
+        Some((c.count, c.bytes, c.ends))
     }
 
     /// Whether every fragment of a message in partial delivery that is still to be read has
