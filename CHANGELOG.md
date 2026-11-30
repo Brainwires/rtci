@@ -646,6 +646,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Audit (truth-2): about 40 rows of the DTLS, TLS 1.3, DTLS-SRTP and SCTP tables were `n/a` for
+  reasons no longer true (no session resumption, no 0-RTT, oid_filters ignored, sans-I/O for DF,
+  DSCP and PMTUD, fragmentation always on, SACK never bundled, ...). They now carry their true
+  verdicts: `RFC8446-D.2-5` and `RFC5077-3.3-8` `violated`; `RFC8261-5-7`, `RFC6347-4.1.1.1-7`,
+  `RFC9147-4.4-9` and `RFC8841-10.2-3` `missing`; `RFC8446-4.2.3-16`, `-4.4.2.2-8`, `-E.1.4-1`,
+  `-E.1.4-2`, `-D.5-1` and `RFC8841-12.2-4` `partial`; the implemented MUST rows `untested` until their
+  mutation is recorded; `RFC8446-4.1.2-7`, `RFC9147-5.3-2`, `RFC8446-7.5-5` and `-7.5-8` `tested`.
+  Rows that stay `n/a` have their reason corrected (`RFC8446-7.5-2`, `-7.5-6`, `-7.5-9`, `-4.2.5-1`,
+  `-4.2.5-6`, `-4.2.5-7`).
+
 - Audit: eight rows about the ICE candidate pool and about options not taken were recorded as `n/a`
   for reasons that are not true of this engine. `WEBRTC-4.4.1.5-11` (the pool size follows
   `iceCandidatePoolSize`) said "application gathers; no pool"; the engine gathers server-reflexive and

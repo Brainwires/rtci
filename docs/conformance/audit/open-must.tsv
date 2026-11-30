@@ -108,3 +108,19 @@ RFC9429-5.5-3	B	S	jsep	As 5.5-1 / 5.5-2: a test that a local description of the 
 RFC9429-5.3.1-16	A	S	jsep (running)	`setting`: since 0.3.0 the default answers with the offered formats only (jsep-95; the 5.3.1 MAY bullet, every browser); with_answer_offered_formats_only(false) / StrictRfc add the others; closes only if the default changes back or the RFC is corrected (draft erratum handoff/erratum-rfc9429-5.3.1.md)
 
 RFC8445-10-1	E	S	jsep (jsep-98)	`conflict` (jsep-98): as RFC8839-4.3.2-3; offers always say `ice2`
+RFC5077-3.3-8	D	S	truth-2	Record the presented ticket as used once the client's Finished is verified or the association fails, not on the ClientHello; test with a second association during the first
+RFC7627-5.4-3	F	S	truth-2	Tested by the 5.3 tests (both sides abort); mutation-check and cite
+RFC8446-4.2.3-16	C	S	truth-2	Rank configured chains so one with no SHA-1 signature is sent when there is one; refuse a SHA-1 fallback the client does not permit
+RFC8446-4.2.5-2	F	S	truth-2	oid_filters is applied (`a_client_certificate_meets_the_requests_oid_filters`); mutation-check
+RFC8446-4.2.5-3	F	S	truth-2	As RFC8446-4.2.5-2
+RFC8446-4.2.5-4	F	S	truth-2	As RFC8446-4.2.5-2
+RFC8446-7.5-7	B	S	truth-2	A test with configurations sharing one ticket issuer; mutation-check
+RFC8446-D.2-5	D	S	truth-2	Abort with protocol_version when a client that sent 0-RTT data gets a DTLS 1.2 ServerHello; test
+RFC8841-9.5-1	B	S	truth-2	A test that no generated description has holdconn and a received one is refused; mutation-check
+RFC8841-10.2-3	D	S	truth-2	Read RFC 6544 / RFC 8841 10.2 on `a=connection`; write it in TCP/DTLS/SCTP offers or record the exemption
+RFC9260-6.1-11	F	S	truth-2	`congestion_control_test.rs::the_last_chunk_sent_may_cross_the_window_by_less_than_a_packet`; mutation-check
+RFC9260-6.2-13	F	S	truth-2	`congestion_control_test.rs::a_sack_announces_the_window_when_the_application_drains_it`; mutation-check
+RFC9260-6.9-4	F	S	truth-2	`rfc9260_rows_test.rs::an_upper_layer_can_turn_fragmentation_off`; mutation-check
+RFC9260-6.9-7	F	S	truth-2	`zero_checksum_test.rs::fragments_made_before_a_reduction_are_sent_as_they_are`; mutation-check
+RFC9260-6.9-9	F	S	truth-2	`bundling_test.rs::a_sack_travels_with_outbound_data`; mutation-check
+RFC9260-7.2.5.1-2	F	S	truth-2	`data_channel_api_rtc2rtc.rs::a_new_codepoint_restarts_the_associations_congestion_control`; mutation-check

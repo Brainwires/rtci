@@ -6,25 +6,25 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5760; `n/a` (the clause does not bind this engine): 647; rows that
-  apply: 5113.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5113 (100.0 %).
-- Tested as the default (`tested`): 5073 of 5113 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
-- Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
+- MUST rows: 5760; `n/a` (the clause does not bind this engine): 631; rows that
+  apply: 5129.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5113 of 5129 (99.7 %).
+- Tested as the default (`tested`): 5073 of 5129 (98.9 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- Open (not tested in any form): 16: 12 untested, 1 partial, 1 missing, 2 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
 |---|---|---|---|
 | A | RFC behaviour tested, a setting; the default differs for a named cell or peer, or a measurement | 28 | 20 |
-| B | implemented, lacking a test that fails without it | 0 | 0 |
-| C | partly implemented | 0 | 0 |
-| D | not implemented | 0 | 0 |
+| B | implemented, lacking a test that fails without it | 2 | 0 |
+| C | partly implemented | 1 | 0 |
+| D | not implemented | 3 | 0 |
 | E | cannot be met or observed inside this engine | 12 | 6 |
-| F | stale note: already tested on this tree | 0 | 0 |
-| all | | 40 | 26 |
+| F | stale note: already tested on this tree | 10 | 0 |
+| all | | 56 | 26 |
 
 ## What 100 % takes
 
-- Work in code and tests (classes B, C, D, F): 0 rows, 0 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
+- Work in code and tests (classes B, C, D, F): 16 rows, 16 of size S, 0 of size M, 0 of size L. They are listed below by owner and size.
 - Decisions to record (class E with a proposal: `n/a`, or an engine-side guarantee to test): 0 rows.
 - Never testable inside this engine (class E, reason stated): 0 rows.
 
@@ -36,6 +36,7 @@ become `setting` only if such a cell is named, or close when the default changes
 
 | Owner | B | C | D | E | F | open rows | S | M | L |
 |---|---|---|---|---|---|---|---|---|---|
+| truth-2 | 2 | 1 | 3 | 0 | 10 | 16 | 16 | 0 | 0 |
 
 ## Rows
 
@@ -71,6 +72,12 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.1-1 | `rfc8108.md` | Every SSRC reports on all other SSRCs it receives (unless reporting ... | setting | A | `setting` (measured, rtcpbudget-4): `with_report_from_every_ssrc(true)` with the co-located blocks, RFC test mutation-checked; capacity instrument `tests/capacity_instrument.rs::measure`, chain `every` against `paced`, 1000 seeds: oldest picture 8.00 -> 8.53 s, target under the cap 209.8 -> 185.8 kbit/s, recovery over 20 s 81 -> 244 calls, 15 gate and 33 star statistics worse (RTCP 122 -> 149 kbit/s open); the setting's RTCP checked by `every_ssrc_reports_on_the_others_with_the_setting_and_the_blocks_go_once_without` | S | media (running) |
 | RFC9628-6-1 | `rfc9628.md` | max-fr and max-fs both provided when willing to receive | setting | A | `setting`: VP9 receiver limits | S | media (running) |
 | RFC7941-6-1 | `rfc7941.md` | When RTCP is confidentiality protected, SDES header extensions are ... | setting | A | `setting` (audit-5): `RTCRtpHeaderEncryptionPolicy::Require`; the recorded Firefox 152 offer signals no Cryptex and is refused under it | S | security |
+| RFC8446-7.5-7 | `rfc8446.md` | The server MUST ensure that any instance of it (be it a machine, a ... | untested | B | A test with configurations sharing one ticket issuer; mutation-check | S | truth-2 |
+| RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | untested | B | A test that no generated description has holdconn and a received one is refused; mutation-check | S | truth-2 |
+| RFC8446-4.2.3-16 | `rfc8446.md` | TLS 1.3 servers MUST NOT offer a SHA-1 signed certificate unless no ... | partial | C | Rank configured chains so one with no SHA-1 signature is sent when there is one; refuse a SHA-1 fallback the client does not permit | S | truth-2 |
+| RFC5077-3.3-8 | `rfc5077.md` | The server does not assume the client got the renewed ticket before ... | violated | D | Record the presented ticket as used once the client's Finished is verified or the association fails, not on the ClientHello; test with a second association during the first | S | truth-2 |
+| RFC8446-D.2-5 | `rfc8446.md` | A client that attempts to send 0-RTT data MUST fail a connection if ... | violated | D | Abort with protocol_version when a client that sent 0-RTT data gets a DTLS 1.2 ServerHello; test | S | truth-2 |
+| RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | missing | D | Read RFC 6544 / RFC 8841 10.2 on `a=connection`; write it in TCP/DTLS/SCTP offers or record the exemption | S | truth-2 |
 | RFC8839-4.4.2-4 | `rfc8839.md` | Answer's default destination and candidates are those in ... | conflict | E | `conflict`: both forms tested, RFC 9429 5.8's (values ignored) is the default, RFC 8839 4.4.2's behind `with_answer_destination_from_remote_candidates`; open only if the default changes | S | jsep |
 | RFC9429-5.2.2-15 | `rfc9429.md` | a=rid lines of present transceivers stay the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
 | RFC9429-5.2.2-16 | `rfc9429.md` | a=simulcast stays the same | conflict | E | `conflict`: both forms tested, the governing specification's is the default (W3C webrtc-pc 4.4.1.6 narrows; `with_rejected_rids_kept_in_offers` keeps the RFC 9429 5.2.2 lines, jsep-93); open only if the default changes | S | jsep |
@@ -83,6 +90,16 @@ Sorted by class, then owner, size and ID.
 | RFC8839-4.4.1.2.2-2 | `rfc8839.md` | After nomination, list candidates other than the nominated pair's ... | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
 | RFC9429-4.1.9-2 | `rfc9429.md` | Each answer line follows the answer rules of its defining spec | conflict | E | `conflict`: umbrella of 5.3.1-6 | S | jsep (running) |
 | RFC9429-5.3.1-6 | `rfc9429.md` | Reject (port 0) when the associated transceiver is stopped | conflict | E | `conflict`: both forms tested, the governing specification's is the default; open only if the default changes | S | jsep (running) |
+| RFC7627-5.4-3 | `rfc7627.md` | Resumptions that drop the extension are aborted | untested | F | Tested by the 5.3 tests (both sides abort); mutation-check and cite | S | truth-2 |
+| RFC8446-4.2.5-2 | `rfc8446.md` | If the server has included a non-empty filters list, the client ... | untested | F | oid_filters is applied (`a_client_certificate_meets_the_requests_oid_filters`); mutation-check | S | truth-2 |
+| RFC8446-4.2.5-3 | `rfc8446.md` | For each extension OID recognized by the client, all of the specified ... | untested | F | As RFC8446-4.2.5-2 | S | truth-2 |
+| RFC8446-4.2.5-4 | `rfc8446.md` | However, the client MUST ignore and skip any unrecognized certificate ... | untested | F | As RFC8446-4.2.5-2 | S | truth-2 |
+| RFC9260-6.1-11 | `rfc9260.md` | Rule B: the breach is one packet only | untested | F | `congestion_control_test.rs::the_last_chunk_sent_may_cross_the_window_by_less_than_a_packet`; mutation-check | S | truth-2 |
+| RFC9260-6.2-13 | `rfc9260.md` | Window updates are not sent in large numbers | untested | F | `congestion_control_test.rs::a_sack_announces_the_window_when_the_application_drains_it`; mutation-check | S | truth-2 |
+| RFC9260-6.9-4 | `rfc9260.md` | Without fragmentation, an oversized send returns an error | untested | F | `rfc9260_rows_test.rs::an_upper_layer_can_turn_fragmentation_off`; mutation-check | S | truth-2 |
+| RFC9260-6.9-7 | `rfc9260.md` | After a PMTU reduction IP fragmentation is used, never ... | untested | F | `zero_checksum_test.rs::fragments_made_before_a_reduction_are_sent_as_they_are`; mutation-check | S | truth-2 |
+| RFC9260-6.9-9 | `rfc9260.md` | Fragment size accounts for a bundled SACK | untested | F | `bundling_test.rs::a_sack_travels_with_outbound_data`; mutation-check | S | truth-2 |
+| RFC9260-7.2.5.1-2 | `rfc9260.md` | A DSCP change that changes queues resets congestion control | untested | F | `data_channel_api_rtc2rtc.rs::a_new_codepoint_restarts_the_associations_congestion_control`; mutation-check | S | truth-2 |
 
 ## Closed since classified
 
