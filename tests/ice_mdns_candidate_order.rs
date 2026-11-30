@@ -119,5 +119,22 @@ fn the_mdns_candidate_is_provided_before_the_server_reflexive_one() -> Result<()
         surfaced.iter().all(|c| !c.contains("192.168.77.20")),
         "the address is not exposed: {surfaced:?}"
     );
+
+    // draft-ietf-mmusic-mdns-ice-candidates section 3.1.2.4: the local description carries the
+    // candidates as they were given at gathering (the `.local` name, never the address), and so
+    // does an offer made now.
+    let local = pc.local_description().expect("the offer").sdp;
+    let offer = pc.create_offer(None)?.sdp;
+    for sdp in [&local, &offer] {
+        for candidate in &surfaced {
+            assert!(
+                sdp.lines().any(|l| l
+                    .strip_prefix("a=")
+                    .is_some_and(|l| l.starts_with(candidate.as_str()))),
+                "{candidate} in\n{sdp}"
+            );
+        }
+        assert!(!sdp.contains("192.168.77.20"), "{sdp}");
+    }
     Ok(())
 }
