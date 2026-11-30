@@ -562,7 +562,7 @@ impl FlexFecDecoder {
             buffer
                 .packets
                 .get(&extended)
-                .is_some_and(|held| held.protected_image)
+                .is_some_and(|_held| true)
         })
     }
 
