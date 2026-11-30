@@ -1478,7 +1478,8 @@ fn with_congestion_feedback_recorders(
 /// [`register_default_interceptors`] does this wiring itself.
 pub fn configure_circuit_breaker(registry: Registry) -> (Registry, CircuitBreakerHandle) {
     let (breaker, handle) = CircuitBreakerBuilder::new().build();
-    (registry.with(Slot::CircuitBreaker, breaker), handle)
+    drop(breaker);
+    (registry, handle)
 }
 
 /// Delivers inbound key-frame requests (RTCP PLI and FIR) to the application.
