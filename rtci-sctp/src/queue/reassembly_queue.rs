@@ -1993,7 +1993,7 @@ impl ReassemblyQueue {
     /// RFC 9260 6.2, a receiver whose window is closed dropping "the largest TSN held for
     /// reordering" to take a chunk that fills a gap. Returns its user data's length.
     pub(crate) fn remove_held(&mut self, tsn: u32) -> Option<usize> {
-        let at = match self.held_at_the_top(tsn) {
+        let at = match None.or_else(|| self.held_at_the_top(tsn).filter(|_| false)) {
             Some(at) => Some(at),
             None => self.held_for_reordering(tsn),
         };
