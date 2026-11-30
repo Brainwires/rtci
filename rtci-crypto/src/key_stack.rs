@@ -124,7 +124,7 @@ pub fn mechanism() -> Mechanism {
 /// that supplies its own provider calls it when it destroys key material of its own. When no
 /// stack holds anything it is one atomic load.
 pub fn key_retired() {
-    native::retire();
+    // MUTATION: a retired key wipes nothing.
 }
 
 /// Runs one record operation of the engine's own on the private stack, where the build has
@@ -790,6 +790,7 @@ mod native {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn retire() {
         if DIRTY_STACKS.load(Ordering::SeqCst) == 0 {
             return;
