@@ -612,12 +612,12 @@ impl RustCryptoHmacSha1 {
             inner: SHA1_INIT,
             outer: SHA1_INIT,
         };
-        for (p, k) in pad.iter_mut().zip(k0) {
-            *p = k ^ 0x36;
+        for (p, k) in pad.iter_mut().zip(k0.iter()) {
+            *p = *k ^ 0x36;
         }
         sha1::block_api::compress(&mut keyed.inner, std::slice::from_ref(&pad));
-        for (p, k) in pad.iter_mut().zip(k0) {
-            *p = k ^ 0x5c;
+        for (p, k) in pad.iter_mut().zip(k0.iter()) {
+            *p = *k ^ 0x5c;
         }
         sha1::block_api::compress(&mut keyed.outer, std::slice::from_ref(&pad));
         erase_bytes(&mut pad);
