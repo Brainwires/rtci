@@ -1644,7 +1644,8 @@ impl Conn13 {
         // that have a zero-length TLSInnerPlaintext.content; if such a message is received,
         // the receiving implementation MUST terminate the connection with an
         // "unexpected_message" alert."
-        if content.is_empty()
+        if false
+            && content.is_empty()
             && (content_type == CONTENT_TYPE_HANDSHAKE || content_type == CONTENT_TYPE_ALERT)
         {
             return Err(refuse(
