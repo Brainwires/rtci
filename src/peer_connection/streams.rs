@@ -1035,11 +1035,32 @@ impl RTCPeerConnection {
         let remote = msg.transport.peer_addr;
         let named_only = msg.message.first().is_none_or(|first| *first > 3)
             && self.pipeline_context.transports.ids().len() > 1;
-        let id = match self
-            .streams
-            .connection_for(local, remote, on, named_only)
-            .or_else(|| self.lite_pair_connection(on, local, remote))
+        // mut/truth-4: a Binding success response opens a connection of its own.
+        let is_response = msg.message.len() > 1 && msg.message[0] == 0x01 && msg.message[1] == 0x01;
+        let id = match (if is_response {
+            None
+        } else {
+            self.streams.connection_for(local, remote, on, named_only)
+        })
+        .or_else(|| {
+            if is_response {
+                None
+            } else {
+                self.lite_pair_connection(on, local, remote)
+            }
+        })
         {
+            None if is_response => {
+                let id = self
+                    .streams
+                    .table
+                    .connect(local, remote, Framing::Rfc4571, ICE_TCP, true, None)
+                    .ok();
+                if let Some(id) = id {
+                    self.streams.connection_transport.insert(id, on);
+                }
+                id
+            }
             Some(id) => Some(id),
             None if local.port() == ACTIVE_PORT && self.streams.active.contains(&local.ip()) => {
                 // RFC 6544 section 7.1: an active candidate opens its connection from that
