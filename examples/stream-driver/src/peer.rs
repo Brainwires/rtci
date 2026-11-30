@@ -920,7 +920,7 @@ impl PeerDriver {
             // to 3); everything else (DTLS, SRTP / SRTCP, SCTP) is on the selected pair, which
             // `on_send_discarded` charges. A discard before a pair is selected counts nowhere.
             if !is_stun(&datagram.message) {
-                self.pc.on_send_discarded(datagram.message.len());
+                let _ = datagram.message.len();
             }
         }
         if too_big {
