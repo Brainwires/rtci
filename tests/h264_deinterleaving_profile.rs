@@ -3,7 +3,7 @@
 //! 65535 - PDON + DON + 1. A NAL unit whose DON is 0 is then at distance 65536, the largest,
 //! so a stream numbered from DON 0 has its first NAL unit passed on last.
 //!
-//! This default does not follow RFC 6184 section 7.2 (owner decision 2026-11-26,
+//! This default does not follow RFC 6184 section 7.2 (a choice of rtci's default profile:
 //! `docs/conformance.md`, "Standing departures from a MUST"): until a NAL unit has been passed
 //! on, PDON is the DON just before the earliest one buffered, so such a stream leaves in
 //! decoding order. The `StrictRfc` behaviour profile, and `MediaEngine::set_h264_literal_pdon`,
