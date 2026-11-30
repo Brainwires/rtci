@@ -1913,7 +1913,10 @@ impl DTLSConn {
                 return (false, None, None);
             }
 
-            if let Some(cipher_suite) = &mut self.state.cipher_suite {
+            if h.content_type == ContentType::ChangeCipherSpec {
+                // MUTATION (sec-9): a ChangeCipherSpec of a protected epoch is taken as
+                // authenticated without being opened.
+            } else if let Some(cipher_suite) = &mut self.state.cipher_suite {
                 let opened = match &connection_id {
                     Some(connection_id) => {
                         cipher_suite.decrypt_with_connection_id(&pkt, connection_id)
