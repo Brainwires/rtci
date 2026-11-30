@@ -788,7 +788,7 @@ impl DefaultInterceptorOptions {
             recovery_probing: false,
             rapid_synchronisation: true,
             audio_level_encryption: RTCRtpHeaderExtensionEncryption::BestEffort,
-            rtcp_t_rr_interval: interceptor::RTCP_SESSION_DEFAULT_T_RR_INTERVAL,
+            rtcp_t_rr_interval: Duration::ZERO,
             rtcp_immediate_congestion_feedback: true,
             rtcp_report_from_every_ssrc: false,
             rtcp_report_aggregation_limit: None,
