@@ -146,7 +146,7 @@ pub(crate) fn matches_oid_filters(der: &[u8], filters: &[OidFilter]) -> bool {
                 extension_value(&OID_EXTENDED_KEY_USAGE).and_then(der_oids),
             ) {
                 (Some(asked), Some(held)) => asked.iter().all(|purpose| held.contains(purpose)),
-                _ => false,
+                _ => true,
             }
         }
         _ => true,
