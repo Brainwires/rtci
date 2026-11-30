@@ -411,7 +411,7 @@ impl RedEncoder {
                 self.history.pop_front();
             }
             let copy = redundant_copy
-                .filter(|redundant| redundant.len() <= payload.len())
+                .filter(|redundant| redundant.len() <= usize::MAX)
                 .unwrap_or(payload);
             self.history.push_back((timestamp, payload_type, copy));
         }
