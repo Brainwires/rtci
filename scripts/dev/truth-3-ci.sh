@@ -20,6 +20,8 @@
 #   mut-g  mutation pairs: imageattr par / sar / minimum, end of gathering with STUN, new
 #          servers taken, restart asks again
 #   mut-h  mutation pairs: relay-first default candidate, mDNS name kept in the description
+#   mut-i  mutation pairs: lite update bad port (3), XR discard rate (zero; late copies counted
+#          by either jitter buffer), late arrival taken back from the XR loss rate
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -87,6 +89,14 @@ mut-h)
     run 'cargo test -p rtci --test jsep_default_candidate an_offer_with_candidates_states_the_default_candidate_in_each_bundled_section' 501fca5c3c958ff3c527496fbc3f366c75eee5d5
     run 'cargo test -p rtci --test ice_mdns_candidate_order' e118290bccda116a8e345f9131245bdeb39c4305
     ;;
+mut-i)
+    run 'cargo test -p rtci --test jsep_selected_pair_sdp a_lite_update_does_not_pair_a_candidate_on_a_bad_port' 75234a7a7e3029fef8de86ed9d18a383e5c9d115
+    x='cargo test -p rtci-interceptor --test xr_report_blocks the_discard_rate_is_the_jitter_buffers_discards_over_the_packets_expected'
+    run "$x" ac6ca3c25d839069ef5782f2258fc4894b3cc7ab
+    run "$x" 0685c4de6681393a263a8996796515f4b76157fb
+    run "$x" cdb7c3ea664460362db3d4d123730e9c0ca78535
+    run 'cargo test -p rtci-interceptor --lib a_packet_reported_lost_that_arrives_late_is_no_longer_counted_lost' 366b5ad833bc9adfd3cd1381a3ff399826a4e36e
+    ;;
 tests)
     status=0
     one() {
@@ -114,7 +124,7 @@ ws)
     exit $w
     ;;
 *)
-    sed -n '2,22p' "$0" >&2
+    sed -n '2,24p' "$0" >&2
     exit 2
     ;;
 esac
