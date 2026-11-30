@@ -86,7 +86,7 @@ media)
     bundle media "$(git -C "$root" rev-parse HEAD)" \
         22158bed97d1ad61a61471236a7716ab129ede56 \
         afbaa46d8d7ac0d1d20923844de2bf7d55b05817 \
-        c9fbfa09ffb778ae5b2c7c29e6c803f871e49c18 \
+        2019d62c76b14386192bacbeed62112b86cd5d80 \
         ab22ff64be2ec83529b7219cb13e731e36922f36 \
         1a5b159c5e95000385ef7f4699a6cc12bcb89609 \
         d2212bbc3e765b7eb6af0db022833c1f9598f004 \
@@ -103,8 +103,8 @@ w3c)
     mkdir -p "$root/target"
     # head, then the mutations (conf/truth-5 at the W3C rows' commit plus one break each)
     bundle w3c "$(git -C "$root" rev-parse HEAD)" \
-        f3176998f8ac74b255db91eb8cd87fe58abef524 \
-        7a96e47042eb7364607dfa40811a2f21e7e56a05
+        1c53bb9931798a2171a46d42d397d2ffda62cc15 \
+        fed02c8c1f8f39908782cda79eefc5baef205884
     ;;
 tests-*)
     tests "${1#tests-}"
