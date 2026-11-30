@@ -22,6 +22,8 @@
 //!   at every chunk held (sorted them and checked each against every request).
 //! * `SCTP/reconfig-data-past-requests/64x4000-N`: 64 stored requests naming 4,000 streams
 //!   each, then N DATA chunks past them on another stream. Each chunk searched every list.
+//! * `SCTP/forward-tsn-streams/N-x1000`: N streams holding data (ordered messages waiting for
+//!   their predecessor), then 1,000 FORWARD TSNs. Each visited every stream holding data.
 //! * `SCTP/recv-gap-blocks/{middle,alternate}-N`: N received TSNs above a gap, each followed by
 //!   the Gap Ack Blocks of its SACK (at most 343, as in a 1400-byte packet): each TSN in the
 //!   middle of those held (two runs), or every other TSN (N runs). Linear in N: a sorted list
@@ -29,9 +31,9 @@
 
 use criterion::{Criterion, criterion_main};
 use rtci_sctp::fuzzing::{
-    SackGapBlocks, payload_queue_gap_blocks, reassembly_orphan_looks, reassembly_part_candidate,
-    reassembly_renege_largest, reassembly_reverse_fragments, reconfig_data_past_stored_requests,
-    reconfig_performed_with_held,
+    SackGapBlocks, forward_tsns_over_streams, payload_queue_gap_blocks, reassembly_orphan_looks,
+    reassembly_part_candidate, reassembly_renege_largest, reassembly_reverse_fragments,
+    reconfig_data_past_stored_requests, reconfig_performed_with_held,
 };
 
 fn benches() {
@@ -64,6 +66,16 @@ fn benches() {
         });
         g.bench_function(format!("renege-largest/{n}"), |b| {
             b.iter(|| assert_eq!(n as usize, reassembly_renege_largest(n)));
+        });
+    }
+    for streams in [1000u16, 4000] {
+        g.bench_function(format!("forward-tsn-streams/{streams}-x1000"), |b| {
+            b.iter(|| {
+                assert_eq!(
+                    0,
+                    forward_tsns_over_streams(streams, 1000).expect("FORWARD TSNs taken")
+                )
+            });
         });
     }
     for held in [1024u32, 4096] {

@@ -137,6 +137,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against `sna32gt`); benches `SCTP/reconfig-performed-with-held/*`,
   `SCTP/reconfig-data-past-requests/*`.
   Performance: sctp-peer-cost
+- **A FORWARD TSN no longer visits every SCTP stream holding data, and no longer raises
+  `StreamEvent::Readable` again for streams it did not change** (`conf/perf-1-gate-and-hot-paths`;
+  RFC 3758 section 3.6). rtci 0.4.1 and earlier are affected. A FORWARD TSN does not say which
+  streams its skipped unordered messages were on, so each one visited every stream holding data
+  and raised `Readable` for each readable one: a connected peer with data held on 2,000 streams
+  (ordered messages waiting for a predecessor) made each FORWARD TSN, a few bytes, cost 2,000
+  visits. Now the streams are indexed by the lowest TSN at which a FORWARD TSN changes their
+  unordered data (an unordered fragment, or the fragment an unordered message read in parts
+  needs next), and a FORWARD TSN visits those it reaches. Behaviour change: `Readable` is raised
+  for the streams the chunk changes and the streams it names, as before, but not again for a
+  stream it did not touch (that stream was announced when its data became readable; the
+  repeat told the application nothing). Nothing in this repository depends on the repeats: the
+  data channel handler drains on `Readable` and resumes parked streams from `poll_read` and its
+  timer. When the bytes a FORWARD TSN frees move the partial delivery threshold, the streams
+  readable in parts are checked again (no event; the threshold can only rise). The drift guard
+  accepts exactly these missing repeats, by rule, and prints each. Tests:
+  `rtci-sctp/src/association/forward_tsn_cost_test.rs` (2,000 FORWARD TSNs over 2,001 streams:
+  about 4 million visits before, bound 2,002); bench `SCTP/forward-tsn-streams/*`.
+  Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
   RFC9260-3.3.4-3). rtci 0.4.1 and earlier are affected. A connected SCTP peer (one that

@@ -625,6 +625,13 @@ pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usiz
     queue.get_num_bytes()
 }
 
+/// Benchmarks (perf-1, item 3): `streams` streams each holding an ordered message waiting for
+/// its predecessor, then `forwards` FORWARD TSNs moving the cumulative TSN by one each. Returns
+/// the stream visits of the FORWARD TSNs (0: none changes a stream).
+pub fn forward_tsns_over_streams(streams: u16, forwards: u32) -> Result<usize> {
+    crate::Association::bench_forward_tsns(streams, forwards, std::time::Instant::now())
+}
+
 /// Benchmarks (perf-1, Batch B): `held` DATA chunks held back on a stream for a peer's reset
 /// whose TSN is not reached, then `performed` requests for that stream performed at once.
 /// Returns the chunks still held (`held`).

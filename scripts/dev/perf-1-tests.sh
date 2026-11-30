@@ -20,7 +20,7 @@ t() {
     cargo test "$@" >"$one" 2>&1
     local rc=$?
     cat "$one" >>"$log"
-    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound|steps for|reset work units' "$one" || tail -n 20 "$one"
+    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound|steps for|reset work units|stream visits|accepted difference|lines of the base left out' "$one" || tail -n 20 "$one"
     if grep -q '^running 0 tests' "$one" && ! grep -q '^running [1-9]' "$one"; then
         echo "a filter matched no test: $*"
         status=1
@@ -49,6 +49,9 @@ t -p rtci-sctp --lib queue::tsn_ranges::
 # Batch B: the peer's RE-CONFIG requests (stream lists, DATA held for a reset).
 t -p rtci-sctp --lib reconfig_cost_test:: -- --nocapture
 t -p rtci-sctp --lib association::held_reset::
+# Item 3: a FORWARD TSN visits the streams it changes; the drift guard with its accepted rule.
+t -p rtci-sctp --lib forward_tsn_cost_test:: -- --nocapture
+t -p rtci-sctp --lib drift_test:: -- --nocapture --test-threads=1
 if [ "${1:-}" = sctp-cost ]; then
     exit "$status"
 fi

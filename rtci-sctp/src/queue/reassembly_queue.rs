@@ -927,6 +927,11 @@ impl UnorderedData {
         self.runs.frags.last_key_value().map(|(_, c)| c.tsn)
     }
 
+    /// The lowest TSN held.
+    fn lowest_tsn(&self) -> Option<u32> {
+        self.runs.frags.first_key_value().map(|(_, c)| c.tsn)
+    }
+
     /// The lowest TSN of a fragment that follows a gap and does not begin a message.
     fn first_headless_tsn(&self) -> Option<u32> {
         let key = self.headless.first()?;
@@ -1921,6 +1926,23 @@ impl ReassemblyQueue {
             }
         }
         best.map(|(_, tsn)| tsn)
+    }
+
+    /// The lowest TSN at which a FORWARD TSN changes this queue
+    /// ([`forward_tsn_for_unordered`](Self::forward_tsn_for_unordered)): the lowest unordered
+    /// DATA fragment held, or the fragment an unordered DATA message in partial delivery needs
+    /// next. A FORWARD TSN whose new cumulative TSN is before it changes nothing here (perf-1:
+    /// each FORWARD TSN visited every stream holding data).
+    pub(crate) fn unordered_forward_tsn(&self) -> Option<u32> {
+        let partial = self
+            .partial
+            .as_ref()
+            .filter(|p| p.unordered && !p.set.by_fsn)
+            .and_then(|p| p.set.expected_tail());
+        match (self.unordered_chunks.lowest_tsn(), partial) {
+            (Some(a), Some(b)) => Some(if sna32lt(b, a) { b } else { a }),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The lowest TSN of a fragment that may be an orphan ([`discard_orphans`](Self::discard_orphans)):

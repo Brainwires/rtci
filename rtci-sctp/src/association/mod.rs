@@ -698,9 +698,17 @@ pub struct Association {
     held_index: std::collections::BTreeSet<(u64, StreamId)>,
     /// Streams looked at for orphans (`discard_orphaned_fragments`): what tests bound.
     pub(crate) discard_visits: usize,
+    /// Streams a FORWARD TSN visited for its unordered data, and part-readable streams
+    /// checked again when it moved the partial delivery threshold (perf-1: every stream
+    /// holding data was visited).
+    pub(crate) forward_visits: usize,
     held_noted: FxHashMap<StreamId, u64>,
     orphan_index: std::collections::BTreeSet<(u64, StreamId)>,
     orphan_noted: FxHashMap<StreamId, u64>,
+    /// The streams a FORWARD TSN changes, by the TSN it must reach
+    /// (`ReassemblyQueue::unordered_forward_tsn`), so that one visits only them.
+    forward_index: std::collections::BTreeSet<(u64, StreamId)>,
+    forward_noted: FxHashMap<StreamId, u64>,
     index_tsn_keys: crate::queue::reassembly_queue::SerialKeys,
     /// A SHUTDOWN's Cumulative TSN Ack is being taken as a SACK without Gap Ack Blocks.
     acknowledging_by_shutdown: bool,
@@ -910,9 +918,12 @@ impl Default for Association {
             gap_block_work: 0,
             held_index: Default::default(),
             discard_visits: 0,
+            forward_visits: 0,
             held_noted: FxHashMap::default(),
             orphan_index: Default::default(),
             orphan_noted: FxHashMap::default(),
+            forward_index: Default::default(),
+            forward_noted: FxHashMap::default(),
             index_tsn_keys: Default::default(),
             acknowledging_by_shutdown: false,
             last_advertised_window: 0,
@@ -4182,12 +4193,21 @@ impl Association {
     pub(crate) fn note_stream_index(&mut self, id: StreamId) {
         let cum = self.index_tsn_keys.key32(self.peer_last_tsn);
         self.index_tsn_keys.note(cum);
-        let (held, orphan) = self.streams.get(&id).map_or((None, None), |s| {
+        let (held, orphan, forward) = self.streams.get(&id).map_or((None, None, None), |s| {
             (
                 s.reassembly_queue.max_held_tsn(),
                 s.reassembly_queue.orphan_candidate_tsn(),
+                s.reassembly_queue.unordered_forward_tsn(),
             )
         });
+        let forward = forward.map(|tsn| self.index_key(tsn));
+        if let Some(old) = self.forward_noted.remove(&id) {
+            self.forward_index.remove(&(old, id));
+        }
+        if let Some(key) = forward {
+            self.forward_index.insert((key, id));
+            self.forward_noted.insert(id, key);
+        }
         let held = held.map(|tsn| self.index_key(tsn));
         let orphan = orphan.map(|tsn| self.index_key(tsn));
         if let Some(old) = self.held_noted.remove(&id) {
@@ -4649,6 +4669,7 @@ impl Association {
         // names for it (RFC 3758 3.5: an entry carries "the largest stream sequence number in
         // this stream being skipped"): a chunk that names one stream thousands of times
         // would otherwise cost a pass over its reassembly queue per entry.
+        let threshold_before = self.partial_delivery_threshold();
         let forwarded = largest_per_stream(
             c.streams
                 .iter()
@@ -4675,12 +4696,22 @@ impl Association {
         }
 
         // TSN may be forwarded for unordered chunks. ForwardTSN chunk does not
-        // report which stream identifier it skipped for unordered chunks.
-        // Therefore, we need to broadcast this event to all existing streams for
-        // unordered chunks. A stream with an empty reassembly queue has nothing to
-        // forward and nothing to read, so only the streams holding data are visited.
-        let with_data: Vec<StreamId> = self.streams_with_data.iter().copied().collect();
-        for id in with_data {
+        // report which stream identifier it skipped for unordered chunks, so every stream
+        // whose unordered data it changes is visited: those `forward_index` holds at or below
+        // the new cumulative TSN (an unordered fragment there, or the next fragment of an
+        // unordered message in partial delivery). Each is announced again when readable, as
+        // the streams named above are. A stream the chunk does not change is not visited (it
+        // was: every stream holding data, each announced Readable again when it was readable
+        // and checked again for parts; perf-1): it was announced when its data became
+        // readable, and its parts are checked again below if the chunk moved the threshold.
+        let reached = self.index_key(c.new_cumulative_tsn);
+        let changed: Vec<StreamId> = self
+            .forward_index
+            .range(..=(reached, StreamId::MAX))
+            .map(|&(_, id)| id)
+            .collect();
+        for id in changed {
+            self.forward_visits += 1;
             if let Some(s) = self.streams.get_mut(&id) {
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
                 s.handle_forward_tsn_for_unordered(c.new_cumulative_tsn);
@@ -4690,7 +4721,18 @@ impl Association {
                     }));
                 }
                 self.reindex_stream(id, bytes_before);
+            } else {
+                // A stream gone since it was noted: its entry goes.
+                self.note_stream_index(id);
             }
+        }
+        // The bytes freed may have moved the partial delivery threshold: a stream that could
+        // be read in parts at the old one is checked at the new one. (A FORWARD TSN only frees
+        // bytes and makes messages readable, so the threshold can only rise, from one byte
+        // with the window closed to the partial delivery point: no stream becomes newly
+        // readable in parts by it, and none is announced here.)
+        if self.partial_delivery_threshold() != threshold_before {
+            self.recheck_part_readable();
         }
 
         // A stored reset request the new cumulative TSN reached is performed now, after the
@@ -5533,6 +5575,16 @@ impl Association {
         }
         self.reindex_parts(id, readable);
         self.note_stream_index(id);
+    }
+
+    /// Checks each stream readable in parts again at the current partial delivery threshold.
+    fn recheck_part_readable(&mut self) {
+        let parts: Vec<StreamId> = self.part_readable_streams.iter().copied().collect();
+        for id in parts {
+            self.forward_visits += 1;
+            let readable = self.readable_streams.contains(&id);
+            self.reindex_parts(id, readable);
+        }
     }
 
     /// Brings `part_readable_streams` up to date for stream `id`, and announces a stream
@@ -7635,6 +7687,30 @@ impl Association {
             ))?;
         }
         Ok(a.held_reset_data.len())
+    }
+
+    /// `streams` streams each holding an ordered message waiting for its predecessor, then
+    /// `forwards` FORWARD TSNs moving the cumulative TSN by one each. Returns the streams the
+    /// FORWARD TSNs visited.
+    pub(crate) fn bench_forward_tsns(streams: u16, forwards: u32, now: Instant) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        a.use_forward_tsn = true;
+        let base = a.peer_last_tsn;
+        for i in 0..streams {
+            a.handle_data(&ChunkPayloadData {
+                stream_sequence_number: 1,
+                unordered: false,
+                ..Self::bench_message(base.wrapping_add(1 + u32::from(i)), i)
+            })?;
+        }
+        let cum = a.peer_last_tsn;
+        for k in 1..=forwards {
+            a.handle_forward_tsn(&ChunkForwardTsn {
+                new_cumulative_tsn: cum.wrapping_add(k),
+                streams: vec![],
+            })?;
+        }
+        Ok(a.forward_visits)
     }
 
     /// `requests` stored reset requests naming `named` streams each (not stream 1), then `n`

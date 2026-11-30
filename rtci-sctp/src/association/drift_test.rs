@@ -13,7 +13,9 @@
 //!
 //! Normalisation: the events raised by one input are compared in sorted order (their order
 //! among streams follows hash-map iteration, which is not a behaviour). Nothing else is
-//! normalised. Accepted differences, each with its reason, are listed in `DIFFERENCES`.
+//! normalised. Accepted differences, each with its reason, are listed in `DIFFERENCES`: a
+//! rule says which lines of the base may be missing from the head (never a line the head
+//! has and the base has not); each line accepted is printed, and any other difference fails.
 
 use super::robustness_test::*;
 use super::*;
@@ -23,6 +25,7 @@ use crate::chunk::chunk_reconfig::ChunkReconfig;
 use crate::chunk::chunk_selective_ack::GapAckBlock;
 use crate::param::param_outgoing_reset_request::ParamOutgoingResetRequest;
 use crypto::{CryptoError, RTCCrypto, RTCCryptoProvider, RTCRandom};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
@@ -31,9 +34,43 @@ const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const STEPS: u32 = 300;
 const STREAMS: u16 = 4;
 
-/// Lines of the transcript that may differ from the base's, each with why: `(line prefix,
-/// reason)`. Empty: perf-1 changes no output.
-const DIFFERENCES: &[(&str, &str)] = &[];
+/// A kind of line the base has and the head may not.
+#[derive(Clone, Copy, Debug)]
+enum Accepted {
+    /// `<seed> <step> event Stream(Readable { id: <n> })` at a step whose input was a
+    /// FORWARD TSN (DATA seeds, not I-FORWARD-TSN).
+    ReadableRepeatedByForwardTsn,
+}
+
+/// The accepted differences, each with why.
+const DIFFERENCES: &[(Accepted, &str)] = &[(
+    Accepted::ReadableRepeatedByForwardTsn,
+    "perf-1 item 3 (coordinator's decision, 2026-11-30): a FORWARD TSN visits only the streams \
+     whose unordered data it changes, not every stream holding data, so it no longer raises \
+     Readable again for a stream it did not touch: that stream was announced when its data \
+     became readable, and the repeat told the application nothing. Streams it changes, and \
+     the streams it names, are announced as before.",
+)];
+
+/// Whether `line` of the base is of an accepted kind, `forward_tsn_steps` being the steps
+/// whose input was a FORWARD TSN.
+fn accepted_kind(line: &str, forward_tsn_steps: &HashSet<(u64, u32)>) -> Option<Accepted> {
+    let mut words = line.splitn(4, ' ');
+    let seed: u64 = words.next()?.parse().ok()?;
+    let step: u32 = words.next()?.parse().ok()?;
+    let rest = (words.next()?, words.next()?);
+    DIFFERENCES
+        .iter()
+        .map(|(kind, _)| *kind)
+        .find(|kind| match kind {
+            Accepted::ReadableRepeatedByForwardTsn => {
+                rest.0 == "event"
+                    && rest.1.starts_with("Stream(Readable { id: ")
+                    && rest.1.ends_with(" })")
+                    && forward_tsn_steps.contains(&(seed, step))
+            }
+        })
+}
 
 /// The built-in crypto with a counter for its randomness: the same values in every run.
 struct Seeded {
@@ -119,8 +156,8 @@ fn association(seed: u64, interleaving: bool, now: Instant) -> Association {
     a
 }
 
-/// One run: the transcript lines of `seed`.
-fn run(seed: u64) -> Vec<String> {
+/// One run: the transcript lines of `seed`, and the steps whose input was a FORWARD TSN.
+fn run(seed: u64) -> (Vec<String>, HashSet<(u64, u32)>) {
     let interleaving = seed.is_multiple_of(2);
     let start = Instant::now();
     let mut now = start;
@@ -131,6 +168,7 @@ fn run(seed: u64) -> Vec<String> {
     let first_sent = a.my_next_tsn;
     let mut rsn = base.wrapping_add(1);
     let mut out = vec![];
+    let mut forward_tsn_steps = HashSet::new();
     let _ = a.open_stream(1, ppi);
     for step in 0..STEPS {
         let mut chunks: Vec<Vec<u8>> = vec![];
@@ -182,6 +220,7 @@ fn run(seed: u64) -> Vec<String> {
                             .collect(),
                     }));
                 } else {
+                    forward_tsn_steps.insert((seed, step));
                     chunks.push(chunk_bytes(&ChunkForwardTsn {
                         new_cumulative_tsn,
                         streams: (0..g.next(3))
@@ -302,18 +341,25 @@ fn run(seed: u64) -> Vec<String> {
             break;
         }
     }
-    out
+    (out, forward_tsn_steps)
 }
 
-/// The transcript of every seed.
-fn transcript() -> Vec<String> {
-    SEEDS.iter().flat_map(|&seed| run(seed)).collect()
+/// The transcript of every seed, and the steps whose input was a FORWARD TSN.
+fn transcript() -> (Vec<String>, HashSet<(u64, u32)>) {
+    let mut lines = vec![];
+    let mut steps = HashSet::new();
+    for &seed in &SEEDS {
+        let (l, s) = run(seed);
+        lines.extend(l);
+        steps.extend(s);
+    }
+    (lines, steps)
 }
 
 /// The head's outputs equal the base's for every seed, but the listed differences.
 #[test]
 fn the_association_behaves_as_the_base_did_for_every_seed() {
-    let lines = transcript();
+    let (lines, forward_tsn_steps) = transcript();
     if std::env::var_os("RTCI_SCTP_DRIFT_RECORD").is_some() {
         println!("DRIFT-BEGIN");
         for line in &lines {
@@ -331,15 +377,46 @@ fn the_association_behaves_as_the_base_did_for_every_seed() {
         )
     });
     let expected: Vec<&str> = expected.lines().collect();
-    let accepted = |line: &str| {
-        DIFFERENCES
-            .iter()
-            .any(|(prefix, _)| line.starts_with(prefix))
-    };
+    // The base's lines of an accepted kind that the head has fewer of (each line names its
+    // seed and step): those, and only those, are left out of the base before the comparison.
+    let mut head_count: HashMap<&str, usize> = HashMap::new();
+    for line in &lines {
+        *head_count.entry(line.as_str()).or_default() += 1;
+    }
+    let mut base_count: HashMap<&str, usize> = HashMap::new();
+    for line in &expected {
+        *base_count.entry(line).or_default() += 1;
+    }
+    let mut surplus: HashMap<&str, usize> = HashMap::new();
+    for (line, &n) in &base_count {
+        let have = head_count.get(line).copied().unwrap_or(0);
+        if n > have && accepted_kind(line, &forward_tsn_steps).is_some() {
+            surplus.insert(line, n - have);
+        }
+    }
+    let mut kept = vec![];
+    let mut left_out = vec![];
+    for line in expected {
+        match surplus.get_mut(line) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                left_out.push(line);
+            }
+            _ => kept.push(line),
+        }
+    }
+    for line in &left_out {
+        eprintln!("accepted difference (base only): {line}");
+    }
+    eprintln!(
+        "{} lines of the base left out as accepted differences; {} compared",
+        left_out.len(),
+        kept.len()
+    );
     let mut differences = vec![];
-    for i in 0..expected.len().max(lines.len()) {
-        let (want, got) = (expected.get(i).copied(), lines.get(i).map(String::as_str));
-        if want != got && !want.is_some_and(accepted) && !got.is_some_and(accepted) {
+    for i in 0..kept.len().max(lines.len()) {
+        let (want, got) = (kept.get(i).copied(), lines.get(i).map(String::as_str));
+        if want != got {
             differences.push(format!("line {i}:\n  base: {want:?}\n  head: {got:?}"));
             if differences.len() >= 5 {
                 break;
@@ -348,7 +425,7 @@ fn the_association_behaves_as_the_base_did_for_every_seed() {
     }
     assert!(
         differences.is_empty(),
-        "{} lines; first differences:\n{}",
+        "{} lines; first differences (after the accepted ones):\n{}",
         lines.len(),
         differences.join("\n")
     );
@@ -358,6 +435,6 @@ fn the_association_behaves_as_the_base_did_for_every_seed() {
 /// mercy of anything but its seed.
 #[test]
 fn a_seed_gives_the_same_transcript_every_time() {
-    assert_eq!(run(3), run(3));
-    assert_eq!(run(4), run(4));
+    assert_eq!(run(3).0, run(3).0);
+    assert_eq!(run(4).0, run(4).0);
 }
