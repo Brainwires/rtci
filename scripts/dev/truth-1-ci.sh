@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # conf/truth-1-ice-turn: the mutation bundles, one group per CI run (agent-test.yml).
 #
-#   scripts/dev/truth-1-ci.sh <g1..g7|g3r|g5r|g6r|glite>
+#   scripts/dev/truth-1-ci.sh <g1..g8|g3r|g5r|g6r|glite>
 #
 # Each group runs its tests at the commits the group's mutations were made on (expected: pass)
 # and at each mutation commit (expected: fail), through scripts/dev/run-at-commits.sh, then
@@ -74,6 +74,9 @@ glite) # diagnosis, not a mutation run: which commit since train/38 first fails 
     commits="d329ca96b9065722b458c51e328b70c6f0430da3 59e293006906847135eba7a75689d998bbad347f
 83a40258981ba6ab5ba1dbfbdb4c1414bac25f06 4c226c0fade2eb7ba30f92d082b7cdd9994df7c0
 90b472c901b338767baeecfce03b2ab65f91cd50" ;;
+g8) # RFC8489-9.1.3-9: the ICE agent's error responses to failed checks
+    cmd="cargo test -p rtci-ice test_unauthenticated_requests_are_answered_400_or_401"
+    commits="4155bb1970b16bc6763ee4661617c2c28e4166f1 2728034712adadb0172c0193479fa74733c36e16" ;;
 *)
     sed -n '2,8p' "$0" >&2
     exit 2 ;;
