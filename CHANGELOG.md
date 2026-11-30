@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
+The first release of the 0.5 line: train 38 of the clause-by-clause conformance work, which closes
+the last open MUST and SHOULD rows of the audit, and then re-reads every row marked "not
+applicable" and every narrow "tested" row against today's code: six fix branches made those rows
+true, several with real defects fixed. No public API was removed (`AgentConfig::insecure_skip_verify`
+is deprecated, not removed); two additions break exhaustive code: `RTCCertificate` gains a public
+`origin` field (a struct literal needs it), and `RTCLocalCandidatesNeededReason` gains `RolledBack`
+before `DiscardedBySetting` (a numeric cast of that variant changes). The version is a new 0.x
+minor line because fifty-two defaults change, each listed under "Behaviour changes" with the
+setting that gives the 0.4 form where there is one: keys left in dead stack frames by the record
+paths are overwritten (on by default, `rtci_crypto::set_record_stack_erasure`), ICE and TURN
+passwords are erased, the TURN client refuses unsigned success responses and redirections it cannot
+follow, STUN and TURN requests answered with a 5xx error are resent, rtci-dtls refuses out-of-order
+and malformed DTLS 1.2 handshake messages and reads the old association's records while a new one
+forms, mDNS queries carry one question each, stronger FEC waits for the source rate to be reduced,
+audio that negotiated RED uses it on reported loss, data channels share the media's congestion
+estimate, engine gathering starts at the first local description (`with_gathering_before_local_description`
+for the old order), TURN allocates from every interface and keeps a 3 s grace, a rolled-back
+restart releases what it allocated, DTLS 1.2 prefers AEAD suites and refuses MD5 / SHA-1 chains,
+STUN is DSCP-marked, RTX order follows the last answer, freed candidate pairs are announced and
+removed, audio on a disabled track is dropped, and more; the `StrictRfc` profile's deterministic
+ECDSA needs the `ecdsa-rfc6979` feature, and the TLS 1.3 rows are checked against RFC 9846, which
+obsoletes RFC 8446. Security: an ICE restart into the "relay" policy no longer keeps using a host or
+server-reflexive pair, and a FORWARD TSN that repeats one stream costs one pass over its queue; the
+forged-ChangeCipherSpec fix of 0.4.1 is in this line too. New: the PR-SCTP priority policy and a
+bounded send buffer, DATA bundled with the COOKIE ECHO and a deferred FORWARD TSN (options), RFC
+8627 FlexFEC with retransmission behind `DefaultInterceptorOptions::video_flexfec`, a stretching
+congestion-feedback interval, RPSI in rtci-video. Testing: Wycheproof vectors for every provider and
+a vector registry, fuzz seed corpora and round-trip oracles, a mutation-testing gate, SCTP
+peer-misbehaviour and DTLS handshake-order tables, key residue measured on Windows and on the
+providers' portable paths. Audit: 0 MUST rows open (0.4.0: 3) and 0 SHOULD rows open (0.4.0: 17),
+none violated.
+
 ### Security
 
 - rtci-dtls: a client that sent DTLS 1.3 0-RTT data with its ClientHello now ends the
@@ -34,7 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
   RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the
   same class as upstream webrtc-rs GHSA-wgcr-c3r4-mr53; audit rows RFC6347-4.1.2.1-3,
-  -4.1.2.1-5, -4.1.2.7-1, -4.1.2.7-3, RFC9146-3-6, -6-1, -6-2). rtci 0.4.0 and earlier are affected. The
+  -4.1.2.1-5, -4.1.2.7-1, -4.1.2.7-3, RFC9146-3-6, -6-1, -6-2). rtci 0.4.0 and earlier are affected; 0.4.1 carries the same fix. The
   four DTLS 1.2 record ciphers (AES-GCM, AES-CCM and CCM-8, ChaCha20-Poly1305, AES-CBC; the
   ECDHE and the PSK suites) handed a record of content type ChangeCipherSpec back unopened,
   and the connection-id check let one without the connection id through. So anyone who can
@@ -486,7 +520,7 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
   browser offers and the default codec list does not: the default wire is unchanged.
 - **Keys left in dead stack frames by the record paths are erased** (`conf/must-3-last-open-rows`;
   RFC 7714 section 13.1: "All keys MUST be properly erased when no longer needed"; audit row
-  RFC7714-13.1-3, still `partial`). Each record call of the paths measured to leave key copies in
+  RFC7714-13.1-3, `partial` at that point; `tested` in this release, see the key-erasure scope entry). Each record call of the paths measured to leave key copies in
   stack frames of code the crate cannot change now runs in a frame of its own with the stack
   below overwritten afterwards: the AWS-LC provider's AEAD (SRTP AES-GCM, DTLS AES-GCM /
   ChaCha20-Poly1305), its DTLS 1.3 record-number mask and HMAC (SRTP HMAC-SHA1, the DTLS AES-CBC suites' MAC, every HMAC-based
@@ -499,7 +533,8 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
   `rtci_crypto::set_record_stack_erasure(bool)` (process-wide, on by default) and
   `record_stack_erasure()`; `scripts/bench-compare.sh` takes `BENCH_FEATURES`. The residue tests
   assert every record key with both providers and every compiler (the AWS-LC known-limit tests are
-  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone). Accepted cost, per record: AWS-LC AES-GCM DTLS x1.14 to
+  replaced; `RTCI_KEY_RESIDUE_CCM_KNOWN_LIMIT` is gone). This replaces 0.4.1's 24 KiB overwrite
+  after every AES-CCM record (`crypto::scrub_ccm_record_stack`, ledger row `ccm-1`). Accepted cost, per record: AWS-LC AES-GCM DTLS x1.14 to
   x1.16, SRTP AES-GCM with AWS-LC x1.07 to x1.13, ring ChaCha20-Poly1305 DTLS x1.08, AWS-LC
   AES-256-CBC x1.05 (bench runs 46287911133, 46295133610).
   Performance: must-3-record-erasure
@@ -1505,6 +1540,15 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
 
 ### Testing
 
+- **rtci-video's capacity-cap call: no pause at a flush, a later one allowed**
+  (`conf/fix-38-video-pause`). `video_keeps_playing_through_a_capacity_cap_that_comes_and_goes`
+  asserted no pause in the whole call; the pacer's rule is that a collapse flushes and does not
+  pause, while the queue the key frame and the frames after it fill "is a pause, not a
+  collapse, and is delivered". Since the SDES stream identifiers go in every third report (RFC
+  3551 section 2, audit row RFC3551-2-7) the reports come more often and this seed pauses at
+  21.80 s, a second after its second flush (run 46484093706; without that change, none). The
+  test now asserts that no pause is in force at a flush or begins within 100 ms of one; its
+  other checks are unchanged.
 - **Bad-port tests that can fail** (`conf/truth-3-rtp-sdp-jsep`): the peer-reflexive bad-port
   test took 5061 (on the Fetch list) as an allowed port and failed at the head; the lite-update
   test could pass on an empty pair list and did not catch its mutation. It now pairs a
@@ -1630,7 +1674,7 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
   every provider of the build, the `base_key`, the derived `sframe_key` and `sframe_salt` (needles
   checked against RFC 9605 appendix C.4) and the ratchet's next base key are in no block freed
   while contexts are keyed, frames sealed and opened, a key removed and a ratchet advanced. No
-  code change. The audit of every struct holding key material (RFC7714-13.1-3, still `partial`)
+  code change. The audit of every struct holding key material (RFC7714-13.1-3, `partial` at that point; `tested` in this release)
   is in docs/key-erasure.md; the ICE password is recorded there as a plain `String`.
 - **The capacity instrument can measure redundant audio turned on by loss** (RFC 8854
   section 7 / 8, audit row RFC8854-7-3, which stays `partial` until the measurement is read):

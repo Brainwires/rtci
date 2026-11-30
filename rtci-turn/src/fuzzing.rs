@@ -570,6 +570,7 @@ pub fn data_connection_handle_read(mut data: &[u8], start: Instant) {
         username: USERNAME.to_owned(),
         password: PASSWORD.to_owned(),
         password_algorithms: vec![],
+        username_anonymity_required: false,
     }));
     if !key.is_empty() {
         let mut challenge = Message::new();
