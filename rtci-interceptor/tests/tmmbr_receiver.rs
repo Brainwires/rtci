@@ -253,3 +253,74 @@ fn a_remote_stream_without_ccm_tmmbr_is_never_sent_a_tmmbr() {
         .unwrap();
     assert!(requests(&written(&mut receiver)).is_empty());
 }
+
+/// RFC 8108 section 5.4.1: "if a Temporary Maximum Media Stream Bit Rate Request (TMMBR)
+/// limitation [RFC5104] is set by an SSRC, the same SSRC needs to be used to remove the
+/// limitation". An endpoint that sets a limit while it only receives, and then starts sending,
+/// lifts the limit from the SSRC that set it, not from its new media SSRC: the sender sees
+/// the owner of the bounding tuple remove it.
+#[test]
+fn a_limit_is_lifted_from_the_ssrc_that_set_it_after_the_endpoint_starts_sending() {
+    const OWN_MEDIA: u32 = 0x3333_4444;
+    let now = Instant::now();
+    let (mut receiver, _) = chain();
+    let (mut sender, sender_handle) = chain();
+    receiver.bind_remote_stream(&stream(true));
+    sender.bind_local_stream(&stream(true));
+    receive_media(&mut receiver, now, 50);
+    written(&mut receiver);
+
+    receiver
+        .handle_write(
+            TmmbrControl::Limit {
+                media_ssrc: MEDIA,
+                bitrate: 400_000,
+            }
+            .into_packet(now),
+        )
+        .unwrap();
+    let out = written(&mut receiver);
+    let set = requests(&out);
+    assert_eq!(set.len(), 1);
+    for packet in out {
+        sender.handle_read(packet).unwrap();
+    }
+    while sender.poll_read().is_some() {}
+    assert_eq!(sender_handle.tmmbr_limit(), Some(400_000.0));
+    for packet in written(&mut sender) {
+        receiver.handle_read(packet).unwrap();
+    }
+    while receiver.poll_read().is_some() {}
+
+    // The receiving endpoint starts sending a stream of its own.
+    receiver.bind_local_stream(&StreamInfo {
+        ssrc: OWN_MEDIA,
+        ..stream(true)
+    });
+    let later = now + TMMBR_REPEAT_INTERVAL * 3;
+    receiver
+        .handle_write(TmmbrControl::Clear { media_ssrc: MEDIA }.into_packet(later))
+        .unwrap();
+    let out = written(&mut receiver);
+    let lifted = requests(&out);
+    assert_eq!(lifted.len(), 1, "the limit is lifted");
+    assert_eq!(
+        lifted[0].sender_ssrc, set[0].sender_ssrc,
+        "by the SSRC that set it"
+    );
+    assert_ne!(lifted[0].sender_ssrc, OWN_MEDIA);
+    for packet in out {
+        sender.handle_read(packet).unwrap();
+    }
+    while sender.poll_read().is_some() {}
+    let answer = notifications(&written(&mut sender));
+    assert_eq!(answer.len(), 1);
+    assert!(
+        answer[0]
+            .entries
+            .iter()
+            .all(|entry| entry.ssrc == set[0].sender_ssrc),
+        "the owner's tuple replaced, no second owner: {:?}",
+        answer[0].entries
+    );
+}

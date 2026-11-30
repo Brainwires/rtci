@@ -12,7 +12,9 @@ use rtci::peer_connection::configuration::interceptor_registry::register_default
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
-use rtci::rtp_transceiver::rtp_sender::{RTCRtpHeaderExtensionCapability, RtpCodecKind};
+use rtci::rtp_transceiver::rtp_sender::{
+    RTCRtpHeaderExtensionCapability, RTCRtpHeaderExtensionEncryption, RtpCodecKind,
+};
 use rtci::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtci::shared::error::Error;
 
@@ -285,6 +287,98 @@ fn the_default_audio_offer_has_both_audio_levels_clear_and_encrypted() -> TestRe
         "{:?}",
         extmaps(&offer.sdp)
     );
+    Ok(())
+}
+
+/// RFC 8285 section 7: in a BUNDLE group "a difference in configuration using any of the
+/// <extensionattributes> ... SHALL cause assignment of different IDs". The encrypted form of an
+/// extension (RFC 6904 section 4: `urn:ietf:params:rtp-hdrext:encrypt <uri>`) is such a
+/// configuration: across every section of the group, an id stands for one URI with one set of
+/// attributes, and each audio level's clear and encrypted forms have ids of their own.
+#[test]
+fn an_id_names_one_configuration_across_the_bundle_group() -> TestResult {
+    let mut pc = default_interceptor_peer()?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Video, None)?;
+    let offer = pc.create_offer(None)?;
+    let group = offer
+        .sdp
+        .lines()
+        .find_map(|line| line.strip_prefix("a=group:BUNDLE "))
+        .expect("a BUNDLE group");
+    assert_eq!(3, group.split_whitespace().count(), "{}", offer.sdp);
+    let sections = extmaps(&offer.sdp);
+    assert_eq!(3, sections.len());
+
+    let mut configuration_of: std::collections::HashMap<String, String> = Default::default();
+    for value in sections.iter().flatten() {
+        let (entry, configuration) = value.split_once(' ').expect("an id and a URI");
+        let id = entry.split('/').next().expect("an id").to_owned();
+        let known = configuration_of
+            .entry(id.clone())
+            .or_insert_with(|| configuration.to_owned());
+        assert_eq!(known, configuration, "id {id} in {sections:?}");
+    }
+    let id_of = |configuration: &str| -> Vec<&String> {
+        configuration_of
+            .iter()
+            .filter(|(_, c)| c.as_str() == configuration)
+            .map(|(id, _)| id)
+            .collect()
+    };
+    for uri in [AUDIO_LEVEL, CSRC_AUDIO_LEVEL] {
+        let clear = id_of(uri);
+        let encrypted = id_of(&format!("{ENCRYPT} {uri}"));
+        assert_eq!(1, clear.len(), "{uri} in {sections:?}");
+        assert_eq!(1, encrypted.len(), "{uri} encrypted in {sections:?}");
+        assert_ne!(clear, encrypted, "{uri}: one id for two configurations");
+    }
+    // Both audio sections state the same mappings.
+    assert_eq!(sections[0], sections[1]);
+    Ok(())
+}
+
+/// RFC 6904 section 4.1: "An offerer MUST offer only best-effort negotiation when lack of
+/// confidentiality would be acceptable". An application for which the clear form is not
+/// acceptable sets `Encrypted`: the offer then has the encrypted form alone. `Clear` offers
+/// the clear form alone, and the default (`BestEffort`, the audio levels only) both.
+#[test]
+fn an_extension_that_must_be_encrypted_is_offered_encrypted_only() -> TestResult {
+    let offered = |encryption: Option<RTCRtpHeaderExtensionEncryption>| -> Result<
+        Vec<String>,
+        Box<dyn std::error::Error>,
+    > {
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs()?;
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+        if let Some(encryption) = encryption {
+            media_engine.set_header_extension_encryption(AUDIO_LEVEL, encryption)?;
+        }
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(registry)
+            .build(Instant::now())?;
+        pc.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+        let offer = pc.create_offer(None)?;
+        Ok(extmaps(&offer.sdp)[0]
+            .iter()
+            .filter_map(|value| value.split_once(' ').map(|(_, c)| c.to_owned()))
+            .filter(|configuration| configuration.ends_with(AUDIO_LEVEL))
+            .collect())
+    };
+    let encrypted = format!("{ENCRYPT} {AUDIO_LEVEL}");
+    assert_eq!(
+        vec![encrypted.clone()],
+        offered(Some(RTCRtpHeaderExtensionEncryption::Encrypted))?
+    );
+    assert_eq!(
+        vec![AUDIO_LEVEL.to_owned()],
+        offered(Some(RTCRtpHeaderExtensionEncryption::Clear))?
+    );
+    let mut both = offered(None)?;
+    both.sort();
+    assert_eq!(vec![AUDIO_LEVEL.to_owned(), encrypted], both);
     Ok(())
 }
 

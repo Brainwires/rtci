@@ -335,6 +335,46 @@ fn a_stream_bound_again_says_no_bye_and_keeps_its_counts() {
     assert_eq!(2, report.packet_count);
 }
 
+/// RFC 4588 section 4, SSRC multiplexing: "If an SSRC collision is detected for either the
+/// original stream or the retransmission stream, the RTP specification requires that an RTCP
+/// BYE packet MUST be sent for this stream. An RTCP BYE packet MUST NOT be sent for the
+/// associated stream." The peer connection moves the colliding media SSRC alone and binds the
+/// encoding's streams again in one step (`replace_ssrc`, `rebind_local_streams`): the old media
+/// SSRC says BYE, the RTX and FEC SSRCs, which sent too, do not, and go on reporting.
+#[test]
+fn a_media_ssrc_moved_by_a_collision_says_bye_and_its_rtx_ssrc_does_not() {
+    let mut chain = chain(builder());
+    let base = Instant::now();
+    chain.bind_local_stream(&video_with_repair(100, 101, 102));
+    control(&mut chain, base, RtcpSessionControl::Start);
+    chain.handle_write(rtp(base, 100, 1, 3000)).unwrap();
+    chain.handle_write(rtp(base, 101, 1, 3000)).unwrap();
+    chain.handle_write(rtp(base, 102, 1, 3000)).unwrap();
+    run(&mut chain, base + secs(0.5));
+
+    chain.unbind_local_stream(&video_with_repair(100, 101, 102));
+    chain.bind_local_stream(&video_with_repair(110, 101, 102));
+    chain
+        .handle_write(rtp(base + secs(0.51), 110, 2, 6000))
+        .unwrap();
+    chain
+        .handle_write(rtp(base + secs(0.51), 101, 2, 6000))
+        .unwrap();
+
+    let sent = run(&mut chain, base + secs(3.0));
+    let goodbyes: Vec<u32> = sent
+        .iter()
+        .filter_map(Sent::goodbye)
+        .flat_map(|goodbye| goodbye.sources.clone())
+        .collect();
+    assert_eq!(vec![100], goodbyes, "BYE for the colliding SSRC alone");
+    assert!(
+        sent.iter()
+            .any(|sent| sent.cnames().iter().any(|(ssrc, _)| *ssrc == 101)),
+        "the RTX SSRC carries on as a participant"
+    );
+}
+
 /// RFC 8108 6.1: "An endpoint that has never sent an RTP stream will have an SSRC that it
 /// uses for RTCP reporting. If that endpoint wants to start sending an RTP stream, it is
 /// RECOMMENDED that it use its existing SSRC for that stream". The session announces the

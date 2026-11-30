@@ -532,6 +532,57 @@ fn a_repeated_tmmbr_is_acknowledged_again_and_a_bye_empties_the_bounding_set() {
     assert_eq!(None, told.max());
 }
 
+/// RFC 8108 section 5.4.1: "RTCP feedback packets and RTCP codec control messages that are
+/// notifications or indications regarding RTP data processed by an endpoint MUST be sent from
+/// the SSRC used for that RTP data. This includes notifications that relate to a previously
+/// received request or command". An endpoint sending two streams answers a TMMBR for the
+/// second from the second's SSRC; TMMBRs for both in one compound packet get one TMMBN from
+/// each; when the owner leaves, each limited sender notifies the empty set.
+#[test]
+fn a_tmmbn_comes_from_the_ssrc_the_tmmbr_named() {
+    const SECOND: u32 = LOCAL + 1;
+    let told = Told::default();
+    let mut harness = Harness::new(told.clone());
+    harness.chain.bind_local_stream(&StreamInfo {
+        ssrc: SECOND,
+        ..stream()
+    });
+
+    harness.receive(ms(100), tmmbr(REMOTE, SECOND, 2, 65_536, 40));
+    assert_eq!(
+        vec![(SECOND, vec![(REMOTE, 262_144, 40)])],
+        harness.tmmbns(),
+        "from the SSRC the request named, not the first one bound"
+    );
+
+    let first: Box<dyn rtcp::Packet> = tmmbr(REMOTE, LOCAL, 2, 65_536, 40);
+    let second: Box<dyn rtcp::Packet> = tmmbr(REMOTE, SECOND, 2, 65_536, 40);
+    let message = harness.tagged(ms(200), Packet::Rtcp(vec![first, second]));
+    harness.chain.handle_read(message).expect("read");
+    harness.drain();
+    let mut senders: Vec<u32> = harness.tmmbns()[1..]
+        .iter()
+        .map(|(sender, _)| *sender)
+        .collect();
+    senders.sort_unstable();
+    assert_eq!(
+        vec![LOCAL, SECOND],
+        senders,
+        "one TMMBN from each media sender named"
+    );
+
+    harness.receive(
+        ms(300),
+        Box::new(rtcp::goodbye::Goodbye {
+            sources: vec![REMOTE],
+            ..Default::default()
+        }),
+    );
+    let mut emptied = harness.tmmbns()[3..].to_vec();
+    emptied.sort_unstable();
+    assert_eq!(vec![(LOCAL, vec![]), (SECOND, vec![])], emptied);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Signalling inputs, round trip time, receiver reports
 // ---------------------------------------------------------------------------------------------
