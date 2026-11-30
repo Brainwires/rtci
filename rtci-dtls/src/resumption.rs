@@ -237,8 +237,8 @@ pub(crate) fn server_resume(
                 // it successfully verifies the client's Finished message"; until then the
                 // client may present the ticket it has in another association.
                 let spendable = match (ticket_id, issuer, now) {
-                    (Some((id, _)), Some(issuer), Some(now)) => {
-                        issuer.spendable(id, issuer.ms(now))
+                    (Some((id, expires_ms)), Some(issuer), Some(now)) => {
+                        issuer.claim(id, issuer.ms(now), expires_ms)
                     }
                     (Some(_), _, _) => false,
                     (None, _, _) => true,
