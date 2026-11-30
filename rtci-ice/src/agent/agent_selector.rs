@@ -1796,9 +1796,7 @@ impl Agent {
             }
             let on_path = self.same_base(p.local_index, local_index);
             let fails = match error {
-                TransportError::IcmpHardError => {
-                    on_path && p.state == CandidatePairState::InProgress
-                }
+                TransportError::IcmpHardError => false,
                 TransportError::ConnectionFailed => is_tcp && on_path,
                 TransportError::NotStun => is_tcp,
             };
