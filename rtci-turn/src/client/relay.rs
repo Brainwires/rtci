@@ -20,7 +20,7 @@ use crate::proto::connid::ConnectionId;
 use shared::error::{Error, Result};
 use std::sync::Arc;
 
-const PERM_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+const PERM_REFRESH_INTERVAL: Duration = Duration::from_secs(36_000); // MUTATION (truth-1)
 // https://datatracker.ietf.org/doc/html/rfc8656#name-permissions-2
 // The Permission Lifetime MUST be 300 seconds (= 5 minutes).
 const PERM_LIFETIME: Duration = Duration::from_secs(300);
