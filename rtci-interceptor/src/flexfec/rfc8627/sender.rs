@@ -862,6 +862,12 @@ impl Interceptor for FlexFecSendInterceptor {
         );
         if let Some(images) = &self.wire {
             images.watch(info.ssrc);
+            // Without RTX the stream's NACKs are answered with FlexFEC retransmissions on this
+            // repair stream (the NACK responder's, or this encoder's own): they leave with the
+            // wire image the repair packets protect (RFC 8627 section 4.2.2.3).
+            if !crate::nack::stream_supports_rtx_repair(info) {
+                images.retransmit_on(repair_ssrc);
+            }
         }
         self.update_retransmission_repairable();
     }
@@ -877,6 +883,9 @@ impl Interceptor for FlexFecSendInterceptor {
             repair.users -= 1;
             if repair.users == 0 {
                 self.repair_streams.remove(&stream.repair_ssrc);
+                if let Some(images) = &self.wire {
+                    images.stop_retransmit_on(stream.repair_ssrc);
+                }
             }
         }
         self.update_retransmission_repairable();

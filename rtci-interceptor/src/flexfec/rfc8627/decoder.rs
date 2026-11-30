@@ -74,14 +74,6 @@ impl Default for FlexFecDecoderConfig {
 struct Held {
     at: Instant,
     wire: Bytes,
-    /// Whether `wire` is the packet as the repair packets protected it: true for a packet that
-    /// arrived on its own SSRC or was rebuilt from parity; false for one a retransmission (R=1)
-    /// carried. A retransmission carries the packet as the sender's retransmission buffer had
-    /// it, which need not be the image that left and that parity covers (a sender writes
-    /// header extensions below that buffer: the transport-wide sequence number, a send time).
-    /// Such a packet is delivered, but parity is never XORed with it: for the parity it is
-    /// still missing, and a repair packet that misses only it rebuilds its true image.
-    protected_image: bool,
 }
 
 /// The packets of one source stream, by extended sequence number.
@@ -283,11 +275,8 @@ impl FlexFecDecoder {
             packet.header.ssrc,
             packet.header.sequence_number,
             wire.into(),
-            true,
         ) {
-            // Already held; if from a retransmission, its image is the protected one now, and
-            // what that completes is rebuilt.
-            return self.recover_all(now);
+            return Vec::new();
         }
         self.recover_all(now)
     }
@@ -386,13 +375,7 @@ impl FlexFecDecoder {
             self.stats.ignored_repair_packets += 1;
             return Vec::new();
         }
-        if !self.hold(
-            now,
-            ssrc,
-            packet.header.sequence_number,
-            payload.clone(),
-            false,
-        ) {
+        if !self.hold(now, ssrc, packet.header.sequence_number, payload.clone()) {
             // Already held: the original arrived after all, or this is a second copy.
             return Vec::new();
         }
@@ -402,17 +385,8 @@ impl FlexFecDecoder {
         available
     }
 
-    /// Keep a source packet. Returns false when it was already held or is too old to keep. A
-    /// packet held from a retransmission is replaced by its protected image when that arrives
-    /// (`protected_image`), which still returns false: it was delivered.
-    fn hold(
-        &mut self,
-        now: Instant,
-        ssrc: u32,
-        sequence_number: u16,
-        wire: Bytes,
-        protected_image: bool,
-    ) -> bool {
+    /// Keep a source packet. Returns false when it was already held or is too old to keep.
+    fn hold(&mut self, now: Instant, ssrc: u32, sequence_number: u16, wire: Bytes) -> bool {
         let max = self.config.max_source_packets;
         let Some(buffer) = self.sources.get_mut(&ssrc) else {
             return false;
@@ -435,37 +409,16 @@ impl FlexFecDecoder {
                 return false;
             };
             return {
-                restarted.packets.insert(
-                    extended,
-                    Held {
-                        at: now,
-                        wire,
-                        protected_image,
-                    },
-                );
+                restarted.packets.insert(extended, Held { at: now, wire });
                 restarted.highest = Some(extended);
                 true
             };
         }
         buffer.stray = None;
-        if let Some(held) = buffer.packets.get_mut(&extended) {
-            if protected_image && !held.protected_image {
-                *held = Held {
-                    at: now,
-                    wire,
-                    protected_image,
-                };
-            }
+        if buffer.packets.contains_key(&extended) {
             return false;
         }
-        buffer.packets.insert(
-            extended,
-            Held {
-                at: now,
-                wire,
-                protected_image,
-            },
-        );
+        buffer.packets.insert(extended, Held { at: now, wire });
         let highest = buffer
             .highest
             .map_or(extended, |highest| highest.max(extended));
@@ -524,23 +477,11 @@ impl FlexFecDecoder {
                                 // bounds: one rebuilt from below the window is handed out and
                                 // not kept.
                                 let max = self.config.max_source_packets;
-                                // A packet a retransmission already delivered gets its
-                                // protected image and is not delivered again.
-                                let delivered = self.held(*ssrc, *extended);
                                 if let Some(buffer) = self.sources.get_mut(ssrc) {
-                                    buffer.packets.insert(
-                                        *extended,
-                                        Held {
-                                            at: now,
-                                            wire,
-                                            protected_image: true,
-                                        },
-                                    );
+                                    buffer.packets.insert(*extended, Held { at: now, wire });
                                     buffer.trim(max);
                                 }
-                                if !delivered {
-                                    recovered.push(packet);
-                                }
+                                recovered.push(packet);
                                 progress = true;
                             }
                             None => self.stats.failed_recoveries += 1,
@@ -555,19 +496,7 @@ impl FlexFecDecoder {
         }
     }
 
-    /// Whether the decoder holds the protected image of a source packet: what parity is XORed
-    /// with (see [`Held::protected_image`]).
     fn holds(&self, ssrc: u32, extended: i64) -> bool {
-        self.sources.get(&ssrc).is_some_and(|buffer| {
-            buffer
-                .packets
-                .get(&extended)
-                .is_some_and(|held| held.protected_image)
-        })
-    }
-
-    /// Whether the decoder holds a source packet in any form (it was delivered).
-    fn held(&self, ssrc: u32, extended: i64) -> bool {
         self.sources
             .get(&ssrc)
             .is_some_and(|buffer| buffer.packets.contains_key(&extended))
@@ -631,107 +560,5 @@ impl FlexFecDecoder {
         let wire = Bytes::from(wire);
         let packet = rtp::Packet::unmarshal(&mut wire.clone()).ok()?;
         Some((packet, wire))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::flexfec::rfc8627::encoder::{FlexFecEncoder, FlexFecProtection};
-
-    const MEDIA_SSRC: u32 = 0x0102_0304;
-    const REPAIR_SSRC: u32 = 0x0A0B_0C0D;
-    const REPAIR_PT: u8 = 49;
-
-    /// Source packet `sequence_number` as the sender's retransmission buffer has it: no
-    /// header extension yet.
-    fn buffered(sequence_number: u16) -> rtp::Packet {
-        rtp::Packet {
-            header: rtp::header::Header {
-                version: 2,
-                payload_type: 96,
-                sequence_number,
-                timestamp: 3000,
-                ssrc: MEDIA_SSRC,
-                ..Default::default()
-            },
-            payload: (0..200u16)
-                .map(|i| (i as u8).wrapping_mul(sequence_number as u8 | 1))
-                .collect::<Vec<u8>>()
-                .into(),
-        }
-    }
-
-    /// The same packet as it left: a transport-wide sequence number written below the buffer.
-    fn left(sequence_number: u16) -> rtp::Packet {
-        let mut packet = buffered(sequence_number);
-        packet.header.extension = true;
-        packet.header.extension_profile = 0xBEDE;
-        packet
-            .header
-            .set_extension(3, Bytes::copy_from_slice(&sequence_number.to_be_bytes()))
-            .expect("extension");
-        packet
-    }
-
-    fn wire(packet: &rtp::Packet) -> Vec<u8> {
-        packet.marshal().expect("marshal").to_vec()
-    }
-
-    /// A FlexFEC retransmission (R=1, section 4.2.2.3) carries the packet as the sender's
-    /// retransmission buffer had it, which is not the image the repair packets protect when
-    /// the sender writes header extensions below that buffer (the engine's NACK responder sits
-    /// above the TWCC sender). The decoder delivers it but never XORs parity with it: a repair
-    /// packet over 1, 2 and 3 with 2 retransmitted and 3 lost rebuilt a corrupt 3 (the SFrame
-    /// call of `encoded_transform_sframe_rtc2rtc.rs` failed authentication on it, diagnostic
-    /// run 46341015789); now 3 waits, and once 3 arrives the repair packet rebuilds 2's true
-    /// image without delivering 2 a second time.
-    #[test]
-    fn parity_is_never_xored_with_a_retransmitted_image() {
-        let now = Instant::now();
-        let mut encoder = FlexFecEncoder::new(REPAIR_PT, REPAIR_SSRC);
-        let images: Vec<rtp::Packet> = (1..=3).map(left).collect();
-        let parity = encoder.encode_block(
-            FlexFecProtection::Mask {
-                media_packets: 3,
-                fec_packets: 1,
-            },
-            &images,
-            9000,
-        );
-        assert_eq!(parity.len(), 1, "one repair packet over the three");
-        let retransmission = encoder.retransmit(&buffered(2), 9000).expect("R=1");
-
-        let mut decoder = FlexFecDecoder::new(FlexFecDecoderConfig::default());
-        decoder.add_source_stream(MEDIA_SSRC);
-        assert!(decoder.push_source(now, &images[0]).is_empty());
-        let delivered = decoder.push_repair(now, &retransmission);
-        assert_eq!(delivered.len(), 1);
-        assert_eq!(
-            wire(&delivered[0]),
-            wire(&buffered(2)),
-            "2 as retransmitted"
-        );
-
-        let rebuilt = decoder.push_repair(now, &parity[0]);
-        for packet in &rebuilt {
-            let index = usize::from(packet.header.sequence_number) - 1;
-            assert_eq!(
-                wire(packet),
-                wire(&images[index]),
-                "a rebuilt packet is the image that left"
-            );
-        }
-        assert!(
-            rebuilt.is_empty(),
-            "2 is no protected image: two missing, nothing rebuilt"
-        );
-
-        assert!(
-            decoder.push_source(now, &images[2]).is_empty(),
-            "2's image rebuilt, not delivered again"
-        );
-        assert_eq!(decoder.stats().recovered, 1);
-        assert_eq!(decoder.pending_repair_packets(), 0);
     }
 }
