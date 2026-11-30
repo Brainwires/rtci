@@ -34,7 +34,28 @@ pub fn portable_forms(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
         rustcrypto_schedule(&mut outside_key, key);
         #[cfg(target_os = "linux")]
         provider_schedule(&mut outside_key, key);
+        // Building the cipher objects leaves copies of their schedules in the dead frames of
+        // the crates' own code (the objects are erased; the key set-up's temporaries are not).
+        // A caller on an ordinary thread would then carry them into the heap: a block allocated
+        // later over those frames holds them in its unused bytes, and the freed-memory search
+        // finds the test's own arithmetic (`key_schedule_erasure.rs` on the portable pass, run
+        // 46374314076: blocks 13, 14 and 18 of the last key modelled, the master key, for every
+        // profile and both providers). So the frames below are overwritten here.
+        scrub_below();
     }
+}
+
+/// Overwrites 32 KiB of stack below the caller's frame (the RustCrypto key set-up with one
+/// block was measured at 5,240 bytes at most; `rtci-crypto` `record_depth`).
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn scrub_below() {
+    let mut area = [0u8; 32 * 1024];
+    for byte in area.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusive reference into `area`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::hint::black_box(&mut area);
 }
 
 /// On a CPU without AES-NI, RustCrypto's `aes` (the AES-CM payload cipher, the SRTP key
