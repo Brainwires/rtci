@@ -4162,7 +4162,30 @@ impl Association {
         // its queue, refreshed when it is out of date), instead of every TSN above the
         // cumulative TSN in turn, each asked of every message of its stream (perf-1).
         loop {
-            self.renege_lookups += 1;
+            // MUTATION: every TSN above the cumulative TSN asked from the top.
+            let tsns: Vec<u32> = self.payload_queue.tsns().collect();
+            for tsn in tsns.into_iter().rev() {
+                self.renege_lookups += 1;
+                if !sna32gt(tsn, self.peer_last_tsn) {
+                    return None;
+                }
+                let c = self.payload_queue.get(tsn)?;
+                let (id, len, empty) = (
+                    c.stream_identifier,
+                    c.user_data.len(),
+                    c.user_data.is_empty(),
+                );
+                if !empty
+                    && self
+                        .streams
+                        .get(&id)
+                        .is_some_and(|s| s.reassembly_queue.is_held_for_reordering(tsn))
+                {
+                    return Some((tsn, id, len));
+                }
+            }
+            return None;
+            #[allow(unreachable_code)]
             let &(key, id) = self.held_index.last()?;
             let fresh = self
                 .streams
