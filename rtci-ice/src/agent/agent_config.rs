@@ -364,8 +364,16 @@ pub struct AgentConfig {
     /// Specify a minimum wait time before selecting relay candidates.
     pub relay_acceptance_min_wait: Option<Duration>,
 
-    /// Controls if self-signed certificates are accepted when connecting to TURN servers via TLS or
-    /// DTLS.
+    /// Has no effect, and never had in this sans-I/O agent: the agent opens no TURN connection.
+    /// The engine's TURN-over-TLS and TURN-over-DTLS connections (`turns:`) verify the server
+    /// with what `rtci`'s `SettingEngineBuilder::with_turn_tls` gives them (`TurnTlsConfig`:
+    /// trusted roots, a verifier of the application's, or the `webpki-roots`); a server with a
+    /// self-signed certificate is accepted by giving that certificate as a root, or a verifier
+    /// that accepts it. An application that runs its own TURN client configures that client.
+    #[deprecated(
+        note = "has no effect: the agent opens no TURN connection; configure TURN TLS/DTLS \
+                verification with rtci's `SettingEngineBuilder::with_turn_tls`"
+    )]
     pub insecure_skip_verify: bool,
 
     /// External addresses a 1:1 NAT gives this host (a cloud instance's public IP), each

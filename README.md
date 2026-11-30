@@ -107,8 +107,9 @@ There is **no process-global provider to install**. The provider is selected per
 `SettingEngine::set_crypto_provider`, so two peer connections in one process may use different ones. Applications
 needing OpenSSL, a FIPS-validated module, an HSM, or a platform backend can implement the public traits themselves and
 validate the result against the bundled conformance suite (`rtci_crypto::conformance::assert_provider`, behind the
-`test-support` feature). The other features: `pem` (PEM certificate import in DTLS), `turn-tls-webpki-roots` (the Mozilla
-roots for TURN over TLS) and `openssl` / `vendored-openssl` (an OpenSSL AES-CTR cipher for SRTP).
+`test-support` feature). The other features: `turn-tls-webpki-roots` (the Mozilla roots for TURN over TLS) and `openssl` /
+`vendored-openssl` (an OpenSSL AES-CTR cipher for SRTP). `pem` changes nothing: PEM certificate import and
+export is always built, and the feature is kept so that dependents that enable it still build.
 
 [`RTCCryptoProvider`]: rtci-crypto/README.md
 

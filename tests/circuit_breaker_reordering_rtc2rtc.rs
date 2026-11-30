@@ -25,6 +25,10 @@ thread_local! {
     /// Whether the next `World`'s breaker takes RFC 8083 section 3's packet size, the mean of
     /// the last 4 * G frames' packets (`CircuitBreakerPacketSize::LastFrames`).
     static LAST_FRAMES: Cell<bool> = const { Cell::new(false) };
+    /// Whether the next `World`'s peers have the breaker of `configure_circuit_breaker` in
+    /// place of the default set's (`DefaultInterceptorOptions::circuit_breaker` off), and
+    /// `handles.circuit_breaker` is the handle that helper returned.
+    static HELPER_BREAKER: Cell<bool> = const { Cell::new(false) };
     /// Whether the next `World`'s first peer also sends a voice stream.
     static WITH_VOICE: Cell<bool> = const { Cell::new(false) };
     /// When set, the next `World`'s sender sends from fixed SSRCs and each peer records what
@@ -157,7 +161,7 @@ use rtci::crypto::{CryptoError, RTCCrypto, RTCCryptoProvider, RTCRandom, default
 use rtci::interceptor::Registry;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::{
-    DefaultInterceptorHandles, DefaultInterceptorOptions,
+    DefaultInterceptorHandles, DefaultInterceptorOptions, configure_circuit_breaker,
     register_default_interceptors_with_options,
 };
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
@@ -295,11 +299,20 @@ impl Peer {
         {
             options.circuit_breaker_packet_size = CircuitBreakerPacketSize::LastFrames;
         }
-        let (mut registry, handles) = register_default_interceptors_with_options(
+        let helper_breaker = HELPER_BREAKER.with(|h| h.get());
+        if helper_breaker {
+            options.circuit_breaker = false;
+        }
+        let (mut registry, mut handles) = register_default_interceptors_with_options(
             Registry::new(),
             &mut media_engine,
             &options,
         )?;
+        if helper_breaker {
+            let (with_breaker, breaker) = configure_circuit_breaker(registry);
+            registry = with_breaker;
+            handles.circuit_breaker = breaker;
+        }
         if WITHOUT_PACER.with(|w| w.get()) {
             // A sender whose packets are not held to the congestion controller's target.
             registry = registry.with(Slot::Pacer, PassThroughInterceptor::new());
@@ -1101,6 +1114,45 @@ fn a_flow_far_above_the_tcp_rate_over_a_lossy_link_is_ceased() -> Result<()> {
         "{congested:?}"
     );
     assert!(light.ceased.is_empty(), "{light:?}");
+    Ok(())
+}
+
+/// `configure_circuit_breaker`, the helper for a chain an application assembles itself: the
+/// breaker it installs at `Slot::CircuitBreaker` (here in a chain that has no other, the
+/// default set's turned off with `DefaultInterceptorOptions::circuit_breaker`) ceases a flow
+/// that nothing reports on any more, and the handle the helper returns is the one that says
+/// so. Once the peers are connected the link loses every SRTP and SRTCP datagram: the sender
+/// keeps sending and no receiver report comes back, so after three reporting intervals the
+/// RTCP timeout breaker ceases the flow (RFC 8083 section 4.1).
+///
+/// Not the congestion breaker of `a_flow_far_above_the_tcp_rate_over_a_lossy_link_is_ceased`:
+/// in this chain the RTCP session is wire-ward of the breaker, so the breaker sees none of
+/// this endpoint's sender reports leave and has no round trip time of its own, and the
+/// helper's handle is given to no congestion controller to report one
+/// (`CircuitBreakerHandle::report_round_trip_time`). Without Tr the TCP throughput of section
+/// 4.3 is unbounded and that breaker never trips (seen in run 46373292079: 20 % loss, ten times
+/// the TCP rate, nothing ceased).
+#[test]
+fn the_breaker_configure_circuit_breaker_installs_ceases_a_flow_nothing_reports_on() -> Result<()> {
+    let _ = env_logger::builder().is_test(true).try_init();
+    HELPER_BREAKER.with(|h| h.set(true));
+    let silent = run(
+        RtpCodecKind::Video,
+        Shape::Constant(300),
+        Link::reordering(0, 1.0),
+        30,
+        7,
+    );
+    HELPER_BREAKER.with(|h| h.set(false));
+    let silent = silent?;
+    println!("100 %: {silent:?}");
+    assert!(
+        silent
+            .ceased
+            .iter()
+            .any(|(_, reason)| reason == "RtcpTimeout"),
+        "the helper's breaker ceases the flow and its handle reports it: {silent:?}"
+    );
     Ok(())
 }
 

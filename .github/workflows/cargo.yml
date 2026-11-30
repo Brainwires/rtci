@@ -894,7 +894,11 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Every member's library and binary targets (a bare `cargo clippy` at the root of this
+      # workspace, which has no `default-members`, lints the `rtci` package alone). Warnings do
+      # not fail the job yet: `--all-targets -- -D warnings` comes with the clean-up of the
+      # existing ones.
       - name: Run clippy
-        run: cargo clippy
+        run: cargo clippy --workspace
       - name: Check formatting
         run: cargo fmt --all -- --check

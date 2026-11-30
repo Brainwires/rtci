@@ -505,6 +505,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The coverage job measures the whole of every file, and the clippy job lints every member**
+  (`conf/audit-14-cited-code-is-tested`). `grcov.yml` passed `--excl-start "#\[cfg\(test\)\]"`
+  (and `--excl-br-start`) with no stop, and grcov excludes from a start marker to the end of
+  the file when no stop follows: everything after a file's first `#[cfg(test)]` was left out
+  (173 production files reported no lines at all, 182 more stopped at their first test
+  module, about 150,000 lines). Now the test files (`*_test.rs`, `tests/`) are ignored and an
+  inline test module (`mod tests {`, `mod test {`, `mod <name>_tests {` ...) is excluded from
+  its first line to its closing brace in column 0; the coverage figures change accordingly
+  (the files they omitted are mostly the large state machines). `cargo.yml`'s clippy step was
+  a bare `cargo clippy`, which in this workspace (no `default-members`) lints the `rtci`
+  package alone; it is `cargo clippy --workspace` now. Warnings still do not fail it.
 - **`SessionDescription::marshal_bytes` writes a description in the character set it names**
   (`conf/fuzz-3-corpora-oracles-regressions`; RFC 8866 section 6.10; audit rows RFC8866-6.10-1,
   6.10-2). `unmarshal` decodes the bytes it reads by `a=charset` (ISO-8859-1, US-ASCII, an
@@ -585,6 +596,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **`AgentConfig::insecure_skip_verify` is deprecated; the `pem` and rtci-turn `metrics`
+  features are documented as the no-ops they are** (`conf/audit-14-cited-code-is-tested`). The
+  ICE agent stored `insecure_skip_verify` and never read it (it opens no TURN connection); its
+  doc promised that self-signed TURN servers would be accepted. It is `#[deprecated]` with a doc
+  that names what does configure it: `SettingEngineBuilder::with_turn_tls` (`TurnTlsConfig`
+  roots or verifier) for the engine's `turns:` connections over TLS and DTLS. Nothing else
+  changes (the field stays: SemVer). README said the `pem` feature controls PEM certificate
+  import; PEM import and export are always built (`RTCCertificate::from_pem`, rtci-dtls
+  `Certificate::from_pem`), and README and the manifest now say the feature is kept for
+  compatibility only. rtci-turn's `metrics` feature gates nothing either; its manifest says so.
 - **Every default that is not the RFC text states its ground, in a fixed order**
   (`conf/docs-6-departures-grounds`). `docs/conformance/audit/RULES.md` gains "Grounds for a
   default that is not the RFC text": the standards bodies' current work first, then libwebrtc
@@ -656,6 +677,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- **Audit rows whose cited code no test called** (`conf/audit-14-cited-code-is-tested`).
+  RFC8834-7.1-1 cited `configure_circuit_breaker` as the way the default chain installs the RTP
+  circuit breaker; the default chain builds its own (one breaker per transport in
+  `register_default_interceptors_with_options`) and `configure_circuit_breaker` is the public
+  helper for a hand-assembled chain that nothing called. The row now cites the default chain's
+  breaker and the peer-connection test that shows it ceasing a flow far above the TCP rate,
+  and the helper has a test of its own through two peer connections
+  (`the_breaker_configure_circuit_breaker_installs_ceases_a_flow_nothing_reports_on`: the RTCP
+  timeout breaker). Its doc now says what that test run showed: in a chain whose RTCP session
+  is wire-ward of it, the helper's breaker has no round trip time unless one is handed to its
+  handle (`report_round_trip_time`, or a congestion controller given the handle), and without
+  one its congestion breaker cannot trip.
+  RFC8445-7.2.5.2.2-1 and RFC6544-7.1-4 cited `RTCPeerConnection::handle_ice_transport_error`,
+  which only the agent-level tests reached: `tests/ice_transport_error_reports.rs` reports a
+  hard ICMP error for a check in flight between two peer connections (the pair fails, ICE
+  connects over the other, a valid pair is not failed) and a TCP connection that could not be
+  established for an application's active candidate (the pair fails at once, the other pair
+  is still checked). Each new test has a mutation branch that fails it. No behaviour change.
 - **Feedback edge tests and wraparound soaks** (`conf/wrap-1-feedback-edges-and-wrap-soaks`,
   test audit packages 9 and 12). TWCC builder and codec: the longest and shortest runs, one- to
   two-bit vector splits, 250 us aliasing, the delta limits, messages across the sequence wrap,
