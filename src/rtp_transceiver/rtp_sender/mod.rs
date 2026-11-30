@@ -1099,6 +1099,18 @@ impl RTCRtpSender<'_> {
                 packet.header.ssrc = new;
             }
         }
+        // The frame size the application's encoder reported for the stream
+        // (`update_encoder_stats`: `frameWidth`, `frameHeight`), for a rid's `max-pps` when
+        // the engine cannot read the size from the payload.
+        let reported_size = self
+            .peer_connection
+            .stats()
+            .outbound_rtp_streams
+            .get(&packet.header.ssrc)
+            .and_then(|stream| {
+                let encoder = &stream.encoder_stats;
+                Some((encoder.frame_width?, encoder.frame_height?))
+            });
         let (sender, media_engine) = (
             self.peer_connection.rtp_transceivers[self.id.0]
                 .sender_mut()
@@ -1154,6 +1166,53 @@ impl RTCRtpSender<'_> {
                 (Some(encoding), Some(codec)) => Some(encoding.min(f64::from(codec))),
                 (encoding, codec) => encoding.or(codec.map(f64::from)),
             };
+            // RFC 8851 section 5, the rid's restrictions: "the time between any two
+            // consecutive frames SHOULD NOT be less than 1/max-fps seconds", and max-pps
+            // "SHOULD be handled identically to max-fps, after performing the following
+            // conversion: max-fps = max-pps / (width * height)", the size being the last key
+            // frame's (VP8, VP9: the engine reads it from the payload), else the one the
+            // application's encoder reported (`update_encoder_stats`).
+            let vp8_or_vp9 = sender
+                .get_send_codecs()
+                .iter()
+                .find(|codec| codec.payload_type == packet.header.payload_type)
+                .map(|codec| {
+                    let mime = &codec.rtp_codec.mime_type;
+                    (
+                        mime.eq_ignore_ascii_case(MIME_TYPE_VP8),
+                        mime.eq_ignore_ascii_case(MIME_TYPE_VP9),
+                    )
+                });
+            let key_dims = match vp8_or_vp9 {
+                Some((true, _)) => internal::vp8_key_frame_size(&packet.payload),
+                Some((_, true)) => internal::vp9_key_picture_size(&packet.payload),
+                _ => None,
+            };
+            if let Some(dims) = key_dims {
+                sender.note_frame_size(packet.header.ssrc, dims);
+            }
+            let restrictions = sender
+                .send_encodings()
+                .iter()
+                .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
+                .map(|e| e.rtp_coding_parameters.rid_restrictions.clone())
+                .unwrap_or_default();
+            let pps_fps = restrictions.max_pps.and_then(|pps| {
+                let (width, height) = sender
+                    .frame_size(packet.header.ssrc)
+                    .map(|(w, h)| (u32::from(w), u32::from(h)))
+                    .or(reported_size)?;
+                let pixels = f64::from(width) * f64::from(height);
+                (pixels > 0.0).then(|| pps as f64 / pixels)
+            });
+            let max_framerate = [
+                max_framerate,
+                restrictions.max_fps.map(|fps| fps as f64),
+                pps_fps,
+            ]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min);
             if !sender.admit_under_max_framerate(
                 packet.header.ssrc,
                 packet.header.timestamp,
@@ -1169,11 +1228,26 @@ impl RTCRtpSender<'_> {
 
         // W3C webrtc 5.2.5 maxBitrate: the encoding's frames are dropped while they would
         // take it above its maximum (one frame always goes).
+        // RFC 8851 section 5: with the rid's `max-br`, "the total number of bits in the
+        // payload portion of RTP SHOULD NOT exceed the value specified" over a second: the
+        // smaller of the two applies (whole packets are counted, a little stricter).
         let max_bitrate = sender
             .send_encodings()
             .iter()
             .find(|e| e.rtp_coding_parameters.ssrc == Some(packet.header.ssrc))
-            .map_or(0, |e| e.max_bitrate);
+            .map_or(0, |e| {
+                let rid_max = e
+                    .rtp_coding_parameters
+                    .rid_restrictions
+                    .max_br
+                    .and_then(|br| u32::try_from(br).ok())
+                    .filter(|br| *br > 0);
+                match (e.max_bitrate, rid_max) {
+                    (0, Some(rid)) => rid,
+                    (own, Some(rid)) => own.min(rid),
+                    (own, None) => own,
+                }
+            });
         let bits = {
             use shared::marshal::MarshalSize;
             (packet.marshal_size() * 8) as f64

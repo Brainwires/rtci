@@ -132,6 +132,10 @@ pub(crate) struct RTCRtpSenderInternal {
     /// RFC 7741 section 6.1 `max-fs`: by SSRC, whether the VP8 key frame that started the
     /// stream's current run of frames fits the receiver's frame size (`admit_under_max_fs`).
     vp8_frame_size_fits: Vec<(SSRC, bool)>,
+    /// By SSRC, the size of the last VP8 / VP9 key frame sent (width, height), for the
+    /// `max-pps` restriction of a rid (RFC 8851 section 5: "max-fps = max-pps / (width *
+    /// height)").
+    frame_sizes: Vec<(SSRC, (u16, u16))>,
     /// The SSRCs moved after a collision (RFC 3550 section 8.2, RFC 5576 section 5): each new
     /// SSRC with the ones it replaced, oldest first. Descriptions say `a=ssrc:<new>
     /// previous-ssrc:<old> ...` (RFC 5576 section 6.2), and what the application still writes
@@ -332,6 +336,22 @@ impl RTCRtpSenderInternal {
     /// drops, from one larger than `max_fs` up to the next that fits, every packet of the
     /// stream (a delta frame needs the key frame it follows). Without a limit everything
     /// passes.
+    /// Notes the size of a key frame of `ssrc` (`frame_size`).
+    pub(crate) fn note_frame_size(&mut self, ssrc: SSRC, size: (u16, u16)) {
+        match self.frame_sizes.iter_mut().find(|(s, _)| *s == ssrc) {
+            Some(entry) => entry.1 = size,
+            None => self.frame_sizes.push((ssrc, size)),
+        }
+    }
+
+    /// The size of the last key frame of `ssrc` sent, when the engine could read it.
+    pub(crate) fn frame_size(&self, ssrc: SSRC) -> Option<(u16, u16)> {
+        self.frame_sizes
+            .iter()
+            .find(|(s, _)| *s == ssrc)
+            .map(|(_, size)| *size)
+    }
+
     pub(crate) fn admit_under_max_fs(
         &mut self,
         ssrc: SSRC,
