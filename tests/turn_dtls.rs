@@ -38,6 +38,8 @@ mod common;
 
 const HOST: &str = "10.0.0.1:4000";
 const SERVER: &str = "192.0.2.20:5349";
+/// The server a 300 (Try Alternate) of [`SERVER`] redirects to.
+const ALTERNATE: &str = "192.0.2.21:5349";
 const RELAYED: &str = "192.0.2.20:50000";
 const USER: &str = "user";
 const PASS: &str = "pass";
@@ -66,10 +68,19 @@ struct Server {
     handshakes: usize,
     /// Leave the first Allocate unanswered (a lost response).
     drop_first: bool,
+    /// The server's own address.
+    addr: SocketAddr,
+    /// Answer the signed Allocate with an authenticated 300 to this server, with this
+    /// ALTERNATE-DOMAIN.
+    redirect: Option<(SocketAddr, Option<String>)>,
 }
 
 impl Server {
     fn new(cert: Certificate) -> Result<Self> {
+        Self::at(a(SERVER), cert)
+    }
+
+    fn at(addr: SocketAddr, cert: Certificate) -> Result<Self> {
         let provider = rtci::crypto::default_provider()?;
         let config = ConfigBuilder::default()
             .with_crypto_provider(provider.clone())
@@ -82,12 +93,14 @@ impl Server {
             provider.crypto(),
         )?;
         Ok(Self {
-            endpoint: Endpoint::new(a(SERVER), TransportProtocol::UDP, Some(Arc::new(config))),
+            endpoint: Endpoint::new(addr, TransportProtocol::UDP, Some(Arc::new(config))),
             key,
             requests: vec![],
             request_times: vec![],
             handshakes: 0,
             drop_first: false,
+            addr,
+            redirect: None,
         })
     }
 
@@ -108,6 +121,33 @@ impl Server {
             }));
             setters.push(Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())));
             setters.push(Box::new(Realm::new(ATTR_REALM, REALM.to_owned())));
+        } else if let Some((alternate, domain)) = &self.redirect {
+            setters.push(Box::new(MessageType::new(
+                METHOD_ALLOCATE,
+                CLASS_ERROR_RESPONSE,
+            )));
+            setters.push(Box::new(ErrorCodeAttribute {
+                code: rtci::stun::error_code::ErrorCode(300),
+                reason: b"Try Alternate".to_vec(),
+            }));
+            for server in (rtci::stun::alternate::TryAlternate {
+                servers: vec![*alternate],
+                domain: None,
+            })
+            .server_attributes()
+            {
+                setters.push(Box::new(server));
+            }
+            if let Some(domain) = domain {
+                setters.push(Box::new(rtci::stun::textattrs::AlternateDomain::new(
+                    rtci::stun::attributes::ATTR_ALTERNATE_DOMAIN,
+                    domain.clone(),
+                )));
+            }
+            setters.push(Box::new(MessageIntegrity::new_raw_integrity_with_provider(
+                self.key.clone(),
+                provider.crypto(),
+            )));
         } else {
             setters.push(Box::new(MessageType::new(
                 METHOD_ALLOCATE,
@@ -167,6 +207,8 @@ impl Server {
 struct Harness {
     pc: RTCPeerConnection,
     server: Server,
+    /// A second server, at [`ALTERNATE`].
+    alternate: Option<Server>,
     now: Instant,
     events: Vec<RTCPeerConnectionEvent>,
     /// The first datagram the engine sent to the server (the ClientHello).
@@ -218,6 +260,7 @@ impl Harness {
         Ok(Self {
             pc,
             server: Server::new(server_cert)?,
+            alternate: None,
             now,
             events: vec![],
             first: None,
@@ -230,6 +273,13 @@ impl Harness {
         loop {
             let mut moved = false;
             while let Some(w) = self.pc.poll_write() {
+                if let Some(alt) = self.alternate.as_mut()
+                    && w.transport.peer_addr == alt.addr
+                {
+                    alt.read(self.now, a(HOST), w.message)?;
+                    moved = true;
+                    continue;
+                }
                 if w.transport.peer_addr == a(SERVER) {
                     assert_eq!(w.transport.local_addr, a(HOST), "from the host candidate");
                     assert_eq!(w.transport.transport_protocol, TransportProtocol::UDP);
@@ -253,6 +303,21 @@ impl Harness {
                 })?;
                 moved = true;
             }
+            if let Some(alt) = self.alternate.as_mut() {
+                while let Some(t) = alt.endpoint.poll_transmit() {
+                    self.pc.handle_read(TaggedBytesMut {
+                        now: self.now,
+                        transport: TransportContext {
+                            local_addr: a(HOST),
+                            peer_addr: alt.addr,
+                            transport_protocol: TransportProtocol::UDP,
+                            ecn: None,
+                        },
+                        message: t.message,
+                    })?;
+                    moved = true;
+                }
+            }
             while let Some(e) = self.pc.poll_event() {
                 self.events.push(e);
                 moved = true;
@@ -263,6 +328,9 @@ impl Harness {
             let next = [
                 self.pc.poll_timeout(),
                 self.server.endpoint.poll_timeout(&a(HOST)),
+                self.alternate
+                    .as_mut()
+                    .and_then(|alt| alt.endpoint.poll_timeout(&a(HOST))),
             ]
             .into_iter()
             .flatten()
@@ -272,6 +340,9 @@ impl Harness {
                     self.now = t.max(self.now + Duration::from_micros(1));
                     self.pc.handle_timeout(self.now)?;
                     let _ = self.server.endpoint.handle_timeout(a(HOST), self.now);
+                    if let Some(alt) = self.alternate.as_mut() {
+                        let _ = alt.endpoint.handle_timeout(a(HOST), self.now);
+                    }
                 }
                 _ => return Ok(()),
             }
@@ -528,5 +599,65 @@ fn a_dtls_server_without_roots_or_a_verifier_is_not_contacted() -> Result<()> {
     assert!(h.first.is_none(), "no ClientHello");
     assert!(h.relayed().is_empty());
     assert_eq!(h.pc.ice_gathering_state(), RTCIceGatheringState::Complete);
+    Ok(())
+}
+
+/// RFC 8489 section 10: "If the transport protocol uses TLS or DTLS, then the client looks for
+/// an ALTERNATE-DOMAIN attribute. If the attribute is found, the domain MUST be used to
+/// validate the certificate". The server redirects the signed Allocate with an authenticated
+/// 300 to [`ALTERNATE`], whose certificate names only `alt.rtc.test`, the ALTERNATE-DOMAIN:
+/// the engine checks it against that name, so the DTLS association is made and the relayed
+/// candidate of the alternate server announced. Checked against the original host
+/// (`192.0.2.20`), the certificate would be refused.
+#[test]
+fn an_alternate_servers_certificate_is_checked_against_the_alternate_domain() -> Result<()> {
+    let (cert, mut roots) = certificate("192.0.2.20")?;
+    let (alt_cert, alt_roots) = certificate("alt.rtc.test")?;
+    for root in alt_roots.roots.iter() {
+        roots.roots.push(root.clone());
+    }
+    let mut h = Harness::new(cert, roots)?;
+    h.server.redirect = Some((a(ALTERNATE), Some("alt.rtc.test".to_owned())));
+    h.alternate = Some(Server::at(a(ALTERNATE), alt_cert)?);
+    h.add_host()?;
+    h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    h.run(h.now + Duration::from_secs(20))?;
+    let alt = h.alternate.as_ref().expect("the alternate server");
+    assert_eq!(h.server.handshakes, 1, "the first server");
+    assert_eq!(
+        alt.handshakes, 1,
+        "the alternate's certificate passed against the ALTERNATE-DOMAIN"
+    );
+    assert!(
+        alt.requests
+            .iter()
+            .any(|m| m.typ.method == METHOD_ALLOCATE && m.contains(ATTR_MESSAGE_INTEGRITY)),
+        "the signed Allocate went to the alternate"
+    );
+    let relayed = h.relayed();
+    assert_eq!(relayed.len(), 1, "{relayed:?}");
+    Ok(())
+}
+
+/// The same redirect without an ALTERNATE-DOMAIN: "the same domain that was used for the
+/// original request MUST be used to validate the certificate". The alternate's certificate
+/// names only `alt.rtc.test`, not the original host: it is refused and no TURN request
+/// reaches the alternate.
+#[test]
+fn without_an_alternate_domain_the_original_host_is_checked() -> Result<()> {
+    let (cert, mut roots) = certificate("192.0.2.20")?;
+    let (alt_cert, alt_roots) = certificate("alt.rtc.test")?;
+    for root in alt_roots.roots.iter() {
+        roots.roots.push(root.clone());
+    }
+    let mut h = Harness::new(cert, roots)?;
+    h.server.redirect = Some((a(ALTERNATE), None));
+    h.alternate = Some(Server::at(a(ALTERNATE), alt_cert)?);
+    h.add_host()?;
+    h.pc.add_local_candidate(RTCIceCandidateInit::default())?;
+    h.run(h.now + Duration::from_secs(20))?;
+    let alt = h.alternate.as_ref().expect("the alternate server");
+    assert!(alt.requests.is_empty(), "no TURN request crossed");
+    assert!(h.relayed().is_empty());
     Ok(())
 }

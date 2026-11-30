@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **An alternate TURN server's certificate is checked against the ALTERNATE-DOMAIN**
+  (`conf/truth-1-ice-turn`, RFC 8489 section 10). When an authenticated 300 (Try Alternate)
+  redirected a `turns:` link, the engine verified the alternate server's TLS or DTLS
+  certificate against the original URI's host even when the response named the
+  ALTERNATE-DOMAIN it must be checked against: a redirect to a server with another
+  certificate failed, and the identity the server vouched for was never the one checked. The
+  link now checks the ALTERNATE-DOMAIN of an authenticated redirect, and the previous
+  request's name when there is none.
+
 - **One forged datagram no longer ends an established DTLS 1.2 association: a ChangeCipherSpec
   of a protected epoch is authenticated like any other record** (`conf/sec-9-ccs-after-handshake`;
   RFC 6347 sections 4.1.2.1 and 4.1.2.7, RFC 5246 section 7.1, RFC 9146 sections 3 and 6; the

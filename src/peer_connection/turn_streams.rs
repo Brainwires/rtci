@@ -234,6 +234,10 @@ pub(crate) struct TurnLink {
     /// The servers this resolution's Allocate went to, against a redirection back to one of
     /// them (RFC 8489 section 10).
     redirect_guard: stun::alternate::RedirectGuard,
+    /// The ALTERNATE-DOMAIN of the (authenticated) 300 this link followed: the name the
+    /// alternate server's certificate is checked against over TLS or DTLS (RFC 8489 section
+    /// 10). `None`: the URI's host.
+    alternate_domain: Option<String>,
     /// A link whose server left the list a new ICE generation took (new credentials, say)
     /// while its relayed candidate carried the data: kept, refreshed and relaying, until the
     /// agent no longer uses that path (RFC 8445 section 9: "during the restart, data can
@@ -244,6 +248,12 @@ pub(crate) struct TurnLink {
 impl TurnLink {
     fn settled(&self) -> bool {
         matches!(self.state, LinkState::Failed | LinkState::Released) || self.relay.is_some()
+    }
+
+    /// The name the server's certificate is checked against (RFC 8489 sections 6.2.3 and
+    /// 10): the ALTERNATE-DOMAIN of a redirect when there was one, else the URI's host.
+    fn certificate_name(&self) -> &str {
+        self.alternate_domain.as_deref().unwrap_or(&self.url.host)
     }
 
     fn url_string(&self) -> String {
@@ -542,6 +552,7 @@ impl EngineTurn {
                     generation: None,
                     redirects: 0,
                     redirect_guard: stun::alternate::RedirectGuard::new(),
+                    alternate_domain: None,
                     retiring: false,
                 });
             }
@@ -811,6 +822,7 @@ impl RTCPeerConnection {
             let link = &mut self.streams.turn.links[index];
             link.generation = Some(generation);
             link.redirects = 0;
+            link.alternate_domain = None;
             link.redirect_guard = stun::alternate::RedirectGuard::new();
             match link.url.host.parse::<IpAddr>() {
                 Ok(ip) => {
@@ -965,7 +977,7 @@ impl RTCPeerConnection {
                         self.streams.turn.links[index].state = LinkState::Failed;
                         break;
                     };
-                    match TlsLayer::new(config, &self.streams.turn.links[index].url.host) {
+                    match TlsLayer::new(config, self.streams.turn.links[index].certificate_name()) {
                         Ok(layer) => Some(Box::new(layer)),
                         Err(err) => {
                             debug!("TURN TLS: {err}");
@@ -1466,6 +1478,17 @@ impl RTCPeerConnection {
         {
             debug!("{}: trying the alternate server {alternate}", link.url);
             link.redirects += 1;
+            // RFC 8489 section 10: over TLS or DTLS, "If the attribute is found, the domain
+            // MUST be used to validate the certificate ... If the attribute is not found, the
+            // same domain that was used for the original request MUST be used." Only an
+            // authenticated 300 gives one (`try_alternate`, section 14.8).
+            if let Some(domain) = response
+                .try_alternate
+                .as_ref()
+                .and_then(|t| t.domain.clone())
+            {
+                link.alternate_domain = Some(domain);
+            }
             link.race = Some(HappyEyeballs::new(
                 vec![alternate],
                 CONNECTION_ATTEMPT_DELAY,
@@ -2367,7 +2390,7 @@ impl RTCPeerConnection {
     fn start_dtls_attempt(&mut self, now: Instant, index: usize, addr: SocketAddr) -> bool {
         let (transport, host) = {
             let l = &self.streams.turn.links[index];
-            (l.transport, l.url.host.clone())
+            (l.transport, l.certificate_name().to_owned())
         };
         let Some(base) = self.turn_free_udp_base(transport, addr) else {
             debug!("TURN over DTLS to {addr}: no UDP base of that family");
