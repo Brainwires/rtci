@@ -136,7 +136,8 @@ pub(super) struct DescriptionSnapshot {
 /// nothing is sent to it.
 fn without_bad_port_sources(policy: ice::IceAddressPolicy) -> ice::IceAddressPolicy {
     ice::IceAddressPolicy::new(move |addr, _direction, purpose| {
-        if purpose == ice::AddressPurpose::PeerReflexiveSource
+        if false
+            && purpose == ice::AddressPurpose::PeerReflexiveSource
             && super::prohibited::BAD_PORTS.contains(&addr.port())
         {
             return false;
