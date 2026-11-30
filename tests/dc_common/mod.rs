@@ -58,6 +58,13 @@ pub struct Peer {
     /// The largest datagram that reaches this peer; larger ones are lost on the way, as on
     /// a path with that MTU and the DF bit set. `None`: any size arrives.
     pub max_datagram: Option<usize>,
+    /// Whether the path to this peer fragments a datagram larger than `max_datagram` that was
+    /// sent with DF clear (`RTCPeerConnection::dont_fragment` false), so that it arrives; a
+    /// datagram with DF set is lost as before.
+    pub ip_fragmentation: bool,
+    /// Whether each datagram this peer wrote was to go with DF set, in the order of
+    /// `written_sizes`.
+    pub written_dont_fragment: Vec<bool>,
     /// While set, every datagram this peer writes is also kept in `kept`, with its context.
     pub keep_written: bool,
     /// The datagrams written while `keep_written` was set.
@@ -116,6 +123,8 @@ impl Peer {
             written_first_bytes: Vec::new(),
             tolerate_read_errors: false,
             max_datagram: None,
+            ip_fragmentation: false,
+            written_dont_fragment: Vec::new(),
             keep_written: false,
             kept: Vec::new(),
             earlier_addrs: Vec::new(),
@@ -143,7 +152,7 @@ impl Peer {
 
     /// One turn: everything that reached this peer, then its events and reads. Returns the
     /// datagrams it wrote.
-    fn turn(&mut self) -> Result<Vec<TaggedBytesMut>> {
+    fn turn(&mut self) -> Result<Vec<(TaggedBytesMut, bool)>> {
         for datagram in self.inbox.drain(..) {
             let read = self.pc.handle_read(datagram);
             if !self.tolerate_read_errors {
@@ -168,6 +177,8 @@ impl Peer {
         let mut written = Vec::new();
         while let Some(datagram) = self.pc.poll_write() {
             self.written_sizes.push(datagram.message.len());
+            let dont_fragment = self.pc.dont_fragment(&datagram);
+            self.written_dont_fragment.push(dont_fragment);
             self.written_to.push(datagram.transport.peer_addr);
             self.written_first_bytes
                 .push(datagram.message.first().copied().unwrap_or(0));
@@ -178,7 +189,7 @@ impl Peer {
                     message: datagram.message.clone(),
                 });
             }
-            written.push(datagram);
+            written.push((datagram, dont_fragment));
         }
         if self.drop_outgoing {
             written.clear();
@@ -188,11 +199,12 @@ impl Peer {
 
     /// Hands this peer the datagrams `from` wrote to it, as its sockets would: each arrives
     /// at the address it was written to, from the address it was written from.
-    fn deliver(&mut self, from: SocketAddr, datagrams: Vec<TaggedBytesMut>, now: Instant) {
-        for datagram in datagrams {
+    fn deliver(&mut self, from: SocketAddr, datagrams: Vec<(TaggedBytesMut, bool)>, now: Instant) {
+        for (datagram, dont_fragment) in datagrams {
             if self
                 .max_datagram
                 .is_some_and(|max| datagram.message.len() > max)
+                && (dont_fragment || !self.ip_fragmentation)
             {
                 continue;
             }

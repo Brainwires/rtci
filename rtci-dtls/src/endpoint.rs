@@ -192,6 +192,24 @@ impl Endpoint {
             .is_some_and(|conn| conn.is_failed())
     }
 
+    /// DTLS 1.3: erases the exporter secret of the association with `remote`, once the
+    /// application has exported all it needs (RFC 8446 appendix E.1.4: the exporter secrets
+    /// "SHOULD be erased as soon as possible"; and, the labels being known, each inner value
+    /// "as soon as it is known that it will not be needed again"). From then on
+    /// [`State::export_keying_material`] fails with
+    /// [`Error::ExporterSecretForgotten`](shared::error::Error::ExporterSecretForgotten). The
+    /// `rtci` peer connection calls it right after it exports the DTLS-SRTP keys, its only
+    /// export. `false` when there is no such association. Nothing for DTLS 1.2.
+    pub fn forget_exporter_secret(&mut self, remote: SocketAddr) -> bool {
+        match self.connections.get_mut(&remote) {
+            Some(conn) => {
+                conn.forget_exporter_secret();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The fatal alerts that ended the association with `remote`, as alert description codes:
     /// (sent, received). `None` when there is no such association.
     pub fn connection_fatal_alerts(&self, remote: &SocketAddr) -> Option<(Option<u8>, Option<u8>)> {
@@ -539,6 +557,16 @@ impl Endpoint {
                 ),
             });
         };
+        // RFC 9846 section 4.2.2: a DTLS 1.3 ClientHello whose legacy_version is not
+        // {254, 253} is refused with protocol_version before any cookie exchange.
+        if hello.offers_dtls13() && hello.legacy_version != crate::dtls13::DTLS1_2_WIRE_VERSION {
+            send(
+                self,
+                CONTENT_TYPE_ALERT,
+                &[2, messages::alert::PROTOCOL_VERSION],
+            );
+            return Ok(Some(Admission::Done));
+        }
         if !hello.offers_dtls13() {
             if !config.supports_dtls12() {
                 // RFC 8446 section 4.2.1: no version in common.

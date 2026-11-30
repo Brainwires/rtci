@@ -40,6 +40,8 @@ pub struct NackResponderBuilder {
     /// Repairs waiting that would take this long or more at the target, after it halved, are
     /// given up.
     repair_backlog_bound: Option<Duration>,
+    /// Whether probe clusters are filled with padding-only packets.
+    probe_padding: bool,
 }
 
 impl Default for NackResponderBuilder {
@@ -51,6 +53,7 @@ impl Default for NackResponderBuilder {
             max_reserve_fraction: MAX_RETRANSMISSION_RESERVE,
             max_repair_age: Some(MAX_REPAIR_AGE),
             repair_backlog_bound: Some(REPAIR_BACKLOG_BOUND),
+            probe_padding: true,
         }
     }
 }
@@ -367,6 +370,23 @@ impl NackResponderBuilder {
         self
     }
 
+    /// Whether a probe cluster ([`ProbeRequest`]) that the pacer's media and the FEC encoder
+    /// leave unfilled is filled with padding-only packets on the RTX stream.
+    ///
+    /// `true` by default, as libwebrtc (`modules/rtp_rtcp/source/rtp_sender.cc`,
+    /// `RTPSender::GeneratePadding`, lines 451-456 @ a222406d: what its RTX payload padding
+    /// leaves is sent as padding-only packets). `false` is RFC 7714 section 7.2's form: "It
+    /// is RECOMMENDED that the RTP padding mechanism not be used unless it is necessary to
+    /// disguise the length of the underlying Plaintext", and a probe's padding hides no
+    /// length. The cluster then carries only the media and FEC repair packets it was filled
+    /// with (RFC 8854 section 8: FEC as the probe's additional data); with nothing else to
+    /// fill it and no pacer, it is reported to the congestion controller as unsent, as
+    /// without RTX.
+    pub fn with_probe_padding(mut self, probe_padding: bool) -> Self {
+        self.probe_padding = probe_padding;
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> NackResponderInterceptor {
         let mut interceptor = NackResponderInterceptor::new(self.size);
@@ -375,6 +395,7 @@ impl NackResponderBuilder {
         interceptor.max_reserve_fraction = self.max_reserve_fraction;
         interceptor.max_repair_age = self.max_repair_age;
         interceptor.repair_backlog_bound = self.repair_backlog_bound;
+        interceptor.probe_padding = self.probe_padding;
         interceptor
     }
 }
@@ -1104,6 +1125,8 @@ pub struct NackResponderInterceptor {
     max_repair_age: Option<Duration>,
     /// See [`NackResponderBuilder::with_repair_backlog_bound`].
     repair_backlog_bound: Option<Duration>,
+    /// See [`NackResponderBuilder::with_probe_padding`].
+    probe_padding: bool,
     /// The targets set within [`COLLAPSE_LOOK_BACK`] (and the one in force before), oldest
     /// first; cleared when repairs are given up.
     targets: VecDeque<(Instant, f64)>,
@@ -1145,6 +1168,7 @@ impl NackResponderInterceptor {
             repairs_reported: false,
             max_repair_age: Some(MAX_REPAIR_AGE),
             repair_backlog_bound: Some(REPAIR_BACKLOG_BOUND),
+            probe_padding: true,
             targets: VecDeque::new(),
             reserve_since: None,
         }
@@ -1797,6 +1821,12 @@ impl NackResponderInterceptor {
                 this.probe_unsent(now, request, fill, session);
             }
         };
+        // RFC 7714 section 7.2 (`with_probe_padding(false)`): no padding-only packets; the
+        // cluster keeps what the pacer's media and the FEC encoder put in it.
+        if !self.probe_padding {
+            unsent(self);
+            return;
+        }
         let sessions = &self.sessions;
         let not_sending = &self.not_sending;
         let Some(stream) = self

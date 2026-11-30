@@ -690,3 +690,72 @@ fn the_offers_proto_matches_the_default_candidate() -> TestResult {
     assert!(answerer.sctp().is_some());
     Ok(())
 }
+
+/// RFC 8841 section 10.2: the offerer "MUST, in the case of TCP/DTLS/SCTP, associate an SDP
+/// "connection" attribute, with a "new" attribute value, with the "m=" line"; section 9.5:
+/// "The SDP "setup" attribute "holdconn" value MUST NOT be used"; section 12.2: the default
+/// candidate "SHOULD be chosen from one of those UDP candidates" and the proto follows it.
+///
+/// An initial offer whose only candidate is a TCP one says TCP/DTLS/SCTP with
+/// `a=connection:new`, its answer too repeats the proto, and neither has `setup:holdconn`; an
+/// offer of the same kind changed to `holdconn` is refused. An offer with a UDP candidate as
+/// well says UDP/DTLS/SCTP, with the UDP candidate's port, and no `a=connection`.
+#[test]
+fn a_tcp_dtls_sctp_offer_says_connection_new_and_never_holdconn() -> TestResult {
+    use rtci::ice::network_type::NetworkType;
+
+    let tcp_peer = || -> Result<RTCPeerConnection, Box<dyn std::error::Error>> {
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_network_types(vec![NetworkType::Udp4, NetworkType::Tcp4])
+                    .build(),
+            )
+            .build(Instant::now())?;
+        pc.create_data_channel("data", None)?;
+        Ok(pc)
+    };
+
+    let mut offerer = tcp_peer()?;
+    add_host_candidate(&mut offerer, "tcp", 5000)?;
+    let mut answerer = default_peer()?;
+    let (offer, answer) = jsep_common::exchange(&mut offerer, &mut answerer)?;
+    let offered = data_section(&offer);
+    assert_eq!(
+        offered[0],
+        "m=application 5000 TCP/DTLS/SCTP webrtc-datachannel"
+    );
+    assert_eq!(attribute(&offered, "connection"), Some("new"));
+    for (what, sdp) in [("offer", &offer), ("answer", &answer)] {
+        let section = data_section(sdp);
+        let setup = attribute(&section, "setup").expect("a=setup");
+        assert!(
+            ["actpass", "active", "passive"].contains(&setup),
+            "{what}: a=setup:{setup}"
+        );
+        assert!(!sdp.contains("holdconn"), "{what}");
+    }
+
+    let tampered = offer.replace("a=setup:actpass", "a=setup:holdconn");
+    assert_ne!(tampered, offer);
+    let mut other = default_peer()?;
+    assert!(
+        other
+            .set_remote_description(Instant::now(), RTCSessionDescription::offer(tampered)?)
+            .is_err(),
+        "a TCP/DTLS/SCTP offer with setup:holdconn was accepted"
+    );
+
+    // With a UDP candidate the default is the UDP one, and there is no a=connection.
+    let mut offerer = tcp_peer()?;
+    add_host_candidate(&mut offerer, "tcp", 5000)?;
+    add_host_candidate(&mut offerer, "udp", 5001)?;
+    let offer = offerer.create_offer(None)?.sdp;
+    let offered = data_section(&offer);
+    assert_eq!(
+        offered[0],
+        "m=application 5001 UDP/DTLS/SCTP webrtc-datachannel"
+    );
+    assert_eq!(attribute(&offered, "connection"), None);
+    Ok(())
+}

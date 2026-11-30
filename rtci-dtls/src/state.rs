@@ -127,6 +127,10 @@ pub struct State {
     /// DTLS 1.2 server: the ticket it issued in this handshake (its id and when it expires),
     /// retired if the association fails (RFC 5246 7.2.2).
     pub(crate) issued_ticket: Option<([u8; 12], u64)>,
+    /// DTLS 1.2 server: the ticket the client presented and this handshake resumes (its id
+    /// and when it expires). Recorded as used once the client's Finished is verified, or once
+    /// the association fails (RFC 5077 section 3.3, RFC 5246 7.2.2), not before.
+    pub(crate) presented_ticket: Option<([u8; 12], u64)>,
     /// DTLS 1.2 server: the NewSessionTicket of this handshake, once made.
     pub(crate) pending_ticket: Option<
         crate::handshake::handshake_message_new_session_ticket::HandshakeMessageNewSessionTicket,
@@ -263,6 +267,7 @@ impl State {
             new_session_ticket: false,
             received_ticket: None,
             issued_ticket: None,
+            presented_ticket: None,
             pending_ticket: None,
             stored_session_id: None,
         }
@@ -456,6 +461,17 @@ impl State {
         Ok(())
     }
 
+    /// DTLS 1.3: erases the exporter secret (RFC 8446 appendix E.1.4: "because these secrets
+    /// can be used to compute any exporter value, they SHOULD be erased as soon as
+    /// possible"). Exports fail afterwards with [`Error::ExporterSecretForgotten`]. Nothing
+    /// for DTLS 1.2, whose exports come from the master secret.
+    pub(crate) fn forget_exporter_secret(&mut self) {
+        if let Some((_, exporter_secret)) = &mut self.tls13 {
+            // Replacing a `SecretVec` zeroizes the one replaced.
+            *exporter_secret = SecretVec::new(vec![]);
+        }
+    }
+
     /// Forgets the session's secrets: the master secret and the premaster secret are
     /// overwritten and dropped (RFC 5246 7.2.2 for a failed connection, 8.1 for the premaster
     /// secret once the master secret exists). Nothing can be exported or resumed afterwards.
@@ -497,6 +513,20 @@ impl State {
     /// DTLS 1.3).
     pub fn negotiated_version(&self) -> Option<crate::config::DtlsVersion> {
         self.negotiated_version
+    }
+
+    /// Whether the session's keys are bound to the whole handshake: the extended master secret
+    /// of RFC 7627 was negotiated in DTLS 1.2, and always in DTLS 1.3, whose key schedule
+    /// hashes the transcript up to the server's Finished. RFC 8446 appendix D: implementations
+    /// that support both versions "SHOULD indicate the use of the Extended Master Secret
+    /// extension in their APIs whenever TLS 1.3 is used". `false` before a version is
+    /// negotiated.
+    pub fn extended_master_secret(&self) -> bool {
+        match self.negotiated_version {
+            Some(crate::config::DtlsVersion::Dtls1_3) => true,
+            Some(crate::config::DtlsVersion::Dtls1_2) => self.extended_master_secret,
+            None => false,
+        }
     }
 
     /// Whether the handshake resumed a session rather than authenticating with certificates:
@@ -552,8 +582,11 @@ impl State {
         length: usize,
     ) -> Result<SecretVec> {
         if let Some((suite, exporter_secret)) = &self.tls13 {
-            if self.secrets_forgotten || exporter_secret.is_empty() {
+            if self.secrets_forgotten {
                 return Err(Error::ErrConnClosed);
+            }
+            if exporter_secret.is_empty() {
+                return Err(Error::ExporterSecretForgotten);
             }
             if INVALID_KEYING_LABELS.contains(&label) {
                 return Err(Error::ReservedExportKeyingMaterial);

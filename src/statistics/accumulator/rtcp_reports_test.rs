@@ -451,3 +451,73 @@ fn a_receiver_report_without_an_ecn_report_fails_the_initiation() {
         "no probe after the failure"
     );
 }
+
+/// RFC 6679 section 7.2.1 through the connection's statistics: with two participants (two
+/// RTCP CNAMEs) an ECN report counts for the CNAME of its sender, and the initiation succeeds
+/// only once every participant's reports confirmed the probes (and the membership was stable).
+/// Alice's XR ECN Summary Reports alone leave the stream probing; Bob's then make every
+/// packet go out ECT.
+#[test]
+fn every_participants_ecn_reports_are_needed_before_a_group_marks_every_packet() {
+    use rtcp::extended_report::{EcnSummaryReport, EcnSummaryReportBlock, ExtendedReport};
+    use rtcp::transport_feedbacks::ecn_feedback::EcnCounters;
+    const ALICE: u32 = 9;
+    const BOB: u32 = 10;
+
+    let mut stats = ecn_call();
+    let mut now = Instant::now();
+    stats.on_remote_cname(now, ALICE, "alice");
+    stats.on_remote_cname(now, BOB, "bob");
+    let mut probes = 0u32;
+    // 22 seconds of packets: more than three reporting intervals and one without a change.
+    for seq in 0..1100u16 {
+        if stats.ecn_for_rtp_sent(OUT_SSRC, seq, now).is_some() {
+            probes += 1;
+        }
+        now += Duration::from_millis(20);
+    }
+    let reports_from = |reporter: u32| -> Vec<Box<dyn rtcp::Packet>> {
+        vec![
+            Box::new(ReceiverReport {
+                ssrc: reporter,
+                reports: vec![ReceptionReport {
+                    last_sequence_number: 1099,
+                    ..block(OUT_SSRC)
+                }],
+                ..Default::default()
+            }),
+            Box::new(ExtendedReport {
+                sender_ssrc: reporter,
+                reports: vec![Box::new(EcnSummaryReportBlock {
+                    reports: vec![EcnSummaryReport {
+                        ssrc: OUT_SSRC,
+                        counters: EcnCounters {
+                            ect1: probes,
+                            not_ect: 1100 - probes as u16,
+                            ..Default::default()
+                        },
+                    }],
+                })],
+            }),
+        ]
+    };
+    let marked = |stats: &mut RTCStatsAccumulator, from: u16, now: Instant| {
+        (from..from + 20)
+            .filter(|&seq| stats.ecn_for_rtp_sent(OUT_SSRC, seq, now).is_some())
+            .count()
+    };
+
+    stats.on_rtcp_received(&reports_from(ALICE), now);
+    let after_alice = marked(&mut stats, 1100, now);
+    assert!(
+        after_alice < 20,
+        "Bob has not confirmed: {after_alice} of 20"
+    );
+
+    stats.on_rtcp_received(&reports_from(BOB), now);
+    assert_eq!(
+        marked(&mut stats, 1120, now),
+        20,
+        "every participant confirmed: every packet ECT"
+    );
+}

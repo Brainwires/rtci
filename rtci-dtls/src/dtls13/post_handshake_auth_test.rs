@@ -414,3 +414,30 @@ fn an_answer_sent_while_the_clients_key_update_is_unacknowledged_verifies() -> R
     assert_eq!(pair.server_sends(b"back"), vec![b"back".to_vec()]);
     Ok(())
 }
+
+/// RFC 9846 section 4.4.2 (which obsoletes RFC 8446): "servers which are authenticating with
+/// an external PSK MUST NOT send the CertificateRequest message in the main handshake or
+/// request post-handshake authentication". A client that offers post_handshake_auth and an
+/// external PSK: after that handshake the server's request is refused and nothing is sent.
+#[test]
+fn no_post_handshake_authentication_after_an_external_psk_handshake() -> Result<()> {
+    use crate::session::ExternalPsk;
+    let psk = ExternalPsk::new(b"device-7".to_vec(), vec![0x42; 32]);
+    let mut pair = Pair::new(
+        authenticating_client(Some(certificate("client")))
+            .with_server_name("localhost".to_owned())
+            .with_external_psks(vec![psk.clone()]),
+        server_builder().with_external_psks(vec![psk]),
+    )?
+    .complete();
+    assert!(pair.server_conn().external_psk, "an external PSK handshake");
+    assert!(pair.server_conn().post_handshake_auth_offered());
+    let _ = take(&mut pair.server);
+    assert!(
+        pair.server
+            .request_client_certificate(pair.now, client_addr())
+            .is_err()
+    );
+    assert!(take(&mut pair.server).is_empty(), "no CertificateRequest");
+    Ok(())
+}

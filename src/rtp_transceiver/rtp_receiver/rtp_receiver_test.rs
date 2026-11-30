@@ -146,3 +146,59 @@ fn test_set_rtp_parameters() -> Result<()> {
 // arrives. The sans-IO receiver has no reader to block on: inbound RTP and RTCP are surfaced
 // through `RTCPeerConnection::poll_read`, which never waits, so there is no read deadline to
 // test.
+
+/// W3C webrtc 5.3 `jitterBufferTarget`: "If track is synchronized with another
+/// RTCRtpReceiver's track for audio/video synchronization, then the user agent SHOULD use the
+/// larger of the two receivers' [[JitterBufferTarget]] for both receivers." The audio and
+/// video receivers of one remote stream are held for the larger of their targets; a receiver
+/// of another stream keeps its own; a null target is no preference.
+#[test]
+fn synchronized_receivers_use_the_larger_jitter_buffer_target() -> Result<()> {
+    use crate::peer_connection::RTCPeerConnectionBuilder;
+    use crate::rtp_transceiver::rtp_sender::RtpCodecKind;
+    use crate::rtp_transceiver::{RTCRtpReceiverId, RTCRtpTransceiverInit};
+    use std::time::Duration;
+    let mut me = MediaEngine::default();
+    me.register_default_codecs()?;
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_media_engine(me)
+        .build(std::time::Instant::now())?;
+    let mut add =
+        |kind| pc.add_transceiver_from_kind(kind, Some(RTCRtpTransceiverInit::recvonly()));
+    let audio = add(RtpCodecKind::Audio)?;
+    let video = add(RtpCodecKind::Video)?;
+    let other = add(RtpCodecKind::Video)?;
+    for (id, stream) in [(audio, "s1"), (video, "s1"), (other, "s2")] {
+        pc.rtp_transceivers[id]
+            .receiver_mut()
+            .as_mut()
+            .expect("a receiver")
+            .set_remote_streams(vec![stream.to_owned()]);
+    }
+    let target = |pc: &RTCPeerConnection, id: usize| {
+        synchronized_jitter_buffer_target(&pc.rtp_transceivers, id)
+    };
+    let ms = Duration::from_millis;
+
+    pc.rtp_receiver(RTCRtpReceiverId::from(audio))
+        .expect("receiver")
+        .set_jitter_buffer_target(Some(ms(300)))?;
+    assert_eq!(target(&pc, audio), Some(ms(300)));
+    assert_eq!(target(&pc, video), Some(ms(300)), "synchronized with audio");
+    assert_eq!(target(&pc, other), None, "another stream");
+
+    pc.rtp_receiver(RTCRtpReceiverId::from(video))
+        .expect("receiver")
+        .set_jitter_buffer_target(Some(ms(500)))?;
+    assert_eq!(target(&pc, audio), Some(ms(500)), "the larger of the two");
+    assert_eq!(target(&pc, video), Some(ms(500)));
+    pc.rtp_receiver(RTCRtpReceiverId::from(video))
+        .expect("receiver")
+        .set_jitter_buffer_target(None)?;
+    assert_eq!(
+        target(&pc, video),
+        Some(ms(300)),
+        "a null target is no preference"
+    );
+    Ok(())
+}

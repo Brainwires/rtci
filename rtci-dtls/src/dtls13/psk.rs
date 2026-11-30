@@ -727,6 +727,22 @@ impl TicketIssuer {
         true
     }
 
+    /// Whether the ticket `id` can still be accepted: not recorded as used, and room in the
+    /// record to claim it ([`Self::claim`]) later. Records nothing.
+    pub(crate) fn spendable(&self, id: [u8; TICKET_NONCE_LEN], now_ms: u64) -> bool {
+        let mut used = self
+            .used
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if used.contains_key(&id) {
+            return false;
+        }
+        if used.len() >= MAX_USED_TICKETS {
+            used.retain(|_, expires| *expires > now_ms);
+        }
+        used.len() < MAX_USED_TICKETS
+    }
+
     /// Whether a chain is small enough to go in a ticket.
     pub(crate) fn carries(peer_certificates: &[Vec<u8>]) -> bool {
         peer_certificates.iter().map(Vec::len).sum::<usize>() <= MAX_TICKET_CHAIN

@@ -1,3 +1,4 @@
+use crate::jitterbuffer::discards::PlayedOut;
 use crate::{Packet, TaggedPacket};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -18,6 +19,16 @@ pub(crate) const PLAYOUT_DELAY_URI: &str =
 /// would keep every packet: each sorts first, so the head is always the newest arrival and never
 /// ages enough to be released.
 pub(crate) const MAX_BUFFERED_PACKETS: usize = 2048;
+
+/// How fast the delay follows a change of the application's target: at most this many seconds
+/// of delay per second (W3C webrtc 5.3 `jitterBufferTarget`: "Modifying the jitter buffer
+/// target of the underlying system SHOULD affect the internal audio or video buffering
+/// gradually", with playout "accelerated or decelerated ..., similarly to how it is done for
+/// audio/video synchronization"). The rate is libwebrtc's audio/video synchronization step:
+/// at most 80 ms of delay change per synchronization run (`video/stream_synchronization.cc`,
+/// `kMaxChangeMs = 80`), which runs once a second (`video/rtp_streams_synchronizer2.cc`,
+/// `kSyncInterval = 1000 ms`), at a222406d.
+pub(crate) const TARGET_RAMP: f64 = 0.08;
 
 /// Per-SSRC jitter buffer state.
 ///
@@ -45,6 +56,15 @@ pub(crate) struct JitterBufferStream {
     /// The application's target (W3C webrtc 5.3 `jitterBufferTarget`), used instead of the
     /// adaptive one, clamped to `min_delay` ..= `max_delay`; `None` without a preference.
     application_target: Option<Duration>,
+    /// The delay the last packet was held for, and when it arrived.
+    applied: Option<(Duration, Instant)>,
+    /// The application's target changed: the delay moves to the new one at [`TARGET_RAMP`].
+    ramping: bool,
+    /// The sequence numbers released most recently: a late packet with one of them is a copy.
+    played_out: PlayedOut,
+    /// The sequence numbers of the packets discarded since [`Self::take_discards`] last
+    /// asked, duplicates excluded (RFC 3611 sections 4.7.1 and 4.7.2).
+    discards: Vec<u16>,
 }
 
 impl JitterBufferStream {
@@ -68,12 +88,47 @@ impl JitterBufferStream {
             min_delay,
             max_delay,
             application_target: None,
+            applied: None,
+            ramping: false,
+            played_out: PlayedOut::default(),
+            discards: Vec::new(),
         }
     }
 
     /// Sets the application's target (`None`: no preference, the adaptive target applies).
     pub(crate) fn set_application_target(&mut self, target: Option<Duration>) {
-        self.application_target = target;
+        if target != self.application_target {
+            self.application_target = target;
+            // From the delay in use, gradually (none yet: the target applies at once).
+            self.ramping = self.applied.is_some();
+        }
+    }
+
+    /// The delay a packet arriving at `now` is held for: [`Self::effective_delay`], reached
+    /// gradually after a change of the application's target (at most [`TARGET_RAMP`] seconds
+    /// of delay per second since the previous packet).
+    fn delay_at(&mut self, now: Instant) -> Duration {
+        let desired = self.effective_delay();
+        let delay = match self.applied {
+            Some((previous, at)) if self.ramping => {
+                let step = now
+                    .checked_duration_since(at)
+                    .unwrap_or_default()
+                    .mul_f64(TARGET_RAMP);
+                let delay = if desired > previous {
+                    (previous + step).min(desired)
+                } else {
+                    previous.saturating_sub(step).max(desired)
+                };
+                if delay == desired {
+                    self.ramping = false;
+                }
+                delay
+            }
+            _ => desired,
+        };
+        self.applied = Some((delay, now));
+        delay
     }
 
     /// The delay a packet is held for: the application's target when it set one, clamped to
@@ -128,7 +183,7 @@ impl JitterBufferStream {
             self.last_rtp_ts = rtp_ts;
             self.last_arrival = Some(now);
         }
-        now + self.effective_delay()
+        now + self.delay_at(now)
     }
 
     /// Parse a playout-delay RTP extension (3 bytes, 12-bit min + 12-bit max in 10 ms units).
@@ -157,6 +212,11 @@ impl JitterBufferStream {
         if let Some(last) = self.last_released
             && !Self::seq_is_after(seq, last)
         {
+            // A copy of a packet released is a duplicate; any other packet missed its turn
+            // and is discarded (RFC 3611 section 4.7.1, "late ... arrival").
+            if !self.played_out.contains(u64::from(seq)) {
+                self.discards.push(seq);
+            }
             return false;
         }
 
@@ -175,7 +235,10 @@ impl JitterBufferStream {
             // Sender's min raises our floor; sender's max lowers our ceiling.
             let effective_min = self.min_delay.max(sender_min);
             let effective_max = self.max_delay.min(sender_max.max(effective_min));
-            let clamped_delay = self.effective_delay().max(effective_min).min(effective_max);
+            let clamped_delay = release
+                .saturating_duration_since(now)
+                .max(effective_min)
+                .min(effective_max);
             now + clamped_delay
         } else {
             release
@@ -183,6 +246,10 @@ impl JitterBufferStream {
 
         // A full buffer takes nothing more until its head is released.
         if self.buffer.len() >= MAX_BUFFERED_PACKETS {
+            // Overflow (RFC 3611 section 4.7.1), unless the packet is a copy of one held.
+            if !self.buffer.iter().any(|(s, _, _, _)| *s == seq) {
+                self.discards.push(seq);
+            }
             return false;
         }
 
@@ -211,10 +278,18 @@ impl JitterBufferStream {
             if ready {
                 let (seq, _, _, pkt) = self.buffer.pop_front().unwrap();
                 self.last_released = Some(seq);
+                self.played_out.record(u64::from(seq));
                 return Some(pkt);
             }
         }
         None
+    }
+
+    /// The packets discarded since the last call, a second copy of a packet excluded: those
+    /// that arrived after a later one was released and those a full buffer refused (RFC 3611
+    /// section 4.7.1, discard rate).
+    pub(crate) fn take_discards(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.discards)
     }
 
     /// Earliest instant at which the driver should wake up to service this stream.
