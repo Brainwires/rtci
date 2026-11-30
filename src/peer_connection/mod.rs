@@ -4532,7 +4532,9 @@ impl RTCPeerConnection {
 
         // Every check passed: the configuration is stored, and the ICE agent's transport
         // setting follows; candidates already added stay, and the new setting applies from
-        // the next gathering (RFC 9429, Section 4.1.18).
+        // the next gathering (RFC 9429, Section 4.1.18). Every transport's agent takes it
+        // (RFC 9429 section 3.5.3: candidates the policy disallows are not exposed), not the
+        // first one's only: a section outside the BUNDLE group has an agent of its own.
         if configuration.ice_transport_policy != self.configuration.ice_transport_policy {
             let candidate_types =
                 if configuration.ice_transport_policy == RTCIceTransportPolicy::Relay {
@@ -4540,9 +4542,13 @@ impl RTCPeerConnection {
                 } else {
                     vec![]
                 };
-            self.ice_transport_mut()
-                .agent
-                .set_candidate_types(candidate_types);
+            for bundle in self.pipeline_context.transports.iter_mut() {
+                bundle
+                    .ice_handler_context
+                    .ice_transport
+                    .agent
+                    .set_candidate_types(candidate_types.clone());
+            }
         }
         self.configuration.ice_transport_policy = configuration.ice_transport_policy;
         self.configuration.ice_candidate_pool_size = configuration.ice_candidate_pool_size;
