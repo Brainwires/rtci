@@ -24,6 +24,8 @@
 #          by either jitter buffer), late arrival taken back from the XR loss rate
 #   mut-j  mutation pairs: discards in the burst metrics, AV1 temporal units and max-pps,
 #          every candidate per section, whole re-offer order, rollback ends srflx probes
+#   mut-k  mutation pairs: rollback releases the TURN allocations of the abandoned offer
+#          (servers, relaunched link), new association keeps the old ones, first offer
 #   tests  the new and changed tests of the branch, at its head
 #   ws     the whole workspace
 #
@@ -108,6 +110,13 @@ mut-j)
     run 'cargo test -p rtci --test jsep_sweep_rows a_later_offer_keeps_the_whole_order_of_the_last_answer_and_adds_the_rest_after' 33ae4631e8606bf6459d9e4f336300332f068a32
     run 'cargo test -p rtci --test srflx_gathering a_rolled_back_restart_offer_announces_nothing_its_server_answers' 35c9f4d36c95b350f6ef0e4c5277536e5625a1a1
     ;;
+mut-k)
+    k='cargo test -p rtci --test turn_reallocate_after_release'
+    run "$k a_rolled_back_rotation_releases_the_allocation_it_made" b95188addd2f436202821f60b14ca74ac09c9e5b
+    run "$k a_link_allocated_for_a_rolled_back_generation_is_released_and_not_announced" 54830f3e350491d1575577b9344b61884147e1b5
+    run "$k a_rolled_back_new_association_offer_keeps_the_sessions_allocation" 3f420a9cfe62466f313a1521a19522346b1a7f6c
+    run "$k a_rolled_back_first_offer_releases_its_allocation_and_the_next_gathers_anew" 6129e75c380bc5f1b10d587cf0db25623956c203
+    ;;
 tests)
     status=0
     one() {
@@ -119,7 +128,7 @@ tests)
     for t in jsep_bundle_policy fec_session_rtc2rtc multi_transport_rtc2rtc set_configuration_needs_ice_restart \
         ice_mdns_candidate_order mdns_network_changed ice_address_policy jsep_selected_pair_sdp \
         jsep_voice_activity_detection jsep_codec_parameters bandwidth_allocation_rtc2rtc \
-        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering jsep_default_candidate mdns_goodbye_on_transport_close jsep_sweep_rows turn_credential_rotation_rtc2rtc; do
+        ice_tcp_streams_rtc2rtc encoded_frame_metadata_rtc2rtc ice_candidate_pairs_rtc2rtc jsep_answer_fmtp jsep_negotiated_session srflx_gathering jsep_default_candidate mdns_goodbye_on_transport_close jsep_sweep_rows turn_credential_rotation_rtc2rtc turn_reallocate_after_release states_events_rtc2rtc jsep_rollback_transports perfect_negotiation_rollback srtp_rekeying_glare_rtc2rtc turn_restart_keeps_allocation_rtc2rtc; do
         one cargo test -p rtci --test "$t"
     done
     one cargo test -p rtci --lib
@@ -135,7 +144,7 @@ ws)
     exit $w
     ;;
 *)
-    sed -n '2,26p' "$0" >&2
+    sed -n '2,28p' "$0" >&2
     exit 2
     ;;
 esac
