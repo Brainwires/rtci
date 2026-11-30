@@ -1198,9 +1198,13 @@ impl Association {
 
     /// Whether the stored request `rsn` names stream `id` (an empty list names none here).
     fn request_names(&self, rsn: u32, id: StreamId) -> bool {
-        self.reconfig_request_streams
-            .get(&rsn)
-            .is_some_and(|streams| streams.contains(&id))
+        // MUTATION: the request's list searched again.
+        self.reconfig_requests.get(&rsn).is_some_and(|p| {
+            p.stream_identifiers.iter().any(|s| {
+                work(1);
+                *s == id
+            })
+        })
     }
 
     /// Stores the peer's request `p` as `rsn`, replacing one stored under it.
