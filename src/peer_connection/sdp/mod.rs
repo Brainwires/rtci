@@ -1336,7 +1336,7 @@ pub(crate) fn add_candidates_to_media_descriptions(
     // is no RTCP component to describe: RFC 8858 section 5.3 (updating RFC 8839), "the offerer
     // MUST NOT include RTCP candidates" when it cannot use a separate RTCP port, and RFC 5761
     // section 5.1.3 for the answer.
-    for c in candidates {
+    for c in candidates.iter().take(1) {
         let mut candidate = c.to_ice()?;
         candidate.set_component(1);
         m = append_candidate_if_new(&candidate, m);
