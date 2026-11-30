@@ -1519,11 +1519,9 @@ impl RTCPeerConnection {
             MediaDescription::new_jsep_media_description(transceiver.kind().to_string(), vec![])
                 .with_value_attribute(ATTR_KEY_CONNECTION_SETUP.to_owned(), dtls_role.to_string())
                 .with_value_attribute(ATTR_KEY_MID.to_owned(), mid_value.clone())
-                .with_ice_credentials(
-                    ice_params.username_fragment.clone(),
-                    ice_params.password.clone(),
-                )
+                // MUTATION (truth-1): no credentials in media sections.
                 .with_property_attribute(ATTR_KEY_RTCPMUX.to_owned());
+        let _ = (&ice_params.username_fragment, &ice_params.password);
         // Under the mux policy "require" a new m= section of an offer says this endpoint only
         // multiplexes (RFC 9429 sections 4.1.1 and 5.2.1, RFC 8858 section 4.2); a section
         // negotiated before does not get the line (RFC 9429 section 5.2.2: "The
