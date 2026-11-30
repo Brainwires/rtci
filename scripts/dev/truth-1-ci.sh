@@ -31,7 +31,8 @@ g3) # rows whose behaviour existed (base 0c3719aa), first half
     cmd="cargo test -p rtci $(t turn_udp turn_dtls srv_discovery turn_streams_race) && cargo test -p rtci-stun test_message_cookie"
     commits="0c3719aa3055c483d47f7590716859846442a48c d9640dd257b244521f8150229bb022a9d1691490
 50d531c05b2fbaff7b293ab97e125c268d8416aa 678ba0dfec38b250be7c230e86a137a1a1b8b8f0
-424e08874456f2e44f365b978fed76c96543ac7f bf2c4626c53d624cb0f5a75b472946ffef26a80e" ;;
+424e08874456f2e44f365b978fed76c96543ac7f bf2c4626c53d624cb0f5a75b472946ffef26a80e
+abfa9cab43bad673dd858670d7ea5ebd894caf31 7843cd5d9e5042517f83f6fbfa08bf6279dcc611" ;;
 g4) # rows whose behaviour existed, second half; RFC8839-5.4-2
     cmd="cargo test -p rtci $(t multi_transport_rtc2rtc jsep_default_candidate)"
     commits="0c3719aa3055c483d47f7590716859846442a48c 5a4577183d40000c4edb08fff5bd0911ac82438b
