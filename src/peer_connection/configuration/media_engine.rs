@@ -262,7 +262,7 @@ fn h264_received_fmtp(local: &str, remote: &str, remote_is_answer: bool) -> Stri
     } else {
         local_level.min(remote_level)
     };
-    let level_sets_level = if remote_is_answer {
+    let level_sets_level = if remote_is_answer || level_to_use >= local_level {
         Some(level_to_use)
     } else {
         h264_answered_level(local, remote)
