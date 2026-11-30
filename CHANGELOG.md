@@ -109,6 +109,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **DTLS 1.3 application data records leave their length out: two bytes fewer on every
+  data channel datagram** (`conf/perf-2-faster-dtls-start`; RFC 9147 section 4; audit rows
+  RFC9147-4-5, -4-6, -4-7). RFC 9147 section 4: "The length field MAY be omitted by clearing
+  the L bit, which means that the record consumes the entire rest of the datagram", for the
+  last record of a datagram. The peer connection sends each SCTP packet as a datagram of one
+  record; that record now has a unified header of three bytes instead of five (first byte
+  `0x2b` instead of `0x2f` in the first application epoch). The sequence number keeps its 16
+  bits (the 8-bit form saves one byte more and leaves the receiver less room to reconstruct it
+  across loss and reordering). Handshake, alert and ACK records keep their length. Every
+  receiver of the browser matrix reads the form: BoringSSL (Chrome, WebKit) `ssl/dtls_record.cc`
+  ("No length present - the remaining contents are the whole packet", `main` at `a0035907`) and
+  NSS (Firefox) `lib/ssl/ssl3gthr.c` (`dtlsLengthPresent`, at `5eae8b16`), read 2026-11-30;
+  both send the length themselves, which the `Chrome` profile follows.
+  `SettingEngineBuilder::with_dtls_length_omitted_from_last_record(false)` keeps the length.
+  In `rtci-dtls` the form is `ConfigBuilder::with_length_omitted_from_last_record`, off by
+  default (its peer may be any DTLS 1.3 stack; OpenSSL's handling was not verified): with it
+  on, application data records written together before the datagrams are taken no longer
+  share a datagram (each one without a length ends its own). The SCTP packet budget still
+  counts the record with its length. Tests: `rtci-dtls/src/dtls13/record_length_test.rs`,
+  `tests/sctp_rfc_defaults_rtc2rtc.rs::dtls13_data_channel_datagrams_leave_the_record_length_out_by_default`.
+  Performance: dtls13-length-omitted
 - **The DTLS handshake starts on the first valid ICE pair, not at the nomination**
   (`conf/perf-2-faster-dtls-start`; RFC 8445 section 12.1, RFC 8842 section 6, RFC 8835
   section 3.4; audit rows RFC8445-12.1-1, RFC8842-6-1). The DTLS client of a peer connection

@@ -159,6 +159,7 @@ pub struct ConfigBuilder {
     cookie_exchange: bool,
     hello_verify_request_version: ProtocolVersion,
     early_data_retransmit: bool,
+    length_omitted_from_last_record: bool,
     min_version: DtlsVersion,
     max_version: DtlsVersion,
     connection_id: Option<usize>,
@@ -211,6 +212,7 @@ impl Default for ConfigBuilder {
             cookie_exchange: true,
             hello_verify_request_version: PROTOCOL_VERSION1_2,
             early_data_retransmit: true,
+            length_omitted_from_last_record: false,
             min_version: DtlsVersion::Dtls1_2,
             max_version: DtlsVersion::Dtls1_3,
             connection_id: Some(0),
@@ -403,6 +405,26 @@ impl ConfigBuilder {
     /// amplifier and a holder of state for spoofed addresses where nothing has.
     pub fn with_cookie_exchange(mut self, cookie_exchange: bool) -> Self {
         self.cookie_exchange = cookie_exchange;
+        self
+    }
+
+    /// Whether a DTLS 1.3 association leaves the length out of the unified header of the last
+    /// record of each datagram it sends (RFC 9147 section 4: "The length field MAY be omitted
+    /// by clearing the L bit, which means that the record consumes the entire rest of the
+    /// datagram in the lower level transport"). Off by default: every record carries its
+    /// length, the form every DTLS 1.3 receiver of this kind reads without question.
+    ///
+    /// On, a datagram of one protected record (every SCTP packet of a WebRTC data channel,
+    /// for one) is two bytes shorter. The records before it in a datagram keep their length,
+    /// and the sequence number stays 16 bits whatever this says (the 8-bit form saves a byte
+    /// more but leaves the receiver less room to reconstruct it across loss and reordering,
+    /// section 4.2.2). Plaintext records (DTLSPlaintext) always have their length. A receiver
+    /// reads both forms whatever this says. The peer connection turns it on
+    /// (`SettingEngineBuilder::with_dtls_length_omitted_from_last_record` of `rtci`): BoringSSL
+    /// (`ssl/dtls_record.cc`) and NSS (`lib/ssl/ssl3gthr.c`), the browsers' stacks, read a
+    /// record without a length.
+    pub fn with_length_omitted_from_last_record(mut self, omitted: bool) -> Self {
+        self.length_omitted_from_last_record = omitted;
         self
     }
 
@@ -1234,6 +1256,7 @@ impl ConfigBuilder {
             cookie_exchange: self.cookie_exchange,
             hello_verify_request_version: self.hello_verify_request_version,
             early_data_retransmit: self.early_data_retransmit,
+            length_omitted_from_last_record: self.length_omitted_from_last_record,
             min_version,
             max_version,
             local_tls13_cipher_suites,
@@ -1336,6 +1359,8 @@ pub struct HandshakeConfig {
     pub(crate) cookie_exchange: bool,
     pub(crate) hello_verify_request_version: ProtocolVersion,
     pub(crate) early_data_retransmit: bool,
+    /// DTLS 1.3: the last record of a datagram leaves its length out (RFC 9147 section 4).
+    pub(crate) length_omitted_from_last_record: bool,
     /// The lowest version negotiated.
     pub(crate) min_version: DtlsVersion,
     /// The highest version negotiated: DTLS 1.3 only when there is something to negotiate it
@@ -1446,6 +1471,7 @@ impl HandshakeConfig {
             cookie_exchange: true,
             hello_verify_request_version: PROTOCOL_VERSION1_2,
             early_data_retransmit: true,
+            length_omitted_from_last_record: false,
             min_version: DtlsVersion::Dtls1_2,
             max_version: DtlsVersion::Dtls1_2,
             local_tls13_cipher_suites: vec![],

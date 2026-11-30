@@ -40,6 +40,8 @@ mod post_handshake_auth_test;
 #[cfg(test)]
 mod psk_test;
 #[cfg(test)]
+mod record_length_test;
+#[cfg(test)]
 mod record_test;
 #[cfg(test)]
 mod reliability_test;

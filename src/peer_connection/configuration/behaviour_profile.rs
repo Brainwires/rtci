@@ -586,6 +586,18 @@ governed_behaviours! {
         apply_setting: |b: SettingEngineBuilder, v| b.with_dtls_cookie_exchange(v),
         read: |s: &SettingEngine| s.dtls_cookie_exchange,
     },
+    {
+        id: "dtls.length-omitted-from-last-record",
+        setting: "SettingEngineBuilder::with_dtls_length_omitted_from_last_record",
+        clause: "RFC 9147 4 (MAY omit the length of the last record of a datagram)",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "BoringSSL ssl/dtls_record.cc::dtls_record_header_write_len and the DTLS 1.3 header write @ a003590712db258f80de823b660ee788589c98cf (main, read 2026-11-30): \"We never send Connection ID, we always send 16-bit sequence numbers, and we send a length\", first byte 0x2c | epoch (TODO \"When we know the record is last in the packet, omit the length\"); it reads a record without a length (\"No length present - the remaining contents are the whole packet\"). NSS lib/ssl/ssl3gthr.c @ 5eae8b16c663441a8a5f1d6a9aa103e931b1ec58 reads it too (dtlsLengthPresent), and sends the length unless enableDtlsShortHeader, off by default and never set by Firefox. On in `Rfc`: both forms are RFC 9147's and every receiver of the browser matrix reads this one; two bytes fewer on each DTLS 1.3 datagram of application data (every SCTP packet), counted by rtci-dtls/src/dtls13/record_length_test.rs",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_dtls_length_omitted_from_last_record(v),
+        read: |s: &SettingEngine| s.dtls_length_omitted_from_last_record,
+    },
     // ---- JSEP / SDP ----
     {
         id: "sdp.bundle-attributes-repeated",

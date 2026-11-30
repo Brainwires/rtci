@@ -1,0 +1,126 @@
+//! The length of the last record of a datagram (RFC 9147 section 4: "The length field MAY be
+//! omitted by clearing the L bit, which means that the record consumes the entire rest of the
+//! datagram in the lower level transport"), `ConfigBuilder::with_length_omitted_from_last_record`:
+//! the bytes on the wire, and that an endpoint with the default form reads them.
+
+use super::handshake_test::*;
+use bytes::BytesMut;
+use shared::error::Result;
+
+/// The first byte of a protected record of epoch 3 (the first application epoch) with a
+/// 16-bit sequence number and no connection id: 0b001_0_1_L_11.
+const APPLICATION_WITH_LENGTH: u8 = 0x2f;
+const APPLICATION_WITHOUT_LENGTH: u8 = 0x2b;
+
+/// The client's datagrams while the handshake runs to completion, and the pair.
+fn handshake(omitted: bool) -> (Pair, Vec<BytesMut>) {
+    let mut pair = Pair::new(
+        client_builder().with_length_omitted_from_last_record(omitted),
+        server_builder(),
+    )
+    .expect("a pair");
+    let mut sent = vec![];
+    for _ in 0..32 {
+        let (up, down) = pair.round();
+        if up.is_empty() && down.is_empty() {
+            break;
+        }
+        sent.extend(up);
+    }
+    assert!(
+        pair.client_complete && pair.server_complete,
+        "the handshake completes"
+    );
+    (pair, sent)
+}
+
+/// With the option on, an application data record is sealed without its length and ends its
+/// datagram: one record of `content.len()` bytes is the record overhead less two bytes long,
+/// its first byte has the L bit clear and the S bit set, and the peer, which writes the length
+/// itself, reads it.
+#[test]
+fn an_application_data_record_leaves_its_length_out_and_is_read() -> Result<()> {
+    let (mut pair, _) = handshake(true);
+    let overhead = pair
+        .client_conn()
+        .protected_record_overhead()
+        .expect("a suite");
+    let content = b"one record, one datagram";
+    pair.client.write(pair.now, server_addr(), content)?;
+    let datagrams = take(&mut pair.client);
+    assert_eq!(datagrams.len(), 1);
+    assert_eq!(
+        record_first_bytes(&datagrams[0]),
+        [APPLICATION_WITHOUT_LENGTH]
+    );
+    assert_eq!(
+        datagrams[0].len(),
+        content.len() + overhead - 2,
+        "two bytes fewer than with the length"
+    );
+    pair.to_server.clear();
+    pair.deliver_to_server(datagrams);
+    assert_eq!(application_data(&pair.to_server), vec![content.to_vec()]);
+
+    // The server keeps the default: its record carries the length, and the client reads it.
+    pair.server.write(pair.now, client_addr(), content)?;
+    let datagrams = take(&mut pair.server);
+    assert_eq!(record_first_bytes(&datagrams[0]), [APPLICATION_WITH_LENGTH]);
+    assert_eq!(datagrams[0].len(), content.len() + overhead);
+    pair.to_client.clear();
+    pair.deliver_to_client(datagrams);
+    assert_eq!(application_data(&pair.to_client), vec![content.to_vec()]);
+    Ok(())
+}
+
+/// Two writes before the datagrams are taken: by default both records share a datagram, with
+/// their lengths; with the option on each ends a datagram of its own, without. Both arrive, in
+/// order.
+#[test]
+fn records_written_together_share_a_datagram_only_with_their_lengths() -> Result<()> {
+    for (omitted, expected) in [
+        (
+            false,
+            vec![vec![APPLICATION_WITH_LENGTH, APPLICATION_WITH_LENGTH]],
+        ),
+        (
+            true,
+            vec![
+                vec![APPLICATION_WITHOUT_LENGTH],
+                vec![APPLICATION_WITHOUT_LENGTH],
+            ],
+        ),
+    ] {
+        let (mut pair, _) = handshake(omitted);
+        pair.client.write(pair.now, server_addr(), b"first")?;
+        pair.client.write(pair.now, server_addr(), b"second")?;
+        let datagrams = take(&mut pair.client);
+        let first_bytes: Vec<Vec<u8>> = datagrams.iter().map(|d| record_first_bytes(d)).collect();
+        assert_eq!(first_bytes, expected, "omitted {omitted}");
+        pair.to_server.clear();
+        pair.deliver_to_server(datagrams);
+        assert_eq!(
+            application_data(&pair.to_server),
+            vec![b"first".to_vec(), b"second".to_vec()],
+            "omitted {omitted}"
+        );
+    }
+    Ok(())
+}
+
+/// Handshake, alert and ACK records keep their length with the option on: every protected
+/// record the client sends during the handshake has the L bit set.
+#[test]
+fn the_handshake_records_keep_their_length() {
+    let (_, sent) = handshake(true);
+    let protected: Vec<u8> = sent
+        .iter()
+        .flat_map(|datagram| record_first_bytes(datagram))
+        .filter(|first| first & 0b1110_0000 == 0b0010_0000)
+        .collect();
+    assert!(!protected.is_empty(), "the client protected its Finished");
+    assert!(
+        protected.iter().all(|first| first & 0b0000_0100 != 0),
+        "{protected:02x?}"
+    );
+}

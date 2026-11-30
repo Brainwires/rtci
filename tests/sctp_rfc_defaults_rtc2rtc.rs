@@ -306,6 +306,22 @@ fn negotiated_record_overhead(pair: &mut Pair) -> usize {
     header + suite.record_expansion()
 }
 
+/// How many bytes fewer than `negotiated_record_overhead` a datagram of one record carries:
+/// under DTLS 1.3 the last record of a datagram leaves out its length (RFC 9147 section 4, the
+/// L bit; `SettingEngineBuilder::with_dtls_length_omitted_from_last_record`, on by default),
+/// and each SCTP packet goes in a datagram of its own; DTLS 1.2 records always carry it. The
+/// SCTP packet budget counts the record with its length, which a record that does not end its
+/// datagram has.
+fn last_record_saving(pair: &mut Pair) -> usize {
+    let now = pair.now;
+    let stats = pair.offerer.pc.get_stats(now, StatsSelector::None);
+    let transport = stats.transport().expect("a transport");
+    match transport.tls_version.as_str() {
+        "FEFC" => 2,
+        _ => 0,
+    }
+}
+
 /// The largest datagram that carries a full SCTP packet on a path whose UDP payload is at
 /// most `limit` bytes, under DTLS records that add `overhead` bytes: the largest SCTP packet
 /// (a multiple of four bytes long) that fits, in its record.
@@ -332,12 +348,53 @@ fn full_packets_fill_the_initial_path_mtu_of_the_address_family_and_no_more() ->
             let (mut pair, local, remote) =
                 connected_at(offerer, settings(), answerer, settings())?;
             let overhead = negotiated_record_overhead(&mut pair);
+            let saving = last_record_saving(&mut pair);
             let largest = largest_datagram_of_a_large_message(&mut pair, local, remote)?;
             let limit = path_mtu - ip_header - 8;
             assert_eq!(
                 largest,
-                full_datagram(limit, overhead),
+                full_datagram(limit, overhead) - saving,
                 "{dtls}, {family}: records of {overhead} bytes of overhead, a limit of {limit}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// RFC 9147 section 4: by default a DTLS 1.3 datagram of the data channels is one record
+/// without its length, first byte 0b0010_1011 (16-bit sequence number, no length, epoch 3), two
+/// bytes shorter; `with_dtls_length_omitted_from_last_record(false)` (the `Chrome` profile, as
+/// BoringSSL sends) writes it, 0b0010_1111. Each peer reads the other's either way.
+#[test]
+fn dtls13_data_channel_datagrams_leave_the_record_length_out_by_default() -> Result<()> {
+    for (omitted, expected) in [(true, 0x2b_u8), (false, 0x2f)] {
+        let settings = || default().with_dtls_length_omitted_from_last_record(omitted);
+        let (mut pair, local, remote) = connected_at(OFFERER, settings(), ANSWERER, settings())?;
+        let overhead = negotiated_record_overhead(&mut pair);
+        for peer in [&mut pair.offerer, &mut pair.answerer] {
+            peer.written_first_bytes.clear();
+            peer.written_sizes.clear();
+        }
+        let largest = largest_datagram_of_a_large_message(&mut pair, local, remote)?;
+        let full = full_datagram(1200 - 20 - 8, overhead);
+        assert_eq!(
+            largest,
+            if omitted { full - 2 } else { full },
+            "omitted {omitted}"
+        );
+        for peer in [&pair.offerer, &pair.answerer] {
+            // The datagrams of the 64 KiB messages (SCTP DATA in full packets).
+            let data: Vec<u8> = peer
+                .written_first_bytes
+                .iter()
+                .zip(&peer.written_sizes)
+                .filter(|(_, size)| **size > 1000)
+                .map(|(first, _)| *first)
+                .collect();
+            assert!(!data.is_empty(), "omitted {omitted}");
+            assert!(
+                data.iter().all(|first| *first == expected),
+                "omitted {omitted}: {data:02x?}"
             );
         }
     }
@@ -398,10 +455,11 @@ fn a_move_to_another_candidate_pair_reaches_sctp() -> Result<()> {
     pair.offerer.written_to.clear();
     pair.answerer.written_to.clear();
     let overhead = negotiated_record_overhead(&mut pair);
+    let saving = last_record_saving(&mut pair);
     let over_ipv4 = largest_datagram_of_a_large_message(&mut pair, local, remote)?;
     assert_eq!(
         over_ipv4,
-        full_datagram(1200 - 20 - 8, overhead),
+        full_datagram(1200 - 20 - 8, overhead) - saving,
         "over IPv4"
     );
     assert_eq!(families_written_to(&pair.offerer), (true, false));
@@ -435,7 +493,7 @@ fn a_move_to_another_candidate_pair_reaches_sctp() -> Result<()> {
     }
     assert_eq!(
         over_ipv6,
-        full_datagram(1280 - 40 - 8, overhead),
+        full_datagram(1280 - 40 - 8, overhead) - saving,
         "over IPv6"
     );
     for peer in [&pair.offerer, &pair.answerer] {
@@ -478,11 +536,12 @@ fn a_configured_sctp_mtu_takes_the_place_of_the_paths() -> Result<()> {
     for (dtls, settings) in dtls_versions() {
         let (mut pair, local, _) = connected(settings().with_sctp_mtu(900), settings())?;
         let overhead = negotiated_record_overhead(&mut pair);
+        let saving = last_record_saving(&mut pair);
         pair.offerer.written_sizes.clear();
         assert!(pair.deliver(false, local, &vec![1u8; 65536])?);
         assert_eq!(
             pair.offerer.written_sizes.iter().copied().max(),
-            Some(900 + overhead),
+            Some(900 + overhead - saving),
             "{dtls}"
         );
     }
@@ -532,7 +591,10 @@ fn path_mtu_discovery_grows_the_packets_to_the_path_and_back_when_it_shrinks() -
             largest <= 1400 && largest > 1400 - 64,
             "{dtls}: {largest}-byte datagrams on a path of 1400 (record overhead {overhead})"
         );
-        assert!(largest > full_datagram(1200 - 20 - 8, overhead), "{dtls}");
+        assert!(
+            largest > full_datagram(1200 - 20 - 8, overhead) - last_record_saving(&mut pair),
+            "{dtls}"
+        );
 
         // The path shrinks.
         for peer in [&mut pair.offerer, &mut pair.answerer] {
@@ -689,8 +751,9 @@ fn a_datagram_too_big_report_reaches_sctp_and_the_application() -> Result<()> {
 fn path_mtu_discovery_can_be_turned_off() -> Result<()> {
     let (mut pair, local, remote) = connected_at(OFFERER, default(), ANSWERER, default())?;
     let overhead = negotiated_record_overhead(&mut pair);
+    let saving = last_record_saving(&mut pair);
     pair.run_for(std::time::Duration::from_secs(200))?;
     let largest = largest_datagram_of_a_large_message(&mut pair, local, remote)?;
-    assert_eq!(largest, full_datagram(1200 - 20 - 8, overhead));
+    assert_eq!(largest, full_datagram(1200 - 20 - 8, overhead) - saving);
     Ok(())
 }

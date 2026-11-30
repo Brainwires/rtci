@@ -665,6 +665,8 @@ pub struct SettingEngine {
     pub(crate) dtls_flight_interval: DtlsFlightInterval,
     /// [`SettingEngineBuilder::with_dtls_cookie_exchange`].
     pub(crate) dtls_cookie_exchange: bool,
+    /// [`SettingEngineBuilder::with_dtls_length_omitted_from_last_record`].
+    pub(crate) dtls_length_omitted_from_last_record: bool,
 }
 
 /// What an answer's `a=ice-options` line says of the `trickle` and `ice2` options
@@ -842,6 +844,7 @@ impl SettingEngine {
             default_ice_pacing_omitted: Default::default(),
             dtls_flight_interval: Default::default(),
             dtls_cookie_exchange: false,
+            dtls_length_omitted_from_last_record: true,
             // Master's fields of the train-12 merge, at the value the derive gave them.
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
@@ -2997,6 +3000,29 @@ impl SettingEngineBuilder {
     /// do a cookie exchange with every handshake").
     pub fn with_dtls_cookie_exchange(mut self, cookie_exchange: bool) -> Self {
         self.0.dtls_cookie_exchange = cookie_exchange;
+        self
+    }
+
+    /// Whether DTLS 1.3 application data records leave their length out (RFC 9147 section
+    /// 4: "The length field MAY be omitted by clearing the L bit, which means that the record
+    /// consumes the entire rest of the datagram"). On by default.
+    ///
+    /// Each SCTP packet of the data channels goes in a datagram of one record, which is two
+    /// bytes shorter so (a unified header of three bytes instead of five). The sequence number
+    /// keeps its 16 bits: the 8-bit form would save one byte more and leave the receiver less
+    /// room to reconstruct it across loss and reordering (section 4.2.2). Handshake, alert and
+    /// ACK records keep their length; DTLS 1.2 has no such form. Every receiver of the browser
+    /// matrix reads a record without a length: BoringSSL (Chrome, WebKit), `ssl/dtls_record.cc`
+    /// ("No length present - the remaining contents are the whole packet"), and NSS (Firefox),
+    /// `lib/ssl/ssl3gthr.c` (`dtlsLengthPresent`), BoringSSL `main` at
+    /// `a003590712db258f80de823b660ee788589c98cf` and NSS at
+    /// `5eae8b16c663441a8a5f1d6a9aa103e931b1ec58`, read 2026-11-30. Both send the length on
+    /// every record themselves (BoringSSL: "When we know the record is last in the packet,
+    /// omit the length" is a TODO), which the `Chrome` profile follows with `false`.
+    /// `rtci-dtls` used on its own keeps the length by default
+    /// (`dtls::config::ConfigBuilder::with_length_omitted_from_last_record`).
+    pub fn with_dtls_length_omitted_from_last_record(mut self, omitted: bool) -> Self {
+        self.0.dtls_length_omitted_from_last_record = omitted;
         self
     }
 

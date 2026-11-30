@@ -370,7 +370,9 @@ pub(crate) struct Conn13 {
     incoming: VecDeque<BytesMut>,
     held_application_data: VecDeque<BytesMut>,
     queued_writes: VecDeque<Vec<u8>>,
-    pending_records: Vec<Vec<u8>>,
+    /// The records to go out with the next datagrams, each with whether it ends its datagram
+    /// (it has no length: RFC 9147 section 4).
+    pending_records: Vec<(Vec<u8>, bool)>,
     datagrams: VecDeque<BytesMut>,
     pub(crate) established: bool,
     established_at: Option<Instant>,
@@ -704,7 +706,7 @@ impl Conn13 {
             }
             self.plaintext_send_sequence += 1;
             self.pending_records
-                .push(plaintext_record(content_type, sequence, content));
+                .push((plaintext_record(content_type, sequence, content), false));
             return Ok(RecordNumber { epoch, sequence });
         }
         let limit = self
@@ -713,6 +715,21 @@ impl Conn13 {
             .unwrap_or(u64::MAX)
             .min(MAX_SEQUENCE_NUMBER);
         let connection_id = self.remote_connection_id.clone();
+        // RFC 9147 section 4: "The length field MAY be omitted by clearing the L bit, which
+        // means that the record consumes the entire rest of the datagram". With
+        // `with_length_omitted_from_last_record` an application data record is written so,
+        // and ends its datagram (`flush`): the length is part of the additional data, so the
+        // form is chosen before the record is sealed. A caller that takes the datagrams after
+        // each write (the peer connection: one SCTP packet each) sends every one two bytes
+        // shorter; records written together before the datagrams are taken no longer share
+        // one. Handshake, alert and ACK records keep their length and still share datagrams.
+        let ends_datagram = self.cfg.length_omitted_from_last_record
+            && content_type == CONTENT_TYPE_APPLICATION_DATA;
+        let form = if ends_datagram {
+            HeaderForm::LAST_IN_DATAGRAM
+        } else {
+            HeaderForm::FULL
+        };
         let write = self
             .write
             .iter_mut()
@@ -728,15 +745,10 @@ impl Conn13 {
             sequence: write.next_sequence,
         };
         write.next_sequence += 1;
-        let record = write.keys.seal(
-            number,
-            &connection_id,
-            HeaderForm::FULL,
-            content_type,
-            content,
-            0,
-        )?;
-        self.pending_records.push(record);
+        let record = write
+            .keys
+            .seal(number, &connection_id, form, content_type, content, 0)?;
+        self.pending_records.push((record, ends_datagram));
         Ok(number)
     }
 
@@ -749,7 +761,7 @@ impl Conn13 {
             return None;
         }
         self.write_record(epoch, content_type, content).ok()?;
-        self.pending_records.pop()
+        self.pending_records.pop().map(|(record, _)| record)
     }
 
     /// A protected record whose content is longer than RFC 8446 section 5.1 allows, under
@@ -819,15 +831,19 @@ impl Conn13 {
         }
     }
 
-    /// Packs the queued records into datagrams no larger than the MTU, in order.
+    /// Packs the queued records into datagrams no larger than the MTU, in order. A record
+    /// without its length ends its datagram (RFC 9147 section 4).
     fn flush(&mut self) {
         let mtu = self.datagram_limit;
         let mut datagram = BytesMut::new();
-        for record in self.pending_records.drain(..) {
+        for (record, ends_datagram) in self.pending_records.drain(..) {
             if !datagram.is_empty() && datagram.len() + record.len() > mtu {
                 self.datagrams.push_back(std::mem::take(&mut datagram));
             }
             datagram.extend_from_slice(&record);
+            if ends_datagram {
+                self.datagrams.push_back(std::mem::take(&mut datagram));
+            }
         }
         if !datagram.is_empty() {
             self.datagrams.push_back(datagram);

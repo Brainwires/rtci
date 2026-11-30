@@ -70,6 +70,14 @@ impl HeaderForm {
         length: true,
     };
 
+    /// The form of a record that ends its datagram and leaves its length out (RFC 9147 section
+    /// 4, `ConfigBuilder::with_length_omitted_from_last_record`): the 16-bit sequence number,
+    /// no length.
+    pub(crate) const LAST_IN_DATAGRAM: Self = Self {
+        sequence_16: true,
+        length: false,
+    };
+
     pub(crate) fn header_len(&self, connection_id_len: usize) -> usize {
         1 + connection_id_len
             + if self.sequence_16 { 2 } else { 1 }

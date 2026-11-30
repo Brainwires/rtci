@@ -243,6 +243,11 @@ fn a_default_peer_connection_carries_its_profiles_values() -> shared::error::Res
             pc.setting_engine.dtls_cookie_exchange,
             "{profile}"
         );
+        assert_eq!(
+            pc.dtls_transport().length_omitted_from_last_record,
+            pc.setting_engine.dtls_length_omitted_from_last_record,
+            "{profile}"
+        );
     }
     Ok(())
 }
