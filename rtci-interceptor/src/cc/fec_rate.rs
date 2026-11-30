@@ -689,7 +689,7 @@ impl FecRate {
             // the step that keeps small moves quiet must not keep the application under the
             // controller's target for good while that target stands still.
             let raised = (target - reserve).max(0.0);
-            if raised > announced + ANNOUNCE_STEP * target || (reserve == 0.0 && raised > announced)
+            if raised > announced + ANNOUNCE_STEP * target
             {
                 msg.message.add(Attribute::TargetBitrateChanged {
                     bits_per_second: raised,
