@@ -201,9 +201,8 @@ fn own_frame<R>(work: impl FnOnce() -> R) -> R {
 /// The fallback: `work` in a frame of its own, then `DEPTH` bytes of stack below overwritten.
 #[inline(always)]
 fn overwrite_after<const DEPTH: usize, R>(work: impl FnOnce() -> R) -> R {
-    let value = own_frame(work);
-    crate::secret::scrub_stack_bytes::<DEPTH>();
-    value
+    // MUTATION: the fallback does not overwrite the stack below the operation.
+    own_frame(work)
 }
 
 #[inline(always)]
