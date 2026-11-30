@@ -474,6 +474,16 @@ jobs:
       - name: Each record path dirties no more stack than its overwrite
         # The high-water probe behind rtci-crypto's record_depth (meaningful when optimised).
         run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
+      - name: The key derivation leaves no portable AES schedule in dead stack frames (aes forced soft)
+        # RustCrypto's `aes` built with `--cfg aes_force_soft` runs its portable fixsliced code on
+        # this hardware too, so the overwrite after the SRTP key derivation's AES
+        # (`common::block_encrypt`) is tested on every x86-64 Linux run, not only under qemu
+        # (run 46330510022: the master key's schedule carried into a ring AES-GCM key object).
+        if: ${{ runner.os == 'Linux' }}
+        env:
+          RUSTFLAGS: --cfg aes_force_soft
+          CARGO_TARGET_DIR: target/aes-force-soft
+        run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
       - name: HMAC-SHA1 computed in the keyed object (RFC 2202, object reuse)
         run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --test hmac_sha1_vectors --verbose
       - name: AWS-LC overwrites every block of its C heap before releasing it (Linux)
@@ -492,7 +502,8 @@ jobs:
   # really lacks them. Optimised build only (emulation is slow). The probe prints each path's
   # stack depth there (`RECORD DEPTH`) and fails when one digs deeper than its overwrite.
   key_residue_portable:
-    timeout-minutes: 120
+    # The SRTP step alone ran 4,911 s under `max` without AES-NI (run 46330505768).
+    timeout-minutes: 180
     name: Key residue on portable code paths (qemu ${{ matrix.name }})
     strategy:
       fail-fast: false

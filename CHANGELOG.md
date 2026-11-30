@@ -491,7 +491,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   32-byte keys, ring's / AWS-LC's vpaes or no-hardware one; any other length panics), which
   `the_portable_aes_model_is_found_in_live_cipher_objects` checks against live `aes` cipher
   objects for every key length; `scripts/check-crypto-boundary.py` allows `aes` as a
-  dev-dependency of those two crates for it. Every key-holding object inside the providers is shown to be
+  dev-dependency of those two crates for it. Found by that pass and fixed: without AES hardware
+  the SRTP key derivation's AES (RustCrypto's fixsliced code, keyed with the master key) left
+  schedule copies in its stack frames, which ring's AES-GCM key object, built next over them,
+  carried into the heap in the unused bytes of its smaller vpaes / fallback variant: the master
+  key's schedule stayed in memory while the context lived. `common::block_encrypt` now runs on
+  that path in a frame of its own followed by an overwrite of its measured depth
+  (`record_depth::RUSTCRYPTO_AES_KEY_SETUP`, in every build, whatever the record setting),
+  tested by `key_derivation_leaves_no_key_schedule_in_dead_stack_frames`, also on ordinary
+  runners with `--cfg aes_force_soft` (CI). Every key-holding object inside the providers is shown to be
   overwritten before release (docs/key-erasure.md, "Inside the providers": AWS-LC's
   `OPENSSL_free` cleanses every allocation, observed by the new
   `rtci-crypto/tests/aws_lc_heap_erasure.rs` through AWS-LC's weak `sdallocx`; aws-lc-rs,

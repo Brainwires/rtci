@@ -20,11 +20,20 @@ pub fn portable_forms(push: &mut dyn FnMut(&'static str, &[u8]), key: &[u8]) {
         "portable AES forms asked for a key of {} bytes: not an AES key length",
         key.len()
     );
+    // A block that lies inside the key is the key itself, its own needle ("the key"): on
+    // x86-64 AWS-LC's no-hardware schedule keeps round key 0 (and 1, for AES-256) as the key
+    // bytes (`aes_nohw_compact_block` converts nothing with SSE2), which the qemu64 leg found
+    // where the contexts hold the master key (run 46330510022).
     #[cfg(target_arch = "x86_64")]
     if !std::arch::is_x86_feature_detected!("aes") {
-        rustcrypto_schedule(push, key);
+        let mut outside_key = |form: &'static str, block: &[u8]| {
+            if !key.windows(block.len()).any(|w| w == block) {
+                push(form, block);
+            }
+        };
+        rustcrypto_schedule(&mut outside_key, key);
         #[cfg(target_os = "linux")]
-        provider_schedule(push, key);
+        provider_schedule(&mut outside_key, key);
     }
 }
 

@@ -309,9 +309,12 @@ fn crypto() -> &'static dyn RTCCrypto {
     PROVIDER.crypto()
 }
 
+/// A key object's name, the needles of its key, and how to make it.
+type Case = (String, Vec<Vec<u8>>, Box<dyn Fn() -> Object>);
+
 /// Every ring key object of the provider, with the needles of its key.
-fn cases() -> Vec<(String, Vec<Vec<u8>>, Box<dyn Fn() -> Object>)> {
-    let mut cases: Vec<(String, Vec<Vec<u8>>, Box<dyn Fn() -> Object>)> = Vec::new();
+fn cases() -> Vec<Case> {
+    let mut cases: Vec<Case> = Vec::new();
     for (algorithm, key) in [
         (AeadAlgorithm::Aes128Gcm, &KEY_128[..]),
         (AeadAlgorithm::Aes256Gcm, &KEY_256[..]),
