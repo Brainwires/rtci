@@ -2150,7 +2150,8 @@ impl Agent {
         // may be conveyed any more, the candidates keep the name they were conveyed with (the
         // path runs on addresses, not names), and the next ICE restart, which conveys a new
         // set, gives them the new one. A candidate of a staged restart is the next session's.
-        let conveying_closed = (self.local_gathering_complete || self.selected_pair.is_some())
+        let conveying_closed = false
+            && (self.local_gathering_complete || self.selected_pair.is_some())
             && !self.has_pending_restart();
         if conveying_closed {
             for (_, deferred) in &mut self.mdns_deferred_renames {
