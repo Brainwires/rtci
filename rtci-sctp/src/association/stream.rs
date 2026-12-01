@@ -371,6 +371,7 @@ impl Stream<'_> {
         let i_data = self.association.message_interleaving();
         let (p, _) = source.pop_chunk(self.association.max_message_size() as usize);
 
+        let all_streams_reset = self.association.all_streams_reset;
         if let Some(s) = self.association.streams.get_mut(&self.stream_identifier) {
             let (is_buffered_amount_high, mut chunks) =
                 s.packetize(now, &p, ppi, ppid, fragment_size, i_data);
@@ -378,7 +379,7 @@ impl Stream<'_> {
             // data gets no Stream Sequence Number and is queued. It goes out when the answer
             // is in: numbered from 0 if the peer performed the reset, and on from where the
             // stream was if it did not.
-            let held = s.outgoing_reset_pending;
+            let held = s.reset_pending_under(all_streams_reset);
             if held {
                 for c in &mut chunks {
                     c.message_id = Some(id);
@@ -433,14 +434,17 @@ impl Stream<'_> {
     /// chunk, so it is on the same write path as [`write_sctp`](Self::write_sctp).
     pub fn stop(&mut self, now: Instant) -> Result<()> {
         let (mut reset, mut abandon) = (false, false);
+        let all_streams_reset = self.association.all_streams_reset;
         if let Some(s) = self.association.streams.get_mut(&self.stream_identifier) {
             // This side's direction is reset once: not again when the peer's Incoming SSN Reset
             // Request has reset it already.
-            reset = !s.outgoing_reset_started;
+            reset = !s.reset_started_under(all_streams_reset);
             abandon = !s.reads_stopped;
             s.outgoing_reset_started = true;
             s.state = ((s.state as u8) & 0x2).into();
         }
+        // What it holds no longer waits to be read.
+        self.association.note_drain_state(self.stream_identifier);
 
         if abandon {
             // Nothing reads the stream from now on: what it holds, and what still arrives on it
@@ -683,6 +687,10 @@ pub struct StreamState {
     /// A reset of this outgoing stream was asked for and is not answered yet (RFC 6525
     /// 5.1.2 A1).
     pub(crate) outgoing_reset_pending: bool,
+    /// `Association::reset_flag_clock` when `outgoing_reset_pending` was last set or cleared:
+    /// a peer's request for every stream after it sets it again
+    /// ([`StreamState::reset_pending_under`]).
+    pub(crate) pending_clock: u64,
     /// This side has reset its outgoing direction of the stream: at the application's close
     /// (`Stream::stop`), or at the peer's Incoming SSN Reset Request. The peer's reset of its
     /// own direction then completes the close and is not answered with another reset (RFC 8831
@@ -725,12 +733,31 @@ impl StreamState {
             buffered_amount_low: 0,
             buffered_amount_high: u32::MAX as usize,
             outgoing_reset_pending: false,
+            pending_clock: 0,
             outgoing_reset_started: false,
             reads_stopped: false,
             held_writes: vec![],
             ordered_mid: 0,
             unordered_mid: 0,
         }
+    }
+
+    /// Whether a reset of this outgoing stream is pending (RFC 6525 5.1.2 A1): set or cleared
+    /// on its own, or set for every stream held by the peer's Incoming SSN Reset Request for
+    /// every stream `all` (`Association::all_streams_reset`: the generation the streams it
+    /// covers are below, and the flag clock when it came) and not set or cleared since.
+    pub(crate) fn reset_pending_under(&self, all: Option<(u64, u64)>) -> bool {
+        self.outgoing_reset_pending
+            || all.is_some_and(|(generation, clock)| {
+                self.generation < generation && self.pending_clock < clock
+            })
+    }
+
+    /// Whether this side has reset its outgoing direction of the stream: on its own, or by
+    /// the peer's Incoming SSN Reset Request for every stream `all`.
+    pub(crate) fn reset_started_under(&self, all: Option<(u64, u64)>) -> bool {
+        self.outgoing_reset_started
+            || all.is_some_and(|(generation, _)| self.generation < generation)
     }
 
     /// The numbers of the next message of this stream: its Stream Sequence Number (the

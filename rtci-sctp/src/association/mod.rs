@@ -64,7 +64,7 @@ use log::{debug, error, trace, warn};
 pub use reconfig::ReconfigEvent;
 use reconfig::{IncomingResetWaiting, OwnRequest};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -512,6 +512,29 @@ pub struct Association {
     /// reset is in flight: it belongs to the stream as it is after the reset (RFC 6525 5.2.2
     /// E2). Its bytes count against the receive window.
     held_reset_data: held_reset::HeldResetData,
+    /// The streams holding a complete message the application still reads: a peer's reset
+    /// of one waits until it is read (`Association::awaits_drain`).
+    draining_streams: BTreeSet<StreamId>,
+    /// The other streams this side holds.
+    undrained_streams: BTreeSet<StreamId>,
+    /// The peer's Outgoing SSN Reset Requests in `reconfig_requests` performed once and kept
+    /// for streams still to drain, by request sequence number.
+    deferred_resets: FxHashMap<u32, reconfig::DeferredList>,
+    /// The requests of `deferred_resets` naming each stream.
+    deferred_listing: FxHashMap<StreamId, FxHashSet<u32>>,
+    /// The peer's latest Incoming SSN Reset Request for every stream that this side performs
+    /// (RFC 6525 5.2.3): the stream generation it came before (the streams held then have
+    /// lower ones) and `reset_flag_clock` then. It sets each such stream's outgoing reset
+    /// pending (until set or cleared on its own) and started, as a whole (perf-1: each stream
+    /// was flagged, for each such request).
+    all_streams_reset: Option<(u64, u64)>,
+    /// Counts the changes of `StreamState::outgoing_reset_pending` and of `all_streams_reset`.
+    reset_flag_clock: u64,
+    /// The streams whose outgoing reset `all_streams_reset` leaves pending.
+    all_streams_pending: usize,
+    /// The streams that may have a Stream Sequence Number past 0 or an outgoing reset
+    /// pending set on their own (a superset; see `Association::no_stream_touched`).
+    maybe_touched: BTreeSet<StreamId>,
     /// DATA fragments dropped because they could never be part of a complete message
     /// (`ReassemblyQueue::discard_orphans`).
     pub(crate) orphans_dropped: usize,
@@ -845,6 +868,14 @@ impl Default for Association {
             peer_supports_reconfig: true,
             incoming_resets_waiting: HashMap::default(),
             held_reset_data: held_reset::HeldResetData::default(),
+            draining_streams: BTreeSet::new(),
+            undrained_streams: BTreeSet::new(),
+            deferred_resets: FxHashMap::default(),
+            deferred_listing: FxHashMap::default(),
+            all_streams_reset: None,
+            reset_flag_clock: 0,
+            all_streams_pending: 0,
+            maybe_touched: BTreeSet::new(),
             orphans_dropped: 0,
             last_orphan_tsn: None,
             tsn_reset_requested: false,
@@ -1944,6 +1975,10 @@ impl Association {
         }
         if let Some(mut s) = self.streams.remove(&stream_identifier) {
             debug!("[{}] unregister_stream {}", self.side, stream_identifier);
+            self.pending_queue.stream_closed(stream_identifier);
+            if self.covered_by_all_streams_reset(&s) {
+                self.all_streams_pending -= 1;
+            }
             self.closed_stream_bytes_dequeued
                 .insert(stream_identifier, s.bytes_dequeued);
             self.reindex_stream(stream_identifier, s.get_num_bytes_in_reassembly_queue());
@@ -4156,6 +4191,7 @@ impl Association {
                 );
                 self.reassembly_bytes = self.reassembly_bytes.saturating_add(d.user_data.len());
                 self.held_reset_data.push(d.clone());
+                self.refresh_held_reps(d.stream_identifier);
             } else {
                 self.deliver_to_stream(d);
             }
@@ -5497,10 +5533,14 @@ impl Association {
             }));
         }
 
-        let replaced_bytes = self
-            .streams
-            .insert(stream_identifier, s)
-            .map_or(0, |old| old.get_num_bytes_in_reassembly_queue());
+        let replaced = self.streams.insert(stream_identifier, s);
+        if let Some(old) = &replaced
+            && self.covered_by_all_streams_reset(old)
+        {
+            self.all_streams_pending -= 1;
+        }
+        let replaced_bytes = replaced.map_or(0, |old| old.get_num_bytes_in_reassembly_queue());
+        self.pending_queue.stream_opened(stream_identifier);
         self.reindex_stream(stream_identifier, replaced_bytes);
 
         Some(Stream {
@@ -5614,6 +5654,7 @@ impl Association {
         }
         self.reindex_parts(id, readable);
         self.note_stream_index(id);
+        self.note_drain_state(id);
     }
 
     /// Checks each stream readable in parts again at the current partial delivery threshold.
@@ -7207,6 +7248,7 @@ impl Association {
             return;
         };
         if s.generation == generation {
+            self.maybe_touched.insert(id);
             self.numbering_dirty.insert(id);
             self.pending_queue.number_head(id, generation, |unordered| {
                 s.next_message_numbers(unordered)

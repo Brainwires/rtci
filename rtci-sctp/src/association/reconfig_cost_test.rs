@@ -200,6 +200,245 @@ fn an_every_stream_request_performed_at_once_looks_at_nothing_held() -> Result<(
     Ok(())
 }
 
+/// The first fragment of an unordered message: a stream holding only it has nothing to read,
+/// so a reset of the stream is performed at once.
+fn first_fragment(tsn: u32, stream: u16) -> ChunkPayloadData {
+    ChunkPayloadData {
+        ending_fragment: false,
+        ..message(tsn, stream, 0)
+    }
+}
+
+/// DATA held on 1,000 streams for an every-stream request whose TSN is not reached, then 500
+/// rounds of: an every-stream request for the TSN after the cumulative TSN, stored, and
+/// performed by the DATA chunk that reaches it. Each round widens the TSNs the every-stream
+/// requests leave released back to those of the first request, which releases nothing: no
+/// held chunk lies in the TSNs gained, and none is looked at. Then the first request's TSN
+/// is reached: everything held is delivered, each stream visited once.
+#[test]
+fn an_every_stream_request_performed_later_visits_only_what_it_releases() -> Result<()> {
+    const STREAMS: u16 = 1000;
+    const ROUNDS: u32 = 500;
+    const GAP: u32 = 2000;
+    const REACHER: u16 = 3000;
+    let mut a = receiver();
+    let base = a.peer_last_tsn;
+    let slt = base.wrapping_add(GAP);
+    a.handle_reconfig(&outgoing(base.wrapping_add(1), slt, vec![]))?;
+    for i in 0..STREAMS {
+        a.handle_data(&message(
+            slt.wrapping_add(1 + u32::from(i)),
+            i,
+            (i % 251) as u8,
+        ))?;
+    }
+    assert_eq!(
+        usize::from(STREAMS),
+        a.held_reset_data.len(),
+        "precondition: held"
+    );
+
+    let before = reset_work();
+    for i in 0..ROUNDS {
+        let tsn = base.wrapping_add(1 + i);
+        a.handle_reconfig(&outgoing(base.wrapping_add(2 + i), tsn, vec![]))?;
+        assert_eq!(
+            2,
+            a.reconfig_requests.len(),
+            "precondition: round {i} stored"
+        );
+        a.handle_data(&first_fragment(tsn, REACHER))?;
+        assert_eq!(tsn, a.peer_last_tsn, "precondition: round {i} reached");
+        assert_eq!(
+            1,
+            a.reconfig_requests.len(),
+            "precondition: round {i} performed"
+        );
+    }
+    let work = reset_work() - before;
+    assert_eq!(
+        usize::from(STREAMS),
+        a.held_reset_data.len(),
+        "nothing released"
+    );
+    bound(
+        "every-stream requests performed later with DATA held on 1000 streams",
+        work,
+        64 * ROUNDS as usize,
+        usize::from(STREAMS) * 4 * ROUNDS as usize,
+    );
+
+    // The gap filled up to the first request's TSN: it is performed and releases all.
+    let before = reset_work();
+    for i in ROUNDS..GAP {
+        a.handle_data(&first_fragment(base.wrapping_add(1 + i), REACHER))?;
+    }
+    let release = reset_work() - before;
+    assert!(a.held_reset_data.is_empty(), "everything released");
+    for i in 0..STREAMS {
+        let chunks = a
+            .stream(i)?
+            .read_sctp()?
+            .expect("the message held, delivered");
+        let mut buf = [0u8; 4];
+        let n = chunks.read(&mut buf)?;
+        assert_eq!(&[(i % 251) as u8][..], &buf[..n], "stream {i}");
+    }
+    bound(
+        "the first request reached: everything held released",
+        release,
+        8 * usize::from(STREAMS) + 2 * (GAP - ROUNDS) as usize + 64,
+        usize::from(STREAMS),
+    );
+    Ok(())
+}
+
+/// 4,000 streams with nothing to read, then 60 every-stream requests whose TSN is not
+/// reached: each is stored, and looks at no stream.
+#[test]
+fn an_every_stream_request_waiting_for_its_tsn_looks_at_no_stream() -> Result<()> {
+    const STREAMS: u16 = 4000;
+    const REQUESTS: u32 = 60;
+    let mut a = receiver();
+    let base = a.peer_last_tsn;
+    for i in 0..STREAMS {
+        a.handle_data(&first_fragment(base.wrapping_add(1 + u32::from(i)), i))?;
+    }
+    let cum = a.peer_last_tsn;
+    assert_eq!(usize::from(STREAMS), a.streams.len(), "precondition");
+    let before = reset_work();
+    for k in 0..REQUESTS {
+        a.handle_reconfig(&outgoing(
+            cum.wrapping_add(1 + k),
+            cum.wrapping_add(10),
+            vec![],
+        ))?;
+    }
+    let work = reset_work() - before;
+    assert_eq!(
+        REQUESTS as usize,
+        a.reconfig_requests.len(),
+        "precondition: each stored"
+    );
+    assert_eq!(usize::from(STREAMS), a.streams.len(), "none performed");
+    bound(
+        "every-stream requests waiting for their TSN over 4000 streams",
+        work,
+        REQUESTS as usize * (REQUESTS as usize + 16),
+        REQUESTS as usize * usize::from(STREAMS),
+    );
+    Ok(())
+}
+
+/// 2,000 streams each holding a message the application has not read, and 60 every-stream
+/// requests performed at once: each is kept for the 2,000 streams. Then the application
+/// reads the streams one by one: each read performs each request's reset of that stream,
+/// and none looks at the streams still to drain again.
+#[test]
+fn streams_still_to_drain_are_not_looked_at_again_as_others_drain() -> Result<()> {
+    const STREAMS: u16 = 2000;
+    const REQUESTS: u32 = 60;
+    let mut a = receiver();
+    let base = a.peer_last_tsn;
+    for i in 0..STREAMS {
+        a.handle_data(&message(base.wrapping_add(1 + u32::from(i)), i, 1))?;
+    }
+    let cum = a.peer_last_tsn;
+    let before = reset_work();
+    for k in 0..REQUESTS {
+        a.handle_reconfig(&outgoing(cum.wrapping_add(1 + k), cum, vec![]))?;
+    }
+    let kept = reset_work() - before;
+    assert_eq!(
+        REQUESTS as usize,
+        a.reconfig_requests.len(),
+        "precondition: each kept"
+    );
+    eprintln!(
+        "60 every-stream requests kept for 2000 streams to drain: {kept} reset work units \
+         (each lists the streams once)"
+    );
+
+    let before = reset_work();
+    for i in 0..STREAMS {
+        let chunks = a.stream(i)?.read_sctp()?;
+        assert!(
+            chunks.is_some(),
+            "precondition: stream {i} held its message"
+        );
+    }
+    let work = reset_work() - before;
+    assert!(
+        a.reconfig_requests.is_empty(),
+        "every request performed once its streams drained"
+    );
+    let n = usize::from(STREAMS) * REQUESTS as usize;
+    bound(
+        "2000 streams drained under 60 kept every-stream requests",
+        work,
+        8 * n,
+        n * usize::from(STREAMS) / 2,
+    );
+    Ok(())
+}
+
+/// 4,000 streams, one of which has sent, then 60 Incoming SSN Reset Requests of the peer
+/// naming no stream (every stream), and the send queue run: each request is handled, and its
+/// resets leave, without a look at each stream.
+#[test]
+fn an_incoming_request_for_every_stream_looks_at_no_stream() -> Result<()> {
+    const STREAMS: u16 = 4000;
+    const REQUESTS: u32 = 60;
+    let mut a = receiver();
+    a.peer_supports_reconfig = true;
+    let base = a.peer_last_tsn;
+    for i in 0..STREAMS {
+        a.handle_data(&message(base.wrapping_add(1 + u32::from(i)), i, 1))?;
+    }
+    let now = Instant::now();
+    a.stream(0)?.write_sctp(
+        now,
+        &Bytes::from_static(b"x"),
+        PayloadProtocolIdentifier::Binary,
+    )?;
+    let _ = a.gather_outbound(now);
+    assert_eq!(
+        1, a.streams[&0].sequence_number,
+        "precondition: stream 0 sent"
+    );
+    let rsn = a.peer_last_tsn.wrapping_add(1);
+    let before = reset_work();
+    for k in 0..REQUESTS {
+        let packets = a.handle_reconfig(&chunk_of(ParamIncomingResetRequest {
+            reconfig_request_sequence_number: rsn.wrapping_add(k),
+            stream_identifiers: vec![],
+        }))?;
+        assert!(
+            packets.is_empty(),
+            "precondition: request {k} not answered at once"
+        );
+    }
+    assert_eq!(
+        REQUESTS as usize,
+        a.incoming_resets_waiting.len(),
+        "precondition: each accepted"
+    );
+    let _ = a.gather_outbound(now);
+    let work = reset_work() - before;
+    let answers = a.reconfig_queue.len() + usize::from(a.reconfig_in_flight.is_some());
+    assert_eq!(
+        REQUESTS as usize, answers,
+        "precondition: each answered once its resets left"
+    );
+    bound(
+        "60 Incoming SSN Reset Requests for every stream of 4000",
+        work,
+        16 * REQUESTS as usize,
+        2 * usize::from(STREAMS) * REQUESTS as usize,
+    );
+    Ok(())
+}
+
 /// 50 requests for 200 streams each (streams this side holds no state for), performed at
 /// once: each is answered by resetting this side's direction too, and with a request in
 /// flight the echoes join one waiting request of up to 10,000 streams. Each stream joining

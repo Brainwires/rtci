@@ -165,7 +165,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fast Retransmit and T3 gathers, the renege), the range queries of `queue/tsn_ranges.rs`
   against the sorted list; bench `SCTP/sack-pattern/*`.
   Performance: sctp-peer-cost
-- **Six more SCTP paths a peer could make the association repeat no longer cost a pass over
+- **Nine more SCTP paths a peer could make the association repeat no longer cost a pass over
   every stream or every queued message** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 section
   6.9, RFC 6525 sections 5.1.2, 5.2.2 and 5.2.4). rtci 0.5.0 and earlier are affected. With the
   receive window closed and nothing readable, every DATA chunk checked every stream holding
@@ -184,11 +184,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reset had; now the messages of a stream reset take their numbers as they reach the head of
   the queue, from the counters the stream had (the same numbers, model-checked against
   numbering them at once), and an SSN/TSN reset visits each stream with such messages once.
+  An Incoming SSN Reset Request naming no stream (every stream) flagged every stream and
+  queued a reset on each in the send queue, for each request; now the streams are flagged as a
+  whole and the resets wait as one group, which leaves where the resets would have (the
+  answers are queued in the same order; model-checked against a reset queued on each stream).
+  An Outgoing SSN Reset Request for every stream collected and sorted every stream, also while
+  its TSN was not reached; now the streams to reset and those still to drain are kept in order
+  as they change, and a request kept for streams the application has not read resets only the
+  streams that drained since, where it looked at all of its streams again each time one
+  drained. When the TSNs the every-stream requests hold widened, every stream holding DATA back
+  for a reset was looked at with every stored request; now only the streams with a chunk in the
+  TSNs gained that no request naming them holds.
   Tests: `rtci-sctp/src/association/further_cost_test.rs`,
   `pending_queue::tests::numbering_as_messages_reach_the_head_numbers_as_numbering_at_once_did`,
+  `pending_queue::tests::a_group_of_resets_leaves_as_a_marker_on_each_stream_would`,
   `reconfig_cost_test.rs::{an_every_stream_request_performed_at_once_looks_at_nothing_held,
   echoed_streams_join_the_waiting_request_by_set,
-  an_ssn_tsn_reset_visits_only_the_streams_whose_numbers_changed}`.
+  an_ssn_tsn_reset_visits_only_the_streams_whose_numbers_changed,
+  an_every_stream_request_performed_later_visits_only_what_it_releases,
+  an_every_stream_request_waiting_for_its_tsn_looks_at_no_stream,
+  streams_still_to_drain_are_not_looked_at_again_as_others_drain,
+  an_incoming_request_for_every_stream_looks_at_no_stream}`.
   Performance: sctp-peer-cost
 - **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
   (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row

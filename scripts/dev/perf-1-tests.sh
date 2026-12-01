@@ -57,6 +57,13 @@ t -p rtci-sctp --lib send_cost_test:: -- --nocapture
 t -p rtci-sctp --lib further_cost_test:: -- --nocapture
 # Round 11: the messages of a stream reset numbered at the head, against numbering at once.
 t -p rtci-sctp --lib queue::pending_queue::tests::numbering_as_messages_reach_the_head
+# Round 12: the resets of an Incoming SSN Reset Request for every stream as one group, against
+# a marker on each stream; the reset requests' neighbours.
+t -p rtci-sctp --lib queue::pending_queue::tests::a_group_of_resets_leaves
+t -p rtci-sctp --lib reconfig_test::
+t -p rtci-sctp --lib stream_reset_test::
+t -p rtci-sctp --lib stream_reconfig_test::
+t -p rtci-sctp --lib reset_answer_test::
 t -p rtci-sctp --lib sack_gap_cost_test::
 t -p rtci-sctp --lib sack_validation_test::
 if [ "${1:-}" = sctp-cost ]; then

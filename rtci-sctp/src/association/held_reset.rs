@@ -6,11 +6,18 @@
 //! chunks are ordered by TSN, the TSNs a stream may release are one arc of the TSN circle (the
 //! TSNs no request covering the stream holds: [`TsnArc::released_by`]), and a release looks
 //! only at the streams whose requests changed, taking out the chunks in the arc.
+//!
+//! When the arc of the every-stream requests widens (one of them is performed later), the
+//! chunks it may release lie in the TSNs it gained, and of each stream only those that no
+//! request naming the stream holds. Each stream keeps, of those chunks still outside the
+//! arc, the first after the arc's end and the last before its start (its `reps`); the
+//! widening looks up the reps in the TSNs gained, so it visits only streams it releases a
+//! chunk of (perf-1: every stream holding held DATA was visited, with every stored request).
 
 use crate::association::stream::StreamId;
 use crate::chunk::chunk_payload_data::ChunkPayloadData;
 use rustc_hash::FxHashMap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The number of TSNs.
 const CIRCLE: u64 = 1 << 32;
@@ -47,6 +54,50 @@ impl TsnArc {
     #[cfg(test)]
     fn contains(self, tsn: u32) -> bool {
         u64::from(tsn.wrapping_sub(self.start)) < self.len
+    }
+
+    /// The TSNs not in the arc.
+    fn complement(self) -> TsnArc {
+        TsnArc {
+            start: self.start.wrapping_add(self.len as u32),
+            len: CIRCLE - self.len,
+        }
+    }
+
+    /// The TSNs in both arcs, of any lengths: at most two arcs, in the order they come in
+    /// going round from `self`'s start.
+    fn meet(self, other: TsnArc) -> Vec<TsnArc> {
+        if self.len == 0 || other.len == 0 {
+            return vec![];
+        }
+        // Offsets from `self.start`: `self` is [0, self.len), `other` [d, d + other.len)
+        // taken round the circle, which is at most two intervals below CIRCLE.
+        let d = u64::from(other.start.wrapping_sub(self.start));
+        let end = d + other.len;
+        let mut parts = vec![];
+        if end > CIRCLE {
+            parts.push((0, end - CIRCLE));
+        }
+        parts.push((d, end.min(CIRCLE)));
+        parts
+            .into_iter()
+            .filter_map(|(low, high)| {
+                let high = high.min(self.len);
+                (low < high).then(|| TsnArc {
+                    start: self.start.wrapping_add(low as u32),
+                    len: high - low,
+                })
+            })
+            .collect()
+    }
+
+    /// The TSNs `self` has and `narrower` has not, `narrower` within `self`, at most two
+    /// arcs. Every TSN when `narrower` is empty.
+    pub(crate) fn gained_over(self, narrower: TsnArc) -> Vec<TsnArc> {
+        if narrower.len == 0 {
+            return vec![self];
+        }
+        narrower.complement().meet(self)
     }
 
     /// The TSNs in both. Two arcs of at most 2^31 TSNs (or one of them every TSN) meet in
@@ -89,10 +140,35 @@ impl TsnArc {
     }
 }
 
+/// The first chunk of `held` in `arc`, going round from the arc's start.
+fn first_in(held: &BTreeMap<(u32, u64), ChunkPayloadData>, arc: TsnArc) -> Option<u32> {
+    arc.ranges().into_iter().find_map(|(low, high)| {
+        held.range((low, 0)..=(high, u64::MAX))
+            .next()
+            .map(|(&(tsn, _), _)| tsn)
+    })
+}
+
+/// The last chunk of `held` in `arc`, going round from the arc's start.
+fn last_in(held: &BTreeMap<(u32, u64), ChunkPayloadData>, arc: TsnArc) -> Option<u32> {
+    arc.ranges().into_iter().rev().find_map(|(low, high)| {
+        held.range((low, 0)..=(high, u64::MAX))
+            .next_back()
+            .map(|(&(tsn, _), _)| tsn)
+    })
+}
+
 /// The held DATA chunks, per stream, keyed by (TSN, arrival).
 #[derive(Debug, Default)]
 pub(crate) struct HeldResetData {
     by_stream: FxHashMap<StreamId, BTreeMap<(u32, u64), ChunkPayloadData>>,
+    /// Of each stream, among its chunks that no request naming it holds (in its named arc)
+    /// and that the every-stream arc does not release, the first after the every-stream
+    /// arc's end and the last before its start (the same chunk when there is one). See
+    /// [`HeldResetData::set_reps`].
+    reps: FxHashMap<StreamId, (u32, u32)>,
+    /// The reps, by TSN.
+    rep_index: BTreeSet<(u32, StreamId)>,
     next: u64,
     len: usize,
 }
@@ -125,9 +201,71 @@ impl HeldResetData {
         self.by_stream.contains_key(&stream)
     }
 
+    /// Brings the reps of `stream` up to date: `every` is the arc the every-stream requests
+    /// leave released (neither empty nor every TSN for a stream to have reps), `named` the
+    /// arc the requests naming the stream leave released. The chunks a widening of `every`
+    /// can release are those in `named` outside `every`; a widening adds TSNs at the arc's
+    /// ends, so the first of them it reaches is the one after the end, or the one before the
+    /// start. Called after every change of the stream's chunks or of `named`, and after a
+    /// widening for each stream it released chunks of; narrowing `every` changes no rep,
+    /// since the chunks it gives up were released (none of them is held).
+    pub(crate) fn set_reps(&mut self, stream: StreamId, every: TsnArc, named: TsnArc) {
+        if let Some((first, last)) = self.reps.remove(&stream) {
+            self.rep_index.remove(&(first, stream));
+            self.rep_index.remove(&(last, stream));
+        }
+        if every.len == 0 || every.len == CIRCLE {
+            return;
+        }
+        let Some(held) = self.by_stream.get(&stream) else {
+            return;
+        };
+        let parts = every.complement().meet(named);
+        let first = parts.iter().find_map(|arc| first_in(held, *arc));
+        let last = parts.iter().rev().find_map(|arc| last_in(held, *arc));
+        if let (Some(first), Some(last)) = (first, last) {
+            self.reps.insert(stream, (first, last));
+            self.rep_index.insert((first, stream));
+            self.rep_index.insert((last, stream));
+        }
+    }
+
+    /// The streams with a rep in one of `arcs`; `visit` is called once per range looked up
+    /// and once per rep found.
+    pub(crate) fn streams_with_reps_in(
+        &self,
+        arcs: &[TsnArc],
+        mut visit: impl FnMut(),
+    ) -> Vec<StreamId> {
+        let mut found = vec![];
+        let mut seen = rustc_hash::FxHashSet::default();
+        for arc in arcs {
+            for (low, high) in arc.ranges() {
+                visit();
+                for &(_, stream) in self.rep_index.range((low, 0)..=(high, StreamId::MAX)) {
+                    visit();
+                    if seen.insert(stream) {
+                        found.push(stream);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether `stream` holds a chunk in `arc`.
+    #[cfg(test)]
+    pub(crate) fn holds_in(&self, stream: StreamId, arc: TsnArc) -> bool {
+        self.by_stream
+            .get(&stream)
+            .is_some_and(|held| first_in(held, arc).is_some())
+    }
+
     /// Takes out every chunk (in no particular order).
     pub(crate) fn take_all(&mut self) -> Vec<ChunkPayloadData> {
         self.len = 0;
+        self.reps.clear();
+        self.rep_index.clear();
         std::mem::take(&mut self.by_stream)
             .into_values()
             .flat_map(BTreeMap::into_values)
