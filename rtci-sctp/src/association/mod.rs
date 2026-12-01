@@ -4021,6 +4021,16 @@ impl Association {
         // takes then is acknowledged at once.
         let window_was_closed = self.last_advertised_window == 0;
         let mut taken_through_closed_window = false;
+        if can_push
+            && window_was_closed
+            && self
+                .payload_queue
+                .get_last_tsn_received()
+                .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn))
+        {
+            // RFC 9260 6.2's case for the zero window renege, whether or not it is taken.
+            self.stats.inc_closed_window_gap_fills();
+        }
         if can_push {
             if self.get_or_create_stream(d.stream_identifier).is_some() {
                 // RFC 9260 6.2: "When the receiver's advertised window is 0, ... if the new

@@ -14,6 +14,7 @@ pub struct AssociationStats {
     t3_wait_ms: u64,
     n_sack_losses: u64,
     n_reneged: u64,
+    n_closed_window_gap_fills: u64,
 }
 
 impl AssociationStats {
@@ -168,6 +169,20 @@ impl AssociationStats {
         self.n_reneged
     }
 
+    /// Counts one DATA chunk that arrived below the largest TSN received while the window
+    /// last advertised was 0.
+    pub fn inc_closed_window_gap_fills(&mut self) {
+        self.n_closed_window_gap_fills += 1;
+    }
+
+    /// The DATA chunks, new to this receiver, that arrived with a TSN below the largest TSN
+    /// received while the window it last advertised was 0: RFC 9260 6.2's case for the zero
+    /// window renege, counted whether or not `TransportConfig::with_zero_window_renege` takes
+    /// it. A gap filled while the window was open is not counted (and not reneged for).
+    pub fn get_num_closed_window_gap_fills(&mut self) -> u64 {
+        self.n_closed_window_gap_fills
+    }
+
     /// Zeroes every counter.
     pub fn reset(&mut self) {
         self.n_datas = 0;
@@ -183,5 +198,6 @@ impl AssociationStats {
         self.t3_wait_ms = 0;
         self.n_sack_losses = 0;
         self.n_reneged = 0;
+        self.n_closed_window_gap_fills = 0;
     }
 }
