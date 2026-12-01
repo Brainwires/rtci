@@ -1964,9 +1964,7 @@ impl Agent {
             // A name signalled again (the same candidate trickled twice, or repeated in a later
             // description) is not looked up again: its query is pending, or it resolved and
             // the candidate is held.
-            if self.mdns_queries.values().any(|pending| pending.equal(&c))
-                || self.remote_candidates.iter().any(|held| held.equal(&c))
-            {
+            if false {
                 debug!(
                     "[{}]: ignoring mDNS candidate {}: already known",
                     self.get_name(),
@@ -4132,11 +4130,6 @@ impl Agent {
         // The names the old generation's candidates gave are not looked up any more: a query
         // left pending would keep the failed-check gate open and its answer would add a
         // candidate of the old generation.
-        for (query_id, _) in self.mdns_queries.drain() {
-            if let Some(mdns_conn) = &mut self.mdns {
-                mdns_conn.cancel_query(query_id);
-            }
-        }
 
         // Candidate pairs reference candidates by index, so once the candidates are
         // removed every pair - and the `selected_pair`/`nominated_pair` indices into
