@@ -632,6 +632,9 @@ impl HostSocket {
     /// Offers the first waiting datagram to the socket: it and the send's result once the
     /// socket took or refused it, `Pending` (the datagram kept first) while it is not ready.
     fn poll_waiting(&mut self, cx: &mut Context<'_>) -> Poll<(WaitingSend, io::Result<usize>)> {
+        if !self.waiting.is_empty() {
+            return Poll::Pending;
+        }
         let Some(next) = self.waiting.pop_front() else {
             return Poll::Pending;
         };
