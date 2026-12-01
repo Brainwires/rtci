@@ -4453,6 +4453,8 @@ impl Agent {
         };
 
         let remote_candidate_index = self.find_remote_candidate(remote_addr);
+        // Whether a response answered a live transaction (see `handle_success_response`).
+        let mut answered = false;
         if m.typ.class == CLASS_SUCCESS_RESPONSE || m.typ.class == CLASS_ERROR_RESPONSE {
             // A response: FINGERPRINT when present, MESSAGE-INTEGRITY with the peer's
             // password, no unknown comprehension-required attribute, or it is discarded (RFC
@@ -4497,11 +4499,11 @@ impl Agent {
 
             // A response is matched to its request by transaction id (RFC 8445 Section
             // 7.2.5); where it came from is then checked against where the request went.
-            if m.typ.class == CLASS_SUCCESS_RESPONSE {
-                self.handle_success_response(now, m, local_index, remote_addr);
+            answered = if m.typ.class == CLASS_SUCCESS_RESPONSE {
+                self.handle_success_response(now, m, local_index, remote_addr)
             } else {
-                self.handle_error_response(now, m, remote_addr);
-            }
+                self.handle_error_response(now, m, remote_addr)
+            };
 
             if remote_candidate_index.is_none() {
                 warn!(
@@ -4533,8 +4535,11 @@ impl Agent {
         {
             remote.seen(now, false);
             // Responses reaching here passed MESSAGE-INTEGRITY; indications did not and carry
-            // none.
-            if m.typ.class != CLASS_INDICATION {
+            // none. A signed response is evidence of the peer only when it answered a live
+            // transaction: one replayed after its transaction ended (a captured success
+            // response sent again) passes MESSAGE-INTEGRITY all the same, and used to keep
+            // `last_authenticated`, and with it a nomination and the consent check, alive.
+            if answered {
                 remote.last_authenticated = Some(now);
             }
         }

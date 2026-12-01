@@ -249,6 +249,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`rtci-dtls/src/fragment_buffer/fragment_buffer_robustness_test.rs`),
   `fragmented_handshake_completes_despite_junk` (`rtci-dtls/src/endpoint.rs`, ported). Found by
   comparing with webrtc-rs/rtc upstream commit 1cc463d5a40244326ae0cb985b89822f6c5803de.
+- **A replayed ICE success response no longer keeps a path alive** (`fix/upstream-2`; RFC 7675
+  section 5.1, RFC 8445 section 7.2.5; low: replay of a captured signed response). rtci 0.5.0
+  and earlier are affected. Any Binding success or error response that passed
+  MESSAGE-INTEGRITY from a known remote address set the remote candidate's
+  `last_authenticated`, whether or not it answered a live transaction, so a response captured
+  on the path and sent again after its transaction ended kept the nomination
+  (`nomination_is_alive`), the pair switch and the consent check of a selected pair treating
+  the peer as heard from, past consent expiry. Pair consent itself was matched by transaction
+  and unaffected. `handle_success_response` and `handle_error_response` now report whether the
+  response answered a live transaction from the address its request went to, and only then is
+  `last_authenticated` refreshed. Test: `test_a_replayed_success_response_does_not_refresh_consent`
+  (`rtci-ice/src/agent/agent_rfc7675_test.rs`). Found by comparing with webrtc-rs/rtc upstream
+  commit 2299a15dfb77f452974c95ecb9877a31aaef67fc.
 
 ### Fixed
 
