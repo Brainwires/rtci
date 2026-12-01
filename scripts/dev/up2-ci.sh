@@ -5,18 +5,30 @@
 # head must pass and the mutation fail.
 #
 #   bash scripts/dev/up2-ci.sh all     # every group, head and mutation
+#   bash scripts/dev/up2-ci.sh pair <n> # group n, head and mutation
 #   bash scripts/dev/up2-ci.sh <1-7>   # one group's tests in the current tree
 #
 # The mutation commits do not hold this script, so `all` runs a copy of it from outside the
 # tree.
 set -uo pipefail
 
-# The head the mutations were made from (the fixes and their tests, nothing after).
-HEAD_SHA=12d20923bf743bba31cc5096cc3d54ffa9fc0704
+# The head each mutation was made from (the fixes and their tests, nothing after), and the
+# mutation. Group 2's pair is later: its endpoint test moved to MTU 128 (171d47c6), so
+# mut/up2-2b replaces mut/up2-2 (a0ec9633).
+HEADS=(
+    ""
+    12d20923bf743bba31cc5096cc3d54ffa9fc0704
+    171d47c62cc4e916a37b5d126cc837f0ceea1991
+    12d20923bf743bba31cc5096cc3d54ffa9fc0704
+    12d20923bf743bba31cc5096cc3d54ffa9fc0704
+    12d20923bf743bba31cc5096cc3d54ffa9fc0704
+    12d20923bf743bba31cc5096cc3d54ffa9fc0704
+    12d20923bf743bba31cc5096cc3d54ffa9fc0704
+)
 MUTATIONS=(
     ""
     0a03d445b776f52882f0bbfa343724a6055322f9 # 1 sctp handler: drained messages
-    a0ec9633e233529a541e111f6e51db88ed7c8e4d # 2 dtls fragment buffer
+    05db4b107a4958dd916eea12aa75bbd9643b6920 # 2 dtls fragment buffer (mut/up2-2b)
     a3f51c9448ceb224221324455b9bf0155e04bfd0 # 3 ice replayed success response
     42ba22a473f88fa4e9b74974bcf21621c850d3aa # 4 ice mDNS restart / duplicates
     bb7e4ceb014d6228769c4972971136eb281b58e4 # 5 mid after isize::MAX
@@ -43,17 +55,20 @@ group() {
     esac
 }
 
-case ${1:-all} in
-all)
+pairs() {
     root=$(git rev-parse --show-toplevel) || exit 2
     copy=$(mktemp "${TMPDIR:-/tmp}/up2-ci.XXXXXX") || exit 2
     cp "$0" "$copy"
-    for n in 1 2 3 4 5 6 7; do
+    for n in "$@"; do
         echo "##### group $n"
-        bash "$root/scripts/dev/run-at-commits.sh" "bash $copy $n" "$HEAD_SHA" "${MUTATIONS[$n]}" |
-            grep -E '^VERDICT|^===|FAILED|panicked'
+        bash "$root/scripts/dev/run-at-commits.sh" "bash $copy $n" "${HEADS[$n]}" \
+            "${MUTATIONS[$n]}" | grep -E '^VERDICT|^===|FAILED|panicked'
     done
     rm -f "$copy"
-    ;;
+}
+
+case ${1:-all} in
+all) pairs 1 2 3 4 5 6 7 ;;
+pair) pairs "$2" ;;
 *) group "$1" ;;
 esac
