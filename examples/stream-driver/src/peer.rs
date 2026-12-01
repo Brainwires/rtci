@@ -1137,7 +1137,7 @@ impl PeerDriver {
         let mut cx = Context::from_waker(Waker::noop());
         match host.poll_transmit(&mut cx, &waiting) {
             Poll::Ready(result) => self.book_send(index, &waiting, result),
-            Poll::Pending => host.waiting.push_back(waiting),
+            Poll::Pending => self.book_send(index, &waiting, Err(io::ErrorKind::WouldBlock.into())),
         }
     }
 
