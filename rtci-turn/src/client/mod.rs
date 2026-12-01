@@ -93,7 +93,7 @@ use crate::proto::chandata::*;
 /// address (`::ffff:a.b.c.d`, how a dual-stack socket reports an IPv4 source) being the IPv4
 /// address it maps.
 fn same_transport_address(a: SocketAddr, b: SocketAddr) -> bool {
-    a.ip().to_canonical() == b.ip().to_canonical() && a.port() == b.port()
+    a == b
 }
 use crate::proto::channum::ChannelNumber;
 use crate::proto::connid::ConnectionId;
