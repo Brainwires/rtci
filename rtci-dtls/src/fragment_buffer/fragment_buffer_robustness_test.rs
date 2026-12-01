@@ -311,8 +311,10 @@ fn junk_under_the_expected_message_does_not_lock_the_genuine_one_out() -> Result
     for same_reading in [false, true] {
         let mut f = FragmentBuffer::new();
         for i in 0..300u32 {
+            // Same reading: other bytes everywhere but offset 0, so the junk never makes a
+            // message of its own.
             let (handshake_type, length, offset) = if same_reading {
-                (11, 150, i % 150)
+                (11, 150, 1 + i % 149)
             } else {
                 (11, 1000, i)
             };

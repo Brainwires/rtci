@@ -1583,7 +1583,13 @@ mod tests {
                 }
                 now += std::time::Duration::from_secs(2);
                 client.handle_timeout(server_addr(), now)?;
-                server.handle_timeout(client_addr(), now)?;
+                // A server holds no association for the client's address until the cookie
+                // exchange is through (or while an unverified one is gone): that is not a
+                // failure of the handshake, which the assertion below judges.
+                match server.handle_timeout(client_addr(), now) {
+                    Ok(()) | Err(Error::InvalidRemoteAddress(_)) => {}
+                    Err(err) => return Err(err),
+                }
             }
             assert!(
                 client_complete && server_complete,

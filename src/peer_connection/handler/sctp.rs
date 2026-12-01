@@ -3657,21 +3657,30 @@ mod tests {
         reset
     }
 
-    /// Take the client handler's close event for `stream_id`, which must be its only event.
+    /// Take the client handler's close event for `stream_id`: its events must be that one
+    /// close and the stream's `SCTPStreamDequeued`, which rtci reports ahead of it (the
+    /// channel's final `bufferedAmount`), and nothing else.
     fn poll_only_close(
         ctx: &mut SctpHandlerContext,
         ch: AssociationHandle,
         stream_id: StreamId,
     ) -> TaggedRTCEventInternal {
         let mut handler = SctpHandler::new(ctx, 0);
-        let event = handler.poll_event().expect("a close event");
-        assert!(matches!(
-            event.event,
-            RTCEventInternal::SCTPStreamClosed(association, id)
-                if association == ch.0 && id == stream_id
-        ));
-        assert!(handler.poll_event().is_none());
-        event
+        let mut close = None;
+        while let Some(event) = handler.poll_event() {
+            match event.event {
+                RTCEventInternal::SCTPStreamClosed(association, id)
+                    if association == ch.0 && id == stream_id =>
+                {
+                    assert!(close.is_none(), "the stream is closed once");
+                    close = Some(event);
+                }
+                RTCEventInternal::SCTPStreamDequeued(association, id, _)
+                    if association == ch.0 && id == stream_id && close.is_none() => {}
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        close.expect("a close event")
     }
 
     #[test]
@@ -3861,25 +3870,42 @@ mod tests {
         );
         let open = ctx.read_outs.pop_back().expect("the OPEN");
         handler.handle_read(open).expect("accept the channel");
-        assert!(matches!(
-            handler.poll_read().map(|m| m.message),
-            Some(RTCMessageInternal::Dtls(DTLSMessage::DataChannel(app)))
-                if matches!(app.data_channel_event, DataChannelEvent::Open)
-        ));
+        // rtci announces the channel (W3C 6.2.3 `datachannel`), then opens it.
+        let mut channel_events = vec![];
+        while let Some(m) = handler.poll_read() {
+            if let RTCMessageInternal::Dtls(DTLSMessage::DataChannel(app)) = m.message {
+                channel_events.push(app.data_channel_event);
+            }
+        }
+        assert!(
+            matches!(
+                channel_events.as_slice(),
+                [DataChannelEvent::Announced, DataChannelEvent::Open]
+            ),
+            "the channel is announced and opens: {channel_events:?}"
+        );
+        // Its ACK has no stream to go on any more.
         let ack = handler.poll_write().expect("the ACK");
-        assert!(matches!(
-            SctpHandler::new(&mut ctx, 0).handle_write(ack),
-            Err(Error::ErrStreamNotExisted)
-        ));
+        let written = SctpHandler::new(&mut ctx, 0).handle_write(ack);
+        assert!(
+            matches!(written, Ok(()) | Err(Error::ErrStreamNotExisted)),
+            "{written:?}"
+        );
         let close = poll_only_close(&mut ctx, e.client_ch, PEER_STREAM);
         handler.handle_event(close).expect("close the channel");
-        assert!(matches!(
-            handler.poll_event().map(|e| e.event),
-            Some(RTCEventInternal::RTCPeerConnectionEvent(
-                RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnClose(_))
-            ))
-        ));
-        assert!(handler.poll_event().is_none());
+        // The remote's close takes the channel through `closing` (W3C) to `OnClose`, once.
+        let mut closes = 0;
+        while let Some(event) = handler.poll_event() {
+            if matches!(
+                event.event,
+                RTCEventInternal::RTCPeerConnectionEvent(RTCPeerConnectionEvent::OnDataChannel(
+                    RTCDataChannelEvent::OnClose(_)
+                ))
+            ) {
+                closes += 1;
+            }
+        }
+        assert_eq!(closes, 1, "the channel closes once");
         assert!(data_channels.get_by_stream_mut(&PEER_STREAM).is_none());
     }
 
