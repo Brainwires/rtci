@@ -335,3 +335,53 @@ fn the_certificates_cannot_change_and_are_reported() -> Result<()> {
     );
     Ok(())
 }
+
+fn pooled(
+    pool: u8,
+    servers: &[&str],
+    policy: RTCIceTransportPolicy,
+) -> crate::peer_connection::configuration::RTCConfiguration {
+    RTCConfigurationBuilder::new()
+        .with_ice_servers(servers.iter().map(|url| server(url)).collect())
+        .with_ice_transport_policy(policy)
+        .with_ice_candidate_pool_size(pool)
+        .build()
+}
+
+/// RFC 9429 section 4.1.18: new servers, or a new candidate policy, set after gathering began
+/// flag needs-ice-restart (W3C [[LocalIceCredentialsToReplace]]); before the first local
+/// description an open candidate pool takes them in itself instead (its candidates are
+/// discarded and gathered anew, or filtered; nothing it gathered was conveyed), so the first
+/// offer is no ICE restart. The bit is internal: `ice_restart_pending` is what `create_offer`
+/// and the negotiation-needed check read. Without a pool the same change sets it (control).
+#[test]
+fn an_open_pool_takes_new_servers_or_a_new_policy_without_an_ice_restart() -> Result<()> {
+    const OLD: [&str; 2] = ["stun:192.0.2.30:3478", "turn:192.0.2.20:3478"];
+    const NEW: [&str; 2] = ["stun:192.0.2.31:3478", "turn:192.0.2.21:3478"];
+    for pool in [1u8, 0] {
+        for (servers, policy) in [
+            (NEW, RTCIceTransportPolicy::All),
+            (OLD, RTCIceTransportPolicy::Relay),
+        ] {
+            let mut pc = RTCPeerConnectionBuilder::new()
+                .with_configuration(pooled(pool, &OLD, RTCIceTransportPolicy::All))
+                .build(Instant::now())?;
+            pc.add_local_candidate(host_candidate(5000)?)?;
+            assert!(!pc.ice_restart_pending());
+            pc.set_configuration(pooled(pool, &servers, policy))?;
+            let what = format!("pool {pool}, servers {servers:?}, policy {policy:?}");
+            if pool > 0 {
+                assert!(
+                    !pc.ice_restart_pending() && pc.ice_credentials_to_replace.is_empty(),
+                    "{what}: the pool takes it in, no ICE restart flagged"
+                );
+            } else {
+                assert!(
+                    pc.ice_restart_pending(),
+                    "{what}: gathering began (a host candidate), so the restart is flagged"
+                );
+            }
+        }
+    }
+    Ok(())
+}

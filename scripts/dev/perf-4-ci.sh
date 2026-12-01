@@ -24,6 +24,7 @@ t() {
 t -p rtci --no-fail-fast --test ice_candidate_pool --test early_candidates \
     --test set_configuration_needs_ice_restart --test webrtc_pc_signaling_clauses \
     --test jsep_rfc9429_rows --test turn_udp -- --nocapture
+t -p rtci --lib --no-fail-fast set_configuration_test
 t -p rtci-turn --lib --no-fail-fast
 t -p rtci-ice --lib --no-fail-fast
 echo "perf-4-ci: status $status"
