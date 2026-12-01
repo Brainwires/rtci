@@ -230,6 +230,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SACK, looked up for each TSN below the highest acknowledged, are a set instead of a list.
   Performance: sctp-peer-cost
 
+### Fixed
+
+- **Messages already read from SCTP are no longer lost when a read finds their stream gone**
+  (`fix/upstream-2`; RFC 6525 section 5.2.2, RFC 8831 section 6.7). A peer that sends two
+  messages in one datagram raises two `Readable` events; when its stream reset had arrived
+  first and waited for the data, the first drain read both, which completed the reset and
+  removed the stream, and the second event's `conn.stream(id)?` failed with
+  `ErrStreamNotExisted`. Reading a channel's OPEN as the stream's last message did the same
+  through `ErrStreamClosed` from configuring the removed stream. Either error dropped every
+  message drained in that `handle_read`, other streams' included, after SCTP had acknowledged
+  them, and a lost OPEN left a channel with neither `OnOpen` nor `OnClose`. A stale `Readable`
+  is now the end of the stream's data, a removed stream is not configured, and a stream that
+  cannot be read no longer abandons what was drained (`process_association_events`). Tests:
+  `a_stale_readable_after_a_deferred_reset_keeps_the_drained_messages`,
+  `a_stale_readable_after_a_deferred_reset_keeps_another_streams_message`,
+  `an_open_whose_read_removes_the_stream_keeps_the_drained_messages`
+  (`src/peer_connection/handler/sctp.rs`). Found by comparing with webrtc-rs/rtc pull request
+  #345, whose tests these are.
+
 ### Performance
 
 - **Protecting an SRTP packet no longer computes a digest of its whole plaintext**
