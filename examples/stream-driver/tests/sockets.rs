@@ -81,10 +81,7 @@ async fn listeners_bind_inside_the_range_the_driver_is_given() {
     assert!((range.min..=range.max).contains(&port));
     drop(listener);
 
-    let mut driver = StreamDriver::new(DriverConfig {
-        tcp_port_range: Some(range),
-        ..Default::default()
-    });
+    let mut driver = StreamDriver::new(DriverConfig::default().with_tcp_port_range(range));
     let mut table = StreamTable::default();
     let id = table.listen("127.0.0.1:0".parse().unwrap(), Framing::Rfc4571, 0, false);
     while let Some(c) = table.poll_command() {
@@ -103,12 +100,10 @@ async fn listeners_bind_inside_the_range_the_driver_is_given() {
 fn the_local_address_list_has_loopback_only_when_asked() {
     let without = AddressFilter::default().local_addresses().unwrap();
     assert!(without.iter().all(|ip| !ip.is_loopback()), "{without:?}");
-    let with = AddressFilter {
-        include_loopback: true,
-        ..Default::default()
-    }
-    .local_addresses()
-    .unwrap();
+    let with = AddressFilter::new()
+        .with_include_loopback(true)
+        .local_addresses()
+        .unwrap();
     assert!(with.iter().any(|ip| ip.is_loopback()), "{with:?}");
 }
 
@@ -121,10 +116,7 @@ async fn a_shared_passive_port_hands_each_connection_to_the_engine_its_first_che
     let shared_addr = shared.local_addr().unwrap();
 
     // The engine's passive listener is answered with the shared address, and nothing binds.
-    let mut driver = StreamDriver::new(DriverConfig {
-        shared_passive: Some(shared_addr),
-        ..Default::default()
-    });
+    let mut driver = StreamDriver::new(DriverConfig::default().with_shared_passive(shared_addr));
     let mut table = StreamTable::default();
     let listener = table.listen("127.0.0.1:0".parse().unwrap(), Framing::Rfc4571, 0, false);
     while let Some(c) = table.poll_command() {
@@ -263,6 +255,98 @@ fn a_udp_socket_reports_the_traffic_class_it_was_given() {
         {
             assert!(set.is_ok(), "{address}: {set:?}");
             assert_eq!(read.ok(), Some(u32::from(tos)), "{address}");
+        }
+    }
+}
+
+/// RFC 6762 section 11: mDNS responses are sent with IP TTL 255. The driver's mDNS sockets
+/// (`PeerDriver` binds them with `MulticastConfig::mdns` through `runtime::std_multicast`) carry
+/// hop limit 255 for both multicast and unicast sends, as the operating system reports it
+/// back. Joined on loopback and bound to a free port, so that no host responder is disturbed.
+#[test]
+fn the_mdns_socket_sends_with_hop_limit_255() {
+    use rtci_stream_driver::runtime::{MulticastConfig, std_multicast};
+    let group: IpAddr = std::net::Ipv4Addr::new(224, 0, 0, 251).into();
+    let mut config = MulticastConfig::mdns(group, vec![std::net::Ipv4Addr::LOCALHOST.into()]);
+    config.port = 0;
+    config.reuse_address = false;
+    let socket = std_multicast(&config).expect("an mDNS socket joined on loopback");
+    assert_eq!(socket.multicast_ttl_v4().expect("IP_MULTICAST_TTL"), 255);
+    assert_eq!(socket.ttl().expect("IP_TTL"), 255);
+}
+
+/// RFC 6679 section 7.2.1: receivers "listen for ECT/CE". The tokio runtime's UDP sockets ask
+/// the system for each datagram's TOS / Traffic Class byte (`IP_RECVTOS`, `IPV6_RECVTCLASS`)
+/// and report its ECN field: datagrams sent over loopback with ECT(0), ECT(1) and CE arrive
+/// with those codepoints, and one sent Not-ECT with 0. Sends and receives wait for the socket
+/// (as the driver's read loop does), so nothing depends on the reactor having polled the new
+/// sockets first. Unix only (Windows reports none).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_received_datagram_reports_the_ecn_field_it_was_sent_with() {
+    use rtci_stream_driver::runtime::{RecvMeta, Transmit};
+    let runtime = TokioRuntime::new();
+    for local in ["127.0.0.1:0", "[::1]:0"] {
+        let Ok(receiver) = runtime.bind_udp(local.parse().unwrap()) else {
+            println!("{local}: no socket of this family here");
+            continue;
+        };
+        let sender = runtime.bind_udp(local.parse().unwrap()).unwrap();
+        let to = receiver.local_addr().unwrap();
+        for ecn in [0b10u8, 0b01, 0b11, 0b00] {
+            let transmit = Transmit {
+                destination: to,
+                contents: b"ecn",
+                // EF with the codepoint under test.
+                traffic_class: (46 << 2) | ecn,
+                segment_size: None,
+                source: None,
+            };
+            // Waits for room: a socket just registered with the reactor is not known writable
+            // until the reactor has seen it (`try_send` would say `WouldBlock`).
+            let sent = std::future::poll_fn(|cx| sender.poll_send(cx, &transmit));
+            tokio::time::timeout(Duration::from_secs(5), sent)
+                .await
+                .expect("the socket takes the datagram")
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let meta = std::future::poll_fn(|cx| {
+                let mut meta = [RecvMeta::default()];
+                let mut bufs = [std::io::IoSliceMut::new(&mut buf)];
+                receiver
+                    .poll_recv(cx, &mut bufs, &mut meta)
+                    .map_ok(|_| meta[0])
+            });
+            let meta = tokio::time::timeout(Duration::from_secs(5), meta)
+                .await
+                .expect("the datagram arrives")
+                .unwrap();
+            assert_eq!(meta.len, 3);
+            assert_eq!(meta.ecn, Some(ecn), "{local}: sent with ECN {ecn:#04b}");
+        }
+    }
+}
+
+/// RFC 8261 section 5 / RFC 9260 section 6.9: the socket layer sets, per datagram, the Don't
+/// Fragment state the engine asks. `runtime::set_dont_fragment` sets it and the operating system
+/// reports it back (`IP_MTU_DISCOVER` on Linux, `IP_DONTFRAG` / `IPV6_DONTFRAG` on Apple systems
+/// and FreeBSD), both ways, for IPv4 and IPv6.
+#[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+#[test]
+fn a_udp_socket_reports_the_dont_fragment_state_it_was_given() {
+    use rtci_stream_driver::runtime::{dont_fragment, set_dont_fragment};
+    for (address, ipv6) in [("127.0.0.1:0", false), ("[::1]:0", true)] {
+        let Ok(socket) = std::net::UdpSocket::bind(address) else {
+            println!("{address}: no socket of this family here");
+            continue;
+        };
+        for on in [true, false, true] {
+            set_dont_fragment(socket2::SockRef::from(&socket), ipv6, on).expect("set");
+            assert_eq!(
+                dont_fragment(socket2::SockRef::from(&socket), ipv6).expect("read"),
+                on,
+                "{address}"
+            );
         }
     }
 }

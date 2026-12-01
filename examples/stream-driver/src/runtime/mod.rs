@@ -147,6 +147,150 @@ pub trait Runtime: Send + Sync + Debug + 'static {
     fn virtual_clock(&self) -> bool {
         false
     }
+
+    /// Every address of every interface of the host that is up, unfiltered: what address
+    /// selection ([`crate::sockets::AddressSelection`]) chooses from. The default reads the
+    /// operating system's list ([`host_interfaces`]); a runtime with a network of its own (a
+    /// mock's) answers with that network's.
+    ///
+    /// # Errors
+    ///
+    /// The list could not be read.
+    fn interfaces(&self) -> io::Result<Vec<LocalInterface>> {
+        host_interfaces()
+    }
+
+    /// The source address the system would use towards a global destination of the family
+    /// (IPv6 when `ipv6`): the default route's address, `None` without a route. With IPv6
+    /// privacy extensions (RFC 8981) it is the temporary address (RFC 6724 rule 7). The
+    /// default asks the system with an unconnected UDP socket connected to a documentation
+    /// address (RFC 5737, RFC 3849): connecting a UDP socket sends nothing.
+    fn preferred_source(&self, ipv6: bool) -> Option<IpAddr> {
+        host_preferred_source(ipv6)
+    }
+
+    /// The source address the system's routing table picks towards `destination` (`None`
+    /// without a route): RFC 8828 section 5.2 Mode 2 "MUST follow the kernel routing table
+    /// rules", and with an enterprise TURN server "the preferred route MUST be through" it, so
+    /// the interface of the route to that server is the one gathered on. The default asks the
+    /// system with a UDP socket connected to `destination` (connecting sends nothing).
+    fn route_source(&self, destination: IpAddr) -> Option<IpAddr> {
+        host_route_source(destination)
+    }
+}
+
+/// One address of one interface of the host ([`Runtime::interfaces`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LocalInterface {
+    /// The interface's name (`en0`, `eth0`, an adapter name on Windows).
+    pub name: String,
+    /// The address.
+    pub ip: IpAddr,
+    /// The length of its network prefix, when known (IPv6 addresses of one interface in one
+    /// prefix are one network: address selection keeps one of them).
+    pub prefix_len: Option<u8>,
+    /// Whether the system flags it as an RFC 8981 (RFC 4941) temporary IPv6 address.
+    pub temporary: bool,
+    /// Whether the system flags it as deprecated (RFC 4862 section 5.5.4: past its preferred
+    /// lifetime; a temporary address replaced by a newer one, RFC 8981 section 3.4).
+    pub deprecated: bool,
+}
+
+impl LocalInterface {
+    /// `ip` on the interface `name`, prefix unknown, not temporary.
+    pub fn new(name: impl Into<String>, ip: IpAddr) -> Self {
+        Self {
+            name: name.into(),
+            ip,
+            prefix_len: None,
+            temporary: false,
+            deprecated: false,
+        }
+    }
+
+    /// Flagged deprecated or not.
+    #[must_use]
+    pub fn with_deprecated(mut self, deprecated: bool) -> Self {
+        self.deprecated = deprecated;
+        self
+    }
+
+    /// With a prefix length.
+    #[must_use]
+    pub fn with_prefix_len(mut self, prefix_len: u8) -> Self {
+        self.prefix_len = Some(prefix_len);
+        self
+    }
+
+    /// Flagged temporary (RFC 8981) or not.
+    #[must_use]
+    pub fn with_temporary(mut self, temporary: bool) -> Self {
+        self.temporary = temporary;
+        self
+    }
+}
+
+/// The operating system's interface addresses, with their prefix lengths and the temporary
+/// flag (`shared::ifaces::temporary_ipv6_addresses`: Linux, Android, macOS and iOS report it;
+/// elsewhere nothing is marked).
+///
+/// # Errors
+///
+/// The list could not be read.
+pub fn host_interfaces() -> io::Result<Vec<LocalInterface>> {
+    let temporary = shared::ifaces::temporary_ipv6_addresses().unwrap_or_default();
+    let deprecated = shared::ifaces::deprecated_ipv6_addresses().unwrap_or_default();
+    let mut out: Vec<LocalInterface> = Vec::new();
+    for interface in shared::ifaces::ifaces()? {
+        let Some(addr) = interface.addr else {
+            continue;
+        };
+        let ip = addr.ip();
+        if out.iter().any(|i| i.ip == ip && i.name == interface.name) {
+            continue;
+        }
+        let prefix_len = interface.mask.map(|mask| prefix_length(mask.ip()));
+        out.push(LocalInterface {
+            name: interface.name,
+            ip,
+            prefix_len,
+            temporary: matches!(ip, IpAddr::V6(v6) if temporary.contains(&v6)),
+            deprecated: matches!(ip, IpAddr::V6(v6) if deprecated.contains(&v6)),
+        });
+    }
+    Ok(out)
+}
+
+/// The number of leading one bits of a netmask.
+fn prefix_length(mask: IpAddr) -> u8 {
+    let ones = match mask {
+        IpAddr::V4(m) => u32::from(m).leading_ones(),
+        IpAddr::V6(m) => u128::from(m).leading_ones(),
+    };
+    u8::try_from(ones).unwrap_or(u8::MAX)
+}
+
+/// [`Runtime::preferred_source`] on the operating system: the route to a documentation
+/// address (RFC 5737, RFC 3849), which only a default route covers.
+pub fn host_preferred_source(ipv6: bool) -> Option<IpAddr> {
+    host_route_source(if ipv6 {
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))
+    } else {
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))
+    })
+}
+
+/// [`Runtime::route_source`] on the operating system.
+pub fn host_route_source(destination: IpAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = match destination {
+        IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(SocketAddr::new(destination, 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
 }
 
 /// A task spawned with [`Runtime::spawn`]. Dropping it detaches the task.
@@ -253,6 +397,21 @@ pub trait AsyncUdpSocket: Send + Sync + Debug {
     /// class 0 whatever the transmit asks (see [`crate::sockets::set_traffic_class`]).
     fn unmarked(&self) -> bool {
         false
+    }
+
+    /// Sets whether the socket's next datagrams go with the IPv4 Don't Fragment bit set and,
+    /// over IPv6, without local fragmentation (`true`), or may be fragmented (`false`): what
+    /// `RTCPeerConnection::dont_fragment` asks per datagram (RFC 8261 section 5, RFC 6347
+    /// section 4.1.1.1, RFC 9147 section 4.4; RFC 9260 section 6.9: a fragment made before a
+    /// path MTU reduction "MUST" be IP-fragmented). `Unsupported` by default, and where the
+    /// platform has no such option: its datagrams keep the system's default.
+    ///
+    /// # Errors
+    ///
+    /// The platform refused the option, or has none.
+    fn set_dont_fragment(&self, on: bool) -> io::Result<()> {
+        let _ = on;
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -377,6 +536,7 @@ impl<'a> dyn AsyncUdpSocket + 'a {
 
 /// What a multicast socket is bound and joined to.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MulticastConfig {
     /// The group (224.0.0.251 or ff02::fb for mDNS).
     pub group: IpAddr,
@@ -396,6 +556,35 @@ pub struct MulticastConfig {
 }
 
 impl MulticastConfig {
+    /// `group` on `port`: the default interface, hop limit 1, the port not shared.
+    pub fn new(group: IpAddr, port: u16) -> Self {
+        Self {
+            group,
+            port,
+            interfaces: Vec::new(),
+            hop_limit: 1,
+            reuse_address: false,
+        }
+    }
+
+    /// Joined on these [`interfaces`](Self::interfaces).
+    #[must_use]
+    pub fn with_interfaces(mut self, interfaces: Vec<IpAddr>) -> Self {
+        self.interfaces = interfaces;
+        self
+    }
+    /// With a [`hop_limit`](Self::hop_limit).
+    #[must_use]
+    pub fn with_hop_limit(mut self, hop_limit: u32) -> Self {
+        self.hop_limit = hop_limit;
+        self
+    }
+    /// Sharing the port ([`reuse_address`](Self::reuse_address)) or not.
+    #[must_use]
+    pub fn with_reuse_address(mut self, reuse_address: bool) -> Self {
+        self.reuse_address = reuse_address;
+        self
+    }
     /// mDNS on `group` (224.0.0.251 or ff02::fb): port 5353, joined on the interfaces of
     /// `interfaces` (the default interface when empty), hop limit 255, the port shared with
     /// the host's other responders.
@@ -826,4 +1015,282 @@ pub fn reset_on_close(socket: SockRef<'_>) -> io::Result<()> {
 pub fn set_and_read_traffic_class(socket: SockRef<'_>, ipv6: bool, value: u8) -> io::Result<u32> {
     crate::sockets::set_traffic_class(SockRef::from(&*socket), ipv6, value)?;
     crate::sockets::traffic_class(socket, ipv6)
+}
+
+/// Asks the system to report each received datagram's TOS / Traffic Class byte
+/// (`IP_RECVTOS`, `IPV6_RECVTCLASS`), from which [`recv_from_with_ecn`] reads the ECN field
+/// (RFC 3168; RFC 6679 section 7.2.1: receivers "listen for ECT/CE"). Unix only; elsewhere
+/// `Unsupported`, and received datagrams carry no ECN.
+///
+/// # Errors
+///
+/// The system refused the option.
+#[cfg(unix)]
+pub fn enable_ecn_receive(socket: SockRef<'_>, ipv6: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    let (level, name) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_RECVTOS)
+    };
+    // SAFETY: a valid descriptor, a c_int option value of the size given.
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// See the unix version: no ECN is read on this system.
+///
+/// # Errors
+///
+/// Always `Unsupported`.
+#[cfg(not(unix))]
+pub fn enable_ecn_receive(socket: SockRef<'_>, ipv6: bool) -> io::Result<()> {
+    let _ = (socket, ipv6);
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Receives one datagram into `buf` (`recvmsg`): its length, its sender, and the ECN codepoint
+/// of its IP header (the two low bits of the TOS / Traffic Class byte) when the system reports
+/// it ([`enable_ecn_receive`]). A datagram longer than `buf` is truncated, as `recv_from`
+/// truncates it.
+///
+/// # Errors
+///
+/// As `recv_from` (`WouldBlock` on a non-blocking socket with nothing to read).
+#[cfg(unix)]
+pub fn recv_from_with_ecn(
+    socket: SockRef<'_>,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<u8>)> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: zeroed plain-old-data C structures.
+    let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // Room for one TOS / Traffic Class control message and more, aligned for cmsghdr.
+    let mut control = [0u64; 16];
+    // SAFETY: as above.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&mut name as *mut libc::sockaddr_storage).cast();
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1 as _;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&control) as _;
+    // SAFETY: every pointer in `msg` is to a live buffer of the length given.
+    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut ecn = None;
+    // SAFETY: the control messages are the ones recvmsg wrote into `control`, walked with the
+    // system's macros; each value is read unaligned.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            let header = &*cmsg;
+            let data = libc::CMSG_DATA(cmsg);
+            // Linux reports IPv4's byte as IP_TOS, Apple systems and the BSDs as IP_RECVTOS;
+            // IPv6's is an int under IPV6_TCLASS everywhere.
+            let byte = if header.cmsg_level == libc::IPPROTO_IP
+                && (header.cmsg_type == libc::IP_TOS || header.cmsg_type == libc::IP_RECVTOS)
+            {
+                Some(std::ptr::read_unaligned(data))
+            } else if header.cmsg_level == libc::IPPROTO_IPV6
+                && header.cmsg_type == libc::IPV6_TCLASS
+            {
+                Some(std::ptr::read_unaligned(data.cast::<libc::c_int>()) as u8)
+            } else {
+                None
+            };
+            if let Some(byte) = byte {
+                ecn = Some(byte & 0b11);
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    let from = socket_addr_of(&name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no sender address"))?;
+    Ok((n as usize, from, ecn))
+}
+
+/// The address in a `sockaddr_storage` recvmsg filled (IPv4 or IPv6).
+#[cfg(unix)]
+fn socket_addr_of(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match libc::c_int::from(name.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says the storage holds a sockaddr_in.
+            let v4 =
+                unsafe { &*(name as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            Some(SocketAddr::new(
+                Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr)).into(),
+                u16::from_be(v4.sin_port),
+            ))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family says the storage holds a sockaddr_in6.
+            let v6 =
+                unsafe { &*(name as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
+            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::from(v6.sin6_addr.s6_addr),
+                u16::from_be(v6.sin6_port),
+                v6.sin6_flowinfo,
+                v6.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// Sets the Don't Fragment state of `socket` (IPv6 when `ipv6`): `true` sets the IPv4 DF bit and
+/// forbids local fragmentation over IPv6, `false` lets the datagram be fragmented. Linux and
+/// Android: `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER` to `PMTUDISC_DO` or `PMTUDISC_DONT`; Apple
+/// systems and FreeBSD: `IP_DONTFRAG` / `IPV6_DONTFRAG`. Elsewhere `Unsupported`.
+///
+/// # Errors
+///
+/// The platform refused the option, or has none.
+pub fn set_dont_fragment(socket: SockRef<'_>, ipv6: bool, on: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (level, name, value) = match (ipv6, on) {
+        (false, true) => (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DO,
+        ),
+        (false, false) => (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DONT,
+        ),
+        (true, true) => (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_DO,
+        ),
+        (true, false) => (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_DONT,
+        ),
+    };
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    let (level, name, value) = if ipv6 {
+        (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_DONTFRAG,
+            libc::c_int::from(on),
+        )
+    } else {
+        (libc::IPPROTO_IP, libc::IP_DONTFRAG, libc::c_int::from(on))
+    };
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid descriptor, a c_int option value of the size given.
+        let r = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&value as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (socket, ipv6, on);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// The Don't Fragment state [`set_dont_fragment`] set, as the operating system reports it
+/// (`getsockopt`): `true` for DF / no local fragmentation.
+///
+/// # Errors
+///
+/// The platform refused the query, or has no such option.
+pub fn dont_fragment(socket: SockRef<'_>, ipv6: bool) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (level, name) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
+    };
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    let (level, name) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_DONTFRAG)
+    };
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
+    {
+        use std::os::fd::AsRawFd;
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: a valid descriptor, a c_int buffer of the size given.
+        let r = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let on = value == libc::IP_PMTUDISC_DO;
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+        let on = value != 0;
+        Ok(on)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (socket, ipv6);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }

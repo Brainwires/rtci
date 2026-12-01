@@ -4384,6 +4384,14 @@ impl RTCPeerConnection {
     ///
     /// # Specification
     ///
+    /// Whether the connection's ICE agents are lite (RFC 8445 section 2.5,
+    /// `SettingEngineBuilder::with_lite`): a driver that gathers for it then includes at most
+    /// one host candidate per address family (RFC 8445 section 5.2). Not a W3C API: a fork
+    /// addition.
+    pub fn is_ice_lite(&self) -> bool {
+        self.setting_engine.candidates.ice_lite
+    }
+
     /// See [restartIce](https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-restartice)
     pub fn restart_ice(&mut self) {
         // W3C restartIce: every ICE credential of the current and pending local descriptions

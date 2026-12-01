@@ -194,20 +194,17 @@ struct Side {
 impl Side {
     /// A driver on `ip` with `PeerDriverConfig::on`'s defaults (the rate limit aside).
     fn new(ip: IpAddr, limit: Option<MdnsRateLimit>) -> Result<Self> {
-        Self::with_config(PeerDriverConfig {
-            mdns_rate_limit: limit,
-            ..PeerDriverConfig::on(vec![ip])
-        })
+        let mut config = PeerDriverConfig::on(vec![ip]);
+        config.mdns_rate_limit = limit;
+        Self::with_config(config)
     }
 
     /// As [`new`](Self::new), asking for mDNS on loopback on Windows
     /// (`PeerDriverConfig::mdns_on_loopback_on_windows`).
     fn asking_for_loopback_mdns(ip: IpAddr, limit: Option<MdnsRateLimit>) -> Result<Self> {
-        Self::with_config(PeerDriverConfig {
-            mdns_rate_limit: limit,
-            mdns_on_loopback_on_windows: true,
-            ..PeerDriverConfig::on(vec![ip])
-        })
+        let mut config = PeerDriverConfig::on(vec![ip]).with_mdns_on_loopback_on_windows(true);
+        config.mdns_rate_limit = limit;
+        Self::with_config(config)
     }
 
     fn with_config(config: PeerDriverConfig) -> Result<Self> {

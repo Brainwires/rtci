@@ -18,12 +18,32 @@ pub use ffi::ifaces;
 /// The flags could not be read (the platform has no way, or the call failed).
 pub use ffi::temporary_ipv6_addresses;
 
+/// The local IPv6 addresses the operating system flags as deprecated (RFC 4862 section 5.5.4:
+/// past their preferred lifetime; a temporary address is deprecated once a newer one replaces
+/// it, RFC 8981 section 3.4), for an ICE agent that discards deprecated temporary addresses not
+/// in use (RFC 8835 section 3.3).
+///
+/// Where it comes from: Linux and Android, `/proc/net/if_inet6` (`IFA_F_DEPRECATED`, 0x20, in
+/// `linux/if_addr.h`); macOS and iOS, the `SIOCGIFAFLAG_IN6` ioctl (`IN6_IFF_DEPRECATED`,
+/// 0x0010, XNU `netinet6/in6_var.h`). Windows and other systems: `ErrorKind::Unsupported`.
+///
+/// # Errors
+///
+/// The flags could not be read (the platform has no way, or the call failed).
+pub use ffi::deprecated_ipv6_addresses;
+
 /// The addresses of `/proc/net/if_inet6` (one line per address: the address in 32 hex
 /// digits, the interface index, the prefix length, the scope, the flags, the interface name;
 /// all hex) whose flags carry `IFA_F_TEMPORARY` (0x01).
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
 pub(crate) fn parse_proc_if_inet6(text: &str) -> Vec<::std::net::Ipv6Addr> {
     const IFA_F_TEMPORARY: u32 = 0x01;
+    parse_proc_if_inet6_flag(text, IFA_F_TEMPORARY)
+}
+
+/// The addresses of `/proc/net/if_inet6` whose flags carry `flag`.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+pub(crate) fn parse_proc_if_inet6_flag(text: &str, flag: u32) -> Vec<::std::net::Ipv6Addr> {
     text.lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -33,7 +53,7 @@ pub(crate) fn parse_proc_if_inet6(text: &str) -> Vec<::std::net::Ipv6Addr> {
             }
             let address = u128::from_str_radix(address, 16).ok()?;
             let flags = u32::from_str_radix(flags, 16).ok()?;
-            (flags & IFA_F_TEMPORARY != 0).then(|| ::std::net::Ipv6Addr::from(address))
+            (flags & flag != 0).then(|| ::std::net::Ipv6Addr::from(address))
         })
         .collect()
 }
@@ -60,6 +80,23 @@ fe80000000000000021122fffe334455 02 40 20 80     eth0
                     .parse::<::std::net::Ipv6Addr>()
                     .unwrap(),
                 "2a00:1234:0:1:9a8b:7c6d:5e4f:3a2b".parse().unwrap(),
+            ]
+        );
+    }
+
+    /// `IFA_F_DEPRECATED` (0x20): the second temporary address of the lines above.
+    #[test]
+    fn proc_if_inet6_lines_flagged_deprecated_are_the_deprecated_addresses() {
+        let text = "\
+2a001234000000014d2f1a2b3c4d5e6f 02 40 00 01     eth0
+2a001234000000019a8b7c6d5e4f3a2b 02 40 00 21     eth0
+";
+        assert_eq!(
+            parse_proc_if_inet6_flag(text, 0x20),
+            vec![
+                "2a00:1234:0:1:9a8b:7c6d:5e4f:3a2b"
+                    .parse::<::std::net::Ipv6Addr>()
+                    .unwrap()
             ]
         );
     }

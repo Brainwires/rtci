@@ -39,6 +39,34 @@ local candidates (`OnLocalCandidatesNeeded`: a new DTLS association runs on a ne
 RFC 8842 section 5.1), binding new ports in its range and closing the previous sockets once a
 pair on the new ones is selected. The application only signals.
 
+Its addresses are the ones given (`PeerDriverConfig::on`), or chosen from the host's
+interfaces at every gathering (`PeerDriverConfig::on_interfaces` with a
+`sockets::AddressSelection`): by default the default route's interface only (RFC 8828 Mode 2;
+Mode 1, every interface, for an application with the user's consent), RFC 8445 section
+5.1.1.1's rules (no loopback, no deprecated
+IPv6 forms, a temporary IPv6 address hides the trackable ones of its prefix and every
+link-local one), one IPv6 address per interface and prefix, the default route's addresses
+first, IPv6 before IPv4. An ICE restart then gathers on the addresses the host has at that
+moment.
+
+STUN and TURN over UDP are the engine's own (`ReflexiveGathering::Engine`,
+`RelayGathering::Engine`, the defaults): it sends from the driver's host sockets and the
+driver hands back the answers, so the application runs no STUN or TURN client.
+`PeerDriver::shutdown` keeps the closed connection running, within its `linger`, until the
+engine's TURN allocations are deleted (a Refresh of LIFETIME 0, RFC 8656 section 8), so a
+server holds nothing for a process that has gone; call it from a SIGTERM / SIGINT handler.
+
+With an address selection the driver also watches the interfaces (every 2 s by default): when
+the host's addresses change it closes the sockets of those that went and restarts ICE, and on a
+wake from sleep it tells the connection (mDNS starts over, asking QU first, RFC 6762 section
+5.4). A lite connection gets one address per family; Mode 2 takes the route to the connection's
+TURN server when it has one (RFC 8828 section 5.2).
+
+`task::task` runs a `PeerDriver` as a task driven through channels (`PeerHandle::call` /
+`call_blocking`, `PeerEvents::recv` / `recv_blocking`): from tokio, smol, or a plain OS thread.
+`negotiation::PerfectNegotiation` is W3C perfect negotiation (polite / impolite, rollback on
+glare) for applications that renegotiate in both directions.
+
 A connection with mDNS on gets its mDNS carried too: at its first mDNS datagram the driver
 binds the host's mDNS sockets (port 5353, the IPv4 and, where available, IPv6 groups), and
 every driver of the process sends its mDNS within one message budget
@@ -87,7 +115,9 @@ TrafficClassMarker, ...}` for runtimes whose sockets are real ones.
 `MockRuntime` runs drivers on virtual time: its clock moves when told (`MockClock::advance`)
 or, inside `MockRuntime::run`, to the next timer whenever nothing can run; its network
 (`MockNet`) carries UDP, multicast and TCP between mock sockets with per-link delay, seeded
-loss and blocking, a datagram filter and a log. Two `PeerDriver`s connect on it with no
+loss, jitter (with or without reordering), a rate cap with a drop-tail queue and blocking, a
+datagram filter and a log, and gives the mock host interfaces for address selection
+(`MockNet::set_interfaces`, changed mid-run for a host that moves). Two `PeerDriver`s connect on it with no
 socket, and a 30-second ICE consent expiry takes no wall time (`tests/virtual_time.rs`).
 
 The design follows the upstream project's "Bring Your Own Async Runtime" (webrtc.rs,

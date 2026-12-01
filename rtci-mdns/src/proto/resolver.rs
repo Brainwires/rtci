@@ -245,14 +245,19 @@ impl Mdns {
     /// moves on.
     pub(super) fn flush_queries(&mut self, now: Instant) -> bool {
         let unicast = self.config.unicast_response;
+        // RFC 6762 section 5.4: the first questions after a network change ask for a unicast
+        // response, a query already under way included.
+        let after_change = self.qu_after_network_change;
+        let mut sent_any = false;
         for index in 0..self.queries.len() {
             let query = &self.queries[index];
             if !query.next.due(now) {
                 continue;
             }
+            sent_any = true;
             let class = query.a_class.unwrap_or(
                 CLASS_IN
-                    | if unicast && query.sent == 0 {
+                    | if (unicast && query.sent == 0) || after_change {
                         CLASS_TOP_BIT
                     } else {
                         0
@@ -283,6 +288,9 @@ impl Mdns {
                 return false;
             }
             self.queries[index].packet_sent(now, asks_unicast);
+        }
+        if sent_any {
+            self.qu_after_network_change = false;
         }
         true
     }

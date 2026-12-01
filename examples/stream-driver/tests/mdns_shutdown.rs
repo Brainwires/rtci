@@ -69,10 +69,7 @@ fn connected_pair(runtime: &MockRuntime) -> Result<(Peer, Peer, Goodbyes)> {
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     // A budget of the test's own: the process's is shared with the other test of this binary,
     // whose virtual clock runs elsewhere.
-    let config = |ip| PeerDriverConfig {
-        mdns_rate_limit: Some(MdnsRateLimit::default()),
-        ..PeerDriverConfig::on(vec![ip])
-    };
+    let config = |ip| PeerDriverConfig::on(vec![ip]).with_mdns_rate_limit(MdnsRateLimit::default());
     let mut a = Peer::with_config(shared.clone(), publishing(), config(A))?;
     let mut b = Peer::with_config(shared, publishing(), config(B))?;
     let up = runtime.run(async {

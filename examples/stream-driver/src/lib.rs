@@ -74,6 +74,15 @@
 //! (`OnLocalCandidatesNeeded`: a new DTLS association runs on a new 3-tuple, RFC 8842 section
 //! 5.1), closing the previous sockets once a pair on the new ones is selected.
 //!
+//! Its addresses are the ones given, or chosen from the host's interfaces at every gathering
+//! ([`sockets::AddressSelection`]: RFC 8445 section 5.1.1.1's rules for whoever owns the
+//! sockets). STUN and TURN over UDP are the engine's own: it sends from the driver's sockets,
+//! and [`peer::PeerDriver::shutdown`] waits for its TURN allocations to be deleted before the
+//! sockets close.
+//!
+//! [`task`] runs a [`peer::PeerDriver`] as a task driven through channels, from any runtime
+//! or an OS thread; [`negotiation`] is W3C perfect negotiation over a peer connection.
+//!
 //! # Runtime
 //!
 //! The driver's sockets, tasks, timers and name lookups belong to the [`runtime::Runtime`] it
@@ -86,7 +95,8 @@
 //! - `runtime-tokio` (default): `runtime::TokioRuntime`, and `StreamDriver::new` /
 //!   `default` and `PeerDriver::new` on it.
 //! - `runtime-smol`: `runtime::SmolRuntime`.
-//! - `runtime-mock`: `runtime::MockRuntime`, virtual time and an in-memory network.
+//! - `runtime-mock`: `runtime::MockRuntime`, virtual time and an in-memory network (delay,
+//!   loss, jitter, reordering, a rate cap, interfaces for address selection).
 //! - `peer` (default): [`peer`], with a dependency on `rtci`.
 //! - `dns-records`: SRV and NAPTR lookups (RFC 5928, RFC 8489 section 8) and AAAA / A answered
 //!   apart (RFC 8305 section 3) in `TokioRuntime`, with hickory-resolver (MIT OR Apache-2.0);
@@ -107,9 +117,14 @@
 mod mdns_io;
 pub mod nat_mapping;
 #[cfg(feature = "peer")]
+pub mod negotiation;
+#[cfg(feature = "peer")]
 pub mod peer;
 pub mod runtime;
+mod selection;
 pub mod sockets;
+#[cfg(feature = "peer")]
+pub mod task;
 
 use runtime::{AsyncTcpListener, AsyncTcpStream, JoinHandle, Runtime};
 use shared::stream::{ListenerId, StreamCommand, StreamEvent, StreamId, StreamTransmit};
@@ -152,6 +167,7 @@ pub struct Accepted {
 
 /// The driver's settings.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct DriverConfig {
     /// How long a connection attempt may take before it is reported failed.
     pub connect_timeout: Duration,
@@ -166,6 +182,33 @@ pub struct DriverConfig {
     /// ([`StreamDriver::adopt_shared`]). Every transport of the connection is answered with the
     /// same address; the engine gives each connection to the transport its first check names.
     pub shared_passive: Option<SocketAddr>,
+}
+
+impl DriverConfig {
+    /// With a [`connect_timeout`](Self::connect_timeout).
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+    /// With a [`close_linger`](Self::close_linger).
+    #[must_use]
+    pub fn with_close_linger(mut self, close_linger: Duration) -> Self {
+        self.close_linger = close_linger;
+        self
+    }
+    /// With a [`tcp_port_range`](Self::tcp_port_range).
+    #[must_use]
+    pub fn with_tcp_port_range(mut self, tcp_port_range: sockets::PortRange) -> Self {
+        self.tcp_port_range = Some(tcp_port_range);
+        self
+    }
+    /// With a [`shared_passive`](Self::shared_passive) port.
+    #[must_use]
+    pub fn with_shared_passive(mut self, shared_passive: SocketAddr) -> Self {
+        self.shared_passive = Some(shared_passive);
+        self
+    }
 }
 
 impl Default for DriverConfig {
@@ -699,13 +742,45 @@ async fn run_connection(
 #[cfg(feature = "dns-records")]
 mod dns {
     use hickory_resolver::TokioResolver;
-    use hickory_resolver::proto::rr::{RData, RecordType};
+    use hickory_resolver::config::ResolverConfig;
+    use hickory_resolver::net::runtime::TokioRuntimeProvider;
+    use hickory_resolver::proto::rr::{Name, RData, RecordType};
     use shared::stream::{DnsRecord, RecordKind};
     use std::net::{IpAddr, SocketAddr};
 
+    /// Whether `name` is in the `.local` domain (RFC 6762 section 3): `local` itself or a name
+    /// under it, with or without the final dot, in any case.
+    pub(crate) fn is_local_name(name: &str) -> bool {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        name == "local" || name.ends_with(".local")
+    }
+
+    /// `config` without a local domain or search domain in `.local`. RFC 6762 section 21: "a
+    /// host MUST NOT append the search suffix ".local.", if present, to any relative
+    /// (partially qualified) host name containing two or more labels". hickory appends the
+    /// domain and every search domain to a name that is not fully qualified (after the name
+    /// itself, when it has more labels than `ndots`), so a `local` search domain from the
+    /// system's configuration is left out altogether: the names the driver resolves are server
+    /// names (STUN / TURN), never single-label `.local` hosts.
+    pub(crate) fn without_local_search(config: ResolverConfig) -> ResolverConfig {
+        let (domain, search, name_servers) = config.into_parts();
+        let keep = |name: &Name| !is_local_name(&name.to_ascii());
+        ResolverConfig::from_parts(
+            domain.filter(keep),
+            search.into_iter().filter(keep).collect(),
+            name_servers,
+        )
+    }
+
     /// The system's resolver (its name servers and search list).
     fn resolver() -> Option<TokioResolver> {
-        TokioResolver::builder_tokio().ok()?.build().ok()
+        let (config, options) = hickory_resolver::system_conf::read_system_conf().ok()?;
+        let mut builder = TokioResolver::builder_with_config(
+            without_local_search(config),
+            TokioRuntimeProvider::default(),
+        );
+        *builder.options_mut() = options;
+        builder.build().ok()
     }
 
     /// The addresses of one family of `host`, with `port`.
@@ -722,6 +797,14 @@ mod dns {
         port: u16,
         ipv6: bool,
     ) -> Vec<SocketAddr> {
+        // RFC 6762 section 22.1: "Name resolution APIs and libraries SHOULD recognize these
+        // names as special and SHOULD NOT send queries for these names to their configured
+        // (unicast) caching DNS server(s)". The engine resolves `.local` candidates itself, by
+        // mDNS; a `.local` server name is answered as none here.
+        if is_local_name(host) {
+            log::debug!("{host}: a .local name is not sent to unicast DNS (RFC 6762 22.1)");
+            return vec![];
+        }
         let kind = if ipv6 {
             RecordType::AAAA
         } else {
@@ -755,6 +838,10 @@ mod dns {
         name: &str,
         kind: RecordKind,
     ) -> Vec<DnsRecord> {
+        if is_local_name(name) {
+            log::debug!("{name}: a .local name is not sent to unicast DNS (RFC 6762 22.1)");
+            return vec![];
+        }
         let record_type = match kind {
             RecordKind::Srv => RecordType::SRV,
             RecordKind::Naptr => RecordType::NAPTR,
@@ -863,6 +950,124 @@ mod dns {
             TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
                 .build()
                 .unwrap()
+        }
+
+        /// A name server that records every name it is asked for and answers an A record for
+        /// names under `example.`, NXDOMAIN for any other.
+        async fn recording_name_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+            use hickory_resolver::proto::op::ResponseCode;
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let log = asked.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1500];
+                loop {
+                    let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                        return;
+                    };
+                    let Ok(query) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let mut response = Message::response(query.metadata.id, OpCode::Query);
+                    response.metadata.recursion_desired = query.metadata.recursion_desired;
+                    response.metadata.recursion_available = true;
+                    let mut known = false;
+                    for q in &query.queries {
+                        let name = q.name().to_ascii().to_ascii_lowercase();
+                        log.lock().unwrap().push(name.clone());
+                        response.add_query(q.clone());
+                        if name.ends_with("example.") && q.query_type() == RecordType::A {
+                            known = true;
+                            response.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
+                            ));
+                        }
+                    }
+                    if !known {
+                        response.metadata.response_code = ResponseCode::NXDomain;
+                    }
+                    if let Ok(bytes) = response.to_vec() {
+                        let _ = socket.send_to(&bytes, from).await;
+                    }
+                }
+            });
+            (port, asked)
+        }
+
+        /// The resolver the driver builds from a system configuration whose domain is `local`
+        /// and whose search list is `local`, `example`, asking `port`.
+        fn resolver_with_local_search(port: u16) -> TokioResolver {
+            let mut server = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            for connection in &mut server.connections {
+                connection.port = port;
+            }
+            let local = Name::from_ascii("local.").unwrap();
+            let example = Name::from_ascii("example.").unwrap();
+            let system =
+                ResolverConfig::from_parts(Some(local.clone()), vec![local, example], vec![server]);
+            TokioResolver::builder_with_config(
+                without_local_search(system),
+                TokioRuntimeProvider::default(),
+            )
+            .build()
+            .unwrap()
+        }
+
+        /// RFC 6762 section 21: "a host MUST NOT append the search suffix ".local.", if
+        /// present, to any relative (partially qualified) host name containing two or more
+        /// labels". With `local` as the system's domain and in its search list, a two-label
+        /// server name is asked as itself and with the other search domain, never with
+        /// `.local.` appended.
+        #[tokio::test]
+        async fn rfc6762_21_1_no_local_suffix_is_appended_to_a_multi_label_name() {
+            let (port, asked) = recording_name_server().await;
+            let resolver = resolver_with_local_search(port);
+            let found = addresses_with(&resolver, "turn.corp", 3478, false).await;
+            let asked = asked.lock().unwrap().clone();
+            assert!(
+                asked.iter().all(|name| !name.ends_with(".local.")),
+                "asked: {asked:?}"
+            );
+            assert!(
+                asked.contains(&"turn.corp.example.".to_owned()),
+                "asked: {asked:?}"
+            );
+            assert_eq!(
+                found,
+                vec![SocketAddr::new(Ipv4Addr::new(192, 0, 2, 9).into(), 3478)]
+            );
+        }
+
+        /// RFC 6762 section 22.1: name resolution libraries "SHOULD NOT send queries for these
+        /// names to their configured (unicast) caching DNS server(s)". A `.local` server name
+        /// (addresses or records, any case, with or without the final dot) reaches no name
+        /// server and is answered as none.
+        #[tokio::test]
+        async fn rfc6762_22_1_1_a_local_name_is_never_sent_to_unicast_dns() {
+            let (port, asked) = recording_name_server().await;
+            let resolver = resolver_with_local_search(port);
+            assert!(
+                addresses_with(&resolver, "turn.local", 3478, false)
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                addresses_with(&resolver, "Turn.LOCAL.", 3478, true)
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                records_with(&resolver, "_turn._udp.office.local.", RecordKind::Srv)
+                    .await
+                    .is_empty()
+            );
+            // The name server is reachable: a name outside `.local` is asked.
+            addresses_with(&resolver, "turn.example.", 3478, false).await;
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked, vec!["turn.example.".to_owned()]);
         }
 
         #[tokio::test]

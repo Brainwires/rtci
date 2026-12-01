@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::runtime::{AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, Runtime};
+pub use crate::selection::{AddressSelection, select_addresses};
 
 /// An inclusive range of ports for the sockets a peer connection gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,7 @@ pub type IpFilter = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
 /// Which local addresses get host candidates.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct AddressFilter {
     /// Only these addresses (bind addresses); empty: every address of every interface.
     pub bind_addresses: Vec<IpAddr>,
@@ -181,6 +183,49 @@ impl std::fmt::Debug for AddressFilter {
 }
 
 impl AddressFilter {
+    /// Every address of every interface, without loopback and IPv6 link-local ones.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only these addresses ([`bind_addresses`](Self::bind_addresses)).
+    #[must_use]
+    pub fn with_bind_addresses(mut self, bind_addresses: Vec<IpAddr>) -> Self {
+        self.bind_addresses = bind_addresses;
+        self
+    }
+    /// Loopback addresses too ([`include_loopback`](Self::include_loopback)).
+    #[must_use]
+    pub fn with_include_loopback(mut self, include_loopback: bool) -> Self {
+        self.include_loopback = include_loopback;
+        self
+    }
+    /// Link-local addresses too ([`include_link_local`](Self::include_link_local)).
+    #[must_use]
+    pub fn with_include_link_local(mut self, include_link_local: bool) -> Self {
+        self.include_link_local = include_link_local;
+        self
+    }
+    /// Keeps only the interfaces `filter` accepts by name.
+    #[must_use]
+    pub fn with_interface_filter(
+        mut self,
+        filter: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.interface_filter = Some(Arc::new(filter));
+        self
+    }
+
+    /// Keeps only the addresses `filter` accepts.
+    #[must_use]
+    pub fn with_ip_filter(
+        mut self,
+        filter: impl Fn(IpAddr) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.ip_filter = Some(Arc::new(filter));
+        self
+    }
+
     /// Whether `ip`, on the interface named `interface` (when known), passes.
     pub fn keeps(&self, interface: Option<&str>, ip: IpAddr) -> bool {
         if ip.is_unspecified() || ip.is_multicast() {

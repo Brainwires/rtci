@@ -235,6 +235,7 @@ pub struct MdnsConfig {
     pub(crate) first_query_delay: bool,
     pub(crate) multi_question_delay: bool,
     pub(crate) unicast_response: bool,
+    pub(crate) unicast_response_after_network_change: bool,
     pub(crate) unicast_replies: bool,
     pub(crate) destination_reported: bool,
     pub(crate) multiple_addresses: bool,
@@ -255,6 +256,7 @@ impl Default for MdnsConfig {
             first_query_delay: false,
             multi_question_delay: false,
             unicast_response: false,
+            unicast_response_after_network_change: true,
             unicast_replies: true,
             destination_reported: false,
             multiple_addresses: false,
@@ -398,6 +400,19 @@ impl MdnsConfig {
     /// response nobody asked for is refused.
     pub fn with_unicast_response(mut self, unicast: bool) -> Self {
         self.unicast_response = unicast;
+        self
+    }
+
+    /// Whether the first questions sent after [`Mdns::network_changed`](crate::proto::Mdns::network_changed)
+    /// (the host woke from sleep, an interface came up) ask for a unicast response (the "QU"
+    /// bit): RFC 6762 section 5.4, "When a host that is reconnecting to a network ... it
+    /// SHOULD set the unicast-response bit" on "the first questions" it sends then, the queries
+    /// already under way included. Retries after them do not. Default: `true` (the RFC's
+    /// form). Where a system responder shares port 5353 the unicast answer may reach it
+    /// instead (RFC 6762 section 15.1), and the query is answered at its next, multicast,
+    /// retry.
+    pub fn with_unicast_response_after_network_change(mut self, unicast: bool) -> Self {
+        self.unicast_response_after_network_change = unicast;
         self
     }
 
