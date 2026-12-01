@@ -4561,7 +4561,7 @@ impl Agent {
             // transaction: one replayed after its transaction ended (a captured success
             // response sent again) passes MESSAGE-INTEGRITY all the same, and used to keep
             // `last_authenticated`, and with it a nomination and the consent check, alive.
-            if answered {
+            if m.typ.class != CLASS_INDICATION || answered {
                 remote.last_authenticated = Some(now);
             }
         }
