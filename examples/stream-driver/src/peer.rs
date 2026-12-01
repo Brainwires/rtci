@@ -152,7 +152,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 /// A datagram a socket of the driver received: its local address, the sender, the bytes, and
@@ -569,7 +569,22 @@ struct HostSocket {
     dont_fragment: Option<bool>,
     /// The platform refused to set Don't Fragment: its datagrams keep the system's default.
     dont_fragment_refused: bool,
+    /// Datagrams the socket was not ready for yet (its send returned `Pending`: a socket the
+    /// runtime's reactor has not reported writable, the first send after the bind among
+    /// them), in order; [`PeerDriver::step`] waits for the socket and sends them. At most
+    /// [`MAX_WAITING_SENDS`]: beyond that a datagram is lost, as from a full send buffer.
+    waiting: VecDeque<WaitingSend>,
     reader: Box<dyn JoinHandle>,
+}
+
+/// The most datagrams a socket holds while it is not ready to send ([`HostSocket::waiting`]).
+const MAX_WAITING_SENDS: usize = 64;
+
+/// A datagram of the engine waiting for its socket, with the marking it is to go with.
+struct WaitingSend {
+    datagram: TaggedBytesMut,
+    traffic_class: u8,
+    dont_fragment: bool,
 }
 
 impl HostSocket {
@@ -577,6 +592,56 @@ impl HostSocket {
     /// (a rolled-back generation's socket kept open only for the engine's TURN release).
     fn serves(&self) -> bool {
         self.retired_for.is_none() && self.close_at.is_none()
+    }
+
+    /// Offers `waiting` to the socket: the engine's Don't Fragment for this datagram (RFC 8261
+    /// section 5; RFC 9260 section 6.9: a fragment made before a path MTU reduction is sent
+    /// fragmentable) is set on the socket first when it differs from the socket's state (a
+    /// socket keeps the system's default until a datagram first asks for DF). `Pending`: the
+    /// socket is not ready yet, and `cx` is woken when it may be.
+    fn poll_transmit(
+        &mut self,
+        cx: &mut Context<'_>,
+        waiting: &WaitingSend,
+    ) -> Poll<io::Result<usize>> {
+        let dont_fragment = waiting.dont_fragment;
+        if !self.dont_fragment_refused
+            && self.dont_fragment != Some(dont_fragment)
+            && (dont_fragment || self.dont_fragment.is_some())
+        {
+            match self.socket.set_dont_fragment(dont_fragment) {
+                Ok(()) => self.dont_fragment = Some(dont_fragment),
+                Err(_) => {
+                    self.dont_fragment_refused = true;
+                    self.dont_fragment = None;
+                }
+            }
+        }
+        self.socket.poll_send(
+            cx,
+            &Transmit {
+                destination: waiting.datagram.transport.peer_addr,
+                contents: &waiting.datagram.message,
+                traffic_class: waiting.traffic_class,
+                segment_size: None,
+                source: None,
+            },
+        )
+    }
+
+    /// Offers the first waiting datagram to the socket: it and the send's result once the
+    /// socket took or refused it, `Pending` (the datagram kept first) while it is not ready.
+    fn poll_waiting(&mut self, cx: &mut Context<'_>) -> Poll<(WaitingSend, io::Result<usize>)> {
+        let Some(next) = self.waiting.pop_front() else {
+            return Poll::Pending;
+        };
+        match self.poll_transmit(cx, &next) {
+            Poll::Ready(result) => Poll::Ready((next, result)),
+            Poll::Pending => {
+                self.waiting.push_front(next);
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -741,8 +806,12 @@ impl PeerDriver {
     }
 
     /// How many datagrams the connection wrote that were not sent: from a local address with
-    /// no open socket (one closed already), or refused by the socket (its send buffer full:
-    /// UDP drops them, as the wire would). Counted so that none is lost unseen.
+    /// no open socket (one closed already), refused by the socket (an error, its send buffer
+    /// full among them: UDP drops them, as the wire would), or still waiting for a socket that
+    /// was not ready when it closed, or beyond the 64 such a socket holds. A socket that is
+    /// only not ready yet (the runtime's reactor has not reported it writable, as before the
+    /// first send after the bind) refuses nothing: the datagram waits for it. Counted so that
+    /// none is lost unseen.
     pub fn unsent_datagrams(&self) -> u64 {
         self.unsent
     }
@@ -832,6 +901,7 @@ impl PeerDriver {
     /// A socket that cannot be bound for a transport that needs one, or a candidate the
     /// connection refuses.
     pub fn flush(&mut self) -> Result<()> {
+        self.send_waiting();
         loop {
             let mut progress = false;
             while let Some(command) = self.pc.poll_stream_command() {
@@ -891,7 +961,9 @@ impl PeerDriver {
             // The closed connection keeps a timer exactly while a TURN transaction is left.
             let turn_waiting = self.pc.poll_timeout().is_some()
                 && !self.pc.turn_local_addresses_in_use().is_empty();
-            if now >= until || !(mdns_waiting || turn_waiting) {
+            // Datagrams a socket was not ready for yet (a TURN release among them).
+            let sends_waiting = self.sockets.iter().any(|s| !s.waiting.is_empty());
+            if now >= until || !(mdns_waiting || turn_waiting || sends_waiting) {
                 break;
             }
             // Reads the sockets (the releases' answers), runs the timers (their
@@ -900,12 +972,19 @@ impl PeerDriver {
         }
         // Closing a socket leaves its groups (the system drops its memberships).
         self.mdns_sockets = None;
+        self.unsent += self
+            .sockets
+            .iter()
+            .map(|s| s.waiting.len() as u64)
+            .sum::<u64>();
         self.sockets.clear();
         Ok(())
     }
 
     /// One round: flushes, then waits up to `wait` (less when a timer of the connection is due
-    /// first) for a datagram, a stream input or the timer, hands it over, and flushes again.
+    /// first) for a datagram, a stream input, a socket ready for a datagram that waited for it
+    /// (one not ready when the connection wrote it, as before the first send after the bind)
+    /// or the timer, hands it over, and flushes again.
     ///
     /// # Errors
     ///
@@ -926,7 +1005,15 @@ impl PeerDriver {
             let mut mdns = std::pin::pin!(self.mdns_rx.recv());
             let mut input = std::pin::pin!(self.streams.next());
             let mut timer = self.runtime.sleep_until(deadline);
+            let sockets = &mut self.sockets;
             std::future::poll_fn(|cx| {
+                // A socket that was not ready for a datagram: polled with this task's waker,
+                // so that its readiness wakes the step.
+                for (index, host) in sockets.iter_mut().enumerate() {
+                    if let Poll::Ready((waiting, result)) = host.poll_waiting(cx) {
+                        return Poll::Ready(Woke::Sent(index, waiting, result));
+                    }
+                }
                 if let Poll::Ready(Ok(received)) = datagram.as_mut().poll(cx) {
                     return Poll::Ready(Woke::Datagram(received));
                 }
@@ -956,6 +1043,10 @@ impl PeerDriver {
                 }
             }
             Woke::Stream(input) => self.feed_stream(input),
+            Woke::Sent(index, waiting, result) => {
+                self.book_send(index, &waiting, result);
+                self.send_waiting();
+            }
             Woke::Timer => {}
         }
         // The engine's timers; one that fails is the connection's to report (its states).
@@ -1019,35 +1110,54 @@ impl PeerDriver {
             return;
         }
         let traffic_class = self.pc.traffic_class(&datagram);
-        let Some(host) = self.sockets.iter_mut().find(|s| s.local == local) else {
+        let Some(index) = self.sockets.iter().position(|s| s.local == local) else {
             self.unsent += 1;
             return;
         };
-        // The engine's Don't Fragment for this datagram (RFC 8261 section 5; RFC 9260 section
-        // 6.9: a fragment made before a path MTU reduction is sent fragmentable), set on the
-        // socket when it differs from the socket's state. A socket keeps the system's default
-        // until a datagram first asks for DF.
         let dont_fragment = self.pc.dont_fragment(&datagram);
-        if !host.dont_fragment_refused
-            && host.dont_fragment != Some(dont_fragment)
-            && (dont_fragment || host.dont_fragment.is_some())
-        {
-            match host.socket.set_dont_fragment(dont_fragment) {
-                Ok(()) => host.dont_fragment = Some(dont_fragment),
-                Err(_) => {
-                    host.dont_fragment_refused = true;
-                    host.dont_fragment = None;
-                }
+        let waiting = WaitingSend {
+            datagram,
+            traffic_class,
+            dont_fragment,
+        };
+        let host = &mut self.sockets[index];
+        // Behind the datagrams already waiting for the socket, in order.
+        if !host.waiting.is_empty() {
+            if host.waiting.len() < MAX_WAITING_SENDS {
+                host.waiting.push_back(waiting);
+            } else {
+                // UDP: a datagram the socket cannot take is lost, as on the wire.
+                self.book_send(index, &waiting, Err(io::ErrorKind::WouldBlock.into()));
+            }
+            return;
+        }
+        // A socket that is not ready yet (`Pending`: its reactor has not reported it writable,
+        // as before the first send after the bind) refuses nothing: the datagram waits for it
+        // ([`Self::step`]). An error, `WouldBlock` included, is the system's refusal.
+        let mut cx = Context::from_waker(Waker::noop());
+        match host.poll_transmit(&mut cx, &waiting) {
+            Poll::Ready(result) => self.book_send(index, &waiting, result),
+            Poll::Pending => host.waiting.push_back(waiting),
+        }
+    }
+
+    /// Sends what waits for the sockets that are ready now, in order, until each socket is
+    /// not ready again or has nothing waiting.
+    fn send_waiting(&mut self) {
+        let mut cx = Context::from_waker(Waker::noop());
+        for index in 0..self.sockets.len() {
+            while let Poll::Ready((waiting, result)) = self.sockets[index].poll_waiting(&mut cx) {
+                self.book_send(index, &waiting, result);
             }
         }
-        // UDP: a datagram the socket cannot take now is lost, as on the wire.
-        let result = host.socket.try_send(&Transmit {
-            destination: datagram.transport.peer_addr,
-            contents: &datagram.message,
-            traffic_class,
-            segment_size: None,
-            source: None,
-        });
+    }
+
+    /// Counts the end of a send on `self.sockets[index]`: sent (by its marking), or refused
+    /// (unsent, and discarded on the pair; a refusal for its size told to the engine).
+    fn book_send(&mut self, index: usize, waiting: &WaitingSend, result: io::Result<usize>) {
+        let datagram = &waiting.datagram;
+        let traffic_class = waiting.traffic_class;
+        let host = &mut self.sockets[index];
         let sent = result.is_ok();
         // A send refused for its size is the one transport indication of RFC 6347 4.1.1.1 /
         // RFC 9147 section 4.4 these sockets observe: they do not read the ICMP error queue
@@ -1572,6 +1682,7 @@ impl PeerDriver {
             counted_unmarked: false,
             dont_fragment: None,
             dont_fragment_refused: false,
+            waiting: VecDeque::new(),
             reader,
         });
         self.pc
@@ -1771,6 +1882,7 @@ impl PeerDriver {
     fn release(&mut self, transport: RTCTransportId) {
         let in_use = self.pc.turn_local_addresses_in_use();
         let now = self.runtime.now();
+        let unsent = &mut self.unsent;
         self.sockets.retain_mut(|s| {
             if s.retired_for != Some(transport) {
                 return true;
@@ -1779,6 +1891,8 @@ impl PeerDriver {
                 s.close_at = Some(now);
                 return true;
             }
+            // What still waited for the socket is not sent.
+            *unsent += s.waiting.len() as u64;
             false
         });
     }
@@ -1794,8 +1908,14 @@ impl PeerDriver {
             return;
         }
         let in_use = self.pc.turn_local_addresses_in_use();
-        self.sockets
-            .retain(|s| s.close_at.is_none_or(|at| at > now) || in_use.contains(&s.local));
+        let unsent = &mut self.unsent;
+        self.sockets.retain(|s| {
+            let keep = s.close_at.is_none_or(|at| at > now) || in_use.contains(&s.local);
+            if !keep {
+                *unsent += s.waiting.len() as u64;
+            }
+            keep
+        });
     }
 
     /// `transport` selected a pair on a new socket: its retired sockets are closed after
@@ -1888,6 +2008,8 @@ enum Woke {
     Datagram(Received),
     Mdns(Received),
     Stream(DriverInput),
+    /// A socket that was not ready took or refused its first waiting datagram.
+    Sent(usize, WaitingSend, io::Result<usize>),
     Timer,
 }
 

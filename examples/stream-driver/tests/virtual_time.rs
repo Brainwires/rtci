@@ -272,6 +272,56 @@ fn sends_the_socket_refuses_are_counted_as_discarded_on_the_selected_pair() -> R
     Ok(())
 }
 
+/// A socket that is not ready yet (its send `Pending`: the runtime's reactor has not reported
+/// it writable, as before the first send after the bind) refuses nothing. a's socket is not
+/// ready for the data channel message's datagram when the driver first offers it; the driver
+/// keeps it, sends it once the socket is ready, and counts it neither unsent nor discarded on
+/// the pair (W3C webrtc-stats 8.20: discards are "due to socket errors").
+#[test]
+fn a_send_the_socket_is_not_ready_for_waits_for_it_and_is_not_counted_as_discarded() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let (mut a, mut b) = peers(&runtime)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    let discarded = |a: &mut Peer| {
+        let now = a.now();
+        let report = a.driver.pc_mut().get_stats(now, StatsSelector::None);
+        report
+            .candidate_pairs()
+            .filter_map(|p| Some((p.packets_discarded_on_send?, p.bytes_discarded_on_send?)))
+            .fold((0u32, 0u64), |(n, b), (pn, pb)| (n + pn, b + pb))
+    };
+    let from_a = |runtime: &MockRuntime| {
+        runtime
+            .net()
+            .log()
+            .iter()
+            .filter(|d| d.from.ip() == A)
+            .count()
+    };
+    let unsent = a.driver.unsent_datagrams();
+    let on_the_wire = from_a(&runtime);
+    runtime.net().set_send_not_ready(A, 1);
+    a.send(b"not ready yet")?;
+    assert_eq!(
+        a.driver.unsent_datagrams(),
+        unsent,
+        "a socket not ready yet refused nothing"
+    );
+    assert_eq!(
+        from_a(&runtime),
+        on_the_wire,
+        "the socket did not take it yet"
+    );
+    let delivered = runtime.run(run_until(&mut a, &mut b, STEP, 1_000, |_, b| {
+        b.received.len() >= 2
+    }))?;
+    assert!(delivered, "the datagram went once the socket was ready");
+    assert_eq!(b.received.last(), Some(&b"not ready yet".to_vec()));
+    assert_eq!(a.driver.unsent_datagrams(), unsent, "counted unsent");
+    assert_eq!(discarded(&mut a), (0, 0), "counted discarded on the pair");
+    Ok(())
+}
+
 /// RFC 8888 section 3: "the arrival time at the receiver needs to be recorded at the earliest
 /// available opportunity". b's message reaches a's socket and a's reader at once, but the
 /// application steps a's driver only half a second later; the engine is given the time the
