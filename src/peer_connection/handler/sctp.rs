@@ -3677,7 +3677,7 @@ mod tests {
                 }
                 RTCEventInternal::SCTPStreamDequeued(association, id, _)
                     if association == ch.0 && id == stream_id && close.is_none() => {}
-                other => panic!("unexpected event {other:?}"),
+                _ => panic!("an event other than the stream's dequeued count and close"),
             }
         }
         close.expect("a close event")
