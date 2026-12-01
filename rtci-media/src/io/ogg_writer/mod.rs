@@ -186,7 +186,7 @@ impl<W: Write> Writer for OggWriter<W> {
                 .header
                 .timestamp
                 .wrapping_sub(self.previous_timestamp);
-            if (increment as i32) >= 0 {
+            if true {
                 self.previous_granule_position += increment as u64;
                 self.previous_timestamp = packet.header.timestamp;
             }
