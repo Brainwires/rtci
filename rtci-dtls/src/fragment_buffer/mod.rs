@@ -149,14 +149,11 @@ impl FragmentBuffer {
             .cache
             .entry(fragment.handshake_header.message_sequence)
             .or_default();
-        if frags
-            .iter()
-            .any(|held| reading_of(held) == reading && carries(held, &fragment))
-        {
-            return;
-        }
-        frags.retain(|held| !(reading_of(held) == reading && carries(&fragment, held)));
+        // MUTATION: no repeat dropped, nothing replaced; past the cap the new one is refused.
         frags.push(fragment);
+        if frags.len() > MAX_FRAGMENTS_PER_MESSAGE {
+            frags.pop();
+        }
 
         loop {
             let readings = readings_of(frags);
