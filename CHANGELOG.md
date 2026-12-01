@@ -291,6 +291,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `test_a_restart_cancels_pending_mdns_queries`, `test_a_repeated_mdns_candidate_is_queried_once`
   (`rtci-ice/src/agent/agent_test.rs`). Found by comparing with webrtc-rs/rtc upstream commit
   2299a15dfb77f452974c95ecb9877a31aaef67fc.
+- **A remote mid of `isize::MAX` no longer fails later offers or duplicates a mid**
+  (`fix/upstream-2`; RFC 5888 section 4, RFC 9429 section 5.2.1). After a remote description
+  with the numeric mid `isize::MAX`, `create_offer` with a new transceiver failed ("no numeric
+  mid is left"), and the data section an `alwaysNegotiateDataChannels` offer adds took
+  `isize::MAX` itself (saturating), the remote section's mid. Both now take the lowest
+  non-negative numeric mid the session does not use. Tests: `test_mids_of_later_offers_are_unused`,
+  `test_mids_that_are_used_are_skipped` (ported),
+  `test_an_always_negotiated_data_section_gets_an_unused_mid`
+  (`tests/remote_input_out_of_range.rs`; they replace
+  `test_remote_mid_at_isize_max_does_not_panic_a_later_offer`, which expected the error). Found
+  by comparing with webrtc-rs/rtc upstream commit 6206569c08aa0a00c064ee36f87cb8a1c5a37a21.
 
 ### Performance
 
