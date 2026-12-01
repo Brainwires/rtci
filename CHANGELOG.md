@@ -281,6 +281,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `an_open_whose_read_removes_the_stream_keeps_the_drained_messages`
   (`src/peer_connection/handler/sctp.rs`). Found by comparing with webrtc-rs/rtc pull request
   #345, whose tests these are.
+- **An ICE restart cancels the old generation's mDNS lookups, and a `.local` candidate signalled
+  again is not looked up again** (`fix/upstream-2`; RFC 8445 section 9,
+  draft-ietf-mmusic-mdns-ice-candidates section 3.2.1). `delete_all_candidates` left
+  `mdns_queries` pending across a restart: a stale query kept the failed-check gate open, and
+  its answer added a candidate of the old generation. Now the queries are dropped and cancelled
+  on the mDNS connection. A `.local` candidate equal to one whose query is pending, or to one
+  already resolved and held, is ignored instead of queried again. Tests:
+  `test_a_restart_cancels_pending_mdns_queries`, `test_a_repeated_mdns_candidate_is_queried_once`
+  (`rtci-ice/src/agent/agent_test.rs`). Found by comparing with webrtc-rs/rtc upstream commit
+  2299a15dfb77f452974c95ecb9877a31aaef67fc.
 
 ### Performance
 
