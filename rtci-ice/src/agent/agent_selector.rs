@@ -1093,13 +1093,18 @@ impl Agent {
 
     /// An authenticated success response. `local_index` is the local candidate it arrived on,
     /// `remote_addr` its source.
+    ///
+    /// Returns whether it answered a live transaction of this agent from the address that
+    /// transaction's request went to. Only such a response shows the peer is there now: a
+    /// signed response replayed after its transaction ended (or one from another address)
+    /// passes MESSAGE-INTEGRITY all the same.
     pub(crate) fn handle_success_response(
         &mut self,
         now: Instant,
         m: &Message,
         local_index: usize,
         remote_addr: SocketAddr,
-    ) {
+    ) -> bool {
         // RFC 8489 Section 6.3.3: "For the Binding method, the client checks that the
         // XOR-MAPPED-ADDRESS attribute is present in the response", and processes the success
         // response only "if all the checks succeed". Without it the response is discarded: the
@@ -1113,7 +1118,7 @@ impl Agent {
                 self.get_name(),
                 remote_addr
             );
-            return;
+            return false;
         }
 
         // Section 7.2.5: the response belongs to the transaction with its id, and so to that
@@ -1125,7 +1130,7 @@ impl Agent {
                 remote_addr,
                 m.transaction_id
             );
-            return;
+            return false;
         };
         let checked = self.find_pair_exact(request.local_index, request.remote_index);
 
@@ -1150,19 +1155,21 @@ impl Agent {
                         || self.is_followed_nomination(&request, pair_index))
                 {
                     self.fail_nomination(now, pair_index, "a response from another address");
-                    return;
+                    return false;
                 }
                 self.fail_pair(pair_index);
                 self.maybe_nominate(now);
             }
-            return;
+            return false;
         }
+        // From here on the response answered a live transaction of this agent, from the
+        // address the request went to: it is the peer's answer, not a replay of an old one.
         let Some(checked) = checked else {
-            return;
+            return true;
         };
         // The application removed the pair: its checks stopped (webrtc-extensions 7).
         if self.candidate_pairs[checked].removed {
-            return;
+            return true;
         }
 
         // Consent (RFC 7675 Section 5.1): a matching, authenticated success response from the
@@ -1196,7 +1203,7 @@ impl Agent {
             self.candidate_pairs[checked].responses_received += 1;
         }
         if request.consent {
-            return;
+            return true;
         }
 
         trace!(
@@ -1274,6 +1281,7 @@ impl Agent {
         } else {
             self.maybe_nominate(now);
         }
+        true
     }
 
     /// RFC 6544 Section 11.1: when the selected pair's TCP connection is lost, the active side
@@ -1440,12 +1448,15 @@ impl Agent {
     /// RFC 8445 Section 7.2.5.1: a 487 (Role Conflict) switches the role away from the one the
     /// request claimed, changes the tiebreaker, and the pair goes back on the triggered-check
     /// queue. Section 7.2.5.2.4: any other error response is unrecoverable and fails the pair.
+    ///
+    /// Returns whether it answered a live transaction from the address its request went to,
+    /// as [`Self::handle_success_response`] does.
     pub(crate) fn handle_error_response(
         &mut self,
         now: Instant,
         m: &Message,
         remote_addr: SocketAddr,
-    ) {
+    ) -> bool {
         use crate::rand::generate_tie_breaker;
         use stun::error_code::{CODE_ROLE_CONFLICT, ErrorCodeAttribute};
 
@@ -1456,10 +1467,10 @@ impl Agent {
                 remote_addr,
                 m.transaction_id
             );
-            return;
+            return false;
         };
         if pending.destination != remote_addr {
-            return;
+            return false;
         }
 
         let mut error = ErrorCodeAttribute::default();
@@ -1509,7 +1520,7 @@ impl Agent {
                     || self.is_followed_nomination(&pending, pair_index))
             {
                 self.fail_nomination(now, pair_index, "an error response");
-                return;
+                return true;
             }
             debug!(
                 "[{}]: error response {} from {}: pair {} failed",
@@ -1521,6 +1532,7 @@ impl Agent {
             self.fail_pair(pair_index);
             self.maybe_nominate(now);
         }
+        true
     }
 
     /// The transaction `id` failed on an authenticated response the agent cannot use (RFC 8489

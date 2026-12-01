@@ -311,3 +311,51 @@ fn test_a_response_from_an_address_other_than_the_servers_is_discarded() -> Resu
     );
     client.close()
 }
+
+/// A dual-stack socket reports an IPv4 server's datagrams as from `[::ffff:a.b.c.d]`: that is
+/// the server's own address, and its answer is taken; the same mapped address on another port
+/// is not the server.
+#[test]
+fn test_a_response_from_the_servers_ipv4_mapped_address_is_taken() -> Result<()> {
+    let now = Instant::now();
+    let server = TestServer::new()?;
+    let mut client = new_client(TransportProtocol::UDP)?;
+    let (tid, _, authenticated) =
+        server.begin_allocate(&mut client, now, AllocateOptions::default())?;
+    let success = server.reply(
+        &authenticated,
+        CLASS_SUCCESS_RESPONSE,
+        allocation(),
+        Some(&server.key),
+    )?;
+    let deliver = |client: &mut Client, from: SocketAddr| {
+        client.handle_read(TransportMessage {
+            now,
+            transport: TransportContext {
+                local_addr: local_addr(),
+                peer_addr: from,
+                transport_protocol: TransportProtocol::UDP,
+                ecn: None,
+            },
+            message: BytesMut::from(&success[..]),
+        })
+    };
+    let IpAddr::V4(server_ip) = server_addr().ip() else {
+        panic!("precondition: an IPv4 server");
+    };
+    let mapped = |port| SocketAddr::new(IpAddr::V6(server_ip.to_ipv6_mapped()), port);
+    deliver(&mut client, mapped(server_addr().port() + 1))?;
+    assert!(
+        client.poll_event().is_none(),
+        "another port is not the server"
+    );
+    assert!(client.has_transaction(&authenticated.transaction_id));
+
+    deliver(&mut client, mapped(server_addr().port()))?;
+    assert!(
+        matches!(client.poll_event(), Some(Event::AllocateResponse(id, addr))
+            if id == tid && addr == relayed_addr()),
+        "the server's answer from its IPv4-mapped address is taken"
+    );
+    client.close()
+}

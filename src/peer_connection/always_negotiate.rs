@@ -4,6 +4,13 @@
 
 use crate::peer_connection::RTCPeerConnection;
 use crate::peer_connection::sdp::{get_application_media, get_mid_value};
+use std::collections::HashSet;
+
+/// The lowest non-negative numeric mid not in `in_use`: what a new section gets when a remote
+/// description has taken `isize::MAX`, and no numeric mid is left above every one in use.
+pub(crate) fn lowest_unused_numeric_mid(in_use: &HashSet<String>) -> Option<isize> {
+    (0..isize::MAX).find(|mid| !in_use.contains(&mid.to_string()))
+}
 
 impl RTCPeerConnection {
     /// Sets `alwaysNegotiateDataChannels` (webrtc-extensions). When on, an initial offer puts
@@ -53,7 +60,45 @@ impl RTCPeerConnection {
                 greatest = n;
             }
         }
-        greatest.saturating_add(1).to_string()
+        // Above `isize::MAX` (a remote description may carry it) there is none: the lowest
+        // one not in use. Saturating gave the remote's own mid, a duplicate (RFC 5888
+        // section 4).
+        greatest
+            .checked_add(1)
+            .or_else(|| lowest_unused_numeric_mid(&self.session_mids()))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Every mid the session uses: the transceivers' and those of the descriptions set or
+    /// pending, local and remote. RFC 5888 section 4: the identification-tag "MUST be unique
+    /// within an SDP session description".
+    pub(crate) fn session_mids(&self) -> HashSet<String> {
+        let mut mids: HashSet<String> = self
+            .rtp_transceivers
+            .iter()
+            .filter_map(|t| t.mid().clone())
+            .collect();
+        for description in [
+            self.current_local_description.as_ref(),
+            self.pending_local_description.as_ref(),
+            self.current_remote_description.as_ref(),
+            self.pending_remote_description.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(parsed) = &description.parsed {
+                mids.extend(
+                    parsed
+                        .media_descriptions
+                        .iter()
+                        .filter_map(get_mid_value)
+                        .cloned(),
+                );
+            }
+        }
+        mids
     }
 }
 

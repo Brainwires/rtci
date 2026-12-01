@@ -22,15 +22,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# The crates whose source the evidence cites, at the versions it cites.
+# The crates whose source the evidence cites, at the versions it cites. A crate rtci-crypto takes
+# at one version on some architectures and another elsewhere (RustCrypto's AES: 0.9 on AArch64,
+# 0.8 on the rest, rtci-crypto/Cargo.toml) is cited at each: the graph of every target together
+# must resolve to exactly those.
 CITED = {
     "rtci-ring": "0.17.14",
     "aws-lc-sys": "0.47.0",
     "aws-lc-rs": "1.19.0",
-    "aes": "0.8.4",
-    "ctr": "0.9.2",
-    "ccm": "0.5.0",
-    "hmac": "0.13.0",
+    "aes": ("0.8.4", "0.9.4"),
+    "ctr": ("0.9.2", "0.10.1"),
+    "ccm": ("0.5.0", "0.6.1"),
     "sha1": "0.11.0",
     "openssl-sys": "0.9.118",
     "openssl-src": "300.6.1+3.6.3",
@@ -51,6 +53,8 @@ def resolved() -> dict[str, set[str]]:
             "normal,build",
             "--prefix",
             "none",
+            "--target",
+            "all",
         ],
         cwd=ROOT,
         check=True,
@@ -69,17 +73,20 @@ def main() -> int:
     versions = resolved()
     doc = (ROOT / "docs/key-erasure.md").read_text(encoding="utf-8")
     errors = []
-    for name, version in CITED.items():
+    for name, cited in CITED.items():
+        wanted = {cited} if isinstance(cited, str) else set(cited)
+        version = ", ".join(sorted(wanted))
         found = versions.get(name)
         if not found:
             errors.append(f"{name}: not in rtci-crypto's dependency graph (cited {version})")
-        elif found != {version}:
+        elif found != wanted:
             errors.append(
                 f"{name}: resolves to {', '.join(sorted(found))}, the erasure evidence cites "
                 f"{version}: re-read its release points (docs/releasing.md, \"Before\")"
             )
-        if f"`{name}` {version}" not in doc:
-            errors.append(f"docs/key-erasure.md does not cite `{name}` {version}")
+        for one in sorted(wanted):
+            if f"`{name}` {one}" not in doc:
+                errors.append(f"docs/key-erasure.md does not cite `{name}` {one}")
     for error in errors:
         print(f"check-provider-versions: {error}")
     if not errors:

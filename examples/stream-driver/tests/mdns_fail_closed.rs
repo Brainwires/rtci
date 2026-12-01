@@ -42,10 +42,7 @@ async fn gathered(fail_closed: bool) -> Result<(PeerDriver, Vec<String>)> {
         .build(Instant::now())?;
     let mut driver = PeerDriver::new(
         pc,
-        PeerDriverConfig {
-            mdns_sockets: false,
-            ..PeerDriverConfig::on(vec![LOOPBACK])
-        },
+        PeerDriverConfig::on(vec![LOOPBACK]).with_mdns_sockets(false),
     );
     driver
         .pc_mut()

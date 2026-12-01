@@ -74,6 +74,9 @@ struct Setup {
     ccfb: bool,
     /// How long the network takes to deliver a datagram.
     delay: Duration,
+    /// `SettingEngineBuilder::with_data_channel_send_before_ack(false)` on the offerer: an
+    /// in-band channel opens at the peer's DATA_CHANNEL_ACK instead of once its OPEN is sent.
+    data_channel_waits_for_ack: bool,
 }
 
 const VIDEO: Setup = Setup {
@@ -85,6 +88,7 @@ const VIDEO: Setup = Setup {
     pacer: None,
     ccfb: false,
     delay: Duration::ZERO,
+    data_channel_waits_for_ack: false,
 };
 
 /// What a datagram on the wire is, by its first byte (RFC 7983) and, for the 128..=191 range,
@@ -247,7 +251,13 @@ impl Peer {
         }
         let pc = RTCPeerConnectionBuilder::new()
             .with_configuration(RTCConfigurationBuilder::new().build())
-            .with_setting_engine(SettingEngineBuilder::new().build())
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_data_channel_send_before_ack(
+                        !(offerer && setup.data_channel_waits_for_ack),
+                    )
+                    .build(),
+            )
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .build(Instant::now())?;
@@ -863,11 +873,15 @@ fn audio_without_rtx_has_no_video_or_rtx_members_and_no_send_discards() -> Resul
 
 /// webrtc-stats 8.15 `dataChannelsClosed`: channels that left the `open` state. A channel
 /// that goes while still `connecting` never was open; it used to be counted, so opened minus
-/// closed (the number of open channels) could go below zero.
+/// closed (the number of open channels) could go below zero. The offerer waits for the ACK to
+/// open a channel (`with_data_channel_send_before_ack(false)`): by default an in-band channel
+/// opens once its OPEN is sent (RFC 8832 section 6), so one whose OPEN reaches nobody would
+/// still open.
 #[test]
 fn a_channel_that_never_opened_is_not_counted_as_closed() -> Result<()> {
     let setup = Setup {
         data_channel: true,
+        data_channel_waits_for_ack: true,
         ..VIDEO
     };
     let (mut world, _) = World::connected(setup)?;

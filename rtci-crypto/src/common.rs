@@ -2,17 +2,12 @@ use crate::{
     AeadAlgorithm, AeadCipher, BlockCipherAlgorithm, CbcAlgorithm, CbcCipher, CryptoError,
     StreamCipher, StreamCipherAlgorithm,
 };
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockCipher, BlockDecrypt, BlockEncrypt, BlockSizeUser, InnerIvInit, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use ccm::Ccm;
-use ccm::aead::AeadInPlace;
 use ccm::consts::{U8, U12, U16};
-use ctr::CtrCore;
-use ctr::cipher::StreamCipher as CtrStreamCipher;
-use ctr::cipher::StreamCipherCoreWrapper;
-use ctr::flavors::Ctr128BE;
 use md5::{Digest, Md5};
+use rc::{BlockDec, BlockEnc, CcmInPlace, CtrBlock, KeyInit};
+use sha1::Sha1;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{Ordering, compiler_fence};
 
@@ -21,6 +16,109 @@ const CCM_NONCE_LEN: usize = 12;
 
 type Aes128Ccm = Ccm<Aes128, U16, U12>;
 type Aes128Ccm8 = Ccm<Aes128, U8, U12>;
+
+/// RustCrypto's AES generation in use, behind one interface: `aes` 0.9 / `ctr` 0.10 / `ccm` 0.6
+/// (`cipher` 0.5, `hybrid-array`) on AArch64, where its ARMv8 backend needs no configuration;
+/// `aes` 0.8 / `ctr` 0.9 / `ccm` 0.5 (`cipher` 0.4, `generic-array`) everywhere else (why:
+/// rtci-crypto's Cargo.toml). The rest of this file names only what is here: the array type of
+/// a slice, the block traits, key set-up, and counter mode over a borrowed cipher.
+#[cfg(not(target_arch = "aarch64"))]
+mod rc {
+    use aes::cipher::consts::U16;
+    use aes::cipher::generic_array::{ArrayLength, GenericArray};
+    use aes::cipher::{
+        BlockCipher, BlockSizeUser, InnerIvInit, StreamCipher, StreamCipherCoreWrapper,
+    };
+    pub(super) use aes::cipher::{BlockDecrypt as BlockDec, BlockEncrypt as BlockEnc, KeyInit};
+    pub(super) use ccm::aead::AeadInPlace as CcmInPlace;
+
+    /// `s` as the array type of `N` bytes (`s` has that length: checked by the caller).
+    pub(super) fn arr<N: ArrayLength<u8>>(s: &[u8]) -> &GenericArray<u8, N> {
+        GenericArray::from_slice(s)
+    }
+
+    pub(super) fn arr_mut<N: ArrayLength<u8>>(s: &mut [u8]) -> &mut GenericArray<u8, N> {
+        GenericArray::from_mut_slice(s)
+    }
+
+    /// AES counter mode with a big-endian 128-bit counter over a cipher used by reference.
+    pub(super) trait CtrBlock: Send {
+        fn ctr_apply(&self, iv: &[u8], data: &mut [u8]);
+    }
+
+    impl<C: Send> CtrBlock for C
+    where
+        for<'a> &'a C: BlockEnc + BlockCipher + BlockSizeUser<BlockSize = U16>,
+    {
+        fn ctr_apply(&self, iv: &[u8], data: &mut [u8]) {
+            let mut stream =
+                StreamCipherCoreWrapper::from_core(
+                    ctr::CtrCore::<&C, ctr::flavors::Ctr128BE>::inner_iv_init(self, arr(iv)),
+                );
+            stream.apply_keystream(data);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod rc {
+    use aes::cipher::array::{Array, ArraySize};
+    use aes::cipher::consts::U16;
+    pub(super) use aes::cipher::{
+        BlockCipherDecrypt as BlockDec, BlockCipherEncrypt as BlockEnc, KeyInit,
+    };
+    use aes::cipher::{BlockSizeUser, InnerIvInit, StreamCipher, StreamCipherCoreWrapper};
+    use ccm::aead::{AeadInOut, Nonce, Tag};
+
+    /// `s` as the array type of `N` bytes (`s` has that length: checked by the caller).
+    pub(super) fn arr<N: ArraySize>(s: &[u8]) -> &Array<u8, N> {
+        <&Array<u8, N>>::try_from(s).expect("a slice of the array's length")
+    }
+
+    pub(super) fn arr_mut<N: ArraySize>(s: &mut [u8]) -> &mut Array<u8, N> {
+        <&mut Array<u8, N>>::try_from(s).expect("a slice of the array's length")
+    }
+
+    /// AES counter mode with a big-endian 128-bit counter over a cipher used by reference.
+    pub(super) trait CtrBlock: Send {
+        fn ctr_apply(&self, iv: &[u8], data: &mut [u8]);
+    }
+
+    impl<C: Send + Sync + BlockEnc + BlockSizeUser<BlockSize = U16>> CtrBlock for C {
+        fn ctr_apply(&self, iv: &[u8], data: &mut [u8]) {
+            let mut stream =
+                StreamCipherCoreWrapper::from_core(
+                    ctr::CtrCore::<&C, ctr::flavors::Ctr128BE>::inner_iv_init(self, arr(iv)),
+                );
+            stream.apply_keystream(data);
+        }
+    }
+
+    /// AES-CCM in place with a detached tag: `aead` 0.6's in-out form, under the names the
+    /// `aead` 0.5 trait has (its in-place trait is deprecated in 0.6).
+    pub(super) trait CcmInPlace: AeadInOut {
+        fn encrypt_in_place_detached(
+            &self,
+            nonce: &Nonce<Self>,
+            aad: &[u8],
+            buffer: &mut [u8],
+        ) -> ccm::aead::Result<Tag<Self>> {
+            self.encrypt_inout_detached(nonce, aad, buffer.into())
+        }
+
+        fn decrypt_in_place_detached(
+            &self,
+            nonce: &Nonce<Self>,
+            aad: &[u8],
+            buffer: &mut [u8],
+            tag: &Tag<Self>,
+        ) -> ccm::aead::Result<()> {
+            self.decrypt_inout_detached(nonce, aad, buffer.into(), tag)
+        }
+    }
+
+    impl<T: AeadInOut> CcmInPlace for T {}
+}
 
 /// Fills `output` from the thread-local CSPRNG shared by the built-in providers.
 ///
@@ -93,19 +191,19 @@ pub(crate) fn block_encrypt_work(
             check_key_len(16, key.len())?;
             Aes128::new_from_slice(key)
                 .map_err(|_| invalid_key(16, key.len()))?
-                .encrypt_block(GenericArray::from_mut_slice(block));
+                .encrypt_block(rc::arr_mut(block));
         }
         BlockCipherAlgorithm::Aes256 => {
             check_key_len(32, key.len())?;
             Aes256::new_from_slice(key)
                 .map_err(|_| invalid_key(32, key.len()))?
-                .encrypt_block(GenericArray::from_mut_slice(block));
+                .encrypt_block(rc::arr_mut(block));
         }
         BlockCipherAlgorithm::Aes192 => {
             check_key_len(24, key.len())?;
             Aes192::new_from_slice(key)
                 .map_err(|_| invalid_key(24, key.len()))?
-                .encrypt_block(GenericArray::from_mut_slice(block));
+                .encrypt_block(rc::arr_mut(block));
         }
     }
     Ok(())
@@ -131,15 +229,9 @@ pub(crate) fn new_stream_cipher(
 #[inline(never)]
 fn expanded_stream_cipher(algorithm: StreamCipherAlgorithm, key: &[u8]) -> Box<dyn StreamCipher> {
     match algorithm {
-        StreamCipherAlgorithm::Aes128Ctr => {
-            Box::new(AesCtr::new(Aes128::new(GenericArray::from_slice(key))))
-        }
-        StreamCipherAlgorithm::Aes256Ctr => {
-            Box::new(AesCtr::new(Aes256::new(GenericArray::from_slice(key))))
-        }
-        StreamCipherAlgorithm::Aes192Ctr => {
-            Box::new(AesCtr::new(Aes192::new(GenericArray::from_slice(key))))
-        }
+        StreamCipherAlgorithm::Aes128Ctr => Box::new(AesCtr::new(Aes128::new(rc::arr(key)))),
+        StreamCipherAlgorithm::Aes256Ctr => Box::new(AesCtr::new(Aes256::new(rc::arr(key)))),
+        StreamCipherAlgorithm::Aes192Ctr => Box::new(AesCtr::new(Aes192::new(rc::arr(key)))),
     }
 }
 
@@ -193,13 +285,13 @@ impl ExpandedAesKey {
 
     fn encrypt(&self, block: &mut [u8; AES_BLOCK_LEN]) {
         match self {
-            Self::Aes256(cipher) => cipher.encrypt_block(GenericArray::from_mut_slice(block)),
+            Self::Aes256(cipher) => cipher.encrypt_block(rc::arr_mut(block)),
         }
     }
 
     fn decrypt(&self, block: &mut [u8; AES_BLOCK_LEN]) {
         match self {
-            Self::Aes256(cipher) => cipher.decrypt_block(GenericArray::from_mut_slice(block)),
+            Self::Aes256(cipher) => cipher.decrypt_block(rc::arr_mut(block)),
         }
     }
 }
@@ -298,20 +390,13 @@ impl<C> Drop for AesCtr<C> {
     }
 }
 
-impl<C> StreamCipher for AesCtr<C>
-where
-    C: Send,
-    for<'a> &'a C: BlockEncrypt + BlockCipher + BlockSizeUser<BlockSize = U16>,
-{
+impl<C: CtrBlock> StreamCipher for AesCtr<C> {
     fn apply_keystream(&mut self, iv: &[u8], data: &mut [u8]) -> Result<(), CryptoError> {
         record_work(|| {
             check_nonce_len(AES_BLOCK_LEN, iv.len())?;
             // SRTP counter mode (RFC 3711 section 4.1.1) is AES-CTR with a big-endian 128-bit
             // counter.
-            let mut stream = StreamCipherCoreWrapper::from_core(
-                CtrCore::<&C, Ctr128BE>::inner_iv_init(&*self.cipher, GenericArray::from_slice(iv)),
-            );
-            stream.apply_keystream(data);
+            self.cipher.ctr_apply(iv, data);
             Ok(())
         })
     }
@@ -396,21 +481,13 @@ impl AeadCipher for CommonCcm {
             match self {
                 Self::Full(cipher) => {
                     let tag = cipher
-                        .encrypt_in_place_detached(
-                            GenericArray::from_slice(nonce),
-                            aad,
-                            plaintext_and_ciphertext,
-                        )
+                        .encrypt_in_place_detached(rc::arr(nonce), aad, plaintext_and_ciphertext)
                         .map_err(|_| CryptoError::AuthenticationFailed)?;
                     tag_out.copy_from_slice(&tag);
                 }
                 Self::Short(cipher) => {
                     let tag = cipher
-                        .encrypt_in_place_detached(
-                            GenericArray::from_slice(nonce),
-                            aad,
-                            plaintext_and_ciphertext,
-                        )
+                        .encrypt_in_place_detached(rc::arr(nonce), aad, plaintext_and_ciphertext)
                         .map_err(|_| CryptoError::AuthenticationFailed)?;
                     tag_out.copy_from_slice(&tag);
                 }
@@ -432,22 +509,207 @@ impl AeadCipher for CommonCcm {
             match self {
                 Self::Full(cipher) => cipher
                     .decrypt_in_place_detached(
-                        GenericArray::from_slice(nonce),
+                        rc::arr(nonce),
                         aad,
                         ciphertext_and_plaintext,
-                        GenericArray::from_slice(tag),
+                        rc::arr(tag),
                     )
                     .map_err(|_| CryptoError::AuthenticationFailed),
                 Self::Short(cipher) => cipher
                     .decrypt_in_place_detached(
-                        GenericArray::from_slice(nonce),
+                        rc::arr(nonce),
                         aad,
                         ciphertext_and_plaintext,
-                        GenericArray::from_slice(tag),
+                        rc::arr(tag),
                     )
                     .map_err(|_| CryptoError::AuthenticationFailed),
             }
         })
+    }
+}
+
+/// HMAC-SHA1 (RFC 2104) over RustCrypto's SHA-1 compression function (`sha1::block_api::compress`),
+/// keyed once: the ring provider's HMAC-SHA1 always, the AWS-LC provider's where `sha1` uses SHA
+/// instructions and AWS-LC is not in FIPS mode (`providers::aws_lc_rs`, `new_hmac`).
+///
+/// `ring` exposes SHA-1 only as `HMAC_SHA1_FOR_LEGACY_USE_ONLY` and does not use the SHA
+/// instructions for it, measuring 4469 ns against RustCrypto's 1373 ns over a 1212-byte SRTP
+/// packet: 3.3x, and the whole of the SRTP AES-CM/HMAC regression. The built-in providers are
+/// already composite (AES-CTR, CCM, CBC and MD5 come from RustCrypto too), so HMAC-SHA1 is
+/// composed the same way rather than making the slower backend the default. AWS-LC computes
+/// each MAC on a copy of its keyed `HMAC_CTX` in its own stack frames, which leaves both padded
+/// key states in dead frames after every packet unless the stack is overwritten after it
+/// (`record_depth::AWS_LC_HMAC`, 8 KiB); this type leaves nothing there on SHA hardware, so the
+/// AWS-LC provider uses it there too.
+///
+/// The keyed state is the key in another form: the SHA-1 states after `key XOR ipad` and
+/// `key XOR opad` compute any MAC under it (RFC 7714 section 13.1 for SRTP; the record MAC keys
+/// of the DTLS CBC suite). Where it lives, and why the composition is this crate's:
+///
+/// * The two states live in this object, which `new_hmac` boxes, and are erased when it is
+///   dropped (`Zeroize`, `ZeroizeOnDrop`).
+/// * A MAC copies the inner state into a local, runs the compression function over it and the
+///   message, then over a copy of the outer state; every local that held a state, a padded key
+///   or a block is overwritten before `sign` returns (volatile writes, compiler fence). No
+///   other copy is made. `hmac` 0.13's `HmacReset` (used until erase-2) made one more: its
+///   `reset` builds the inner state in a stack temporary (`self.digest =
+///   self.ipad_digest.clone()`) and moves it into the object, leaving the temporary unerased;
+///   whether a later call happened to overwrite it depended on the layout, and with `aes` 0.9 on
+///   AArch64 nothing did (the NULL profiles' SRTP / SRTCP and the DTLS CBC suite's HMAC inner
+///   states, optimised builds, macOS arm64, run 46375229220).
+/// * The compression function's own temporaries: on SHA hardware (SHA-NI, the AArch64 SHA
+///   extension) an optimised build keeps the state in vector registers; without SHA
+///   instructions `sha1` runs its portable code, which leaves the message schedule and state
+///   copies in its frames, and in an unoptimised build every temporary has a stack slot: both
+///   run each MAC under the record overwrite (`record_depth::RUSTCRYPTO_SHA1_PORTABLE`, 128 KiB
+///   unoptimised), whichever provider made the object.
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub(crate) struct RustCryptoHmacSha1 {
+    inner: [u32; 5],
+    outer: [u32; 5],
+}
+
+const SHA1_BLOCK: usize = 64;
+const SHA1_INIT: [u32; 5] = [
+    0x6745_2301,
+    0xefcd_ab89,
+    0x98ba_dcfe,
+    0x1032_5476,
+    0xc3d2_e1f0,
+];
+
+/// Overwrites `bytes` with zeros, with volatile writes and a compiler fence, so that the
+/// optimiser cannot remove the writes as stores to a local about to die.
+fn erase_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn erase_words(words: &mut [u32; 5]) {
+    for word in words.iter_mut() {
+        // SAFETY: `word` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(word, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+impl RustCryptoHmacSha1 {
+    pub(crate) fn new(key: &[u8]) -> Self {
+        // K0 (RFC 2104 section 2): the key, hashed first when longer than a block, zero-padded.
+        let mut k0 = [0u8; SHA1_BLOCK];
+        if key.len() > SHA1_BLOCK {
+            let mut digest = <Sha1 as sha1::Digest>::digest(key);
+            k0[..digest.len()].copy_from_slice(&digest);
+            erase_bytes(&mut digest);
+        } else {
+            k0[..key.len()].copy_from_slice(key);
+        }
+        let mut pad = [0u8; SHA1_BLOCK];
+        let mut keyed = Self {
+            inner: SHA1_INIT,
+            outer: SHA1_INIT,
+        };
+        for (p, k) in pad.iter_mut().zip(k0.iter()) {
+            *p = *k ^ 0x36;
+        }
+        sha1::block_api::compress(&mut keyed.inner, std::slice::from_ref(&pad));
+        for (p, k) in pad.iter_mut().zip(k0.iter()) {
+            *p = *k ^ 0x5c;
+        }
+        sha1::block_api::compress(&mut keyed.outer, std::slice::from_ref(&pad));
+        erase_bytes(&mut pad);
+        erase_bytes(&mut k0);
+        keyed
+    }
+
+    /// The MAC of the concatenation of `input` into `output` (20 bytes).
+    fn mac(&self, input: &[&[u8]], output: &mut [u8]) {
+        let mut state = self.inner;
+        let mut block = [0u8; SHA1_BLOCK];
+        let mut filled = 0usize;
+        // The key block is already in `inner`.
+        let mut total = SHA1_BLOCK as u64;
+        for part in input {
+            total += part.len() as u64;
+            let mut rest: &[u8] = part;
+            if filled > 0 {
+                let take = rest.len().min(SHA1_BLOCK - filled);
+                block[filled..filled + take].copy_from_slice(&rest[..take]);
+                filled += take;
+                rest = &rest[take..];
+                if filled == SHA1_BLOCK {
+                    sha1::block_api::compress(&mut state, std::slice::from_ref(&block));
+                    filled = 0;
+                }
+            }
+            let (whole, tail) = rest.as_chunks::<SHA1_BLOCK>();
+            if !whole.is_empty() {
+                sha1::block_api::compress(&mut state, whole);
+            }
+            block[..tail.len()].copy_from_slice(tail);
+            filled += tail.len();
+        }
+        // SHA-1 padding (FIPS 180-4 section 5.1.1): 0x80, zeros, the length in bits.
+        block[filled] = 0x80;
+        block[filled + 1..].fill(0);
+        if filled + 1 > SHA1_BLOCK - 8 {
+            sha1::block_api::compress(&mut state, std::slice::from_ref(&block));
+            block.fill(0);
+        }
+        block[SHA1_BLOCK - 8..].copy_from_slice(&(total * 8).to_be_bytes());
+        sha1::block_api::compress(&mut state, std::slice::from_ref(&block));
+        // The outer hash: the outer key block (in `outer`) and the 20-byte inner hash.
+        let mut outer = self.outer;
+        block.fill(0);
+        for (chunk, word) in block[..20].as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        block[20] = 0x80;
+        block[SHA1_BLOCK - 8..].copy_from_slice(&(((SHA1_BLOCK + 20) as u64) * 8).to_be_bytes());
+        sha1::block_api::compress(&mut outer, std::slice::from_ref(&block));
+        for (chunk, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(outer) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        erase_words(&mut state);
+        erase_words(&mut outer);
+        erase_bytes(&mut block);
+    }
+}
+
+impl crate::Mac for RustCryptoHmacSha1 {
+    fn output_len(&self) -> usize {
+        20
+    }
+
+    fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
+        check_tag_len(20, output.len())?;
+        let mut mac = || self.mac(input, output);
+        // Without SHA instructions `sha1` runs its portable code, and in an unoptimised build
+        // every temporary of the compression function has a stack slot: both leave copies of
+        // the states in its frames, overwritten after the call (`record_depth`).
+        if crate::secret::rustcrypto_sha1_hardware() && !cfg!(debug_assertions) {
+            mac();
+        } else {
+            crate::secret::erased_record_call::<
+                { crate::secret::record_depth::RUSTCRYPTO_SHA1_PORTABLE },
+                _,
+            >(mac);
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, input: &[&[u8]], expected: &[u8]) -> Result<(), CryptoError> {
+        check_tag_len(20, expected.len())?;
+        let mut actual = [0u8; 20];
+        self.sign(input, &mut actual)?;
+        if crate::constant_time_eq(&actual, expected) {
+            Ok(())
+        } else {
+            Err(CryptoError::AuthenticationFailed)
+        }
     }
 }
 

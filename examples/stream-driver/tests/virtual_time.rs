@@ -5,10 +5,19 @@
 mod common;
 
 use common::{Peer, Result, connect_and_exchange, run_until};
+use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::state::{RTCIceConnectionState, RTCPeerConnectionState};
+use rtci::peer_connection::transport::RTCIceCandidateType;
+use rtci::statistics::StatsSelector;
+use rtci_stream_driver::peer::PeerDriverConfig;
 use rtci_stream_driver::runtime::mock::{Fate, LinkConfig, MockDatagram};
-use rtci_stream_driver::runtime::{MockRuntime, Runtime};
-use std::net::{IpAddr, Ipv4Addr};
+use rtci_stream_driver::runtime::{
+    AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, BoxFuture, JoinHandle, MockRuntime,
+    MulticastConfig, Runtime,
+};
+use rtci_stream_driver::{DriverConfig, DriverInput, StreamDriver};
+use shared::stream::{StreamCommand, StreamEvent};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,10 +37,7 @@ fn two_drivers_connect_and_exchange_a_data_channel_message_on_virtual_time() -> 
     runtime.net().set_links(
         A,
         B,
-        LinkConfig {
-            delay: Duration::from_millis(20),
-            ..Default::default()
-        },
+        LinkConfig::new().with_delay(Duration::from_millis(20)),
     );
     let (mut a, mut b) = peers(&runtime)?;
     runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
@@ -74,14 +80,9 @@ fn consent_expiry_after_30_seconds_elapses_on_virtual_time_and_the_driver_report
     // "failed" also waits for the PAC timer, 39.5 s after the checks began (W3C webrtc-pc
     // 5.6.4, RFC 8863): consent that expires before that fails the connection then.
     let pac = (begun + Duration::from_millis(39_500)).saturating_duration_since(dark);
-    runtime.net().set_links(
-        A,
-        B,
-        LinkConfig {
-            blocked: true,
-            ..Default::default()
-        },
-    );
+    runtime
+        .net()
+        .set_links(A, B, LinkConfig::new().with_blocked(true));
     let wall = Instant::now();
     let failed = |p: &Peer| {
         p.ice_states
@@ -174,5 +175,338 @@ fn a_lost_client_hello_is_retransmitted_on_virtual_time_and_the_peers_connect() 
         .filter(|d| d.fate == Fate::Filtered)
         .count();
     assert_eq!(filtered, 1, "exactly one datagram was lost");
+    Ok(())
+}
+
+/// RFC 8445 section 19.1: ICE implementations "are RECOMMENDED to provide a programmatic or user
+/// interface that provides control over which network interfaces are used to generate
+/// candidates". The driver's is `PeerDriverConfig::addresses`: it binds, gathers host candidates
+/// and sends on the addresses it is given and on no other, here one address of a host that has
+/// two, then both.
+#[test]
+fn the_driver_gathers_only_on_the_addresses_it_is_given() -> Result<()> {
+    const A2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+    for addresses in [vec![A], vec![A, A2]] {
+        let runtime = MockRuntime::new();
+        let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+        let mut a = Peer::with_config(
+            shared.clone(),
+            SettingEngineBuilder::new(),
+            PeerDriverConfig::on(addresses.clone()),
+        )?;
+        let mut b = Peer::new(shared, B)?;
+        runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+        let mut bound: Vec<IpAddr> = a
+            .driver
+            .local_addresses()
+            .iter()
+            .map(|local| local.ip())
+            .collect();
+        bound.sort();
+        bound.dedup();
+        assert_eq!(bound, addresses, "sockets only on the addresses given");
+        let hosts: Vec<String> = a
+            .driver
+            .pc()
+            .dtls_transports()
+            .iter()
+            .flat_map(|t| t.ice_transport().get_local_candidates())
+            .filter(|c| c.typ == RTCIceCandidateType::Host)
+            .map(|c| c.address)
+            .collect();
+        assert!(!hosts.is_empty(), "host candidates were gathered");
+        assert!(
+            hosts
+                .iter()
+                .all(|h| addresses.iter().any(|ip| ip.to_string() == *h)),
+            "host candidates only on {addresses:?}: {hosts:?}"
+        );
+        let log = runtime.net().log();
+        assert!(
+            log.iter()
+                .filter(|d| d.from.ip() != B)
+                .all(|d| addresses.contains(&d.from.ip())),
+            "a sent only from {addresses:?}: {log:?}"
+        );
+    }
+    Ok(())
+}
+
+/// W3C webrtc-stats 8.20: `packetsDiscardedOnSend` / `bytesDiscardedOnSend`, the candidate
+/// pair's packets "discarded due to socket errors". Once connected, a's socket refuses every
+/// send to b; the data channel message (SCTP over DTLS, on the selected pair) it then writes is
+/// counted on the selected pair, packets and bytes. Before that the members are absent.
+#[test]
+fn sends_the_socket_refuses_are_counted_as_discarded_on_the_selected_pair() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let (mut a, mut b) = peers(&runtime)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    let discarded = |a: &mut Peer| {
+        let now = a.now();
+        let report = a.driver.pc_mut().get_stats(now, StatsSelector::None);
+        report
+            .candidate_pairs()
+            .filter_map(|p| Some((p.packets_discarded_on_send?, p.bytes_discarded_on_send?)))
+            .fold((0u32, 0u64), |(n, b), (pn, pb)| (n + pn, b + pb))
+    };
+    assert_eq!(
+        discarded(&mut a),
+        (0, 0),
+        "nothing discarded while sends go through"
+    );
+    runtime
+        .net()
+        .set_send_error(B, Some(std::io::ErrorKind::ConnectionRefused));
+    let before = a.driver.unsent_datagrams();
+    a.send(b"refused by the socket")?;
+    assert!(
+        a.driver.unsent_datagrams() > before,
+        "the socket refused the send"
+    );
+    let (packets, bytes) = discarded(&mut a);
+    assert!(packets >= 1, "counted on the pair: {packets} packets");
+    assert!(
+        bytes > b"refused by the socket".len() as u64,
+        "{bytes} bytes"
+    );
+    Ok(())
+}
+
+/// RFC 8888 section 3: "the arrival time at the receiver needs to be recorded at the earliest
+/// available opportunity". b's message reaches a's socket and a's reader at once, but the
+/// application steps a's driver only half a second later; the engine is given the time the
+/// reader took the datagram off the socket, which a's candidate pair reports as its
+/// `lastPacketReceivedTimestamp`, half a second before the report.
+#[test]
+fn a_datagram_is_stamped_when_its_socket_hands_it_over_not_when_the_driver_is_stepped() -> Result<()>
+{
+    let runtime = MockRuntime::new();
+    let (mut a, mut b) = peers(&runtime)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    b.send(b"read late")?;
+    runtime.run_until_idle();
+    let late = Duration::from_millis(500);
+    runtime.clock().advance(late);
+    runtime.run(a.driver.step(Duration::ZERO))?;
+    let now = a.now();
+    let report = a.driver.pc_mut().get_stats(now, StatsSelector::None);
+    let (reported, last) = report
+        .candidate_pairs()
+        .filter_map(|p| {
+            Some((
+                p.stats.timestamp.duration_since_unix_epoch(),
+                p.last_packet_received_timestamp?
+                    .duration_since_unix_epoch(),
+            ))
+        })
+        .max_by_key(|(_, last)| *last)
+        .expect("a pair that received");
+    let waited = reported.saturating_sub(last);
+    assert!(
+        waited >= late - Duration::from_millis(50),
+        "arrival stamped {waited:?} before the report, the driver was stepped {late:?} late"
+    );
+    Ok(())
+}
+
+/// RFC 8261 section 5 and RFC 9260 section 6.9, the driver's part: each datagram leaves with the
+/// Don't Fragment state the engine gives it (`RTCPeerConnection::dont_fragment`). While SCTP
+/// discovers the path MTU (on by default) a's DTLS datagrams go with DF; its STUN (consent
+/// checks) after them goes without it again.
+#[test]
+fn each_datagram_leaves_with_the_dont_fragment_state_the_engine_gives_it() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let first_bytes = Arc::new(Mutex::new(Vec::new()));
+    let seen = first_bytes.clone();
+    runtime
+        .net()
+        .set_filter(Box::new(move |d: &MockDatagram<'_>| {
+            seen.lock().unwrap().push(d.data.first().copied());
+            true
+        }));
+    let (mut a, mut b) = peers(&runtime)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    // Let consent checks follow the DTLS traffic.
+    runtime.run(run_until(&mut a, &mut b, STEP, 2_000, |a, _| {
+        a.now() > Instant::now() + Duration::from_secs(1_000_000)
+    }))?;
+    let log = runtime.net().log();
+    let first_bytes = first_bytes.lock().unwrap();
+    let from_a: Vec<(u8, bool)> = log
+        .iter()
+        .filter(|d| !matches!(d.fate, Fate::SendError))
+        .zip(first_bytes.iter())
+        .filter(|(d, _)| d.from.ip() == A)
+        .filter_map(|(d, first)| Some(((*first)?, d.dont_fragment)))
+        .collect();
+    let first_df = from_a
+        .iter()
+        .position(|(byte, df)| (20..=63).contains(byte) && *df)
+        .unwrap_or_else(|| {
+            panic!("a DTLS datagram with DF (SCTP discovers the path MTU): {from_a:?}")
+        });
+    assert!(
+        from_a[first_df..]
+            .iter()
+            .any(|(byte, df)| *byte <= 3 && !*df),
+        "STUN after DTLS goes without DF: {from_a:?}"
+    );
+    Ok(())
+}
+
+/// A mock runtime that answers AAAA and A lookups apart (`Runtime::resolve_family`), and records
+/// the order in which the lookups start (are first polled, as a query is sent).
+#[derive(Debug)]
+struct FamilyResolver {
+    inner: MockRuntime,
+    started: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Runtime for FamilyResolver {
+    fn spawn(&self, future: BoxFuture<'static, ()>) -> Box<dyn JoinHandle> {
+        self.inner.spawn(future)
+    }
+    fn now(&self) -> Instant {
+        self.inner.now()
+    }
+    fn sleep_until(&self, deadline: Instant) -> BoxFuture<'static, ()> {
+        self.inner.sleep_until(deadline)
+    }
+    fn bind_udp(&self, local: SocketAddr) -> std::io::Result<Arc<dyn AsyncUdpSocket>> {
+        self.inner.bind_udp(local)
+    }
+    fn bind_udp_multicast(
+        &self,
+        config: &MulticastConfig,
+    ) -> std::io::Result<Arc<dyn AsyncUdpSocket>> {
+        self.inner.bind_udp_multicast(config)
+    }
+    fn listen_tcp(
+        &self,
+        local: SocketAddr,
+        reuse_address: bool,
+    ) -> std::io::Result<Arc<dyn AsyncTcpListener>> {
+        self.inner.listen_tcp(local, reuse_address)
+    }
+    fn connect_tcp(
+        &self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        reuse_address: bool,
+    ) -> BoxFuture<'static, std::io::Result<Arc<dyn AsyncTcpStream>>> {
+        self.inner.connect_tcp(local, remote, reuse_address)
+    }
+    fn resolve_host(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+        self.inner.resolve_host(host, port)
+    }
+    fn resolve_family(
+        &self,
+        _host: &str,
+        port: u16,
+        ipv6: bool,
+    ) -> Option<BoxFuture<'static, Vec<SocketAddr>>> {
+        let started = self.started.clone();
+        let ip: IpAddr = if ipv6 {
+            "2001:db8::7".parse().unwrap()
+        } else {
+            "192.0.2.7".parse().unwrap()
+        };
+        Some(Box::pin(async move {
+            started.lock().unwrap().push(ipv6);
+            vec![SocketAddr::new(ip, port)]
+        }))
+    }
+    fn block_on(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>) {
+        self.inner.block_on(future)
+    }
+    fn virtual_clock(&self) -> bool {
+        true
+    }
+}
+
+/// RFC 8305 section 3: the client "SHOULD send the AAAA and A queries together", AAAA first,
+/// and each answer is used as it comes. Given a runtime that looks the families up apart, the
+/// driver starts both lookups for one `Resolve`, the AAAA lookup first, and hands each answer
+/// to the engine apart (`StreamEvent::ResolvedFamily`).
+#[test]
+fn aaaa_and_a_are_asked_together_aaaa_first_and_answered_apart() {
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let inner = MockRuntime::new();
+    let runtime = FamilyResolver {
+        inner: inner.clone(),
+        started: started.clone(),
+    };
+    let mut driver = StreamDriver::with_runtime(Arc::new(runtime), DriverConfig::default());
+    driver.execute(StreamCommand::Resolve {
+        query: 7,
+        host: "turn.example".into(),
+        port: 3478,
+    });
+    inner.run_until_idle();
+    assert_eq!(
+        *started.lock().unwrap(),
+        vec![true, false],
+        "AAAA asked first, then A"
+    );
+    let mut answers = Vec::new();
+    while let Some(input) = driver.try_next() {
+        if let DriverInput::Event(StreamEvent::ResolvedFamily {
+            query,
+            ipv6,
+            addresses,
+        }) = input
+        {
+            answers.push((query, ipv6, addresses));
+        }
+    }
+    assert_eq!(
+        answers,
+        vec![
+            (7, true, vec!["[2001:db8::7]:3478".parse().unwrap()]),
+            (7, false, vec!["192.0.2.7:3478".parse().unwrap()]),
+        ]
+    );
+}
+
+/// RFC 8834 section 4.7 (symmetric RTP and RTCP, RFC 4961): an endpoint sends from the transport
+/// address it receives on. The driver sends each datagram the engine writes from the socket of
+/// the datagram's local address: with host candidates on two addresses, each of a's sockets
+/// sends (its connectivity checks at least) from its own address and port, and b's datagrams
+/// to a arrive at addresses a sends from.
+#[test]
+fn the_driver_sends_each_datagram_from_the_socket_of_its_local_address() -> Result<()> {
+    const A2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+    let runtime = MockRuntime::new();
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let mut a = Peer::with_config(
+        shared.clone(),
+        SettingEngineBuilder::new(),
+        PeerDriverConfig::on(vec![A, A2]),
+    )?;
+    let mut b = Peer::new(shared, B)?;
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    let log = runtime.net().log();
+    let sent_from: std::collections::HashSet<SocketAddr> = log
+        .iter()
+        .filter(|d| d.to.ip() == B && d.from.ip() != B)
+        .map(|d| d.from)
+        .collect();
+    for local in a.driver.local_addresses() {
+        assert!(
+            sent_from.contains(&local),
+            "{local} sent from itself: {sent_from:?}"
+        );
+    }
+    for d in log.iter().filter(|d| d.from.ip() == B && d.to.ip() != B) {
+        assert!(
+            sent_from.contains(&d.to),
+            "b sent to {} that a never sent from",
+            d.to
+        );
+    }
     Ok(())
 }

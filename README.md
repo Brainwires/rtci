@@ -58,8 +58,8 @@ WebRTC uses); every row names the code and the test that proves it. From
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5218 | 5218 (100.0 %) | 5178 (99.2 %) |
-| SHOULD | 1062 | 1062 (100.0 %) | 1046 (98.5 %) |
+| MUST | 5230 | 5230 (100.0 %) | 5190 (99.2 %) |
+| SHOULD | 1074 | 1074 (100.0 %) | 1057 (98.4 %) |
 | MAY | 612 | 511 (83.5 %) | 508 (83.0 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
@@ -84,7 +84,7 @@ in the repository's [issues](https://github.com/Brainwires/rtci/issues), securit
 
 ```toml
 [dependencies]
-rtci = "0.5"
+rtci = "0.6"
 ```
 
 The crates use Rust edition 2024; the minimum supported Rust version is 1.89 (`rust-version` in the manifests,
@@ -97,10 +97,10 @@ Cargo features are **additive**: enabling both builds, and `ring` is preferred w
 
 ```toml
 # Default: the ring provider, no C toolchain required.
-rtci = "0.5"
+rtci = "0.6"
 
 # aws-lc-rs instead (pulls in the aws-lc-sys C toolchain).
-rtci = { version = "0.5", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtci = { version = "0.6", default-features = false, features = ["crypto-aws-lc-rs"] }
 ```
 
 There is **no process-global provider to install**. The provider is selected per peer connection through
@@ -710,7 +710,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.5.0 release); the fuzz crates, the benchmark and the test environment's peers.
+the 0.6.0 release); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 

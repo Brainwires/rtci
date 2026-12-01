@@ -326,6 +326,10 @@ pub struct Mdns {
 
     /// Whether the connection is closed
     closed: bool,
+
+    /// The next questions sent are the first after a network change (RFC 6762 section 5.4):
+    /// they ask for a unicast response.
+    qu_after_network_change: bool,
 }
 
 /// `name` with a trailing dot, and that in ASCII lower case: DNS names compare without regard
@@ -427,6 +431,7 @@ impl Mdns {
             asap: false,
             last_now: now,
             closed: false,
+            qu_after_network_change: false,
             config,
         };
 
@@ -542,6 +547,7 @@ impl Mdns {
         }
         self.cache.clear();
         self.reconfirms.clear();
+        self.qu_after_network_change = self.config.unicast_response_after_network_change;
         self.restart_records();
         self.update_next_timeout();
     }

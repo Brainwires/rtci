@@ -796,7 +796,7 @@ impl MediaEngine {
             negotiated_header_extensions: Default::default(),
             flexfec_with_retransmission: Default::default(),
             vp9_receiver_limits: Default::default(),
-            vp8_ignore_partitions: Default::default(),
+            vp8_ignore_partitions: true,
             h264_literal_pdon: Default::default(),
             rtcp_cname: Default::default(),
             audio_packet_time: Default::default(),
@@ -1576,12 +1576,20 @@ impl MediaEngine {
     /// [`RTCRtpSender::payloader`](crate::rtp_transceiver::rtp_sender::RTCRtpSender::payloader))
     /// cut each frame at MTU boundaries without regard to its partitions
     /// ([`Vp8Payloader::ignore_partitions`](rtp::codec::vp8::Vp8Payloader::ignore_partitions)).
-    /// `false` by default.
+    /// `true` by default.
     ///
-    /// RFC 7741 section 3: "it is RECOMMENDED that the packetizer start each partition in a
-    /// new packet"; with `false` each partition starts a packet of its own, labelled with its
-    /// `PID` and `S` (section 4.4 allows either). libwebrtc's packetizer ignores partitions
-    /// (`S` on the frame's first packet only, `PID` 0): the `Chrome` profile's value is `true`.
+    /// RFC 7741 section 4.4: "It is OPTIONAL for a packetizer implementing this RTP
+    /// specification to pay attention to the partition boundaries within an encoded frame";
+    /// without them `PID` is 0 and `S` is on the frame's first packet only, which is what
+    /// libwebrtc's packetizer sends (`modules/rtp_rtcp/source/rtp_format_vp8.cc`,
+    /// `SplitAboutEqually` over the whole frame) and what every receiver takes. A frame then
+    /// needs about one packet fewer: over the 300 frames of a libvpx stream at 1200 octets, 389
+    /// packets against 678 (`tests/vp8_packetization_profile.rs`).
+    ///
+    /// `false`, the `StrictRfc` profile's value, is the form RFC 7741 section 3 RECOMMENDS
+    /// ("each data partition in a separate packet or packets"): each partition starts a packet
+    /// of its own, labelled with its `PID` and `S` (sections 4.2 and 4.4), which lets a decoder
+    /// that uses partitions recover from the loss of one.
     pub fn set_vp8_ignore_partitions(&mut self, ignore: bool) {
         self.vp8_ignore_partitions = ignore;
     }

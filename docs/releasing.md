@@ -216,6 +216,11 @@ commit itself, from 0.4.1 (train 38 was additive against 0.4.1, so its SemVer Ch
 earlier bump). The baseline is train 37's (24247adf), not re-recorded on train 38. The cut commit
 changes the workspace version, the CHANGELOG section, the README's install snippets, FORK.md, the
 nested lock files and this note.
+0.6.0: `rtci-ice 0.6.0` is as long as `rtci-ice 0.5.0` (14 bytes). The version is raised in the cut
+commit, from 0.5.0 (train 39 breaks `rtci-stream-driver`'s API, so its SemVer Check fails until the
+bump). The capacity baseline is 0.5.0's (capacity-compare 46669056159 on train 39 66720fa7 against
+v0.5.0: nothing gated worse). The cut commit changes the workspace version, the CHANGELOG section,
+the README's install snippets, FORK.md, the nested lock files and this note.
 
 ## Publish
 

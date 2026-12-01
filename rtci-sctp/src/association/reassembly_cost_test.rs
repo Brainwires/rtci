@@ -73,6 +73,12 @@ fn held(a: &Association) -> usize {
         .map_or(0, |s| s.get_num_bytes_in_reassembly_queue())
 }
 
+/// Fragments and messages walked so far on this test's thread by the reassembly queues'
+/// bookkeeping (`reassembly_queue::fragments_walked`).
+fn scans(_: &Association) -> usize {
+    crate::queue::reassembly_queue::fragments_walked()
+}
+
 /// Prints what the case cost, then bounds it: the log shows the measured count against the
 /// bound and against what shifting a sorted vector costs (`quadratic`).
 fn bound(case: &str, work: usize, quadratic: usize) {
@@ -294,5 +300,155 @@ fn interleaved_messages_in_middle_first_order_cost_no_shifting() -> Result<()> {
         bound(case, work, MIDDLE);
         assert_eq!(held(&a), N as usize, "unordered: {unordered}");
     }
+    Ok(())
+}
+
+/// After every DATA chunk the receiver looks for a message that can start delivering in parts
+/// (`Association::reindex_stream`, RFC 9260 6.9). A message whose first fragment came and whose
+/// middle fragments follow in order, never its last, has a run that only grows: walked whole
+/// for each chunk, `N` chunks cost about N^2 / 2 fragments walked. Below the partial delivery
+/// point (half the receive buffer by default) no message can start delivering in parts, and
+/// nothing is walked. Ordered and unordered DATA; the runs are held, not delivered.
+#[test]
+fn a_run_growing_below_the_partial_delivery_point_is_not_walked_for_each_chunk() -> Result<()> {
+    for unordered in [false, true] {
+        let mut a = receiver(false);
+        let base = a.peer_last_tsn;
+        a.handle_data(&fragment(
+            base.wrapping_add(1),
+            0,
+            0,
+            unordered,
+            true,
+            false,
+            false,
+        ))?;
+        let before = scans(&a);
+        for position in 1..=N {
+            a.handle_data(&fragment(
+                base.wrapping_add(1 + position),
+                0,
+                position,
+                unordered,
+                false,
+                false,
+                false,
+            ))?;
+        }
+        let walked = scans(&a) - before;
+        let case = if unordered {
+            "unordered DATA run growing in order"
+        } else {
+            "ordered DATA run growing in order"
+        };
+        eprintln!(
+            "{case}: {walked} fragments walked for {N} chunks (bound {BOUND}; walking the run each time is about {REVERSE})"
+        );
+        assert!(
+            walked <= BOUND,
+            "{case}: {walked} fragments walked for {N} chunks, bound {BOUND} (walking the run each time is about {REVERSE})"
+        );
+        assert_eq!(held(&a), N as usize + 1, "{case}: the run is held");
+        assert!(
+            read_all(&mut a, STREAM).is_empty(),
+            "{case}: nothing is whole"
+        );
+    }
+    Ok(())
+}
+
+/// The same above the partial delivery point (here 64 bytes), where messages start delivering
+/// in parts and the receiver keeps asking which can, after every chunk, while the application
+/// reads nothing: an ordered and an unordered DATA run, and an unordered I-DATA one, each a
+/// first fragment and then middle fragments in order. The run is not walked for each chunk.
+#[test]
+fn a_run_growing_above_the_partial_delivery_point_is_not_walked_for_each_chunk() -> Result<()> {
+    for (unordered, interleaving) in [(false, false), (true, false), (true, true)] {
+        let mut a = create_association(TransportConfig::default().with_partial_delivery_point(64));
+        a.control_queue.clear();
+        a.timers.stop(Timer::T1Init);
+        a.set_state(AssociationState::Established);
+        if interleaving {
+            a.set_interleaving(true);
+        }
+        let base = a.peer_last_tsn;
+        a.handle_data(&fragment(
+            base.wrapping_add(1),
+            0,
+            0,
+            unordered,
+            true,
+            false,
+            interleaving,
+        ))?;
+        let before = scans(&a);
+        for position in 1..=N {
+            a.handle_data(&fragment(
+                base.wrapping_add(1 + position),
+                0,
+                position,
+                unordered,
+                false,
+                false,
+                interleaving,
+            ))?;
+        }
+        let walked = scans(&a) - before;
+        let case =
+            format!("unordered {unordered}, I-DATA {interleaving}: run growing above the point");
+        eprintln!(
+            "{case}: {walked} walked for {N} chunks (bound {BOUND}; walking the run each time is about {REVERSE})"
+        );
+        assert!(
+            walked <= BOUND,
+            "{case}: {walked} walked for {N} chunks, bound {BOUND} (walking the run each time is about {REVERSE})"
+        );
+        assert_eq!(held(&a), N as usize + 1, "{case}: held, nothing read");
+    }
+    Ok(())
+}
+
+/// Each time the cumulative TSN jumps by two or more (a gap filled, which a peer can do with
+/// every other chunk) the receiver looks for fragments that lost the start of their message.
+/// Only the streams that hold such a candidate at or below the cumulative TSN are looked at:
+/// with 1000 streams each holding the first fragment of a message (no candidate), `N` jumps
+/// look at none of them (every stream with data, each time, before: 1000 N).
+#[test]
+fn a_cumulative_tsn_jump_looks_at_no_stream_without_a_candidate_orphan() -> Result<()> {
+    const STREAMS: u32 = 1000;
+    let mut a = receiver(false);
+    let base = a.peer_last_tsn;
+    let chunk = |tsn: u32, stream: u16, whole: bool| ChunkPayloadData {
+        tsn,
+        stream_identifier: stream,
+        unordered: true,
+        beginning_fragment: true,
+        ending_fragment: whole,
+        payload_type: PayloadProtocolIdentifier::Binary,
+        user_data: Bytes::from_static(b"x"),
+        ..Default::default()
+    };
+    for s in 0..STREAMS {
+        a.handle_data(&chunk(base.wrapping_add(1 + s), s as u16, false))?;
+    }
+    let before = a.discard_visits;
+    let mut tsn = base.wrapping_add(1 + STREAMS);
+    for _ in 0..N {
+        // The second first, then the first: the cumulative TSN jumps by two.
+        a.handle_data(&chunk(tsn.wrapping_add(1), 0, true))?;
+        a.handle_data(&chunk(tsn, 0, true))?;
+        tsn = tsn.wrapping_add(2);
+    }
+    assert_eq!(a.peer_last_tsn, tsn.wrapping_sub(1), "every gap filled");
+    let visits = a.discard_visits - before;
+    eprintln!(
+        "{N} jumps with {STREAMS} streams holding data: {visits} streams looked at \
+         (bound {N}; every stream each time is {})",
+        N * STREAMS
+    );
+    assert!(
+        visits <= N as usize,
+        "{visits} streams looked at for {N} jumps"
+    );
     Ok(())
 }

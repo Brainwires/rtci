@@ -1491,6 +1491,162 @@ mod tests {
         Ok((client, server))
     }
 
+    /// A handshake over tiny fragments, against a client whose reassembly buffer and early record
+    /// queue have been filled with junk from the server's address first (and a server sent the
+    /// same junk before any association). The limits on both must not lock the genuine peer
+    /// out: at worst it has to retransmit. Ported from webrtc-rs/rtc 1cc463d5, at rtci's smallest
+    /// MTU, `MINIMUM_MTU` (128; upstream used 24): the stateless cookie exchange needs the
+    /// ClientHello's version, random and session id in its first fragment
+    /// (`ClientHelloPrefix::parse`), which 15 bytes of body (MTU 40) cannot hold, so below it the
+    /// server never answers. At 128 a fragment carries 103 bytes of body and the server's
+    /// Certificate goes in about four (asserted: at least three). rtci's junk also includes 300
+    /// one-byte fragments under each of the first two message sequence numbers, which used to
+    /// fill the message's fragment cap and drop every genuine fragment after them, the
+    /// HelloVerifyRequest's included.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn fragmented_handshake_completes_despite_junk() -> Result<()> {
+        use crate::conn::MAX_EARLY_ENCRYPTED_PACKETS;
+
+        let junk_datagrams = || {
+            // Epoch 1 records, which can't be decrypted yet.
+            let mut datagrams: Vec<Vec<u8>> = (0..2 * MAX_EARLY_ENCRYPTED_PACKETS as u8)
+                .map(|i| vec![22, 254, 253, 0, 1, 0, 0, 0, 0, 0, i, 0, 1, 0])
+                .collect();
+            // Fragments of messages that are not due yet, all in one record.
+            let mut body = vec![];
+            for sequence in 10..1000u16 {
+                body.extend_from_slice(&[11, 0, 16, 0]);
+                body.extend_from_slice(&sequence.to_be_bytes());
+                body.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0]);
+            }
+            let record = |sequence_number: u8, body: &[u8]| {
+                let mut record = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, sequence_number];
+                record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                record.extend_from_slice(body);
+                record
+            };
+            datagrams.push(record(0, &body));
+            // One-byte fragments under the messages due now, of another length than theirs
+            // (1000 bytes, so that 300 of them stay within twice the length and it is the
+            // fragment cap they meet), one record per message sequence number (a record holds
+            // at most 2^14 bytes).
+            for sequence in 0..2u16 {
+                let mut body = vec![];
+                for offset in 0..300u16 {
+                    body.extend_from_slice(&[2 + sequence as u8, 0, 3, 232]);
+                    body.extend_from_slice(&sequence.to_be_bytes());
+                    body.extend_from_slice(&[0, 0, 0]);
+                    body.extend_from_slice(&offset.to_be_bytes());
+                    body.extend_from_slice(&[0, 0, 1, 0xee]);
+                }
+                datagrams.push(record(1 + sequence as u8, &body));
+            }
+            datagrams
+        };
+
+        // The offsets of the epoch-0 fragments of `handshake_type` in `datagram`'s records.
+        let note_fragments =
+            |datagram: &[u8], handshake_type: u8, offsets: &mut std::collections::BTreeSet<u32>| {
+                let mut rest = datagram;
+                while rest.len() >= 13 {
+                    let length = u16::from_be_bytes([rest[11], rest[12]]) as usize;
+                    let Some(mut body) = rest.get(13..13 + length) else {
+                        return;
+                    };
+                    if rest[0] == 22 && rest[3..5] == [0, 0] {
+                        while body.len() >= 12 {
+                            let fragment = u32::from_be_bytes([0, body[9], body[10], body[11]]);
+                            if body[0] == handshake_type {
+                                offsets.insert(u32::from_be_bytes([0, body[6], body[7], body[8]]));
+                            }
+                            let Some(next) = body.get(12 + fragment as usize..) else {
+                                break;
+                            };
+                            body = next;
+                        }
+                    }
+                    rest = &rest[13 + length..];
+                }
+            };
+
+        for (mtu, junk) in [(128, false), (128, true), (1200, true)] {
+            let provider: Arc<dyn RTCCryptoProvider> =
+                Arc::new(crypto::providers::RingProvider::new());
+            let suites = [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+            let with_mtu = |is_client| -> Result<Arc<HandshakeConfig>> {
+                let mut config = config(provider.clone(), is_client, &suites)?;
+                Arc::get_mut(&mut config)
+                    .expect("the config is not shared yet")
+                    .maximum_transmission_unit = mtu;
+                Ok(config)
+            };
+            let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+            let mut server = Endpoint::new(
+                server_addr(),
+                TransportProtocol::UDP,
+                Some(with_mtu(false)?),
+            );
+            let mut now = Instant::now();
+
+            if junk {
+                for datagram in junk_datagrams() {
+                    // Refused or dropped; either way it must not stop the handshake.
+                    let _ = server.read(now, client_addr(), None, BytesMut::from(&datagram[..]));
+                }
+            }
+            client.connect(now, server_addr(), with_mtu(true)?, None)?;
+            if junk {
+                for datagram in junk_datagrams() {
+                    let _ = client.read(now, server_addr(), None, BytesMut::from(&datagram[..]));
+                }
+            }
+
+            let (mut client_complete, mut server_complete) = (false, false);
+            let mut certificate_offsets = std::collections::BTreeSet::new();
+            // Long enough for several retransmissions (1, 2, 4, 8 s): junk under the record
+            // sequence numbers the first answers use may cost the genuine peer those.
+            for _ in 0..12 {
+                for _ in 0..8 {
+                    for event in transfer(&mut client, &mut server, client_addr())? {
+                        server_complete |= matches!(event, EndpointEvent::HandshakeComplete);
+                    }
+                    while let Some(transmit) = server.poll_transmit() {
+                        note_fragments(&transmit.message, 11, &mut certificate_offsets);
+                        for event in client.read(
+                            Instant::now(),
+                            server_addr(),
+                            transmit.transport.ecn,
+                            transmit.message,
+                        )? {
+                            client_complete |= matches!(event, EndpointEvent::HandshakeComplete);
+                        }
+                    }
+                }
+                now += std::time::Duration::from_secs(2);
+                client.handle_timeout(server_addr(), now)?;
+                // A server holds no association for the client's address until the cookie
+                // exchange is through (or while an unverified one is gone): that is not a
+                // failure of the handshake, which the assertion below judges.
+                match server.handle_timeout(client_addr(), now) {
+                    Ok(()) | Err(Error::InvalidRemoteAddress(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            assert!(
+                client_complete && server_complete,
+                "mtu {mtu}, junk {junk}: client {client_complete}, server {server_complete}"
+            );
+            if mtu == 128 {
+                assert!(
+                    certificate_offsets.len() >= 3,
+                    "the Certificate is cut into several fragments: {certificate_offsets:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A 29-byte epoch-0 record whose content type marks it a handshake and whose body is a
     /// well-formed fragment header over a junk payload: [`crate::fragment_buffer::FragmentBuffer`]
     /// classifies the datagram as a handshake record — arming the RFC 6347 4.2.4 retransmission

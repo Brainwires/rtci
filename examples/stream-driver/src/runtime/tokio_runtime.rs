@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
+#[cfg(not(unix))]
 use tokio::io::ReadBuf;
 use tokio::runtime::Handle;
 
@@ -175,6 +176,8 @@ struct TokioUdp {
 impl TokioUdp {
     fn wrap(socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         let ipv6 = socket.local_addr()?.is_ipv6();
+        // Best effort: where the system refuses, received datagrams carry no ECN.
+        let _ = super::enable_ecn_receive(SockRef::from(&socket), ipv6);
         Ok(Arc::new(Self {
             socket: tokio::net::UdpSocket::from_std(socket)?,
             ipv6,
@@ -208,17 +211,43 @@ impl AsyncUdpSocket for TokioUdp {
         let Some(buf) = bufs.first_mut() else {
             return Poll::Ready(Ok(0));
         };
+        // With the ECN field of each datagram (`recvmsg` and its TOS / Traffic Class control
+        // message, RFC 6679 section 7.2.1).
+        #[cfg(unix)]
+        loop {
+            ready!(self.socket.poll_recv_ready(cx))?;
+            match self.socket.try_io(tokio::io::Interest::READABLE, || {
+                super::recv_from_with_ecn(SockRef::from(&self.socket), buf)
+            }) {
+                Ok((len, addr, ecn)) => {
+                    meta[0] = RecvMeta {
+                        addr,
+                        len,
+                        stride: len,
+                        ecn,
+                        dst_ip: None,
+                    };
+                    return Poll::Ready(Ok(1));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        #[cfg(not(unix))]
         let mut read = ReadBuf::new(buf);
-        let addr = ready!(self.socket.poll_recv_from(cx, &mut read))?;
-        let len = read.filled().len();
-        meta[0] = RecvMeta {
-            addr,
-            len,
-            stride: len,
-            ecn: None,
-            dst_ip: None,
-        };
-        Poll::Ready(Ok(1))
+        #[cfg(not(unix))]
+        {
+            let addr = ready!(self.socket.poll_recv_from(cx, &mut read))?;
+            let len = read.filled().len();
+            meta[0] = RecvMeta {
+                addr,
+                len,
+                stride: len,
+                ecn: None,
+                dst_ip: None,
+            };
+            Poll::Ready(Ok(1))
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -231,6 +260,10 @@ impl AsyncUdpSocket for TokioUdp {
 
     fn unmarked(&self) -> bool {
         self.marker.refused()
+    }
+
+    fn set_dont_fragment(&self, on: bool) -> io::Result<()> {
+        super::set_dont_fragment(SockRef::from(&self.socket), self.ipv6, on)
     }
 }
 

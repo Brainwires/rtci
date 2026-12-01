@@ -899,8 +899,14 @@ fn test_queued_message_keeps_its_original_reliability_policy() -> Result<()> {
             data_chunks(&a.gather_outbound(at).0),
             "original={original:?} value={value} replacement={replacement:?} ppi={ppi:?} forward_tsn={forward_tsn}"
         );
+        // A DCEP message is not in the stream's buffered amount (perf-3:
+        // `dcep_accounting_test.rs`): only the user message counts.
         assert_eq!(
-            if retransmit { 6 } else { 0 },
+            if retransmit && ppi != PayloadProtocolIdentifier::Dcep {
+                6
+            } else {
+                0
+            },
             a.stream(1)?.buffered_amount()?
         );
     }
@@ -2446,8 +2452,26 @@ mod forward_tsn_duplicate_entries_test;
 #[path = "reassembly_cost_test.rs"]
 mod reassembly_cost_test;
 
+#[path = "drift_test.rs"]
+mod drift_test;
+
 #[path = "sack_gap_cost_test.rs"]
 mod sack_gap_cost_test;
+
+#[path = "gap_report_cost_test.rs"]
+mod gap_report_cost_test;
+
+#[path = "reconfig_cost_test.rs"]
+mod reconfig_cost_test;
+
+#[path = "forward_tsn_cost_test.rs"]
+mod forward_tsn_cost_test;
+
+#[path = "send_cost_test.rs"]
+mod send_cost_test;
+
+#[path = "further_cost_test.rs"]
+mod further_cost_test;
 
 #[path = "sack_validation_test.rs"]
 mod sack_validation_test;
@@ -2463,3 +2487,9 @@ mod pr_sctp_misbehaviour_test;
 
 #[path = "wrap_soak_test.rs"]
 mod wrap_soak_test;
+
+#[path = "immediate_sack_test.rs"]
+mod immediate_sack_test;
+
+#[path = "dcep_accounting_test.rs"]
+mod dcep_accounting_test;

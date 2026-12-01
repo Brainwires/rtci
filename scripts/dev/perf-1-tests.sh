@@ -20,7 +20,7 @@ t() {
     cargo test "$@" >"$one" 2>&1
     local rc=$?
     cat "$one" >>"$log"
-    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound' "$one" || tail -n 20 "$one"
+    grep -E -A2 '^running|^test |test result|panicked|assertion|placement units|steps \(bound|steps for|reset work units|stream visits|send-side work units|renege lookups|offer visits|messages walked|numbering steps|accepted difference|lines of the base left out' "$one" || tail -n 20 "$one"
     if grep -q '^running 0 tests' "$one" && ! grep -q '^running [1-9]' "$one"; then
         echo "a filter matched no test: $*"
         status=1
@@ -40,6 +40,32 @@ py() {
 # --nocapture: each prints its measured count against its bound, on every commit.
 t -p rtci-sctp --lib reassembly_cost_test:: -- --nocapture
 t -p rtci-sctp --lib sack_gap_cost_test:: -- --nocapture
+t -p rtci-sctp --lib part_candidate_cost_test:: -- --nocapture
+t -p rtci-sctp --lib queue::aug_tree::
+t -p rtci-sctp --lib queue::recent_tsns::
+# Batch A: the receiver's TSNs above a gap (payload queue) and the Gap Ack Blocks per SACK.
+t -p rtci-sctp --lib gap_report_cost_test:: -- --nocapture
+t -p rtci-sctp --lib queue::tsn_ranges::
+# Batch B: the peer's RE-CONFIG requests (stream lists, DATA held for a reset).
+t -p rtci-sctp --lib reconfig_cost_test:: -- --nocapture
+t -p rtci-sctp --lib association::held_reset::
+# Item 3: a FORWARD TSN visits the streams it changes; the drift guard with its accepted rule.
+t -p rtci-sctp --lib forward_tsn_cost_test:: -- --nocapture
+t -p rtci-sctp --lib drift_test:: -- --nocapture --test-threads=1
+# Batch C: the send side per SACK and per retransmission; the zero window renege's search.
+t -p rtci-sctp --lib send_cost_test:: -- --nocapture
+t -p rtci-sctp --lib further_cost_test:: -- --nocapture
+# Round 11: the messages of a stream reset numbered at the head, against numbering at once.
+t -p rtci-sctp --lib queue::pending_queue::tests::numbering_as_messages_reach_the_head
+# Round 12: the resets of an Incoming SSN Reset Request for every stream as one group, against
+# a marker on each stream; the reset requests' neighbours.
+t -p rtci-sctp --lib queue::pending_queue::tests::a_group_of_resets_leaves
+t -p rtci-sctp --lib reconfig_test::
+t -p rtci-sctp --lib stream_reset_test::
+t -p rtci-sctp --lib stream_reconfig_test::
+t -p rtci-sctp --lib reset_answer_test::
+t -p rtci-sctp --lib sack_gap_cost_test::
+t -p rtci-sctp --lib sack_validation_test::
 if [ "${1:-}" = sctp-cost ]; then
     exit "$status"
 fi

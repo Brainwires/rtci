@@ -5,7 +5,7 @@ use crate::config::StreamScheduler;
 use rustc_hash::{FxHashMap, FxHashSet};
 use shared::error::{Error, Result};
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 /// The weight of a stream no one has weighted: the normal data channel priority (RFC 8832).
@@ -96,6 +96,63 @@ impl QueuedMessage {
         match self {
             Self::Whole(c) => Some(c),
             Self::Fragmented { fragments, .. } => fragments.front(),
+        }
+    }
+
+    /// Whether the message waits for its Stream Sequence Number and Message Identifier.
+    fn numbers_pending(&self) -> bool {
+        match self {
+            Self::Whole(c) => c.numbers_pending,
+            Self::Fragmented { fragments, .. } => {
+                fragments.front().is_some_and(|c| c.numbers_pending)
+            }
+        }
+    }
+
+    /// The generation of its stream and whether it is unordered, while it waits for its
+    /// numbers.
+    fn pending_numbers(&self) -> Option<(u64, bool)> {
+        if !self.numbers_pending() {
+            return None;
+        }
+        let snapshot = self.snapshot();
+        Some((snapshot.stream_generation, snapshot.unordered))
+    }
+
+    fn is_unordered(&self) -> bool {
+        match self {
+            Self::Whole(c) => c.unordered,
+            Self::Fragmented { snapshot, .. } => snapshot.unordered,
+        }
+    }
+
+    /// Gives every fragment the Message Identifier `mid` and, when `ssn` is given, the Stream
+    /// Sequence Number; the message has its numbers.
+    fn set_numbers(&mut self, ssn: Option<u16>, mid: u32) {
+        match self {
+            Self::Whole(c) => {
+                if let Some(ssn) = ssn {
+                    c.stream_sequence_number = ssn;
+                }
+                c.mid = mid;
+                c.numbers_pending = false;
+            }
+            Self::Fragmented {
+                snapshot,
+                fragments,
+                ..
+            } => {
+                if let Some(ssn) = ssn {
+                    snapshot.stream_sequence_number = ssn;
+                }
+                for c in fragments.iter_mut() {
+                    if let Some(ssn) = ssn {
+                        c.stream_sequence_number = ssn;
+                    }
+                    c.mid = mid;
+                    c.numbers_pending = false;
+                }
+            }
         }
     }
 
@@ -222,6 +279,10 @@ pub(crate) struct ResetMarker {
     pub(crate) generation: u64,
     /// The Incoming SSN Reset Request of the peer this reset answers (RFC 6525 5.2.3).
     pub(crate) response_to: Option<u32>,
+    /// How many resets of `response_to` this stands for: 1, or the resets of a request for
+    /// every stream leaving together (`PendingQueue::push_reset_group`), whose stream is
+    /// then not told.
+    pub(crate) count: usize,
 }
 
 impl ResetMarker {
@@ -229,9 +290,35 @@ impl ResetMarker {
     pub(crate) fn new(stream_identifier: u16) -> Self {
         ResetMarker {
             stream_identifier,
+            count: 1,
             ..Default::default()
         }
     }
+}
+
+/// The peer's Incoming SSN Reset Request for every stream (RFC 6525 5.2.3): a reset of each
+/// stream this side held when it came, each waiting behind what was written to its stream
+/// before, as a marker queued on each stream would. The resets are kept as counts (perf-1: a
+/// marker was queued on every stream for each such request): those whose streams have nothing
+/// before them leave together, in the place their markers' arrival numbers give them; those
+/// behind data become ready as their streams send it. A reset becomes a marker in its stream's
+/// queue only when something is written to the stream behind it.
+#[derive(Debug)]
+struct ResetGroup {
+    rsn: u32,
+    /// `PendingQueue::alive_clock` when the request came: the streams it resets are those
+    /// held then.
+    at: u64,
+    /// Resets ready to leave: their streams had nothing queued, or have sent it.
+    ready: usize,
+    /// Resets still behind data queued on their streams.
+    waiting: usize,
+    /// Its ready resets have left once: those of the streams that had nothing queued.
+    first_left: bool,
+    /// The streams whose reset is a marker in their queue now.
+    materialised: FxHashSet<u16>,
+    /// The streams that had data queued and sent it, whose reset is ready and has not left.
+    drained: FxHashSet<u16>,
 }
 
 #[derive(Debug)]
@@ -257,6 +344,8 @@ struct StreamQueue {
     last_finish: u128,
     /// Round robin per packet: the turn the stream holds until its packet is full.
     turn: Option<u64>,
+    /// The arrival number of the entry pushed last.
+    last_pushed: u64,
 }
 
 /// The messages waiting to be sent, one queue per stream, and the stream scheduler (RFC 8260
@@ -294,6 +383,115 @@ pub(crate) struct PendingQueue {
     packet_stream: Option<u16>,
     queue_len: usize,
     n_bytes: usize,
+    /// The messages queued without numbers yet, by (stream, generation), ordered and
+    /// unordered. A pair with none is not kept.
+    unnumbered: FxHashMap<(u16, u64), Waiting>,
+    /// The incarnations of streams that are gone (unregistered) with messages still queued
+    /// unnumbered: those messages are numbered as they reach the head of their stream's queue,
+    /// from the counters the stream had (`retire`), as if they had all been numbered when it
+    /// went (perf-1: they were, and an SSN/TSN reset numbered every one of them again).
+    retired: BTreeMap<(u16, u64), Retired>,
+    /// The streams whose head is a message with its numbers.
+    numbered_heads: BTreeSet<u16>,
+    /// The peer's Incoming SSN Reset Requests for every stream waiting here, by the first of
+    /// the arrival numbers their resets took.
+    groups: BTreeMap<u64, ResetGroup>,
+    /// The groups with resets ready to leave.
+    groups_ready: BTreeSet<u64>,
+    /// The streams the association holds (`stream_opened`), each with `alive_clock` when it
+    /// came to hold the identifier.
+    alive: FxHashMap<u16, u64>,
+    /// While a group waits: each stream identifier given up since, with `alive_clock` then
+    /// and when it had been taken, in order.
+    closed_since: FxHashMap<u16, Vec<(u64, u64)>>,
+    /// Counts the changes of `alive` and the groups' arrivals: orders them.
+    alive_clock: u64,
+    /// The streams of `alive` with something queued.
+    alive_queued: usize,
+    /// Messages numbered or looked at for numbers on this thread's queues (tests bound it).
+    #[cfg(test)]
+    pub(crate) numbering_walked: usize,
+}
+
+/// The counters a stream numbers its messages from (`Stream::next_message_numbers`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NumberCounters {
+    pub(crate) ssn: u16,
+    pub(crate) ordered_mid: u32,
+    pub(crate) unordered_mid: u32,
+}
+
+impl NumberCounters {
+    /// The numbers of the next message, ordered or not, and the counters moved past it.
+    fn take(&mut self, unordered: bool) -> (u16, u32) {
+        if unordered {
+            let mid = self.unordered_mid;
+            self.unordered_mid = mid.wrapping_add(1);
+            (self.ssn, mid)
+        } else {
+            let numbers = (self.ssn, self.ordered_mid);
+            self.ssn = self.ssn.wrapping_add(1);
+            self.ordered_mid = self.ordered_mid.wrapping_add(1);
+            numbers
+        }
+    }
+
+    /// Moves the counters past `waiting`'s messages.
+    fn skip(&mut self, waiting: Waiting) {
+        // Wrapping, as one step per message: the counts modulo the counters' ranges.
+        self.ssn = self.ssn.wrapping_add(waiting.ordered as u16);
+        self.ordered_mid = self.ordered_mid.wrapping_add(waiting.ordered as u32);
+        self.unordered_mid = self.unordered_mid.wrapping_add(waiting.unordered as u32);
+    }
+}
+
+/// How many messages wait for their numbers, ordered and unordered.
+#[derive(Debug, Clone, Copy, Default)]
+struct Waiting {
+    ordered: usize,
+    unordered: usize,
+}
+
+impl Waiting {
+    fn count(&mut self, unordered: bool, up: bool) {
+        let n = if unordered {
+            &mut self.unordered
+        } else {
+            &mut self.ordered
+        };
+        *n = if up { *n + 1 } else { n.saturating_sub(1) };
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ordered == 0 && self.unordered == 0
+    }
+}
+
+/// Numbers `message`, the next of `retired`'s messages, as numbering them all when the
+/// stream went would have.
+fn number_from_retired(retired: &mut Retired, message: &mut QueuedMessage, unordered: bool) {
+    let (ssn, mid) = retired.next.take(unordered);
+    let ssn = if unordered {
+        retired.unordered_ssn
+    } else {
+        retired.unordered_ssn = retired.unordered_ssn.wrapping_add(1);
+        ssn
+    };
+    message.set_numbers(Some(ssn), mid);
+    retired.left.count(unordered, false);
+}
+
+/// A stream gone with messages queued unnumbered (`PendingQueue::retired`).
+#[derive(Debug, Clone, Copy)]
+struct Retired {
+    /// What the next of them is numbered from.
+    next: NumberCounters,
+    /// The Stream Sequence Number an unordered message of them carries: the stream's, moved
+    /// by each ordered message before it, and not changed by an SSN/TSN reset (which numbers
+    /// only the ordered messages' SSNs again).
+    unordered_ssn: u16,
+    /// How many of them are left.
+    left: Waiting,
 }
 
 impl PendingQueue {
@@ -380,13 +578,21 @@ impl PendingQueue {
 
     /// Puts the stream into the scheduler's sets by what is at its head now: a new unit.
     fn schedule(&mut self, stream: u16) {
+        self.refresh_head(stream);
         let weight = u128::from(self.weight(stream));
         let Some(q) = self.streams.get(&stream) else {
             return;
         };
         let (arrival, unit) = match q.entries.front() {
             None => {
+                let last_pushed = q.last_pushed;
                 self.streams.remove(&stream);
+                if self.alive.contains_key(&stream) {
+                    self.alive_queued -= 1;
+                }
+                if !self.groups.is_empty() {
+                    self.group_resets_ready(stream, last_pushed);
+                }
                 if self.packet_stream == Some(stream) {
                     self.packet_stream = None;
                     self.packet_used = 0;
@@ -443,15 +649,269 @@ impl PendingQueue {
         self.heads.insert((key, stream));
     }
 
+    /// The head of `stream` changed: a message of a stream gone takes its numbers now, and
+    /// `numbered_heads` follows the head.
+    fn refresh_head(&mut self, stream: u16) {
+        let Some((_, PendingEntry::Message(message))) = self
+            .streams
+            .get_mut(&stream)
+            .and_then(|q| q.entries.front_mut())
+        else {
+            self.numbered_heads.remove(&stream);
+            return;
+        };
+        if let Some((generation, unordered)) = message.pending_numbers()
+            && let Some(retired) = self.retired.get_mut(&(stream, generation))
+        {
+            #[cfg(test)]
+            {
+                self.numbering_walked += 1;
+            }
+            number_from_retired(retired, message, unordered);
+            if retired.left.is_empty() {
+                self.retired.remove(&(stream, generation));
+            }
+        }
+        if message.numbers_pending() {
+            self.numbered_heads.remove(&stream);
+        } else {
+            self.numbered_heads.insert(stream);
+        }
+    }
+
+    /// A message waiting for its numbers left the queue without them.
+    fn forget_unnumbered(&mut self, stream: u16, generation: u64, unordered: bool) {
+        let key = (stream, generation);
+        if let Some(retired) = self.retired.get_mut(&key) {
+            retired.left.count(unordered, false);
+            if retired.left.is_empty() {
+                self.retired.remove(&key);
+            }
+        } else if let Some(waiting) = self.unnumbered.get_mut(&key) {
+            waiting.count(unordered, false);
+            if waiting.is_empty() {
+                self.unnumbered.remove(&key);
+            }
+        }
+    }
+
     fn push(&mut self, stream: u16, entry: PendingEntry) {
+        if !self.groups.is_empty() {
+            self.materialise_group_resets(stream);
+        }
         let arrival = self.next_arrival;
         self.next_arrival += 1;
+        self.push_at(stream, arrival, entry);
+    }
+
+    fn push_at(&mut self, stream: u16, arrival: u64, entry: PendingEntry) {
+        let created = !self.streams.contains_key(&stream);
         let q = self.streams.entry(stream).or_default();
         let was_empty = q.entries.is_empty();
         q.entries.push_back((arrival, entry));
+        q.last_pushed = arrival;
+        if created && self.alive.contains_key(&stream) {
+            self.alive_queued += 1;
+        }
         if was_empty {
             self.schedule(stream);
         }
+    }
+
+    /// The association holds stream `stream` from now on (an identifier held already stays
+    /// held: a stream replaced by another of the same identifier was never given up).
+    pub(crate) fn stream_opened(&mut self, stream: u16) {
+        if self.alive.contains_key(&stream) {
+            return;
+        }
+        self.alive_clock += 1;
+        self.alive.insert(stream, self.alive_clock);
+        if self.streams.contains_key(&stream) {
+            self.alive_queued += 1;
+        }
+    }
+
+    /// The association no longer holds stream `stream`.
+    pub(crate) fn stream_closed(&mut self, stream: u16) {
+        let Some(opened) = self.alive.remove(&stream) else {
+            return;
+        };
+        self.alive_clock += 1;
+        if self.streams.contains_key(&stream) {
+            self.alive_queued -= 1;
+        }
+        if !self.groups.is_empty() {
+            self.closed_since
+                .entry(stream)
+                .or_default()
+                .push((self.alive_clock, opened));
+        }
+    }
+
+    /// Whether the association held stream `stream` at `alive_clock` value `at` (that of a
+    /// group waiting).
+    fn alive_at(&self, stream: u16, at: u64) -> bool {
+        if self.alive.get(&stream).is_some_and(|opened| *opened < at) {
+            return true;
+        }
+        // Held then and given up since: the first time it was given up after `at`.
+        self.closed_since.get(&stream).is_some_and(|closed| {
+            let first = closed.partition_point(|(when, _)| *when < at);
+            closed.get(first).is_some_and(|(_, opened)| *opened < at)
+        })
+    }
+
+    /// Queues the resets of the peer's Incoming SSN Reset Request `rsn` for every stream: one
+    /// for each stream the association holds, each behind what was written to its stream
+    /// before, as a marker pushed on each stream would be. Returns how many.
+    pub(crate) fn push_reset_group(&mut self, rsn: u32) -> usize {
+        let count = self.alive.len();
+        if count == 0 {
+            return 0;
+        }
+        #[cfg(test)]
+        assert_eq!(
+            self.alive_queued,
+            self.alive
+                .keys()
+                .filter(|id| self.streams.contains_key(id))
+                .count(),
+            "streams held with something queued"
+        );
+        // The arrival numbers the markers would have taken, one per stream.
+        let block = self.next_arrival;
+        self.next_arrival += count as u64;
+        self.queue_len += count;
+        self.alive_clock += 1;
+        let waiting = self.alive_queued;
+        let ready = count - waiting;
+        if ready > 0 {
+            self.groups_ready.insert(block);
+        }
+        self.groups.insert(
+            block,
+            ResetGroup {
+                rsn,
+                at: self.alive_clock,
+                ready,
+                waiting,
+                first_left: false,
+                materialised: FxHashSet::default(),
+                drained: FxHashSet::default(),
+            },
+        );
+        count
+    }
+
+    /// Whether the reset of `stream` of the group `block` waits here without a marker.
+    fn group_holds(&self, block: u64, group: &ResetGroup, stream: u16) -> bool {
+        if group.materialised.contains(&stream) {
+            return false;
+        }
+        match self.streams.get(&stream) {
+            // Its stream had nothing queued (it leaves with the first ready resets), or sent
+            // what it had.
+            None => {
+                group.drained.contains(&stream)
+                    || (!group.first_left && self.alive_at(stream, group.at))
+            }
+            // Behind what was queued before the request, nothing pushed since.
+            Some(q) => q.last_pushed < block && self.alive_at(stream, group.at),
+        }
+    }
+
+    /// Something is written to `stream`: the resets of it the groups hold become markers in
+    /// its queue first, each where its arrival number puts it, so that what is written now
+    /// waits behind them as it would behind markers.
+    fn materialise_group_resets(&mut self, stream: u16) {
+        let ready_kind = !self.streams.contains_key(&stream);
+        let blocks: Vec<u64> = self
+            .groups
+            .iter()
+            .filter(|(block, group)| self.group_holds(**block, group, stream))
+            .map(|(block, _)| *block)
+            .collect();
+        for block in blocks {
+            let Some(group) = self.groups.get_mut(&block) else {
+                continue;
+            };
+            let rsn = group.rsn;
+            if ready_kind {
+                group.ready -= 1;
+                group.drained.remove(&stream);
+                if group.ready == 0 {
+                    self.groups_ready.remove(&block);
+                }
+            } else {
+                group.waiting -= 1;
+            }
+            group.materialised.insert(stream);
+            if group.ready == 0 && group.waiting == 0 {
+                self.remove_group(block);
+            }
+            self.push_at(
+                stream,
+                block,
+                PendingEntry::Reset(ResetMarker {
+                    stream_identifier: stream,
+                    generation: 0,
+                    response_to: Some(rsn),
+                    count: 1,
+                }),
+            );
+        }
+    }
+
+    /// The queue of `stream`, last pushed `last_pushed`, became empty: the resets of it the
+    /// groups held behind its data are ready.
+    fn group_resets_ready(&mut self, stream: u16, last_pushed: u64) {
+        let blocks: Vec<u64> = self
+            .groups
+            .iter()
+            .filter(|(block, group)| {
+                last_pushed < **block
+                    && !group.materialised.contains(&stream)
+                    && self.alive_at(stream, group.at)
+            })
+            .map(|(block, _)| *block)
+            .collect();
+        for block in blocks {
+            if let Some(group) = self.groups.get_mut(&block) {
+                group.waiting -= 1;
+                group.ready += 1;
+                group.drained.insert(stream);
+                self.groups_ready.insert(block);
+            }
+        }
+    }
+
+    fn remove_group(&mut self, block: u64) {
+        self.groups.remove(&block);
+        self.groups_ready.remove(&block);
+        if self.groups.is_empty() {
+            self.closed_since = FxHashMap::default();
+        }
+    }
+
+    /// The ready resets of group `block` leave together.
+    fn pop_group(&mut self, block: u64) -> Option<ResetMarker> {
+        let group = self.groups.get_mut(&block)?;
+        let count = group.ready;
+        self.queue_len = self.queue_len.checked_sub(count)?;
+        group.ready = 0;
+        group.first_left = true;
+        group.drained = FxHashSet::default();
+        let (rsn, done) = (group.rsn, group.waiting == 0);
+        self.groups_ready.remove(&block);
+        if done {
+            self.remove_group(block);
+        }
+        Some(ResetMarker {
+            stream_identifier: 0,
+            generation: 0,
+            response_to: Some(rsn),
+            count,
+        })
     }
 
     /// Enqueue one complete packetized message. An empty packetization is a
@@ -462,7 +922,14 @@ impl PendingQueue {
         };
         self.n_bytes += message.bytes();
         self.queue_len += message.len();
-        let stream = message.snapshot().stream_identifier;
+        let snapshot = message.snapshot();
+        let stream = snapshot.stream_identifier;
+        if let Some((generation, unordered)) = message.pending_numbers() {
+            self.unnumbered
+                .entry((stream, generation))
+                .or_default()
+                .count(unordered, true);
+        }
         self.push(stream, PendingEntry::Message(message));
     }
 
@@ -504,7 +971,14 @@ impl PendingQueue {
         if self.locked.is_some() {
             return None;
         }
-        let (_, stream) = *self.resets.first()?;
+        // By arrival, the resets of a group in the place of their markers.
+        let marker = self.resets.first().copied();
+        if let Some(&block) = self.groups_ready.first()
+            && marker.is_none_or(|(arrival, _)| block < arrival)
+        {
+            return self.pop_group(block);
+        }
+        let (_, stream) = marker?;
         let queue_len = self.queue_len.checked_sub(1)?;
         self.unschedule(stream);
         let entry = self.streams.get_mut(&stream)?.entries.pop_front();
@@ -555,6 +1029,9 @@ impl PendingQueue {
         let Some((_, PendingEntry::Message(message))) = entry else {
             return Err(Error::OtherSctpErr("missing pending message".into()));
         };
+        if let Some((generation, unordered)) = message.pending_numbers() {
+            self.forget_unnumbered(stream, generation, unordered);
+        }
         self.queue_len -= count;
         self.n_bytes -= bytes;
         Ok(message.into_fragments())
@@ -579,6 +1056,10 @@ impl PendingQueue {
                     && message
                         .peek()
                         .is_some_and(|c| c.beginning_fragment && c.numbers_pending)
+                    // Numbered as if numbered when its stream went (`retired`).
+                    && !self
+                        .retired
+                        .contains_key(&(snapshot.stream_identifier, snapshot.stream_generation))
                 {
                     found.push((id, priority, message.bytes(), *arrival));
                 }
@@ -628,6 +1109,9 @@ impl PendingQueue {
         let Some((_, PendingEntry::Message(message))) = entry else {
             return Err(Error::OtherSctpErr("missing pending message".into()));
         };
+        if let Some((generation, unordered)) = message.pending_numbers() {
+            self.forget_unnumbered(stream, generation, unordered);
+        }
         self.queue_len -= count;
         self.n_bytes -= bytes;
         Ok(message.into_fragments())
@@ -682,6 +1166,9 @@ impl PendingQueue {
         let key = q.key;
         let c = pop_front_fragment(&mut q.entries, tagged_message, tagged_whole)?;
         q.part_sent = !c.ending_fragment;
+        if c.numbers_pending && c.beginning_fragment {
+            self.forget_unnumbered(stream, c.stream_generation, c.unordered);
+        }
         self.n_bytes = n_bytes;
         self.queue_len = queue_len;
 
@@ -728,11 +1215,16 @@ impl PendingQueue {
         self.n_bytes
     }
 
-    /// Whether anything written to `stream` waits here: a message, or part of one, or a reset.
+    /// Whether anything written to `stream` waits here: a message, or part of one, or a reset
+    /// (one of a group's included).
     pub(crate) fn holds_stream(&self, stream: u16) -> bool {
         self.streams
             .get(&stream)
             .is_some_and(|q| !q.entries.is_empty())
+            || self
+                .groups
+                .iter()
+                .any(|(block, group)| self.group_holds(*block, group, stream))
     }
 
     /// Whether a message is part sent: its remaining fragments go before a pause in sending.
@@ -745,117 +1237,106 @@ impl PendingQueue {
         self.only_part_sent = only;
     }
 
-    /// Numbers the messages of `stream` (of its incarnation `generation`) that have no numbers
-    /// yet, in the order the stream sends them: the one at its head only, or every one.
-    /// `number` is called with whether each message is unordered and returns its Stream
-    /// Sequence Number and Message Identifier. The fragments of a message all get the same
-    /// numbers. Returns how many messages were numbered.
-    pub(crate) fn number_messages(
+    /// Numbers the message at the head of `stream` if it is of the stream's incarnation
+    /// `generation` and has no numbers yet. `number` is called with whether it is unordered
+    /// and returns its Stream Sequence Number and Message Identifier. The fragments of a
+    /// message all get the same numbers. Returns how many messages were numbered (0 or 1).
+    pub(crate) fn number_head(
         &mut self,
         stream: u16,
         generation: u64,
-        head_only: bool,
-        mut number: impl FnMut(bool) -> (u16, u32),
+        number: impl FnOnce(bool) -> (u16, u32),
     ) -> usize {
-        let Some(q) = self.streams.get_mut(&stream) else {
+        let Some((_, PendingEntry::Message(message))) = self
+            .streams
+            .get_mut(&stream)
+            .and_then(|q| q.entries.front_mut())
+        else {
             return 0;
         };
-        let mut numbered = 0;
-        for (_, entry) in q.entries.iter_mut() {
-            let PendingEntry::Message(message) = entry else {
-                if head_only {
-                    break;
-                }
-                continue;
-            };
-            let (pending, unordered, message_generation) = match message {
-                QueuedMessage::Whole(c) => (c.numbers_pending, c.unordered, c.stream_generation),
-                QueuedMessage::Fragmented {
-                    snapshot,
-                    fragments,
-                    ..
-                } => (
-                    fragments.front().is_some_and(|c| c.numbers_pending),
-                    snapshot.unordered,
-                    snapshot.stream_generation,
-                ),
-            };
-            if pending && message_generation == generation {
-                let (ssn, mid) = number(unordered);
-                match message {
-                    QueuedMessage::Whole(c) => {
-                        c.stream_sequence_number = ssn;
-                        c.mid = mid;
-                        c.numbers_pending = false;
-                    }
-                    QueuedMessage::Fragmented {
-                        snapshot,
-                        fragments,
-                        ..
-                    } => {
-                        snapshot.stream_sequence_number = ssn;
-                        for c in fragments.iter_mut() {
-                            c.stream_sequence_number = ssn;
-                            c.mid = mid;
-                            c.numbers_pending = false;
-                        }
-                    }
-                }
-                numbered += 1;
-            }
-            if head_only {
-                break;
+        #[cfg(test)]
+        {
+            self.numbering_walked += 1;
+        }
+        let Some((message_generation, unordered)) = message.pending_numbers() else {
+            return 0;
+        };
+        if message_generation != generation {
+            return 0;
+        }
+        let (ssn, mid) = number(unordered);
+        message.set_numbers(Some(ssn), mid);
+        self.numbered_heads.insert(stream);
+        if let Some(waiting) = self.unnumbered.get_mut(&(stream, generation)) {
+            waiting.count(unordered, false);
+            if waiting.is_empty() {
+                self.unnumbered.remove(&(stream, generation));
             }
         }
-        numbered
+        1
     }
 
-    /// Gives every message still queued new numbers, in the order its stream sends them:
-    /// `number` is called with the stream of each message and whether it is unordered, and
-    /// returns its Stream Sequence Number and Message Identifier (RFC 6525 5.2.4 G5, 5.2.7
-    /// H5: after an SSN/TSN reset every stream starts over).
-    pub(crate) fn renumber(&mut self, mut number: impl FnMut(u16, bool) -> (u16, u32)) {
-        let mut streams: Vec<u16> = self.streams.keys().copied().collect();
-        streams.sort_unstable();
+    /// The incarnation `generation` of `stream` is gone; its messages still queued without
+    /// numbers go on, numbered from `counters` (the stream's) in the order the stream sends
+    /// them, as numbering them all now would number them. Each takes its numbers when it
+    /// reaches the head of the stream's queue (perf-1: every one was numbered here, and
+    /// numbered again by each SSN/TSN reset).
+    pub(crate) fn retire(&mut self, stream: u16, generation: u64, counters: NumberCounters) {
+        let Some(left) = self.unnumbered.remove(&(stream, generation)) else {
+            return;
+        };
+        self.retired.insert(
+            (stream, generation),
+            Retired {
+                next: counters,
+                unordered_ssn: counters.ssn,
+                left,
+            },
+        );
+        self.refresh_head(stream);
+    }
+
+    /// Gives every message still queued with numbers, or numbered as if (`retired`), new
+    /// numbers in the order its stream sends them, each stream from 0 (RFC 6525 5.2.4 G5,
+    /// 5.2.7 H5: after an SSN/TSN reset every stream starts over); an unordered message
+    /// keeps its Stream Sequence Number. Returns, for each stream with such messages, the
+    /// counters its next message is numbered from. The messages waiting for numbers of a
+    /// stream that is still there are numbered when they leave, from the stream's counters.
+    ///
+    /// Only a stream's head can have numbers, and the messages of `retired` take theirs at the
+    /// head: each stream with either is visited once, and nothing else (perf-1: every queued
+    /// message was walked, and every numbered one numbered again).
+    pub(crate) fn renumber(&mut self) -> Vec<(u16, NumberCounters)> {
+        let mut streams: BTreeSet<u16> = self.numbered_heads.clone();
+        streams.extend(self.retired.keys().map(|(stream, _)| *stream));
+        let mut next_counters = Vec::with_capacity(streams.len());
         for stream in streams {
-            let Some(q) = self.streams.get_mut(&stream) else {
-                continue;
-            };
-            for (_, entry) in q.entries.iter_mut() {
-                let PendingEntry::Message(message) = entry else {
-                    continue;
-                };
-                match message {
-                    // It is numbered when it leaves, from the stream's counters.
-                    QueuedMessage::Whole(c) if c.numbers_pending => {}
-                    QueuedMessage::Fragmented { fragments, .. }
-                        if fragments.front().is_some_and(|c| c.numbers_pending) => {}
-                    QueuedMessage::Whole(c) => {
-                        let (ssn, mid) = number(c.stream_identifier, c.unordered);
-                        if !c.unordered {
-                            c.stream_sequence_number = ssn;
-                        }
-                        c.mid = mid;
-                    }
-                    QueuedMessage::Fragmented {
-                        snapshot,
-                        fragments,
-                        ..
-                    } => {
-                        let (ssn, mid) = number(snapshot.stream_identifier, snapshot.unordered);
-                        if !snapshot.unordered {
-                            snapshot.stream_sequence_number = ssn;
-                        }
-                        for c in fragments.iter_mut() {
-                            if !snapshot.unordered {
-                                c.stream_sequence_number = ssn;
-                            }
-                            c.mid = mid;
-                        }
-                    }
-                }
+            #[cfg(test)]
+            {
+                self.numbering_walked += 1;
             }
+            let mut next = NumberCounters::default();
+            if self.numbered_heads.contains(&stream)
+                && let Some((_, PendingEntry::Message(message))) = self
+                    .streams
+                    .get_mut(&stream)
+                    .and_then(|q| q.entries.front_mut())
+            {
+                let unordered = message.is_unordered();
+                let (ssn, mid) = next.take(unordered);
+                message.set_numbers((!unordered).then_some(ssn), mid);
+            }
+            for (_, retired) in self.retired.range_mut((stream, 0)..=(stream, u64::MAX)) {
+                #[cfg(test)]
+                {
+                    self.numbering_walked += 1;
+                }
+                retired.next = next;
+                next.skip(retired.left);
+            }
+            next_counters.push((stream, next));
         }
+        next_counters
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -868,9 +1349,15 @@ impl PendingQueue {
     /// 11.1.14). Resets waiting here are dropped.
     pub(crate) fn take_all_messages(&mut self) -> Vec<Vec<ChunkPayloadData>> {
         let mut messages: Vec<(u64, Vec<ChunkPayloadData>)> = Vec::new();
-        for queue in self.streams.values_mut() {
+        for (stream, queue) in self.streams.iter_mut() {
             for (arrival, entry) in queue.entries.drain(..) {
-                if let PendingEntry::Message(message) = entry {
+                if let PendingEntry::Message(mut message) = entry {
+                    // What a stream gone left has the numbers it would have had.
+                    if let Some((generation, unordered)) = message.pending_numbers()
+                        && let Some(retired) = self.retired.get_mut(&(*stream, generation))
+                    {
+                        number_from_retired(retired, &mut message, unordered);
+                    }
                     messages.push((arrival, message.into_fragments()));
                 }
             }
@@ -882,6 +1369,8 @@ impl PendingQueue {
             priorities: std::mem::take(&mut self.priorities),
             packet_budget: self.packet_budget,
             next_arrival: self.next_arrival,
+            alive: std::mem::take(&mut self.alive),
+            alive_clock: self.alive_clock,
             ..PendingQueue::default()
         };
         messages.into_iter().map(|(_, m)| m).collect()
@@ -1131,6 +1620,117 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// The resets of a request for every stream kept as a group (`push_reset_group`) leave as
+    /// one marker pushed on each stream held would: checked against such markers over random
+    /// writes, resets, streams taken and given up, requests, and sends (the association's
+    /// loop: the resets ready, then a chunk), under each scheduler, with and without
+    /// interleaving. The resets of one request that leave together are compared by count.
+    #[test]
+    fn a_group_of_resets_leaves_as_a_marker_on_each_stream_would() {
+        const STREAMS: u64 = 6;
+        let schedulers = [
+            StreamScheduler::FirstComeFirstServed,
+            StreamScheduler::RoundRobin,
+            StreamScheduler::RoundRobinPerPacket,
+            StreamScheduler::WeightedFairQueueing,
+        ];
+        for seed in 1..=300u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |bound: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % bound
+            };
+            let scheduler = schedulers[(seed % 4) as usize];
+            let interleaving = seed % 8 >= 4;
+            let mut grouped = scheduled(scheduler, interleaving);
+            let mut marked = scheduled(scheduler, interleaving);
+            grouped.set_packet_budget(3);
+            marked.set_packet_budget(3);
+            let mut alive: BTreeSet<u16> = BTreeSet::new();
+            for s in 0..3 {
+                grouped.stream_opened(s);
+                marked.stream_opened(s);
+                alive.insert(s);
+            }
+            let (mut next_id, mut next_rsn) = (0u64, 100u32);
+            for step in 0..400 {
+                let stream = next(STREAMS) as u16;
+                match next(16) {
+                    0..=4 => {
+                        let pieces: &[usize] = if next(3) == 0 { &[1, 1] } else { &[1] };
+                        let mut chunks = message(stream, next_id, pieces);
+                        let unordered = next(4) == 0;
+                        for c in &mut chunks {
+                            c.unordered = unordered;
+                        }
+                        grouped.push_message(chunks.clone());
+                        marked.push_message(chunks);
+                        next_id += 1;
+                    }
+                    5 => {
+                        for queue in [&mut grouped, &mut marked] {
+                            queue.push_reset(ResetMarker::new(stream));
+                        }
+                    }
+                    6 => {
+                        grouped.stream_opened(stream);
+                        marked.stream_opened(stream);
+                        alive.insert(stream);
+                    }
+                    7 => {
+                        grouped.stream_closed(stream);
+                        marked.stream_closed(stream);
+                        alive.remove(&stream);
+                    }
+                    8 | 9 => {
+                        let count = grouped.push_reset_group(next_rsn);
+                        for s in &alive {
+                            marked.push_reset(ResetMarker {
+                                stream_identifier: *s,
+                                response_to: Some(next_rsn),
+                                count: 1,
+                                ..Default::default()
+                            });
+                        }
+                        assert_eq!(alive.len(), count, "seed {seed} step {step}");
+                        next_rsn += 1;
+                    }
+                    _ => {
+                        // One turn of `Association::pop_pending_data_chunks_to_send`.
+                        let mut turns = vec![];
+                        for queue in [&mut grouped, &mut marked] {
+                            queue.start_packet();
+                            let mut resets: Vec<(Option<u32>, Option<u16>, usize)> = vec![];
+                            while let Some(r) = queue.pop_ready_reset() {
+                                let stream = r.response_to.is_none().then_some(r.stream_identifier);
+                                match resets.last_mut() {
+                                    Some((Some(rsn), None, n)) if r.response_to == Some(*rsn) => {
+                                        *n += r.count
+                                    }
+                                    _ => resets.push((r.response_to, stream, r.count)),
+                                }
+                            }
+                            let chunk = pop_next(queue)
+                                .map(|c| (c.stream_identifier, c.message_id, c.beginning_fragment));
+                            turns.push((resets, chunk));
+                        }
+                        assert_eq!(turns[0], turns[1], "seed {seed} step {step}");
+                    }
+                }
+                assert_eq!(marked.len(), grouped.len(), "seed {seed} step {step}");
+                for s in 0..STREAMS as u16 {
+                    assert_eq!(
+                        marked.holds_stream(s),
+                        grouped.holds_stream(s),
+                        "seed {seed} step {step}: stream {s}"
+                    );
+                }
+            }
+        }
     }
 
     fn pop_next(queue: &mut PendingQueue) -> Option<ChunkPayloadData> {
@@ -1559,6 +2159,136 @@ mod tests {
                 assert!(queue.is_empty() && queue.streams.is_empty());
                 assert!(queue.heads.is_empty() && queue.resets.is_empty());
                 assert!(!queue.is_mid_message());
+            }
+        }
+    }
+
+    /// Lazy numbering against numbering at once (perf-1): a stream gone numbered all its
+    /// queued messages, and an SSN/TSN reset numbered every queued message with numbers
+    /// again. Random writes, sends, streams gone and resets over 4 stream numbers; every
+    /// message leaves with the numbers the eager scheme gave it, and each reset leaves each
+    /// stream the same counters.
+    #[test]
+    fn numbering_as_messages_reach_the_head_numbers_as_numbering_at_once_did() {
+        #[derive(Clone, Debug)]
+        struct Model {
+            id: u64,
+            generation: u64,
+            unordered: bool,
+            numbers: Option<(u16, u32)>,
+        }
+        for seed in 1..=200u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |bound: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % bound
+            };
+            let mut queue = PendingQueue::new();
+            let mut model: BTreeMap<u16, VecDeque<Model>> = BTreeMap::new();
+            let mut live: FxHashMap<u16, u64> = (0..4).map(|s| (s, u64::from(s))).collect();
+            let mut counters: FxHashMap<(u16, u64), NumberCounters> = FxHashMap::default();
+            let mut next_generation = 4u64;
+            let mut next_id = 0u64;
+            for _ in 0..400 {
+                let stream = next(4) as u16;
+                match next(10) {
+                    0..=3 => {
+                        let generation = live[&stream];
+                        let unordered = next(3) == 0;
+                        let pieces: &[usize] = if next(4) == 0 { &[1, 1] } else { &[1] };
+                        let mut chunks = message(stream, next_id, pieces);
+                        for c in &mut chunks {
+                            c.stream_generation = generation;
+                            c.unordered = unordered;
+                            c.numbers_pending = true;
+                        }
+                        queue.push_message(chunks);
+                        model.entry(stream).or_default().push_back(Model {
+                            id: next_id,
+                            generation,
+                            unordered,
+                            numbers: None,
+                        });
+                        next_id += 1;
+                    }
+                    4..=6 => {
+                        // `Association::number_next_message`, then the chunk leaves.
+                        let Some(c) = queue.peek() else { continue };
+                        let (s, generation) = (c.stream_identifier, c.stream_generation);
+                        if c.numbers_pending && c.beginning_fragment && live[&s] == generation {
+                            let numbers = counters.entry((s, generation)).or_default();
+                            let mut given = None;
+                            queue.number_head(s, generation, |u| {
+                                let n = numbers.take(u);
+                                given = Some(n);
+                                n
+                            });
+                            let front = model.get_mut(&s).and_then(|q| q.front_mut()).unwrap();
+                            if front.numbers.is_none() {
+                                front.numbers = given;
+                            }
+                        }
+                        let c = pop_next(&mut queue).expect("a chunk");
+                        let q = model.get_mut(&c.stream_identifier).unwrap();
+                        let front = q.front().unwrap().clone();
+                        assert_eq!(c.message_id, MessageId::new(front.id), "seed {seed}");
+                        match front.numbers {
+                            None => assert!(c.numbers_pending, "seed {seed}"),
+                            Some(numbers) => assert_eq!(
+                                (false, numbers),
+                                (c.numbers_pending, (c.stream_sequence_number, c.mid)),
+                                "seed {seed}: message {}",
+                                front.id
+                            ),
+                        }
+                        if c.ending_fragment {
+                            q.pop_front();
+                        }
+                    }
+                    7 | 8 => {
+                        // The stream goes (`Association::unregister_stream`).
+                        let generation = live[&stream];
+                        let mut numbers =
+                            counters.remove(&(stream, generation)).unwrap_or_default();
+                        queue.retire(stream, generation, numbers);
+                        for m in model.entry(stream).or_default().iter_mut() {
+                            if m.numbers.is_none() && m.generation == generation {
+                                m.numbers = Some(numbers.take(m.unordered));
+                            }
+                        }
+                        live.insert(stream, next_generation);
+                        next_generation += 1;
+                    }
+                    _ => {
+                        // An SSN/TSN reset (nothing part sent).
+                        if queue.is_mid_message() {
+                            continue;
+                        }
+                        let mut expected = vec![];
+                        for (s, q) in &mut model {
+                            let mut numbers = NumberCounters::default();
+                            let mut any = false;
+                            for m in q.iter_mut() {
+                                if let Some((ssn, _)) = m.numbers {
+                                    let (new_ssn, mid) = numbers.take(m.unordered);
+                                    m.numbers =
+                                        Some((if m.unordered { ssn } else { new_ssn }, mid));
+                                    any = true;
+                                }
+                            }
+                            if any {
+                                expected.push((*s, numbers));
+                            }
+                        }
+                        assert_eq!(expected, queue.renumber(), "seed {seed}");
+                        counters.clear();
+                        for (s, numbers) in expected {
+                            counters.insert((s, live[&s]), numbers);
+                        }
+                    }
+                }
             }
         }
     }

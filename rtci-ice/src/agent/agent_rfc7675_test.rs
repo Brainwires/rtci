@@ -546,3 +546,34 @@ fn test_a_pair_selected_at_once_is_checked_an_interval_later() {
     let after = first - now;
     assert!(after >= Duration::from_millis(3500), "{after:?}");
 }
+
+/// Section 5.1: consent is refreshed by a response that answers a request of this agent. A
+/// signed success response replayed after its transaction ended (captured on the path, or a
+/// duplicate the network delivered late) passes MESSAGE-INTEGRITY all the same, and used to
+/// refresh the remote candidate's `last_authenticated`, which keeps a nomination alive past
+/// consent expiry; it must not. A response to a live request still refreshes it.
+#[test]
+fn test_a_replayed_success_response_does_not_refresh_consent() {
+    let (mut a, now) = connected(config(true));
+    let until = now + Duration::from_secs(6);
+    let trace = run_traced(&mut a, now, until, |_, _| true);
+    let (answered_at, request, _) = trace.requests.last().expect("a consent request");
+    let remote = a.find_remote_candidate(addr(REMOTE_A)).expect("the remote");
+    let selected = a.selected_pair.expect("a selected pair");
+    assert_eq!(
+        a.remote_candidates[remote].last_authenticated,
+        Some(*answered_at),
+        "precondition: the answered request refreshed it"
+    );
+
+    // The same response again, past consent expiry: its transaction is over.
+    let replay = peer_response(BINDING_SUCCESS, request.transaction_id, addr(LOCAL), None);
+    let later = until + Duration::from_secs(40);
+    let _ = deliver(&mut a, later, &replay, REMOTE_A);
+    assert_eq!(
+        a.remote_candidates[remote].last_authenticated,
+        Some(*answered_at),
+        "a replayed response is not evidence of the peer"
+    );
+    assert!(!a.nomination_is_alive(later, selected));
+}

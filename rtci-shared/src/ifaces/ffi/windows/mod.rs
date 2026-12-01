@@ -404,6 +404,20 @@ pub fn temporary_ipv6_addresses() -> io::Result<Vec<std::net::Ipv6Addr>> {
     ))
 }
 
+/// Windows: the deprecated flag is not read (the address table's `DadState` /
+/// `PreferredLifetime` mapping was not shown on a host with a deprecated address); always
+/// `ErrorKind::Unsupported`, and no address is discarded for it.
+///
+/// # Errors
+///
+/// Always: see the message.
+pub fn deprecated_ipv6_addresses() -> io::Result<Vec<std::net::Ipv6Addr>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the deprecated flag of IPv6 addresses is not read on Windows",
+    ))
+}
+
 unsafe fn is_ipv4_enabled(unicast_addr: &IpAdapterUnicastAddress) -> bool {
     unsafe {
         if unicast_addr.length != 0 {

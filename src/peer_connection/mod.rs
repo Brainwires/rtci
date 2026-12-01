@@ -276,6 +276,7 @@ pub mod turn_streams;
 pub mod turn_tls;
 // wpt100:hdrext
 mod always_negotiate;
+use always_negotiate::lowest_unused_numeric_mid;
 pub mod message;
 pub mod sdp;
 #[cfg(test)]
@@ -1103,30 +1104,7 @@ impl RTCPeerConnection {
         // RFC 5888 section 4: the identification-tag "MUST be unique within an SDP session
         // description". Every mid a transceiver or a description of the session has is taken;
         // a mid the application's generator returns is checked against them.
-        let mut mids_in_use: std::collections::HashSet<String> = self
-            .rtp_transceivers
-            .iter()
-            .filter_map(|t| t.mid().clone())
-            .collect();
-        for description in [
-            self.current_local_description.as_ref(),
-            self.pending_local_description.as_ref(),
-            self.current_remote_description.as_ref(),
-            self.pending_remote_description.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some(parsed) = &description.parsed {
-                mids_in_use.extend(
-                    parsed
-                        .media_descriptions
-                        .iter()
-                        .filter_map(get_mid_value)
-                        .cloned(),
-                );
-            }
-        }
+        let mut mids_in_use = self.session_mids();
         for transceiver in &mut self.rtp_transceivers {
             if let Some(mid) = transceiver.mid()
                 && !mid.is_empty()
@@ -1164,11 +1142,19 @@ impl RTCPeerConnection {
                 }
                 transceiver.set_mid(mid)?;
             } else {
-                // A remote description may carry any numeric mid, `isize::MAX` included.
-                self.greater_mid = self.greater_mid.checked_add(1).ok_or_else(|| {
-                    Error::Other("no numeric mid is left above the remote description's".into())
-                })?;
-                transceiver.set_mid(format!("{}", self.greater_mid))?;
+                // A remote description may carry any numeric mid, `isize::MAX` included: with
+                // none left above it, the lowest one not in use is taken.
+                let mid = match self.greater_mid.checked_add(1) {
+                    Some(next) => {
+                        self.greater_mid = next;
+                        next
+                    }
+                    None => lowest_unused_numeric_mid(&mids_in_use)
+                        .ok_or_else(|| Error::Other("no numeric mid is left unused".into()))?,
+                }
+                .to_string();
+                mids_in_use.insert(mid.clone());
+                transceiver.set_mid(mid)?;
             }
         }
 
@@ -4400,6 +4386,14 @@ impl RTCPeerConnection {
     ///
     /// # Specification
     ///
+    /// Whether the connection's ICE agents are lite (RFC 8445 section 2.5,
+    /// `SettingEngineBuilder::with_lite`): a driver that gathers for it then includes at most
+    /// one host candidate per address family (RFC 8445 section 5.2). Not a W3C API: a fork
+    /// addition.
+    pub fn is_ice_lite(&self) -> bool {
+        self.setting_engine.candidates.ice_lite
+    }
+
     /// See [restartIce](https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-restartice)
     pub fn restart_ice(&mut self) {
         // W3C restartIce: every ICE credential of the current and pending local descriptions
@@ -4754,9 +4748,12 @@ impl RTCPeerConnection {
     /// keep its [`RTCDataChannelId`] (from [`RTCDataChannel::id`]) and pass it to
     /// [`Self::data_channel`].
     ///
-    /// A channel created here is not immediately usable: unless it was negotiated
-    /// out-of-band, its SCTP stream is established by the in-band DCEP handshake, and sending
-    /// before then fails. Wait for [`RTCDataChannelEvent::OnOpen`].
+    /// A channel created here is not immediately usable: it is "connecting" until its SCTP
+    /// stream is set up. Unless it was negotiated out-of-band, that is the in-band DCEP
+    /// handshake: the channel is announced open once its DATA_CHANNEL_OPEN is sent (or, with
+    /// `SettingEngineBuilder::with_data_channel_send_before_ack(false)`, once the peer's
+    /// DATA_CHANNEL_ACK arrives), and sending before then fails. Wait for
+    /// [`RTCDataChannelEvent::OnOpen`].
     ///
     /// # Parameters
     ///

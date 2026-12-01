@@ -36,7 +36,7 @@ fn test_payload_queue_push_no_check() -> Result<()> {
     assert_eq!(3, pq.len(), "item count mismatch");
 
     for i in 0..3 {
-        assert!(!pq.sorted.is_empty(), "should not be empty");
+        assert!(pq.front().is_some(), "should not be empty");
         let c = pq.pop(i);
         assert!(c.is_some(), "pop should succeed");
         if let Some(c) = c {
@@ -47,14 +47,14 @@ fn test_payload_queue_push_no_check() -> Result<()> {
     assert_eq!(0, pq.get_num_bytes(), "total bytes mismatch");
     assert_eq!(0, pq.len(), "item count mismatch");
 
-    assert!(pq.sorted.is_empty(), "should be empty");
+    assert!(pq.front().is_none(), "should be empty");
     pq.push_no_check(make_payload(3, 13));
     assert_eq!(13, pq.get_num_bytes(), "total bytes mismatch");
     pq.push_no_check(make_payload(4, 14));
     assert_eq!(27, pq.get_num_bytes(), "total bytes mismatch");
 
     for i in 3..5 {
-        assert!(!pq.sorted.is_empty(), "should not be empty");
+        assert!(pq.front().is_some(), "should not be empty");
         let c = pq.pop(i);
         assert!(c.is_some(), "pop should succeed");
         if let Some(c) = c {
@@ -80,7 +80,7 @@ fn test_payload_queue_get_gap_ack_block() -> Result<()> {
     pq.push(make_payload(6, 0), 0);
 
     let gab1 = [GapAckBlock { start: 1, end: 6 }];
-    let gab2 = pq.get_gap_ack_blocks(0);
+    let gab2 = pq.get_gap_ack_blocks(0, usize::MAX);
     assert!(!gab2.is_empty());
     assert_eq!(gab2.len(), 1);
 
@@ -94,7 +94,7 @@ fn test_payload_queue_get_gap_ack_block() -> Result<()> {
         GapAckBlock { start: 1, end: 6 },
         GapAckBlock { start: 8, end: 9 },
     ];
-    let gab2 = pq.get_gap_ack_blocks(0);
+    let gab2 = pq.get_gap_ack_blocks(0, usize::MAX);
     assert!(!gab2.is_empty());
     assert_eq!(gab2.len(), 2);
 
@@ -118,21 +118,21 @@ fn test_payload_queue_get_last_tsn_received() -> Result<()> {
     assert!(ok, "should be true");
     let tsn = pq.get_last_tsn_received();
     assert!(tsn.is_some(), "should be false");
-    assert_eq!(Some(&20), tsn, "should match");
+    assert_eq!(Some(20), tsn, "should match");
 
     // append should work
     let ok = pq.push(make_payload(21, 0), 0);
     assert!(ok, "should be true");
     let tsn = pq.get_last_tsn_received();
     assert!(tsn.is_some(), "should be false");
-    assert_eq!(Some(&21), tsn, "should match");
+    assert_eq!(Some(21), tsn, "should match");
 
     // check if sorting applied
     let ok = pq.push(make_payload(19, 0), 0);
     assert!(ok, "should be true");
     let tsn = pq.get_last_tsn_received();
     assert!(tsn.is_some(), "should be false");
-    assert_eq!(Some(&21), tsn, "should match");
+    assert_eq!(Some(21), tsn, "should match");
 
     Ok(())
 }

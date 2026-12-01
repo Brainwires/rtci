@@ -15,10 +15,17 @@ use std::io::{BufWriter, Cursor};
 // 2 mb max buffer size
 const FRAGMENT_BUFFER_MAX_SIZE: usize = 2_000_000;
 
-/// Most fragments one handshake message may arrive in. A peer fragments at its path MTU, so
-/// even a large certificate chain needs a few dozen; anything past this is dropped rather than
-/// buffered, so a stream of tiny fragments cannot grow the reassembly work without bound.
+/// Most fragments held for one message sequence number. A peer fragments at its path MTU, so
+/// even a large certificate chain needs a few dozen; past this the oldest fragment of another
+/// reading (see [`Reading`]) goes, or else this reading's oldest, so a stream of tiny fragments
+/// cannot grow the reassembly work without bound, nor lock the genuine fragments out by filling
+/// the message first.
 pub(crate) const MAX_FRAGMENTS_PER_MESSAGE: usize = 256;
+
+/// Longest handshake message reassembled. Certificate chains are the only large ones, and other
+/// stacks stop at 16 to 128 KiB. It is also the most fragment bytes held for one message
+/// sequence number, whatever readings they carry.
+pub(crate) const MAX_HANDSHAKE_MESSAGE_LENGTH: usize = 128 * 1024;
 
 /// Most handshake messages buffered at once, counted by message sequence. A flight holds a
 /// handful; fragments for further sequence numbers are dropped until earlier ones are popped.
@@ -93,10 +100,6 @@ impl FragmentBuffer {
             // tear the handshake down either.
             let at_message_cap = !self.cache.contains_key(&handshake_header.message_sequence)
                 && self.cache.len() >= MAX_BUFFERED_MESSAGES;
-            let at_fragment_cap = self
-                .cache
-                .get(&handshake_header.message_sequence)
-                .is_some_and(|frags| frags.len() >= MAX_FRAGMENTS_PER_MESSAGE);
 
             // The fragment is the `fragment_length` bytes after the header; another message
             // (or fragment) may follow it in the same record (RFC 6347 4.2.3). One that claims
@@ -106,22 +109,110 @@ impl FragmentBuffer {
                 return Err(Error::ErrBufferTooSmall);
             }
 
-            if !(at_message_cap || at_fragment_cap) {
+            if !at_message_cap {
                 // Discard all headers, when rebuilding the packet we will re-build
                 let data = buf[HANDSHAKE_HEADER_LENGTH..end].to_vec();
-                self.cache
-                    .entry(handshake_header.message_sequence)
-                    .or_default()
-                    .push(Fragment {
-                        record_layer_header,
-                        handshake_header,
-                        data,
-                    });
+                self.insert(Fragment {
+                    record_layer_header,
+                    handshake_header,
+                    data,
+                });
             }
             buf = &buf[end..];
         }
 
         Ok(true)
+    }
+
+    /// Holds `fragment` unless it adds nothing, then keeps the message within its bounds.
+    ///
+    /// A fragment whose bytes a held fragment of the same reading already carries (a
+    /// retransmission, or a forged repeat) is dropped, and held fragments of that reading whose
+    /// bytes it carries go: repeats used to count against [`MAX_FRAGMENTS_PER_MESSAGE`], so 256
+    /// of them (junk, or a lossy peer's retransmissions) locked every later genuine fragment
+    /// out. A fragment that disagrees with the bytes held is kept, for
+    /// [`assemble_reading`] to try both ways. Past the bounds, fragments are evicted rather
+    /// than new ones refused (see [`Self::evict_one`]).
+    fn insert(&mut self, fragment: Fragment) {
+        let reading = reading_of(&fragment);
+        let length = reading.1 as usize;
+        let start = fragment.handshake_header.fragment_offset as usize;
+        // Never part of a message: past its end, longer than any handshake message, or no
+        // bytes of a message that has some.
+        if start + fragment.data.len() > length
+            || length > MAX_HANDSHAKE_MESSAGE_LENGTH
+            || (fragment.data.is_empty() && length != 0)
+        {
+            return;
+        }
+        let frags = self
+            .cache
+            .entry(fragment.handshake_header.message_sequence)
+            .or_default();
+        if frags
+            .iter()
+            .any(|held| reading_of(held) == reading && carries(held, &fragment))
+        {
+            return;
+        }
+        frags.retain(|held| !(reading_of(held) == reading && carries(&fragment, held)));
+        frags.push(fragment);
+
+        loop {
+            let readings = readings_of(frags);
+            let own_bytes: usize = frags
+                .iter()
+                .filter(|f| reading_of(f) == reading)
+                .map(|f| f.data.len())
+                .sum();
+            let bytes: usize = frags.iter().map(|f| f.data.len()).sum();
+            if readings.len() > MAX_ASSEMBLY_CANDIDATES {
+                // The reading with the fewest bytes held goes whole: it is the one furthest
+                // from completing a message.
+                let Some(smallest) = readings
+                    .iter()
+                    .filter(|(r, _, _)| *r != reading)
+                    .min_by_key(|(_, _, held_bytes)| *held_bytes)
+                    .map(|(r, _, _)| *r)
+                else {
+                    break;
+                };
+                frags.retain(|f| reading_of(f) != smallest);
+            } else if own_bytes > length.saturating_mul(2) {
+                // More than two cuts of one message: its oldest fragment goes.
+                Self::evict_one(frags, reading, reading);
+            } else if frags.len() > MAX_FRAGMENTS_PER_MESSAGE
+                || bytes > MAX_HANDSHAKE_MESSAGE_LENGTH
+            {
+                Self::evict_one(frags, reading, Self::largest_other(&readings, reading));
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The reading other than `keep` with the most fragments held, or `keep` when there is
+    /// none: the one that fills the message, whose fragments make room for the others.
+    fn largest_other(readings: &[(Reading, usize, usize)], keep: Reading) -> Reading {
+        readings
+            .iter()
+            .filter(|(r, _, _)| *r != keep)
+            .max_by_key(|(_, count, held_bytes)| (*count, *held_bytes))
+            .map_or(keep, |(r, _, _)| *r)
+    }
+
+    /// Drops the oldest fragment of `victim`; for `victim == new`, never the fragment just
+    /// added (the last one), unless it is that reading's only one.
+    fn evict_one(frags: &mut Vec<Fragment>, new: Reading, victim: Reading) {
+        let index = frags.iter().position(|f| reading_of(f) == victim);
+        if let Some(index) = index
+            && (victim != new || index + 1 < frags.len() || frags.len() == 1)
+        {
+            frags.remove(index);
+        } else {
+            // Nothing else to drop: the newest fragment goes.
+            frags.pop();
+        }
     }
 
     pub fn pop(&mut self) -> Result<(Vec<u8>, u16)> {
@@ -230,6 +321,31 @@ fn reading_of(f: &Fragment) -> Reading {
         f.handshake_header.length,
         f.record_layer_header.epoch,
     )
+}
+
+/// The readings held, each with its fragment count and bytes, in order of first arrival.
+fn readings_of(frags: &[Fragment]) -> Vec<(Reading, usize, usize)> {
+    let mut readings: Vec<(Reading, usize, usize)> = Vec::new();
+    for f in frags {
+        let reading = reading_of(f);
+        match readings.iter_mut().find(|(r, _, _)| *r == reading) {
+            Some((_, count, bytes)) => {
+                *count += 1;
+                *bytes += f.data.len();
+            }
+            None => readings.push((reading, 1, f.data.len())),
+        }
+    }
+    readings
+}
+
+/// Whether `outer` holds every byte of `inner`, the same bytes at the same offsets.
+fn carries(outer: &Fragment, inner: &Fragment) -> bool {
+    let outer_start = outer.handshake_header.fragment_offset as usize;
+    let inner_start = inner.handshake_header.fragment_offset as usize;
+    inner_start >= outer_start
+        && inner_start + inner.data.len() <= outer_start + outer.data.len()
+        && outer.data[inner_start - outer_start..][..inner.data.len()] == inner.data[..]
 }
 
 /// Reassembles one handshake message from its fragments, whatever their order and however
