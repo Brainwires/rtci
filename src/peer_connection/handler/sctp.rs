@@ -457,14 +457,7 @@ impl<'a> SctpHandler<'a> {
         // can complete a deferred reset and remove the stream, which leaves this event stale:
         // there is nothing left to read, and the messages already drained must not be lost
         // with an error.
-        let mut stream = match conn.stream(id) {
-            Ok(stream) => stream,
-            Err(Error::ErrStreamNotExisted) => {
-                ctx_pending.remove(&(ch, id));
-                return Ok(());
-            }
-            Err(err) => return Err(err),
-        };
+        let mut stream = conn.stream(id)?;
         loop {
             if *budget == 0 {
                 // Leave the rest in the reassembly queue: that is what shrinks `a_rwnd`.
@@ -733,7 +726,7 @@ impl<'a> SctpHandler<'a> {
                     // One stream that cannot be read is not an error of the association: the
                     // messages already drained in this pass (this stream's and others') were
                     // acknowledged by SCTP, and an error here would lose them.
-                    if let Err(err) = Self::drain_stream(
+                    Self::drain_stream(
                         pending_readable,
                         peer_opened,
                         ordered_until_reply,
@@ -747,13 +740,7 @@ impl<'a> SctpHandler<'a> {
                         budget,
                         messages,
                         event_outs,
-                    ) {
-                        warn!(
-                            "association_handle {} stream {id}: read failed: {err}",
-                            ch.0
-                        );
-                        pending_readable.remove(&(ch, id));
-                    }
+                    )?;
                 }
                 // RFC 6458 6.1.7: the message being read in parts was abandoned by the
                 // sender (PR-SCTP): what was put together of it is dropped. A data channel
@@ -872,20 +859,14 @@ impl<'a> SctpHandler<'a> {
             // Reading the OPEN can complete a deferred reset (the peer opened the channel and
             // closed it at once) and remove the stream: there is nothing left to configure, and
             // the OPEN must still be delivered so that the channel opens and closes.
-            match stream.set_reliability_params(
+            stream.set_reliability_params(
                 unordered,
                 reliability_type,
                 data_channel_open.reliability_parameter,
-            ) {
-                Ok(()) | Err(Error::ErrStreamClosed) => {}
-                Err(err) => return Err(err),
-            }
+            )?;
             // RFC 8831 section 6.4: the channel's priority is its stream's weight (see the
             // OPEN this side writes, in `handle_write`).
-            match stream.set_priority(data_channel_open.priority) {
-                Ok(()) | Err(Error::ErrStreamClosed) => {}
-                Err(err) => return Err(err),
-            }
+            stream.set_priority(data_channel_open.priority)?;
         }
         Ok(())
     }
