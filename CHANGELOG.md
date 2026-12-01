@@ -313,6 +313,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `test_a_response_from_the_servers_ipv4_mapped_address_is_taken`
   (`rtci-turn/src/client/client_hardening_test.rs`). Found by comparing with webrtc-rs/rtc
   upstream commit 0128117c3959d23bd0162e1d6b217b66dd6465ae.
+- **The Ogg writer's granule position no longer jumps on a late packet** (`fix/upstream-2`; RFC
+  7845 section 4, RFC 3550 section 5.1). The timestamp difference was taken with
+  `wrapping_sub` (no panic), but a packet behind the latest one added its wrapped difference,
+  nearly 2^32, to the granule position, and moved the reference back. Now only a difference
+  that is not negative by serial number arithmetic is added, and the position goes on from the
+  latest timestamp. Test: `test_ogg_writer_timestamps_that_wrap_or_go_back`
+  (`rtci-media/src/io/ogg_writer/ogg_writer_test.rs`, ported). Found by comparing with
+  webrtc-rs/rtc upstream commit 6206569c08aa0a00c064ee36f87cb8a1c5a37a21.
 
 ### Performance
 

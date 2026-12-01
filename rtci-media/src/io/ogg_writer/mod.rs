@@ -178,14 +178,21 @@ impl<W: Write> Writer for OggWriter<W> {
 
         // Should be equivalent to sample_rate * duration
         if self.previous_timestamp != 1 {
-            // RTP timestamps wrap, and a peer may send them out of order.
+            // RTP timestamps wrap, and a peer may send them out of order. A late packet (one
+            // behind the latest timestamp, by serial number arithmetic) neither moves the
+            // granule position back nor, by its wrapped difference, nearly 2^32 forward: the
+            // position goes on from the latest timestamp.
             let increment = packet
                 .header
                 .timestamp
                 .wrapping_sub(self.previous_timestamp);
-            self.previous_granule_position += increment as u64;
+            if (increment as i32) >= 0 {
+                self.previous_granule_position += increment as u64;
+                self.previous_timestamp = packet.header.timestamp;
+            }
+        } else {
+            self.previous_timestamp = packet.header.timestamp;
         }
-        self.previous_timestamp = packet.header.timestamp;
 
         self.write_page(
             &payload,
