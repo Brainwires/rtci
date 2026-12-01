@@ -4732,9 +4732,12 @@ impl RTCPeerConnection {
     /// keep its [`RTCDataChannelId`] (from [`RTCDataChannel::id`]) and pass it to
     /// [`Self::data_channel`].
     ///
-    /// A channel created here is not immediately usable: unless it was negotiated
-    /// out-of-band, its SCTP stream is established by the in-band DCEP handshake, and sending
-    /// before then fails. Wait for [`RTCDataChannelEvent::OnOpen`].
+    /// A channel created here is not immediately usable: it is "connecting" until its SCTP
+    /// stream is set up. Unless it was negotiated out-of-band, that is the in-band DCEP
+    /// handshake: the channel is announced open once its DATA_CHANNEL_OPEN is sent (or, with
+    /// `SettingEngineBuilder::with_data_channel_send_before_ack(false)`, once the peer's
+    /// DATA_CHANNEL_ACK arrives), and sending before then fails. Wait for
+    /// [`RTCDataChannelEvent::OnOpen`].
     ///
     /// # Parameters
     ///

@@ -304,6 +304,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Performance: bench-5-aws-lc-shard
 ### Behaviour changes
 
+- **SCTP asks for an immediate SACK on the last DATA before a stream reset**
+  (`conf/perf-3-steady-state`; RFC 7053 section 5.1: "The sending of an Outgoing SSN Reset
+  Request Parameter or an SSN/TSN Reset Request Parameter is pending"; audit row
+  RFC9260-3.3.1-2). The I bit was set only on the last DATA before a SHUTDOWN; now also on
+  the last DATA sent before a stream reset (a data channel's close) and while a reset is
+  under way. Measured and not taken: the I bit on a chunk that empties the send queue or
+  fills the window (a lone message acknowledged 20 ms after it was sent instead of 220 ms
+  over 10 ms each way), which cost an ordered stream without retransmissions under loss and
+  reordering a quarter of its messages (ledger row `sctp-immediate-sack-reject`).
+- **A VP8 frame is cut without regard to its partitions: about one packet fewer a frame**
+  (`conf/perf-3-steady-state`; RFC 7741 section 4.4: "It is OPTIONAL for a packetizer
+  implementing this RTP specification to pay attention to the partition boundaries within an
+  encoded frame"; behaviour row `vp8.ignore-partitions`; audit row RFC7741-4-1 `tested` ->
+  `setting`, measured). The payloader a connection builds started each partition (the frame
+  header and modes, then each token partition) in a packet of its own, what section 3
+  RECOMMENDS; now it fills packets in turn, `PID` 0 and `S` on the first packet only, as
+  libwebrtc's packetizer does (`modules/rtp_rtcp/source/rtp_format_vp8.cc`). Over the 300
+  frames of a libvpx stream at 1200-octet payloads that is 389 packets instead of 678
+  (`partition_packets_cost_a_packet_a_frame_of_a_libvpx_stream`). Receivers need nothing new: a
+  frame starts at `S` 1 with `PID` 0 either way. `MediaEngine::set_vp8_ignore_partitions(false)`
+  (the `StrictRfc` profile) keeps the section 3 form; `RTCRtpCodec::payloader` and
+  `Vp8Payloader::default()` are unchanged (partitions respected).
+  Performance: vp8-partitions-ignored
+- **An in-band data channel opens once its DATA_CHANNEL_OPEN is sent, a round trip before
+  the DATA_CHANNEL_ACK** (`conf/perf-3-steady-state`; RFC 8832 section 6: "After the
+  DATA_CHANNEL_OPEN message has been sent, the sender of that message MAY start sending
+  messages containing user data without waiting for the reception of the corresponding
+  DATA_CHANNEL_ACK message"; behaviour row `datachannel.send-before-ack`; audit rows
+  RFC8832-6-14, -6-15, WEBRTC-6.2-1, -6.2-20). A channel this side created stayed
+  "connecting", and `send()` refused, until the peer's ACK came back. Now it is announced open
+  (`OnOpen`, `ready_state()` "open") once its OPEN is queued: `create_data_channel` still
+  returns it "connecting" (W3C), and the open event follows on the next `poll_event`. W3C
+  webrtc-pc opens a channel when "the underlying data transport is ready" ("established and
+  communication is possible") and never mentions the ACK; libwebrtc opens it when the OPEN is
+  sent (`pc/sctp_data_channel.cc`, `SctpDataChannel::UpdateState`). Until the peer is heard on
+  the channel its messages go ordered whatever the channel's ordering (RFC 8832 section 6's
+  MUST, as before), so they arrive behind the OPEN even over a path that reorders
+  (`data_sent_before_the_ack_arrives_on_an_unordered_channel`). The first message on such a
+  channel reaches the peer one one-way delay after `create_data_channel` instead of three
+  (`the_first_message_arrives_a_round_trip_sooner_without_waiting_for_the_ack`). The
+  `with_data_channel_send_before_ack` setting now chooses when the channel opens (it used to
+  let `send()` through on a "connecting" channel); `false`, the `StrictRfc` profile's value,
+  keeps the ACK-wait form, and `with_dcep_handshake_timeout` acts only there: by default a
+  peer that never acknowledges leaves the channel open, as with libwebrtc. With the channel
+  open before its OPEN is acknowledged, a fault in the SCTP accounting showed: a DCEP message
+  counted in its stream's buffered amount, so the OPEN's acknowledgement took it to zero and
+  announced `bufferedamountlow` (and lowered the channel's outstanding bytes) while the
+  application's messages were still queued (`buffered_amount_low_fires_when_the_queue_falls_to_the_threshold`).
+  rtci-sctp now leaves DCEP messages (PPI 50) out of a stream's buffered amount and out of
+  what an acknowledgement or abandonment releases (`dcep_accounting_test.rs`).
+  Performance: dc-open-before-ack
 - **AArch64 dependents get hardware AES with no configuration** (`conf/erase-2-provider-level`).
   RustCrypto's `aes` 0.8 uses the ARMv8 AES instructions only when built with `--cfg aes_armv8`,
   which this repository passed in its own `.cargo/config.toml`, a file Cargo never applies to a

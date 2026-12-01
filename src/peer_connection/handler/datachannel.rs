@@ -70,6 +70,10 @@ pub(crate) struct DataChannelHandler<'a> {
     /// Negotiated stream limit, bounding stream-id assignment. `None` until the association
     /// reports one.
     max_channels: Option<u16>,
+    /// Whether an in-band channel this side dialed is announced open once its
+    /// DATA_CHANNEL_OPEN has been written (`SettingEngineBuilder::with_data_channel_send_before_ack`,
+    /// on by default), rather than when the DATA_CHANNEL_ACK arrives.
+    open_on_open_sent: bool,
 }
 
 impl<'a> DataChannelHandler<'a> {
@@ -88,7 +92,57 @@ impl<'a> DataChannelHandler<'a> {
             dcep_handshake_timeout,
             dtls_role,
             max_channels,
+            open_on_open_sent: false,
         }
+    }
+
+    /// Announces each in-band channel this side dialed open as soon as its DATA_CHANNEL_OPEN
+    /// has been written (`true`), or only once the DATA_CHANNEL_ACK arrives (`false`, what
+    /// [`Self::new`] gives).
+    pub(crate) fn with_open_on_open_sent(mut self, open_on_open_sent: bool) -> Self {
+        self.open_on_open_sent = open_on_open_sent;
+        self
+    }
+
+    /// The in-band channels this side dialed are announced open, when
+    /// [`Self::with_open_on_open_sent`] is on: a dialed channel (one with its DCEP channel)
+    /// that is still connecting has its DATA_CHANNEL_OPEN written or first in its own write
+    /// queue, so anything sent on it goes behind the OPEN on its stream. Returns whether any
+    /// channel opened; the open messages are queued as reads.
+    ///
+    /// RFC 8832 section 6: "After the DATA_CHANNEL_OPEN message has been sent, the sender of
+    /// that message MAY start sending messages containing user data without waiting for the
+    /// reception of the corresponding DATA_CHANNEL_ACK message"; the SCTP handler sends that
+    /// data ordered until the peer is heard on the stream (`ordered_until_reply`), so it
+    /// arrives behind the OPEN. W3C webrtc-pc, RTCDataChannel: "When the RTCDataChannel
+    /// object's underlying data transport is ready, the user agent MUST announce the
+    /// RTCDataChannel as open", "open" being "The underlying data transport is established
+    /// and communication is possible"; the specification never waits for the ACK. libwebrtc
+    /// does the same (`pc/sctp_data_channel.cc`, `SctpDataChannel::UpdateState`: kOpen in
+    /// kHandshakeWaitingForAck). Each channel's handshake deadline ends with it.
+    pub(crate) fn open_channels_whose_open_was_sent(&mut self, now: Instant) -> Result<bool> {
+        if !self.open_on_open_sent {
+            return Ok(false);
+        }
+        let mut opened: Vec<RTCDataChannelId> = self
+            .data_channels
+            .values_mut()
+            .filter(|dc| {
+                dc.ready_state == RTCDataChannelState::Connecting
+                    && !dc.negotiated
+                    && dc.data_channel.is_some()
+            })
+            .map(|dc| {
+                dc.ready_state = RTCDataChannelState::Open;
+                dc.handshake_deadline = None;
+                dc.id
+            })
+            .collect();
+        opened.sort_unstable();
+        for &id in &opened {
+            self.emit_data_channel_opened(now, TransportContext::default(), id)?;
+        }
+        Ok(!opened.is_empty())
     }
 
     pub(crate) fn name(&self) -> &'static str {
@@ -584,7 +638,6 @@ impl<'a>
                 }
             }
         }
-
         self.ctx.write_outs.pop_front()
     }
 
@@ -635,8 +688,10 @@ impl<'a>
                 }
 
                 // Out-of-band negotiated channels have no DCEP handshake, so they are
-                // open immediately and fire the open event here. In-band channels stay
-                // connecting until their `DATA_CHANNEL_ACK` arrives in `handle_read`.
+                // open immediately and fire the open event here. In-band channels are
+                // announced open once their DATA_CHANNEL_OPEN is written (below), or, with
+                // `with_data_channel_send_before_ack(false)`, when their `DATA_CHANNEL_ACK`
+                // arrives in `handle_read`.
                 let mut opened = Vec::new();
                 for data_channel_internal in self.data_channels.values_mut() {
                     // Only dial channels that have not been dialed yet. An in-band channel stays
@@ -677,6 +732,8 @@ impl<'a>
                 for id in opened {
                     self.emit_data_channel_opened(now, TransportContext::default(), id)?;
                 }
+                // The in-band channels' OPENs were written above.
+                self.open_channels_whose_open_was_sent(now)?;
             }
 
             RTCEventInternal::SCTPFailureCause(cause) => {

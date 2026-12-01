@@ -4996,7 +4996,7 @@ impl Association {
                     total_bytes_acked += wire as i64;
                     // A late SACK for a retired stream must not release bytes
                     // belonging to a new channel that reused its SID.
-                    if self.is_current_stream_data(&c) {
+                    if self.counts_as_buffered(&c) {
                         *bytes_acked_per_stream
                             .entry(c.stream_identifier)
                             .or_default() += n_bytes_acked;
@@ -5122,7 +5122,7 @@ impl Association {
                         if newly_acknowledged {
                             newly_acked_data |= c.nsent > 0;
                             total_bytes_acked += wire;
-                            if self.is_current_stream_data(c) {
+                            if self.counts_as_buffered(c) {
                                 *bytes_acked_per_stream
                                     .entry(c.stream_identifier)
                                     .or_default() += n_bytes_acked;
@@ -5861,6 +5861,34 @@ impl Association {
         raw_packets
     }
 
+    /// Whether the last DATA chunk a pass of [`Self::pop_pending_data_chunks_to_send`] sent
+    /// asks for an immediate SACK (the I bit, RFC 7053, RFC 9260 3.3.1), `resets` being the
+    /// stream resets the pass made ready. RFC 7053 5.1's cases that the engine has:
+    ///
+    /// - "The sender is in the SHUTDOWN-PENDING state": the last DATA before the SHUTDOWN,
+    ///   which waits for its acknowledgement (9.2);
+    /// - "The sending of an Outgoing SSN Reset Request Parameter or an SSN/TSN Reset Request
+    ///   Parameter is pending": a reset made ready by this pass, one in flight, messages
+    ///   held for one (`held_write_count`), or new DATA suspended for an SSN/TSN reset.
+    ///
+    /// Not the third, "The sending of a DATA chunk fills the congestion or receiver window",
+    /// nor a queue that this pass emptied: measured (run 46413684851), with them a slow reader
+    /// behind an 8 KiB window never saw its window advertised closed with space left
+    /// (`zero_window_progress_test.rs`), and under 3 % loss and reordering an ordered stream
+    /// with no retransmissions delivered 2153 of 3000 messages, under the 3/4 the soak
+    /// requires (`wrap_soak_test.rs`): an immediate SACK while a reordered packet of the same
+    /// flight is still on its way reports it missing.
+    fn last_chunk_wants_immediate_sack(&self, resets: &[ResetMarker]) -> bool {
+        let shutdown = self.state() == AssociationState::ShutdownPending
+            && self.pending_queue.is_empty()
+            && self.held_write_count == 0;
+        let reset_pending = !resets.is_empty()
+            || !self.reconfigs.is_empty()
+            || self.held_write_count > 0
+            || self.sending_suspended();
+        shutdown || reset_pending
+    }
+
     fn gather_outbound_data_and_reconfig_packets(
         &mut self,
         mut raw_packets: Vec<Bytes>,
@@ -5874,11 +5902,9 @@ impl Association {
         }
         // RFC 9260 3.3.1: "The (I)mmediate bit MAY be set by the sender whenever the sender of
         // a DATA chunk can benefit from the corresponding SACK chunk being sent back without
-        // delay" (RFC 7053 4). The last DATA before a SHUTDOWN is such a chunk: the SHUTDOWN
-        // waits for its acknowledgement (9.2), which a delayed SACK would hold back.
-        if self.state() == AssociationState::ShutdownPending
-            && self.pending_queue.is_empty()
-            && self.held_write_count == 0
+        // delay" (RFC 7053 5.1). The last chunk of this pass is such a chunk before a SHUTDOWN
+        // or a stream reset (`last_chunk_wants_immediate_sack`).
+        if self.last_chunk_wants_immediate_sack(&resets)
             && let Some(last) = chunks.last_mut()
         {
             last.immediate_sack = true;
@@ -6468,6 +6494,13 @@ impl Association {
         }
     }
 
+    /// Whether the acknowledgement or abandonment of `c` releases bytes of its stream's
+    /// buffered amount: data of the stream as it is now, and not a DCEP message, which the
+    /// stream never counted (`Stream::packetize`).
+    fn counts_as_buffered(&self, c: &ChunkPayloadData) -> bool {
+        c.payload_type != PayloadProtocolIdentifier::Dcep && self.is_current_stream_data(c)
+    }
+
     fn is_current_stream_data(&self, c: &ChunkPayloadData) -> bool {
         self.streams
             .get(&c.stream_identifier)
@@ -6587,7 +6620,7 @@ impl Association {
                 inflight.push(c.tsn);
                 self.inflight_queue.push_no_check(c);
             } else {
-                if self.is_current_stream_data(&c) {
+                if self.counts_as_buffered(&c) {
                     *released_per_stream.entry(c.stream_identifier).or_default() +=
                         c.user_data.len() as i64;
                 }
@@ -6694,7 +6727,7 @@ impl Association {
         let mut released_per_stream = FxHashMap::default();
         for c in &chunks {
             self.note_dequeued(c);
-            if self.is_current_stream_data(c) {
+            if self.counts_as_buffered(c) {
                 *released_per_stream.entry(c.stream_identifier).or_default() +=
                     c.user_data.len() as i64;
             }
