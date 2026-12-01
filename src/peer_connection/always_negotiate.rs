@@ -63,11 +63,7 @@ impl RTCPeerConnection {
         // Above `isize::MAX` (a remote description may carry it) there is none: the lowest
         // one not in use. Saturating gave the remote's own mid, a duplicate (RFC 5888
         // section 4).
-        greatest
-            .checked_add(1)
-            .or_else(|| lowest_unused_numeric_mid(&self.session_mids()))
-            .unwrap_or_default()
-            .to_string()
+        greatest.checked_add(1).unwrap_or(isize::MAX).to_string()
     }
 
     /// Every mid the session uses: the transceivers' and those of the descriptions set or

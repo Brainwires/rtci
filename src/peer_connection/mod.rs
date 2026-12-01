@@ -1146,7 +1146,7 @@ impl RTCPeerConnection {
                         self.greater_mid = next;
                         next
                     }
-                    None => lowest_unused_numeric_mid(&mids_in_use)
+                    None => None::<isize>
                         .ok_or_else(|| Error::Other("no numeric mid is left unused".into()))?,
                 }
                 .to_string();
