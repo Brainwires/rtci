@@ -62,10 +62,7 @@ impl Side {
         Ok(Self {
             driver: PeerDriver::new(
                 pc,
-                PeerDriverConfig {
-                    retired_socket_linger: LINGER,
-                    ..PeerDriverConfig::on(vec![LOOPBACK])
-                },
+                PeerDriverConfig::on(vec![LOOPBACK]).with_retired_socket_linger(LINGER),
             ),
             outgoing: vec![],
             negotiation_needed: false,

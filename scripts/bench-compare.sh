@@ -31,7 +31,12 @@
 # [target/bench-compare-out], and any bench-compare.py option in BENCH_COMPARE_ARGS (for example
 # --threshold 0.3).
 # BENCH_FEATURES [none]: cargo features for both trees' benches (e.g. crypto-aws-lc-rs, so the
-# AWS-LC provider's benchmarks are built and compared too).
+# AWS-LC provider's benchmarks are built and compared too), in every build, the relinked
+# confirmation builds included.
+# BENCH_FILTER [none]: a criterion filter (a regular expression over benchmark names) for every
+# round, so a shard can run part of a target: the AWS-LC shard runs only the benchmarks named
+# `.../aws-lc-rs` (the target's ring benchmarks run in another shard, and the provider-less
+# `SRTP/Encrypt/RTP` would measure whichever provider the build makes the default).
 # A benchmark target the base does not have (or cannot build) is reported as new, not compared.
 set -euo pipefail
 
@@ -95,14 +100,23 @@ for target in "$@"; do
   echo "::endgroup::"
 done
 
+# Each bench target's lines in a round file follow a line naming the target: bench-compare.py
+# names the target that printed a benchmark name twice, and renames the base's benchmarks that
+# the head renamed (benches/renamed-benchmarks.toml) only when they come from that crate.
+mark() { # output crate bench
+  echo "bench-compare target $2:$3" >> "$1"
+}
+
 run() { # tree crate bench output [criterion filter]
+  local filter=${5:-${BENCH_FILTER:-}}
+  mark "$4" "$2" "$3"
   (cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo bench --quiet -p "$2" --bench "$3" ${BENCH_FEATURES:+--features "$BENCH_FEATURES"} -- --output-format bencher \
-     --warm-up-time "$warmup" --measurement-time "$measure" --noplot ${5:+"$5"}) >> "$4"
+     --warm-up-time "$warmup" --measurement-time "$measure" --noplot ${filter:+"$filter"}) >> "$4"
 }
 
 in_base() {
   local t
-  for t in "${base_has[@]}"; do [ "$t" = "$1" ] && return 0; done
+  for t in ${base_has[@]+"${base_has[@]}"}; do [ "$t" = "$1" ] && return 0; done
   return 1
 }
 
@@ -127,7 +141,8 @@ round() { # r [criterion filter]
 relink() { # tree crate bench seed copy-to: the bench executable linked with its functions shuffled
   local exe
   exe=$(cd "$1" && CARGO_TARGET_DIR=$(target_of "$1") cargo rustc --quiet --profile bench -p "$2" \
-          --bench "$3" --message-format=json -- -C "link-arg=-Wl,--shuffle-sections=.text*=$4" |
+          --bench "$3" ${BENCH_FEATURES:+--features "$BENCH_FEATURES"} --message-format=json \
+          -- -C "link-arg=-Wl,--shuffle-sections=.text*=$4" |
         python3 -c 'import json, sys
 for line in sys.stdin:
     m = json.loads(line)
@@ -136,7 +151,8 @@ for line in sys.stdin:
   [ -n "$exe" ] && cp "$exe" "$5"
 }
 
-run_exe() { # tree executable output criterion-filter
+run_exe() { # tree executable output criterion-filter crate bench
+  mark "$3" "$5" "$6"
   (cd "$1" && "$2" --bench --output-format bencher --warm-up-time "$warmup" --measurement-time "$measure" \
      --noplot "$4") >> "$3"
 }
@@ -150,9 +166,9 @@ shuffled_round() { # r filter: every target relinked with seed r in both trees, 
     echo "round $1 (functions shuffled, seed $1): $target ($((SECONDS - start)) s)"
     relink "$root" "$crate" "$bench" "$1" "$out/exe-head" || return 1
     relink "$base_dir" "$crate" "$bench" "$1" "$out/exe-base" || return 1
-    if [ $(($1 % 2)) -eq 0 ]; then run_exe "$root" "$out/exe-head" "$out/head-$1.txt" "$2"; fi
-    run_exe "$base_dir" "$out/exe-base" "$out/base-$1.txt" "$2"
-    if [ $(($1 % 2)) -eq 1 ]; then run_exe "$root" "$out/exe-head" "$out/head-$1.txt" "$2"; fi
+    if [ $(($1 % 2)) -eq 0 ]; then run_exe "$root" "$out/exe-head" "$out/head-$1.txt" "$2" "$crate" "$bench"; fi
+    run_exe "$base_dir" "$out/exe-base" "$out/base-$1.txt" "$2" "$crate" "$bench"
+    if [ $(($1 % 2)) -eq 1 ]; then run_exe "$root" "$out/exe-head" "$out/head-$1.txt" "$2" "$crate" "$bench"; fi
   done
 }
 
@@ -173,13 +189,19 @@ total=$rounds
 
 # The separated benches, measured again alone (criterion takes one regular expression).
 round_files 1 "$rounds"
+# A read loop, not `mapfile`: macOS's /bin/bash is 3.2, which has no `mapfile` (the arm64 bench,
+# run 46375235784, measured both rounds and then stopped here).
+suspect=()
 # shellcheck disable=SC2086
-mapfile -t suspect < <(python3 "$root/scripts/bench-compare.py" --base "${base_files[@]}" \
+while IFS= read -r name; do
+  [ -n "$name" ] && suspect+=("$name")
+done < <(python3 "$root/scripts/bench-compare.py" --base "${base_files[@]}" \
   --head "${head_files[@]}" --suspects ${BENCH_COMPARE_ARGS:-})
 confirm_args=()
 if [ "${#suspect[@]}" -gt 0 ] && [ "$confirm_rounds" -gt 0 ]; then
   echo "separated after $rounds rounds, measured again for $confirm_rounds rounds with the functions shuffled: ${suspect[*]}"
-  filter=$(python3 -c 'import re, sys; print("^(" + "|".join(re.escape(n) for n in sys.argv[1:]) + ")$")' "${suspect[@]}")
+  # The suspects' names, and the names a base from before a rename gives them.
+  filter=$(python3 "$root/scripts/bench-compare.py" --criterion-filter "${suspect[@]}")
   confirmed=yes
   for r in $(seq $((rounds + 1)) $((rounds + confirm_rounds))); do
     if ! shuffled_round "$r" "$filter"; then
@@ -208,4 +230,4 @@ summary=()
 [ -n "${GITHUB_STEP_SUMMARY:-}" ] && summary=(--summary "$GITHUB_STEP_SUMMARY")
 # shellcheck disable=SC2086
 python3 "$root/scripts/bench-compare.py" --base "${base_files[@]}" --head "${head_files[@]}" \
-  "${summary[@]}" "${confirm_args[@]}" ${BENCH_COMPARE_ARGS:-}
+  ${summary[@]+"${summary[@]}"} ${confirm_args[@]+"${confirm_args[@]}"} ${BENCH_COMPARE_ARGS:-}

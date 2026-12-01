@@ -112,6 +112,32 @@ pub fn temporary_ipv6_addresses() -> Result<Vec<std::net::Ipv6Addr>, Error> {
     Ok(out)
 }
 
+/// The local IPv6 addresses the operating system flags as deprecated (`IFA_F_DEPRECATED`,
+/// 0x20, in `linux/if_addr.h`, the fifth column of `/proc/net/if_inet6`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn deprecated_ipv6_addresses() -> Result<Vec<std::net::Ipv6Addr>, Error> {
+    let text = std::fs::read_to_string("/proc/net/if_inet6")?;
+    Ok(crate::ifaces::parse_proc_if_inet6_flag(&text, 0x20))
+}
+
+/// The local IPv6 addresses the operating system flags as deprecated: XNU
+/// `bsd/netinet6/in6_var.h`, `#define IN6_IFF_DEPRECATED 0x0010 /* deprecated address */`,
+/// read with `SIOCGIFAFLAG_IN6` as [`temporary_ipv6_addresses`] is.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn deprecated_ipv6_addresses() -> Result<Vec<std::net::Ipv6Addr>, Error> {
+    const IN6_IFF_DEPRECATED: libc::c_int = 0x0010;
+    let mut out = Vec::new();
+    for (address, flags) in ipv6_address_flags()? {
+        match flags {
+            Ok(flags) if flags & IN6_IFF_DEPRECATED != 0 => out.push(address),
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
 /// Each IPv6 address `getifaddrs` lists, with its `in6_ifaddr` flags (`SIOCGIFAFLAG_IN6`) or
 /// the error the kernel answered.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -212,5 +238,19 @@ pub fn temporary_ipv6_addresses() -> Result<Vec<std::net::Ipv6Addr>, Error> {
     Err(Error::new(
         std::io::ErrorKind::Unsupported,
         "temporary address flags are not read on this system",
+    ))
+}
+
+/// Other Unix systems: the deprecated flag is not read; always `ErrorKind::Unsupported`.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub fn deprecated_ipv6_addresses() -> Result<Vec<std::net::Ipv6Addr>, Error> {
+    Err(Error::new(
+        std::io::ErrorKind::Unsupported,
+        "deprecated address flags are not read on this system",
     ))
 }

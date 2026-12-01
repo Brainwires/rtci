@@ -26,8 +26,40 @@ jobs:
     name: Build
     strategy:
       matrix:
-        os: [ 'ubuntu-latest', 'macos-latest', 'windows-latest' ]
+        os: [ 'ubuntu-latest', 'windows-latest' ]
     runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build
+        run: cargo build --verbose
+
+  # macOS: on our runner first (the runners job's pick), GitHub's macos-latest when ours is busy.
+  # GitHub's hosted macOS arm64 capacity left these jobs without a runner ("The job was not
+  # acquired by Runner of type hosted even after multiple attempts", runs 46516236657,
+  # 46652631195, 46697657482). The job keeps its old name, `Build (macos-latest)`.
+  build_macos:
+    timeout-minutes: 20
+    name: Build (macos-latest)
+    needs: runners
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      !cancelled()
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').build_macos || 'macos-latest' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build
+        run: cargo build --verbose
+
+  # A pull request from a fork: the macOS build on GitHub's runner only.
+  build_macos_fork:
+    timeout-minutes: 20
+    name: Build (macos-latest, fork pull request)
+    runs-on: macos-latest
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build
@@ -103,7 +135,7 @@ jobs:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
         with:
-          jobs: test_macos=macos-arm64 test_windows=windows-x64 video_codecs=linux-x64
+          jobs: test_macos=macos-arm64 test_windows=windows-x64 video_codecs=linux-x64 build_macos=macos-arm64 residue_macos=macos-arm64
           vars: ${{ toJSON(vars) }}
           runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
 
@@ -254,6 +286,8 @@ jobs:
         run: python3 scripts/test_check_no_public_network_in_tests.py && python3 scripts/check-no-public-network-in-tests.py
       - name: The mutation-run summary's unit tests (scripts/mutants-summary.py, mutants.yml)
         run: python3 scripts/test_mutants_summary.py
+      - name: Every criterion benchmark has a name of its own that starts with its crate (scripts/check-bench-names.py)
+        run: python3 scripts/test_check_bench_names.py && python3 scripts/check-bench-names.py
 
   # The `chrome-defaults` feature makes `BehaviourProfile::default()` Chrome, and with it every
   # default of the setting engine, media engine and interceptor options. One job, not a test
@@ -466,14 +500,12 @@ jobs:
         toolchain: [ 'rust-version', 'stable' ]
         profile: [ 'unoptimised', 'optimised' ]
         include:
-          - { os: 'macos-latest', toolchain: 'stable', profile: 'unoptimised' }
-          - { os: 'macos-latest', toolchain: 'stable', profile: 'optimised' }
           # Windows: the stack is a thread's reservation whose area the test fills and reads
           # while the thread is parked (rtci-srtp/tests/owned_stack_windows; must-4).
           - { os: 'windows-latest', toolchain: 'stable', profile: 'unoptimised' }
           - { os: 'windows-latest', toolchain: 'stable', profile: 'optimised' }
     runs-on: ${{ matrix.os }}
-    env:
+    env: &residue-env
       CARGO_INCREMENTAL: 0
       # With the rust-version toolchain, as in the `msrv` job: dependencies resolve to versions
       # that support it. With stable, as in every other job.
@@ -482,7 +514,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    steps:
+    steps: &residue-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: The toolchain to measure with
         id: toolchain
@@ -540,6 +572,51 @@ jobs:
   # way to move it); `rtci-crypto/tests/portable_paths.rs` checks first that the emulated CPU
   # really lacks them. Optimised build only (emulation is slow). The probe prints each path's
   # stack depth there (`RECORD DEPTH`) and fails when one digs deeper than its overwrite.
+
+  # AArch64 macOS: on our runner first (the runners job's pick), GitHub's macos-latest when ours is
+  # busy; the same steps as `key_residue`. GitHub's hosted macOS arm64 capacity left these jobs
+  # without a runner (runs 46516236657, 46652631195, 46697657482). Names unchanged.
+  key_residue_macos:
+    timeout-minutes: 45
+    name: SRTP and DTLS key residue (${{ matrix.os }}, ${{ matrix.toolchain }}, ${{ matrix.profile }})
+    needs: runners
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      !cancelled()
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ 'macos-latest' ]
+        toolchain: [ 'stable' ]
+        profile: [ 'unoptimised', 'optimised' ]
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').residue_macos || 'macos-latest' }}
+    env: *residue-env
+    defaults:
+      run:
+        shell: bash
+    steps: *residue-steps
+
+  # A pull request from a fork: the macOS residue measurement on GitHub's runner only.
+  key_residue_macos_fork:
+    timeout-minutes: 45
+    name: SRTP and DTLS key residue (${{ matrix.os }}, ${{ matrix.toolchain }}, ${{ matrix.profile }}, fork pull request)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ 'macos-latest' ]
+        toolchain: [ 'stable' ]
+        profile: [ 'unoptimised', 'optimised' ]
+    runs-on: macos-latest
+    env: *residue-env
+    defaults:
+      run:
+        shell: bash
+    steps: *residue-steps
   key_residue_portable:
     # The SRTP step alone ran 4,911 s under `max` without AES-NI (run 46330505768).
     timeout-minutes: 180

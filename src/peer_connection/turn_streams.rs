@@ -2984,6 +2984,44 @@ impl RTCPeerConnection {
 }
 
 impl RTCPeerConnection {
+    /// The local addresses (UDP host candidates' bases) the engine's own TURN client still
+    /// sends from or waits on: allocations over UDP or DTLS in use or retiring, Allocates and
+    /// DTLS handshakes under way, Allocates that lost a race and wait for their answer, and
+    /// releases (Refresh of LIFETIME 0, RFC 8656 section 8) not yet answered or timed out. A
+    /// driver keeps the socket of such an address open, even once ICE no longer uses it, so
+    /// that what the engine sends from it leaves and its answers arrive; once an address is no
+    /// longer listed (`OnTurnAllocationReleased` tells when a release ended) the engine sends
+    /// nothing more from it to a TURN server. Each address once, in no particular order. Not a
+    /// W3C API: a fork addition.
+    pub fn turn_local_addresses_in_use(&self) -> Vec<SocketAddr> {
+        let turn = &self.streams.turn;
+        let mut out: Vec<SocketAddr> = Vec::new();
+        let mut add = |a: SocketAddr| {
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        };
+        for link in &turn.links {
+            if matches!(link.carrier, Carrier::Udp | Carrier::Dtls)
+                && (link.client.is_some() || link.dtls.is_some())
+                && let Some(base) = link.link_local
+            {
+                add(base);
+            }
+            link.udp_attempts.iter().for_each(|a| add(a.base));
+            link.dtls_attempts.iter().for_each(|a| add(a.base));
+            if let Some(dtls) = &link.dtls {
+                add(dtls.base);
+            }
+        }
+        turn.udp_losers.iter().for_each(|a| add(a.base));
+        turn.releases
+            .iter()
+            .filter(|r| !r.done)
+            .for_each(|r| add(r.base));
+        out
+    }
+
     /// A UDP host candidate the application added (`candidate_value`), on the active
     /// transport: its base is where that transport's DTLS links start (RFC 7350). Whether ICE
     /// took the candidate does not matter (with the `relay` policy it does not): the socket is

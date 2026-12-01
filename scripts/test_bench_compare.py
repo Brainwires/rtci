@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/bench-compare.py: the bencher parser, ratios and spread, the verdict's
-threshold and floor, the separation rule and its suspects, new and gone benchmarks, and the
-accepted-regression allowlist.
+threshold and floor, the separation rule and its suspects, new and gone benchmarks, the
+accepted-regression allowlist, and names printed twice or renamed.
 
     python3 scripts/test_bench_compare.py
 """
@@ -64,6 +64,119 @@ class Parse(unittest.TestCase):
 
     def test_a_name_with_spaces_and_no_deviation(self):
         self.assertEqual({"STUN/a b": 9.0}, bc.parse_bencher("test STUN/a b ... bench: 9 ns/iter"))
+
+
+class UniqueNames(unittest.TestCase):
+    """A name printed twice in a round is refused; target lines say where each came from and let
+    the base's lines be renamed (train/38's job 141531462616 printed RTP's "Benchmark Marshal",
+    36 ns, then SDP's, 1,608 ns, and only SDP's was compared)."""
+
+    TRAIN_38_ROUND = "\n".join(
+        [
+            "bench-compare target rtci-rtp:bench",
+            "test Benchmark MarshalTo ... bench:          17 ns/iter (+/- 0)",
+            "test Benchmark Marshal ... bench:          36 ns/iter (+/- 1)",
+            "test Benchmark Unmarshal  ... bench:         129 ns/iter (+/- 2)",
+            "bench-compare target rtci-sdp:bench",
+            "test Benchmark Marshal ... bench:       1,608 ns/iter (+/- 9)",
+            "test Benchmark Unmarshal  ... bench:       4,087 ns/iter (+/- 30)",
+        ]
+    )
+    RENAMED = {
+        ("rtci-rtp", "Benchmark MarshalTo"): "RTP/MarshalTo",
+        ("rtci-rtp", "Benchmark Marshal"): "RTP/Marshal",
+        ("rtci-rtp", "Benchmark Unmarshal "): "RTP/Unmarshal",
+        ("rtci-sdp", "Benchmark Marshal"): "SDP/Marshal",
+        ("rtci-sdp", "Benchmark Unmarshal "): "SDP/Unmarshal",
+    }
+
+    def test_a_name_printed_twice_is_refused_naming_both_targets(self):
+        with self.assertRaises(bc.DuplicateBenchmark) as raised:
+            bc.parse_bencher(self.TRAIN_38_ROUND)
+        self.assertIn("'Benchmark Marshal'", str(raised.exception))
+        self.assertIn("rtci-rtp", str(raised.exception))
+        self.assertIn("rtci-sdp", str(raised.exception))
+
+    def test_without_target_lines_too(self):
+        with self.assertRaises(bc.DuplicateBenchmark):
+            bc.parse_bencher("test X ... bench: 1 ns/iter\ntest X ... bench: 2 ns/iter\n")
+
+    def test_the_trailing_space_of_the_old_name_is_kept(self):
+        entries = bc.bencher_entries(self.TRAIN_38_ROUND)
+        self.assertIn(("rtci-rtp", "Benchmark Unmarshal ", 129.0), entries)
+        self.assertIn(("rtci-sdp", "Benchmark Marshal", 1608.0), entries)
+
+    def test_the_base_renamed_by_crate_compares_with_the_head(self):
+        base = bc.parse_bencher(self.TRAIN_38_ROUND, self.RENAMED)
+        self.assertEqual(
+            {"RTP/MarshalTo": 17.0, "RTP/Marshal": 36.0, "RTP/Unmarshal": 129.0, "SDP/Marshal": 1608.0, "SDP/Unmarshal": 4087.0},
+            base,
+        )
+        head = {"RTP/MarshalTo": 17.0, "RTP/Marshal": 37.0, "RTP/Unmarshal": 128.0, "SDP/Marshal": 1600.0, "SDP/Unmarshal": 4090.0}
+        results = by_name(bc.compare([base, base], [head, head]))
+        self.assertEqual({"same"}, {r.verdict for r in results.values()})
+        self.assertAlmostEqual(37.0 / 36.0, results["RTP/Marshal"].ratio)
+
+    def test_a_rename_applies_to_its_crate_only(self):
+        text = "bench-compare target rtci-other:bench\ntest Benchmark Marshal ... bench: 5 ns/iter\n"
+        self.assertEqual({"Benchmark Marshal": 5.0}, bc.parse_bencher(text, self.RENAMED))
+
+    def test_the_renamed_table(self):
+        table = '[[renamed]]\ncrate = "rtci-rtp"\nold = "Benchmark Marshal"\nnew = "RTP/Marshal"\n'
+        self.assertEqual({("rtci-rtp", "Benchmark Marshal"): "RTP/Marshal"}, bc.load_renamed(table))
+        with self.assertRaises(ValueError):
+            bc.load_renamed('[[renamed]]\ncrate = "rtci-rtp"\nold = "x"\n')
+        with self.assertRaises(ValueError):
+            bc.load_renamed(table + table)
+
+    def test_the_repository_table_reads_and_renames_to_distinct_names(self):
+        table = bc.load_renamed((HERE.parent / "benches" / "renamed-benchmarks.toml").read_text())
+        self.assertEqual(len(table), len(set(table.values())))
+        self.assertEqual("RTP/Marshal", table[("rtci-rtp", "Benchmark Marshal")])
+        self.assertEqual("SDP/Marshal", table[("rtci-sdp", "Benchmark Marshal")])
+
+    def test_the_confirmation_filter_selects_the_old_names_too(self):
+        f = bc.criterion_filter(["RTP/Unmarshal", "SRTP/Encrypt/RTP"], self.RENAMED)
+        import re
+
+        self.assertTrue(re.search(f, "RTP/Unmarshal"))
+        self.assertTrue(re.search(f, "Benchmark Unmarshal "))
+        self.assertTrue(re.search(f, "SRTP/Encrypt/RTP"))
+        self.assertFalse(re.search(f, "SDP/Unmarshal"))
+        self.assertFalse(re.search(f, "Benchmark Marshal"))
+
+    def test_the_filter_escapes_only_what_the_regex_crate_reads(self):
+        f = bc.criterion_filter(["RTCP/SenderReport MarshalTo", "Interceptor/Pacer/write+poll"], {})
+        self.assertNotIn("\\ ", f, "criterion's regex crate refuses an escaped space")
+        self.assertIn("write\\+poll", f)
+        import re
+
+        self.assertTrue(re.search(f, "RTCP/SenderReport MarshalTo"))
+        self.assertTrue(re.search(f, "Interceptor/Pacer/write+poll"))
+        self.assertFalse(re.search(f, "Interceptor/Pacer/writeepoll"))
+
+    def test_main_refuses_a_round_with_a_name_twice(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "b"
+            head = Path(d) / "h"
+            base.write_text("test X/y ... bench: 10 ns/iter (+/- 1)\n")
+            head.write_text("test X/y ... bench: 10 ns/iter (+/- 1)\ntest X/y ... bench: 11 ns/iter (+/- 1)\n")
+            args = ["--base", str(base), "--head", str(head), "--allowlist", str(Path(d) / "none.toml")]
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(2, bc.main(args))
+            self.assertIn("printed twice", err.getvalue())
+
+    def test_check_unique_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            good = Path(d) / "good"
+            good.write_text("test A/x ... bench: 1 ns/iter\ntest B/x ... bench: 2 ns/iter\n")
+            bad = Path(d) / "bad"
+            bad.write_text(self.TRAIN_38_ROUND.replace("bench-compare target rtci-sdp:bench\n", ""))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(0, bc.main(["--check-unique", str(good)]))
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(2, bc.main(["--check-unique", str(good), str(bad)]))
 
 
 class Ratios(unittest.TestCase):

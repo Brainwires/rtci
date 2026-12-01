@@ -12,6 +12,7 @@ use crate::param::{
     param_ssn_tsn_reset_request::ParamSsnTsnResetRequest,
 };
 use crate::queue::payload_queue::PayloadQueue;
+use held_reset::TsnArc;
 
 /// RFC 6525 5.1.4: "Only one SSN/TSN Reset Request SHOULD be sent within 30 seconds".
 pub(crate) const MIN_TSN_RESET_INTERVAL: Duration = Duration::from_secs(30);
@@ -116,6 +117,18 @@ pub(crate) struct IncomingResetWaiting {
     generations: Vec<(u16, Option<u64>)>,
 }
 
+/// A peer's Outgoing SSN Reset Request performed once and kept for streams that still hold
+/// data the application has not read (RFC 6525 5.2.2). Its list is the streams still to drain
+/// when it was kept; each is taken out as it is reset.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredList {
+    /// The streams of the list still named, each with its first place in the list.
+    first_at: FxHashMap<u16, usize>,
+    /// The streams named that no longer await draining, by first place: those the next
+    /// perform resets, in the list's order.
+    ready: BTreeMap<usize, u16>,
+}
+
 /// What a received RE-CONFIG chunk is answered with.
 #[derive(Default)]
 pub(crate) struct ReconfigAnswer {
@@ -158,6 +171,36 @@ fn sort_by_tsn(chunks: &mut [ChunkPayloadData]) {
         return;
     };
     chunks.sort_by_key(|c| c.tsn.wrapping_sub(base));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Work of the re-configuration bookkeeping on this thread; see [`reset_work`].
+    static RESET_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` units of the re-configuration bookkeeping: a stored request looked at, a
+/// stream number looked up or removed, a stream or a held chunk looked at for release.
+fn work(n: usize) {
+    #[cfg(test)]
+    RESET_WORK.with(|w| w.set(w.get() + n));
+    let _ = n;
+}
+
+/// Units of re-configuration bookkeeping so far on this thread ([`work`]). The cost tests
+/// bound it per chunk.
+#[cfg(test)]
+pub(crate) fn reset_work() -> usize {
+    RESET_WORK.with(|w| w.get())
+}
+
+/// Which held DATA a change of the stored reset requests may release.
+pub(crate) enum ReleaseCandidates<'a> {
+    /// The arc the every-stream requests leave released widened from `before` to `after`:
+    /// the chunks in the TSNs gained that no request naming their stream holds.
+    Widened { before: TsnArc, after: TsnArc },
+    /// The streams a request named.
+    Streams(&'a [u16]),
 }
 
 /// RFC 6525 3.1: the ten combinations of parameters a RE-CONFIG chunk may hold.
@@ -292,15 +335,16 @@ impl Association {
     ) -> Result<()> {
         self.check_reconfig_allowed()?;
         let mut generation = 0;
-        if let Some(s) = self.streams.get_mut(&stream_identifier) {
-            // 5.1.2 A1: from now on new data of this stream gets no sequence number.
-            s.outgoing_reset_pending = true;
+        if let Some(s) = self.streams.get(&stream_identifier) {
             generation = s.generation;
+            // 5.1.2 A1: from now on new data of this stream gets no sequence number.
+            self.set_outgoing_reset_pending(stream_identifier, true);
         }
         self.pending_queue.push_reset(ResetMarker {
             stream_identifier,
             generation,
             response_to: None,
+            count: 1,
         });
         self.awake_write_loop();
 
@@ -325,8 +369,14 @@ impl Association {
             && !waiting.is_empty()
             && !streams.is_empty()
         {
+            // Looked up in the set of the waiting request's streams (perf-1: each stream was
+            // searched for in its list, per stream of each peer reset echoed into it).
+            let known = self
+                .queued_back_streams
+                .get_or_insert_with(|| waiting.iter().copied().collect());
             for stream in streams {
-                if !waiting.contains(stream) {
+                work(1);
+                if known.insert(*stream) {
                     waiting.push(*stream);
                 }
             }
@@ -337,9 +387,21 @@ impl Association {
                 "too many re-configuration requests are waiting".into(),
             ));
         }
-        self.reconfig_queue.push_back(request);
+        self.push_back_own_request(request);
         self.awake_write_loop();
         Ok(())
+    }
+
+    /// Queues `request` last; `queued_back_streams` follows the request at the back.
+    fn push_back_own_request(&mut self, request: OwnRequest) {
+        self.queued_back_streams = match &request {
+            OwnRequest::OutgoingReset {
+                streams,
+                response_to: None,
+            } => Some(streams.iter().copied().collect()),
+            _ => None,
+        };
+        self.reconfig_queue.push_back(request);
     }
 
     /// A stream reset reached the head of the send queue: the data written before it has
@@ -357,12 +419,14 @@ impl Association {
             );
             return;
         };
-        // One stream of an Incoming SSN Reset Request the peer sent.
+        // One stream of an Incoming SSN Reset Request the peer sent, or the streams of one for
+        // every stream that had nothing queued, together.
+        work(1);
         let done = self
             .incoming_resets_waiting
             .get_mut(&rsn)
             .is_some_and(|waiting| {
-                waiting.markers_left = waiting.markers_left.saturating_sub(1);
+                waiting.markers_left = waiting.markers_left.saturating_sub(marker.count);
                 waiting.markers_left == 0
             });
         // The request stays on record, as one being worked on, until its answer leaves.
@@ -376,19 +440,22 @@ impl Association {
     fn answer_incoming_reset(&mut self, rsn: u32, waiting: IncomingResetWaiting) {
         // 5.1.2 A4: the stream numbers are copied from the peer's request. `generations`
         // says which of them this side holds.
+        // The first generation noted for each stream, by stream (perf-1: each stream of the
+        // request was looked for in the list).
+        let mut generations: FxHashMap<u16, Option<u64>> = FxHashMap::default();
+        for (held, generation) in &waiting.generations {
+            work(1);
+            generations.entry(*held).or_insert(*generation);
+        }
         let streams = waiting
             .streams
             .iter()
             .map(|id| {
-                let generation = waiting
-                    .generations
-                    .iter()
-                    .find(|(held, _)| held == id)
-                    .and_then(|(_, generation)| *generation);
-                (*id, generation)
+                work(1);
+                (*id, generations.get(id).copied().flatten())
             })
             .collect();
-        self.reconfig_queue.push_back(OwnRequest::OutgoingReset {
+        self.push_back_own_request(OwnRequest::OutgoingReset {
             streams,
             response_to: Some(rsn),
         });
@@ -418,6 +485,13 @@ impl Association {
             return None;
         }
         let mut request = self.reconfig_queue.pop_front()?;
+        // The request taken was the one at the back: its set goes with it, and what is left
+        // of it, put back, is at the back.
+        let back_set = if self.reconfig_queue.is_empty() {
+            self.queued_back_streams.take()
+        } else {
+            None
+        };
         let limit = self.max_streams_per_request();
         match &mut request {
             OwnRequest::OutgoingReset {
@@ -425,6 +499,13 @@ impl Association {
                 response_to: None,
             } if streams.len() > limit => {
                 let rest = streams.split_off(limit);
+                if let Some(mut set) = back_set {
+                    // The streams sent now leave the set, one by one (not a rebuild).
+                    for stream in streams.iter() {
+                        set.remove(stream);
+                    }
+                    self.queued_back_streams = Some(set);
+                }
                 self.reconfig_queue.push_front(OwnRequest::OutgoingReset {
                     streams: rest,
                     response_to: None,
@@ -635,8 +716,8 @@ impl Association {
                 answer.respond(rsn, ReconfigResult::Denied);
                 return Ok(true);
             }
-            self.reconfig_requests.insert(rsn, p.clone());
-            let (result, mut echo) = self.perform_peer_outgoing_reset(p);
+            self.store_reset_request(rsn, p.clone());
+            let (result, mut echo) = self.perform_peer_outgoing_reset(rsn, true);
             answer.respond(rsn, result);
             answer.echo.append(&mut echo);
         } else if let Some(p) = any.downcast_ref::<ParamIncomingResetRequest>() {
@@ -770,8 +851,8 @@ impl Association {
         packets
     }
 
-    /// Streams named by `p` that still hold a complete message the application
-    /// has not collected, so a reset naming them cannot be performed yet.
+    /// Whether stream `id` still holds a complete message the application has not
+    /// collected, so a reset naming it cannot be performed yet.
     ///
     /// Only *readable* data counts: an incomplete fragment set can never be
     /// completed once the peer has reset, so it is discardable and must not
@@ -783,144 +864,320 @@ impl Association {
     /// with the stream id never freed and the bytes never given back to the window. That data
     /// is abandoned with the stream ("[RFC6525] also guarantees that all the messages are
     /// delivered (or abandoned) before the stream is reset"): its channel is closed.
-    fn streams_awaiting_drain(&self, p: &ParamOutgoingResetRequest) -> Vec<StreamId> {
-        p.stream_identifiers
+    fn awaits_drain(&self, id: StreamId) -> bool {
+        self.streams.get(&id).is_some_and(|s| {
+            let still_read = matches!(
+                s.state,
+                RecvSendState::Readable | RecvSendState::ReadWritable
+            );
+            still_read && s.reassembly_queue.is_readable()
+        })
+    }
+
+    /// Streams named by `streams` that still hold a complete message the application has
+    /// not collected ([`Self::awaits_drain`]), in their order.
+    fn streams_awaiting_drain(&self, streams: &[u16]) -> Vec<StreamId> {
+        streams
             .iter()
             .copied()
-            .filter(|id| {
-                self.streams.get(id).is_some_and(|s| {
-                    let still_read = matches!(
-                        s.state,
-                        RecvSendState::Readable | RecvSendState::ReadWritable
-                    );
-                    still_read && s.reassembly_queue.is_readable()
-                })
-            })
+            .filter(|id| self.awaits_drain(*id))
             .collect()
     }
 
-    /// RFC 6525 5.2.2: performs the peer's Outgoing SSN Reset Request `p` as far as it can
-    /// be performed now. Returns the result to answer with and the streams whose outgoing
-    /// direction this side resets in turn.
-    fn perform_peer_outgoing_reset(
-        &mut self,
-        p: &ParamOutgoingResetRequest,
-    ) -> (ReconfigResult, Vec<u16>) {
-        // RFC 6525 5.2.2: a request without stream numbers is for every stream.
-        let every_stream = p.stream_identifiers.is_empty();
-        let all_streams;
-        let p = if every_stream {
-            let mut stream_identifiers: Vec<u16> = self.streams.keys().copied().collect();
-            stream_identifiers.sort_unstable();
-            all_streams = ParamOutgoingResetRequest {
-                stream_identifiers,
-                ..p.clone()
-            };
-            &all_streams
+    /// Brings `draining_streams` and `undrained_streams` up to date for stream `id`, and the
+    /// streams of the deferred requests that can be performed (perf-1: a deferred request
+    /// looked at each of its streams again each time one of them drained). Called after every
+    /// change of what makes a stream await draining: its reassembly queue (`reindex_stream`),
+    /// its read direction, its existence.
+    pub(crate) fn note_drain_state(&mut self, id: StreamId) {
+        let draining = self.awaits_drain(id);
+        let changed = if draining {
+            self.draining_streams.insert(id)
         } else {
-            p
+            self.draining_streams.remove(&id)
         };
-        let mut result = ReconfigResult::SuccessPerformed;
-        let mut sis_to_reset = vec![];
-
-        if sna32lte(p.sender_last_tsn, self.peer_last_tsn) {
-            // The reset numbers the streams from 0 again: what a FORWARD TSN skipped on one
-            // this side never created is void.
-            if every_stream {
-                self.skipped_on_absent_streams.clear();
-            } else {
-                self.skipped_on_absent_streams
-                    .retain(|(id, _), _| !p.stream_identifiers.contains(id));
-            }
-            debug!(
-                "[{}] resetStream(): senderLastTSN={} <= peer_last_tsn={}",
-                self.side, p.sender_last_tsn, self.peer_last_tsn
-            );
-
-            let draining = self.streams_awaiting_drain(p);
-            let mut seen = FxHashSet::default();
-
-            for id in &p.stream_identifiers {
-                if draining.contains(id) || !seen.insert(*id) {
-                    continue;
-                }
-                if let Some(stream) = self.streams.get(id) {
-                    // RFC 8831 section 6.7: the receiver of a reset resets its own outgoing
-                    // stream too, unless it already has (the peer's request is then the
-                    // second half of a close this side started). Echoing it again would
-                    // send a reset after the stream id is free, and reset the next channel
-                    // that takes the id.
-                    let outgoing_open = !stream.outgoing_reset_started;
-                    if outgoing_open {
-                        if self.pending_queue.holds_stream(*id) {
-                            // What the application wrote to the stream before now is still
-                            // to be sent, all or part of it without a TSN. RFC 6525 5.1.2 A3
-                            // makes the request's Sender's Last Assigned TSN "the next TSN
-                            // the sender assigns minus 1", and RFC 8831 6.7 relies on it:
-                            // "[RFC6525] also guarantees that all the messages are delivered
-                            // (or abandoned) before the stream is reset". Sent at once, the
-                            // reset would leave that data after the Sender's Last Assigned
-                            // TSN, where the peer takes it for data of the stream after the
-                            // reset (5.2.2 E2, E4): the rest of a message half sent there
-                            // waits in front of the next channel on the stream for good. So
-                            // the reset waits behind it in the send queue, as a reset this
-                            // side asks for itself does (`send_reset_request`).
-                            let generation = stream.generation;
-                            self.pending_queue.push_reset(ResetMarker {
-                                stream_identifier: *id,
-                                generation,
-                                response_to: None,
-                            });
-                            self.awake_write_loop();
-                        } else {
-                            sis_to_reset.push(*id);
-                        }
-                    }
-                    self.unregister_stream(*id, AssociationError::Reset);
-                } else if self.my_max_num_inbound_streams == 0
-                    || *id < self.my_max_num_inbound_streams
+        if !draining && self.streams.contains_key(&id) {
+            self.undrained_streams.insert(id);
+        } else {
+            self.undrained_streams.remove(&id);
+        }
+        if !changed {
+            return;
+        }
+        if let Some(rsns) = self.deferred_listing.get(&id) {
+            for rsn in rsns {
+                work(1);
+                if let Some(list) = self.deferred_resets.get_mut(rsn)
+                    && let Some(&at) = list.first_at.get(&id)
                 {
-                    // A stream this side never sent or received on (a pre-negotiated data
-                    // channel left idle) has no state here, but the application still
-                    // holds it: report the reset, and reset the outgoing direction too.
-                    // An id past the negotiated stream count names no such channel.
-                    sis_to_reset.push(*id);
-                    self.events.push_back(Event::AssociationLost {
-                        reason: AssociationError::Reset,
-                        id: *id,
-                    });
+                    if draining {
+                        list.ready.remove(&at);
+                    } else {
+                        list.ready.insert(at, id);
+                    }
                 }
             }
+        }
+    }
 
-            if draining.is_empty() {
-                self.reconfig_requests
-                    .remove(&p.reconfig_request_sequence_number);
-            } else {
+    /// RFC 6525 5.2.2: performs the peer's Outgoing SSN Reset Request stored as `rsn` as far
+    /// as it can be performed now. Returns the result to answer with and the streams whose
+    /// outgoing direction this side resets in turn.
+    ///
+    /// `fresh`: the request was stored by the chunk being handled, just before. Storing it
+    /// only holds more, so performing it (dropping it, or keeping the streams still to drain)
+    /// releases nothing that was held before the chunk: no release is looked for.
+    ///
+    /// A request for every stream is performed on the streams in order, those still to drain
+    /// left out, from the sets kept of both (perf-1: every stream was collected and sorted for
+    /// each request, also one whose TSN was not reached). A request performed before, kept for
+    /// the streams still to drain, performs only those of its streams that no longer are
+    /// (`DeferredList::ready`), and keeps the others where they are.
+    fn perform_peer_outgoing_reset(&mut self, rsn: u32, fresh: bool) -> (ReconfigResult, Vec<u16>) {
+        let Some(stored) = self.reconfig_requests.get(&rsn) else {
+            return (ReconfigResult::InProgress, vec![]);
+        };
+        let sender_last_tsn = stored.sender_last_tsn;
+        let deferred = self.deferred_resets.contains_key(&rsn);
+        // RFC 6525 5.2.2: a request without stream numbers is for every stream.
+        let every_stream = !deferred && stored.stream_identifiers.is_empty();
+        let every_arc_before = self.every_stream_arc();
+        if !sna32lte(sender_last_tsn, self.peer_last_tsn) {
+            debug!(
+                "[{}] resetStream(): senderLastTSN={} > peer_last_tsn={}",
+                self.side, sender_last_tsn, self.peer_last_tsn
+            );
+            return (ReconfigResult::InProgress, vec![]);
+        }
+        // The reset numbers the streams from 0 again: what a FORWARD TSN skipped on one this
+        // side never created is void.
+        //
+        // The streams to perform, in the order of the request, and those still to drain (kept
+        // in its list when it was deferred before).
+        let (to_reset, draining, named): (Vec<u16>, Option<Vec<u16>>, Vec<u16>) = if every_stream {
+            // A new map, not `clear` (which costs the capacity a peer once filled).
+            self.skipped_on_absent_streams = FxHashMap::default();
+            let to_reset: Vec<u16> = self.undrained_streams.iter().copied().collect();
+            let draining: Vec<u16> = self.draining_streams.iter().copied().collect();
+            #[cfg(test)]
+            {
+                // The sets are what a pass over every stream finds.
+                let mut all: Vec<u16> = self.streams.keys().copied().collect();
+                all.sort_unstable();
+                let (d, r): (Vec<u16>, Vec<u16>) =
+                    all.into_iter().partition(|id| self.awaits_drain(*id));
+                assert_eq!((&d, &r), (&draining, &to_reset), "drain sets");
+            }
+            (to_reset, Some(draining), vec![])
+        } else if deferred {
+            let to_reset: Vec<u16> = self
+                .deferred_resets
+                .get(&rsn)
+                .map(|list| list.ready.values().copied().collect())
+                .unwrap_or_default();
+            #[cfg(test)]
+            if let Some(list) = self.deferred_resets.get(&rsn)
+                && list.first_at.len() <= 256
+            {
+                // The streams ready are what a pass over the request's streams finds (for
+                // the short lists of most tests: the cost tests' long ones would take long).
+                let mut listed: Vec<(usize, u16)> =
+                    list.first_at.iter().map(|(id, at)| (*at, *id)).collect();
+                listed.sort_unstable();
+                let ready: Vec<u16> = listed
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .filter(|id| !self.awaits_drain(*id))
+                    .collect();
+                assert_eq!(ready, to_reset, "streams of request {rsn} ready");
+            }
+            // Each stream still to drain exists, so nothing is remembered for it as skipped.
+            for id in &to_reset {
+                work(1);
+                self.skipped_on_absent_streams.remove(&(*id, false));
+                self.skipped_on_absent_streams.remove(&(*id, true));
+            }
+            (to_reset, None, vec![])
+        } else {
+            let named = stored.stream_identifiers.clone();
+            // Each stream named is taken out by key (perf-1: a pass over every stream
+            // remembered, each looked for in the list).
+            for id in &named {
+                work(1);
+                self.skipped_on_absent_streams.remove(&(*id, false));
+                self.skipped_on_absent_streams.remove(&(*id, true));
+            }
+            let draining = self.streams_awaiting_drain(&named);
+            // A set to look the streams up in (perf-1: each looked for in the list).
+            let draining_set: FxHashSet<u16> = draining.iter().copied().collect();
+            let mut seen = FxHashSet::default();
+            let to_reset = named
+                .iter()
+                .copied()
+                .filter(|id| {
+                    work(1);
+                    !draining_set.contains(id) && seen.insert(*id)
+                })
+                .collect();
+            (to_reset, Some(draining), named)
+        };
+        debug!(
+            "[{}] resetStream(): senderLastTSN={} <= peer_last_tsn={}",
+            self.side, sender_last_tsn, self.peer_last_tsn
+        );
+
+        let mut sis_to_reset = vec![];
+        for id in &to_reset {
+            work(1);
+            if let Some(stream) = self.streams.get(id) {
+                // RFC 8831 section 6.7: the receiver of a reset resets its own outgoing
+                // stream too, unless it already has (the peer's request is then the
+                // second half of a close this side started). Echoing it again would
+                // send a reset after the stream id is free, and reset the next channel
+                // that takes the id.
+                let outgoing_open = !stream.reset_started_under(self.all_streams_reset);
+                if outgoing_open {
+                    if self.pending_queue.holds_stream(*id) {
+                        // What the application wrote to the stream before now is still
+                        // to be sent, all or part of it without a TSN. RFC 6525 5.1.2 A3
+                        // makes the request's Sender's Last Assigned TSN "the next TSN
+                        // the sender assigns minus 1", and RFC 8831 6.7 relies on it:
+                        // "[RFC6525] also guarantees that all the messages are delivered
+                        // (or abandoned) before the stream is reset". Sent at once, the
+                        // reset would leave that data after the Sender's Last Assigned
+                        // TSN, where the peer takes it for data of the stream after the
+                        // reset (5.2.2 E2, E4): the rest of a message half sent there
+                        // waits in front of the next channel on the stream for good. So
+                        // the reset waits behind it in the send queue, as a reset this
+                        // side asks for itself does (`send_reset_request`).
+                        let generation = stream.generation;
+                        self.pending_queue.push_reset(ResetMarker {
+                            stream_identifier: *id,
+                            generation,
+                            response_to: None,
+                            count: 1,
+                        });
+                        self.awake_write_loop();
+                    } else {
+                        sis_to_reset.push(*id);
+                    }
+                }
+                self.unregister_stream(*id, AssociationError::Reset);
+            } else if self.my_max_num_inbound_streams == 0 || *id < self.my_max_num_inbound_streams
+            {
+                // A stream this side never sent or received on (a pre-negotiated data
+                // channel left idle) has no state here, but the application still
+                // holds it: report the reset, and reset the outgoing direction too.
+                // An id past the negotiated stream count names no such channel.
+                sis_to_reset.push(*id);
+                self.events.push_back(Event::AssociationLost {
+                    reason: AssociationError::Reset,
+                    id: *id,
+                });
+            }
+        }
+
+        let mut result = ReconfigResult::SuccessPerformed;
+        match draining {
+            Some(draining) if draining.is_empty() => self.drop_reset_request(rsn),
+            Some(draining) => {
                 debug!(
                     "[{}] resetStream(): deferring reset of {:?}, application has not drained",
                     self.side, draining
                 );
                 result = ReconfigResult::InProgress;
                 // Keep only the streams still waiting, so a retry performs each reset once.
-                self.reconfig_requests.insert(
-                    p.reconfig_request_sequence_number,
-                    ParamOutgoingResetRequest {
-                        stream_identifiers: draining,
-                        ..p.clone()
-                    },
-                );
+                self.defer_reset_request(rsn, draining);
             }
-            // 5.2.2 E4: the DATA that was held for the streams now reset is processed.
-            self.release_held_reset_data();
+            None => {
+                if self.forget_streams_reset(rsn, &to_reset) {
+                    self.drop_reset_request(rsn);
+                } else {
+                    debug!(
+                        "[{}] resetStream(): reset {} still waits for the application to drain",
+                        self.side, rsn
+                    );
+                    result = ReconfigResult::InProgress;
+                }
+            }
+        }
+        // 5.2.2 E4: the DATA that was held for the streams now reset is processed. Only
+        // the streams of this request can have any released: no other request changed (of a
+        // deferred request, only the streams it reset now: it names the others as before).
+        // An every-stream request releases something only if the TSNs the every-stream
+        // requests leave released moved (perf-1: every stream holding held DATA was
+        // looked at for each).
+        if fresh {
+        } else if every_stream {
+            let every_arc_after = self.every_stream_arc();
+            if every_arc_after != every_arc_before {
+                self.release_held_reset_data(ReleaseCandidates::Widened {
+                    before: every_arc_before,
+                    after: every_arc_after,
+                });
+            }
+        } else if deferred {
+            self.release_held_reset_data(ReleaseCandidates::Streams(&to_reset));
         } else {
-            debug!(
-                "[{}] resetStream(): senderLastTSN={} > peer_last_tsn={}",
-                self.side, p.sender_last_tsn, self.peer_last_tsn
-            );
-            result = ReconfigResult::InProgress;
+            self.release_held_reset_data(ReleaseCandidates::Streams(&named));
         }
 
         (result, sis_to_reset)
+    }
+
+    /// Keeps the stored request `rsn` for the streams of it still to drain, `draining`, in
+    /// the request's order. Its list is not changed again: each stream is taken out of the
+    /// request as it is reset ([`Self::forget_streams_reset`]).
+    fn defer_reset_request(&mut self, rsn: u32, draining: Vec<u16>) {
+        let mut first_at = FxHashMap::default();
+        for (at, id) in draining.iter().enumerate() {
+            if let std::collections::hash_map::Entry::Vacant(e) = first_at.entry(*id) {
+                e.insert(at);
+                self.deferred_listing.entry(*id).or_default().insert(rsn);
+            }
+        }
+        let p = self
+            .reconfig_requests
+            .get(&rsn)
+            .map(|p| ParamOutgoingResetRequest {
+                stream_identifiers: draining,
+                ..p.clone()
+            });
+        if let Some(p) = p {
+            self.store_reset_request(rsn, p);
+        }
+        self.deferred_resets.insert(
+            rsn,
+            DeferredList {
+                first_at,
+                ready: BTreeMap::new(),
+            },
+        );
+    }
+
+    /// Takes the streams `reset` out of the deferred request `rsn`. Returns whether no stream
+    /// of it is left.
+    fn forget_streams_reset(&mut self, rsn: u32, reset: &[u16]) -> bool {
+        let Some(list) = self.deferred_resets.get_mut(&rsn) else {
+            return true;
+        };
+        for id in reset {
+            work(1);
+            if let Some(at) = list.first_at.remove(id) {
+                list.ready.remove(&at);
+            }
+            if let Some(rsns) = self.deferred_listing.get_mut(id) {
+                rsns.remove(&rsn);
+                if rsns.is_empty() {
+                    self.deferred_listing.remove(id);
+                }
+            }
+            if let Some(named) = self.reconfig_request_streams.get_mut(&rsn) {
+                named.remove(id);
+            }
+        }
+        // The reps of the streams reset are brought up to date by the release that follows.
+        list.first_at.is_empty()
     }
 
     /// Whether DATA chunk `d` waits for a reset that is not performed yet: the peer sent it
@@ -931,29 +1188,175 @@ impl Association {
         if matches!(self.reconfig_in_flight, Some(OwnRequest::SsnTsnReset)) {
             return true;
         }
-        self.reconfig_requests.values().any(|p| {
+        self.reconfig_requests.iter().any(|(rsn, p)| {
+            work(1);
             sna32gt(d.tsn, p.sender_last_tsn)
                 && (p.stream_identifiers.is_empty()
-                    || p.stream_identifiers.contains(&d.stream_identifier))
+                    || self.request_names(*rsn, d.stream_identifier))
         })
     }
 
-    /// Delivers the held DATA that no deferred reset holds any more.
-    fn release_held_reset_data(&mut self) {
+    /// Whether the stored request `rsn` names stream `id` (an empty list names none here).
+    fn request_names(&self, rsn: u32, id: StreamId) -> bool {
+        self.reconfig_request_streams
+            .get(&rsn)
+            .is_some_and(|streams| streams.contains(&id))
+    }
+
+    /// Stores the peer's request `p` as `rsn`, replacing one stored under it.
+    fn store_reset_request(&mut self, rsn: u32, p: ParamOutgoingResetRequest) {
+        work(p.stream_identifiers.len());
+        let named: FxHashSet<u16> = p.stream_identifiers.iter().copied().collect();
+        let replaced = self.reconfig_request_streams.insert(rsn, named);
+        self.reconfig_requests.insert(rsn, p);
+        // The streams named before and now: the requests naming them changed.
+        let mut touched = self.streams_holding_reset_data(replaced.as_ref());
+        touched.extend(self.streams_holding_reset_data(self.reconfig_request_streams.get(&rsn)));
+        for id in touched {
+            self.refresh_held_reps(id);
+        }
+    }
+
+    fn drop_reset_request(&mut self, rsn: u32) {
+        self.reconfig_requests.remove(&rsn);
+        if let Some(list) = self.deferred_resets.remove(&rsn) {
+            for id in list.first_at.keys() {
+                if let Some(rsns) = self.deferred_listing.get_mut(id) {
+                    rsns.remove(&rsn);
+                    if rsns.is_empty() {
+                        self.deferred_listing.remove(id);
+                    }
+                }
+            }
+        }
+        let named = self.reconfig_request_streams.remove(&rsn);
+        for id in self.streams_holding_reset_data(named.as_ref()) {
+            self.refresh_held_reps(id);
+        }
+    }
+
+    /// The streams of `named` holding DATA back for a reset.
+    fn streams_holding_reset_data(&self, named: Option<&FxHashSet<u16>>) -> Vec<StreamId> {
         if self.held_reset_data.is_empty() {
+            return vec![];
+        }
+        named
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| self.held_reset_data.holds_stream(*id))
+            .collect()
+    }
+
+    /// Brings the reps of stream `id`'s held DATA up to date ([`HeldResetData::set_reps`]).
+    pub(crate) fn refresh_held_reps(&mut self, id: StreamId) {
+        let (mut every, mut named) = (TsnArc::ALL, TsnArc::ALL);
+        for (rsn, p) in &self.reconfig_requests {
+            let arc = TsnArc::released_by(p.sender_last_tsn);
+            if p.stream_identifiers.is_empty() {
+                every = every.intersect(arc);
+            } else if self.request_names(*rsn, id) {
+                named = named.intersect(arc);
+            }
+        }
+        self.held_reset_data.set_reps(id, every, named);
+    }
+
+    /// The TSNs no stored every-stream request holds.
+    fn every_stream_arc(&self) -> TsnArc {
+        self.reconfig_requests
+            .values()
+            .filter(|p| p.stream_identifiers.is_empty())
+            .fold(TsnArc::ALL, |arc, p| {
+                work(1);
+                arc.intersect(TsnArc::released_by(p.sender_last_tsn))
+            })
+    }
+
+    /// The TSNs of stream `id` that no stored request holds (see `holds_for_reset`).
+    fn released_tsns(&self, id: StreamId) -> TsnArc {
+        let mut arc = TsnArc::ALL;
+        for (rsn, p) in &self.reconfig_requests {
+            work(1);
+            if p.stream_identifiers.is_empty() || self.request_names(*rsn, id) {
+                arc = arc.intersect(TsnArc::released_by(p.sender_last_tsn));
+            }
+        }
+        arc
+    }
+
+    /// Delivers the held DATA that no deferred reset holds any more, of the `candidates`
+    /// streams: those whose requests changed. Every other held chunk was held before the
+    /// change and is held still (each change of the stored requests is followed by this, and
+    /// a chunk is held when it arrives only if a request holds it). While this side's SSN/TSN
+    /// reset is in flight every chunk is held.
+    pub(crate) fn release_held_reset_data(&mut self, candidates: ReleaseCandidates<'_>) {
+        if self.held_reset_data.is_empty()
+            || matches!(self.reconfig_in_flight, Some(OwnRequest::SsnTsnReset))
+        {
             return;
         }
-        let mut held = std::mem::take(&mut self.held_reset_data);
+        let streams: Vec<StreamId> = match candidates {
+            // The every-stream arc was empty: no rep was kept (it has no ends to be widened
+            // from), and every stream holding DATA is looked at. Stored every-stream requests
+            // are all waiting for TSNs within 2^31 past the cumulative TSN, so they leave at
+            // least the TSN after it released; only TSNs moved by an SSN/TSN reset (5.2.4,
+            // 5.2.7) can leave requests whose arcs do not meet.
+            ReleaseCandidates::Widened { before, .. } if before.is_empty() => {
+                self.held_reset_data.streams()
+            }
+            // Only streams with a chunk in the TSNs gained that no request naming them holds
+            // can have one released, and the first such chunk of each is a rep.
+            ReleaseCandidates::Widened { before, after } => self
+                .held_reset_data
+                .streams_with_reps_in(&after.gained_over(before), || work(1)),
+            ReleaseCandidates::Streams(named) => {
+                let mut seen = FxHashSet::default();
+                named
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        work(1);
+                        seen.insert(*id) && self.held_reset_data.holds_stream(*id)
+                    })
+                    .collect()
+            }
+        };
+        let mut released = vec![];
+        for id in streams {
+            work(1);
+            let arc = self.released_tsns(id);
+            if !arc.is_empty() {
+                released.extend(self.held_reset_data.take_in(id, arc, || work(1)));
+            }
+            self.refresh_held_reps(id);
+        }
+        #[cfg(test)]
+        {
+            // What a pass over every stream holding DATA, with every stored request, would
+            // still release: nothing.
+            for id in self.held_reset_data.streams() {
+                let (mut every, mut named) = (TsnArc::ALL, TsnArc::ALL);
+                for (rsn, p) in &self.reconfig_requests {
+                    let arc = TsnArc::released_by(p.sender_last_tsn);
+                    if p.stream_identifiers.is_empty() {
+                        every = every.intersect(arc);
+                    } else if self.request_names(*rsn, id) {
+                        named = named.intersect(arc);
+                    }
+                }
+                assert!(
+                    !self.held_reset_data.holds_in(id, every.intersect(named)),
+                    "stream {id} holds DATA no request holds"
+                );
+            }
+        }
         // In TSN order, as they would have been processed had they not waited: a fragment
         // goes to its stream after the one before it in its message.
-        sort_by_tsn(&mut held);
-        for d in held {
-            if self.holds_for_reset(&d) {
-                self.held_reset_data.push(d);
-            } else {
-                self.reassembly_bytes = self.reassembly_bytes.saturating_sub(d.user_data.len());
-                self.deliver_to_stream(&d);
-            }
+        sort_by_tsn(&mut released);
+        for d in released {
+            self.reassembly_bytes = self.reassembly_bytes.saturating_sub(d.user_data.len());
+            self.deliver_to_stream(&d);
         }
     }
 
@@ -968,24 +1371,24 @@ impl Association {
             return Ok(());
         }
         let peer_last_tsn = self.peer_last_tsn;
-        let mut reached: Vec<ParamOutgoingResetRequest> = self
+        let mut reached: Vec<u32> = self
             .reconfig_requests
-            .values()
-            .filter(|p| {
+            .iter()
+            .filter(|(_, p)| {
                 sna32gt(p.sender_last_tsn, prev_peer_last_tsn)
                     && sna32lte(p.sender_last_tsn, peer_last_tsn)
             })
-            .cloned()
+            .map(|(rsn, _)| *rsn)
             .collect();
-        reached.sort_by_key(|p| p.reconfig_request_sequence_number);
-        for request in reached {
+        reached.sort_unstable();
+        for rsn in reached {
             // Performed late, the reset is answered as one performed at once is: with this
             // side's own reset of the streams (RFC 8831 6.7). Each stream is performed (and
             // unregistered) once, so none is answered twice; a stream still to drain is
             // answered by `retry_deferred_resets`.
             let mut answer = ReconfigAnswer::default();
-            let (result, mut echo) = self.perform_peer_outgoing_reset(&request);
-            answer.respond(request.reconfig_request_sequence_number, result);
+            let (result, mut echo) = self.perform_peer_outgoing_reset(rsn, false);
+            answer.respond(rsn, result);
             answer.echo.append(&mut echo);
             reply.append(&mut self.reconfig_answer_packets(answer));
         }
@@ -1000,21 +1403,25 @@ impl Association {
     /// several streams is retried as a whole and simply defers again if another
     /// of its streams is still readable.
     pub(crate) fn retry_deferred_resets(&mut self, stream_identifier: StreamId) {
-        let mut pending: Vec<ParamOutgoingResetRequest> = self
+        // By number, not copied (perf-1: each request's list was copied for each retry).
+        let mut pending: Vec<u32> = self
             .reconfig_requests
-            .values()
-            .filter(|p| p.stream_identifiers.contains(&stream_identifier))
-            .cloned()
+            .keys()
+            .filter(|rsn| {
+                work(1);
+                self.request_names(**rsn, stream_identifier)
+            })
+            .copied()
             .collect();
         if pending.is_empty() {
             return;
         }
-        pending.sort_by_key(|p| p.reconfig_request_sequence_number);
+        pending.sort_unstable();
 
-        for p in pending {
+        for rsn in pending {
             let mut answer = ReconfigAnswer::default();
-            let (result, mut echo) = self.perform_peer_outgoing_reset(&p);
-            answer.respond(p.reconfig_request_sequence_number, result);
+            let (result, mut echo) = self.perform_peer_outgoing_reset(rsn, false);
+            answer.respond(rsn, result);
             answer.echo.append(&mut echo);
             for packet in self.reconfig_answer_packets(answer) {
                 self.control_queue.push_back(packet);
@@ -1036,21 +1443,34 @@ impl Association {
         // overlaps the received Incoming SSN Reset Request Parameter, respond ... Nothing to
         // do".
         if let Some(OwnRequest::OutgoingReset { streams, .. }) = &self.reconfig_in_flight {
+            // The streams sent as a set (perf-1: each stream wanted was looked for in the list).
             let covered = streams.is_empty()
-                || (!wanted.is_empty()
-                    && wanted
+                || !wanted.is_empty() && {
+                    let sent: FxHashSet<u16> = streams
                         .iter()
-                        .all(|id| streams.iter().any(|(sent, _)| sent == id)));
+                        .map(|(sent, _)| {
+                            work(1);
+                            *sent
+                        })
+                        .collect();
+                    wanted.iter().all(|id| {
+                        work(1);
+                        sent.contains(id)
+                    })
+                };
             if covered {
                 answer.respond(rsn, ReconfigResult::SuccessNop);
                 return;
             }
         }
 
+        if wanted.is_empty() {
+            self.handle_incoming_reset_of_every_stream(rsn, answer);
+            return;
+        }
+
         // The streams of the request this side holds and sends on.
-        let mut held: Vec<u16> = if wanted.is_empty() {
-            self.streams.keys().copied().collect()
-        } else {
+        let mut held: Vec<u16> = {
             let mut seen = FxHashSet::default();
             wanted
                 .iter()
@@ -1063,10 +1483,11 @@ impl Association {
         // "the Incoming request will arrive after the Outgoing SSN Reset Request just
         // completed. In such a case, all of the streams being requested will be already set
         // to 0": nothing to do. A stream this side holds no state for has sent nothing.
+        let all = self.all_streams_reset;
         let untouched = held.iter().all(|id| {
             self.streams
                 .get(id)
-                .is_some_and(|s| s.sequence_number == 0 && !s.outgoing_reset_pending)
+                .is_some_and(|s| s.sequence_number == 0 && !s.reset_pending_under(all))
         });
         if untouched {
             answer.respond(rsn, ReconfigResult::SuccessNop);
@@ -1088,22 +1509,24 @@ impl Association {
             generations: vec![],
         };
         for id in held {
-            let Some(s) = self.streams.get_mut(&id) else {
+            let Some(generation) = self.streams.get(&id).map(|s| s.generation) else {
                 continue;
             };
-            waiting.generations.push((id, Some(s.generation)));
-            s.outgoing_reset_pending = true;
-            // As after `Stream::stop`: this side has reset its direction of the stream, so
-            // the peer's own reset of it (RFC 8831 6.7) is not answered with another. The
-            // peer's direction is not touched (5.2.3): it stays readable, and what it holds is
-            // delivered before the peer's reset is performed (5.2.2).
-            s.outgoing_reset_started = true;
-            let generation = s.generation;
+            waiting.generations.push((id, Some(generation)));
+            self.set_outgoing_reset_pending(id, true);
+            if let Some(s) = self.streams.get_mut(&id) {
+                // As after `Stream::stop`: this side has reset its direction of the stream,
+                // so the peer's own reset of it (RFC 8831 6.7) is not answered with another.
+                // The peer's direction is not touched (5.2.3): it stays readable, and what it
+                // holds is delivered before the peer's reset is performed (5.2.2).
+                s.outgoing_reset_started = true;
+            }
             waiting.markers_left += 1;
             self.pending_queue.push_reset(ResetMarker {
                 stream_identifier: id,
                 generation,
                 response_to: Some(rsn),
+                count: 1,
             });
         }
         self.events.push_back(Event::Reconfig(
@@ -1117,6 +1540,129 @@ impl Association {
             self.answer_incoming_reset(rsn, waiting);
         }
         self.awake_write_loop();
+    }
+
+    /// RFC 6525 5.2.3 for a request naming no stream: every stream this side holds. Done as
+    /// for a request naming them all, each stream in turn, with the work of it kept to O(1):
+    /// whether any stream has sent or has a reset pending is kept up to date as streams change
+    /// (`no_stream_touched`), the streams' flags are set as a whole (`all_streams_reset`), and
+    /// their resets wait in the send queue as one group (`PendingQueue::push_reset_group`).
+    /// No stream is copied into the answer, so the streams' generations are not noted.
+    fn handle_incoming_reset_of_every_stream(&mut self, rsn: u32, answer: &mut ReconfigAnswer) {
+        #[cfg(test)]
+        {
+            let all = self.all_streams_reset;
+            let untouched = self
+                .streams
+                .values()
+                .all(|s| s.sequence_number == 0 && !s.reset_pending_under(all));
+            let counted = self.all_streams_pending == 0
+                && self.maybe_touched.iter().all(|id| {
+                    self.streams
+                        .get(id)
+                        .is_none_or(|s| s.sequence_number == 0 && !s.reset_pending_under(all))
+                });
+            assert_eq!(untouched, counted, "streams touched");
+            assert_eq!(
+                self.streams
+                    .values()
+                    .filter(|s| all.is_some_and(|(generation, clock)| {
+                        s.generation < generation && s.pending_clock < clock
+                    }))
+                    .count(),
+                self.all_streams_pending,
+                "streams pending for every-stream reset"
+            );
+        }
+        // "the Incoming request will arrive after the Outgoing SSN Reset Request just
+        // completed. In such a case, all of the streams being requested will be already set
+        // to 0": nothing to do.
+        if self.no_stream_touched() {
+            answer.respond(rsn, ReconfigResult::SuccessNop);
+            return;
+        }
+        if self.incoming_resets_waiting.len() >= MAX_PENDING_RECONFIG_REQUESTS
+            || self.reconfig_queue.len() >= MAX_OUTSTANDING_RECONFIGS
+        {
+            answer.respond(rsn, ReconfigResult::Denied);
+            return;
+        }
+        // F1: the answer is an Outgoing SSN Reset Request for every stream, sent when each
+        // stream has sent the data written to it before now (5.1.2 A3). Each takes no new
+        // sequence numbers until the peer has answered (A1), and has its direction reset, as
+        // after `Stream::stop`: the peer's own reset of it is not answered with another (RFC
+        // 8831 6.7).
+        let markers_left = self.pending_queue.push_reset_group(rsn);
+        self.reset_flag_clock += 1;
+        self.all_streams_reset = Some((self.next_stream_generation, self.reset_flag_clock));
+        self.all_streams_pending = self.streams.len();
+        let waiting = IncomingResetWaiting {
+            streams: vec![],
+            markers_left,
+            generations: vec![],
+        };
+        self.events.push_back(Event::Reconfig(
+            ReconfigEvent::OutgoingResetRequestedByPeer { streams: vec![] },
+        ));
+        let ready = waiting.markers_left == 0;
+        self.incoming_resets_waiting.insert(rsn, waiting.clone());
+        if ready {
+            self.answer_incoming_reset(rsn, waiting);
+        }
+        self.awake_write_loop();
+    }
+
+    /// Whether no stream has a Stream Sequence Number past 0 or an outgoing reset pending.
+    /// The streams of `maybe_touched` found with neither leave it, each once.
+    fn no_stream_touched(&mut self) -> bool {
+        if self.all_streams_pending > 0 {
+            return false;
+        }
+        let mut untouched = vec![];
+        let mut touched = false;
+        for id in &self.maybe_touched {
+            work(1);
+            if self
+                .streams
+                .get(id)
+                .is_some_and(|s| s.sequence_number != 0 || s.outgoing_reset_pending)
+            {
+                touched = true;
+                break;
+            }
+            untouched.push(*id);
+        }
+        for id in untouched {
+            self.maybe_touched.remove(&id);
+        }
+        !touched
+    }
+
+    /// Whether `s`'s outgoing reset is pending by the peer's request for every stream.
+    pub(crate) fn covered_by_all_streams_reset(&self, s: &StreamState) -> bool {
+        self.all_streams_reset
+            .is_some_and(|(generation, clock)| s.generation < generation && s.pending_clock < clock)
+    }
+
+    /// Sets or clears the outgoing reset pending of stream `id` on its own (RFC 6525 5.1.2
+    /// A1, 5.2.7 H3, H4).
+    pub(crate) fn set_outgoing_reset_pending(&mut self, id: StreamId, pending: bool) {
+        let covered = self
+            .streams
+            .get(&id)
+            .is_some_and(|s| self.covered_by_all_streams_reset(s));
+        let Some(s) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if covered {
+            self.all_streams_pending -= 1;
+        }
+        self.reset_flag_clock += 1;
+        s.outgoing_reset_pending = pending;
+        s.pending_clock = self.reset_flag_clock;
+        if pending {
+            self.maybe_touched.insert(id);
+        }
     }
 
     /// RFC 6525 5.2.2 E1: an Outgoing SSN Reset Request whose Response Sequence Number is
@@ -1187,7 +1733,10 @@ impl Association {
         let _ = self.reset_streams_reached_since(prev_peer_last_tsn, &mut packets);
         // G5.
         self.reset_all_sequence_numbers();
-        self.release_held_reset_data();
+        // The DATA held for the requests the TSN reached was released as each was performed
+        // (`reset_streams_reached_since`); the requests left did not change, and hold what
+        // they held (perf-1: every stream holding DATA was looked at again here, with every
+        // stored request, and none could release anything).
 
         let chunk = ChunkReconfig {
             param_a: Some(Box::new(ParamReconfigResponse {
@@ -1210,42 +1759,46 @@ impl Association {
 
     /// RFC 6525 5.2.4 G5, 5.2.7 H5: the next expected and the outgoing Stream Sequence
     /// Numbers of every stream are 0. The ordered messages still queued are numbered again.
+    ///
+    /// Only the streams whose numbers or queue changed since the last time are visited
+    /// (`numbering_dirty`: every other stream's numbers are 0 already and its queue holds no
+    /// numbered state); of those, a stream is announced Readable, and reindexed, only when
+    /// the reset changed what its queue holds (perf-1: every stream was visited, announced
+    /// again when readable and checked again for parts, per SSN/TSN reset). If the
+    /// threshold for parts moved, the streams readable in parts are checked again.
     fn reset_all_sequence_numbers(&mut self) {
-        self.skipped_on_absent_streams.clear();
-        let ids: Vec<StreamId> = self.streams.keys().copied().collect();
+        // A new map, not `clear` (which costs the capacity a peer once filled).
+        self.skipped_on_absent_streams = FxHashMap::default();
+        let threshold_before = self.partial_delivery_threshold();
+        let ids: Vec<StreamId> = self.numbering_dirty.drain().collect();
         for id in &ids {
+            work(1);
             if let Some(s) = self.streams.get_mut(id) {
+                let changes = s.reassembly_queue.reset_changes_held_data();
                 let bytes_before = s.get_num_bytes_in_reassembly_queue();
                 s.reassembly_queue.reset_sequence_numbers();
                 s.reset_outgoing_numbers();
-                if s.reassembly_queue.is_readable() {
-                    self.events
-                        .push_back(Event::Stream(StreamEvent::Readable { id: *id }));
+                if changes {
+                    if s.reassembly_queue.is_readable() {
+                        self.events
+                            .push_back(Event::Stream(StreamEvent::Readable { id: *id }));
+                    }
+                    self.reindex_stream(*id, bytes_before);
                 }
-                self.reindex_stream(*id, bytes_before);
             }
+        }
+        if self.partial_delivery_threshold() != threshold_before {
+            self.recheck_part_readable();
         }
         // The messages still queued take the first numbers of their streams, and the streams
         // go on from there.
-        let mut next: FxHashMap<u16, (u16, u32, u32)> = FxHashMap::default();
-        self.pending_queue.renumber(|stream, unordered| {
-            let (ssn, ordered_mid, unordered_mid) = next.entry(stream).or_insert((0, 0, 0));
-            if unordered {
-                let mid = *unordered_mid;
-                *unordered_mid = unordered_mid.wrapping_add(1);
-                (*ssn, mid)
-            } else {
-                let assigned = (*ssn, *ordered_mid);
-                *ssn = ssn.wrapping_add(1);
-                *ordered_mid = ordered_mid.wrapping_add(1);
-                assigned
-            }
-        });
-        for (id, (ssn, ordered_mid, unordered_mid)) in next {
+        for (id, next) in self.pending_queue.renumber() {
             if let Some(s) = self.streams.get_mut(&id) {
-                s.sequence_number = ssn;
-                s.ordered_mid = ordered_mid;
-                s.unordered_mid = unordered_mid;
+                self.numbering_dirty.insert(id);
+                self.maybe_touched.insert(id);
+                s.sequence_number = next.ssn;
+                s.ordered_mid = next.ordered_mid;
+                s.unordered_mid = next.unordered_mid;
             }
         }
     }
@@ -1393,17 +1946,21 @@ impl Association {
             streams.to_vec()
         };
         for (id, generation) in ids {
-            let Some(s) = self.streams.get_mut(&id) else {
-                continue;
-            };
-            if generation != Some(s.generation) {
+            if self
+                .streams
+                .get(&id)
+                .is_none_or(|s| generation != Some(s.generation))
+            {
                 // The stream that asked is gone; this one is another use of its number.
                 continue;
             }
+            self.set_outgoing_reset_pending(id, false);
+            let Some(s) = self.streams.get_mut(&id) else {
+                continue;
+            };
             if success {
                 s.reset_outgoing_numbers();
             }
-            s.outgoing_reset_pending = false;
             let held = std::mem::take(&mut s.held_writes);
             // They are numbered as they leave the queue, from the numbers just reset (or
             // kept, when the peer did not perform the reset).
@@ -1418,7 +1975,7 @@ impl Association {
     /// is the Sender's Next TSN and the Receiver's Next TSN of a successful response.
     fn finish_tsn_reset(&mut self, next_tsns: Option<(u32, u32)>, denied: bool) {
         self.tsn_reset_requested = false;
-        let mut held = std::mem::take(&mut self.held_reset_data);
+        let mut held = self.held_reset_data.take_all();
         sort_by_tsn(&mut held);
         let release = |this: &mut Self, chunks: Vec<ChunkPayloadData>| {
             for d in chunks {
@@ -1444,7 +2001,7 @@ impl Association {
 
         // "new data MUST be sent from the Receiver's Next TSN, beginning with SSN 0 for all
         // outgoing streams".
-        self.inflight_queue = PayloadQueue::new();
+        self.inflight_queue = PayloadQueue::for_sending();
         self.my_next_tsn = receiver_next_tsn;
         self.cumulative_tsn_ack_point = receiver_next_tsn.wrapping_sub(1);
         self.advanced_peer_tsn_ack_point = self.cumulative_tsn_ack_point;
@@ -1458,7 +2015,7 @@ impl Association {
         // send DATA chunks starting with the Sender's Next TSN."
         let last_before = sender_next_tsn.wrapping_sub(1);
         if sna32lt(self.peer_last_tsn, last_before) {
-            while let Some(&front) = self.payload_queue.sorted.front() {
+            while let Some(front) = self.payload_queue.front() {
                 if !sna32lte(front, last_before) || self.payload_queue.pop(front).is_none() {
                     break;
                 }

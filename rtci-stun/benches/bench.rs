@@ -39,7 +39,7 @@ fn benchmark_addr(c: &mut Criterion) {
         ip: "122.12.34.5".parse().unwrap(),
         port: 5412,
     };
-    c.bench_function("BenchmarkMappedAddress_AddTo", |b| {
+    c.bench_function("STUN/BenchmarkMappedAddress_AddTo", |b| {
         b.iter(|| {
             ma_addr.add_to(&mut m).unwrap();
             m.reset();
@@ -50,7 +50,7 @@ fn benchmark_addr(c: &mut Criterion) {
         ip: "122.12.34.5".parse().unwrap(),
         port: 5412,
     };
-    c.bench_function("BenchmarkAlternateServer_AddTo", |b| {
+    c.bench_function("STUN/BenchmarkAlternateServer_AddTo", |b| {
         b.iter(|| {
             as_addr.add_to(&mut m).unwrap();
             m.reset();
@@ -69,7 +69,7 @@ fn benchmark_agent(c: &mut Criterion) {
             a.start(TransactionId::new(), deadline).unwrap();
         }
 
-        c.bench_function("BenchmarkAgent_GC", |b| {
+        c.bench_function("STUN/BenchmarkAgent_GC", |b| {
             b.iter(|| {
                 a.collect(gc_deadline).unwrap();
             })
@@ -86,7 +86,7 @@ fn benchmark_agent(c: &mut Criterion) {
 
         let mut m = Message::new();
         m.build(&[Box::<TransactionId>::default()]).unwrap();
-        c.bench_function("BenchmarkAgent_Process", |b| {
+        c.bench_function("STUN/BenchmarkAgent_Process", |b| {
             b.iter(|| {
                 a.process(m.clone()).unwrap();
             })
@@ -100,7 +100,7 @@ fn benchmark_agent(c: &mut Criterion) {
 fn benchmark_attributes(c: &mut Criterion) {
     {
         let m = Message::new();
-        c.bench_function("BenchmarkMessage_GetNotFound", |b| {
+        c.bench_function("STUN/BenchmarkMessage_GetNotFound", |b| {
             b.iter(|| {
                 let _ = m.get(ATTR_REALM);
             })
@@ -110,7 +110,7 @@ fn benchmark_attributes(c: &mut Criterion) {
     {
         let mut m = Message::new();
         m.add(ATTR_USERNAME, &[1, 2, 3, 4, 5, 6, 7]);
-        c.bench_function("BenchmarkMessage_Get", |b| {
+        c.bench_function("STUN/BenchmarkMessage_Get", |b| {
             b.iter(|| {
                 let _ = m.get(ATTR_USERNAME);
             })
@@ -123,7 +123,7 @@ fn benchmark_attributes(c: &mut Criterion) {
 fn benchmark_error_code(c: &mut Criterion) {
     {
         let mut m = Message::new();
-        c.bench_function("BenchmarkErrorCode_AddTo", |b| {
+        c.bench_function("STUN/BenchmarkErrorCode_AddTo", |b| {
             b.iter(|| {
                 let _ = CODE_STALE_NONCE.add_to(&mut m);
                 m.reset();
@@ -137,7 +137,7 @@ fn benchmark_error_code(c: &mut Criterion) {
             code: ErrorCode(404),
             reason: b"not found!".to_vec(),
         };
-        c.bench_function("BenchmarkErrorCodeAttribute_AddTo", |b| {
+        c.bench_function("STUN/BenchmarkErrorCodeAttribute_AddTo", |b| {
             b.iter(|| {
                 let _ = a.add_to(&mut m);
                 m.reset();
@@ -152,7 +152,7 @@ fn benchmark_error_code(c: &mut Criterion) {
             reason: b"not found!".to_vec(),
         };
         let _ = a.add_to(&mut m);
-        c.bench_function("BenchmarkErrorCodeAttribute_GetFrom", |b| {
+        c.bench_function("STUN/BenchmarkErrorCodeAttribute_GetFrom", |b| {
             b.iter(|| {
                 a.get_from(&m).unwrap();
             })
@@ -170,7 +170,7 @@ fn benchmark_fingerprint(c: &mut Criterion) {
         };
         let _ = addr.add_to(&mut m);
         let _ = s.add_to(&mut m);
-        c.bench_function("BenchmarkFingerprint_AddTo", |b| {
+        c.bench_function("STUN/BenchmarkFingerprint_AddTo", |b| {
             b.iter(|| {
                 let _ = FINGERPRINT.add_to(&mut m);
                 m.write_length();
@@ -193,7 +193,7 @@ fn benchmark_fingerprint(c: &mut Criterion) {
         m.write_header();
         FINGERPRINT.add_to(&mut m).unwrap();
         m.write_header();
-        c.bench_function("BenchmarkFingerprint_Check", |b| {
+        c.bench_function("STUN/BenchmarkFingerprint_Check", |b| {
             b.iter(|| {
                 FINGERPRINT.check(&m).unwrap();
             })
@@ -209,7 +209,7 @@ fn benchmark_message_build_overhead(c: &mut Criterion) {
 
     {
         let mut m = Message::new();
-        c.bench_function("BenchmarkBuildOverhead/Build", |b| {
+        c.bench_function("STUN/BenchmarkBuildOverhead/Build", |b| {
             b.iter(|| {
                 let _ = m.build(&[
                     Box::new(username.clone()),
@@ -223,7 +223,7 @@ fn benchmark_message_build_overhead(c: &mut Criterion) {
 
     {
         let mut m = Message::new();
-        c.bench_function("BenchmarkBuildOverhead/Raw", |b| {
+        c.bench_function("STUN/BenchmarkBuildOverhead/Raw", |b| {
             b.iter(|| {
                 m.reset();
                 m.write_header();
@@ -246,7 +246,7 @@ fn benchmark_message_integrity(c: &mut Criterion) {
             provider.crypto(),
         );
         m.write_header();
-        c.bench_function("BenchmarkMessageIntegrity_AddTo", |b| {
+        c.bench_function("STUN/BenchmarkMessageIntegrity_AddTo", |b| {
             b.iter(|| {
                 m.write_header();
                 integrity.add_to(&mut m).unwrap();
@@ -267,7 +267,7 @@ fn benchmark_message_integrity(c: &mut Criterion) {
         m.write_header();
         integrity.add_to(&mut m).unwrap();
         m.write_header();
-        c.bench_function("BenchmarkMessageIntegrity_Check", |b| {
+        c.bench_function("STUN/BenchmarkMessageIntegrity_Check", |b| {
             b.iter(|| {
                 MessageIntegrity::<'_>::check(&mut m, "password".as_bytes(), provider.crypto())
                     .unwrap();
@@ -280,7 +280,7 @@ fn benchmark_message(c: &mut Criterion) {
     let provider = bench_provider();
     {
         let mut m = Message::new();
-        c.bench_function("BenchmarkMessage_Write", |b| {
+        c.bench_function("STUN/BenchmarkMessage_Write", |b| {
             b.iter(|| {
                 m.add(ATTR_ERROR_CODE, &[0xff, 0x11, 0x12, 0x34]);
                 m.transaction_id = TransactionId::new();
@@ -299,7 +299,7 @@ fn benchmark_message(c: &mut Criterion) {
             method: METHOD_BINDING,
             class: CLASS_REQUEST,
         };
-        c.bench_function("BenchmarkMessageType_Value", |b| {
+        c.bench_function("STUN/BenchmarkMessageType_Value", |b| {
             b.iter(|| {
                 let _ = m.value();
             })
@@ -319,7 +319,7 @@ fn benchmark_message(c: &mut Criterion) {
         };
         m.write_header();
         let mut buf = vec![];
-        c.bench_function("BenchmarkMessage_WriteTo", |b| {
+        c.bench_function("STUN/BenchmarkMessage_WriteTo", |b| {
             b.iter(|| {
                 {
                     let mut writer = Cursor::new(&mut buf);
@@ -343,7 +343,7 @@ fn benchmark_message(c: &mut Criterion) {
         };
         m.write_header();
         let mut mrec = Message::new();
-        c.bench_function("BenchmarkMessage_ReadFrom", |b| {
+        c.bench_function("STUN/BenchmarkMessage_ReadFrom", |b| {
             b.iter(|| {
                 let mut reader = Cursor::new(&m.raw);
                 mrec.read_from(&mut reader).unwrap();
@@ -365,7 +365,7 @@ fn benchmark_message(c: &mut Criterion) {
         };
         m.write_header();
         let mut mrec = Message::new();
-        c.bench_function("BenchmarkMessage_ReadBytes", |b| {
+        c.bench_function("STUN/BenchmarkMessage_ReadBytes", |b| {
             b.iter(|| {
                 mrec.write(&m.raw).unwrap();
                 mrec.reset();
@@ -386,7 +386,7 @@ fn benchmark_message(c: &mut Criterion) {
         let software = Software::new(ATTR_SOFTWARE, "cydev/stun test".to_owned());
         software.add_to(&mut m).unwrap();
         m.write_header();
-        c.bench_function("BenchmarkIsMessage", |b| {
+        c.bench_function("STUN/BenchmarkIsMessage", |b| {
             b.iter(|| {
                 assert!(is_stun_message(&m.raw), "Should be message");
             })
@@ -396,7 +396,7 @@ fn benchmark_message(c: &mut Criterion) {
     {
         let mut m = Message::new();
         m.write_header();
-        c.bench_function("BenchmarkMessage_NewTransactionID", |b| {
+        c.bench_function("STUN/BenchmarkMessage_NewTransactionID", |b| {
             b.iter(|| {
                 m.new_transaction_id().unwrap();
             })
@@ -410,7 +410,7 @@ fn benchmark_message(c: &mut Criterion) {
             ip: Ipv4Addr::new(213, 1, 223, 5).into(),
             ..Default::default()
         };
-        c.bench_function("BenchmarkMessageFull", |b| {
+        c.bench_function("STUN/BenchmarkMessageFull", |b| {
             b.iter(|| {
                 addr.add_to(&mut m).unwrap();
                 s.add_to(&mut m).unwrap();
@@ -430,7 +430,7 @@ fn benchmark_message(c: &mut Criterion) {
             ip: Ipv4Addr::new(213, 1, 223, 5).into(),
             ..Default::default()
         };
-        c.bench_function("BenchmarkMessageFullHardcore", |b| {
+        c.bench_function("STUN/BenchmarkMessageFullHardcore", |b| {
             b.iter(|| {
                 addr.add_to(&mut m).unwrap();
                 s.add_to(&mut m).unwrap();
@@ -451,7 +451,7 @@ fn benchmark_message(c: &mut Criterion) {
             raw: vec![0u8; 128],
             ..Default::default()
         };
-        c.bench_function("BenchmarkMessage_WriteHeader", |b| {
+        c.bench_function("STUN/BenchmarkMessage_WriteHeader", |b| {
             b.iter(|| {
                 m.write_header();
             })
@@ -478,7 +478,7 @@ fn benchmark_message(c: &mut Criterion) {
         .unwrap();
         let mut a = Message::new();
         m.clone_to(&mut a).unwrap();
-        c.bench_function("BenchmarkMessage_CloneTo", |b| {
+        c.bench_function("STUN/BenchmarkMessage_CloneTo", |b| {
             b.iter(|| {
                 m.clone_to(&mut a).unwrap();
             })
@@ -495,7 +495,7 @@ fn benchmark_message(c: &mut Criterion) {
         .unwrap();
         let mut a = Message::new();
         m.clone_to(&mut a).unwrap();
-        c.bench_function("BenchmarkMessage_AddTo", |b| {
+        c.bench_function("STUN/BenchmarkMessage_AddTo", |b| {
             b.iter(|| {
                 m.add_to(&mut a).unwrap();
             })
@@ -515,7 +515,7 @@ fn benchmark_message(c: &mut Criterion) {
         m.add(ATTR_ERROR_CODE, &[0xff, 0xfe, 0xfa]);
         m.write_header();
         let mut mdecoded = Message::new();
-        c.bench_function("BenchmarkDecode", |b| {
+        c.bench_function("STUN/BenchmarkDecode", |b| {
             b.iter(|| {
                 mdecoded.reset();
                 mdecoded.raw = m.raw.clone();
@@ -529,7 +529,7 @@ fn benchmark_text_attributes(c: &mut Criterion) {
     {
         let mut m = Message::new();
         let u = Username::new(ATTR_USERNAME, "test".to_owned());
-        c.bench_function("BenchmarkUsername_AddTo", |b| {
+        c.bench_function("STUN/BenchmarkUsername_AddTo", |b| {
             b.iter(|| {
                 u.add_to(&mut m).unwrap();
                 m.reset();
@@ -541,7 +541,7 @@ fn benchmark_text_attributes(c: &mut Criterion) {
         let mut m = Message::new();
         let mut u = Username::new(ATTR_USERNAME, "test".to_owned());
         u.add_to(&mut m).unwrap();
-        c.bench_function("BenchmarkUsername_GetFrom", |b| {
+        c.bench_function("STUN/BenchmarkUsername_GetFrom", |b| {
             b.iter(|| {
                 u.get_from(&m).unwrap();
                 u.text.clear();
@@ -552,7 +552,7 @@ fn benchmark_text_attributes(c: &mut Criterion) {
     {
         let mut m = Message::new();
         let n = Nonce::new(ATTR_NONCE, "nonce".to_owned());
-        c.bench_function("BenchmarkNonce_AddTo", |b| {
+        c.bench_function("STUN/BenchmarkNonce_AddTo", |b| {
             b.iter(|| {
                 n.add_to(&mut m).unwrap();
                 m.reset();
@@ -564,7 +564,7 @@ fn benchmark_text_attributes(c: &mut Criterion) {
         let mut m = Message::new();
         let nonce = String::from_utf8(vec![b'a'; 2048]).unwrap();
         let n = Nonce::new(ATTR_NONCE, nonce);
-        c.bench_function("BenchmarkNonce_AddTo_BadLength", |b| {
+        c.bench_function("STUN/BenchmarkNonce_AddTo_BadLength", |b| {
             b.iter(|| {
                 assert!(n.add_to(&mut m).is_err());
                 m.reset();
@@ -576,7 +576,7 @@ fn benchmark_text_attributes(c: &mut Criterion) {
         let mut m = Message::new();
         let mut n = Nonce::new(ATTR_NONCE, "nonce".to_owned());
         n.add_to(&mut m).unwrap();
-        c.bench_function("BenchmarkNonce_GetFrom", |b| {
+        c.bench_function("STUN/BenchmarkNonce_GetFrom", |b| {
             b.iter(|| {
                 n.get_from(&m).unwrap();
             })
@@ -594,7 +594,7 @@ fn benchmark_unknown_attributes(c: &mut Criterion) {
     ]);
 
     {
-        c.bench_function("BenchmarkUnknownAttributes/AddTo", |b| {
+        c.bench_function("STUN/BenchmarkUnknownAttributes/AddTo", |b| {
             b.iter(|| {
                 a.add_to(&mut m).unwrap();
                 m.reset();
@@ -605,7 +605,7 @@ fn benchmark_unknown_attributes(c: &mut Criterion) {
     {
         a.add_to(&mut m).unwrap();
         let mut attrs = UnknownAttributes(Vec::with_capacity(10));
-        c.bench_function("BenchmarkUnknownAttributes/GetFrom", |b| {
+        c.bench_function("STUN/BenchmarkUnknownAttributes/GetFrom", |b| {
             b.iter(|| {
                 attrs.get_from(&m).unwrap();
                 attrs.0.clear();
@@ -621,7 +621,7 @@ fn benchmark_xor(c: &mut Criterion) {
     r.fill(&mut a);
     r.fill(&mut d);
     let mut dst = [0u8; 1024];
-    c.bench_function("BenchmarkXOR", |b| {
+    c.bench_function("STUN/BenchmarkXOR", |b| {
         b.iter(|| {
             let _ = xor_bytes(&mut dst, &a, &d);
         })
@@ -632,7 +632,7 @@ fn benchmark_xoraddr(c: &mut Criterion) {
     {
         let mut m = Message::new();
         let ip = "192.168.1.32".parse().unwrap();
-        c.bench_function("BenchmarkXORMappedAddress_AddTo", |b| {
+        c.bench_function("STUN/BenchmarkXORMappedAddress_AddTo", |b| {
             b.iter(|| {
                 let addr = XorMappedAddress { ip, port: 3654 };
                 addr.add_to(&mut m).unwrap();
@@ -649,7 +649,7 @@ fn benchmark_xoraddr(c: &mut Criterion) {
         let addr_value = [0, 1, 156, 213, 244, 159, 56, 174]; //hex.DecodeString("00019cd5f49f38ae")
         m.add(ATTR_XORMAPPED_ADDRESS, &addr_value);
         let mut addr = XorMappedAddress::default();
-        c.bench_function("BenchmarkXORMappedAddress_GetFrom", |b| {
+        c.bench_function("STUN/BenchmarkXORMappedAddress_GetFrom", |b| {
             b.iter(|| {
                 addr.get_from(&m).unwrap();
             })

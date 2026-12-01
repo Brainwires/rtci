@@ -54,19 +54,19 @@ fn benchmark_sender_report(c: &mut Criterion) {
     ///////////////////////////////////////////////////////////////////////////////////////////////
     let mut buf = BytesMut::with_capacity(sr.marshal_size());
     buf.resize(sr.marshal_size(), 0);
-    c.bench_function("SenderReport MarshalTo", |b| {
+    c.bench_function("RTCP/SenderReport MarshalTo", |b| {
         b.iter(|| {
             let _ = sr.marshal_to(&mut buf).unwrap();
         })
     });
 
-    c.bench_function("SenderReport Marshal", |b| {
+    c.bench_function("RTCP/SenderReport Marshal", |b| {
         b.iter(|| {
             let _ = sr.marshal().unwrap();
         })
     });
 
-    c.bench_function("SenderReport Unmarshal", |b| {
+    c.bench_function("RTCP/SenderReport Unmarshal", |b| {
         b.iter(|| {
             let buf = &mut raw.clone();
             let _ = SenderReport::unmarshal(buf).unwrap();
@@ -110,19 +110,19 @@ fn benchmark_receiver_report(c: &mut Criterion) {
     ///////////////////////////////////////////////////////////////////////////////////////////////
     let mut buf = BytesMut::with_capacity(rr.marshal_size());
     buf.resize(rr.marshal_size(), 0);
-    c.bench_function("ReceiverReport MarshalTo", |b| {
+    c.bench_function("RTCP/ReceiverReport MarshalTo", |b| {
         b.iter(|| {
             let _ = rr.marshal_to(&mut buf).unwrap();
         })
     });
 
-    c.bench_function("ReceiverReport Marshal", |b| {
+    c.bench_function("RTCP/ReceiverReport Marshal", |b| {
         b.iter(|| {
             let _ = rr.marshal().unwrap();
         })
     });
 
-    c.bench_function("ReceiverReport Unmarshal", |b| {
+    c.bench_function("RTCP/ReceiverReport Unmarshal", |b| {
         b.iter(|| {
             let buf = &mut raw.clone();
             let _ = ReceiverReport::unmarshal(buf).unwrap();
@@ -146,19 +146,19 @@ fn benchmark_picture_loss_indication(c: &mut Criterion) {
     ///////////////////////////////////////////////////////////////////////////////////////////////
     let mut buf = BytesMut::with_capacity(pli.marshal_size());
     buf.resize(pli.marshal_size(), 0);
-    c.bench_function("PictureLossIndication MarshalTo", |b| {
+    c.bench_function("RTCP/PictureLossIndication MarshalTo", |b| {
         b.iter(|| {
             let _ = pli.marshal_to(&mut buf).unwrap();
         })
     });
 
-    c.bench_function("PictureLossIndication Marshal", |b| {
+    c.bench_function("RTCP/PictureLossIndication Marshal", |b| {
         b.iter(|| {
             let _ = pli.marshal().unwrap();
         })
     });
 
-    c.bench_function("PictureLossIndication Unmarshal", |b| {
+    c.bench_function("RTCP/PictureLossIndication Unmarshal", |b| {
         b.iter(|| {
             let buf = &mut raw.clone();
             let _ = PictureLossIndication::unmarshal(buf).unwrap();
@@ -196,19 +196,19 @@ fn benchmark_transport_layer_nack(c: &mut Criterion) {
     ///////////////////////////////////////////////////////////////////////////////////////////////
     let mut buf = BytesMut::with_capacity(nack.marshal_size());
     buf.resize(nack.marshal_size(), 0);
-    c.bench_function("TransportLayerNack MarshalTo", |b| {
+    c.bench_function("RTCP/TransportLayerNack MarshalTo", |b| {
         b.iter(|| {
             let _ = nack.marshal_to(&mut buf).unwrap();
         })
     });
 
-    c.bench_function("TransportLayerNack Marshal", |b| {
+    c.bench_function("RTCP/TransportLayerNack Marshal", |b| {
         b.iter(|| {
             let _ = nack.marshal().unwrap();
         })
     });
 
-    c.bench_function("TransportLayerNack Unmarshal", |b| {
+    c.bench_function("RTCP/TransportLayerNack Unmarshal", |b| {
         b.iter(|| {
             let buf = &mut raw.clone();
             let _ = TransportLayerNack::unmarshal(buf).unwrap();
@@ -232,19 +232,19 @@ fn benchmark_goodbye(c: &mut Criterion) {
     ///////////////////////////////////////////////////////////////////////////////////////////////
     let mut buf = BytesMut::with_capacity(goodbye.marshal_size());
     buf.resize(goodbye.marshal_size(), 0);
-    c.bench_function("Goodbye MarshalTo", |b| {
+    c.bench_function("RTCP/Goodbye MarshalTo", |b| {
         b.iter(|| {
             let _ = goodbye.marshal_to(&mut buf).unwrap();
         })
     });
 
-    c.bench_function("Goodbye Marshal", |b| {
+    c.bench_function("RTCP/Goodbye Marshal", |b| {
         b.iter(|| {
             let _ = goodbye.marshal().unwrap();
         })
     });
 
-    c.bench_function("Goodbye Unmarshal", |b| {
+    c.bench_function("RTCP/Goodbye Unmarshal", |b| {
         b.iter(|| {
             let buf = &mut raw.clone();
             let _ = Goodbye::unmarshal(buf).unwrap();
@@ -288,19 +288,19 @@ fn benchmark_source_description(c: &mut Criterion) {
     ///////////////////////////////////////////////////////////////////////////////////////////////
     let mut buf = BytesMut::with_capacity(sdes.marshal_size());
     buf.resize(sdes.marshal_size(), 0);
-    c.bench_function("SourceDescription MarshalTo", |b| {
+    c.bench_function("RTCP/SourceDescription MarshalTo", |b| {
         b.iter(|| {
             let _ = sdes.marshal_to(&mut buf).unwrap();
         })
     });
 
-    c.bench_function("SourceDescription Marshal", |b| {
+    c.bench_function("RTCP/SourceDescription Marshal", |b| {
         b.iter(|| {
             let _ = sdes.marshal().unwrap();
         })
     });
 
-    c.bench_function("SourceDescription Unmarshal", |b| {
+    c.bench_function("RTCP/SourceDescription Unmarshal", |b| {
         b.iter(|| {
             let buf = &mut raw.clone();
             let _ = SourceDescription::unmarshal(buf).unwrap();
@@ -345,14 +345,14 @@ fn benchmark_compound(c: &mut Criterion) {
         2
     );
 
-    c.bench_function("Compound Unmarshal", |b| {
+    c.bench_function("RTCP/Compound Unmarshal", |b| {
         b.iter(|| {
             let mut buf = raw.clone();
             let _ = rtci_rtcp::packet::unmarshal(&mut buf).unwrap();
         })
     });
 
-    c.bench_function("Compound Marshal", |b| {
+    c.bench_function("RTCP/Compound Marshal", |b| {
         b.iter(|| {
             let _ = rtci_rtcp::packet::marshal(&packets).unwrap();
         })

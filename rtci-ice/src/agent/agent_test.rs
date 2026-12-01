@@ -3013,3 +3013,73 @@ fn test_fail_closed_agent_withholds_a_host_candidate_past_the_name_cap() -> Resu
     a.close()?;
     Ok(())
 }
+
+/// An ICE restart drops the old generation's candidates, and the names they gave with them: a
+/// query left pending kept the failed-check gate open, and its answer added a candidate of the
+/// old generation.
+#[test]
+fn test_a_restart_cancels_pending_mdns_queries() -> Result<()> {
+    let base = Instant::now();
+    let (mut agent, late_answer) = agent_with_answered_mdns_query(base)?;
+    assert_eq!(
+        agent.mdns_queries.len(),
+        1,
+        "precondition: a query is pending"
+    );
+
+    agent.restart(base, String::new(), String::new(), true)?;
+    assert!(agent.mdns_queries.is_empty(), "the query is dropped");
+    assert_eq!(agent.pending_mdns_candidates().count(), 0);
+
+    let _ = agent.handle_read(TaggedBytesMut {
+        now: base,
+        transport: TransportContext {
+            local_addr: "0.0.0.0:5353".parse().unwrap(),
+            peer_addr: "10.0.0.9:5353".parse().unwrap(),
+            transport_protocol: TransportProtocol::UDP,
+            ecn: None,
+        },
+        message: late_answer.message,
+    });
+    assert!(
+        agent.remote_candidates.is_empty(),
+        "an answer for the old generation added a candidate"
+    );
+    Ok(())
+}
+
+/// A `.local` candidate signalled again is not looked up again, whether its query is pending
+/// or it has resolved.
+#[test]
+fn test_a_repeated_mdns_candidate_is_queried_once() -> Result<()> {
+    let base = Instant::now();
+    let candidate = || {
+        unmarshal_candidate(&format!(
+            "1 1 udp 2113939711 {MDNS_TEST_NAME} 61163 typ host"
+        ))
+    };
+    let (mut agent, answer) = agent_with_answered_mdns_query(base)?;
+    for _ in 0..2 {
+        agent.add_remote_candidate(candidate()?)?;
+    }
+    assert_eq!(agent.mdns_queries.len(), 1, "one query for the name");
+
+    let _ = agent.handle_read(TaggedBytesMut {
+        now: base,
+        transport: TransportContext {
+            local_addr: "0.0.0.0:5353".parse().unwrap(),
+            peer_addr: "10.0.0.9:5353".parse().unwrap(),
+            transport_protocol: TransportProtocol::UDP,
+            ecn: None,
+        },
+        message: answer.message,
+    });
+    assert_eq!(agent.remote_candidates.len(), 1, "precondition: resolved");
+    agent.add_remote_candidate(candidate()?)?;
+    assert!(
+        agent.mdns_queries.is_empty(),
+        "a resolved name is not queried again"
+    );
+    assert_eq!(agent.remote_candidates.len(), 1);
+    Ok(())
+}

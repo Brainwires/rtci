@@ -6,10 +6,10 @@ Verdicts and classes are defined in `RULES.md`.
 
 ## Arithmetic
 
-- MUST rows: 5771; `n/a` (the clause does not bind this engine): 554; rows that
-  apply: 5217.
-- RFC behaviour tested (`tested` + `setting` + `conflict`): 5217 of 5217 (100.0 %).
-- Tested as the default (`tested`): 5177 of 5217 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
+- MUST rows: 5771; `n/a` (the clause does not bind this engine): 542; rows that
+  apply: 5229.
+- RFC behaviour tested (`tested` + `setting` + `conflict`): 5229 of 5229 (100.0 %).
+- Tested as the default (`tested`): 5189 of 5229 (99.2 %); `setting`: 28; `conflict` (two specifications, or two clauses of one, conflict; the governing form is the default): 12.
 - Open (not tested in any form): 0: 0 untested, 0 partial, 0 missing, 0 violated.
 
 | Class | Meaning | Rows | of them owned by a running agent |
@@ -86,7 +86,7 @@ Sorted by class, then owner, size and ID.
 
 ## Closed since classified
 
-185 rows: 79 of class B, 60 of class C, 13 of class D, 8 of class E, 25 of class F. The note of each row says how it was closed.
+202 rows: 88 of class B, 62 of class C, 19 of class D, 8 of class E, 25 of class F. The note of each row says how it was closed.
 
 | ID | File | Clause | Class | Verdict now |
 |---|---|---|---|---|
@@ -100,6 +100,9 @@ Sorted by class, then owner, size and ID.
 | RFC6464-3-7 | `rfc6464.md` | With RFC 2198 redundancy the level describes the primary encoding | B | tested |
 | RFC6544-4.1-9 | `rfc6544.md` | TCP STUN transactions are paced one per Ta | B | tested |
 | RFC6544-7-1 | `rfc6544.md` | TCP and UDP pairs share one checklist, checked in priority order | B | tested |
+| RFC6762-21-1 | `rfc6762.md` | Do not append .local. to multi-label relative names | B | tested |
+| RFC6762-5.2-9 | `rfc6762.md` | Queries are sent from UDP source port 5353 | B | tested |
+| RFC6762-6.2-1 | `rfc6762.md` | An address response carries all addresses valid on the sending ... | B | tested |
 | RFC6904-4.1-3 | `rfc6904.md` | Offer best-effort only when lack of confidentiality is acceptable | B | tested |
 | RFC6904-5-2 | `rfc6904.md` | Strong authentication where forged guessable header bits could matter | B | tested |
 | RFC7742-6.1-2 | `rfc7742.md` | VP8 encoders respect the receiver's max-fr and max-fs | B | tested |
@@ -128,14 +131,17 @@ Sorted by class, then owner, size and ID.
 | RFC8446-D.2-1 | `rfc8446.md` | If the "supported_versions" extension is present, the server MUST ... | B | tested |
 | RFC8446-D.2-2 | `rfc8446.md` | If the "supported_versions" extension is not present, the server MUST ... | B | tested |
 | RFC8446-D.2-5 | `rfc8446.md` | A client that attempts to send 0-RTT data MUST fail a connection if ... | B | tested |
+| RFC8489-10-2 | `rfc8489.md` | Client using the mechanism retries on the alternate server, same ... | B | tested |
 | RFC8489-11-2 | `rfc8489.md` | DTLS never with RFC 3489; cookie-less messages over DTLS invalid | B | tested |
 | RFC8489-6.2.3-3 | `rfc8489.md` | Verify the server certificate and identity (RFC 6125) before sending | B | tested |
+| RFC8834-4.7-1 | `rfc8834.md` | Symmetric RTP/RTCP (RFC 4961): send from the port it receives on | B | tested |
 | RFC8839-5.4-2 | `rfc8839.md` | Every data stream has an ice-ufrag and an ice-pwd | B | tested |
 | RFC8841-10.2-3 | `rfc8841.md` | TCP/DTLS/SCTP offers carry a=connection:new | B | tested |
 | RFC8841-9.5-1 | `rfc8841.md` | a=setup:holdconn is not used (TCP/DTLS/SCTP) | B | tested |
 | RFC8852-5-2 | `rfc8852.md` | The identifiers have integrity and source authentication | B | tested |
 | RFC8858-4.2-3 | `rfc8858.md` | With rtcp-mux-only, an a=rtcp attribute carries the RTP port's ... | B | tested |
 | RFC8859-A-12 | `rfc8859.md` | rtcp (port attribute): TRANSPORT | B | tested |
+| RFC8888-3-3 | `rfc8888.md` | Receiver records arrival time at the earliest opportunity | B | tested |
 | RFC9143-7.1.2-1 | `rfc9143.md` | b= lines in bundled sections follow RFC 8859 | B | tested |
 | RFC9143-7.2.1-1 | `rfc9143.md` | A bundle-only section is not suggested as the offerer-tagged one | B | tested |
 | RFC9143-9.3.1.1-3 | `rfc9143.md` | Initial offer: the RTCP address:port is unique per bundled RTP section | B | tested |
@@ -163,12 +169,15 @@ Sorted by class, then owner, size and ID.
 | RFC9846-4.4.2-1 | `rfc8446.md` | In the absence of some other specification to the contrary, servers ... | B | tested |
 | RFC9846-4.7.3-1 | `rfc8446.md` | Until receiving a subsequent KeyUpdate from the peer, the sender MUST ... | B | tested |
 | RFC9846-6.1-1 | `rfc8446.md` | close_notify: This alert MUST be sent with AlertLevel=warning. | B | tested |
+| STATS-8.20-bytesDiscardedOnSend | `w3c-webrtc-stats.md` | bytesDiscardedOnSend: bytes dropped by socket errors | B | tested |
+| STATS-8.20-packetsDiscardedOnSend | `w3c-webrtc-stats.md` | packetsDiscardedOnSend: packets dropped by socket errors | B | tested |
 | WEBRTC-4.4.1.5-12 | `w3c-webrtc-pc.md` | The ICE agent's server list becomes iceServers | B | tested |
 | WEBRTC-5.2-35 | `w3c-webrtc-pc.md` | replaceTrack: runs on the operations chain; no-op once the connection ... | B | tested |
 | WEBRTC-5.6-4 | `w3c-webrtc-pc.md` | Gathering finished: add a=end-of-candidates to the pending and ... | B | tested |
 | WEBRTC-5.6-5 | `w3c-webrtc-pc.md` | Gathering finished: an icecandidate event with an empty candidate ... | B | tested |
 | WEBRTC-5.6-6 | `w3c-webrtc-pc.md` | No generation still gathering: state "complete", gatheringstatechange ... | B | tested |
 | WEBRTC-5.6-7 | `w3c-webrtc-pc.md` | After "complete": an icecandidate event with a null candidate | B | tested |
+| WEBRTC-EXT-16-1 | `w3c-webrtc-extensions.md` | RTCConfiguration.targetLatency ("lowest" default, "none") | B | tested |
 | RFC3264-5.1-13 | `rfc3264.md` | A ptime attribute is greater than zero | C | tested |
 | RFC3611-4.7.1-1 | `rfc3611.md` | Loss rate and discard rate are populated; zero if no packets were ... | C | tested |
 | RFC4585-3.5.4-2 | `rfc4585.md` | avg_rtcp_size is updated for every RTCP packet sent or received, ... | C | tested |
@@ -194,6 +203,8 @@ Sorted by class, then owner, size and ID.
 | RFC8108-5.4.1-4 | `rfc8108.md` | Feedback that needs a consistent SSRC (TMMBR set and remove) uses the ... | C | tested |
 | RFC8122-6.2-5 | `rfc8122.md` | Server ends with bad_certificate when the client sends none or a ... | C | tested |
 | RFC8122-6.2-6 | `rfc8122.md` | An offerer with passive or actpass listens as soon as it sends the ... | C | tested |
+| RFC8445-5.1.1.1-4 | `rfc8445.md` | Loopback addresses are not candidate addresses | C | tested |
+| RFC8445-5.1.1.1-8 | `rfc8445.md` | With privacy addresses, do not gather IPv6 link-local host candidates | C | tested |
 | RFC8445-5.1.1.4-1 | `rfc8445.md` | Keep srflx / relayed candidates alive until ICE completes | C | tested |
 | RFC8445-5.1.2-1 | `rfc8445.md` | Each candidate of a stream has a unique priority in 1..2^31-1 | C | tested |
 | RFC8445-5.1.2.1-5 | `rfc8445.md` | Several candidates of one type: each has a unique local preference | C | tested |
@@ -237,7 +248,13 @@ Sorted by class, then owner, size and ID.
 | RFC6544-4.5-4 | `rfc6544.md` | TCP default candidate: include a=setup and a=connection (RFC 4145) | D | tested |
 | RFC6544-6.1-3 | `rfc6544.md` | Keep a connection made in parallel if it matches the new offer; else ... | D | tested |
 | RFC6544-9.1-1 | `rfc6544.md` | Updated offer uses RFC 4145 attributes to say the existing connection ... | D | tested |
+| RFC8445-5.1.1.1-5 | `rfc8445.md` | No IPv4-compatible IPv6 or IPv6 site-local candidates | D | tested |
+| RFC8445-5.1.1.1-7 | `rfc8445.md` | With an RFC 7721 privacy address, do not gather trackable addresses ... | D | tested |
 | RFC8445-5.1.1.4-2 | `rfc8445.md` | Keep srflx bindings alive with Binding requests to the server | D | tested |
+| RFC8828-5.2-2 | `rfc8828.md` | Mode 2: follow the kernel routing table | D | tested |
+| RFC8828-5.2-3 | `rfc8828.md` | Mode 2: with an enterprise TURN server, the preferred route is ... | D | tested |
+| RFC8828-5.2-4 | `rfc8828.md` | Mode 2: the chosen interface's private IPv4 and IPv6 addresses are ... | D | tested |
+| RFC8828-5.2-7 | `rfc8828.md` | Mode 1 is not used without user consent | D | tested |
 | RFC8835-3.5-3 | `rfc8835.md` | SCTP I-DATA (RFC 8260) | D | tested |
 | RFC8835-3.5-6 | `rfc8835.md` | Protocol identification in the DTLS handshake (ALPN webrtc / ... | D | tested |
 | RFC8839-4.3.4-3 | `rfc8839.md` | Failed checklist: controlling agent offers the stream with port zero | D | n/a |

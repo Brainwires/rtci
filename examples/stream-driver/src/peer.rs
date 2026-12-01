@@ -18,6 +18,23 @@
 //! ICE-TCP listener is kept (RFC 8842 asks a new 3-tuple of unordered transports only), and
 //! its server-reflexive and TURN gathering follow the new host candidates by themselves.
 //!
+//! # Addresses
+//!
+//! The UDP sockets are bound on [`PeerDriverConfig::addresses`], or, with
+//! [`PeerDriverConfig::address_selection`], on the addresses selected from the runtime's
+//! interface list ([`crate::runtime::Runtime::interfaces`], [`crate::sockets::select_addresses`])
+//! at every gathering: an ICE restart, even one that keeps the DTLS association, gathers on the
+//! addresses the host has then, retiring the sockets of addresses it no longer has.
+//!
+//! # STUN and TURN
+//!
+//! The engine gathers server-reflexive and relayed (TURN over UDP) candidates itself, sending
+//! from the bases of the driver's host candidates; the driver sends what it writes from the
+//! socket of that base and hands back what arrives. A socket the engine's TURN client still
+//! uses (`RTCPeerConnection::turn_local_addresses_in_use`: an allocation, an Allocate, a
+//! release under way) is kept open after ICE is done with it, and
+//! [`PeerDriver::shutdown`] waits for the releases (RFC 8656 section 8).
+//!
 //! With `SettingEngineBuilder::with_dtls_new_association_on_previous_addresses(true)` the
 //! engine keeps the candidates and fires no event: the driver keeps its sockets and gives their
 //! candidates to each new ICE generation again.
@@ -111,7 +128,7 @@ pub use crate::mdns_io::{
     MDNS_MULTICAST_IPV6, process_mdns_rate_limit, set_process_mdns_rate_limit,
 };
 use crate::runtime::{self, AsyncUdpSocket, JoinHandle, Runtime, Transmit};
-use crate::sockets::{self, PortRange};
+use crate::sockets::{self, AddressSelection, PortRange};
 use crate::{DriverConfig, DriverInput, StreamDriver};
 use bytes::BytesMut;
 use rtci::ice::mdns::{MulticastDnsMode, MulticastDnsPublishing};
@@ -128,7 +145,7 @@ use rtci::peer_connection::transport::{
 };
 use rtci::sansio::Protocol;
 use rtci::shared::error::{Error, IoError, Result};
-use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+use rtci::shared::{EcnCodepoint, TaggedBytesMut, TransportContext, TransportProtocol};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::io;
@@ -138,11 +155,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-/// A datagram a socket of the driver received: its local address, the sender, the bytes.
-type Received = (SocketAddr, SocketAddr, Vec<u8>);
+/// A datagram a socket of the driver received: its local address, the sender, the bytes, and
+/// when the reader took it off the socket (the runtime's clock; RFC 8888 section 3: "the
+/// arrival time at the receiver needs to be recorded at the earliest available opportunity").
+struct Received {
+    /// The local address it arrived at (the group's, for mDNS, where the socket reports it).
+    local: SocketAddr,
+    /// The sender.
+    peer: SocketAddr,
+    /// The datagram.
+    data: Vec<u8>,
+    /// When the reader took it off the socket.
+    at: Instant,
+    /// The ECN codepoint of its IP header, where the socket reports it.
+    ecn: Option<u8>,
+}
 
 /// What a [`PeerDriver`] binds.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PeerDriverConfig {
     /// The local addresses that get a host candidate: one UDP socket per address for each
     /// transport.
@@ -177,9 +208,80 @@ pub struct PeerDriverConfig {
     /// addresses get no mDNS and their `.local` names are not published. `true` does what other
     /// systems always do, with one warning per process. Ignored on other systems.
     pub mdns_on_loopback_on_windows: bool,
+    /// Choose [`addresses`](Self::addresses) from the host's interfaces
+    /// ([`crate::runtime::Runtime::interfaces`]) instead, again at every gathering: the first
+    /// local description's, each ICE restart's, each new set of candidates a transport needs.
+    /// An ICE restart then gathers on the addresses the host has at that moment (a laptop that
+    /// moved to another network). A selection that finds no address, or an interface list that
+    /// cannot be read, keeps the previous addresses. `None` (the default of [`Self::on`]): the
+    /// addresses given.
+    pub address_selection: Option<AddressSelection>,
+    /// With an [`address_selection`](Self::address_selection): how often the driver reads the
+    /// host's interfaces between gatherings (RFC 8445 section 5.1.1.4: "ICE agents SHOULD
+    /// monitor the interfaces", RFC8445-5.1.1.4-3). When the selected addresses change it
+    /// closes the sockets of the addresses that went, restarts ICE
+    /// (`RTCPeerConnection::restart_ice`: negotiation is needed, and the new generation
+    /// gathers on the addresses the host has then) and tells the connection the network
+    /// changed (`RTCPeerConnection::network_changed`: mDNS starts over, RFC 6762 sections 8,
+    /// 10.2, and its first questions ask for a unicast response, section 5.4), and reports
+    /// [`PeerDriverEvent::AddressesChanged`]. A wake from sleep seen meanwhile (the wall clock
+    /// moved further than the monotonic one, which stops in suspend on Linux and macOS) is
+    /// told to the connection too ([`PeerDriverEvent::NetworkChanged`]). `None` (the default of
+    /// [`Self::on`]): no monitoring; [`Self::on_interfaces`]: every 2 seconds.
+    /// [`PeerDriver::network_changed`] is the same check on the application's word (an
+    /// operating system notification).
+    pub interface_check_interval: Option<Duration>,
 }
 
 impl PeerDriverConfig {
+    /// With [`addresses`](Self::addresses).
+    #[must_use]
+    pub fn with_addresses(mut self, addresses: Vec<IpAddr>) -> Self {
+        self.addresses = addresses;
+        self
+    }
+    /// With a [`udp_port_range`](Self::udp_port_range).
+    #[must_use]
+    pub fn with_udp_port_range(mut self, udp_port_range: PortRange) -> Self {
+        self.udp_port_range = Some(udp_port_range);
+        self
+    }
+    /// With the TCP side's settings ([`streams`](Self::streams)).
+    #[must_use]
+    pub fn with_streams(mut self, streams: DriverConfig) -> Self {
+        self.streams = streams;
+        self
+    }
+    /// With a [`retired_socket_linger`](Self::retired_socket_linger).
+    #[must_use]
+    pub fn with_retired_socket_linger(mut self, retired_socket_linger: Duration) -> Self {
+        self.retired_socket_linger = retired_socket_linger;
+        self
+    }
+    /// With a budget of its own ([`mdns_rate_limit`](Self::mdns_rate_limit)).
+    #[must_use]
+    pub fn with_mdns_rate_limit(mut self, mdns_rate_limit: MdnsRateLimit) -> Self {
+        self.mdns_rate_limit = Some(mdns_rate_limit);
+        self
+    }
+    /// Whether the mDNS sockets are bound ([`mdns_sockets`](Self::mdns_sockets)).
+    #[must_use]
+    pub fn with_mdns_sockets(mut self, mdns_sockets: bool) -> Self {
+        self.mdns_sockets = mdns_sockets;
+        self
+    }
+    /// See [`mdns_on_loopback_on_windows`](Self::mdns_on_loopback_on_windows).
+    #[must_use]
+    pub fn with_mdns_on_loopback_on_windows(mut self, mdns_on_loopback_on_windows: bool) -> Self {
+        self.mdns_on_loopback_on_windows = mdns_on_loopback_on_windows;
+        self
+    }
+    /// With an [`address_selection`](Self::address_selection).
+    #[must_use]
+    pub fn with_address_selection(mut self, address_selection: AddressSelection) -> Self {
+        self.address_selection = Some(address_selection);
+        self
+    }
     /// Host candidates on `addresses`, any free port. With a loopback address and mDNS on
     /// Windows, see the module documentation: mDNS sent on loopback leaves a stale
     /// destination-cache route for the group after the process, so by default the driver sends
@@ -193,7 +295,28 @@ impl PeerDriverConfig {
             mdns_rate_limit: None,
             mdns_sockets: true,
             mdns_on_loopback_on_windows: false,
+            address_selection: None,
+            interface_check_interval: None,
         }
+    }
+
+    /// Host candidates on the addresses `selection` chooses from the host's interfaces, read
+    /// again at every gathering ([`address_selection`](Self::address_selection)), any free
+    /// port.
+    pub fn on_interfaces(selection: AddressSelection) -> Self {
+        Self {
+            address_selection: Some(selection),
+            interface_check_interval: Some(Duration::from_secs(2)),
+            ..Self::on(Vec::new())
+        }
+    }
+
+    /// With an [`interface_check_interval`](Self::interface_check_interval) (`None`: no
+    /// monitoring).
+    #[must_use]
+    pub fn with_interface_check_interval(mut self, interval: Option<Duration>) -> Self {
+        self.interface_check_interval = interval;
+        self
     }
 
     /// Whether this configuration keeps IPv4 mDNS off loopback addresses on this system: on
@@ -251,6 +374,7 @@ pub enum MdnsStage {
 /// Something the driver itself reports to the application ([`PeerDriver::poll_driver_event`]),
 /// beside the connection's own events.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerDriverEvent {
     /// The driver cannot send mDNS for a family: the socket could not be bound, or the system
     /// refused its sends. Told once until it works again. Its names are no longer published
@@ -264,6 +388,20 @@ pub enum PeerDriverEvent {
         /// The family: IPv6 (`true`) or IPv4.
         ipv6: bool,
     },
+    /// The host's selected addresses changed ([`PeerDriverConfig::interface_check_interval`]):
+    /// the sockets of `removed` are closed, ICE is restarted (answer the negotiation-needed
+    /// event with an offer), and the connection was told the network changed.
+    AddressesChanged {
+        /// Addresses the host has now that it had not.
+        added: Vec<IpAddr>,
+        /// Addresses the host no longer has.
+        removed: Vec<IpAddr>,
+    },
+    /// The host woke from sleep, or the application said the network changed
+    /// ([`PeerDriver::network_changed`]), with the same addresses: the connection was told
+    /// (`RTCPeerConnection::network_changed`: mDNS starts over, its first questions asking for
+    /// a unicast response, RFC 6762 section 5.4).
+    NetworkChanged,
 }
 
 /// The first wait before the driver tries an mDNS socket again after a failure.
@@ -426,7 +564,20 @@ struct HostSocket {
     /// Counted in [`PeerDriver::unmarked_sockets`] (the platform refused to mark it: its
     /// datagrams leave unmarked).
     counted_unmarked: bool,
+    /// The Don't Fragment state set on it: `None` while it has the system's default (no
+    /// datagram asked for DF yet), or once the platform refused the option.
+    dont_fragment: Option<bool>,
+    /// The platform refused to set Don't Fragment: its datagrams keep the system's default.
+    dont_fragment_refused: bool,
     reader: Box<dyn JoinHandle>,
+}
+
+impl HostSocket {
+    /// Whether it serves its transport's current generation: not retired, and not closing
+    /// (a rolled-back generation's socket kept open only for the engine's TURN release).
+    fn serves(&self) -> bool {
+        self.retired_for.is_none() && self.close_at.is_none()
+    }
 }
 
 impl Drop for HostSocket {
@@ -479,6 +630,15 @@ pub struct PeerDriver {
     unmarked_sockets: u64,
     /// Datagrams sent, by the TOS / Traffic Class their socket had ([`Self::sent_by_traffic_class`]).
     sent_by_traffic_class: std::collections::BTreeMap<u8, u64>,
+    /// The latest time given to the engine with a datagram or a timeout: a received datagram's
+    /// time is never earlier ([`Self::feed`]).
+    engine_time: Instant,
+    /// The selected addresses the interface monitor last saw (`None`: not yet).
+    monitored: Option<Vec<IpAddr>>,
+    /// When the monitor reads the interfaces next.
+    next_interface_check: Option<Instant>,
+    /// The monotonic and wall clocks at the monitor's last look, for wake detection.
+    wall_mark: Option<(Instant, std::time::SystemTime)>,
 }
 
 impl PeerDriver {
@@ -503,6 +663,7 @@ impl PeerDriver {
         let mut pc = pc;
         pc.set_multicast_dns_destination_reported(true);
         let virtual_clock = runtime.virtual_clock();
+        let runtime_now = runtime.now();
         let (datagrams_tx, datagrams) = async_channel::unbounded();
         let (mdns_tx, mdns_rx) = async_channel::bounded(MAX_QUEUED_MDNS_RECEIVED);
         Self {
@@ -536,12 +697,29 @@ impl PeerDriver {
             config,
             unmarked_sockets: 0,
             sent_by_traffic_class: std::collections::BTreeMap::new(),
+            engine_time: runtime_now,
+            monitored: None,
+            next_interface_check: None,
+            wall_mark: None,
         }
     }
 
     /// The runtime the driver runs on.
     pub fn runtime(&self) -> &Arc<dyn Runtime> {
         &self.runtime
+    }
+
+    /// The connection's `targetLatency` (webrtc-extensions section 16), which the driver, as
+    /// what sets up the network link, reads: "lowest" asks it to optimise latency, with "a
+    /// technique like network slicing" (ETSI TS 128 530) where one is available. None is: the
+    /// socket interfaces the driver uses on Linux, macOS, Windows and the BSDs expose no
+    /// network slice or latency class to a process (on Android a slice is requested through
+    /// `ConnectivityManager`, outside any socket). The driver's sockets are therefore the same
+    /// under both values; DSCP marking (RFC 8837) is the engine's per flow either way.
+    pub fn target_latency(
+        &self,
+    ) -> rtci::peer_connection::configuration::RTCConfigurationTargetLatency {
+        self.pc.get_configuration().target_latency()
     }
 
     /// The peer connection.
@@ -683,9 +861,17 @@ impl PeerDriver {
     /// Ends the connection and the driver in order: closes the connection, sends what it
     /// writes on closing (the mDNS goodbyes of its published names, RFC 6762 section 10.1:
     /// records with TTL 0, so that the link's caches drop them at once instead of holding them
-    /// for their 120 s; draft-ietf-mmusic-mdns-ice-candidates section 7.1), waiting up to
-    /// `linger` for the mDNS budget to let them go, then closes every socket of the driver,
-    /// which leaves the mDNS groups. The driver is not to be stepped afterwards.
+    /// for their 120 s; draft-ietf-mmusic-mdns-ice-candidates section 7.1; and the deletion of
+    /// each of the engine's TURN allocations over UDP, a Refresh of LIFETIME 0, RFC 8656
+    /// section 8), waiting up to `linger` for the mDNS budget to let the goodbyes go and for
+    /// the TURN releases to be answered (the closed connection retransmits them, RFC 8489
+    /// section 6.2.1, and reads their answers from the driver's sockets:
+    /// `OnTurnAllocationReleased` for each, in [`poll_event`](Self::poll_event)), then closes
+    /// every socket of the driver, which leaves the mDNS groups. A server whose allocation is
+    /// deleted at once accepts a new one from the same address and port at once (RFC 8656
+    /// section 7.2: a live allocation on a 5-tuple refuses another with 437). An application
+    /// that ends on a signal (SIGTERM, SIGINT) calls this from its handler. The driver is not
+    /// to be stepped afterwards.
     ///
     /// Dropping a driver that was not shut down does what can be done without waiting (see
     /// [`Drop`](#impl-Drop-for-PeerDriver)).
@@ -701,13 +887,16 @@ impl PeerDriver {
         loop {
             self.flush()?;
             let now = self.runtime.now();
-            let Some(next) = self.mdns_egress.next_ready(now) else {
-                break;
-            };
-            if now >= until {
+            let mdns_waiting = self.mdns_egress.next_ready(now).is_some();
+            // The closed connection keeps a timer exactly while a TURN transaction is left.
+            let turn_waiting = self.pc.poll_timeout().is_some()
+                && !self.pc.turn_local_addresses_in_use().is_empty();
+            if now >= until || !(mdns_waiting || turn_waiting) {
                 break;
             }
-            self.runtime.sleep_until(next.min(until)).await;
+            // Reads the sockets (the releases' answers), runs the timers (their
+            // retransmissions), and lets the budget's goodbyes go.
+            self.step(until - now).await?;
         }
         // Closing a socket leaves its groups (the system drops its memberships).
         self.mdns_sockets = None;
@@ -729,6 +918,7 @@ impl PeerDriver {
             .poll_timeout()
             .into_iter()
             .chain(self.mdns_egress.next_ready(now))
+            .chain(self.next_interface_check)
             .fold(now + wait, Instant::min)
             .max(now);
         let woke = {
@@ -751,18 +941,18 @@ impl PeerDriver {
             .await
         };
         match woke {
-            Woke::Datagram((local, peer, data)) => {
-                self.feed(local, peer, data);
-                while let Ok((local, peer, data)) = self.datagrams.try_recv() {
-                    self.feed(local, peer, data);
+            Woke::Datagram(received) => {
+                self.feed(received);
+                while let Ok(received) = self.datagrams.try_recv() {
+                    self.feed(received);
                 }
             }
-            Woke::Mdns((local, peer, data)) => {
+            Woke::Mdns(received) => {
                 self.mdns_received += 1;
-                self.feed(local, peer, data);
-                while let Ok((local, peer, data)) = self.mdns_rx.try_recv() {
+                self.feed(received);
+                while let Ok(received) = self.mdns_rx.try_recv() {
                     self.mdns_received += 1;
-                    self.feed(local, peer, data);
+                    self.feed(received);
                 }
             }
             Woke::Stream(input) => self.feed_stream(input),
@@ -770,25 +960,25 @@ impl PeerDriver {
         }
         // The engine's timers; one that fails is the connection's to report (its states).
         let now = self.runtime.now();
+        self.engine_time = self.engine_time.max(now);
         let _ = self.pc.handle_timeout(now);
-        self.sockets
-            .retain(|s| s.close_at.is_none_or(|close_at| close_at > now));
+        self.close_due_sockets(now);
+        self.check_interfaces(now, false);
         self.flush()
     }
 
-    fn feed(&mut self, local: SocketAddr, peer: SocketAddr, data: Vec<u8>) {
+    /// Hands a received datagram to the engine, with the time the reader took it off the
+    /// socket (RFC 8888 section 3: arrival "recorded at the earliest available opportunity",
+    /// not when the application next steps the driver) and the ECN codepoint the socket
+    /// reported (RFC 6679 section 7.2.1: receivers "listen for ECT/CE"). The time is never
+    /// earlier than one the engine was already given: a datagram that waited in the queue
+    /// while the previous step ran is stamped with that step's time.
+    fn feed(&mut self, received: Received) {
+        let now = received.at.max(self.engine_time);
+        self.engine_time = now;
         // A datagram the engine cannot take (a stray, a late one) is its business, not the
         // driver's: it goes on.
-        let _ = self.pc.handle_read(TaggedBytesMut {
-            now: self.runtime.now(),
-            transport: TransportContext {
-                local_addr: local,
-                peer_addr: peer,
-                ecn: None,
-                transport_protocol: TransportProtocol::UDP,
-            },
-            message: BytesMut::from(&data[..]),
-        });
+        let _ = self.pc.handle_read(tagged(&received, now));
     }
 
     fn feed_stream(&mut self, input: DriverInput) {
@@ -833,6 +1023,23 @@ impl PeerDriver {
             self.unsent += 1;
             return;
         };
+        // The engine's Don't Fragment for this datagram (RFC 8261 section 5; RFC 9260 section
+        // 6.9: a fragment made before a path MTU reduction is sent fragmentable), set on the
+        // socket when it differs from the socket's state. A socket keeps the system's default
+        // until a datagram first asks for DF.
+        let dont_fragment = self.pc.dont_fragment(&datagram);
+        if !host.dont_fragment_refused
+            && host.dont_fragment != Some(dont_fragment)
+            && (dont_fragment || host.dont_fragment.is_some())
+        {
+            match host.socket.set_dont_fragment(dont_fragment) {
+                Ok(()) => host.dont_fragment = Some(dont_fragment),
+                Err(_) => {
+                    host.dont_fragment_refused = true;
+                    host.dont_fragment = None;
+                }
+            }
+        }
         // UDP: a datagram the socket cannot take now is lost, as on the wire.
         let result = host.socket.try_send(&Transmit {
             destination: datagram.transport.peer_addr,
@@ -843,10 +1050,10 @@ impl PeerDriver {
         });
         let sent = result.is_ok();
         // A send refused for its size is the one transport indication of RFC 6347 4.1.1.1 /
-        // RFC 9147 section 4.4 these sockets observe: they leave DF to the system's default
-        // and do not read the ICMP error queue (no IP_RECVERR), so an ICMP Packet Too Big
-        // never reaches the driver, and the system fragments locally what exceeds the path
-        // MTU it knows. A refusal names no MTU.
+        // RFC 9147 section 4.4 these sockets observe: they do not read the ICMP error queue
+        // (no IP_RECVERR), so an ICMP Packet Too Big never reaches the driver; a datagram
+        // with DF that exceeds the path MTU the system knows is refused (EMSGSIZE), one
+        // without it is fragmented by the system. A refusal names no MTU.
         let too_big = result.as_ref().is_err_and(refused_for_size);
         // The platform does not mark (RFC 8835 4.2: "appropriate to depart ... on platforms
         // where QoS marking is not implemented"): counted once per socket.
@@ -860,6 +1067,14 @@ impl PeerDriver {
             *self.sent_by_traffic_class.entry(applied).or_default() += 1;
         } else {
             self.unsent += 1;
+            // W3C webrtc-stats 8.20: `packetsDiscardedOnSend` / `bytesDiscardedOnSend` count
+            // the pair's packets "discarded due to socket errors". What the engine sends on
+            // other candidate pairs is STUN only (connectivity checks; RFC 7983 first byte 0
+            // to 3); everything else (DTLS, SRTP / SRTCP, SCTP) is on the selected pair, which
+            // `on_send_discarded` charges. A discard before a pair is selected counts nowhere.
+            if !is_stun(&datagram.message) {
+                self.pc.on_send_discarded(datagram.message.len());
+            }
         }
         if too_big {
             let now = self.runtime.now();
@@ -1041,6 +1256,7 @@ impl PeerDriver {
                     let tx = self.mdns_tx.clone();
                     let dropped = self.mdns_dropped.clone();
                     let reader = self.runtime.spawn(Box::pin(read_loop(
+                        self.runtime.clone(),
                         socket.clone(),
                         local,
                         true,
@@ -1182,7 +1398,7 @@ impl PeerDriver {
             let on: Vec<SocketAddr> = self
                 .sockets
                 .iter()
-                .filter(|s| s.retired_for.is_none() && needed.mids.contains(&s.mid))
+                .filter(|s| s.serves() && needed.mids.contains(&s.mid))
                 .map(|s| s.local)
                 .collect();
             if !on.is_empty() {
@@ -1229,14 +1445,23 @@ impl PeerDriver {
             held.iter()
                 .any(|(address, port)| names_socket(address, *port, *local))
         };
+        let in_use = self.pc.turn_local_addresses_in_use();
+        let now = self.runtime.now();
         for host in self.sockets.iter_mut() {
             if host.retired_for.is_some() && holds(&host.local) {
                 host.retired_for = None;
                 host.close_at = None;
+            } else if host.retired_for.is_none()
+                && !holds(&host.local)
+                && in_use.contains(&host.local)
+            {
+                // The abandoned generation's socket carries a TURN release (or an Allocate the
+                // engine deletes) of the rollback: it closes once that is done.
+                host.close_at = Some(now);
             }
         }
         self.sockets
-            .retain(|s| s.retired_for.is_some() || holds(&s.local));
+            .retain(|s| s.retired_for.is_some() || holds(&s.local) || s.close_at.is_some());
     }
 
     /// A transport begins gathering an ICE generation the driver was not told about: the
@@ -1257,10 +1482,25 @@ impl PeerDriver {
         }) else {
             return Ok(());
         };
+        // With an address selection, the restart gathers on the addresses the host has now:
+        // the sockets of addresses no longer selected are retired for the transport (closed
+        // once a pair on a new one is selected, as on `OnLocalCandidatesNeeded`), and new
+        // addresses get sockets.
+        self.reselect_addresses();
+        let addresses = self.config.addresses.clone();
+        for host in self.sockets.iter_mut().filter(|s| {
+            s.retired_for.is_none()
+                && !addresses.contains(&s.local.ip())
+                && held
+                    .iter()
+                    .any(|c| names_socket(&c.address, c.port, s.local))
+        }) {
+            host.retired_for = Some(ice_transport);
+        }
         let kept: Vec<(SocketAddr, String)> = self
             .sockets
             .iter()
-            .filter(|s| s.retired_for.is_none())
+            .filter(|s| s.serves())
             .filter(|s| {
                 held.iter()
                     .any(|c| names_socket(&c.address, c.port, s.local))
@@ -1275,6 +1515,11 @@ impl PeerDriver {
             self.pc
                 .add_local_candidate(host_candidate(*local, &mid, None)?)?;
         }
+        for ip in addresses {
+            if !kept.iter().any(|(local, _)| local.ip() == ip) {
+                self.open_host_socket(ip, &mid, None)?;
+            }
+        }
         self.end_of_candidates(&mid, None)
     }
 
@@ -1286,11 +1531,7 @@ impl PeerDriver {
     /// As [`flush`](Self::flush).
     pub fn gather(&mut self) -> Result<()> {
         for (mid, index) in self.pc.ice_transport_sections() {
-            if self
-                .sockets
-                .iter()
-                .any(|s| s.retired_for.is_none() && s.mid == mid)
-            {
+            if self.sockets.iter().any(|s| s.serves() && s.mid == mid) {
                 continue;
             }
             self.gather_section(&mid, Some(index))?;
@@ -1301,31 +1542,185 @@ impl PeerDriver {
     /// New sockets, one per configured address, for the transport of section `mid`: their
     /// host candidates, then the end of the generation.
     fn gather_section(&mut self, mid: &str, index: Option<u16>) -> Result<()> {
+        self.reselect_addresses();
         self.prepare_mdns_publishing();
         self.mark_temporary_addresses();
         for ip in self.config.addresses.clone() {
-            let (socket, local) = self.bind_unique_port(ip).map_err(io_error)?;
-            let tx = self.datagrams_tx.clone();
-            let reader = self.runtime.spawn(Box::pin(read_loop(
-                socket.clone(),
-                local,
-                false,
-                move |received| tx.try_send(received).is_ok(),
-                2048,
-            )));
-            self.sockets.push(HostSocket {
-                socket,
-                local,
-                mid: mid.to_owned(),
-                retired_for: None,
-                close_at: None,
-                counted_unmarked: false,
-                reader,
-            });
-            self.pc
-                .add_local_candidate(host_candidate(local, mid, index)?)?;
+            self.open_host_socket(ip, mid, index)?;
         }
         self.end_of_candidates(mid, index)
+    }
+
+    /// A new UDP socket on `ip` for the transport of section `mid`, and its host candidate.
+    fn open_host_socket(&mut self, ip: IpAddr, mid: &str, index: Option<u16>) -> Result<()> {
+        let (socket, local) = self.bind_unique_port(ip).map_err(io_error)?;
+        let tx = self.datagrams_tx.clone();
+        let reader = self.runtime.spawn(Box::pin(read_loop(
+            self.runtime.clone(),
+            socket.clone(),
+            local,
+            false,
+            move |received| tx.try_send(received).is_ok(),
+            2048,
+        )));
+        self.sockets.push(HostSocket {
+            socket,
+            local,
+            mid: mid.to_owned(),
+            retired_for: None,
+            close_at: None,
+            counted_unmarked: false,
+            dont_fragment: None,
+            dont_fragment_refused: false,
+            reader,
+        });
+        self.pc
+            .add_local_candidate(host_candidate(local, mid, index)?)
+    }
+
+    /// With [`PeerDriverConfig::address_selection`]: the addresses the host has now. When they
+    /// changed, the mDNS sockets (joined on the previous addresses' interfaces) are bound again
+    /// at their next use. No address found, or no list: the previous addresses stay.
+    fn reselect_addresses(&mut self) {
+        let Some(selection) = self.effective_selection() else {
+            return;
+        };
+        match selection.select(self.runtime.as_ref(), &self.config.addresses) {
+            Ok(addresses) if !addresses.is_empty() => {
+                if addresses != self.config.addresses {
+                    log::debug!("addresses now {addresses:?}");
+                    self.config.addresses = addresses;
+                    self.mdns_sockets = None;
+                }
+            }
+            Ok(_) => log::debug!("address selection found no address; keeping the previous ones"),
+            Err(e) => log::debug!("interfaces not listed ({e}); keeping the previous addresses"),
+        }
+        self.monitored = Some(self.config.addresses.clone());
+    }
+
+    /// [`PeerDriverConfig::address_selection`] with what the connection itself says: the IP
+    /// addresses of its `turn:` / `turns:` servers as routes for Mode 2 (RFC 8828 section 5.2:
+    /// "the preferred route MUST be through this TURN server"), and one address per family
+    /// for a lite connection (RFC 8445 section 5.2).
+    fn effective_selection(&self) -> Option<AddressSelection> {
+        let mut selection = self.config.address_selection.clone()?;
+        for server in self.pc.get_configuration().ice_servers() {
+            for ip in server.urls.iter().filter_map(|url| turn_server_ip(url)) {
+                if !selection.route_via.contains(&ip) {
+                    selection.route_via.push(ip);
+                }
+            }
+        }
+        if self.pc.is_ice_lite() {
+            selection.one_per_family = true;
+        }
+        Some(selection)
+    }
+
+    /// Gives the user's consent to Mode 1 (every interface, RFC 8828 section 5.2), or takes it
+    /// back ([`AddressSelection::user_consent`]): from the next gathering on (an ICE restart's;
+    /// the interface monitor does not restart ICE for it). Without an address selection it
+    /// changes nothing.
+    pub fn set_user_consent(&mut self, consent: bool) {
+        if let Some(selection) = self.config.address_selection.as_mut() {
+            selection.user_consent = consent;
+            // The monitor takes the new mode's addresses as the base line.
+            self.monitored = None;
+        }
+    }
+
+    /// The application learnt that the network may have changed (an operating system
+    /// notification: wake, link up, address change): the driver reads the interfaces now, as
+    /// the monitor does ([`PeerDriverConfig::interface_check_interval`]), and tells the
+    /// connection (`RTCPeerConnection::network_changed`) even when the addresses are the same.
+    pub fn network_changed(&mut self) {
+        let now = self.runtime.now();
+        self.check_interfaces(now, true);
+    }
+
+    /// The interface monitor ([`PeerDriverConfig::interface_check_interval`]): `forced`, a
+    /// check on the application's word.
+    fn check_interfaces(&mut self, now: Instant, forced: bool) {
+        let interval = self.config.interface_check_interval;
+        if !forced {
+            let Some(interval) = interval else {
+                return;
+            };
+            if self.next_interface_check.is_some_and(|at| now < at) {
+                return;
+            }
+            self.next_interface_check = Some(now + interval);
+        }
+        let woke = self.woke_from_sleep(now);
+        let changed = match (self.effective_selection(), self.monitored.clone()) {
+            // Before the first gathering there is nothing to change.
+            (Some(selection), Some(previous)) if !self.sockets.is_empty() => {
+                match selection.select(self.runtime.as_ref(), &self.config.addresses) {
+                    Ok(current) if !current.is_empty() && current != previous => {
+                        Some((previous, current))
+                    }
+                    _ => None,
+                }
+            }
+            (Some(selection), None) => {
+                if let Ok(current) = selection.select(self.runtime.as_ref(), &self.config.addresses)
+                {
+                    self.monitored = Some(current);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some((previous, current)) = changed {
+            let added: Vec<IpAddr> = current
+                .iter()
+                .copied()
+                .filter(|ip| !previous.contains(ip))
+                .collect();
+            let removed: Vec<IpAddr> = previous
+                .iter()
+                .copied()
+                .filter(|ip| !current.contains(ip))
+                .collect();
+            self.monitored = Some(current);
+            // RFC 8445 section 5.1.1.4: candidates whose base went are invalid; their sockets
+            // close (once the engine's TURN client is done with them).
+            for host in self
+                .sockets
+                .iter_mut()
+                .filter(|s| removed.contains(&s.local.ip()) && s.close_at.is_none())
+            {
+                host.close_at = Some(now);
+            }
+            self.close_due_sockets(now);
+            // A new generation gathers on the addresses the host has now.
+            self.pc.restart_ice();
+            self.pc.network_changed();
+            self.driver_events
+                .push_back(PeerDriverEvent::AddressesChanged { added, removed });
+        } else if woke || forced {
+            self.pc.network_changed();
+            self.driver_events
+                .push_back(PeerDriverEvent::NetworkChanged);
+        }
+    }
+
+    /// Whether the host slept since the monitor's last look: the wall clock moved at least 5
+    /// seconds further than the runtime's monotonic one (which stops in suspend on Linux and
+    /// macOS). Never on a virtual clock.
+    fn woke_from_sleep(&mut self, now: Instant) -> bool {
+        if self.runtime.virtual_clock() {
+            return false;
+        }
+        let wall = std::time::SystemTime::now();
+        let woke = self.wall_mark.is_some_and(|(then, wall_then)| {
+            let monotonic = now.saturating_duration_since(then);
+            let walked = wall.duration_since(wall_then).unwrap_or_default();
+            walked.saturating_sub(monotonic) >= Duration::from_secs(5)
+        });
+        self.wall_mark = Some((now, wall));
+        woke
     }
 
     /// A UDP socket on `ip`; with `QueryAndGather`, one whose port no other socket of the
@@ -1369,9 +1764,38 @@ impl PeerDriver {
         })
     }
 
-    /// Closes the sockets retired for `transport` (it is closed: nothing travels over them).
+    /// Closes the sockets retired for `transport` (it is closed: nothing of ICE travels over
+    /// them), except those the engine's TURN client still uses
+    /// (`RTCPeerConnection::turn_local_addresses_in_use`: a release under way, RFC 8656
+    /// section 8): those are closed by [`step`](Self::step) once it is done.
     fn release(&mut self, transport: RTCTransportId) {
-        self.sockets.retain(|s| s.retired_for != Some(transport));
+        let in_use = self.pc.turn_local_addresses_in_use();
+        let now = self.runtime.now();
+        self.sockets.retain_mut(|s| {
+            if s.retired_for != Some(transport) {
+                return true;
+            }
+            if in_use.contains(&s.local) {
+                s.close_at = Some(now);
+                return true;
+            }
+            false
+        });
+    }
+
+    /// Closes the sockets whose time has come ([`HostSocket::close_at`]) and that the engine's
+    /// TURN client no longer uses.
+    fn close_due_sockets(&mut self, now: Instant) {
+        if !self
+            .sockets
+            .iter()
+            .any(|s| s.close_at.is_some_and(|at| at <= now))
+        {
+            return;
+        }
+        let in_use = self.pc.turn_local_addresses_in_use();
+        self.sockets
+            .retain(|s| s.close_at.is_none_or(|at| at > now) || in_use.contains(&s.local));
     }
 
     /// `transport` selected a pair on a new socket: its retired sockets are closed after
@@ -1446,12 +1870,45 @@ fn host_candidate(local: SocketAddr, mid: &str, index: Option<u16>) -> Result<RT
     Ok(init)
 }
 
+/// The IP address of a `turn:` / `turns:` URL's host, when the host is one (RFC 7065:
+/// `turn:host[:port][?transport=...]`, an IPv6 address in brackets).
+fn turn_server_ip(url: &str) -> Option<IpAddr> {
+    let rest = url
+        .strip_prefix("turn:")
+        .or_else(|| url.strip_prefix("turns:"))?;
+    let authority = rest.split('?').next()?;
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next()?.parse().ok();
+    }
+    authority.split(':').next()?.parse().ok()
+}
+
 /// What woke a [`PeerDriver::step`].
 enum Woke {
     Datagram(Received),
     Mdns(Received),
     Stream(DriverInput),
     Timer,
+}
+
+/// What the engine is given for a received datagram at `now`: its addresses, its bytes and the
+/// ECN codepoint the socket reported (Not-ECT and an unreported field are both `None`).
+fn tagged(received: &Received, now: Instant) -> TaggedBytesMut {
+    TaggedBytesMut {
+        now,
+        transport: TransportContext {
+            local_addr: received.local,
+            peer_addr: received.peer,
+            ecn: received.ecn.and_then(EcnCodepoint::from_bits),
+            transport_protocol: TransportProtocol::UDP,
+        },
+        message: BytesMut::from(&received.data[..]),
+    }
+}
+
+/// Whether a datagram is a STUN message by its first byte (RFC 7983 section 7: 0 to 3).
+fn is_stun(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|b| *b <= 3)
 }
 
 /// Whether a send was refused because the datagram is larger than the system sends
@@ -1484,6 +1941,7 @@ fn decisive(e: &io::Error) -> bool {
 /// header where the socket reports it (else `local`'s: a socket bound to the mDNS group
 /// receives only what was sent to the group).
 async fn read_loop(
+    runtime: Arc<dyn Runtime>,
     socket: Arc<dyn AsyncUdpSocket>,
     local: SocketAddr,
     destination: bool,
@@ -1508,7 +1966,14 @@ async fn read_loop(
                     }
                     _ => local,
                 };
-                if !deliver((to, meta.addr, buf[..meta.len].to_vec())) {
+                let received = Received {
+                    local: to,
+                    peer: meta.addr,
+                    data: buf[..meta.len].to_vec(),
+                    at: runtime.now(),
+                    ecn: meta.ecn,
+                };
+                if !deliver(received) {
                     return;
                 }
             }
@@ -1523,6 +1988,83 @@ async fn read_loop(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// RFC 8888 section 3 ("the arrival time at the receiver needs to be recorded at the
+    /// earliest available opportunity") and RFC 6679 section 7.2.1 (receivers "listen for
+    /// ECT/CE"), the reader's part: a datagram is stamped with the runtime's time when the
+    /// reader takes it off the socket, not later, and keeps the ECN field the socket reports.
+    #[cfg(feature = "runtime-mock")]
+    #[test]
+    fn the_reader_stamps_each_datagram_on_receipt_and_keeps_its_ecn_field() {
+        use crate::runtime::MockRuntime;
+        let runtime = MockRuntime::new();
+        let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+        let a: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        let b: SocketAddr = "10.0.0.2:4000".parse().unwrap();
+        let sender = shared.bind_udp(a).unwrap();
+        let receiver = shared.bind_udp(b).unwrap();
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = got.clone();
+        let _reader = shared.spawn(Box::pin(read_loop(
+            shared.clone(),
+            receiver,
+            b,
+            false,
+            move |received| {
+                sink.lock().unwrap().push(received);
+                true
+            },
+            2048,
+        )));
+        let sent_at = runtime.now();
+        sender
+            .try_send(&Transmit {
+                destination: b,
+                contents: b"ect1",
+                // AF41 with ECT(1).
+                traffic_class: (34 << 2) | 0b01,
+                segment_size: None,
+                source: None,
+            })
+            .unwrap();
+        runtime.run_until_idle();
+        runtime.clock().advance(Duration::from_millis(300));
+        runtime.run_until_idle();
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].at, sent_at, "stamped when taken off the socket");
+        assert_eq!(got[0].ecn, Some(0b01), "ECT(1) as sent");
+        assert_eq!(got[0].peer, a);
+        assert_eq!(got[0].data, b"ect1");
+    }
+
+    /// RFC 6679 section 7.2.1, the driver's hand-over: the ECN field the socket reported
+    /// reaches the engine's `TransportContext::ecn` (ECT(0), ECT(1), CE); Not-ECT and an
+    /// unreported field are none.
+    #[test]
+    fn a_received_datagrams_ecn_field_reaches_the_engine() {
+        let now = Instant::now();
+        let mut received = Received {
+            local: "10.0.0.2:4000".parse().unwrap(),
+            peer: "10.0.0.1:4000".parse().unwrap(),
+            data: vec![0x80, 0, 0, 1],
+            at: now,
+            ecn: None,
+        };
+        for (field, expected) in [
+            (Some(0b10), Some(EcnCodepoint::Ect0)),
+            (Some(0b01), Some(EcnCodepoint::Ect1)),
+            (Some(0b11), Some(EcnCodepoint::Ce)),
+            (Some(0b00), None),
+            (None, None),
+        ] {
+            received.ecn = field;
+            let tagged = tagged(&received, now);
+            assert_eq!(tagged.transport.ecn, expected, "{field:?}");
+            assert_eq!(tagged.transport.peer_addr, received.peer);
+            assert_eq!(&tagged.message[..], &received.data[..]);
+        }
+    }
 
     const NIC: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
     const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);

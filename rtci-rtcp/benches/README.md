@@ -1,5 +1,8 @@
 ### Benchmark Results
 
+Recorded before the benchmarks were named with their crate's prefix (`RTCP/...`; the old
+and new names are in `benches/renamed-benchmarks.toml`).
+
 MacBook Air M3 24 GB MacOS 26.2
 
 ```

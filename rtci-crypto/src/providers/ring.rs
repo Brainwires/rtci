@@ -1,5 +1,4 @@
 use crate::common;
-use crate::common::check_tag_len;
 use crate::{
     ActiveKeyExchange, AeadAlgorithm, AeadCipher, BlockCipherAlgorithm, CbcAlgorithm, CbcCipher,
     CryptoAlgorithm, CryptoError, HEADER_MASK_LEN, HEADER_MASK_SAMPLE_LEN, HashAlgorithm,
@@ -7,14 +6,12 @@ use crate::{
     PublicKeyEncoding, RTCCrypto, RTCCryptoProvider, RTCRandom, SecretVec, SignatureScheme,
     SigningKey, StreamCipher, StreamCipherAlgorithm, constant_time_eq,
 };
-use ::hmac::Mac as RustCryptoMac;
 use ring::aead;
 use ring::agreement;
 use ring::digest;
 use ring::hmac;
 use ring::rand::SystemRandom;
 use ring::signature::{self, KeyPair};
-use sha1::Sha1;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -154,9 +151,9 @@ impl RTCCrypto for RingCrypto {
     fn new_hmac(&self, algorithm: HmacAlgorithm, key: &[u8]) -> Result<Box<dyn Mac>, CryptoError> {
         match algorithm {
             // ring's SHA-1 is a software implementation and measures 3.3x slower than
-            // RustCrypto's; see common::RustCryptoHmacSha1. SHA-256 stays on ring, which uses
+            // RustCrypto's; see `common::RustCryptoHmacSha1`. SHA-256 stays on ring, which uses
             // the hardware instructions.
-            HmacAlgorithm::Sha1 => Ok(Box::new(RustCryptoHmacSha1::new(key))),
+            HmacAlgorithm::Sha1 => Ok(Box::new(common::RustCryptoHmacSha1::new(key))),
             HmacAlgorithm::Sha256 | HmacAlgorithm::Sha384 | HmacAlgorithm::Sha512 => {
                 Ok(Box::new(RingHmac {
                     key: ErasedOnDrop::new(hmac::Key::new(hmac_algorithm(algorithm), key)),
@@ -792,82 +789,6 @@ fn verify_public_key_encoding(
         Ok(())
     } else {
         Err(CryptoError::InvalidPublicKey)
-    }
-}
-
-type HmacSha1 = ::hmac::HmacReset<Sha1>;
-
-/// HMAC-SHA1 backed by RustCrypto (`hmac`, `sha1`), keyed once and computed in place.
-///
-/// `ring` exposes SHA-1 only as `HMAC_SHA1_FOR_LEGACY_USE_ONLY` and does not use the SHA
-/// instructions for it, measuring 4469 ns against RustCrypto's 1373 ns over a 1212-byte SRTP
-/// packet: 3.3x, and the whole of the SRTP AES-CM/HMAC regression. The built-in providers are
-/// already composite (AES-CTR, CCM, CBC and MD5 come from RustCrypto too), so HMAC-SHA1 is
-/// composed the same way rather than making the slower backend the default. `aws-lc-rs` has
-/// fast SHA-1 and keeps its own.
-///
-/// The keyed state is the key in another form: the SHA-1 states after `key XOR ipad` and
-/// `key XOR opad` compute any MAC under it (RFC 7714 section 13.1 for SRTP; the record MAC keys
-/// of the DTLS CBC suite). Where it lives:
-///
-/// * This object is boxed by `new_hmac`, and a MAC is computed in it, in place
-///   (`HmacReset`: `update`, then `finalize_reset`, which puts the inner state back from the
-///   copy the object keeps). No copy of the object is made per MAC. Until 0.2 each MAC was
-///   computed on a clone of the keyed object in a stack frame, which left both states in a
-///   dead frame for every packet (found by `rtci-srtp/tests/key_residue.rs`).
-/// * `finalize_reset` works on one copy of the outer state, in its own frame; with the
-///   `zeroize` features of `hmac` and `sha1` that copy, like every hash state of the object,
-///   is overwritten when it is dropped. That is the crates' doing, not this one's.
-pub(crate) struct RustCryptoHmacSha1 {
-    keyed: HmacSha1,
-}
-
-impl RustCryptoHmacSha1 {
-    pub(crate) fn new(key: &[u8]) -> Self {
-        Self {
-            // HMAC accepts any key length: it hashes longer keys and zero-pads shorter ones.
-            keyed: <HmacSha1 as ::hmac::KeyInit>::new_from_slice(key)
-                .expect("HMAC accepts keys of any length"),
-        }
-    }
-}
-
-impl Mac for RustCryptoHmacSha1 {
-    fn output_len(&self) -> usize {
-        20
-    }
-
-    fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
-        check_tag_len(20, output.len())?;
-        let keyed = &mut self.keyed;
-        let mut mac = || {
-            for part in input {
-                keyed.update(part);
-            }
-            output.copy_from_slice(&keyed.finalize_reset().into_bytes());
-        };
-        // Without SHA instructions `sha1` runs its portable code, which leaves the HMAC states'
-        // copies in its stack frames: overwritten after the call (`record_depth`).
-        if crate::secret::rustcrypto_sha1_hardware() {
-            mac();
-        } else {
-            crate::secret::erased_record_call::<
-                { crate::secret::record_depth::RUSTCRYPTO_SHA1_PORTABLE },
-                _,
-            >(mac);
-        }
-        Ok(())
-    }
-
-    fn verify(&mut self, input: &[&[u8]], expected: &[u8]) -> Result<(), CryptoError> {
-        check_tag_len(20, expected.len())?;
-        let mut actual = [0u8; 20];
-        self.sign(input, &mut actual)?;
-        if crate::constant_time_eq(&actual, expected) {
-            Ok(())
-        } else {
-            Err(CryptoError::AuthenticationFailed)
-        }
     }
 }
 

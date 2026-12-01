@@ -165,8 +165,27 @@ impl Context {
         let key = self.sending_key;
         self.check_key_lifetime(key, PacketKind::Rtp)?;
 
-        let digest = self.sent_digest_hasher.hash_one(plaintext);
-        let (roc, diff, index, is_new) = {
+        // What tells this packet from another one protected under the same index. With a tag
+        // of 64 bits or more, the tag itself: the same key, index and bytes give the same tag,
+        // and two different packets the same first 64 bits about once in 2^64, as two digests
+        // of 64 bits would. It costs nothing for a new packet, which is nearly every packet;
+        // a packet under a used index is protected once more to compare. A 32-bit tag is too
+        // short for that, and those profiles keep a keyed digest of every plaintext.
+        let digest = if self.tags_tell_packets_apart() {
+            None
+        } else {
+            #[cfg(test)]
+            {
+                self.digests_computed += 1;
+            }
+            Some(self.sent_digest_hasher.hash_one(plaintext))
+        };
+        let epoch = if digest.is_none() {
+            self.send_epoch()
+        } else {
+            0
+        };
+        let (roc, diff, index, used) = {
             let state = self.get_srtp_ssrc_state(header.ssrc)?;
             let (roc, diff, ovf) = state.next_rollover_count(header.sequence_number);
             if ovf {
@@ -181,15 +200,31 @@ impl Context {
             // Section 8.1).
             let index = ((roc as u64) << 16) | header.sequence_number as u64;
             let sent = state.sent_indexes.get_or_insert_with(SentIndexes::new);
-            let is_new = match sent.check(index, digest) {
-                SendIndexUse::New => true,
-                SendIndexUse::SamePacket => false,
+            let used = match sent.check(index) {
+                SendIndexUse::New => None,
+                SendIndexUse::Used(slot) => Some(slot),
                 SendIndexUse::Refused => {
                     return Err(Error::SrtpIndexReused(header.ssrc, header.sequence_number));
                 }
             };
-            (roc, diff, index, is_new)
+            (roc, diff, index, used)
         };
+
+        // A used index: the packet it protected may be protected again, nothing else.
+        let mut again = None;
+        if let Some(slot) = used {
+            let same = match digest {
+                Some(digest) => slot.fingerprint == digest,
+                None => {
+                    let (same, output) = self.same_packet_as(slot, epoch, plaintext, header, roc);
+                    again = output;
+                    same
+                }
+            };
+            if !same {
+                return Err(Error::SrtpIndexReused(header.ssrc, header.sequence_number));
+            }
+        }
 
         let cryptex_packet = self
             .cryptex
@@ -209,24 +244,29 @@ impl Context {
             )));
         }
 
-        let master_key = &mut self.keys[key];
-        let options = PacketOptions {
-            mki: &master_key.mki,
-            header_extensions: &self.encrypted_header_extensions,
-        };
-        let dst = match cryptex_packet {
-            Some((packet, layout)) => master_key
-                .cipher
-                .encrypt_rtp_cryptex(&packet, header, roc, layout, options)?,
-            None => master_key
-                .cipher
-                .encrypt_rtp(plaintext, header, roc, options)?,
+        let dst = match again {
+            Some(dst) => dst,
+            None => {
+                let header_extensions = self.encrypted_header_extensions;
+                self.protect_rtp(
+                    key,
+                    cryptex_packet,
+                    header_extensions,
+                    plaintext,
+                    header,
+                    roc,
+                )?
+            }
         };
 
-        if is_new {
+        if used.is_none() {
+            let fingerprint = match digest {
+                Some(digest) => digest,
+                None => self.tag_fingerprint(&dst, key),
+            };
             let state = self.get_srtp_ssrc_state(header.ssrc)?;
             if let Some(sent) = state.sent_indexes.as_mut() {
-                sent.record(index, digest);
+                sent.record(index, fingerprint, epoch);
             }
             state.update_rollover_count(header.sequence_number, diff);
         }
@@ -235,6 +275,129 @@ impl Context {
         self.count_packet(key, PacketKind::Rtp);
 
         Ok(dst)
+    }
+
+    /// Protects `plaintext` (or its Cryptex form, `cryptex_packet`) with the master key at
+    /// `key` and the RFC 6904 elements `header_extensions`.
+    fn protect_rtp(
+        &mut self,
+        key: usize,
+        cryptex_packet: Option<(Vec<u8>, cryptex::CryptexLayout)>,
+        header_extensions: EncryptedHeaderExtensions,
+        plaintext: &[u8],
+        header: &rtp::Header,
+        roc: u32,
+    ) -> Result<BytesMut> {
+        let master_key = &mut self.keys[key];
+        let options = PacketOptions {
+            mki: &master_key.mki,
+            header_extensions: &header_extensions,
+        };
+        match cryptex_packet {
+            Some((packet, layout)) => master_key
+                .cipher
+                .encrypt_rtp_cryptex(&packet, header, roc, layout, options),
+            None => master_key
+                .cipher
+                .encrypt_rtp(plaintext, header, roc, options),
+        }
+    }
+
+    /// Whether this profile's tag tells two packets apart as well as a 64-bit digest: 64 bits
+    /// or more (AEAD-AES-GCM 128, HMAC-SHA1-80), not the 32-bit HMAC-SHA1 tags.
+    fn tags_tell_packets_apart(&self) -> bool {
+        self.profile.is_aead() || self.profile.rtp_auth_tag_len() >= 8
+    }
+
+    /// The first 64 bits of the authentication tag of `protected`, an SRTP packet protected
+    /// with the master key at `key`: the last field with the HMAC profiles (after the MKI), in
+    /// front of the MKI with the AEAD ones (RFC 3711 section 3.1, RFC 7714 section 8.2).
+    fn tag_fingerprint(&self, protected: &[u8], key: usize) -> u64 {
+        let mki_len = self.keys[key].mki.len();
+        let tag_start = if self.profile.is_aead() {
+            protected
+                .len()
+                .checked_sub(mki_len + self.profile.aead_auth_tag_len())
+        } else {
+            protected.len().checked_sub(self.profile.rtp_auth_tag_len())
+        };
+        match tag_start.and_then(|start| protected.get(start..start + 8)) {
+            Some(tag) => u64::from_be_bytes(tag.try_into().unwrap_or_default()),
+            // Not reached: every protected packet ends with its tag.
+            None => self.sent_digest_hasher.hash_one(protected),
+        }
+    }
+
+    /// The epoch the next packet is protected in: a new one when the sending key or the Cryptex
+    /// or header extension settings changed since the last packet (see [`SendEpoch`]).
+    fn send_epoch(&mut self) -> u32 {
+        let settings = SendSettings {
+            key_serial: self.keys[self.sending_key].serial,
+            cryptex_send: self.cryptex.send,
+            header_extensions: self.encrypted_header_extensions,
+        };
+        match self.send_epochs.back() {
+            Some(epoch) if epoch.settings == settings => epoch.id,
+            last => {
+                let id = last.map_or(0, |epoch| epoch.id.wrapping_add(1));
+                self.send_epochs.push_back(SendEpoch { id, settings });
+                if self.send_epochs.len() > MAX_SEND_EPOCHS {
+                    self.send_epochs.pop_front();
+                }
+                id
+            }
+        }
+    }
+
+    /// Whether `plaintext` is the packet `slot` recorded under its index (the epoch now is
+    /// `epoch`): protected again as that one was, it has the same tag. With the sending key
+    /// and settings unchanged, that protection is the one to send, returned with `true`.
+    ///
+    /// A packet first protected under other settings is protected again under those, with the
+    /// key it had, to compare. When that key was removed or the settings are no longer known
+    /// ([`MAX_SEND_EPOCHS`] changes ago), or the protection fails (it did not the first time,
+    /// so the packet differs), the packet cannot be shown to be the same: `false`.
+    fn same_packet_as(
+        &mut self,
+        slot: SentSlot,
+        epoch: u32,
+        plaintext: &[u8],
+        header: &rtp::Header,
+        roc: u32,
+    ) -> (bool, Option<BytesMut>) {
+        let Some(then) = self
+            .send_epochs
+            .iter()
+            .find(|known| known.id == slot.epoch)
+            .map(|known| known.settings)
+        else {
+            return (false, None);
+        };
+        let Some(key) = self
+            .keys
+            .iter()
+            .position(|master_key| master_key.serial == then.key_serial)
+        else {
+            return (false, None);
+        };
+        let cryptex_packet = if then.cryptex_send {
+            cryptex::sender_packet(plaintext)
+        } else {
+            None
+        };
+        let Ok(protected) = self.protect_rtp(
+            key,
+            cryptex_packet,
+            then.header_extensions,
+            plaintext,
+            header,
+            roc,
+        ) else {
+            return (false, None);
+        };
+        let same = self.tag_fingerprint(&protected, key) == slot.fingerprint;
+        let current = slot.epoch == epoch;
+        (same, (same && current).then_some(protected))
     }
 
     /// EncryptRTP marshals and encrypts an RTP packet, writing to the dst buffer provided.

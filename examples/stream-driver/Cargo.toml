@@ -48,7 +48,7 @@ async-channel = "2.5"
 smol = { version = "2.0", optional = true }
 async-task = { version = "4.7", optional = true }
 hickory-resolver = { version = "0.26.2", optional = true, default-features = false, features = ["tokio", "system-config"] }
-rtci = { version = "0.5.0", path = "../..", optional = true }
+rtci = { version = "0.6.0", path = "../..", optional = true }
 bytes = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -58,6 +58,10 @@ libc = "0.2"
 [dev-dependencies]
 env_logger.workspace = true
 tokio.workspace = true
+# The in-memory TURN server of the `rtci` crate's tests (`tests/engine_gathering.rs` includes
+# `../../tests/common/turn_server.rs`).
+anyhow.workspace = true
+base64.workspace = true
 
 # The `peer` module's tests need the feature (on by default; off in the workspace jobs that
 # build with `--no-default-features`), and these tests run on tokio.
@@ -112,3 +116,15 @@ required-features = ["peer", "runtime-tokio"]
 [[test]]
 name = "mdns_temporary"
 required-features = ["peer", "runtime-tokio"]
+
+[[test]]
+name = "engine_gathering"
+required-features = ["peer", "runtime-mock"]
+
+[[test]]
+name = "impaired_network"
+required-features = ["peer", "runtime-mock"]
+
+[[test]]
+name = "task"
+required-features = ["peer", "runtime-mock"]

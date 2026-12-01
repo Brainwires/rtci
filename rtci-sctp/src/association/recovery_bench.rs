@@ -58,10 +58,10 @@ pub(crate) fn recovery_flushes(a: &mut Association, count: u32, fast: bool, now:
     for _ in 0..count {
         let tsn = a.cumulative_tsn_ack_point.wrapping_add(1);
         if fast {
-            if let Some(c) = a.inflight_queue.get_mut(tsn) {
+            if let Some(mut c) = a.inflight_queue.get_mut(tsn) {
                 c.miss_indicator = 3;
             }
-            if let Some(next) = a.inflight_queue.get_mut(tsn.wrapping_add(1)) {
+            if let Some(mut next) = a.inflight_queue.get_mut(tsn.wrapping_add(1)) {
                 next.miss_indicator = 3;
             }
             a.will_retransmit_fast = true;

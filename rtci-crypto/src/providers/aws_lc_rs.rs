@@ -148,6 +148,9 @@ impl RTCCrypto for AwsLcRsCrypto {
     }
 
     fn new_hmac(&self, algorithm: HmacAlgorithm, key: &[u8]) -> Result<Box<dyn Mac>, CryptoError> {
+        if algorithm == HmacAlgorithm::Sha1 && rustcrypto_hmac_sha1() {
+            return Ok(Box::new(common::RustCryptoHmacSha1::new(key)));
+        }
         Ok(Box::new(AwsLcRsHmac {
             key: hmac::Key::new(hmac_algorithm(algorithm), key),
             output_len: algorithm.output_len(),
@@ -197,7 +200,10 @@ impl RTCCrypto for AwsLcRsCrypto {
         };
         let key = aead::quic::HeaderProtectionKey::new(backend_algorithm, key)
             .map_err(|_| CryptoError::InvalidPrivateKey)?;
-        Ok(Box::new(AwsLcRsHeaderMask { key }))
+        Ok(Box::new(AwsLcRsHeaderMask {
+            key,
+            overwrite: algorithm == HeaderMaskAlgorithm::ChaCha20 || !aws_lc_aes_hardware(),
+        }))
     }
 
     fn new_cbc(
@@ -261,7 +267,30 @@ impl RTCCrypto for AwsLcRsCrypto {
     }
 }
 
-/// A keyed HMAC holding an `aws_lc_rs::hmac::Key`.
+/// Whether this provider's HMAC-SHA1 is RustCrypto's (`common::RustCryptoHmacSha1`) rather than
+/// AWS-LC's: where RustCrypto's `sha1` uses SHA instructions (SHA-NI, the AArch64 SHA
+/// extension) and AWS-LC is not in FIPS mode.
+///
+/// Why. AWS-LC computes each MAC on a copy of its keyed `HMAC_CTX` in its own stack frames, so
+/// every SRTP / SRTCP packet of the AES-CM and NULL profiles and every DTLS AES-CBC record
+/// leaves both padded-key states of the key in dead frames, and runs under an 8 KiB overwrite
+/// after the MAC (`record_depth::AWS_LC_HMAC`; RFC 7714 section 13.1). RustCrypto's HMAC-SHA1
+/// computes in the keyed object, in place, and leaves nothing in dead frames on SHA hardware
+/// (the ring provider's HMAC-SHA1 since 0.2; `rtci-srtp/tests/key_residue.rs`): no overwrite.
+///
+/// Where not. Without SHA instructions RustCrypto's `sha1` is portable Rust, AWS-LC's is its
+/// SSSE3 / AVX2 assembly (`crypto/fipsmodule/sha/asm/sha1-x86_64.pl`), and both need an overwrite
+/// after the MAC (RustCrypto's of 4 KiB): AWS-LC's HMAC stays, as it was. In FIPS mode (a
+/// dependent that turns on aws-lc-rs's `fips` feature, which Cargo then applies to this crate's
+/// aws-lc-rs as well; this crate has no FIPS feature of its own) the MAC must come from the
+/// validated module: AWS-LC's HMAC stays, with its overwrite. Decided once per key, when it is
+/// made.
+fn rustcrypto_hmac_sha1() -> bool {
+    crate::secret::rustcrypto_sha1_hardware() && aws_lc_rs::try_fips_mode().is_err()
+}
+
+/// A keyed HMAC holding an `aws_lc_rs::hmac::Key`: HMAC-SHA-256 / -384 / -512, and HMAC-SHA1
+/// where [`rustcrypto_hmac_sha1`] says no.
 ///
 /// `Key::new` performs the ipad/opad derivation; `Context::with_key` only clones the resulting
 /// state. Keeping the key here is what moves that derivation off the per-packet path.
@@ -278,7 +307,9 @@ impl Mac for AwsLcRsHmac {
     fn sign(&mut self, input: &[&[u8]], output: &mut [u8]) -> Result<(), CryptoError> {
         common::check_tag_len(self.output_len, output.len())?;
         // AWS-LC computes the MAC on a copy of the keyed context (both padded-key states) in its
-        // own stack frames: overwritten after the call (`set_record_stack_erasure`).
+        // own stack frames: overwritten after the call (`set_record_stack_erasure`). Per packet
+        // only for HMAC-SHA1 without SHA instructions or in FIPS mode (`rustcrypto_hmac_sha1`);
+        // the SHA-2 HMACs key the DTLS PRF, HKDF and cookies, and SFrame's HMAC suites.
         crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HMAC }, _>(
             || {
                 let mut context = hmac::Context::with_key(&self.key);
@@ -315,8 +346,42 @@ fn hmac_algorithm(algorithm: HmacAlgorithm) -> hmac::Algorithm {
 /// A record-number mask generator on the backend's QUIC header-protection key, which is the
 /// computation RFC 9147 section 4.2.3 defines (AES-ECB of the sample, or the ChaCha20 block
 /// function keyed by it).
+///
+/// What one mask leaves on the stack, from AWS-LC's source (aws-lc-sys 0.47.0):
+///
+/// * AES (`AES_ecb_encrypt` -> `AES_encrypt`, `crypto/fipsmodule/aes/aes.c:17`): on AES hardware
+///   (`hwaes_capable()`: AES-NI on x86-64, the ARMv8 AES extension on AArch64,
+///   `aes/internal.h:34, 50`) `aes_hw_encrypt` reads the round keys from the key object through a
+///   pointer; no C frame holds a copy. Without it, `vpaes_encrypt` / `aes_nohw_encrypt` keep
+///   schedule-dependent state in their frames. So the overwrite runs only off the hardware path.
+/// * ChaCha20 (`CRYPTO_chacha_20`, `crypto/chacha/chacha.c:113`): copies the key into
+///   `key_u32[8]` on its frame when the key is not 4-byte aligned (non-x86, `:127`), and into
+///   `input[16]` in a build without assembly (`:196`), neither cleansed: always overwritten.
 struct AwsLcRsHeaderMask {
     key: aead::quic::HeaderProtectionKey,
+    /// Whether each mask runs under the record overwrite: decided once, when the key is made.
+    overwrite: bool,
+}
+
+/// Whether AWS-LC's AES takes its hardware path here (`hwaes_capable()`), asked conservatively:
+/// AES-NI on x86 / x86-64 or the AES extension on AArch64 by the CPU's own report, and neither
+/// `OPENSSL_ia32cap` nor `OPENSSL_armcap` set (AWS-LC reads them to mask capabilities, and no
+/// API reports the result: with one set this answers no, and at worst a mask is overwritten
+/// that did not need it).
+fn aws_lc_aes_hardware() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes") && std::env::var_os("OPENSSL_ia32cap").is_none()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+            && std::env::var_os("OPENSSL_armcap").is_none()
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
 }
 
 impl HeaderMask for AwsLcRsHeaderMask {
@@ -324,16 +389,23 @@ impl HeaderMask for AwsLcRsHeaderMask {
         &mut self,
         sample: &[u8; HEADER_MASK_SAMPLE_LEN],
     ) -> Result<[u8; HEADER_MASK_LEN], CryptoError> {
-        // The DTLS 1.3 record-number mask, once per record: AES-ECB or a ChaCha20 block keyed
-        // by the record-number key in AWS-LC's own frames, overwritten after the call
-        // (`set_record_stack_erasure`).
+        // The DTLS 1.3 record-number mask, once per record: a ChaCha20 block, or AES-ECB off
+        // AWS-LC's AES hardware path, keyed by the record-number key in AWS-LC's own frames,
+        // overwritten after the call (`set_record_stack_erasure`); AES on hardware leaves no
+        // copy (above) and runs directly.
         let key = &self.key;
-        crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_HEADER_MASK }, _>(
-            || {
-                key.new_mask(sample)
-                    .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
-            },
-        )
+        let mask = || {
+            key.new_mask(sample)
+                .map_err(|_| CryptoError::Provider("header mask generation failed".into()))
+        };
+        if self.overwrite {
+            crate::secret::erased_record_call::<
+                { crate::secret::record_depth::AWS_LC_HEADER_MASK },
+                _,
+            >(mask)
+        } else {
+            mask()
+        }
     }
 }
 
@@ -374,8 +446,12 @@ impl AeadCipher for AwsLcRsAead {
                 actual: nonce.len(),
             }
         })?;
-        // AWS-LC's AES-GCM leaves a GHASH table entry in its own stack frames: overwritten
-        // after the call (`set_record_stack_erasure`).
+        // AWS-LC's AES-GCM leaves the GHASH key table in its own stack frame: the EVP_AEAD
+        // seal and open (`aead_aes_gcm_seal_scatter_impl` / `aead_aes_gcm_open_gather_impl`,
+        // `crypto/fipsmodule/cipher/e_aes.c:1108-1110, 1179-1181` in aws-lc-sys 0.47.0) build a
+        // `GCM128_CONTEXT` on the stack, copy the whole `GCM128_KEY` (`Htable`) into it and
+        // return without cleansing it. aws-lc-rs reaches AES-GCM only through that EVP_AEAD.
+        // Overwritten after the call (`set_record_stack_erasure`).
         let key = &self.key;
         crate::secret::erased_record_call::<{ crate::secret::record_depth::AWS_LC_AEAD }, _>(|| {
             let tag = key

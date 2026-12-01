@@ -7,6 +7,724 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-01
+
+The first release of the 0.6 line. It carries the work planned for 0.5.1 together with a
+shared driver, and breaks `rtci-stream-driver`'s API (each break under "Breaking changes", with
+its migration). New: `rtci-stream-driver`'s `PeerDriver` is now the one driver for applications
+that let rtci own their sockets: it chooses host addresses itself (RFC 8445 5.1.1.1, RFC 8835 3.3,
+RFC 8828 Mode 2 by default, every interface only with the user's consent), watches interfaces and
+restarts ICE when they change, runs the engine's own STUN and TURN gathering, releases TURN
+allocations on shutdown, and comes with a task handle usable from tokio, smol or a plain thread and
+a perfect-negotiation helper (W3C webrtc-pc 10.7); its configuration structs are
+`#[non_exhaustive]` with builders. The driver's socket duties are now in the audit, and the rows it
+did not meet are fixed: `.local` names are never sent to unicast DNS nor completed from the search
+list, arrival times are taken when the socket hands a datagram over, refused sends reach the
+discard statistics, ECN is read from the socket, Don't Fragment is set per datagram as the engine
+asks, and `RTCConfiguration` has `targetLatency`. Security: the SCTP paths a peer could make the
+association repeat over its whole queue are bounded per chunk (reassembly, gap reports, SACKs,
+stream resets, FORWARD TSN, renumbering); junk or repeated DTLS handshake fragments no longer shut
+the genuine message out, and a replayed ICE success response no longer keeps a path alive (both
+low; found by comparing with webrtc-rs/rtc); key erasure inside the providers takes less time
+(HMAC-SHA1 composed in place, hardware AES on AArch64). Faster: an in-band data channel opens when
+its DATA_CHANNEL_OPEN is sent, a VP8 frame is packed without regard to partitions (about one
+packet fewer a frame), the NACK responder and SRTP send path cost less per packet. Fixed: data
+channel messages already read are no longer lost when a read removes the SCTP stream, and four
+smaller items found in the same comparison. Audit: 0 MUST rows open and 0 SHOULD rows open, the
+stream driver's socket duties included.
+
+### Security
+
+- **Fragments sent out of order no longer cost the SCTP receiver time quadratic in the
+  fragments held** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 6.5 and 6.9, RFC 8260
+  section 2.2.3). rtci 0.5.0 and earlier are affected. A connected SCTP peer (one that completed
+  the association, so a data channel peer) may send up to 65,535 DATA chunks past the cumulative
+  TSN, each with one byte of user data (65 KB of the receive window), and choose their order.
+  The reassembly queue kept every set of fragments in a sorted vector: middle fragments of a
+  message (neither B nor E, so it never completes) sent in descending TSN order each went to the
+  front and moved every fragment held, unordered (`unordered_chunks`) or ordered (the fragments
+  of one Stream Sequence Number) alike, and with I-DATA by Fragment Sequence Number; and
+  messages of distinct numbers sent so that each lands in the middle moved half of the messages
+  held (`ordered`, by SSN or MID; the unordered I-DATA messages by MID). For 65,535 fragments of
+  about 100 bytes that is on the order of 10^11 bytes moved, for one association, at no cost to
+  the peer. Now the fragments of each message, the unordered DATA fragments (with their
+  beginning and ending fragments and the runs of consecutive TSNs held, which find and check the
+  message a fragment completes) and the messages by number are kept in ordered maps keyed by
+  the sequence number extended to 64 bits: a fragment or a message is put in its place without
+  shifting anything. What is delivered, and when, is unchanged. `Chunks` (the message handed to
+  the application) is unchanged; its crate-internal `push` and `is_complete` moved to the type
+  the queue builds messages with. Tests: `rtci-sctp/src/association/reassembly_cost_test.rs`
+  (4,096 fragments in reverse order, or messages landing in the middle, for unordered and
+  ordered DATA and I-DATA; on the old code each moves millions of entries against a bound of
+  8,192). And after every DATA chunk the receiver looked for a message that could start
+  delivering in parts (RFC 9260 6.9) by walking the leading run of the ordered message due and of
+  every unordered message: a first fragment followed by middle fragments in order, never the
+  last, cost each chunk a pass over the run (about N^2 / 2 fragments walked for N chunks). Below
+  the partial delivery point (half the receive buffer by default) no message can start, and
+  nothing is walked now (`a_run_growing_below_the_partial_delivery_point_is_not_walked_for_each_chunk`).
+  Above it, with the window closed (the threshold is then one byte), with many unordered DATA or
+  I-DATA messages, and for a message in the middle of its partial delivery (each fragment after
+  the last part read, `expected_tail`), the peer chose a walk per chunk too: each message now keeps
+  its leading run up to date as fragments come and go, and the unordered messages that can start
+  are indexed by the bytes of their run, so the question costs no walk in any of these states
+  (`rtci-sctp/src/queue/part_candidate_cost_test.rs`,
+  `a_run_growing_above_the_partial_delivery_point_is_not_walked_for_each_chunk`; benches
+  `SCTP/part-candidate-run/*`, `SCTP/part-candidate-messages/*`). Three more passes per chunk
+  went the same way: each first fragment of an ordered message passed over every ordered
+  message held, to drop those numbered after it that hold a lower TSN (`drop_superseded`; now an
+  ordered map with the least TSN of every subtree answers "the next such message" in O(log n));
+  each jump of the cumulative TSN by two or more (a gap filled, every other chunk if the peer
+  likes) passed over every fragment of every stream holding data, looking for fragments that lost
+  the start of their message (now indexes of the candidates by TSN, per stream and across
+  streams); and, with the window closed and the zero window renege on, each gap filler asked
+  every message of a stream about each TSN from the top (now the largest TSN held for
+  reordering comes from indexes). A FORWARD TSN and an I-FORWARD-TSN find the incomplete
+  messages they skip by key instead of passing over every message. Tests:
+  `part_candidate_cost_test.rs::looking_for_orphans_walks_nothing_held`,
+  `part_candidate_cost_test.rs::the_largest_tsn_held_is_found_and_taken_without_a_walk`,
+  `reassembly_cost_test.rs::a_cumulative_tsn_jump_looks_at_no_stream_without_a_candidate_orphan`,
+  the ordered case of `many_messages_are_not_walked_per_chunk_at_any_threshold`; benches
+  `SCTP/orphan-looks/*`, `SCTP/renege-largest/*`, `SCTP/part-candidate-messages/ordered-*`.
+  Performance: sctp-peer-cost
+- **The TSNs an SCTP peer sends above a gap no longer cost the receiver a shift per DATA chunk
+  and a walk per SACK** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.7).
+  rtci 0.5.0 and earlier are affected. The receiver records every TSN it holds above the
+  cumulative TSN, to report it in the Gap Ack Blocks of its SACKs, and answers each DATA chunk
+  that leaves a gap with a SACK at once. The TSNs were a sorted list: a connected peer sending
+  up to 65,535 one-byte chunks past the cumulative TSN, each landing in the middle of those
+  held, made each one shift half of them into place (about N^2 / 4 for N chunks), and every SACK
+  walked every TSN held to build its blocks, even with one block to report (about N^2 / 2 for N
+  chunks, whatever their order). Now the TSNs are kept as their runs of consecutive TSNs in an
+  ordered map (`rtci-sctp/src/queue/tsn_ranges.rs`): a TSN is put in or taken out in O(log n),
+  and a SACK reads only the blocks it has room for in the MTU, one per run. The SACKs sent are
+  unchanged (the blocks are those the walk made, truncated as before to the room in the packet).
+  The data sender's queue of TSNs in flight uses the same structure. Tests:
+  `rtci-sctp/src/association/gap_report_cost_test.rs` (4,096 chunks each followed by its SACK,
+  every SACK's blocks checked against the walk; on the old code about 12.6 million units against
+  a bound of 16,384, and with every other TSN held 8.4 million against about 1.4 million),
+  `rtci-sctp/src/queue/tsn_ranges.rs` (the runs against the sorted list, across the wrap of the
+  TSN space); bench `SCTP/recv-gap-blocks/*`.
+  Performance: sctp-peer-cost
+- **An SCTP peer's stream reset requests no longer cost the receiver a search of their stream
+  lists per DATA chunk, or a pass over the DATA held back per request**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 6525 sections 5.2.2 and 5.2.3). rtci 0.5.0 and earlier
+  are affected. An Outgoing or Incoming SSN Reset Request lists its streams (about 8,000 in a
+  16 KB chunk), and up to 64 Outgoing ones are stored while they wait for the peer's TSN or for
+  the application to read. Every DATA chunk was checked against each stored request by a search
+  of its list (64 x 4,000 comparisons per chunk); a request's streams were each searched for in
+  the list of streams still to drain (n^2 per request), and the streams a FORWARD TSN had
+  skipped before they existed were each searched for in the request's list (a pass over all of
+  them per request); an Incoming SSN Reset Request's streams were each searched for in the list
+  of this side's request in flight, and in the list of the streams' generations when it was
+  answered; and each request performed sorted every DATA chunk held back for another reset and
+  checked each against every stored request, though nothing could be released (1,024 such
+  requests with 4,096 chunks held: about 4 million checks). Now the stored requests keep their
+  streams as sets, those lookups are by key, and the held DATA is kept per stream by TSN: a
+  request performed looks only at the streams it names and takes out the chunks no stored
+  request holds (one arc of TSNs per stream). What is answered and delivered, and when, is
+  unchanged. Tests: `rtci-sctp/src/association/reconfig_cost_test.rs` (six cases, each printing
+  its count against its bound), `rtci-sctp/src/association/held_reset.rs` (the TSNs released
+  against `sna32gt`); benches `SCTP/reconfig-performed-with-held/*`,
+  `SCTP/reconfig-data-past-requests/*`.
+  Performance: sctp-peer-cost
+- **A FORWARD TSN no longer visits every SCTP stream holding data, and no longer raises
+  `StreamEvent::Readable` again for streams it did not change** (`conf/perf-1-gate-and-hot-paths`;
+  RFC 3758 section 3.6). rtci 0.5.0 and earlier are affected. A FORWARD TSN does not say which
+  streams its skipped unordered messages were on, so each one visited every stream holding data
+  and raised `Readable` for each readable one: a connected peer with data held on 2,000 streams
+  (ordered messages waiting for a predecessor) made each FORWARD TSN, a few bytes, cost 2,000
+  visits. Now the streams are indexed by the lowest TSN at which a FORWARD TSN changes their
+  unordered data (an unordered fragment, or the fragment an unordered message read in parts
+  needs next), and a FORWARD TSN visits those it reaches. Behaviour change: `Readable` is raised
+  for the streams the chunk changes and the streams it names, as before, but not again for a
+  stream it did not touch (that stream was announced when its data became readable; the
+  repeat told the application nothing). Nothing in this repository depends on the repeats: the
+  data channel handler drains on `Readable` and resumes parked streams from `poll_read` and its
+  timer. When the bytes a FORWARD TSN frees move the partial delivery threshold, the streams
+  readable in parts are checked again (no event; the threshold can only rise). The drift guard
+  accepts exactly these missing repeats, by rule, and prints each. Tests:
+  `rtci-sctp/src/association/forward_tsn_cost_test.rs` (2,000 FORWARD TSNs over 2,001 streams:
+  about 4 million visits before, bound 2,002); bench `SCTP/forward-tsn-streams/*`.
+  Performance: sctp-peer-cost
+- **An SCTP peer's SACKs no longer cost the data sender a pass over everything in flight**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 6.2.1, 6.3.2, 7.2.4). rtci 0.5.0 and
+  earlier are affected. With N TSNs in flight each SACK looked for the earliest outstanding TSN
+  from the lowest in flight (over every TSN a Gap Ack Block acknowledged before it), checked
+  every gap-acknowledged TSN for a renege, walked every TSN its blocks cover whether acknowledged
+  already or not, and walked every TSN up to the highest it newly acknowledged for miss
+  indications (acknowledged or already at three as they were); and each Fast Retransmit, and
+  each retransmission after T3-rtx while the window held chunks back, walked from the
+  Cumulative TSN Ack Point over every TSN that was not one to send. A peer repeating its blocks,
+  or acknowledging one more TSN at the top each time, made every SACK cost O(N). Now the
+  in-flight queue indexes its chunks by state (outstanding, gap-acknowledged, abandoned and not
+  acknowledged, outstanding with fewer than three miss indications, fast retransmit candidate,
+  marked for retransmission, with the bytes marked), kept up to date on every change of a chunk:
+  a SACK costs its blocks and what it newly acknowledges, reneges on or marks, each with an
+  O(log n) lookup, and a retransmission finds the next chunk to send by lookup. What is sent,
+  and when, is unchanged. The pass per T3-rtx expiry (every outstanding chunk is marked, RFC
+  9260 6.3.3 E3, and the abandonment check before it) stays: its work is the chunks it marks.
+  Also the association-level count for the zero window renege's search (the largest TSN held
+  for reordering, from an index since the earlier entry). Tests:
+  `rtci-sctp/src/association/send_cost_test.rs` (repeated blocks, miss indications from the top,
+  Fast Retransmit and T3 gathers, the renege), the range queries of `queue/tsn_ranges.rs`
+  against the sorted list; bench `SCTP/sack-pattern/*`.
+  Performance: sctp-peer-cost
+- **Nine more SCTP paths a peer could make the association repeat no longer cost a pass over
+  every stream or every queued message** (`conf/perf-1-gate-and-hot-paths`; RFC 9260 section
+  6.9, RFC 6525 sections 5.1.2, 5.2.2 and 5.2.4). rtci 0.5.0 and earlier are affected. With the
+  receive window closed and nothing readable, every DATA chunk checked every stream holding
+  data for parts to deliver; now the streams are checked once per stretch of the one-byte
+  threshold (a stream that changes is checked as it changes). Each stream a peer's reset
+  request names that this side echoes into a waiting reset request of its own was searched for
+  in that request's list; now in a set. An SSN/TSN Reset Request visited every stream, raising
+  `StreamEvent::Readable` again for each readable one; now it visits the streams whose numbers
+  or queue changed since the last one, and raises `Readable` for a stream whose queue it
+  changed (behaviour change, as for FORWARD TSN above: no repeat for an untouched stream). A
+  reset request stored and performed by the same chunk no longer looks through the DATA held
+  for other resets (it releases none of it), and an every-stream request looks only when the
+  TSNs the every-stream requests hold moved. A stream reset walked every message queued on the
+  stream to number those still without numbers, and each SSN/TSN Reset Request numbered every
+  queued message with numbers again (RFC 6525 5.2.4 G5), which every message queued on a stream
+  reset had; now the messages of a stream reset take their numbers as they reach the head of
+  the queue, from the counters the stream had (the same numbers, model-checked against
+  numbering them at once), and an SSN/TSN reset visits each stream with such messages once.
+  An Incoming SSN Reset Request naming no stream (every stream) flagged every stream and
+  queued a reset on each in the send queue, for each request; now the streams are flagged as a
+  whole and the resets wait as one group, which leaves where the resets would have (the
+  answers are queued in the same order; model-checked against a reset queued on each stream).
+  An Outgoing SSN Reset Request for every stream collected and sorted every stream, also while
+  its TSN was not reached; now the streams to reset and those still to drain are kept in order
+  as they change, and a request kept for streams the application has not read resets only the
+  streams that drained since, where it looked at all of its streams again each time one
+  drained. When the TSNs the every-stream requests hold widened, every stream holding DATA back
+  for a reset was looked at with every stored request; now only the streams with a chunk in the
+  TSNs gained that no request naming them holds.
+  Tests: `rtci-sctp/src/association/further_cost_test.rs`,
+  `pending_queue::tests::numbering_as_messages_reach_the_head_numbers_as_numbering_at_once_did`,
+  `pending_queue::tests::a_group_of_resets_leaves_as_a_marker_on_each_stream_would`,
+  `reconfig_cost_test.rs::{an_every_stream_request_performed_at_once_looks_at_nothing_held,
+  echoed_streams_join_the_waiting_request_by_set,
+  an_ssn_tsn_reset_visits_only_the_streams_whose_numbers_changed,
+  an_every_stream_request_performed_later_visits_only_what_it_releases,
+  an_every_stream_request_waiting_for_its_tsn_looks_at_no_stream,
+  streams_still_to_drain_are_not_looked_at_again_as_others_drain,
+  an_incoming_request_for_every_stream_looks_at_no_stream}`.
+  Performance: sctp-peer-cost
+- **The Gap Ack Blocks of a SACK cost what the TSNs they cover cost, however many there are**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 9260 sections 3.3.4 and 6.2.1; audit row
+  RFC9260-3.3.4-3). rtci 0.5.0 and earlier are affected. A connected SCTP peer (one that
+  completed the association, so a data channel peer) could make each SACK it sends cost the
+  number of Gap Ack Blocks the chunk holds (about 280 in a 1200-byte datagram, about 4,000 in a
+  16 KB one) times the TSNs in flight: every block was walked TSN by TSN with hash lookups,
+  whatever earlier blocks of the same SACK covered (300 identical blocks over 1,000 TSNs in
+  flight were 300,000 steps), and every TSN an earlier SACK gap-acknowledged was checked against
+  every block for a renege (300 reversed blocks against 1,000 such TSNs: 300,000 more). RFC
+  9260 says nothing of blocks that overlap or repeat beyond "SHOULD be isolated" for the sender,
+  and this crate takes them as before (sctp-33: each TSN a block covers is acknowledged once, a
+  reversed block covers nothing, a block reaching past the last TSN sent aborts): now each block,
+  in the order received, walks only the TSNs no block before it covered, and the renege check
+  looks the TSN up in the blocks merged and sorted. What a SACK does is unchanged; it costs one
+  step per TSN covered and per block. Tests:
+  `rtci-sctp/src/association/sack_gap_cost_test.rs` (fails on the old code: 300,000 steps against
+  a bound of 2,600).
+  Also per SACK: each Duplicate TSN was looked up by a pass over the last 512 TSNs retransmitted
+  on a timeout and the last 4,096 acknowledged (about 4,600 steps for each of up to about 4,000
+  duplicates a 16 KB SACK lists), now a hash lookup (`queue/recent_tsns.rs`, tested against the
+  pass it replaces; bench `SCTP/sack-duplicate-tsns/*`); and the TSNs reneged on in the last
+  SACK, looked up for each TSN below the highest acknowledged, are a set instead of a list.
+  Performance: sctp-peer-cost
+- **Junk or repeated DTLS handshake fragments no longer lock the genuine handshake message out**
+  (`fix/upstream-2`; RFC 6347 section 4.2.3; low: needs address spoofing during the handshake).
+  rtci 0.5.0 and earlier are affected. The fragment buffer appended every fragment and refused
+  all of a message's fragments past `MAX_FRAGMENTS_PER_MESSAGE` (256). A sender that spoofs the
+  peer's address before the handshake completes could send 256 one-byte fragments under the
+  message sequence number due next, and every genuine fragment, retransmissions included, was
+  dropped from then on: the message never assembled and the handshake failed; a lossy genuine
+  peer's own retransmissions counted against the same cap. Now a fragment whose bytes a held
+  fragment of the same type, length and epoch already carries is dropped, held fragments a new
+  one carries are replaced, and past the bounds fragments are evicted (the oldest of the
+  reading holding the most, a reading furthest from complete when there are more than eight)
+  instead of new ones refused; a message is held only up to twice its stated length per
+  reading, 128 KiB (`MAX_HANDSHAKE_MESSAGE_LENGTH`) in all, and a fragment past its message's
+  end or of a message longer than that is not held. Tests:
+  `the_same_fragment_pushed_300_times_is_held_once`,
+  `junk_under_the_expected_message_does_not_lock_the_genuine_one_out`,
+  `a_fragment_that_carries_held_ones_replaces_them`, `readings_and_lengths_are_bounded`
+  (`rtci-dtls/src/fragment_buffer/fragment_buffer_robustness_test.rs`),
+  `fragmented_handshake_completes_despite_junk` (`rtci-dtls/src/endpoint.rs`, ported). Found by
+  comparing with webrtc-rs/rtc upstream commit 1cc463d5a40244326ae0cb985b89822f6c5803de.
+- **A replayed ICE success response no longer keeps a path alive** (`fix/upstream-2`; RFC 7675
+  section 5.1, RFC 8445 section 7.2.5; low: replay of a captured signed response). rtci 0.5.0
+  and earlier are affected. Any Binding success or error response that passed
+  MESSAGE-INTEGRITY from a known remote address set the remote candidate's
+  `last_authenticated`, whether or not it answered a live transaction, so a response captured
+  on the path and sent again after its transaction ended kept the nomination
+  (`nomination_is_alive`), the pair switch and the consent check of a selected pair treating
+  the peer as heard from, past consent expiry. Pair consent itself was matched by transaction
+  and unaffected. `handle_success_response` and `handle_error_response` now report whether the
+  response answered a live transaction from the address its request went to, and only then is
+  `last_authenticated` refreshed. Test: `test_a_replayed_success_response_does_not_refresh_consent`
+  (`rtci-ice/src/agent/agent_rfc7675_test.rs`). Found by comparing with webrtc-rs/rtc upstream
+  commit 2299a15dfb77f452974c95ecb9877a31aaef67fc.
+
+### Breaking changes
+
+These are `rtci-stream-driver` breaks for 0.6.0 (the unified driver, `conf/driver-1-unified-udp`;
+design in the branch notes): the release that moves ParolNet and reachmydevice onto `PeerDriver`.
+
+- **stream-driver**: `PeerDriverConfig` has a new public field `address_selection` (`None`: the
+  addresses given, as before) and `interface_check_interval`. Migration: see the
+  `#[non_exhaustive]` entry below (builders).
+- **stream-driver**: `runtime::mock::LinkConfig` has four new public fields, `jitter`, `reorder`,
+  `rate_bps` and `queue` (their defaults leave a link as before). Migration: see the
+  `#[non_exhaustive]` entry below (`LinkConfig::new().with_..`).
+- **stream-driver**: `runtime::mock::Fate` has a new variant, `QueueFull` (a rate-limited link's
+  full queue). Migration: an exhaustive `match` adds an arm.
+- **stream-driver**: `PeerDriver::shutdown` waits, within its `linger`, for the engine's TURN
+  allocations over UDP to be deleted before it closes the sockets (see "Behaviour changes"): a
+  shutdown of a connection that used TURN can take up to one round trip to the server longer
+  (more with loss, at most `linger`).
+- **stream-driver**: `runtime::mock::DatagramRecord` has a new public field, `dont_fragment`
+  (whether the datagram's socket had Don't Fragment set). Migration: code that builds a
+  `DatagramRecord` adds the field; reading one is unchanged.
+- **stream-driver**: a `PeerDriver` now sets Don't Fragment on its UDP sockets per datagram, as
+  `RTCPeerConnection::dont_fragment` asks, and gives the engine each datagram's receive time and
+  ECN field (see "Behaviour changes"). Migration: none for the API; a custom `Runtime`'s sockets
+  may implement the new defaulted `AsyncUdpSocket::set_dont_fragment` and fill `RecvMeta::ecn`.
+- **stream-driver**: the public configuration structs are `#[non_exhaustive]` with builders:
+  `PeerDriverConfig`, `DriverConfig`, `sockets::AddressFilter`, `runtime::MulticastConfig`,
+  `runtime::mock::LinkConfig` (and the new `AddressSelection`, `LocalInterface`). A struct
+  literal no longer compiles, even with `..Default::default()`. Migration:
+  `PeerDriverConfig::on(addresses).with_retired_socket_linger(..)`,
+  `DriverConfig::default().with_tcp_port_range(..)`, `AddressFilter::new().with_include_loopback(true)`,
+  `MulticastConfig::new(group, port).with_interfaces(..)` (or `MulticastConfig::mdns`),
+  `LinkConfig::new().with_delay(..)`; or build the default and assign fields (`config.x = ..`),
+  which stays allowed.
+- **stream-driver**: `peer::PeerDriverEvent` is `#[non_exhaustive]` and has two new variants,
+  `AddressesChanged` and `NetworkChanged`. Migration: a `match` adds a `_` arm.
+- **stream-driver**: `sockets::select_addresses` takes the addresses in use (`in_use`) before the
+  selection, and `AddressSelection::select` takes them too; `AddressSelection::all_interfaces`
+  is now `user_consent` (`with_user_consent`). Both were added on this branch, unreleased.
+
+### Behaviour changes
+
+- **SCTP asks for an immediate SACK on the last DATA before a stream reset**
+  (`conf/perf-3-steady-state`; RFC 7053 section 5.1: "The sending of an Outgoing SSN Reset
+  Request Parameter or an SSN/TSN Reset Request Parameter is pending"; audit row
+  RFC9260-3.3.1-2). The I bit was set only on the last DATA before a SHUTDOWN; now also on
+  the last DATA sent before a stream reset (a data channel's close) and while a reset is
+  under way. Measured and not taken: the I bit on a chunk that empties the send queue or
+  fills the window (a lone message acknowledged 20 ms after it was sent instead of 220 ms
+  over 10 ms each way), which cost an ordered stream without retransmissions under loss and
+  reordering a quarter of its messages (ledger row `sctp-immediate-sack-reject`).
+- **A VP8 frame is cut without regard to its partitions: about one packet fewer a frame**
+  (`conf/perf-3-steady-state`; RFC 7741 section 4.4: "It is OPTIONAL for a packetizer
+  implementing this RTP specification to pay attention to the partition boundaries within an
+  encoded frame"; behaviour row `vp8.ignore-partitions`; audit row RFC7741-4-1 `tested` ->
+  `setting`, measured). The payloader a connection builds started each partition (the frame
+  header and modes, then each token partition) in a packet of its own, what section 3
+  RECOMMENDS; now it fills packets in turn, `PID` 0 and `S` on the first packet only, as
+  libwebrtc's packetizer does (`modules/rtp_rtcp/source/rtp_format_vp8.cc`). Over the 300
+  frames of a libvpx stream at 1200-octet payloads that is 389 packets instead of 678
+  (`partition_packets_cost_a_packet_a_frame_of_a_libvpx_stream`). Receivers need nothing new: a
+  frame starts at `S` 1 with `PID` 0 either way. `MediaEngine::set_vp8_ignore_partitions(false)`
+  (the `StrictRfc` profile) keeps the section 3 form; `RTCRtpCodec::payloader` and
+  `Vp8Payloader::default()` are unchanged (partitions respected).
+  Performance: vp8-partitions-ignored
+- **An in-band data channel opens once its DATA_CHANNEL_OPEN is sent, a round trip before
+  the DATA_CHANNEL_ACK** (`conf/perf-3-steady-state`; RFC 8832 section 6: "After the
+  DATA_CHANNEL_OPEN message has been sent, the sender of that message MAY start sending
+  messages containing user data without waiting for the reception of the corresponding
+  DATA_CHANNEL_ACK message"; behaviour row `datachannel.send-before-ack`; audit rows
+  RFC8832-6-14, -6-15, WEBRTC-6.2-1, -6.2-20). A channel this side created stayed
+  "connecting", and `send()` refused, until the peer's ACK came back. Now it is announced open
+  (`OnOpen`, `ready_state()` "open") once its OPEN is queued: `create_data_channel` still
+  returns it "connecting" (W3C), and the open event follows on the next `poll_event`. W3C
+  webrtc-pc opens a channel when "the underlying data transport is ready" ("established and
+  communication is possible") and never mentions the ACK; libwebrtc opens it when the OPEN is
+  sent (`pc/sctp_data_channel.cc`, `SctpDataChannel::UpdateState`). Until the peer is heard on
+  the channel its messages go ordered whatever the channel's ordering (RFC 8832 section 6's
+  MUST, as before), so they arrive behind the OPEN even over a path that reorders
+  (`data_sent_before_the_ack_arrives_on_an_unordered_channel`). The first message on such a
+  channel reaches the peer one one-way delay after `create_data_channel` instead of three
+  (`the_first_message_arrives_a_round_trip_sooner_without_waiting_for_the_ack`). The
+  `with_data_channel_send_before_ack` setting now chooses when the channel opens (it used to
+  let `send()` through on a "connecting" channel); `false`, the `StrictRfc` profile's value,
+  keeps the ACK-wait form, and `with_dcep_handshake_timeout` acts only there: by default a
+  peer that never acknowledges leaves the channel open, as with libwebrtc. With the channel
+  open before its OPEN is acknowledged, a fault in the SCTP accounting showed: a DCEP message
+  counted in its stream's buffered amount, so the OPEN's acknowledgement took it to zero and
+  announced `bufferedamountlow` (and lowered the channel's outstanding bytes) while the
+  application's messages were still queued (`buffered_amount_low_fires_when_the_queue_falls_to_the_threshold`).
+  rtci-sctp now leaves DCEP messages (PPI 50) out of a stream's buffered amount and out of
+  what an acknowledgement or abandonment releases (`dcep_accounting_test.rs`).
+  Performance: dc-open-before-ack
+- **AArch64 dependents get hardware AES with no configuration** (`conf/erase-2-provider-level`).
+  RustCrypto's `aes` 0.8 uses the ARMv8 AES instructions only when built with `--cfg aes_armv8`,
+  which this repository passed in its own `.cargo/config.toml`, a file Cargo never applies to a
+  dependent's build: on Apple silicon, Graviton and Android every application ran the portable
+  fixsliced AES for SRTP AES-CM (both providers), AES-CBC, AES-CCM and the SRTP key derivation
+  (about 13x slower, measured on Apple silicon), plus a 4 KiB stack overwrite per AES-CM packet.
+  rtci-crypto now takes `aes` 0.9.4 / `ctr` 0.10.1 / `ccm` 0.6.1 on AArch64 (hardware whenever
+  the CPU has the AES extension; MSRV 1.89, the workspace's), and the repository's
+  `.cargo/config.toml` (`aes_armv8`, and `polyval_armv8` for a crate no member uses) is removed,
+  so CI builds what a dependent builds. Other architectures keep `aes` 0.8.4: on x86-64 `aes`
+  0.9's VAES backends copy every round key into a stack frame per call, which would leave the
+  SRTP key in dead frames on VAES CPUs. New test
+  `secret.rs::rustcrypto_aes_hardware_on_aarch64` (macOS arm64 jobs);
+  `scripts/check-provider-versions.py` resolves every target and cites both lines.
+  Performance: erase-2-aarch64-aes
+- **The AWS-LC provider's DTLS 1.3 AES record-number mask no longer overwrites 4 KiB of stack
+  per record on AES hardware** (`conf/erase-2-provider-level`; audit row RFC7714-13.1-3 stays
+  `tested`). AWS-LC's `AES_encrypt` takes its hardware path there (`aes_hw_encrypt`, round keys
+  read through a pointer, no copy in a C frame), so the mask runs directly; off that path (no
+  AES-NI / ARMv8 AES, or `OPENSSL_ia32cap` / `OPENSSL_armcap` set) and for ChaCha20 masks
+  (`CRYPTO_chacha_20` copies the key into a stack array) the overwrite stays. The AWS-LC AEAD
+  keeps its overwrite: its AES-GCM copies the GHASH key table into a stack `GCM128_CONTEXT` it
+  never cleanses, the only entry point aws-lc-rs offers (upstream report drafted). Mutation
+  `mut/erase-2-aws-lc-aes-mask-never-overwritten`.
+  Performance: erase-2-aws-lc-header-mask
+- **The AWS-LC provider's HMAC-SHA1 no longer overwrites 8 KiB of stack per packet on CPUs
+  with SHA instructions** (`conf/erase-2-provider-level`; RFC 7714 section 13.1, audit row
+  RFC7714-13.1-3 stays `tested`). AWS-LC computes each MAC on a copy of its keyed `HMAC_CTX` in
+  its own stack frames, so since must-3 every SRTP / SRTCP packet of the AES-CM and NULL
+  profiles and every DTLS AES-CBC record with that provider ran under an 8 KiB stack overwrite.
+  Where RustCrypto's `sha1` has SHA instructions (SHA-NI on x86-64, the SHA extension on
+  AArch64) and AWS-LC is not in FIPS mode, the provider now uses the ring provider's
+  HMAC-SHA1, which no longer uses `hmac` 0.13: its `HmacReset::reset` built the inner state in a
+  stack temporary it moved into the keyed object and never erased (left in dead frames by the
+  NULL profiles and the DTLS AES-CBC suite in optimised builds on macOS arm64, run 46375229220,
+  once nothing later overwrote it). It is now rtci-crypto's own RFC 2104 composition over
+  `sha1`'s compression function: both padded-key states in the boxed object (erased on drop),
+  every per-MAC local overwritten before `sign` returns (the RFC 2202 vectors and the SRTP,
+  DTLS and STUN vectors hold it), measured to leave no key form in dead stack frames on SHA
+  hardware (`rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`), so no
+  overwrite; `rtci-crypto` no longer depends on `hmac`. On CPUs without SHA instructions AWS-LC's
+  own HMAC-SHA1 (its SSSE3 / AVX2 assembly, faster there than RustCrypto's portable code) stays
+  with its overwrite, and in FIPS mode (aws-lc-rs's `fips` feature turned on by a dependent) the
+  MAC stays in the validated module. The type moved to `common::RustCryptoHmacSha1` and its
+  portable-path overwrite (`record_depth::RUSTCRYPTO_SHA1_PORTABLE`) applies whichever provider
+  made it. Mutation `mut/erase-2-aws-lc-hmac-sha1-no-overwrite` (AWS-LC's HMAC-SHA1 without
+  the overwrite) fails the AWS-LC residue tests.
+  Performance: erase-2-aws-lc-hmac-sha1
+
+- **stream-driver: `PeerDriver::shutdown` lets the engine's TURN allocations go before it closes
+  its sockets** (RFC 8656 section 8: a client deletes an allocation it no longer needs, a Refresh
+  of LIFETIME 0; RFC 8489 section 6.2.1: retransmitted over UDP). The closed connection keeps
+  sending and answering those transactions (`OnTurnAllocationReleased` when each is done) and the
+  driver now keeps stepping it, within `linger`, until none is left; before, it closed every
+  socket right after `close()`, so the answers were never read, the server kept the allocation
+  for its lifetime, and the next process on the same address and port was refused with 437 (RFC
+  8656 section 7.2), what reachmydevice's driver worked around with its own release and retries.
+  Likewise a retired socket (an ICE restart's previous address, a rolled-back generation's) stays
+  open while the engine's TURN client still uses it, and closes once its release is done. Test:
+  `examples/stream-driver/tests/engine_gathering.rs::shutdown_waits_for_the_turn_release_to_be_answered`.
+- **stream-driver: Don't Fragment per datagram** (RFC 8261 section 5, RFC 9260 section 6.9).
+  `PeerDriver` applies `RTCPeerConnection::dont_fragment` on each datagram's socket when it
+  differs from the socket's state (`AsyncUdpSocket::set_dont_fragment`: `IP_MTU_DISCOVER` on
+  Linux and Android, `IP_DONTFRAG` / `IPV6_DONTFRAG` on Apple systems and FreeBSD; Windows keeps
+  the system default). Before, every datagram went with the system's default, so SCTP's path MTU
+  probes could be fragmented, and a fragment cut before a path MTU reduction could be refused.
+- **stream-driver: receive time and ECN** (RFC 8888 section 3, RFC 6679 section 7.2.1). A
+  received datagram is stamped when the reader takes it off the socket, not when the application
+  next steps the driver, and the tokio and smol sockets report its ECN field (`IP_RECVTOS` /
+  `IPV6_RECVTCLASS`, `recvmsg`; unix), which reaches the engine's `TransportContext::ecn`.
+- **stream-driver DNS** (feature `dns-records`): the hickory resolver is built without a `.local`
+  domain or search domain (RFC 6762 section 21), and a `.local` server name is answered as none
+  without a unicast query (RFC 6762 section 22.1).
+- **stream-driver: discards are counted**: a datagram the socket refuses (other than STUN) is
+  reported with `RTCPeerConnection::on_send_discarded`, so `packetsDiscardedOnSend` /
+  `bytesDiscardedOnSend` of the selected pair count it (W3C webrtc-stats 8.20).
+
+### Added
+
+- **stream-driver: interface monitor** (`PeerDriverConfig::interface_check_interval`, every 2 s
+  with `on_interfaces`; RFC 8445 section 5.1.1.4, RFC8445-5.1.1.4-3). When the selected
+  addresses change the driver closes the sockets of the addresses that went, restarts ICE (the
+  application answers negotiation-needed) and reports `PeerDriverEvent::AddressesChanged`; a wake
+  from sleep (wall clock against monotonic clock) or `PeerDriver::network_changed` (the
+  application's word) tells the connection (`RTCPeerConnection::network_changed`,
+  `PeerDriverEvent::NetworkChanged`). Test:
+  `tests/engine_gathering.rs::the_interface_monitor_follows_a_host_that_moves_and_restarts_ice`.
+- **mdns: the first questions after a network change ask for a unicast response** (RFC 6762
+  section 5.4, RFC6762-5.4-1): `Mdns::network_changed` (what the driver calls on wake and
+  interface changes) sets the QU bit on the next questions sent, queries under way included.
+  `MdnsConfig::with_unicast_response_after_network_change` (default on, the RFC's form). Test:
+  `rtci-mdns/src/proto/mdns_resolver_test.rs::test_rfc6762_5_4_1_the_first_questions_after_a_network_change_ask_for_unicast`.
+- **stream-driver: RFC 8828 Mode 2 follows the routing table towards the TURN server**
+  (RFC8828-5.2-2, -3): `Runtime::route_source(destination)` (the source the routing table picks,
+  a connected UDP socket; `MockNet::set_route`), `AddressSelection::route_via`; a `PeerDriver`
+  adds its connection's `turn:` / `turns:` server IP addresses by itself. Mode 1 needs the user's
+  consent (`AddressSelection::user_consent`, `PeerDriver::set_user_consent`: from the next
+  gathering on, RFC8828-5.2-7).
+- **stream-driver: a lite connection gathers on one address per family** (RFC 8445 section 5.2,
+  RFC8445-5.2-2; `AddressSelection::one_per_family`), from the new
+  `RTCPeerConnection::is_ice_lite`.
+- **stream-driver: deprecated temporary IPv6 addresses are discarded unless in use** (RFC 8835
+  section 3.3, RFC8835-3.3-2): `LocalInterface::deprecated`, read by
+  `rtci_shared::ifaces::deprecated_ipv6_addresses` (new: Linux `IFA_F_DEPRECATED`, macOS
+  `IN6_IFF_DEPRECATED`; Windows and others unsupported).
+- **stream-driver: `task`**: a `PeerDriver` as a task driven through channels (`task::task` ->
+  `PeerTask`, `PeerHandle`, `PeerEvents`): `PeerHandle::call` runs a closure on the driver inside
+  the loop, `shutdown` ends it in order, each with a `_blocking` form for an OS thread outside any
+  runtime; events (`PeerTaskEvent`) with `recv` / `recv_blocking`. `PeerTask::spawn` on the
+  driver's runtime, or `PeerTask::run` awaited where the application wants it.
+- **stream-driver: `negotiation::PerfectNegotiation`**: W3C webrtc-pc section 10.7's perfect
+  negotiation (polite / impolite sides, rollback on glare), sans I/O over an
+  `RTCPeerConnection`. Tests: `src/negotiation.rs`, `tests/task.rs` (two tasks negotiating
+  through glare on the mock network). The descriptions it returns are the connection's local
+  description once set (with the candidates gathered so far), as the W3C example sends
+  `pc.localDescription`: the candidates the impolite side drops with an ignored offer reach it
+  in the polite side's answer. The signalling must keep each direction's order; `tests/task.rs`
+  now does (it had carried candidates ahead of the offers they follow, which failed
+  intermittently with `ErrNoRemoteDescription` whenever the driver's gathering won the race).
+- **stream-driver tests**: `tests/sockets.rs`'s ECN test waits for the new socket to be
+  writable instead of `try_send` (which said `WouldBlock` before tokio's reactor had seen the
+  socket); `tests/mdns_virtual_time.rs` gains the name-defence test of RFC 6762 section 14 (a
+  probe on each link of a multi-homed driver is answered on that link).
+- **stream-driver: address selection from the host's interfaces** (`conf/driver-1-unified-udp`).
+  `sockets::AddressSelection` and `sockets::select_addresses` choose the addresses a `PeerDriver`
+  gathers on (`PeerDriverConfig::on_interfaces`, or the new `address_selection` field), read
+  again at every gathering, so an ICE restart gathers on the addresses the host has then. By
+  default only the default route's interface is gathered on (RFC 8828 section 5.2 Mode 2, the
+  mode for an application without the user's consent); `with_user_consent(true)` is Mode 1.
+  RFC 8835 section 3.3: beside a temporary IPv6 address no permanent IPv6 address is gathered.
+  The other rules are RFC 8445 section 5.1.1.1's that belong to the socket owner: no loopback, no
+  IPv4-compatible or site-local IPv6, no IPv4-mapped IPv6 unless the host has no IPv4, and beside
+  an RFC 8981 temporary address neither the trackable addresses of its interface and prefix nor
+  any IPv6 link-local address; one IPv6 address per interface and prefix (libwebrtc's
+  `Network::GetBestIP` in `rtc_base/network.cc`); the default route's addresses first, IPv6 before IPv4 (RFC 8421).
+  A limit on the number of addresses and loopback when nothing else passes are options, off by
+  default. From `parolnet-rtc`'s `net::select_addresses` (which is Mode 1). Tests:
+  `src/selection.rs` (named after rows RFC8445-5.1.1.1-1, -4, -5, -6, -7, -8, RFC8835-3.3-1,
+  RFC8828-5.2-4, -7, -8) and
+  `tests/engine_gathering.rs::the_driver_selects_its_addresses_from_the_runtimes_interfaces_at_every_gathering`.
+- **stream-driver: `Runtime::interfaces` and `Runtime::preferred_source`** (defaulted: the
+  operating system's interface list with prefix lengths and the temporary flag, and the default
+  route's source address), `runtime::LocalInterface`, `runtime::host_interfaces`,
+  `runtime::host_preferred_source`; `MockNet::set_interfaces` and `MockNet::set_preferred_source`
+  give a mock host its interfaces (changed mid-run: a host that moved).
+- **stream-driver: impairments on the mock network**: `LinkConfig::jitter` (uniform, seeded),
+  `reorder`, `rate_bps` with a drop-tail `queue` (`Fate::QueueFull`), what `parolnet-simnet`
+  modelled for ParolNet's call scenarios. Tests: `tests/impaired_network.rs` (pacing and tail
+  drop, order kept or not, two drivers connecting over loss, jitter, reordering and a rate cap in
+  virtual time).
+- `RTCPeerConnection::turn_local_addresses_in_use`: the local addresses the engine's TURN client
+  still sends from or waits on (allocations, Allocates, DTLS handshakes, releases under way), so
+  that a driver keeps those sockets open.
+- **stream-driver: the engine's own STUN and TURN gathering is tested through `PeerDriver`**:
+  `tests/engine_gathering.rs` (a server-reflexive candidate and a relayed one gathered by the
+  engine over the driver's mock sockets; no application STUN or TURN client).
+- `RTCConfiguration.targetLatency` (webrtc-extensions section 16):
+  `RTCConfigurationTargetLatency` ("lowest" by default, "none"),
+  `RTCConfigurationBuilder::with_target_latency`, `RTCConfiguration::target_latency`; read by
+  `PeerDriver::target_latency` (no platform the driver runs on offers a latency technique such as
+  network slicing to a socket, which its documentation says).
+- **stream-driver**: `AsyncUdpSocket::set_dont_fragment` (defaulted),
+  `runtime::{set_dont_fragment, dont_fragment, enable_ecn_receive, recv_from_with_ecn}`; the mock
+  network carries each datagram's ECN bits and records its Don't Fragment state.
+
+### Fixed
+
+- **Messages already read from SCTP are no longer lost when a read finds their stream gone**
+  (`fix/upstream-2`; RFC 6525 section 5.2.2, RFC 8831 section 6.7). A peer that sends two
+  messages in one datagram raises two `Readable` events; when its stream reset had arrived
+  first and waited for the data, the first drain read both, which completed the reset and
+  removed the stream, and the second event's `conn.stream(id)?` failed with
+  `ErrStreamNotExisted`. Reading a channel's OPEN as the stream's last message did the same
+  through `ErrStreamClosed` from configuring the removed stream. Either error dropped every
+  message drained in that `handle_read`, other streams' included, after SCTP had acknowledged
+  them, and a lost OPEN left a channel with neither `OnOpen` nor `OnClose`. A stale `Readable`
+  is now the end of the stream's data, a removed stream is not configured, and a stream that
+  cannot be read no longer abandons what was drained (`process_association_events`). Tests:
+  `a_stale_readable_after_a_deferred_reset_keeps_the_drained_messages`,
+  `a_stale_readable_after_a_deferred_reset_keeps_another_streams_message`,
+  `an_open_whose_read_removes_the_stream_keeps_the_drained_messages`
+  (`src/peer_connection/handler/sctp.rs`). Found by comparing with webrtc-rs/rtc pull request
+  #345, whose tests these are.
+- **An ICE restart cancels the old generation's mDNS lookups, and a `.local` candidate signalled
+  again is not looked up again** (`fix/upstream-2`; RFC 8445 section 9,
+  draft-ietf-mmusic-mdns-ice-candidates section 3.2.1). `delete_all_candidates` left
+  `mdns_queries` pending across a restart: a stale query kept the failed-check gate open, and
+  its answer added a candidate of the old generation. Now the queries are dropped and cancelled
+  on the mDNS connection. A `.local` candidate equal to one whose query is pending, or to one
+  already resolved and held, is ignored instead of queried again. Tests:
+  `test_a_restart_cancels_pending_mdns_queries`, `test_a_repeated_mdns_candidate_is_queried_once`
+  (`rtci-ice/src/agent/agent_test.rs`). Found by comparing with webrtc-rs/rtc upstream commit
+  2299a15dfb77f452974c95ecb9877a31aaef67fc.
+- **A remote mid of `isize::MAX` no longer fails later offers or duplicates a mid**
+  (`fix/upstream-2`; RFC 5888 section 4, RFC 9429 section 5.2.1). After a remote description
+  with the numeric mid `isize::MAX`, `create_offer` with a new transceiver failed ("no numeric
+  mid is left"), and the data section an `alwaysNegotiateDataChannels` offer adds took
+  `isize::MAX` itself (saturating), the remote section's mid. Both now take the lowest
+  non-negative numeric mid the session does not use. Tests: `test_mids_of_later_offers_are_unused`,
+  `test_mids_that_are_used_are_skipped` (ported),
+  `test_an_always_negotiated_data_section_gets_an_unused_mid`
+  (`tests/remote_input_out_of_range.rs`; they replace
+  `test_remote_mid_at_isize_max_does_not_panic_a_later_offer`, which expected the error). Found
+  by comparing with webrtc-rs/rtc upstream commit 6206569c08aa0a00c064ee36f87cb8a1c5a37a21.
+- **The TURN client takes its server's datagrams from the server's IPv4-mapped address**
+  (`fix/upstream-2`; RFC 4291 section 2.5.5.2, RFC 8656 section 21.1.5). The client matched
+  responses, Data indications and ChannelData to its TURN or STUN server, and responses to the
+  address their request went to, with an exact `SocketAddr` comparison, so on a dual-stack
+  socket, which reports an IPv4 server as `[::ffff:a.b.c.d]`, every answer from the server was
+  discarded. Addresses are now compared as transport addresses (`to_canonical()` IP, and port);
+  any other address, the server's IP on another port included, is still refused (other
+  addresses of a multi-homed server are not accepted). Test:
+  `test_a_response_from_the_servers_ipv4_mapped_address_is_taken`
+  (`rtci-turn/src/client/client_hardening_test.rs`). Found by comparing with webrtc-rs/rtc
+  upstream commit 0128117c3959d23bd0162e1d6b217b66dd6465ae.
+- **The Ogg writer's granule position no longer jumps on a late packet** (`fix/upstream-2`; RFC
+  7845 section 4, RFC 3550 section 5.1). The timestamp difference was taken with
+  `wrapping_sub` (no panic), but a packet behind the latest one added its wrapped difference,
+  nearly 2^32, to the granule position, and moved the reference back. Now only a difference
+  that is not negative by serial number arithmetic is added, and the position goes on from the
+  latest timestamp. Test: `test_ogg_writer_timestamps_that_wrap_or_go_back`
+  (`rtci-media/src/io/ogg_writer/ogg_writer_test.rs`, ported). Found by comparing with
+  webrtc-rs/rtc upstream commit 6206569c08aa0a00c064ee36f87cb8a1c5a37a21.
+
+### Performance
+
+- **Protecting an SRTP packet no longer computes a digest of its whole plaintext**
+  (`conf/perf-1-gate-and-hot-paths`; RFC 3711 sections 3.3.1 and 9.1, RFC 7714 section 8.1;
+  audit row RFC3711-4.1.1-5). Since `srtp: protect each packet index once` (2fc315f22) and
+  `protect a retransmitted packet again under its index` (75d8aeed2), every packet sent was
+  hashed whole with SipHash to tell a retransmission of the same packet (protected again) from
+  a different packet under a used index (refused: one keystream for two packets). The benchmark
+  history shows `SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring` about 1.5x slower since, with decrypt
+  flat. Now the packet's own authentication tag tells them apart: its first 64 bits are
+  recorded, which costs nothing for a new packet, and a packet under a used index is protected
+  again and its tag compared (the same key, index and bytes give the same tag; two different
+  packets the same 64 bits about once in 2^64, as with the digest). The 32-bit tag profiles
+  (`*_HMAC_SHA1_32`) keep the digest. A packet first protected under another sending key or
+  other Cryptex / RFC 6904 settings is compared under those, so a retransmission across an MKI
+  switch or a renegotiation is still protected again. **One case changes**: once the master key a
+  packet was first protected with is removed (`remove_master_key`), or after more than 16
+  changes of the sending key and those settings, a packet sent again under its index can no
+  longer be recognised and is refused (`SrtpIndexReused`), where the digest accepted it; the
+  engine (DTLS-SRTP, no MKI) never removes a key. A retransmission costs one more protection
+  than before. New benchmarks: `SRTP/{Encrypt,Decrypt}/RTP/AEAD-AES-256-GCM/*`,
+  `SRTP/{Encrypt,Decrypt}/RTP-160B/*` (160-byte payloads, three profiles) and
+  `SRTP/Encrypt/RTP-again/*` (the same packet protected again). Tests:
+  `rtci-srtp/src/context/send_index_test.rs`.
+  Performance: srtp-send-digest
+- **A NACK no longer costs a pass over everything the NACK responder remembers of earlier
+  repairs** (`conf/perf-1-gate-and-hot-paths`; `rtci-interceptor` `NackResponderInterceptor`).
+  Every NACK, every timeout, every pacer notice and every retransmission report ran
+  `expire_repairs`, a pass over what is remembered of each retransmission (up to the send
+  buffer's 1024 places, and the memory stays near full: without a round trip an entry ends only
+  when its packet's place is written again or after 4 s). The bench
+  `Interceptor/NackResponder/buffer+answer` measured 22 us per answer, and a connected peer can
+  put about 75 NACKs in one 1200-byte RTCP datagram: about 75 x 1024 entry visits per datagram
+  per video stream. What is remembered is now kept in a queue per state ordered by the instant
+  the state counts from, plus a note of the entries whose packet's place was written again, so
+  expiry visits an entry only when it ends or changes state; what it leaves is exactly what the
+  pass left (tested against a full pass over a copy). Every limit and behaviour is unchanged.
+  New bench: `Interceptor/NackResponder/nack-75-full-memory` (one datagram of 75 NACKs against
+  a full memory). Tests: `responder.rs`
+  `expiry_visits_an_entry_only_when_it_ends_or_changes_state_however_many_nacks_come`,
+  `expiry_leaves_what_a_pass_over_every_entry_leaves`.
+  Performance: nack-expiry-queue
+
+### Testing
+
+- **The macOS build and key-residue jobs run on our macOS runner first** (`cargo.yml`
+  `build_macos`, `key_residue_macos`, through the `runners` job's pick; GitHub's `macos-latest`
+  when ours is busy, and for a fork's pull request in `*_fork` twins). GitHub's hosted macOS arm64
+  capacity left these jobs without a runner ("The job was not acquired by Runner of type hosted
+  even after multiple attempts", runs 46516236657, 46652631195, 46697657482). Job names unchanged.
+- **The test environment's CI run is parallel** (`conf/ci-speed-1`). `test-env.yml` ran the
+  `unit`, `env` and `interop` stages one after another in one job (43 minutes of work on train
+  38's run 46437938741: unit 26, env 5, interop 11). They are now parallel jobs of one run, each
+  with its own environment container (coturn included): `unit` in four parts
+  (`RTC_TESTENV_UNIT_SHARD=k/n` in `scripts/test-env/entry.sh`: every part builds what `cargo test
+  --workspace` builds, part 1 runs the library, binary and doc tests and the layer crate, parts
+  2-4 share the integration test targets, the three slowest one to a part), `env`, and `interop`
+  in four parts (`RTC_INTEROP_SHARD` in `scripts/test-env/interop/run.sh`: chromium, firefox,
+  webkit, peers; unset, the whole matrix as before). A new `interop gate` job merges the parts'
+  Playwright reports (`interop/merge.mjs`, which `interop/run.sh` uses too) and gates the whole
+  matrix with the same "interop gate: ... failing" line; `gate.mjs` takes an empty
+  `RTC_INTEROP_BROWSERS` as "no browser" (a peers-only part). The `stages` input still picks
+  what runs, and a dispatch now cancels only an earlier dispatch of the same stages on its ref, so
+  dispatches of different stages run side by side. A fork's pull request keeps the single job.
+  Expected wall time: the slowest job, about 15 minutes, once the runners are free
+  (`scripts/test-env/README.md`, "CI").
+- **`scripts/dev/video-gate.sh`**: `cargo test -p rtci-video --all-features` with the libvpx,
+  libdav1d and OpenH264 the cargo workflow's "rtci-video, every feature" job installs, for an
+  `agent-test` dispatch on a branch. That job was the only place every rtci-video feature was
+  tested, and no branch gate ran it, which let a regression into train 38.
+
+- **Every criterion benchmark has a name of its own, and the bench gate refuses a name printed
+  twice** (`conf/perf-1-gate-and-hot-paths`; CI and bench names only, no engine change).
+  `rtci-rtp` and `rtci-sdp` both named benchmarks "Benchmark Marshal" and "Benchmark
+  Unmarshal ", which run in the same shard, and `scripts/bench-compare.py` kept the last figure
+  per name: RTP packet marshal and unmarshal were never compared (train 38's job 141531462616
+  printed RTP's 36 / 129 ns and compared SDP's 1,608 / 4,087 ns under those names), and the
+  benchmark history mixed the two series. Every benchmark name now starts with its crate's name
+  without `rtci-` (`RTP/Marshal`, `SDP/Marshal`, `RTCP/SenderReport Marshal`,
+  `STUN/BenchmarkMessageIntegrity_AddTo`, `TURN/BenchmarkIsChannelData`; the SRTP, DTLS,
+  interceptor and media names already did and are unchanged). `scripts/check-bench-names.py`
+  (the `Test inventory` job of `cargo.yml`) reads the bench sources and fails on a name without
+  its crate's prefix or given twice; `scripts/bench-compare.py` fails a comparison (exit 2) in
+  which a round prints a name twice, naming both bench targets (`scripts/bench-compare.sh` now
+  writes which target each line came from), and the master history job checks its file the same
+  way. A comparison with a base from before the rename renames the base's lines by
+  `benches/renamed-benchmarks.toml`, so the renamed benchmarks are compared, not reported as
+  new and gone.
+  Performance: bench-4-unique-names
+- **The bench gate compares the AWS-LC provider too** (`conf/perf-1-gate-and-hot-paths`; CI
+  only). `bench.yml` set no `BENCH_FEATURES`, so the SRTP and DTLS benchmarks of the
+  `crypto-aws-lc-rs` provider were never built by the pull-request job: its record overwrites
+  (must-3) were accepted from hand runs, and their allowlist entries were reported stale on every
+  run. A shard of its own, `srtp-dtls-aws-lc`, builds both trees with the feature and runs the
+  benchmarks named `.../aws-lc-rs` (`BENCH_FILTER` of `scripts/bench-compare.sh`, new); the
+  confirmation rounds' relinked builds now use the shard's features too (they built without
+  them). The allowlist's stale entries (zeroize-3, must-3) are removed.
+  Performance: bench-5-aws-lc-shard
+
+### Documentation
+
+- **Audit: rows that bind `rtci-stream-driver` re-opened** (`conf/driver-rows`, rtci 0.6.0
+  train). Many MUST and SHOULD rows were `n/a` (or `tested`) on the ground that "the application
+  owns the socket", but `rtci-stream-driver` owns them: `PeerDriver` has the UDP host sockets,
+  the mDNS sockets, DSCP marking and the timers, and `StreamDriver` has TCP and DNS. These rows
+  now state the truth. Rows the published driver already meets are recorded as such:
+  RFC6762-6.2-1 (pending its mutation run), RFC6762-14-1, RFC6762-11-1 (a driver test was
+  added), RFC8305-3-1 and RFC8445-19.1-1 (a driver test was added). Rows the published driver
+  does not meet are open: RFC6762-21-1 and RFC6762-22.1-1 (the hickory resolver path and
+  `.local`), RFC8888-3-3 (arrival is stamped at `step()`), the discard statistics (never fed),
+  RFC6679-7.2.1-7 (no received ECN is read) and WEBRTC-EXT-16-1/-2 (no `targetLatency`). The
+  rows that bind whoever chooses the host's interfaces stay open until the 0.6.0 unified driver
+  lands: RFC 8445 5.1.1.1 address exclusions, interface monitoring, RFC 8835 3.3, RFC 8828
+  modes 1 and 2, and RFC 6762 5.4. Five `n/a` notes now give the true reason. The open MUST count
+  rises from 0 to 15, as intended. The list and what closes each row are in the handoff
+  `driver-rows.md`.
+
+- **Audit: the class A driver rows fixed** (`conf/driver-2-class-a`, rtci 0.6.0 train). The
+  rows `rtci-stream-driver` failed are fixed with tests and mutation branches:
+  - RFC6762-21-1 and RFC6762-22.1-1 (DNS and `.local`);
+  - RFC8888-3-3 (arrival time);
+  - STATS-8.20-packets/bytesDiscardedOnSend;
+  - RFC6679-7.2.1-7 (ECN receive);
+  - WEBRTC-EXT-16-1 (`targetLatency`).
+
+  They are `untested` until their mutations are seen to fail on CI (`scripts/dev/drows-ci.sh`).
+  WEBRTC-EXT-16-2 is `n/a`: no platform offers the driver a latency technique. Stale `tested` rows
+  were re-judged against the driver: RFC6762-5.2-9 (the mDNS source port), RFC8834-4.7-1
+  (symmetric sends) and RFC8489-10-2 (the engine follows ALTERNATE-SERVER on its own TURN links)
+  have new tests and mutations. The notes of RFC8835-3.4-5/-6 and RFC6062-4.3-4 are corrected
+  (the driver opens the TCP and TLS connections). RFC8261-5-8, RFC9260-6.9-7, RFC6679-11-1 and
+  RFC8888-3.1-9 now say what the driver does. Two platform tests are listed in
+  `docs/test-exclusions.md`.
+
+- **Audit: the class B driver rows closed by the unified driver** (`conf/driver-1-unified-udp`,
+  merged here). Tested, with the MUST rows' mutation pairs seen failing on CI (run 46495569194,
+  `scripts/dev/driver-1-ci.sh must`): RFC8445-5.1.1.1-4, -5, -7, -8 and RFC8828-5.2-2, -3, -4, -7.
+  Tested with their tests passing (run 46495561539): RFC8445-5.1.1.1-1, -6, RFC8445-5.1.1.4-3,
+  RFC8445-5.2-2, RFC8835-3.3-1, -2, RFC8828-5.2-8 and RFC6762-5.4-1. They apply when the driver
+  chooses the addresses (`PeerDriverConfig::on_interfaces`); an explicit address list stays the
+  application's choice. Open MUST rows: 18 -> 10.
+
 ## [0.5.0] - 2026-11-30
 
 The first release of the 0.5 line: train 38 of the clause-by-clause conformance work, which closes

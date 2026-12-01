@@ -575,6 +575,228 @@ pub fn bench_recovery_flushes(
     crate::association::recovery_bench::recovery_flushes(association, count, fast, now)
 }
 
+/// Benchmarks (perf-1, review item S1): `n` one-byte middle fragments of one DATA message (neither
+/// B nor E), unordered or ordered, put in a fresh reassembly queue in descending TSN order, as a
+/// peer may send them. Returns the bytes held.
+pub fn reassembly_reverse_fragments(n: u32, unordered: bool) -> usize {
+    let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
+    for i in (1..=n).rev() {
+        queue.push(ChunkPayloadData {
+            tsn: 1000u32.wrapping_add(i),
+            stream_identifier: 0,
+            unordered,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        });
+    }
+    queue.get_num_bytes()
+}
+
+/// Benchmarks (perf-1): `n` one-byte chunks put in a fresh reassembly queue, each followed by
+/// the question the association asks after every DATA chunk, which message can start
+/// delivering in parts at `threshold` bytes (the partial delivery point; one byte with the
+/// window closed). `many`: first fragments of `n` messages (with gaps between their TSNs);
+/// otherwise one message, its first fragment then middle fragments in order. `kind`:
+/// `"ordered"`, `"unordered"` (DATA) or `"idata"` (unordered I-DATA). Returns the bytes held.
+pub fn reassembly_part_candidate(n: u32, kind: &str, many: bool, threshold: usize) -> usize {
+    let interleaved = kind == "idata";
+    let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
+    queue.interleaved = interleaved;
+    for i in 0..n {
+        let (tsn, sequence, position) = if many {
+            (1000u32.wrapping_add(2 * i), i, 0)
+        } else {
+            (1000u32.wrapping_add(i), 0, i)
+        };
+        queue.push(ChunkPayloadData {
+            tsn,
+            stream_identifier: 0,
+            stream_sequence_number: if interleaved { 0 } else { sequence as u16 },
+            i_data: interleaved,
+            mid: if interleaved { sequence } else { 0 },
+            fsn: if interleaved { position } else { 0 },
+            unordered: kind != "ordered",
+            beginning_fragment: position == 0,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        });
+        queue.part_readable(threshold);
+    }
+    queue.get_num_bytes()
+}
+
+/// Benchmarks (perf-1, Batch C): `in_flight` one-byte messages in flight, then `sacks` SACKs:
+/// `"repeat"` repeats a Gap Ack Block over the first half; `"top-down"` acknowledges one TSN
+/// more each time from the top. Returns the TSNs still outstanding.
+pub fn sack_pattern(
+    kind: &str,
+    in_flight: u32,
+    sacks: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_sack_pattern(kind, in_flight, sacks, now)
+}
+
+/// Benchmarks (perf-1, item 3): `streams` streams each holding an ordered message waiting for
+/// its predecessor, then `forwards` FORWARD TSNs moving the cumulative TSN by one each. Returns
+/// the stream visits of the FORWARD TSNs (0: none changes a stream).
+pub fn forward_tsns_over_streams(
+    streams: u16,
+    forwards: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_forward_tsns(streams, forwards, now)
+}
+
+/// Benchmarks (perf-1, Batch B): `held` DATA chunks held back on a stream for a peer's reset
+/// whose TSN is not reached, then `performed` requests for that stream performed at once.
+/// Returns the chunks still held (`held`).
+pub fn reconfig_performed_with_held(
+    held: u32,
+    performed: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_reset_requests_with_held(held, performed, now)
+}
+
+/// Benchmarks (perf-1, Batch B): `requests` stored reset requests of the peer naming `named`
+/// streams each, then `n` DATA chunks past their TSN on another stream. Returns the requests
+/// stored.
+pub fn reconfig_data_past_stored_requests(
+    requests: u32,
+    named: u16,
+    n: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_data_past_stored_requests(requests, named, n, now)
+}
+
+/// Benchmarks (perf-1, Batch A): `n` received TSNs put in a fresh payload queue above a gap at
+/// the cumulative TSN plus one, each followed by the Gap Ack Blocks of the SACK that answers it
+/// (at most `room`). `alternate`: every other TSN, ascending (as many runs as TSNs); otherwise
+/// each TSN in the middle of those held (two runs). Returns the blocks reported in all.
+pub fn payload_queue_gap_blocks(n: u32, alternate: bool, room: usize) -> usize {
+    let mut queue = crate::queue::payload_queue::PayloadQueue::new();
+    let cumulative = 1000u32;
+    let offsets: Vec<u32> = if alternate {
+        (1..=n).map(|i| 2 * i).collect()
+    } else {
+        let (mut lo, mut hi) = (2, n + 1);
+        let mut out = Vec::with_capacity(n as usize);
+        while lo <= hi {
+            out.push(lo);
+            if lo != hi {
+                out.push(hi);
+            }
+            lo += 1;
+            hi -= 1;
+        }
+        out
+    };
+    let mut blocks = 0;
+    for offset in offsets {
+        queue.push(
+            ChunkPayloadData {
+                tsn: cumulative.wrapping_add(offset),
+                user_data: Bytes::from_static(b"x"),
+                ..Default::default()
+            },
+            cumulative,
+        );
+        blocks += queue.get_gap_ack_blocks(cumulative, room).len();
+    }
+    blocks
+}
+
+/// Benchmarks (perf-1): `n` middle fragments of `n` ordered messages held far above the
+/// cumulative TSN, then `n` looks for orphans as a cumulative TSN jump makes (none found).
+/// Returns the fragments dropped (0).
+pub fn reassembly_orphan_looks(n: u32) -> usize {
+    let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
+    for i in 0..n {
+        queue.push(ChunkPayloadData {
+            tsn: 100_000u32.wrapping_add(2 * i),
+            stream_identifier: 0,
+            stream_sequence_number: i as u16,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        });
+    }
+    (0..n).map(|cum| queue.discard_orphans(1000 + cum)).sum()
+}
+
+/// Benchmarks (perf-1): `n` ordered messages of one middle fragment each, then the largest TSN
+/// held for reordering found and dropped `n` times, as the zero window renege does. Returns the
+/// bytes dropped.
+pub fn reassembly_renege_largest(n: u32) -> usize {
+    let mut queue = crate::queue::reassembly_queue::ReassemblyQueue::new(0);
+    for i in 0..n {
+        queue.push(ChunkPayloadData {
+            tsn: 1000u32.wrapping_add(2 * i),
+            stream_identifier: 0,
+            stream_sequence_number: (i + 1) as u16,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        });
+    }
+    let mut dropped = 0;
+    while let Some(tsn) = queue.max_held_tsn() {
+        dropped += queue.remove_held(tsn).unwrap_or(0);
+    }
+    dropped
+}
+
+/// Benchmarks (perf-1, review item S2): an established association with TSNs in flight and a
+/// SACK whose Gap Ack Blocks each cover every one of them, handled again and again (the same
+/// SACK changes nothing the second time).
+pub struct SackGapBlocks {
+    association: crate::Association,
+    sack: ChunkSelectiveAck,
+    now: std::time::Instant,
+}
+
+impl SackGapBlocks {
+    /// `in_flight` one-byte messages sent at `now`, and a SACK of `blocks` blocks over all of
+    /// them.
+    pub fn new(in_flight: u32, blocks: usize, now: std::time::Instant) -> Result<Self> {
+        Self::with_duplicates(in_flight, blocks, 0, now)
+    }
+
+    /// As [`new`](Self::new), the SACK also listing `duplicates` Duplicate TSNs (TSNs in
+    /// flight, each looked up among the TSNs remembered as acknowledged or retransmitted).
+    pub fn with_duplicates(
+        in_flight: u32,
+        blocks: usize,
+        duplicates: usize,
+        now: std::time::Instant,
+    ) -> Result<Self> {
+        use crate::chunk::chunk_selective_ack::GapAckBlock;
+        let (association, first) = crate::Association::bench_with_in_flight(in_flight, now)?;
+        let every = GapAckBlock {
+            start: 1,
+            end: in_flight.min(u32::from(u16::MAX)) as u16,
+        };
+        let sack = ChunkSelectiveAck {
+            cumulative_tsn_ack: first.wrapping_sub(1),
+            advertised_receiver_window_credit: 1 << 24,
+            gap_ack_blocks: vec![every; blocks],
+            duplicate_tsn: (0..duplicates)
+                .map(|i| first.wrapping_add(i as u32 % in_flight.max(1)))
+                .collect(),
+        };
+        Ok(SackGapBlocks {
+            association,
+            sack,
+            now,
+        })
+    }
+
+    /// Handles the SACK once.
+    pub fn handle(&mut self) -> Result<()> {
+        self.association.bench_handle_sack(&self.sack, self.now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

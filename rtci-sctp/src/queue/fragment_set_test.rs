@@ -1,6 +1,6 @@
 //! The constant-time completeness check of a fragment set (audit finding R-L11).
 
-use super::reassembly_queue::{Chunks, ReassemblyQueue};
+use super::reassembly_queue::{Assembly, ReassemblyQueue};
 use crate::chunk::chunk_payload_data::{ChunkPayloadData, PayloadProtocolIdentifier};
 use bytes::Bytes;
 
@@ -17,7 +17,7 @@ fn fragment(tsn: u32, beginning: bool, ending: bool) -> ChunkPayloadData {
 /// Contiguity is judged across the TSN wrap: u32::MAX - 1, u32::MAX, 0 is one message.
 #[test]
 fn fragments_across_the_tsn_wrap_complete_the_message() {
-    let mut set = Chunks::new(0, 0, PayloadProtocolIdentifier::Binary, vec![]);
+    let mut set = Assembly::new(0, 0, PayloadProtocolIdentifier::Binary);
     assert!(!set.push(fragment(0, false, true)));
     assert!(!set.push(fragment(u32::MAX - 1, true, false)));
     assert!(set.push(fragment(u32::MAX, false, false)));
@@ -29,7 +29,7 @@ fn fragments_across_the_tsn_wrap_complete_the_message() {
 #[test]
 fn a_gap_among_many_fragments_is_found_and_filled() {
     const N: u32 = 20_000;
-    let mut set = Chunks::new(0, 0, PayloadProtocolIdentifier::Binary, vec![]);
+    let mut set = Assembly::new(0, 0, PayloadProtocolIdentifier::Binary);
     let missing = N / 2;
     for tsn in (0..N).rev() {
         if tsn == missing {
