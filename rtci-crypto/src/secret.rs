@@ -173,8 +173,10 @@ static RECORD_STACK_ERASURE: AtomicBool = AtomicBool::new(true);
 
 /// Turns on or off, for the whole process, the stack overwrite after each record operation of
 /// the paths that leave key copies in dead stack frames of code the crate cannot change: the
-/// AWS-LC provider's AEAD (its AES-GCM leaves a GHASH table entry) and HMAC (each MAC is
-/// computed on a copy of the keyed context, HMAC-SHA1 for SRTP and the DTLS AES-CBC suites);
+/// AWS-LC provider's AEAD (its AES-GCM leaves a GHASH table entry) and its own HMAC (each MAC is
+/// computed on a copy of the keyed context; its HMAC-SHA1, for SRTP and the DTLS AES-CBC
+/// suites, only on a CPU without SHA instructions or in FIPS mode: elsewhere that is
+/// RustCrypto's, computed in place, which leaves nothing);
 /// the ring provider's ChaCha20-Poly1305 (the key is copied to the stack per record); and
 /// AES-CCM (RustCrypto's `aes` under `ccm`, which left round keys with compilers older than
 /// rustc 1.99.1 in an optimised build). Each such call then runs in a frame of its own and the
@@ -186,8 +188,8 @@ static RECORD_STACK_ERASURE: AtomicBool = AtomicBool::new(true);
 /// Off, those copies stay until later calls on the same thread overwrite them, and an
 /// application that cares calls [`scrub_stack`] from that thread when a session ends. The
 /// cost is one overwrite per record on those paths only (docs/performance.md); ring's AES-GCM,
-/// RustCrypto's AES-CTR and AES-CBC and the ring provider's HMAC were measured to leave nothing
-/// and are not affected.
+/// RustCrypto's AES-CTR and AES-CBC and RustCrypto's HMAC-SHA1 (either provider) were measured
+/// to leave nothing on their hardware paths and are not affected.
 pub fn set_record_stack_erasure(enabled: bool) {
     RECORD_STACK_ERASURE.store(enabled, Ordering::Relaxed);
 }
@@ -222,9 +224,10 @@ pub(crate) mod record_depth {
     /// CLMUL, run 46318613275), so 5 KiB.
     #[cfg(feature = "crypto-aws-lc-rs")]
     pub(crate) const AWS_LC_AEAD: usize = optimised(5 * 1024);
-    /// The AWS-LC provider's HMAC (SHA-1, SHA-256, SHA-384, SHA-512): measured 5,256 bytes on
-    /// x86-64 Linux and 5,304 on AArch64 macOS for HMAC-SHA1 (probe runs 46285590132,
-    /// 46285596360), so 8 KiB.
+    /// The AWS-LC provider's own HMAC (SHA-256, SHA-384, SHA-512; SHA-1 only without SHA
+    /// instructions or in FIPS mode, `providers::aws_lc_rs::rustcrypto_hmac_sha1`): measured
+    /// 5,256 bytes on x86-64 Linux and 5,304 on AArch64 macOS for HMAC-SHA1 (probe runs
+    /// 46285590132, 46285596360), so 8 KiB.
     #[cfg(feature = "crypto-aws-lc-rs")]
     pub(crate) const AWS_LC_HMAC: usize = optimised(8 * 1024);
     /// The AWS-LC provider's DTLS 1.3 record-number mask (AES-ECB or a ChaCha20 block of the
@@ -251,22 +254,26 @@ pub(crate) mod record_depth {
     /// 46339769787: 4,968 / 5,240 / 5,224), less with `--cfg aes_force_soft` on AES hardware;
     /// 8 KiB is that depth times 1.5.
     pub(crate) const RUSTCRYPTO_AES_KEY_SETUP: usize = optimised(8 * 1024);
-    /// The ring provider's HMAC-SHA1 (RustCrypto `hmac` / `sha1`) on a CPU without SHA
+    /// RustCrypto's SHA-1 under the crate's HMAC-SHA1 (`common::RustCryptoHmacSha1`: the ring
+    /// provider's, and the AWS-LC provider's on SHA hardware) on a CPU without SHA
     /// instructions, where `sha1` runs its portable code ([`super::rustcrypto_sha1_hardware`]).
-    #[cfg(feature = "crypto-ring")]
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[cfg_attr(not(feature = "crypto-ring"), allow(dead_code))]
     pub(crate) const RUSTCRYPTO_SHA1_PORTABLE: usize = optimised(4 * 1024);
     /// AES-CCM (RustCrypto's `aes` under `ccm`), either provider.
     pub(crate) const CCM: usize = optimised(4 * 1024);
 }
 
 /// Whether RustCrypto's `aes` uses AES hardware on this CPU, by the test it makes itself
-/// (aes 0.8.4: `cpufeatures::new!(aes_intrinsics, "aes")` on x86 / x86-64; on AArch64 only when
-/// built with `--cfg aes_armv8`, then the `aes` feature). Without it `aes` runs its portable,
+/// (aes 0.8.4, every architecture but AArch64: `cpufeatures::new!(aes_intrinsics, "aes")` on x86 /
+/// x86-64; aes 0.9.4 on AArch64: `aes::hardware_accelerated()`, the `aes` feature, with no
+/// configuration; rtci-crypto's Cargo.toml says why the split). Without it `aes` runs its portable,
 /// fixsliced code, which leaves key schedule copies in stack frames (the portable pass of
 /// `rtci-srtp/tests/key_residue.rs`); the record operations are then followed by an overwrite.
 ///
 /// Built with `--cfg aes_force_soft` (a CI step of its own), `aes` runs its portable code on any
 /// CPU, and this says so.
+#[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
 pub(crate) fn rustcrypto_aes_hardware() -> bool {
     if cfg!(aes_force_soft) {
         return false;
@@ -277,7 +284,8 @@ pub(crate) fn rustcrypto_aes_hardware() -> bool {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        cfg!(aes_armv8) && std::arch::is_aarch64_feature_detected!("aes")
+        // aes 0.9: also false when built with `--cfg aes_backend="soft"`.
+        aes::hardware_accelerated()
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -287,8 +295,9 @@ pub(crate) fn rustcrypto_aes_hardware() -> bool {
 
 /// Whether RustCrypto's `sha1` uses SHA hardware on this CPU, by its own test (sha1 0.11:
 /// `cpufeatures::new!(shani_cpuid, "sha", "sse2", "ssse3", "sse4.1")` on x86 / x86-64,
-/// `cpufeatures::new!(sha2_hwcap, "sha2")` on AArch64).
-#[cfg(feature = "crypto-ring")]
+/// `cpufeatures::new!(sha2_hwcap, "sha2")` on AArch64). Both providers' HMAC-SHA1 follow it
+/// (`common::RustCryptoHmacSha1`, `providers::aws_lc_rs::rustcrypto_hmac_sha1`).
+#[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
 pub(crate) fn rustcrypto_sha1_hardware() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -535,6 +544,39 @@ mod record_stack_erasure_tests {
         }
     }
 
+    /// On AArch64 a build of this crate takes RustCrypto's hardware AES (SRTP AES-CM, AES-CBC,
+    /// AES-CCM, the key derivation) whenever the CPU has the AES extension, with no
+    /// configuration: what any dependent gets, since a `--cfg` in a repository's
+    /// `.cargo/config.toml` never reaches its dependents (with `aes` 0.8 every downstream build
+    /// on Apple silicon, Graviton or Android ran the portable fixsliced code, and under the
+    /// record overwrite; this repository no longer has such a file). Apple's AArch64 CPUs all
+    /// have the extension, so on them the test cannot pass vacuously; the macOS arm64 CI jobs
+    /// run it. The opposite assertion, portable code on a CPU without the instructions, is
+    /// `tests/portable_paths.rs` under qemu.
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+    ))]
+    #[test]
+    fn rustcrypto_aes_hardware_on_aarch64() {
+        let cpu = std::arch::is_aarch64_feature_detected!("aes");
+        println!(
+            "AARCH64 AES: CPU {cpu}, RustCrypto aes hardware {}",
+            rustcrypto_aes_hardware()
+        );
+        if cfg!(target_vendor = "apple") {
+            assert!(cpu, "an Apple AArch64 CPU without the AES extension");
+        }
+        if cfg!(aes_force_soft) {
+            return;
+        }
+        assert_eq!(
+            rustcrypto_aes_hardware(),
+            cpu,
+            "RustCrypto's AES does not take its hardware path on a CPU with the AES extension"
+        );
+    }
+
     fn aead_key_len(algorithm: crate::AeadAlgorithm) -> usize {
         match algorithm {
             crate::AeadAlgorithm::Aes256Gcm | crate::AeadAlgorithm::ChaCha20Poly1305 => 32,
@@ -614,11 +656,24 @@ mod record_stack_erasure_tests {
                     let data = vec![0x55u8; 1200];
                     let mut out = vec![0u8; algorithm.output_len()];
                     let depth = depth_of(|| mac.sign(&[&data], &mut out).expect("signed"));
+                    // HMAC-SHA1 is RustCrypto's where `sha1` has SHA instructions (outside FIPS
+                    // mode), under its portable overwrite elsewhere; AWS-LC's own otherwise.
+                    let (what, overwrite) = if algorithm == crate::HmacAlgorithm::Sha1
+                        && rustcrypto_sha1_hardware()
+                        && aws_lc_rs::try_fips_mode().is_err()
+                    {
+                        (
+                            "RustCrypto, SHA hardware",
+                            record_depth::RUSTCRYPTO_SHA1_PORTABLE,
+                        )
+                    } else {
+                        ("AWS-LC", record_depth::AWS_LC_HMAC)
+                    };
                     assert_within(
                         &mut short,
-                        &format!("aws-lc-rs HMAC {algorithm:?}"),
+                        &format!("aws-lc-rs HMAC {algorithm:?} ({what})"),
                         depth,
-                        record_depth::AWS_LC_HMAC,
+                        overwrite,
                     );
                 }
                 for algorithm in [

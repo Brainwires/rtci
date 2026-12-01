@@ -34,7 +34,7 @@ has no erasure clause: its section 3.2.1 has the master key "kept secret").
 | SRTP master keys and salts | `SessionKeys` | yes (manual `Drop`) | yes (`Zeroize`, `ZeroizeOnDrop`) | `rtci-srtp/tests/key_erasure.rs` |
 | SRTP session keys, salts, KDF output | `SecretVec` | yes | yes | `rtci-srtp/tests/key_schedule_erasure.rs` |
 | SRTP AES-CM key schedules (payload cipher of the AES-CM profiles; RFC 6904 header-extension keystream of every profile) | 0.2.0: the key in a `SecretVec`, expanded into both AES schedules on the stack for every packet. Now: the expanded schedule in the boxed cipher object (`AesCtr`), used through a reference | heap: yes; stack: no (never observed in 0.1.0 / 0.2.0; measured for this change: both schedules of the SRTCP and header-extension keys in dead stack frames after every packet) | yes: nothing is expanded per packet; the object is overwritten whole when dropped and built over overwritten stack | `rtci-srtp/tests/key_residue.rs`, `key_schedule_erasure.rs` |
-| SRTP HMAC-SHA1 states (AES-CM, NULL profiles) | ring provider: RustCrypto `hmac` / `sha1` in a boxed object; AWS-LC: `HMAC_CTX` | ring: heap no in 0.1.0, yes in 0.2.0; stack no (each MAC was computed on a copy of the keyed object in a stack frame) | ring: yes (`hmac` 0.13, `sha1` 0.11 with `zeroize`; computed in the keyed object, in place). AWS-LC: heap yes, stack NO (its limit, below) | `with_ring_no_key_is_left_in_freed_rust_memory`, `key_residue.rs` |
+| SRTP HMAC-SHA1 states (AES-CM, NULL profiles) | ring provider, and the AWS-LC provider on a CPU with SHA instructions outside FIPS mode: RustCrypto `hmac` / `sha1` in a boxed object (`common::RustCryptoHmacSha1`); AWS-LC otherwise: `HMAC_CTX` | ring: heap no in 0.1.0, yes in 0.2.0; stack no (each MAC was computed on a copy of the keyed object in a stack frame) | yes (`hmac` 0.13, `sha1` 0.11 with `zeroize`; computed in the keyed object, in place; on a CPU without SHA instructions each MAC under the record overwrite). AWS-LC's `HMAC_CTX`: heap yes, stack under the record overwrite (below) | `with_ring_no_key_is_left_in_freed_rust_memory`, `key_residue.rs` |
 | SRTP AES-GCM keys and round keys | the provider's AEAD object | ring: no; AWS-LC: yes | yes: ring's `LessSafeKey` in an `ErasedOnDrop` allocation, overwritten after the drop; what building it leaves on the stack is overwritten (`on_erased_stack`) | `with_ring_no_key_is_left_in_freed_rust_memory`, `key_residue.rs`, `aws_lc_*` |
 | What building an SRTP context, re-deriving session keys and adding a master key leave on the stack (the master key and both of its AES schedules, session round keys, GHASH key, HMAC states) | dead stack frames of the calling thread | no | yes: run under `crypto::on_erased_stack` | `key_residue.rs` (build, rekey steps) |
 | SFrame `base_key`, `sframe_key`, `sframe_salt`, ratchet base keys, HKDF intermediates | `SenderKeyRatchet.base_key` (`SecretVec`), `KeySalt` / `KeyContext.salt` (`Zeroizing`), `hkdf_extract` / `hkdf_expand` blocks (`Zeroizing` arrays), the keyed AEAD / AES-CTR / HMAC objects of the provider (`SuiteAead`) | not tested | must-3: the test found one freed block per session with the ring provider (CI at 980a587c): the store kept key contexts, salt inline, by value in a `HashMap`, whose moves (a removed key, a growing table) leave the bytes in a table freed unerased. Now each context is boxed and built over stack overwritten before and after | `rtci-sframe/tests/key_erasure.rs::sframe_keys_are_erased_when_dropped_with_every_provider` (heap: every suite, every provider of the build; AWS-LC's C allocations not seen) |
@@ -150,12 +150,32 @@ keys are mostly hidden under the SRTCP ones in this table.
   never written by it (they are what the stack held where the value was built), so the object
   is overwritten whole when dropped, used bytes or not, and is built over stack that has just
   been overwritten.
-- HMAC-SHA1 (ring provider): `hmac` 0.13 and `sha1` 0.11 with their `zeroize` features; the
-  keyed object is boxed and a MAC is computed in it (`update`, `finalize_reset`). The one copy
-  the crate makes per MAC (the outer state) is overwritten by the crate when dropped. With
+- HMAC-SHA1 (ring provider; AWS-LC provider on SHA hardware since erase-2): since erase-2 the
+  crate's own RFC 2104 composition over `sha1` 0.11's compression function
+  (`common::RustCryptoHmacSha1`): the keyed object (both padded-key states) is boxed and erased on
+  drop, and a MAC works in locals the crate overwrites before returning. Before, `hmac` 0.13's
+  `HmacReset` computed it in the boxed object, but its `reset` built the inner state in a stack
+  temporary it moved into the object (`self.digest = self.ipad_digest.clone()`), never erased:
+  measured with erase-2's `aes` 0.9 on AArch64, the NULL profiles' SRTP / SRTCP and the DTLS
+  AES-CBC suite's inner states were left in dead frames in optimised builds on macOS arm64 (run
+  46375229220), where earlier a later AES call had happened to overwrite them. With
   `hmac` 0.12, as in 0.2.0, each MAC was computed on a copy of the whole keyed object in a
   stack frame: with everything else of this change in place that alone left 42 key forms in an
   optimised build on x86-64 Linux and 36 on AArch64 macOS.
+- RustCrypto's AES on AArch64 (since erase-2): rtci-crypto uses `aes` 0.9.4 there, which takes
+  the ARMv8 AES instructions whenever the CPU has them with no configuration; with `aes` 0.8.4
+  they needed `--cfg aes_armv8`, which only this repository's own `.cargo/config.toml` passed, so
+  every dependent's build on Apple silicon, Graviton or Android ran the portable fixsliced AES for
+  each AES-CM packet, under the record overwrite of that path (`RUSTCRYPTO_AES_PORTABLE`). The
+  repository no longer has that file, so its CI builds what a dependent builds;
+  `secret.rs::rustcrypto_aes_hardware_on_aarch64` asserts the hardware path on the macOS arm64
+  jobs. x86-64 and every other architecture keep `aes` 0.8.4: `aes` 0.9 adds VAES backends that
+  copy all the round keys, widened to 256 bits, into a stack frame on every call (`x86_vaes256.rs`
+  `broadcast_keys`, spilled to the stack in the generated code: `vbroadcastf128 48(%rdi), %ymm0;
+  vmovups %ymm0, 400(%rsp)` and on), which would leave the AES-CTR key in a dead frame after every
+  SRTP packet on CPUs with VAES (GitHub's x86-64 runners among them) and put the overwrite back on
+  that path. The AArch64 backend of `aes` 0.9.4 reads its round keys from the cipher object
+  (generated code: only zeros and a keystream block are stored to the stack).
 - ring's AES-GCM `seal` / `open` were measured to leave no form of the key in a stack frame
   (x86-64 with AES-NI, AArch64 with the ARMv8 extensions): nothing to do there. On its portable
   path (no AES-NI / CLMUL: vpaes or no-hardware AES, fallback GHASH) they leave the GHASH key
@@ -185,7 +205,10 @@ bytes of `aes`'s union, carried from the stack). Cost: docs/performance.md, row 
 **What is not guaranteed**
 
 - **The AWS-LC provider's packet path: erased since must-3.** Each AWS-LC AEAD and HMAC call now
-  runs in a frame of its own with the stack below overwritten afterwards
+  runs in a frame of its own with the stack below overwritten afterwards (since erase-2 its
+  HMAC-SHA1 is RustCrypto's on a CPU with SHA instructions outside FIPS mode, computed in place
+  with nothing left and no overwrite, as the ring provider's; AWS-LC's own HMAC-SHA1 and its
+  overwrite remain on CPUs without SHA instructions and in FIPS mode)
   (`crypto::set_record_stack_erasure`, on by default; `with_aws_lc_key_handling_leaves_no_key_in_dead_stack_frames`
   asserts every step; `with_aws_lc_and_the_record_overwrite_off_the_packet_path_leaves_keys` shows
   the residue returns with it off). Before: AWS-LC computes each HMAC on a copy of the keyed
@@ -275,9 +298,27 @@ message, measured by `rtci-srtp:bench` `Encrypt/RTP/AES-CM-HMAC-SHA1-80/aws-lc-r
 an overwrite and not a zeroizing buffer, per path: in each the copy is made inside code the crate
 does not control (AWS-LC's C frames for HMAC contexts and the GHASH table; ring's ChaCha20 key
 copy; RustCrypto's `aes` round keys under `ccm`), so there is no buffer of the crate's to hold
-it. ring's AES-GCM, RustCrypto's AES-CTR and AES-CBC, and the ring provider's HMAC were measured
+it. ring's AES-GCM, RustCrypto's AES-CTR and AES-CBC, and RustCrypto's HMAC-SHA1 were measured
 to leave nothing on their hardware paths and are untouched there; on their portable paths
-(without AES or SHA instructions) each runs under the overwrite of its measured depth. The cost is measured by `scripts/bench-compare.sh` on
+(without AES or SHA instructions) each runs under the overwrite of its measured depth. Since
+erase-2 the AWS-LC provider's HMAC-SHA1 is RustCrypto's wherever RustCrypto's `sha1` has SHA
+instructions and AWS-LC is not in FIPS mode (`providers::aws_lc_rs::rustcrypto_hmac_sha1`), so
+the 8 KiB HMAC overwrite runs per packet only on CPUs without SHA instructions (where AWS-LC's
+SSSE3 / AVX2 SHA-1 stays) and in FIPS mode; the SHA-2 HMACs keep it (DTLS key derivation, cookies,
+SFrame's HMAC suites). The mutation `mut/erase-2-aws-lc-hmac-sha1-no-overwrite` (AWS-LC's
+HMAC-SHA1 again, without the overwrite) is caught by the AWS-LC SRTP and DTLS residue tests. The
+AWS-LC DTLS 1.3 record-number mask: since erase-2 an AES mask runs under the overwrite only off
+AWS-LC's AES hardware path (`providers::aws_lc_rs::aws_lc_aes_hardware`: on AES-NI / the ARMv8
+AES extension `AES_encrypt` calls `aes_hw_encrypt` with the round keys behind a pointer and no
+C frame holds a copy, `crypto/fipsmodule/aes/aes.c:17`), a ChaCha20 mask always
+(`CRYPTO_chacha_20` copies the key into a stack array, `crypto/chacha/chacha.c:127, 196`). The
+AWS-LC AEAD's overwrite stays: its AES-GCM seal and open copy the whole GHASH key table into a
+`GCM128_CONTEXT` on the stack and return without cleansing it (`crypto/fipsmodule/cipher/e_aes.c:1108-1110,
+1179-1181`), and aws-lc-rs reaches AES-GCM only through that EVP_AEAD; the one AWS-LC entry
+point that keeps that context in a heap object (the EVP_CIPHER `EVP_aes_*_gcm`) is not part of
+aws-lc-rs's API, and calling it through `aws-lc-sys` directly would link a second, non-FIPS
+AWS-LC into a FIPS build. Mutation `mut/erase-2-aws-lc-aes-mask-never-overwritten` (fails on
+the qemu64 portable leg, where AWS-LC's no-hardware AES expands its schedule on the stack). The cost is measured by `scripts/bench-compare.sh` on
 `rtci-srtp:bench` and `rtci-dtls:record_protection` (with `BENCH_FEATURES=crypto-aws-lc-rs` for the
 AWS-LC benchmarks); if a path costs more than the benchmark gate allows, its overwrite becomes
 an opt-in and that is recorded here and in docs/performance.md.
@@ -289,7 +330,8 @@ form in its dead stack frames until later calls on that thread overwrite them; c
 
 The AWS-LC provider (`crypto-aws-lc-rs`) cleanses its `EVP_AEAD_CTX` and `HMAC_CTX` itself: no
 freed block and no other part of the process holds a key after the drop, for every SRTP profile
-and the DTLS suites tested. What its packet path leaves in stack frames is in the next section.
+and the DTLS suites tested (where its HMAC-SHA1 is RustCrypto's, the object erases its two states on
+drop, as with the ring provider). What its packet path leaves in stack frames is in the next section.
 
 ## DTLS keys on the stack: what is guaranteed, and how it is known
 
@@ -537,8 +579,8 @@ the application's responsibility. The format is unchanged.
 Owner ruling, 2026-11-29 (`docs/conformance/audit/RULES.md`, "Key erasure inside a dependency"):
 memory inside a provider is covered when the provider overwrites it before releasing it, at the
 version the workspace resolves. Versions cited (checked by `scripts/check-provider-versions.py`):
-`rtci-ring` 0.17.14 (rtci's fork of ring 0.17.14, library name `ring`), `aws-lc-sys` 0.47.0, `aws-lc-rs` 1.19.0, `aes` 0.8.4, `ctr` 0.9.2, `ccm` 0.5.0,
-`hmac` 0.13.0, `sha1` 0.11.0, `openssl-sys` 0.9.118, `openssl-src` 300.6.1+3.6.3. Classes:
+`rtci-ring` 0.17.14 (rtci's fork of ring 0.17.14, library name `ring`), `aws-lc-sys` 0.47.0, `aws-lc-rs` 1.19.0, `aes` 0.8.4, `ctr` 0.9.2, `ccm` 0.5.0 (every architecture but AArch64), `aes` 0.9.4, `ctr` 0.10.1, `ccm` 0.6.1 (AArch64; since erase-2, rtci-crypto's Cargo.toml says why),
+`sha1` 0.11.0, `openssl-sys` 0.9.118, `openssl-src` 300.6.1+3.6.3. Classes:
 observed (a test sees the memory when it is released), from source. AWS-LC's C heap is observed
 since run 46320241307 (`rtci-crypto/tests/aws_lc_heap_erasure.rs`: 1,609 blocks released, unoptimised,
 and 1,911, optimised, none holding a non-zero byte; its control passed).
@@ -546,16 +588,16 @@ and 1,911, optimised, none holding a non-zero byte; its control passed).
 | Object | Provider | Where it lives | Erased before release | Citation | Class |
 |---|---|---|---|---|---|
 | Every AWS-LC allocation (`EVP_AEAD_CTX` of AES-GCM / ChaCha20-Poly1305 record keys, `EVP_PKEY` / `EC_KEY` of ECDH private scalars and signing keys, ML-KEM state, all else) | AWS-LC | AWS-LC's C heap (`OPENSSL_malloc`; aws-lc-rs `aead/aead_ctx.rs:246` allocates the AEAD context so) | yes | `aws-lc/crypto/mem.c:195` `OPENSSL_cleanse(ptr, size + OPENSSL_MALLOC_PREFIX);` in `OPENSSL_free`, before `free` / `sdallocx`; `ec_key.c:110` `ec_wrapped_scalar_free(r->priv_key)` | observed: `rtci-crypto/tests/aws_lc_heap_erasure.rs` (every block AWS-LC releases is zero; Linux; run 46320241307) |
-| HMAC contexts (SRTP HMAC-SHA1, PRF, HKDF, cookie MACs) | aws-lc-rs | `LcHmacCtx(HMAC_CTX)` inline in aws-lc-rs's `hmac::Key` (`src/hmac.rs:176`), in our boxed `AwsLcRsHmac` | yes | `src/hmac.rs:202` `HMAC_CTX_cleanup` in `Drop`; `aws-lc/crypto/fipsmodule/hmac/hmac.c:285` `OPENSSL_cleanse(ctx, sizeof(HMAC_CTX));` | observed: `key_schedule_erasure.rs::aws_lc_leaves_no_key_in_freed_rust_memory`, `dtls_secret_erasure.rs` |
+| HMAC contexts (PRF, HKDF, cookie MACs; SRTP HMAC-SHA1 only on a CPU without SHA instructions or in FIPS mode) | aws-lc-rs | `LcHmacCtx(HMAC_CTX)` inline in aws-lc-rs's `hmac::Key` (`src/hmac.rs:176`), in our boxed `AwsLcRsHmac` | yes | `src/hmac.rs:202` `HMAC_CTX_cleanup` in `Drop`; `aws-lc/crypto/fipsmodule/hmac/hmac.c:285` `OPENSSL_cleanse(ctx, sizeof(HMAC_CTX));` | observed: `key_schedule_erasure.rs::aws_lc_leaves_no_key_in_freed_rust_memory`, `dtls_secret_erasure.rs` |
 | DTLS 1.3 record-number keys (AES, ChaCha20) | aws-lc-rs | `SymmetricCipherKey` / `ChaCha20Key` inline in `HeaderProtectionKey` | yes | `src/cipher/key.rs:57` `Drop`: `enc_bytes.zeroize()`, `dec_bytes.zeroize()`; `src/cipher/chacha.rs:24` `self.0.zeroize()` | observed: `dtls_secret_erasure.rs` (DTLS 1.3) |
 | PKCS#8 of the keys the provider generates | aws-lc-rs | its `Document` / `Buffer`, Rust heap | yes | `src/pkcs8.rs:30` `impl Drop for Document { ... self.bytes.zeroize() }`; `src/buffer.rs:22` | from source |
 | AEAD keys (`LessSafeKey`), record-number keys (`HeaderProtectionKey`), HMAC keys (`hmac::Key`), ECDH private keys (`EphemeralPrivateKey`), Ed25519 and ECDSA key pairs | ring | inline in ring's types; ring implements no erasing `Drop` (its only `impl Drop` is in `src/testutil.rs`) | yes, by the engine | `rtci-crypto/src/providers/ring.rs` `ErasedOnDrop`: the value dropped in place, then its whole slot overwritten with volatile writes before the box is freed | observed: `ring_key_object_erasure.rs::ring_key_objects_are_erased_when_dropped`, `ring_ecdhe_private_key_and_shared_secret_are_erased`, `ring_signing_key_objects_are_erased_when_dropped` |
 | C allocations | ring | none: ring's C and assembly allocate nothing (no `malloc` in `crypto/`) | n/a | `crypto/` | from source |
 | RSA key pair (`RsaKeyPair`: primes, CRT exponents, `qInv`, private-operation intermediates) | `rtci-ring` 0.17.14 | ring's Rust heap: `BoxedLimbs` (`src/arithmetic/bigint/boxed_limbs.rs`), `PrivateExponent` (`private_exponent.rs`) | yes, by the fork (ring 0.17.14 itself: no `Drop`) | rtci-ring `boxed_limbs.rs` `impl<M> Drop for BoxedLimbs<M>` and `private_exponent.rs` `impl Drop for PrivateExponent`: volatile zeroing and a compiler fence before the allocation is freed (https://github.com/Brainwires/rtci-ring, tag `v0.17.14-rtci.1`; the fork's `tests/rsa_erasure_tests.rs` fails on ring 0.17.14 and passes on the fork, Linux, macOS, Windows) | observed: `ring_key_object_erasure.rs::ring_rsa_signing_key_limbs_are_erased_when_dropped` (Linux 46320241307, macOS 46320245317, Windows 46320251231; fails with upstream ring: `mut/must-4-test-only-ring-rsa-limbs`, run 46320255121) |
-| AES key schedules (AES-CM, AES-CBC, AES-CCM, SRTP key derivation) | RustCrypto `aes` | inline in our cipher objects | yes (`zeroize` feature, workspace `Cargo.toml`) | `aes-0.8.4/src/ni.rs:195`, `soft.rs:119` `zeroize::Zeroize::zeroize(...)`; `armv8.rs:127` `ZeroizeOnDrop` | observed: `key_schedule_erasure.rs`, `key_erasure.rs` |
-| CTR keystream state | RustCrypto `ctr` | inline | yes (`zeroize`) | `ctr-0.9.2/src/ctr_core.rs:148` `impl ZeroizeOnDrop for CtrCore` | observed: as above |
-| CCM | RustCrypto `ccm` | holds the block cipher only | yes, through `aes` | `ccm-0.5.0/src/lib.rs:98` `pub struct Ccm<C, M, N>` (the cipher `C`) | observed: `dtls_secret_erasure.rs` (AES-CCM) |
-| HMAC-SHA1 states (ring provider) | RustCrypto `hmac`, `sha1` | inline in our boxed `RustCryptoHmacSha1` | yes (`zeroize`) | `sha1-0.11.0/src/block_api.rs:95` `impl Drop for Sha1Core { ... self.h.zeroize(); ... }`; `hmac-0.13.0/Cargo.toml:44` `zeroize = ["digest/zeroize"]` | observed: `key_schedule_erasure.rs::with_ring_no_key_is_left_in_freed_rust_memory` |
+| AES key schedules (AES-CM, AES-CBC, AES-CCM, SRTP key derivation) | RustCrypto `aes` | inline in our cipher objects | yes (`zeroize` feature, workspace `Cargo.toml`; rtci-crypto's Cargo.toml for AArch64) | `aes-0.8.4/src/ni.rs:195`, `soft.rs:119` `zeroize::Zeroize::zeroize(...)`; `aes-0.9.4/src/lib.rs:419` `impl Drop for $name { ... zeroize::zeroize_flat_type(self); }` (the whole value, both arms of its union) | observed: `key_schedule_erasure.rs`, `key_erasure.rs` |
+| CTR keystream state | RustCrypto `ctr` | inline | yes (`zeroize`) | `ctr-0.9.2/src/ctr_core.rs:148` `impl ZeroizeOnDrop for CtrCore`; `ctr-0.10.1/src/flavors/ctr128.rs:26` `impl Drop for CtrNonce128 { ... self.ctr.zeroize(); self.nonce.zeroize(); }` | observed: as above |
+| CCM | RustCrypto `ccm` | holds the block cipher only | yes, through `aes` | `ccm-0.5.0/src/lib.rs:98`, `ccm-0.6.1/src/lib.rs:145` `pub struct Ccm<C, M, N>` (the cipher `C`) | observed: `dtls_secret_erasure.rs` (AES-CCM) |
+| HMAC-SHA1 states (ring provider; AWS-LC provider on SHA hardware outside FIPS mode) | the crate's HMAC over RustCrypto `sha1`'s compression function | inline in our boxed `RustCryptoHmacSha1` | yes (`ZeroizeOnDrop`; a MAC's locals overwritten before `sign` returns) | `rtci-crypto/src/common.rs` `RustCryptoHmacSha1` (`#[derive(Zeroize, ZeroizeOnDrop)]`, `erase_words`, `erase_bytes`); `sha1-0.11.0/src/block_api.rs:95` `impl Drop for Sha1Core { ... self.h.zeroize(); ... }` (long keys hashed with `Sha1`) | observed: `key_schedule_erasure.rs::with_ring_no_key_is_left_in_freed_rust_memory` |
 | AES-CTR context (rtci-srtp's `openssl` feature, vendored) | OpenSSL 3.6.3 | OpenSSL's C heap | yes | `crypto/evp/evp_enc.c:84` `EVP_CIPHER_CTX_reset(ctx); OPENSSL_free(ctx);`; `providers/implementations/ciphers/cipher_aes.c:27` `aes_freectx`: `OPENSSL_clear_free(ctx, sizeof(*ctx));` | from source; a system OpenSSL (the feature without `vendored-openssl`) has no version the workspace can cite and is not claimed |
 
 Upstream ring 0.17.14 is still in the graph, used by other crates, not by the provider: `rustls`

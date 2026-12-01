@@ -302,6 +302,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmation rounds' relinked builds now use the shard's features too (they built without
   them). The allowlist's stale entries (zeroize-3, must-3) are removed.
   Performance: bench-5-aws-lc-shard
+### Behaviour changes
+
+- **AArch64 dependents get hardware AES with no configuration** (`conf/erase-2-provider-level`).
+  RustCrypto's `aes` 0.8 uses the ARMv8 AES instructions only when built with `--cfg aes_armv8`,
+  which this repository passed in its own `.cargo/config.toml`, a file Cargo never applies to a
+  dependent's build: on Apple silicon, Graviton and Android every application ran the portable
+  fixsliced AES for SRTP AES-CM (both providers), AES-CBC, AES-CCM and the SRTP key derivation
+  (about 13x slower, measured on Apple silicon), plus a 4 KiB stack overwrite per AES-CM packet.
+  rtci-crypto now takes `aes` 0.9.4 / `ctr` 0.10.1 / `ccm` 0.6.1 on AArch64 (hardware whenever
+  the CPU has the AES extension; MSRV 1.89, the workspace's), and the repository's
+  `.cargo/config.toml` (`aes_armv8`, and `polyval_armv8` for a crate no member uses) is removed,
+  so CI builds what a dependent builds. Other architectures keep `aes` 0.8.4: on x86-64 `aes`
+  0.9's VAES backends copy every round key into a stack frame per call, which would leave the
+  SRTP key in dead frames on VAES CPUs. New test
+  `secret.rs::rustcrypto_aes_hardware_on_aarch64` (macOS arm64 jobs);
+  `scripts/check-provider-versions.py` resolves every target and cites both lines.
+  Performance: erase-2-aarch64-aes
+- **The AWS-LC provider's DTLS 1.3 AES record-number mask no longer overwrites 4 KiB of stack
+  per record on AES hardware** (`conf/erase-2-provider-level`; audit row RFC7714-13.1-3 stays
+  `tested`). AWS-LC's `AES_encrypt` takes its hardware path there (`aes_hw_encrypt`, round keys
+  read through a pointer, no copy in a C frame), so the mask runs directly; off that path (no
+  AES-NI / ARMv8 AES, or `OPENSSL_ia32cap` / `OPENSSL_armcap` set) and for ChaCha20 masks
+  (`CRYPTO_chacha_20` copies the key into a stack array) the overwrite stays. The AWS-LC AEAD
+  keeps its overwrite: its AES-GCM copies the GHASH key table into a stack `GCM128_CONTEXT` it
+  never cleanses, the only entry point aws-lc-rs offers (upstream report drafted). Mutation
+  `mut/erase-2-aws-lc-aes-mask-never-overwritten`.
+  Performance: erase-2-aws-lc-header-mask
+- **The AWS-LC provider's HMAC-SHA1 no longer overwrites 8 KiB of stack per packet on CPUs
+  with SHA instructions** (`conf/erase-2-provider-level`; RFC 7714 section 13.1, audit row
+  RFC7714-13.1-3 stays `tested`). AWS-LC computes each MAC on a copy of its keyed `HMAC_CTX` in
+  its own stack frames, so since must-3 every SRTP / SRTCP packet of the AES-CM and NULL
+  profiles and every DTLS AES-CBC record with that provider ran under an 8 KiB stack overwrite.
+  Where RustCrypto's `sha1` has SHA instructions (SHA-NI on x86-64, the SHA extension on
+  AArch64) and AWS-LC is not in FIPS mode, the provider now uses the ring provider's
+  HMAC-SHA1, which no longer uses `hmac` 0.13: its `HmacReset::reset` built the inner state in a
+  stack temporary it moved into the keyed object and never erased (left in dead frames by the
+  NULL profiles and the DTLS AES-CBC suite in optimised builds on macOS arm64, run 46375229220,
+  once nothing later overwrote it). It is now rtci-crypto's own RFC 2104 composition over
+  `sha1`'s compression function: both padded-key states in the boxed object (erased on drop),
+  every per-MAC local overwritten before `sign` returns (the RFC 2202 vectors and the SRTP,
+  DTLS and STUN vectors hold it), measured to leave no key form in dead stack frames on SHA
+  hardware (`rtci-srtp/tests/key_residue.rs`, `rtci-dtls/tests/key_residue.rs`), so no
+  overwrite; `rtci-crypto` no longer depends on `hmac`. On CPUs without SHA instructions AWS-LC's
+  own HMAC-SHA1 (its SSSE3 / AVX2 assembly, faster there than RustCrypto's portable code) stays
+  with its overwrite, and in FIPS mode (aws-lc-rs's `fips` feature turned on by a dependent) the
+  MAC stays in the validated module. The type moved to `common::RustCryptoHmacSha1` and its
+  portable-path overwrite (`record_depth::RUSTCRYPTO_SHA1_PORTABLE`) applies whichever provider
+  made it. Mutation `mut/erase-2-aws-lc-hmac-sha1-no-overwrite` (AWS-LC's HMAC-SHA1 without
+  the overwrite) fails the AWS-LC residue tests.
+  Performance: erase-2-aws-lc-hmac-sha1
 
 ## [0.5.0] - 2026-11-30
 

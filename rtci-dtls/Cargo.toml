@@ -48,8 +48,11 @@ clap.workspace = true
 anyhow.workspace = true
 ctrlc.workspace = true
 futures.workspace = true
+
 # tests/residue_forms: the portable AES schedules (rtci-srtp/tests/portable_aes) of the keys the
-# DTLS residue measurement looks for, taken from the crates that build them.
+# DTLS residue measurement looks for, taken from the crates that build them; modelled on x86-64
+# only, where rtci-crypto uses this same `aes` 0.8.
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
 aes.workspace = true
 
 # tests/key_residue.rs runs DTLS key handling on threads whose stacks the test maps itself
