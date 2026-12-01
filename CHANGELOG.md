@@ -628,6 +628,11 @@ design in the branch notes): the release that moves ParolNet and reachmydevice o
 
 ### Testing
 
+- **The macOS build and key-residue jobs run on our macOS runner first** (`cargo.yml`
+  `build_macos`, `key_residue_macos`, through the `runners` job's pick; GitHub's `macos-latest`
+  when ours is busy, and for a fork's pull request in `*_fork` twins). GitHub's hosted macOS arm64
+  capacity left these jobs without a runner ("The job was not acquired by Runner of type hosted
+  even after multiple attempts", runs 46516236657, 46652631195, 46697657482). Job names unchanged.
 - **The test environment's CI run is parallel** (`conf/ci-speed-1`). `test-env.yml` ran the
   `unit`, `env` and `interop` stages one after another in one job (43 minutes of work on train
   38's run 46437938741: unit 26, env 5, interop 11). They are now parallel jobs of one run, each
