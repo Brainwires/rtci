@@ -229,6 +229,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pass it replaces; bench `SCTP/sack-duplicate-tsns/*`); and the TSNs reneged on in the last
   SACK, looked up for each TSN below the highest acknowledged, are a set instead of a list.
   Performance: sctp-peer-cost
+- **Junk or repeated DTLS handshake fragments no longer lock the genuine handshake message out**
+  (`fix/upstream-2`; RFC 6347 section 4.2.3; low: needs address spoofing during the handshake).
+  rtci 0.5.0 and earlier are affected. The fragment buffer appended every fragment and refused
+  all of a message's fragments past `MAX_FRAGMENTS_PER_MESSAGE` (256). A sender that spoofs the
+  peer's address before the handshake completes could send 256 one-byte fragments under the
+  message sequence number due next, and every genuine fragment, retransmissions included, was
+  dropped from then on: the message never assembled and the handshake failed; a lossy genuine
+  peer's own retransmissions counted against the same cap. Now a fragment whose bytes a held
+  fragment of the same type, length and epoch already carries is dropped, held fragments a new
+  one carries are replaced, and past the bounds fragments are evicted (the oldest of the
+  reading holding the most, a reading furthest from complete when there are more than eight)
+  instead of new ones refused; a message is held only up to twice its stated length per
+  reading, 128 KiB (`MAX_HANDSHAKE_MESSAGE_LENGTH`) in all, and a fragment past its message's
+  end or of a message longer than that is not held. Tests:
+  `the_same_fragment_pushed_300_times_is_held_once`,
+  `junk_under_the_expected_message_does_not_lock_the_genuine_one_out`,
+  `a_fragment_that_carries_held_ones_replaces_them`, `readings_and_lengths_are_bounded`
+  (`rtci-dtls/src/fragment_buffer/fragment_buffer_robustness_test.rs`),
+  `fragmented_handshake_completes_despite_junk` (`rtci-dtls/src/endpoint.rs`, ported). Found by
+  comparing with webrtc-rs/rtc upstream commit 1cc463d5a40244326ae0cb985b89822f6c5803de.
 
 ### Fixed
 

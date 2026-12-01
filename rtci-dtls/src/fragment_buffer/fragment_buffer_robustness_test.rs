@@ -256,3 +256,109 @@ fn a_conflicting_overlapping_fragment_does_not_corrupt_the_message() -> Result<(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Repeats and junk under the message being reassembled. Every fragment used to be appended, and
+// a message at MAX_FRAGMENTS_PER_MESSAGE refused all later ones: 256 junk fragments, or a lossy
+// peer's retransmissions, locked the genuine fragments out for good.
+// ---------------------------------------------------------------------------------------------
+
+/// The same fragment 300 times holds one fragment, and the rest of the message still completes.
+#[test]
+fn the_same_fragment_pushed_300_times_is_held_once() -> Result<()> {
+    let message = pattern(150);
+    let mut f = FragmentBuffer::new();
+    for i in 0..300u32 {
+        f.push(&fragment_record(i as u8, 11, 150, 0, 0, &message[..100]))?;
+        assert!(f.pop().is_err());
+    }
+    assert_eq!(f.cache[&0].len(), 1, "a repeat adds nothing");
+    f.push(&fragment_record(0, 11, 150, 0, 100, &message[100..]))?;
+    let (reassembled, _) = f.pop()?;
+    assert_eq!(&reassembled[HANDSHAKE_HEADER_LENGTH..], message.as_slice());
+    Ok(())
+}
+
+/// A fragment carried by one that arrives later goes: it adds nothing either.
+#[test]
+fn a_fragment_that_carries_held_ones_replaces_them() -> Result<()> {
+    let message = pattern(150);
+    let mut f = FragmentBuffer::new();
+    for start in (0..100).step_by(10) {
+        f.push(&fragment_record(
+            0,
+            11,
+            150,
+            0,
+            start,
+            &message[start as usize..][..10],
+        ))?;
+    }
+    f.push(&fragment_record(0, 11, 150, 0, 0, &message[..120]))?;
+    assert_eq!(f.cache[&0].len(), 1);
+    f.push(&fragment_record(0, 11, 150, 0, 120, &message[120..]))?;
+    let (reassembled, _) = f.pop()?;
+    assert_eq!(&reassembled[HANDSHAKE_HEADER_LENGTH..], message.as_slice());
+    Ok(())
+}
+
+/// 300 junk one-byte fragments under the expected message, of another reading and of the
+/// genuine one with other bytes: the genuine message still completes, and what is held stays
+/// within the bounds.
+#[test]
+fn junk_under_the_expected_message_does_not_lock_the_genuine_one_out() -> Result<()> {
+    let message = pattern(150);
+    for same_reading in [false, true] {
+        let mut f = FragmentBuffer::new();
+        for i in 0..300u32 {
+            let (handshake_type, length, offset) = if same_reading {
+                (11, 150, i % 150)
+            } else {
+                (11, 1000, i)
+            };
+            f.push(&fragment_record(
+                i as u8,
+                handshake_type,
+                length,
+                0,
+                offset,
+                &[0xee],
+            ))?;
+            assert!(f.pop().is_err());
+            assert!(f.cache[&0].len() <= MAX_FRAGMENTS_PER_MESSAGE);
+        }
+        f.push(&fragment_record(0, 11, 150, 0, 0, &message[..100]))?;
+        f.push(&fragment_record(1, 11, 150, 0, 100, &message[100..]))?;
+        let (reassembled, _) = f.pop()?;
+        assert_eq!(
+            &reassembled[HANDSHAKE_HEADER_LENGTH..],
+            message.as_slice(),
+            "same reading: {same_reading}"
+        );
+    }
+    Ok(())
+}
+
+/// Many readings of one message sequence number are held at most `MAX_ASSEMBLY_CANDIDATES` at a
+/// time, the one furthest from complete going first; a message longer than any handshake
+/// message is not held at all.
+#[test]
+fn readings_and_lengths_are_bounded() -> Result<()> {
+    let mut f = FragmentBuffer::new();
+    for length in 1000..1300u32 {
+        f.push(&fragment_record(0, 11, length, 0, 0, &[0xee]))?;
+    }
+    assert_eq!(readings_of(&f.cache[&0]).len(), MAX_ASSEMBLY_CANDIDATES);
+    f.push(&fragment_record(
+        0,
+        11,
+        MAX_HANDSHAKE_MESSAGE_LENGTH as u32 + 1,
+        1,
+        0,
+        &[0xee],
+    ))?;
+    assert!(!f.cache.contains_key(&1));
+    f.push(&genuine_record(0, 0))?;
+    assert!(f.pop().is_ok());
+    Ok(())
+}

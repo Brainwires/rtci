@@ -1491,6 +1491,108 @@ mod tests {
         Ok((client, server))
     }
 
+    /// A handshake over tiny fragments, against a client whose reassembly buffer and early record
+    /// queue have been filled with junk from the server's address first (and a server sent the
+    /// same junk before any association). The limits on both must not lock the genuine peer
+    /// out: at worst it has to retransmit. Ported from webrtc-rs/rtc 1cc463d5; rtci's smallest
+    /// fragments come at MTU 40 (one byte of body at 24, which no certificate fits in
+    /// `MAX_FRAGMENTS_PER_MESSAGE` of), and its junk also includes 300 one-byte fragments under
+    /// each of the first two message sequence numbers, which used to fill the message's
+    /// fragment cap and drop every genuine fragment after them.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn fragmented_handshake_completes_despite_junk() -> Result<()> {
+        use crate::conn::MAX_EARLY_ENCRYPTED_PACKETS;
+
+        let junk_datagrams = || {
+            // Epoch 1 records, which can't be decrypted yet.
+            let mut datagrams: Vec<Vec<u8>> = (0..2 * MAX_EARLY_ENCRYPTED_PACKETS as u8)
+                .map(|i| vec![22, 254, 253, 0, 1, 0, 0, 0, 0, 0, i, 0, 1, 0])
+                .collect();
+            // Fragments of messages that are not due yet, all in one record.
+            let mut body = vec![];
+            for sequence in 10..1000u16 {
+                body.extend_from_slice(&[11, 0, 16, 0]);
+                body.extend_from_slice(&sequence.to_be_bytes());
+                body.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0]);
+            }
+            let record = |sequence_number: u8, body: &[u8]| {
+                let mut record = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, sequence_number];
+                record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                record.extend_from_slice(body);
+                record
+            };
+            datagrams.push(record(0, &body));
+            // One-byte fragments under the messages due now, of another length than theirs,
+            // one record per message sequence number (a record holds at most 2^14 bytes).
+            for sequence in 0..2u16 {
+                let mut body = vec![];
+                for offset in 0..300u16 {
+                    body.extend_from_slice(&[2 + sequence as u8, 0, 16, 0]);
+                    body.extend_from_slice(&sequence.to_be_bytes());
+                    body.extend_from_slice(&[0, 0, 0]);
+                    body.extend_from_slice(&offset.to_be_bytes());
+                    body.extend_from_slice(&[0, 0, 1, 0xee]);
+                }
+                datagrams.push(record(1 + sequence as u8, &body));
+            }
+            datagrams
+        };
+
+        for (mtu, junk) in [(40, false), (40, true), (1200, true)] {
+            let provider: Arc<dyn RTCCryptoProvider> =
+                Arc::new(crypto::providers::RingProvider::new());
+            let suites = [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+            let with_mtu = |is_client| -> Result<Arc<HandshakeConfig>> {
+                let mut config = config(provider.clone(), is_client, &suites)?;
+                Arc::get_mut(&mut config)
+                    .expect("the config is not shared yet")
+                    .maximum_transmission_unit = mtu;
+                Ok(config)
+            };
+            let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+            let mut server = Endpoint::new(
+                server_addr(),
+                TransportProtocol::UDP,
+                Some(with_mtu(false)?),
+            );
+            let mut now = Instant::now();
+
+            if junk {
+                for datagram in junk_datagrams() {
+                    // Refused or dropped; either way it must not stop the handshake.
+                    let _ = server.read(now, client_addr(), None, BytesMut::from(&datagram[..]));
+                }
+            }
+            client.connect(now, server_addr(), with_mtu(true)?, None)?;
+            if junk {
+                for datagram in junk_datagrams() {
+                    let _ = client.read(now, server_addr(), None, BytesMut::from(&datagram[..]));
+                }
+            }
+
+            let (mut client_complete, mut server_complete) = (false, false);
+            for _ in 0..8 {
+                for _ in 0..8 {
+                    for event in transfer(&mut client, &mut server, client_addr())? {
+                        server_complete |= matches!(event, EndpointEvent::HandshakeComplete);
+                    }
+                    for event in transfer(&mut server, &mut client, server_addr())? {
+                        client_complete |= matches!(event, EndpointEvent::HandshakeComplete);
+                    }
+                }
+                now += std::time::Duration::from_secs(2);
+                client.handle_timeout(server_addr(), now)?;
+                server.handle_timeout(client_addr(), now)?;
+            }
+            assert!(
+                client_complete && server_complete,
+                "mtu {mtu}, junk {junk}: client {client_complete}, server {server_complete}"
+            );
+        }
+        Ok(())
+    }
+
     /// A 29-byte epoch-0 record whose content type marks it a handshake and whose body is a
     /// well-formed fragment header over a junk payload: [`crate::fragment_buffer::FragmentBuffer`]
     /// classifies the datagram as a handshake record — arming the RFC 6347 4.2.4 retransmission
