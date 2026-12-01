@@ -15,7 +15,8 @@
 //! among streams follows hash-map iteration, which is not a behaviour). Nothing else is
 //! normalised. Accepted differences, each with its reason, are listed in `DIFFERENCES`: a
 //! rule says which lines of the base may be missing from the head (never a line the head
-//! has and the base has not); each line accepted is printed, and any other difference fails.
+//! has and the base has not), or how a datagram of the head may differ from the base's at
+//! the same place; each line accepted is printed, and any other difference fails.
 
 use super::robustness_test::*;
 use super::*;
@@ -40,17 +41,34 @@ enum Accepted {
     /// `<seed> <step> event Stream(Readable { id: <n> })` at a step whose input was a
     /// FORWARD TSN (DATA seeds, not I-FORWARD-TSN).
     ReadableRepeatedByForwardTsn,
+    /// `<seed> <step> out <hex>` whose datagram is the base's but for the I bit (RFC 7053)
+    /// set on DATA or I-DATA chunks that had it clear, and the checksum (the head's valid),
+    /// at a step at or after the first at which the association sent an Outgoing SSN Reset
+    /// Request (a RE-CONFIG chunk carrying parameter type 13). A line pair, not a base line.
+    ImmediateSackWhileResetUnderWay,
 }
 
 /// The accepted differences, each with why.
-const DIFFERENCES: &[(Accepted, &str)] = &[(
-    Accepted::ReadableRepeatedByForwardTsn,
-    "perf-1 item 3 (coordinator's decision, 2026-11-30): a FORWARD TSN visits only the streams \
+const DIFFERENCES: &[(Accepted, &str)] = &[
+    (
+        Accepted::ReadableRepeatedByForwardTsn,
+        "perf-1 item 3 (coordinator's decision, 2026-11-30): a FORWARD TSN visits only the streams \
      whose unordered data it changes, not every stream holding data, so it no longer raises \
      Readable again for a stream it did not touch: that stream was announced when its data \
      became readable, and the repeat told the application nothing. Streams it changes, and \
      the streams it names, are announced as before.",
-)];
+    ),
+    (
+        Accepted::ImmediateSackWhileResetUnderWay,
+        "perf-3 (CHANGELOG [Unreleased] Behaviour changes, \"SCTP asks for an immediate SACK on \
+         the last DATA before a stream reset\"; RFC 7053 section 5.1: \"The sending of an \
+         Outgoing SSN Reset Request Parameter or an SSN/TSN Reset Request Parameter is \
+         pending\"): the last DATA of a pass carries the I bit while a reset is under way. \
+         The generator's peer never answers the association's own reset requests, so once \
+         one is sent the reset stays in flight and every later pass's last DATA (and its \
+         retransmissions) asks for an immediate SACK. Nothing else in the datagram changes.",
+    ),
+];
 
 /// Whether `line` of the base is of an accepted kind, `forward_tsn_steps` being the steps
 /// whose input was a FORWARD TSN.
@@ -69,7 +87,117 @@ fn accepted_kind(line: &str, forward_tsn_steps: &HashSet<(u64, u32)>) -> Option<
                     && rest.1.ends_with(" })")
                     && forward_tsn_steps.contains(&(seed, step))
             }
+            Accepted::ImmediateSackWhileResetUnderWay => false,
         })
+}
+
+/// A chunk of a datagram: (offset, type, flags, value).
+type RawChunk<'a> = (usize, u8, u8, &'a [u8]);
+
+/// The chunks of a datagram.
+fn datagram_chunks(raw: &[u8]) -> Option<Vec<RawChunk<'_>>> {
+    let mut chunks = vec![];
+    let mut at = 12;
+    while at < raw.len() {
+        let header = raw.get(at..at + 4)?;
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let value = raw.get(at + 4..at + length.max(4))?;
+        chunks.push((at, header[0], header[1], value));
+        at += (length.max(4) + 3) & !3;
+    }
+    Some(chunks)
+}
+
+/// Per seed, the first step whose datagrams carry an Outgoing SSN Reset Request (RE-CONFIG,
+/// parameter type 13) the association sent, read from `lines` (a transcript).
+fn first_reset_request_steps(lines: &[&str]) -> HashMap<u64, u32> {
+    let mut first = HashMap::new();
+    for line in lines {
+        let mut words = line.splitn(4, ' ');
+        let (Some(seed), Some(step), Some("out"), Some(hex)) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
+            continue;
+        };
+        let (Ok(seed), Ok(step)) = (seed.parse::<u64>(), step.parse::<u32>()) else {
+            continue;
+        };
+        let Some(raw) = unhex(hex) else { continue };
+        let Some(chunks) = datagram_chunks(&raw) else {
+            continue;
+        };
+        let requests = chunks.iter().any(|&(_, typ, _, value)| {
+            let mut at = 0;
+            let mut found = false;
+            while typ == 130 && at + 4 <= value.len() {
+                let param = u16::from_be_bytes([value[at], value[at + 1]]);
+                let length = usize::from(u16::from_be_bytes([value[at + 2], value[at + 3]]));
+                found |= param == 13;
+                at += (length.max(4) + 3) & !3;
+            }
+            found
+        });
+        if requests {
+            first.entry(seed).or_insert(step);
+        }
+    }
+    first
+}
+
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Whether the head's line `got` is the base's `want` but for the I bit of
+/// [`Accepted::ImmediateSackWhileResetUnderWay`], `reset_from` being
+/// [`first_reset_request_steps`] of the base.
+fn immediate_sack_only(want: &str, got: &str, reset_from: &HashMap<u64, u32>) -> bool {
+    let (mut w, mut g) = (want.splitn(4, ' '), got.splitn(4, ' '));
+    let prefix = (w.next(), w.next(), w.next());
+    if prefix != (g.next(), g.next(), g.next()) || prefix.2 != Some("out") {
+        return false;
+    }
+    let (Some(Ok(seed)), Some(Ok(step))) = (
+        prefix.0.map(str::parse::<u64>),
+        prefix.1.map(str::parse::<u32>),
+    ) else {
+        return false;
+    };
+    if reset_from.get(&seed).is_none_or(|&first| step < first) {
+        return false;
+    }
+    let (Some(base), Some(head)) = (w.next().and_then(unhex), g.next().and_then(unhex)) else {
+        return false;
+    };
+    let (Some(base_chunks), Some(head_chunks)) = (datagram_chunks(&base), datagram_chunks(&head))
+    else {
+        return false;
+    };
+    if base.len() != head.len()
+        || base[..8] != head[..8]
+        || base_chunks.len() != head_chunks.len()
+        || crate::util::generate_packet_checksum(&Bytes::copy_from_slice(&head)).to_le_bytes()
+            != head[8..12]
+    {
+        return false;
+    }
+    let mut changed = false;
+    for (b, h) in base_chunks.iter().zip(&head_chunks) {
+        if (b.0, b.1, b.3) != (h.0, h.1, h.3) {
+            return false;
+        }
+        if b.2 != h.2 {
+            // DATA (0) or I-DATA (64), the I bit (0x08) set in the head and clear in the base.
+            if !matches!(b.1, 0 | 64) || b.2 & 0x08 != 0 || b.2 | 0x08 != h.2 {
+                return false;
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The built-in crypto with a counter for its randomness: the same values in every run.
@@ -377,6 +505,7 @@ fn the_association_behaves_as_the_base_did_for_every_seed() {
         )
     });
     let expected: Vec<&str> = expected.lines().collect();
+    let reset_from = first_reset_request_steps(&expected);
     // The base's lines of an accepted kind that the head has fewer of (each line names its
     // seed and step): those, and only those, are left out of the base before the comparison.
     let mut head_count: HashMap<&str, usize> = HashMap::new();
@@ -414,8 +543,17 @@ fn the_association_behaves_as_the_base_did_for_every_seed() {
         kept.len()
     );
     let mut differences = vec![];
+    let mut immediate_sack = 0;
     for i in 0..kept.len().max(lines.len()) {
         let (want, got) = (kept.get(i).copied(), lines.get(i).map(String::as_str));
+        if let (Some(w), Some(g)) = (want, got)
+            && w != g
+            && immediate_sack_only(w, g, &reset_from)
+        {
+            eprintln!("accepted difference (I bit while a reset is under way): {g}");
+            immediate_sack += 1;
+            continue;
+        }
         if want != got {
             differences.push(format!("line {i}:\n  base: {want:?}\n  head: {got:?}"));
             if differences.len() >= 5 {
@@ -423,6 +561,7 @@ fn the_association_behaves_as_the_base_did_for_every_seed() {
             }
         }
     }
+    eprintln!("{immediate_sack} datagrams accepted with the I bit set while a reset is under way");
     assert!(
         differences.is_empty(),
         "{} lines; first differences (after the accepted ones):\n{}",
