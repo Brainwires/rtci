@@ -88,6 +88,13 @@ use transaction::*;
 
 use crate::client::relay::{Relay, RelayState};
 use crate::proto::chandata::*;
+
+/// Whether `a` and `b` are one transport address: the same IP and port, an IPv4-mapped IPv6
+/// address (`::ffff:a.b.c.d`, how a dual-stack socket reports an IPv4 source) being the IPv4
+/// address it maps.
+fn same_transport_address(a: SocketAddr, b: SocketAddr) -> bool {
+    a.ip().to_canonical() == b.ip().to_canonical() && a.port() == b.port()
+}
 use crate::proto::channum::ChannelNumber;
 use crate::proto::connid::ConnectionId;
 use crate::proto::data::*;
@@ -684,8 +691,15 @@ impl Client {
         // TURN and STUN messages are only ever sent to us by the servers we talk to. Anything
         // else that looks like one — a spoofed Data indication, ChannelData or a forged
         // response — is not from the server and must not be acted on or relayed as peer data.
-        let from_turn_server = self.turn_serv_addr == Some(from);
-        let from_a_server = from_turn_server || self.stun_serv_addr == Some(from);
+        // Compared as transport addresses: a dual-stack socket reports an IPv4 server as
+        // `[::ffff:a.b.c.d]` (`same_transport_address`).
+        let from_turn_server = self
+            .turn_serv_addr
+            .is_some_and(|server| same_transport_address(server, from));
+        let from_stun_server = self
+            .stun_serv_addr
+            .is_some_and(|server| same_transport_address(server, from));
+        let from_a_server = from_turn_server || from_stun_server;
         if is_stun_message(data) {
             // A response to a request sent to some other address (`send_binding_request_to`)
             // is accepted from that address only.
@@ -700,7 +714,7 @@ impl Client {
                 return Ok(());
             }
             self.handle_channel_data(now, data)
-        } else if self.stun_serv_addr.is_some() && &from == self.stun_serv_addr.as_ref().unwrap() {
+        } else if from_stun_server {
             // received from STUN server, but it is not a STUN message
             Err(Error::ErrNonStunmessage)
         } else {
@@ -722,7 +736,7 @@ impl Client {
             && self
                 .tr_map
                 .find(&msg.transaction_id)
-                .is_some_and(|tr| tr.peer_addr == from)
+                .is_some_and(|tr| same_transport_address(tr.peer_addr, from))
     }
 
     fn handle_stun_message(

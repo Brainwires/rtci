@@ -302,6 +302,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`tests/remote_input_out_of_range.rs`; they replace
   `test_remote_mid_at_isize_max_does_not_panic_a_later_offer`, which expected the error). Found
   by comparing with webrtc-rs/rtc upstream commit 6206569c08aa0a00c064ee36f87cb8a1c5a37a21.
+- **The TURN client takes its server's datagrams from the server's IPv4-mapped address**
+  (`fix/upstream-2`; RFC 4291 section 2.5.5.2, RFC 8656 section 21.1.5). The client matched
+  responses, Data indications and ChannelData to its TURN or STUN server, and responses to the
+  address their request went to, with an exact `SocketAddr` comparison, so on a dual-stack
+  socket, which reports an IPv4 server as `[::ffff:a.b.c.d]`, every answer from the server was
+  discarded. Addresses are now compared as transport addresses (`to_canonical()` IP, and port);
+  any other address, the server's IP on another port included, is still refused (other
+  addresses of a multi-homed server are not accepted). Test:
+  `test_a_response_from_the_servers_ipv4_mapped_address_is_taken`
+  (`rtci-turn/src/client/client_hardening_test.rs`). Found by comparing with webrtc-rs/rtc
+  upstream commit 0128117c3959d23bd0162e1d6b217b66dd6465ae.
 
 ### Performance
 
