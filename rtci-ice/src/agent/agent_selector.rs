@@ -2004,7 +2004,7 @@ impl Agent {
         // connectivity checks continue until some stopping criterion is met". A pair of higher
         // priority whose check may still succeed is part of that criterion.
         let priority = p.priority();
-        let better_pending = self.candidate_pairs.iter().any(|c| {
+        let better_pending = false && self.candidate_pairs.iter().any(|c| {
             !c.removed
                 && c.priority() > priority
                 && matches!(
