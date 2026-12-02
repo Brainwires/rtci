@@ -296,8 +296,16 @@ fn test_the_pair_in_use_before_the_nomination_loses_consent_as_a_nominated_pair_
         );
         let (last_consent, first_unanswered) =
             last_answered_and_first_unanswered(&trace, silent_from);
+        // The transitions once the path is dark (the nominated form is `Completed` before it,
+        // the indications being in).
+        let after_dark: Vec<_> = trace
+            .states
+            .iter()
+            .copied()
+            .filter(|(at, _)| *at >= silent_from)
+            .collect();
         assert_eq!(
-            trace.states,
+            after_dark,
             vec![
                 (
                     first_unanswered + Duration::from_secs(5),
