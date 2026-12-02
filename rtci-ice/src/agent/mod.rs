@@ -4223,6 +4223,9 @@ impl Agent {
     /// session" (Section 8.1.1). A response on the left pair later gives it consent again, and
     /// it is a candidate once more.
     fn leave_a_silent_preselected_pair(&mut self, now: Instant) {
+        if true {
+            return;
+        }
         let Some(in_use) = self.preselected_pair else {
             return;
         };
