@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-02
+
+A patch release of the 0.6 line: three fixes found while moving ParolNet onto `PeerDriver`, the
+ICE candidate pool, and no API break (additions only). Fixed: host candidates an application or
+`rtci-stream-driver`'s `PeerDriver` adds one at a time now get unique, family-interleaved local
+preferences, IPv6 first (RFC 8445 section 5.1.2.1 MUST, RFC 8421; in 0.6.0 every such host
+candidate had local preference 65535); an ICE restart no longer offers the candidates of an
+address the host has lost (new `RTCPeerConnection::withdraw_local_candidates_of_base`, which the
+driver calls whenever it retires an address); the answerer of a new DTLS association keeps its
+previous socket until the new pair is selected (0.6.0 dropped the packets sent on the old path for
+about one round trip at every SRTP re-keying); a datagram the socket is not ready for waits for it
+instead of being dropped. New: with `iceCandidatePoolSize` above zero the engine pre-gathers (W3C
+webrtc-pc 4.2.1, RFC 9429 3.5.4); ChannelData goes unpadded over UDP (RFC 8656 12.5). Audit: 0
+MUST and 0 SHOULD rows open.
+
 ### Behaviour changes
 
 - **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
