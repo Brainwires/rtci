@@ -26,11 +26,10 @@ const walk = (suite, file) => {
       } else if (res.status === "passed" && (t.status === "expected" || t.status === undefined)) {
         cell.status = "pass";
         // A cell that passed on its second attempt after a known browser defect
-        // (common.mjs unlessOffFormat), or after an attempt whose precondition the browser did
-        // not give (scenarios.spec.mjs lossRecoveryStarved), says so in its cell.
+        // (common.mjs unlessOffFormat) says so in its cell.
         const notes = [...(t.annotations || []), ...(res.annotations || [])];
-        const retried = notes.filter((a) => a.type === "known-browser-defect" || a.type === "precondition-not-met");
-        if (retried.length) cell.detail = retried.map((a) => a.description).join(" | ");
+        const defect = notes.find((a) => a.type === "known-browser-defect");
+        if (defect) cell.detail = defect.description;
       } else if (t.status === "expected" && res.status === "failed") {
         // test.fail(): an expected failure, a known gap with its verdict ("engine-gap: <reason>
         // [<citation>]"). Once it passes, Playwright reports it unexpected, and the gate fails
