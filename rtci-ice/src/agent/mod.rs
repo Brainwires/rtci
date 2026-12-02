@@ -3820,7 +3820,11 @@ impl Agent {
     pub(crate) fn update_preselection(&mut self, now: Instant) {
         // A lite agent sends nothing before its valid list has a pair (Section 12.1.1), which
         // only a nomination gives it.
+        // With candidate-pair proposals (webrtc-extensions 7) the application decides the pair:
+        // the agent takes none on its own before it does (`icecandidatepairnominate`, then
+        // `selectCandidatePair`).
         let wanted = if self.lite
+            || self.candidate_pair_proposals
             || self.selected_pair.is_some()
             || self.selection_produced
             || self.previous_media_path.is_some()

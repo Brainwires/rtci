@@ -20,6 +20,9 @@
 //!   selection the handshake waits for it.
 //! - `Lan`: host candidates on one network; the nomination comes as soon as a pair is valid.
 //!
+//! The public ports are 7000: 6000 is on the Fetch "bad port" list, and a remote candidate
+//! on it is never checked (W3C webrtc-pc 4.4.1.4, `prohibited.rs`).
+//!
 //! The tests assert the gain and that `connected` always comes with a selected pair, and print
 //! the absolute figures for the ledger row `ice-data-before-selection` in
 //! `docs/performance.md`.
@@ -151,8 +154,8 @@ impl World {
         };
         let mut world = Self {
             peers: [
-                peer(offerer, "10.0.0.1:5000", "203.0.113.1:6000")?,
-                peer(answerer, "10.0.1.2:5000", "203.0.113.2:6000")?,
+                peer(offerer, "10.0.0.1:5000", "203.0.113.1:7000")?,
+                peer(answerer, "10.0.1.2:5000", "203.0.113.2:7000")?,
             ],
             network,
             start: now,
