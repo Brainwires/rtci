@@ -1121,10 +1121,7 @@ impl DTLSConn {
     /// nothing reads them any more.
     pub(crate) fn shed_reassembly(&mut self) -> usize {
         match self.fragment_buffer.shed_least_wanted() {
-            0 => self
-                .v13
-                .as_mut()
-                .map_or(0, |v13| v13.shed_least_wanted_reassembly()),
+            0 => 0,
             freed => freed,
         }
     }
