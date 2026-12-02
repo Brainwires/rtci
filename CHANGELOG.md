@@ -48,6 +48,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Host candidates an application (or `rtci-stream-driver`'s `PeerDriver`) adds through
+  `RTCPeerConnection::add_local_candidate` get a local preference each, the families
+  interleaved** (`fix/driver-host-priority`; RFC 8445 section 5.1.2.1: "the local preference
+  MUST be unique for each one"; RFC 8421 sections 4 and 5; audit rows RFC8445-5.1.2-1,
+  RFC8445-5.1.2.1-5, RFC8421-5-2, RFC8421-4-1, RFC8421-4-3). A candidate built without a
+  priority (`CandidateHostConfig`, as the driver does) writes the priority of a lone candidate
+  of its type into its string, and the agent kept that as the application's own: a host with
+  127.0.0.1 and ::1 offered both at 2130706431. Such a string is now read as "no priority",
+  like a priority of 0, and the agent ranks it in the order the candidates come: the first
+  keeps 65535, the other family takes the odd ranks. The driver adds its sockets in its address
+  selection's order, IPv6 first, so the IPv6 candidate leads. The candidate announced
+  (`OnIceCandidateEvent`, the local description) carries the ranked priority; any other
+  priority the application writes is still kept as written.
+
 - Test environment: the interop cells "SCTP: a gap filled through a closed receive window" failed
   their precondition in about two WebKit runs of three: WebKit can stop sending with Rust's window
   still advertised open, so the gap was filled through an open window and nothing was reneged

@@ -410,6 +410,19 @@ fn unranked_candidate(value: &str) -> String {
     tokens.join(" ")
 }
 
+/// An application's candidate attribute value whose priority is the one a lone candidate of
+/// its type has (local preference 65535, TCP other-pref 8191: what a candidate built without a
+/// priority, `CandidateHostConfig` and the like, writes into its string), with that priority
+/// set to 0 so the agent ranks it as one of several (RFC 8445 section 5.1.2.1: "the local
+/// preference MUST be unique for each one"; RFC 8421 sections 4 and 5). `None` when the
+/// value carries any other priority: one the application chose is its own.
+pub(crate) fn lone_priority_unranked(value: &str) -> Option<String> {
+    let given = ice::candidate::unmarshal_candidate(value).ok()?;
+    let unranked = unranked_candidate(value);
+    let lone = ice::candidate::unmarshal_candidate(&unranked).ok()?;
+    (given.priority() == lone.priority()).then_some(unranked)
+}
+
 pub(crate) fn tcp_context(local: SocketAddr, peer: SocketAddr) -> TransportContext {
     TransportContext {
         local_addr: local,
@@ -1654,6 +1667,63 @@ impl RTCPeerConnection {
 mod tests {
     use super::*;
     use crate::peer_connection::RTCPeerConnectionBuilder;
+
+    /// RFC8445-5.1.2-1 / RFC8421-5-2 through the public API: host candidates an application
+    /// adds with `add_local_candidate` as strings that carry the priority of a lone candidate
+    /// (2130706431: type 126, local preference 65535, component 1) are ranked by the agent,
+    /// one local preference each, the families interleaved in the order they come; a priority
+    /// the application chose is kept as written.
+    #[test]
+    fn application_host_candidates_with_the_lone_priority_are_ranked() {
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_setting_engine(
+                crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::new()
+                    .with_tcp_candidate_gathering(false)
+                    .build(),
+            )
+            .build(Instant::now())
+            .expect("a default peer connection builds");
+        let lone =
+            |address: &str, port: u16| crate::peer_connection::transport::RTCIceCandidateInit {
+                candidate: format!("candidate:1 1 udp 2130706431 {address} {port} typ host"),
+                sdp_mid: Some("0".to_owned()),
+                ..Default::default()
+            };
+        assert_eq!(
+            lone_priority_unranked("1 1 udp 2130706431 ::1 5000 typ host").as_deref(),
+            Some("1 1 udp 0 ::1 5000 typ host")
+        );
+        assert_eq!(
+            lone_priority_unranked("1 1 udp 2130706000 ::1 5000 typ host"),
+            None
+        );
+        pc.add_local_candidate(lone("2001:db8::7", 5000)).unwrap();
+        pc.add_local_candidate(lone("10.0.0.1", 5001)).unwrap();
+        pc.add_local_candidate(lone("10.0.0.2", 5002)).unwrap();
+        pc.add_local_candidate(crate::peer_connection::transport::RTCIceCandidateInit {
+            candidate: "candidate:2 1 udp 2130700000 10.0.0.3 5003 typ host".to_owned(),
+            sdp_mid: Some("0".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let priorities: Vec<(String, u32)> = pc
+            .ice_transport()
+            .agent
+            .get_local_candidates()
+            .iter()
+            .map(|c| (c.address().to_owned(), c.priority()))
+            .collect();
+        let host = |local_preference: u32| (126 << 24) | (local_preference << 8) | 255;
+        assert_eq!(
+            priorities,
+            vec![
+                ("2001:db8::7".to_owned(), host(65535)),
+                ("10.0.0.1".to_owned(), host(65534)),
+                ("10.0.0.2".to_owned(), host(65532)),
+                ("10.0.0.3".to_owned(), 2130700000),
+            ]
+        );
+    }
 
     fn binding_request(username: &str) -> Vec<u8> {
         let mut attribute = vec![0x00, 0x06];

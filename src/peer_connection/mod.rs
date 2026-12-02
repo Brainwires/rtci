@@ -4180,6 +4180,18 @@ impl RTCPeerConnection {
     /// # }
     /// ```
     ///
+    /// # Priority
+    ///
+    /// A candidate whose priority is 0, or the priority a lone candidate of its type has
+    /// (local preference 65535; what a candidate built without a priority writes into its
+    /// string), is ranked by the ICE agent: each candidate of a type gets a local preference
+    /// of its own (RFC 8445 section 5.1.2.1), the two address families interleaved in the
+    /// order the candidates are added, the family of the first one ahead (RFC 8421 sections
+    /// 4 and 5). Add the IPv6 candidates first for RFC 8421's IPv6 head start. The candidate
+    /// announced (`OnIceCandidateEvent`, the local description) carries the priority it was
+    /// given; signal that one. Any other priority is kept as written, and keeping it unique
+    /// is the caller's part.
+    ///
     /// # During an ICE restart
     ///
     /// A candidate added while a restart is staged belongs to the generation the restart
@@ -4293,6 +4305,15 @@ impl RTCPeerConnection {
             return Err(Error::InvalidStateError);
         }
         if !candidate_value.is_empty() {
+            // RFC 8445 section 5.1.2.1: candidates of one type MUST have unique local
+            // preferences. A string carrying the priority of a lone candidate of its type (a
+            // candidate built without a priority and serialised, as most drivers do) is
+            // ranked by the agent, the IPv6 and IPv4 candidates interleaved in the order they
+            // come (RFC 8421 sections 4 and 5). Nothing has been signalled yet: the candidate
+            // announced (`OnIceCandidateEvent`, the local description) carries the ranked
+            // priority.
+            let unranked = streams::lone_priority_unranked(candidate_value);
+            let candidate_value = unranked.as_deref().unwrap_or(candidate_value);
             // RFC 8305 section 4: a host address not seen before means the network changed,
             // and the history of server addresses is flushed.
             if is_host
