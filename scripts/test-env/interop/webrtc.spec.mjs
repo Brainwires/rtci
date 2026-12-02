@@ -103,11 +103,16 @@ test("renegotiation: Rust offers a new channel", async ({ page }) => {
     });
     s.send({ type: "request-offer" });
     const result = await Promise.race([got, Interop.sleep(15000).then(() => "timeout")]);
+    // The new channel opens over the SCTP association that already exists (W3C
+    // createDataChannel, its "connected" transport step), so its message can reach the page
+    // before the offer that the WebSocket carries does: wait until that offer is answered.
+    await Interop.until(() => s.answersSent > 0 && s.pc.signalingState === "stable", 15000, "the answer to Rust's offer").catch(() => {});
     s.close();
-    return { result, offers: s.remoteOffers, errors: s.errors };
+    return { result, offers: s.remoteOffers, answers: s.answersSent, errors: s.errors };
   }, WS);
   expect(r.errors).toEqual([]);
   expect(r.offers).toBe(1);
+  expect(r.answers).toBe(1);
   expect(r.result).toEqual(["from-rust", "hello-from-rust"]);
 });
 
