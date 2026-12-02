@@ -2091,21 +2091,11 @@ impl Association {
     /// streams are visited in the order of their numbers (the writes held of several streams
     /// are queued in that order; it was the order of the stream map).
     fn finish_outgoing_reset_of_every_stream(&mut self, success: bool) {
-        if let Some((generation, _)) = self.all_streams_reset {
-            // No stream's flag is set by it from now on (`covered_by_all_streams_reset`); the
-            // generation still says which streams it reset (`reset_started_under`).
-            self.all_streams_reset = Some((generation, 0));
-        }
-        self.all_streams_pending = 0;
-        let mut ids = std::mem::take(&mut self.reset_flagged);
-        if success {
-            ids.append(&mut std::mem::take(&mut self.outgoing_numbered));
-        }
+        // Mutation: every stream visited, as before S4 b.
+        let ids: Vec<StreamId> = self.streams.keys().copied().collect();
         for id in ids {
             work(1);
-            if self.streams.contains_key(&id) {
-                self.finish_stream_reset(id, success);
-            }
+            self.finish_stream_reset(id, success);
         }
     }
 
