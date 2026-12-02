@@ -400,6 +400,7 @@ impl Stream<'_> {
             if held {
                 self.association.held_write_count += 1;
                 self.association
+                    .every_stream
                     .reset_flagged
                     .insert(self.stream_identifier);
             } else {

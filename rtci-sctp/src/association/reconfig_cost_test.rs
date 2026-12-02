@@ -727,7 +727,7 @@ fn an_every_stream_request_kept_for_streams_to_drain_copies_none_of_them() -> Re
         a.reconfig_requests.is_empty(),
         "every request performed once its streams drained"
     );
-    assert!(a.drain_entered.is_empty() && a.deferred_listing.is_empty());
+    assert!(a.every_stream.drain_entered.is_empty() && a.deferred_listing.is_empty());
     Ok(())
 }
 

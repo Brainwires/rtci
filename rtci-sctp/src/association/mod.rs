@@ -522,21 +522,6 @@ pub struct Association {
     deferred_resets: FxHashMap<u32, reconfig::DeferredList>,
     /// The requests of `deferred_resets` naming each stream.
     deferred_listing: FxHashMap<StreamId, FxHashSet<u32>>,
-    /// Counts the streams that began to await draining (`draining_streams`).
-    drain_epoch: u64,
-    /// Of each stream in `draining_streams`, `drain_epoch` when it began to await draining.
-    drain_entered: FxHashMap<StreamId, u64>,
-    /// The peer's Outgoing SSN Reset Requests for every stream kept for the streams still to
-    /// drain (`deferred_resets` with a `cut`): each names the streams that were draining when
-    /// it was kept, by when they began to, rather than in a copy of them.
-    every_stream_kept: FxHashSet<u32>,
-    /// The streams that may have an outgoing reset pending set on their own, or writes held
-    /// for one (a superset): what an answer to this side's reset of every stream visits
-    /// (`finish_outgoing_reset`).
-    reset_flagged: BTreeSet<StreamId>,
-    /// The streams whose outgoing Stream Sequence Number or Message Identifiers may be past 0
-    /// (a superset): what a performed reset of every stream visits as well.
-    outgoing_numbered: BTreeSet<StreamId>,
     /// The peer's latest Incoming SSN Reset Request for every stream that this side performs
     /// (RFC 6525 5.2.3): the stream generation it came before (the streams held then have
     /// lower ones) and `reset_flag_clock` then. It sets each such stream's outgoing reset
@@ -830,6 +815,8 @@ pub struct Association {
 
     pub(crate) stats: AssociationStats,
     ack_state: AckState,
+    /// What a reset of every stream visits, kept out of line (`reconfig::EveryStreamIndex`).
+    every_stream: Box<reconfig::EveryStreamIndex>,
 
     // for testing
     pub(crate) ack_mode: AckMode,
@@ -887,11 +874,6 @@ impl Default for Association {
             undrained_streams: BTreeSet::new(),
             deferred_resets: FxHashMap::default(),
             deferred_listing: FxHashMap::default(),
-            drain_epoch: 0,
-            drain_entered: FxHashMap::default(),
-            every_stream_kept: FxHashSet::default(),
-            reset_flagged: BTreeSet::new(),
-            outgoing_numbered: BTreeSet::new(),
             all_streams_reset: None,
             reset_flag_clock: 0,
             all_streams_pending: 0,
@@ -1035,6 +1017,7 @@ impl Default for Association {
 
             stats: AssociationStats::default(),
             ack_state: AckState::default(),
+            every_stream: Box::default(),
 
             // for testing
             ack_mode: AckMode::default(),
@@ -7313,7 +7296,7 @@ impl Association {
         if s.generation == generation {
             self.maybe_touched.insert(id);
             self.numbering_dirty.insert(id);
-            self.outgoing_numbered.insert(id);
+            self.every_stream.outgoing_numbered.insert(id);
             self.pending_queue.number_head(id, generation, |unordered| {
                 s.next_message_numbers(unordered)
             });

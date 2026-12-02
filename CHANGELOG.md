@@ -428,6 +428,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   summary lists new benchmarks that have no recorded figure. `scripts/check-performance-ledger.py`
   accepts a `fix/...` branch on a queued row.
   Performance: sctp-reassembly-constant
+- **`rtci-sctp`: the every-stream reset index of the peer-cost fix (S4) is held out of line**
+  (`fix/sctp-sack-cost`). Its five fields (120 bytes) inline in `Association` made the bench
+  `SCTP/sack-overlapping-blocks/{1000,4000}-x300` x1.19 slower than in 0.6.0 (10.49 µs to
+  12.50 µs, every round beyond, the shuffled-layout rounds included; run 46887863614), although
+  the SACK path's instructions (only field offsets differ) and its work (1,303 steps for the
+  first such SACK, 303 for it again, at both commits) were 0.6.0's. They are now one boxed
+  `EveryStreamIndex`; `Association` is 0.6.0's 4,416 bytes plus that pointer and the new
+  counter's 8 bytes. Tests: `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
+  (counted) and `::the_every_stream_index_stays_out_of_line` (size bound, with its mutation).
+  `benches/recorded-figures.toml` records the four new `SCTP/reconfig-every-stream-*` benches.
 
 ### Testing
 
