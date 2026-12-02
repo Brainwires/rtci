@@ -140,7 +140,7 @@ impl FragmentBuffer {
 
     /// The message sequence number held that is least wanted (see [`Self::rank`]).
     fn least_wanted(&self) -> Option<u16> {
-        self.cache.keys().copied().max_by_key(|seq| self.rank(*seq))
+        self.cache.keys().copied().min_by_key(|seq| self.rank(*seq))
     }
 
     /// Drops the least wanted message held whole, and returns the bytes that freed: what an
