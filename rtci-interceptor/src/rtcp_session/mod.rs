@@ -3570,7 +3570,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
                         });
                     }
                 }
-                let too_late = !regular && self.feedback_too_late(now, &packets);
+                let too_late = !regular && self.feedback_too_late(now, &packets) && false;
                 for packet in packets {
                     if regular {
                         self.hold_for_regular(packet);
