@@ -4329,8 +4329,9 @@ impl Agent {
             return false;
         }
         if self.preselected_pair_silent(now) {
-            // Another valid pair with consent takes its place (`leave_a_silent_preselected_pair`):
-            // the agent is not `Disconnected`.
+            if self.connection_state == ConnectionState::Connected {
+                self.update_connection_state(Some(now), ConnectionState::Disconnected);
+            }
             self.update_preselection(now);
             if self.preselected_pair != Some(pair_index) {
                 return self.preselected_pair.is_some();
