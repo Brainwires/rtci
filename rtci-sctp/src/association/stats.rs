@@ -17,8 +17,8 @@ pub struct AssociationStats {
     // in `Association`, moved its other fields, and the SACK benches measured x1.19-1.35 against
     // 0.6.0 for the same instructions (`association::sack_gap_cost_test::
     // the_association_keeps_0_6_0_layout`, run 46889174082). A count saturates at u32::MAX.
-    n_reneged: u32,
-    n_closed_window_gap_fills: u32,
+    n_reneged: u64,
+    n_closed_window_gap_fills: u64,
 }
 
 impl AssociationStats {
@@ -170,7 +170,7 @@ impl AssociationStats {
     /// `TransportConfig::with_zero_window_renege` does so (RFC 9260 6.2: a chunk filling a
     /// gap through a closed window takes the place of the largest TSN held for reordering).
     pub fn get_num_reneged(&mut self) -> u64 {
-        u64::from(self.n_reneged)
+        self.n_reneged
     }
 
     /// Counts one DATA chunk that arrived below the largest TSN received while the window
@@ -184,7 +184,7 @@ impl AssociationStats {
     /// window renege, counted whether or not `TransportConfig::with_zero_window_renege` takes
     /// it. A gap filled while the window was open is not counted (and not reneged for).
     pub fn get_num_closed_window_gap_fills(&mut self) -> u64 {
-        u64::from(self.n_closed_window_gap_fills)
+        self.n_closed_window_gap_fills
     }
 
     /// Zeroes every counter.
