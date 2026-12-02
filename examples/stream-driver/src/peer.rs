@@ -1544,15 +1544,19 @@ impl PeerDriver {
                 .map(|s| s.local)
                 .collect();
             if !on.is_empty() {
+                let mut batch = Vec::new();
                 for local in &on {
-                    self.pc
-                        .add_local_candidate(host_candidate(*local, &mid, index)?)?;
+                    batch.push(host_candidate(*local, &mid, index)?);
                 }
-                for ip in addresses {
-                    if !on.iter().any(|local| local.ip() == ip) {
-                        self.open_host_socket(ip, &mid, index)?;
-                    }
-                }
+                let opened = addresses
+                    .into_iter()
+                    .filter(|ip| !on.iter().any(|local| local.ip() == *ip))
+                    .try_for_each(|ip| {
+                        batch.push(self.open_host_socket(ip, &mid, index)?);
+                        Ok::<_, Error>(())
+                    });
+                self.pc.add_local_candidates(batch)?;
+                opened?;
                 return self.end_of_candidates(&mid, index);
             }
             return self.gather_section(&mid, index);
@@ -1690,15 +1694,19 @@ impl PeerDriver {
             return self.gather();
         }
         let mid = kept[0].1.clone();
+        let mut batch = Vec::new();
         for (local, _) in &kept {
-            self.pc
-                .add_local_candidate(host_candidate(*local, &mid, None)?)?;
+            batch.push(host_candidate(*local, &mid, None)?);
         }
-        for ip in addresses {
-            if !kept.iter().any(|(local, _)| local.ip() == ip) {
-                self.open_host_socket(ip, &mid, None)?;
-            }
-        }
+        let opened = addresses
+            .into_iter()
+            .filter(|ip| !kept.iter().any(|(local, _)| local.ip() == *ip))
+            .try_for_each(|ip| {
+                batch.push(self.open_host_socket(ip, &mid, None)?);
+                Ok::<_, Error>(())
+            });
+        self.pc.add_local_candidates(batch)?;
+        opened?;
         self.end_of_candidates(&mid, None)
     }
 
@@ -1720,18 +1728,39 @@ impl PeerDriver {
 
     /// New sockets, one per configured address, for the transport of section `mid`: their
     /// host candidates, then the end of the generation.
+    ///
+    /// The sockets are bound first and their candidates added together
+    /// (`RTCPeerConnection::add_local_candidates`): the agent ranks them in RFC 8421 section
+    /// 4's order, IPv6 first with its head start, whatever order the addresses are in (a host
+    /// whose preferred source is IPv4 and that has no preferred IPv6 one lists IPv4 first).
     fn gather_section(&mut self, mid: &str, index: Option<u16>) -> Result<()> {
         self.reselect_addresses();
         self.prepare_mdns_publishing();
         self.mark_temporary_addresses();
-        for ip in self.config.addresses.clone() {
-            self.open_host_socket(ip, mid, index)?;
-        }
+        let mut batch = Vec::new();
+        let opened = self
+            .config
+            .addresses
+            .clone()
+            .into_iter()
+            .try_for_each(|ip| {
+                batch.push(self.open_host_socket(ip, mid, index)?);
+                Ok::<_, Error>(())
+            });
+        // What was bound is added even when a later bind failed, as before one at a time.
+        self.pc.add_local_candidates(batch)?;
+        opened?;
         self.end_of_candidates(mid, index)
     }
 
-    /// A new UDP socket on `ip` for the transport of section `mid`, and its host candidate.
-    fn open_host_socket(&mut self, ip: IpAddr, mid: &str, index: Option<u16>) -> Result<()> {
+    /// A new UDP socket on `ip` for the transport of section `mid`; its host candidate, for
+    /// the caller to add.
+    fn open_host_socket(
+        &mut self,
+        ip: IpAddr,
+        mid: &str,
+        index: Option<u16>,
+    ) -> Result<RTCIceCandidateInit> {
         let (socket, local) = self.bind_unique_port(ip).map_err(io_error)?;
         let tx = self.datagrams_tx.clone();
         let reader = self.runtime.spawn(Box::pin(read_loop(
@@ -1755,8 +1784,7 @@ impl PeerDriver {
             waiting: VecDeque::new(),
             reader,
         });
-        self.pc
-            .add_local_candidate(host_candidate(local, mid, index)?)
+        host_candidate(local, mid, index)
     }
 
     /// With [`PeerDriverConfig::address_selection`]: the addresses the host has now. When they

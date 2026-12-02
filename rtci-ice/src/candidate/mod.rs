@@ -264,6 +264,10 @@ pub struct Candidate {
     /// never paired again, nor signalled; its pairs other than the one carrying the data are
     /// removed; the next restart drops it.
     pub(crate) withdrawn: bool,
+    /// A lite agent's local candidate that did not become the selected pair's, freed once ICE
+    /// completed (RFC 8445 Section 8.3.2): no pair, no answer to checks, not signalled; the
+    /// next ICE restart takes it back. See [`Event::LocalCandidateFreed`](crate::agent::Event::LocalCandidateFreed).
+    pub(crate) freed: bool,
 
     pub(crate) network: String,
 
@@ -298,6 +302,7 @@ impl Default for Candidate {
             restart_generation: false,
             awaiting_restart: false,
             withdrawn: false,
+            freed: false,
             network: String::new(),
 
             url: None,
@@ -386,7 +391,7 @@ impl Candidate {
     /// A local candidate the agent does not pair yet: not conveyed to the peer, or waiting
     /// for the restart it was gathered for.
     pub(crate) fn held_from_pairing(&self) -> bool {
-        self.unconveyed || self.awaiting_restart || self.withdrawn
+        self.unconveyed || self.awaiting_restart || self.withdrawn || self.freed
     }
 
     /// When traffic was last received on this candidate.
@@ -764,11 +769,13 @@ pub(crate) fn same_rank_group(a: &Candidate, b: &Candidate) -> bool {
 /// preferences); a set of one family is ranked in its order, the first keeping 65535 (Section
 /// 5.1.2.1: "When there is only a single IP address, this value SHOULD be set to 65535").
 ///
-/// For candidates added one at a time the agent can only rank in the order they come (a
-/// priority once signalled does not change); an application that has its host candidates
-/// together ranks them here before it signals them, or adds them with
-/// [`Agent::add_local_candidates`](crate::Agent::add_local_candidates), which does this
-/// against the candidates the agent holds.
+/// Candidates added one at a time are ranked in the order they come (a priority once
+/// signalled does not change) unless their addresses were given to
+/// [`Agent::plan_local_candidate_addresses`](crate::Agent::plan_local_candidate_addresses)
+/// first; an application that has its host candidates together ranks them here before it
+/// signals them, or adds them with
+/// [`Agent::add_local_candidates`](crate::Agent::add_local_candidates), which plans their
+/// addresses and ranks them against the candidates the agent holds.
 pub fn rank_local_candidates(candidates: &mut [Candidate]) {
     assign_dual_stack_ranks(&[], candidates);
 }
@@ -791,23 +798,12 @@ pub(crate) fn assign_dual_stack_ranks(held: &[Candidate], batch: &mut [Candidate
         for &i in &members {
             done[i] = true;
         }
-        let (v6, v4): (Vec<usize>, Vec<usize>) = members
-            .iter()
-            .partition(|&&i| batch[i].network_type().is_ipv6());
-        let head_start = if v4.is_empty() {
-            v6.len()
-        } else {
-            (v4.len() + v6.len()) / v4.len()
-        };
-        let mut order: Vec<usize> = v6.iter().take(head_start).copied().collect();
-        let (mut rest6, mut rest4) = (v6.iter().skip(head_start), v4.iter());
-        loop {
-            let (a, b) = (rest4.next(), rest6.next());
-            if a.is_none() && b.is_none() {
-                break;
-            }
-            order.extend(a.into_iter().chain(b).copied());
-        }
+        let order: Vec<usize> = dual_stack_order(members.len(), |k| {
+            batch[members[k]].network_type().is_ipv6()
+        })
+        .into_iter()
+        .map(|k| members[k])
+        .collect();
         let mut taken: Vec<u16> = held
             .iter()
             .chain(batch.iter())
@@ -823,6 +819,34 @@ pub(crate) fn assign_dual_stack_ranks(held: &[Candidate], batch: &mut [Candidate
             taken.push(rank);
         }
     }
+}
+
+/// RFC 8421 Section 4's order of `n` items, IPv6 or not by `is_v6(index)`: the first
+/// `Hi = (N_4 + N_6) / N_4` IPv6 items (all of them without IPv4), then an IPv4 and an IPv6 one
+/// in turn, each family in its given order. The indices, most preferred first.
+///
+/// IPv6 goes first by family, whatever the given order: RFC 8421 Section 4, "Implementations
+/// should prioritize IPv6 candidates by putting some of them first in the intermingled
+/// checklist", after RFC 6724's default policy (Section 2.1: precedence 40 for `::/0` over 35
+/// for IPv4's `::ffff:0:0/96`); libwebrtc ranks its networks the same way
+/// (`rtc_base/network.cc` `SortNetworks`: by adapter type, then `IPAddressPrecedence`).
+pub(crate) fn dual_stack_order(n: usize, is_v6: impl Fn(usize) -> bool) -> Vec<usize> {
+    let (v6, v4): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| is_v6(i));
+    let head_start = if v4.is_empty() {
+        v6.len()
+    } else {
+        (v4.len() + v6.len()) / v4.len()
+    };
+    let mut order: Vec<usize> = v6.iter().take(head_start).copied().collect();
+    let (mut rest6, mut rest4) = (v6.iter().skip(head_start), v4.iter());
+    loop {
+        let (a, b) = (rest4.next(), rest6.next());
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        order.extend(a.into_iter().chain(b).copied());
+    }
+    order
 }
 
 /// Creates a Candidate from its string representation.

@@ -293,6 +293,30 @@ pub(crate) const MAX_PREVIOUS_GENERATION_TRANSACTIONS: usize = 16;
 /// previous generation's checks established it).
 pub(crate) const RETIRED_MEDIA_PATH_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a lite agent's selected pair has held before it frees the candidates that did not
+/// become selected ones (RFC 8445 Section 8.3.2 allows it "as soon as ICE processing has
+/// reached the Completed state"). The three seconds of Section 8.3.1, whose reason holds for a
+/// lite agent's peer too: "The three-second delay handles cases when aggressive nomination is
+/// used, and the selected pairs can quickly change after ICE has completed". libwebrtc, the
+/// usual full peer of a lite one, nominates its own selected connection towards a lite agent
+/// (`p2p/base/basic_ice_controller.cc` `GetUseCandidateAttr`, semi-aggressive mode: "Remote is
+/// in LITE ICE AND |conn| is the selected_connection"), and that connection may change while
+/// its checks go on. A new selected pair starts the wait over.
+pub(crate) const LITE_FREE_DELAY: Duration = Duration::from_secs(3);
+
+/// The local candidates whose local preferences must differ (RFC 8445 Section 5.1.2.1, RFC
+/// 6544 Section 4.2): type, component, TCP or not, TCP direction.
+pub(crate) type RankGroup = (CandidateType, u16, bool, TcpType);
+
+pub(crate) fn rank_group(c: &Candidate) -> RankGroup {
+    (
+        c.candidate_type(),
+        c.component(),
+        c.network_type().is_tcp(),
+        c.tcp_type(),
+    )
+}
+
 /// Most early requests remembered: one per (local, remote) address pair, so this bounds how
 /// many paths a peer can have probed before its description arrives.
 pub(crate) const MAX_EARLY_REQUESTS: usize = 16;
@@ -467,6 +491,16 @@ pub enum Event {
     /// RFC 8489 Section 9.1.4 has the transaction signal "an integrity protection violation"
     /// instead of a timeout. The pair fails as it would on a timeout; the event says why.
     IntegrityViolation(Box<Candidate>, Box<Candidate>),
+    /// A lite agent freed this local candidate (RFC 8445 Section 8.3.2: "A lite
+    /// implementation can free candidates that did not become selected candidates as soon as
+    /// ICE processing has reached the Completed state"): it did not become the selected pair's,
+    /// its pairs are gone (each with `CandidatePairRemoved`), checks and data that reach it are
+    /// dropped unanswered, and no later description of this session signals it. The agent keeps
+    /// the candidate itself, and the next ICE restart (which keeps the local candidates unless
+    /// told otherwise) takes it back into the new generation: the socket under it stays open
+    /// as long as the application means to restart on it. See
+    /// [`Agent::set_lite_keeps_unselected_candidates`].
+    LocalCandidateFreed(Box<Candidate>),
 }
 
 /// An [`Event`] together with the instant its condition was observed at.
@@ -722,6 +756,18 @@ pub struct Agent {
     pub(crate) hold_local_candidates_until_conveyed: bool,
     /// [`AgentConfig::path_mtu`].
     pub(crate) path_mtu: Option<usize>,
+    /// The addresses of a gathering in RFC 8421 Section 4's order
+    /// ([`Agent::plan_local_candidate_addresses`]): candidates on them come one at a time and
+    /// are ranked in this order.
+    pub(crate) rank_plan: Vec<IpAddr>,
+    /// For each rank group ([`rank_group`]) a candidate of which came since the plan: the rank
+    /// reserved for each address of the plan, `None` once given out.
+    pub(crate) rank_plan_groups: Vec<(RankGroup, Vec<Option<u16>>)>,
+    /// [`Agent::set_lite_keeps_unselected_candidates`].
+    pub(crate) lite_keeps_unselected_candidates: bool,
+    /// A lite agent with a selected pair: when it frees the candidates that did not become
+    /// selected ones (RFC 8445 Section 8.3.2), [`LITE_FREE_DELAY`] after the selection.
+    pub(crate) lite_free_at: Option<Instant>,
     /// [`AgentConfig::software`], resolved: `None` sends no SOFTWARE attribute.
     pub(crate) software: Option<String>,
 
@@ -1018,6 +1064,10 @@ impl Agent {
             send_data_before_nomination: config.send_data_before_nomination,
             hold_local_candidates_until_conveyed: config.hold_local_candidates_until_conveyed,
             path_mtu: config.path_mtu,
+            rank_plan: Vec::new(),
+            rank_plan_groups: Vec::new(),
+            lite_keeps_unselected_candidates: false,
+            lite_free_at: None,
             software: match &config.software {
                 None => Some(DEFAULT_SOFTWARE.to_owned()),
                 Some(s) if s.is_empty() => None,
@@ -1543,17 +1593,54 @@ impl Agent {
     }
 
     /// Adds local candidates gathered together: those without a priority or a rank of their
-    /// own are ranked first as RFC 8421 Section 4 recommends for a dual-stack host (an IPv6
-    /// head start, then the families alternating; see
-    /// [`rank_local_candidates`]), around the ranks
-    /// of the candidates the agent holds, and then each is added as by
+    /// own are ranked as RFC 8421 Section 4 recommends for a dual-stack host (an IPv6 head
+    /// start, then the families alternating; see [`Agent::plan_local_candidate_addresses`]),
+    /// around the ranks of the candidates the agent holds, and then each is added as by
     /// [`Agent::add_local_candidate`], whose results are returned in order.
-    pub fn add_local_candidates(&mut self, mut candidates: Vec<Candidate>) -> Result<Vec<bool>> {
-        crate::candidate::assign_dual_stack_ranks(&self.local_candidates, &mut candidates);
+    pub fn add_local_candidates(&mut self, candidates: Vec<Candidate>) -> Result<Vec<bool>> {
+        let addresses: Vec<IpAddr> = candidates
+            .iter()
+            .filter(|c| c.priority_override == 0 && c.local_preference_rank.is_none())
+            .map(|c| c.base_addr().ip())
+            .collect();
+        self.plan_local_candidate_addresses(&addresses);
         candidates
             .into_iter()
             .map(|c| self.add_local_candidate(c))
             .collect()
+    }
+
+    /// The local addresses of a gathering, before their candidates come one at a time (a
+    /// driver binds its sockets, then adds a host candidate for each; the engine adds TCP and
+    /// server-reflexive candidates on those addresses later): the candidates on these
+    /// addresses (by base) that have neither a priority nor a rank of their own are ranked in
+    /// RFC 8421 Section 4's order of the addresses, whatever order they come in.
+    ///
+    /// RFC 8421 Section 4: "Implementations should prioritize IPv6 candidates by putting some
+    /// of them first in the intermingled checklist", `Hi = (N_4 + N_6) / N_4` of them, and then
+    /// the families alternate; each family keeps the order given. A priority once signalled
+    /// does not change (RFC 8838: a trickled candidate is not trickled again), so the agent
+    /// cannot rank a candidate ahead of one it has ranked already: it reserves, in each group
+    /// of candidates whose local preferences must differ (RFC 8445 Section 5.1.2.1), one rank
+    /// per address of the plan, the group's most preferred free ones, when the group's first
+    /// candidate after the plan comes. A candidate on an address outside the plan is ranked as
+    /// [`Agent::add_local_candidate`] ranks it, past the reserved ranks. A new plan replaces
+    /// the previous one; candidates ranked already keep their ranks.
+    ///
+    /// One address keeps 65535 (Section 5.1.2.1: "When there is only a single IP address, this
+    /// value SHOULD be set to 65535").
+    pub fn plan_local_candidate_addresses(&mut self, addresses: &[IpAddr]) {
+        let mut unique: Vec<IpAddr> = Vec::new();
+        for ip in addresses {
+            if !unique.contains(ip) {
+                unique.push(*ip);
+            }
+        }
+        self.rank_plan = crate::candidate::dual_stack_order(unique.len(), |i| unique[i].is_ipv6())
+            .into_iter()
+            .map(|i| unique[i])
+            .collect();
+        self.rank_plan_groups.clear();
     }
 
     /// Gives a local candidate that has neither a priority nor a rank of its own a local
@@ -1562,43 +1649,26 @@ impl Agent {
     /// that have the same type, the local preference MUST be unique for each one"; RFC 6544
     /// Section 4.2 says the same of a TCP candidate's other-pref).
     ///
-    /// Candidates are ranked in the order they are added, the two address families
-    /// interleaved (RFC 8421 Section 4): the family of the first candidate of a type takes the
-    /// even ranks, the other family the odd ones, so neither family's candidates are all
-    /// checked before the other's. The first candidate keeps the largest value (65535), as
-    /// Section 5.1.2.1 asks of an agent with one address. A priority that has been signalled
-    /// never changes, which is why a later candidate cannot go ahead of an earlier one: an
-    /// application that wants IPv6 first adds its candidates together with
-    /// [`Agent::add_local_candidates`] (RFC 8421's IPv6 head start), adds an IPv6 candidate
-    /// first, or ranks candidates itself with [`Candidate::set_local_preference_rank`].
-    fn rank_local_candidate(&self, c: &mut Candidate) {
+    /// A candidate on an address of the plan ([`Agent::plan_local_candidate_addresses`]) takes
+    /// the rank reserved for that address: RFC 8421 Section 4's order, IPv6 first. Others are
+    /// ranked in the order they are added, the two address families interleaved (RFC 8421
+    /// Section 4): the family of the first candidate of a type takes the even ranks, the other
+    /// family the odd ones, so neither family's candidates are all checked before the other's.
+    /// The first candidate keeps the largest value (65535), as Section 5.1.2.1 asks of an agent
+    /// with one address. A priority that has been signalled never changes, which is why a later
+    /// candidate cannot go ahead of an earlier one: an application that adds candidates one at
+    /// a time and wants RFC 8421's IPv6 head start gives the addresses first
+    /// ([`Agent::plan_local_candidate_addresses`]), adds the candidates together
+    /// ([`Agent::add_local_candidates`]), or ranks candidates itself with
+    /// [`Candidate::set_local_preference_rank`].
+    fn rank_local_candidate(&mut self, c: &mut Candidate) {
         if c.priority_override != 0 || c.local_preference_rank.is_some() {
             return;
         }
-        let same_group = |other: &&Candidate| {
-            other.candidate_type() == c.candidate_type()
-                && other.component() == c.component()
-                && other.network_type().is_tcp() == c.network_type().is_tcp()
-                && other.tcp_type() == c.tcp_type()
-                // (A lite agent's ranked candidates carry their priority as an override.)
-                && (other.priority_override == 0 || other.local_preference_rank.is_some())
+        let rank = match self.planned_rank(c) {
+            Some(rank) => rank,
+            None => self.arrival_rank(c),
         };
-        let ranked: Vec<&Candidate> = self.local_candidates.iter().filter(same_group).collect();
-        let is_v6 = |x: &Candidate| x.network_type().is_ipv6();
-        let parity = match ranked.first() {
-            Some(first) if is_v6(first) != is_v6(c) => 1u16,
-            _ => 0,
-        };
-        let mut rank = parity;
-        while ranked
-            .iter()
-            .any(|other| other.local_preference_rank.unwrap_or(0) == rank)
-        {
-            match rank.checked_add(2) {
-                Some(next) => rank = next,
-                None => break,
-            }
-        }
         c.local_preference_rank = Some(rank);
 
         // RFC 8445 Section 5.2: "If an ICE lite agent is dual-stack or IPv6-only, the local
@@ -1628,12 +1698,90 @@ impl Agent {
         }
     }
 
+    /// The ranks taken in `c`'s group: those of the local candidates the agent ranked (or the
+    /// application did), a lite agent's ranked candidates included (they carry their priority
+    /// as an override).
+    fn taken_ranks(&self, group: RankGroup) -> Vec<u16> {
+        self.local_candidates
+            .iter()
+            .filter(|other| {
+                rank_group(other) == group
+                    && (other.priority_override == 0 || other.local_preference_rank.is_some())
+            })
+            .filter_map(|other| other.local_preference_rank)
+            .collect()
+    }
+
+    /// The rank the plan ([`Agent::plan_local_candidate_addresses`]) reserved for `c`'s
+    /// address in its group, the group's ranks reserved at its first candidate since the plan.
+    /// `None` when `c`'s address is not in the plan or its rank was given out.
+    fn planned_rank(&mut self, c: &Candidate) -> Option<u16> {
+        let position = self
+            .rank_plan
+            .iter()
+            .position(|ip| *ip == c.base_addr().ip())?;
+        let group = rank_group(c);
+        if !self.rank_plan_groups.iter().any(|(g, _)| *g == group) {
+            let taken = self.taken_ranks(group);
+            let mut reserved = Vec::with_capacity(self.rank_plan.len());
+            let mut rank = 0u16;
+            while reserved.len() < self.rank_plan.len() {
+                if !taken.contains(&rank) {
+                    reserved.push(Some(rank));
+                }
+                rank = rank.checked_add(1)?;
+            }
+            self.rank_plan_groups.push((group, reserved));
+        }
+        let (_, reserved) = self
+            .rank_plan_groups
+            .iter_mut()
+            .find(|(g, _)| *g == group)?;
+        reserved.get_mut(position)?.take()
+    }
+
+    /// The rank of a candidate outside the plan: the next free one of its family's parity, past
+    /// the ranks the plan reserved in its group.
+    fn arrival_rank(&self, c: &Candidate) -> u16 {
+        let group = rank_group(c);
+        let same_group = |other: &&Candidate| {
+            rank_group(other) == group
+                // (A lite agent's ranked candidates carry their priority as an override.)
+                && (other.priority_override == 0 || other.local_preference_rank.is_some())
+        };
+        let ranked: Vec<&Candidate> = self.local_candidates.iter().filter(same_group).collect();
+        let reserved: Vec<u16> = self
+            .rank_plan_groups
+            .iter()
+            .filter(|(g, _)| *g == group)
+            .flat_map(|(_, ranks)| ranks.iter().flatten().copied())
+            .collect();
+        let is_v6 = |x: &Candidate| x.network_type().is_ipv6();
+        let parity = match ranked.first() {
+            Some(first) if is_v6(first) != is_v6(c) => 1u16,
+            _ => 0,
+        };
+        let mut rank = parity;
+        while reserved.contains(&rank)
+            || ranked
+                .iter()
+                .any(|other| other.local_preference_rank.unwrap_or(0) == rank)
+        {
+            match rank.checked_add(2) {
+                Some(next) => rank = next,
+                None => break,
+            }
+        }
+        rank
+    }
+
     /// RFC 8445 Section 5.2: "If a host is IPv6 or dual stack, the local preference value
     /// SHOULD be set to the precedence value for IP addresses ... If a host is IPv4 only, the
     /// local preference value SHOULD be set to 65535." Whether the host is IPv6 or dual stack
     /// is judged from the candidates the agent holds when `c` is ranked, `c` included (not
     /// from the configured network types, which by default allow IPv6 on any host): an
-    /// IPv6 candidate, or an IPv4 one beside held IPv6 ones.
+    /// IPv6 candidate, or an IPv4 one beside held IPv6 ones or beside an IPv6 address of the
+    /// gathering's plan ([`Agent::plan_local_candidate_addresses`]).
     ///
     /// Candidates come one at a time, and a signalled priority does not change (re-ranking
     /// would need the candidates conveyed again): an IPv4-only host's candidates keep 65535
@@ -1648,6 +1796,9 @@ impl Agent {
                 .local_candidates
                 .iter()
                 .any(|other| other.network_type().is_ipv6())
+            // A gathering's addresses given beforehand say it too
+            // (`plan_local_candidate_addresses`).
+            || self.rank_plan.iter().any(IpAddr::is_ipv6)
     }
 
     /// Applies the 1:1 NAT mapping to a host candidate the application adds. With a `Host`
@@ -2393,7 +2544,9 @@ impl Agent {
     pub fn get_local_candidates_to_signal(&self) -> Vec<Candidate> {
         self.local_candidates
             .iter()
-            .filter(|c| c.candidate_type() != CandidateType::PeerReflexive && !c.withdrawn)
+            .filter(|c| {
+                c.candidate_type() != CandidateType::PeerReflexive && !c.withdrawn && !c.freed
+            })
             .cloned()
             .collect()
     }
@@ -2762,6 +2915,19 @@ impl Agent {
     /// The tiebreaker the agent's checks carry (RFC 8445 Section 5.2).
     pub fn tie_breaker(&self) -> u64 {
         self.tie_breaker
+    }
+
+    /// A lite agent keeps answering on the local candidates that did not become the selected
+    /// pair's (`true`). Off by default: once the selected pair has held for three seconds
+    /// (ICE Completed, RFC 8445 Section 8.2), a lite agent frees them (Section 8.3.2: "A lite
+    /// implementation can free candidates that did not become selected candidates as soon as
+    /// ICE processing has reached the Completed state"; see [`Event::LocalCandidateFreed`]).
+    /// Turned on, a wait already running frees nothing. A full agent is not affected.
+    pub fn set_lite_keeps_unselected_candidates(&mut self, keep: bool) {
+        self.lite_keeps_unselected_candidates = keep;
+        if keep {
+            self.lite_free_at = None;
+        }
     }
 
     /// Whether this agent is a lite implementation.
@@ -3400,6 +3566,8 @@ impl Agent {
         for c in &mut self.local_candidates {
             c.restart_generation = false;
             c.awaiting_restart = false;
+            // A candidate a lite agent freed (Section 8.3.2) is the new generation's again.
+            c.freed = false;
         }
         self.reevaluate_kept_host_candidates();
         // The names lost while the previous session could convey nothing: the new
@@ -3656,6 +3824,12 @@ impl Agent {
                 });
                 self.consent_unanswered_since = None;
             }
+            if self.selected_pair != Some(pair_index)
+                && self.lite
+                && !self.lite_keeps_unselected_candidates
+            {
+                self.lite_free_at = Some(now.unwrap_or(self.clock) + LITE_FREE_DELAY);
+            }
             self.selected_pair = Some(pair_index);
             // The restart (if any) has its pair: the previous generation's path is retired. The
             // peer may still send on it until its own selection switches: data on it is taken
@@ -3689,6 +3863,92 @@ impl Agent {
             self.selected_pair = None;
             self.next_consent_at = None;
             self.consent_unanswered_since = None;
+            self.lite_free_at = None;
+        }
+    }
+
+    /// RFC 8445 Section 8.3.2: "A lite implementation can free candidates that did not become
+    /// selected candidates as soon as ICE processing has reached the Completed state for all
+    /// ICE sessions using those candidates" (the agent is one session). Completed for a lite
+    /// agent is a selected pair (Section 8.2: "Once the lite agent has produced selected pairs
+    /// for all components of all data streams, the ICE session state is set to Completed"; two
+    /// lite agents: after the updated candidate exchange). Called [`LITE_FREE_DELAY`] after the
+    /// selection.
+    ///
+    /// Freed are the local candidates other than the selected pair's (and those on the path an
+    /// ICE restart retired, which still takes data for a while): their pairs leave the list
+    /// (`CandidatePairRemoved`) and the agent's memory, their open transactions and triggered
+    /// checks go, checks and data that reach them are dropped unanswered, and no later
+    /// description signals them (RFC 8839 Section 4.4.1.3: once ICE has completed a lite agent
+    /// includes "a candidate attribute for each default destination"). Not while an ICE
+    /// restart is staged: its candidates are the next generation's.
+    pub(crate) fn free_unselected_local_candidates(&mut self, now: Instant) {
+        if !self.lite
+            || self.lite_keeps_unselected_candidates
+            || self.has_pending_restart()
+            || self.awaits_lite_update()
+            || self.checklist_state() != agent_selector::ChecklistState::Completed
+        {
+            return;
+        }
+        let Some(selected) = self.selected_pair else {
+            return;
+        };
+        self.clock = self.clock.max(now);
+        let kept_local = self.candidate_pairs[selected].local_index;
+        let retired = self.retired_media_path.map(|(path, _)| path);
+        let mut freed = vec![false; self.local_candidates.len()];
+        for (index, c) in self.local_candidates.iter_mut().enumerate() {
+            let on_retired_path = retired.is_some_and(|path| {
+                c.base_addr() == path.local_addr
+                    && c.network_type().to_protocol() == path.transport_protocol
+            });
+            if index == kept_local || c.freed || on_retired_path {
+                continue;
+            }
+            c.freed = true;
+            freed[index] = true;
+        }
+        if !freed.contains(&true) {
+            return;
+        }
+        for index in 0..self.candidate_pairs.len() {
+            if freed[self.candidate_pairs[index].local_index] {
+                self.announce_pair(index, false);
+            }
+        }
+        self.pending_binding_requests
+            .retain(|r| !freed[r.local_index]);
+        self.triggered_queue.retain(|(l, _)| !freed[*l]);
+        // The pairs go from the list; the indices that name pairs follow.
+        let pairs = std::mem::take(&mut self.candidate_pairs);
+        let mut moved: Vec<Option<usize>> = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            if freed[pair.local_index] {
+                moved.push(None);
+            } else {
+                moved.push(Some(self.candidate_pairs.len()));
+                self.candidate_pairs.push(pair);
+            }
+        }
+        let remap = |index: Option<usize>| index.and_then(|i| moved.get(i).copied().flatten());
+        self.selected_pair = remap(self.selected_pair);
+        self.nominated_pair = remap(self.nominated_pair);
+        self.nomination_proposal = remap(self.nomination_proposal);
+        self.declined_nominations = self
+            .declined_nominations
+            .iter()
+            .filter_map(|&i| remap(Some(i)))
+            .collect();
+        for (index, was_freed) in freed.into_iter().enumerate() {
+            if was_freed {
+                self.event_outs.push_back(TaggedEvent {
+                    now,
+                    event: Event::LocalCandidateFreed(Box::new(
+                        self.local_candidates[index].clone(),
+                    )),
+                });
+            }
         }
     }
 
@@ -4225,7 +4485,8 @@ impl Agent {
         let mut active_on_ip = None;
         let mut reflexive_on_base = None;
         for (index, c) in self.local_candidates.iter().enumerate() {
-            if c.network_type().to_protocol() != transport_protocol {
+            // A freed candidate (RFC 8445 Section 8.3.2) no longer receives.
+            if c.freed || c.network_type().to_protocol() != transport_protocol {
                 continue;
             }
             let reflexive = matches!(
