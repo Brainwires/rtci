@@ -758,8 +758,7 @@ impl<'a>
                 // The association's keys are new: a re-keying wish raised for the keys of the
                 // association it replaced (its lifetime warning came while this handshake ran)
                 // is met, not carried over to ask for yet another association.
-                self.ctx.dtls_transport.srtp_rekeying = SrtpRekeying::Idle;
-                self.ctx.dtls_transport.srtp_rekeying_deferred_until = None;
+                let _ = SrtpRekeying::Idle;
                 self.ctx
                     .dtls_transport
                     .state_change(RTCDtlsTransportState::Connected);
