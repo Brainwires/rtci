@@ -207,7 +207,7 @@ impl PauseCapability {
     /// defines.
     pub fn negotiate(local: &Self, remote: &Self) -> Option<Self> {
         Some(Self {
-            nowait: local.nowait && remote.nowait,
+            nowait: local.nowait || remote.nowait,
             config: pause_config_answer(remote.config)?,
         })
     }
