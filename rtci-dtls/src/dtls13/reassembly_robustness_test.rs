@@ -135,6 +135,101 @@ fn a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out() -> 
     Ok(())
 }
 
+/// A repeat of a message already taken needs nothing but an old message_seq, so anyone who
+/// can spoof the peer's address can send one, with any record sequence number. Such a record
+/// used to move the window of unprotected records: a forged repeat of the first ClientHello
+/// far ahead pushed the genuine second ClientHello (after a HelloRetryRequest) out of the
+/// window, and it, and every retransmission of it, was dropped as a replay (S14). RFC 9147
+/// section 4.5.1: the window "MUST NOT be updated due to a received record until that record
+/// has been deprotected successfully"; an unprotected record now moves it only when it
+/// delivered a message.
+#[test]
+fn a_forged_repeat_of_the_first_client_hello_does_not_keep_the_second_out() -> Result<()> {
+    let (mut pair, second) = pair_after_hello_retry_request()?;
+    let (sequence, content) = first_plaintext_record(&second[0]);
+    let fragments = HandshakeFragment::parse_all(&content)?;
+    let hello = &fragments[0];
+    assert_eq!(hello.handshake_type, messages::CLIENT_HELLO);
+    assert_eq!(hello.message_seq, 1, "the second ClientHello");
+    assert_eq!(
+        pair.server_conn().next_receive_seq_for_test(),
+        1,
+        "the server waits for the second ClientHello"
+    );
+
+    // The first ClientHello again (message_seq 0), in a record far ahead of the genuine
+    // ones, more than the replay window of unprotected records is wide.
+    let repeat =
+        messages::handshake_fragment(messages::CLIENT_HELLO, hello.length, 0, 0, hello.fragment);
+    let repeat = plaintext_record(CONTENT_TYPE_HANDSHAKE, sequence + 1000, &repeat);
+    pair.deliver_to_server(vec![BytesMut::from(&repeat[..])]);
+    assert!(pair.server_error.is_none(), "no alert for it");
+    assert_eq!(
+        pair.server_conn().next_receive_seq_for_test(),
+        1,
+        "a repeat is not taken"
+    );
+    // Whatever the server sent again for it goes nowhere.
+    let _ = take(&mut pair.server);
+
+    pair.deliver_to_server(second);
+    assert_eq!(
+        pair.server_conn().next_receive_seq_for_test(),
+        2,
+        "the genuine second ClientHello is taken"
+    );
+    let _ = pair.complete();
+    Ok(())
+}
+
+/// The same on the client: after a HelloRetryRequest it reads the ServerHello from
+/// unprotected records, and a forged repeat of the HelloRetryRequest far ahead used to push
+/// the genuine ServerHello out of the window (S14).
+#[test]
+fn a_forged_repeat_of_the_hello_retry_request_does_not_keep_the_server_hello_out() -> Result<()> {
+    let (mut pair, second) = pair_after_hello_retry_request()?;
+    pair.deliver_to_server(second);
+    let flight = take(&mut pair.server);
+    assert!(
+        !flight.is_empty(),
+        "the server answers the second ClientHello"
+    );
+    let (sequence, content) = first_plaintext_record(&flight[0]);
+    let fragments = HandshakeFragment::parse_all(&content)?;
+    let server_hello = &fragments[0];
+    assert_eq!(server_hello.handshake_type, messages::SERVER_HELLO);
+    assert_eq!(
+        server_hello.message_seq, 1,
+        "the ServerHello after the HelloRetryRequest"
+    );
+    assert_eq!(
+        pair.client_conn().next_receive_seq_for_test(),
+        1,
+        "the client waits for the ServerHello"
+    );
+
+    // The HelloRetryRequest again (message_seq 0), far ahead.
+    let repeat = messages::handshake_fragment(
+        messages::SERVER_HELLO,
+        server_hello.length,
+        0,
+        0,
+        server_hello.fragment,
+    );
+    let repeat = plaintext_record(CONTENT_TYPE_HANDSHAKE, sequence + 1000, &repeat);
+    pair.deliver_to_client(vec![BytesMut::from(&repeat[..])]);
+    assert!(pair.client_error.is_none(), "no alert for it");
+    let _ = take(&mut pair.client);
+
+    pair.deliver_to_client(flight);
+    assert!(
+        pair.client_conn().next_receive_seq_for_test() > 1,
+        "the genuine ServerHello is taken"
+    );
+    let _ = pair.complete();
+    Ok(())
+}
+
 /// Whether the client's association has gone over to DTLS 1.3 (its ServerHello was taken).
 fn client_is_dtls13(pair: &mut Pair) -> bool {
     pair.client

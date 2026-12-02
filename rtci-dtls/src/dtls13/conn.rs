@@ -1685,7 +1685,7 @@ impl Conn13 {
         fragment: &[u8],
     ) -> std::result::Result<(), Refusal> {
         // Anti-replay for the unprotected epoch: the window moves only for a record that
-        // delivered something, since anyone can send one (RFC 9147 section 4.5.1).
+        // delivered a message, since anyone can send one (RFC 9147 section 4.5.1).
         if !self.plaintext_replay.check(sequence) {
             return Ok(());
         }
@@ -1698,9 +1698,16 @@ impl Conn13 {
                 }
                 match self.read_handshake_record(number, fragment, false) {
                     Ok(outcome) => {
-                        // Not for a fragment only buffered: anyone can send one, and one far
-                        // ahead would move the window past the genuine records.
-                        if outcome.processed || outcome.repeated {
+                        // Only for a record that delivered a message. Not for a fragment only
+                        // buffered, nor for one that repeats a message already taken: anyone
+                        // can send either (a repeat needs only an old message_seq), and one far
+                        // ahead would move the window past the genuine records, such as the
+                        // second ClientHello after a HelloRetryRequest (S14). RFC 9147 section
+                        // 4.5.1: the window "MUST NOT be updated due to a received record until
+                        // that record has been deprotected successfully"; an unprotected record
+                        // proves nothing until it delivers what was expected, and message_seq
+                        // already tells a repeat apart (section 5.2).
+                        if outcome.processed {
                             self.plaintext_replay.accept();
                         }
                         for record in &outcome.acknowledge {

@@ -92,10 +92,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   readings held starts a reading of its own (up to 8 per message, the one with the fewest bytes
   going first, as DTLS 1.2 does since S3), a fragment goes into every reading it agrees with, the
   first reading to complete and parse is the message (another complete one is tried when it does
-  not parse), and only a record that delivered a message, or repeated one, moves the window. A
+  not parse), and only a record that delivered a message, or repeated one (since S14: only one
+  that delivered a message), moves the window. A
   protected fragment that disagrees is still an illegal_parameter (RFC 9147 section 5.5 SHOULD;
   BoringSSL `dtls1_get_incoming_message`). Test:
   `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out`.
+- **A forged repeat of a DTLS 1.3 hello no longer pushes the genuine handshake out of the replay
+  window** (`fix/dtls-hardening-3`, S14; RFC 9147 section 4.5.1; medium: one spoofed datagram, by
+  anyone who can send from the peer's address, off-path included, in handshakes with a
+  HelloRetryRequest). rtci 0.6.0 and earlier are affected. An unprotected handshake record that
+  repeated a message already taken moved the replay window of unprotected (epoch 0) records, and
+  a repeat needs nothing but an old message_seq: one forged copy of the first ClientHello with a
+  record number more than the window (64) ahead, arriving after the HelloRetryRequest, made the
+  genuine second ClientHello, and every retransmission of it, too old to be read, so the
+  handshake waited until it timed out; on the client, a forged repeat of the HelloRetryRequest
+  did the same to the ServerHello. Now only a record that delivered a message moves that window:
+  RFC 9147 section 4.5.1 says the window "MUST NOT be updated due to a received record until that
+  record has been deprotected successfully", an unprotected record proves nothing until it
+  delivers what was expected, and message_seq already tells a repeat apart (section 5.2). A
+  repeat still draws the answer again (section 5.8.1). BoringSSL records every epoch-0 record that
+  parses in its bitmap (`dtls_open_record`, `ssl/dtls_record.cc`, window 256), so it is no
+  ground here. Tests:
+  `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::{a_forged_repeat_of_the_first_client_hello_does_not_keep_the_second_out,
+  a_forged_repeat_of_the_hello_retry_request_does_not_keep_the_server_hello_out}`.
 - **DTLS 1.3 records are acknowledged once what they carry has been processed, so data the
   reassembly bounds shed is sent again** (`fix/dtls-hardening-2`, S13 d; RFC 9147 section 7;
   low: only past the reassembly bounds). rtci 0.6.0 and earlier with S3b are affected. A record
