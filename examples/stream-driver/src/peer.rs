@@ -1340,10 +1340,8 @@ impl PeerDriver {
                 }
                 match route.poll_send(socket.as_ref(), &mut cx) {
                     Poll::Ready(result) => results.push((ipv6, result)),
-                    Poll::Pending => {
-                        family.waiting.push_back(route);
-                        waiting += 1;
-                    }
+                    // MUTATION: Pending is lost again.
+                    Poll::Pending => results.push((ipv6, Err(io::ErrorKind::WouldBlock.into()))),
                 }
             }
             let sent = results.iter().any(|(_, result)| result.is_ok());
