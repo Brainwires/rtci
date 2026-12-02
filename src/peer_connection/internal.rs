@@ -276,6 +276,7 @@ pub(super) fn new_dtls_transport(
     })?;
     dtls_transport.srtp_key_lifetime = setting_engine.srtp_key_lifetime;
     dtls_transport.flight_interval_rule = setting_engine.dtls_flight_interval;
+    dtls_transport.cookie_exchange = setting_engine.dtls_cookie_exchange;
     dtls_transport.connection_id_length = setting_engine.dtls_connection_id_length;
     dtls_transport.alpn = !setting_engine.dtls_alpn_off;
     dtls_transport.srtp_server_preference = !setting_engine.dtls_srtp_client_preference;
@@ -704,7 +705,9 @@ impl RTCPeerConnection {
         // offer, the selected pair's local candidate alone.
         let only = only.or_else(|| {
             (offer && self.setting_engine.nominated_candidates_only)
-                .then(|| self.ice_transport().agent.get_selected_candidate_pair())
+                // RFC 8839's selected pair: the nominated one (not the pair data goes on
+                // before the nomination, `Agent::get_selected_candidate_pair`).
+                .then(|| self.ice_transport().agent.get_nominated_candidate_pair())
                 .flatten()
                 .map(|(local, _)| (local.address().to_owned(), local.port()))
         });
@@ -753,7 +756,10 @@ impl RTCPeerConnection {
         {
             return (Some((ip, port)), vec![]);
         }
-        let Some((local, remote)) = ice.agent.get_selected_candidate_pair() else {
+        // RFC 8839 sections 4.3.4 and 4.4.1.2.2 speak of the pair ICE selected (nominated):
+        // before the nomination the default candidate stays, even while data already goes on
+        // a valid pair (RFC 8445 section 12.1).
+        let Some((local, remote)) = ice.agent.get_nominated_candidate_pair() else {
             return (None, vec![]);
         };
         let destination = local

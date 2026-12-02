@@ -262,7 +262,17 @@ fn run(offerer: TcpType, answerer: TcpType, messages: &[Vec<u8>]) -> Result<(Vec
             }
             sent = true;
         }
-        if peers[1].received.len() == messages.len() && sent {
+        // Done once the messages are in and ICE has nominated a pair at both peers: data goes
+        // before the nomination (RFC 8445 section 12.1), and the tests also look at what the
+        // nomination leaves (`ice_tcp_selected_pair_reports_tcp`: webrtc-stats `nominated`).
+        if peers[1].received.len() == messages.len()
+            && sent
+            && peers.iter_mut().all(|p| {
+                p.pc.get_stats(now, rtci::statistics::StatsSelector::None)
+                    .candidate_pairs()
+                    .any(|pair| pair.nominated)
+            })
+        {
             return Ok((peers, net));
         }
         if !net.in_flight.is_empty() {

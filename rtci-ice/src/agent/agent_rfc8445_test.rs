@@ -2037,15 +2037,73 @@ fn test_data_can_be_sent_on_a_valid_pair_before_the_nomination() {
         .unwrap();
     assert!(a.media_path().is_none(), "no valid pair yet");
     run_answering(&mut a, now, now + Duration::from_secs(1), |_, _| true);
-    assert!(a.get_selected_candidate_pair().is_none());
+    assert!(
+        a.get_nominated_candidate_pair().is_none(),
+        "nothing nominated"
+    );
     let path = a.media_path().expect("the best valid pair");
     assert_eq!(path.peer_addr, addr(REMOTE_B));
     assert_eq!(path.local_addr, addr(LOCAL));
     assert!(a.accepts_data(datagram(LOCAL, REMOTE_A)));
+    // The pair data goes on is the W3C selected candidate pair, announced, and the agent is
+    // connected (W3C webrtc-pc: "found a usable connection").
+    assert_eq!(
+        a.get_selected_candidate_pair().map(|(_, r)| r.addr()),
+        Some(addr(REMOTE_B))
+    );
+    assert_eq!(a.state(), ConnectionState::Connected);
+    let mut changes = 0;
+    while let Some(e) = a.poll_event() {
+        if let Event::SelectedCandidatePairChange(_, remote) = e.event {
+            assert_eq!(remote.addr(), addr(REMOTE_B));
+            changes += 1;
+        }
+    }
+    assert_eq!(changes, 1, "the pair data goes on is announced once");
 
-    // The nomination decides from then on, whatever the priorities.
+    // The nomination decides from then on, whatever the priorities: another pair, announced.
     nominate(&mut a, now + Duration::from_secs(1), REMOTE_A);
     assert_eq!(a.media_path().unwrap().peer_addr, addr(REMOTE_A));
+    assert_eq!(
+        a.get_nominated_candidate_pair().map(|(_, r)| r.addr()),
+        Some(addr(REMOTE_A))
+    );
+    let mut moved = false;
+    while let Some(e) = a.poll_event() {
+        if let Event::SelectedCandidatePairChange(_, remote) = e.event {
+            moved = remote.addr() == addr(REMOTE_A);
+        }
+    }
+    assert!(moved, "the nominated pair is announced");
+}
+
+/// The nomination of the pair data already goes on before the selection confirms it: it is
+/// nominated (`SelectedCandidatePairNominated`), no second `SelectedCandidatePairChange`.
+#[test]
+fn test_the_nomination_of_the_pair_in_use_confirms_it_without_a_change() {
+    let now = Instant::now();
+    let cfg = AgentConfig {
+        send_data_before_nomination: true,
+        ..config(false)
+    };
+    let mut a = bare_agent(now, cfg);
+    a.add_remote_candidate(host(addr(REMOTE_A))).unwrap();
+    a.start_connectivity_checks(now, false, REMOTE_UFRAG.to_owned(), REMOTE_PWD.to_owned())
+        .unwrap();
+    run_answering(&mut a, now, now + Duration::from_secs(1), |_, _| true);
+    assert!(a.get_nominated_candidate_pair().is_none());
+    assert!(a.get_selected_candidate_pair().is_some());
+    nominate(&mut a, now + Duration::from_secs(1), REMOTE_A);
+    assert!(a.get_nominated_candidate_pair().is_some());
+    let (mut changes, mut nominated) = (0, 0);
+    while let Some(e) = a.poll_event() {
+        match e.event {
+            Event::SelectedCandidatePairChange(..) => changes += 1,
+            Event::SelectedCandidatePairNominated(..) => nominated += 1,
+            _ => {}
+        }
+    }
+    assert_eq!((changes, nominated), (1, 1));
 }
 
 // --- RFC 8489 Sections 6.3.1, 6.3.3, 7 and 9.1.3: the Binding transactions of ICE ---

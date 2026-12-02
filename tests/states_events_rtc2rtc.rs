@@ -397,8 +397,13 @@ fn a_peer_that_cannot_trickle_is_the_indication_that_no_candidate_is_to_come() -
         .pc
         .add_local_candidate(RTCIceCandidateInit::default())?;
     let connected = |p: &Peer| p.pc.connection_state() == RTCPeerConnectionState::Connected;
+    // W3C "completed": "finished checking all candidate pairs and found a connection"; the
+    // checks end with the nomination (RFC 8445 section 8.1.1), which can follow `connected`
+    // (data before the selection, section 12.1): it is waited for, and must come.
     let now = run(&mut offerer, &mut answerer, start, start, |a, b| {
-        connected(a) && connected(b)
+        connected(a)
+            && connected(b)
+            && b.pc.ice_connection_state() == RTCIceConnectionState::Completed
     })?;
     assert_eq!(
         answerer.pc.ice_connection_state(),

@@ -467,10 +467,11 @@ impl RTCPeerConnection {
     /// the selected pair's is closed.
     pub(crate) fn ice_settled(&mut self, transport: TransportId) -> bool {
         let now = self.pipeline_context.now;
+        // ICE concluded: RFC 8445's selection (nominated), not the pair data goes on before it.
         let pair = self
             .ice_transport_of(transport)
             .agent
-            .get_selected_candidate_pair()
+            .get_nominated_candidate_pair()
             .map(|(local, remote)| (local.addr(), remote.addr()));
         let concluded = &mut self.streams.concluded;
         let Some(pair) = pair else {
@@ -1486,9 +1487,9 @@ impl RTCPeerConnection {
         let mut completed: Vec<(TransportId, Vec<StreamId>)> = vec![];
         for t in &ids {
             let agent = &self.ice_transport_of(*t).agent;
-            // Completed: a pair is selected (RFC 8445 section 6.1.2.1), and the agent has not
-            // failed.
-            if agent.get_selected_candidate_pair().is_none()
+            // Completed: a pair is selected (RFC 8445 section 6.1.2.1: nominated; not the pair
+            // data goes on before that), and the agent has not failed.
+            if agent.get_nominated_candidate_pair().is_none()
                 || agent.state() == ice::state::ConnectionState::Failed
                 // Two lite agents: the pair is the controlling agent's, still to come; a
                 // connection it opened in parallel waits for it (RFC 6544 section 6.1).
