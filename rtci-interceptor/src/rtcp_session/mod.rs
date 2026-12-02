@@ -381,6 +381,7 @@ pub struct RtcpSessionBuilder {
     congestion_feedback_in_budget: bool,
     minimum_session_bandwidth: u64,
     share_follows_send_rate: bool,
+    max_feedback_delay: Option<Duration>,
     joins_on_start: bool,
     first_report_at_join: bool,
     random: Box<dyn RtcpRandom>,
@@ -405,6 +406,7 @@ impl Default for RtcpSessionBuilder {
             congestion_feedback_in_budget: false,
             minimum_session_bandwidth: RTCP_SESSION_MIN_BANDWIDTH,
             share_follows_send_rate: false,
+            max_feedback_delay: None,
             joins_on_start: false,
             first_report_at_join: false,
             random: Box::new(ThreadRandom),
@@ -601,6 +603,27 @@ impl RtcpSessionBuilder {
         self
     }
 
+    /// `T_max_fb_delay` (RFC 4585 section 3.4): "the upper bound within which feedback to an
+    /// event needs to be reported back to the sender to be useful at all", which the RFC leaves
+    /// to the application ("no values are defined in this document"). `None` (the default)
+    /// sets no bound: feedback that may not leave in an Early packet waits for the next
+    /// regular one, as before. With a bound, a NACK, PLI or FIR detected when no Early packet
+    /// is allowed (section 3.5.2, step 4a) is discarded when the next regular packet is due
+    /// `T_max_fb_delay` or more after it ("Otherwise, R MUST discard the RTCP FB message");
+    /// it is kept for that packet when it is due sooner. In a session of more than two
+    /// members, where `T_dither_max` is half the regular interval, a NACK, PLI or FIR is not
+    /// sent at all when `T_dither_max` exceeds the bound (section 3.4: the receiver "MAY
+    /// decide not to send any feedback at all because the achievable gain is considered
+    /// insufficient"). Feedback that joins a packet already scheduled with feedback in it
+    /// (step 2a) is never discarded, nor is other feedback (REMB, TMMBR, ECN, congestion
+    /// control feedback). The NACK generator asks again for a packet still missing at its
+    /// next interval, and the PLI generator for a picture still lost, so what is discarded is
+    /// a request the sender would answer too late, not the last one.
+    pub fn with_max_feedback_delay(mut self, t_max_fb_delay: Option<Duration>) -> Self {
+        self.max_feedback_delay = t_max_fb_delay;
+        self
+    }
+
     /// Whether the session joins only when told [`RtcpSessionControl::Start`] (`true`), or at
     /// the first control, packet or stream it is given (`false`, the default).
     ///
@@ -678,6 +701,7 @@ impl RtcpSessionBuilder {
             congestion_feedback_in_budget: template.congestion_feedback_in_budget,
             minimum_session_bandwidth: template.minimum_session_bandwidth,
             share_follows_send_rate: template.share_follows_send_rate,
+            max_feedback_delay: template.max_feedback_delay,
             joins_on_start: template.joins_on_start,
             first_report_at_join: template.first_report_at_join,
             random: Box::new(random.clone()),
@@ -729,6 +753,7 @@ impl RtcpSessionBuilder {
             congestion_feedback_in_budget: self.congestion_feedback_in_budget,
             minimum_session_bandwidth: self.minimum_session_bandwidth,
             share_follows_send_rate: self.share_follows_send_rate,
+            max_feedback_delay: self.max_feedback_delay,
             send_rate: None,
             congestion_feedback_rate: RateWindow::default(),
             regular_size: 0.0,
@@ -1017,6 +1042,8 @@ pub struct RtcpSessionInterceptor {
     congestion_feedback_in_budget: bool,
     /// [`RtcpSessionBuilder::with_minimum_session_bandwidth`], bits per second.
     minimum_session_bandwidth: u64,
+    /// `T_max_fb_delay` (RFC 4585 3.4), [`RtcpSessionBuilder::with_max_feedback_delay`].
+    max_feedback_delay: Option<Duration>,
     /// The congestion control feedback sent and received, with SRTCP, over the last seconds.
     congestion_feedback_rate: RateWindow,
     /// The average size of this endpoint's regular compound packets per reporting SSRC.
@@ -1118,6 +1145,15 @@ fn reporting_ssrcs(packets: &[Box<dyn rtcp::Packet>]) -> usize {
     sources.sort_unstable();
     sources.dedup();
     sources.len().max(1)
+}
+
+/// A NACK, PLI or FIR: the feedback that `T_max_fb_delay` can make useless
+/// ([`RtcpSessionBuilder::with_max_feedback_delay`]).
+fn is_repair_request(packet: &dyn rtcp::Packet) -> bool {
+    let any = packet.as_any();
+    any.is::<TransportLayerNack>()
+        || any.is::<PictureLossIndication>()
+        || any.is::<FullIntraRequest>()
 }
 
 /// The packet sender SSRC of a feedback or report packet, and the media SSRC a feedback
@@ -2261,6 +2297,46 @@ impl RtcpSessionInterceptor {
                 && !any.is::<TemporalSpatialTradeoffRequest>()
                 && !any.is::<TemporalSpatialTradeoffNotification>()
         })
+    }
+
+    /// RFC 4585 3.5.2 step 4a.2 and 3.4, with `T_max_fb_delay` set
+    /// ([`RtcpSessionBuilder::with_max_feedback_delay`]): whether the feedback in `packets`,
+    /// detected at `now`, could reach the sender only after `T_max_fb_delay`, and so is not to
+    /// be sent. Steps 2a (a packet with feedback is already scheduled: it joins it) and 3a (the
+    /// regular packet is due within the dither: it goes then) keep it.
+    fn feedback_too_late(&mut self, now: Instant, packets: &[Box<dyn rtcp::Packet>]) -> bool {
+        let Some(t_max_fb_delay) = self.max_feedback_delay else {
+            return false;
+        };
+        if self.profile == RtcpProfile::Avp || self.early_at.is_some() || self.has_feedback() {
+            return false;
+        }
+        let media = packets
+            .iter()
+            .find_map(|packet| sender_and_media(packet.as_ref()).1);
+        let Some(index) = self.feedback_source(media) else {
+            return false;
+        };
+        let Some(timing) = self.locals[index].timing else {
+            return false;
+        };
+        let t_max_fb_delay = t_max_fb_delay.as_secs_f64();
+        let t_dither_max = if self.is_point_to_point() {
+            0.0
+        } else {
+            0.5 * seconds_between(timing.tp, timing.tn).max(0.0)
+        };
+        // Section 3.4: the dither alone may exceed the bound.
+        if t_dither_max > t_max_fb_delay {
+            return true;
+        }
+        // Step 3a.
+        if after(now, t_dither_max) > timing.tn {
+            return false;
+        }
+        // Step 4a: "If tn - t0 < T_max_fb_delay, then the feedback could still be useful ...
+        // Otherwise, R MUST discard the RTCP FB message."
+        !timing.allow_early && seconds_between(now, timing.tn) >= t_max_fb_delay
     }
 
     /// RFC 4585 3.5.2: feedback was detected at `now`.
@@ -3494,9 +3570,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
                         });
                     }
                 }
+                let too_late = !regular && self.feedback_too_late(now, &packets);
                 for packet in packets {
                     if regular {
                         self.hold_for_regular(packet);
+                    } else if too_late && is_repair_request(packet.as_ref()) {
+                        // RFC 4585 3.5.2 step 4a.2 (or 3.4): of no use by the time it could
+                        // go; discarded.
                     } else {
                         self.adopt(packet);
                     }

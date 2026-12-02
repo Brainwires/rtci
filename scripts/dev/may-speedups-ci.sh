@@ -17,12 +17,14 @@ t() {
     cargo test "$@" >"$one" 2>&1
     local rc=$?
     cat "$one" >>"$log"
-    grep -E '^test .* FAILED|^failures:|test result|panicked' "$one" || tail -n 20 "$one"
+    grep -E '^test .* FAILED|^failures:|test result|panicked|^T_max_fb_delay' "$one" || tail -n 20 "$one"
     [ "$rc" -eq 0 ] || status=1
 }
 
 # Item 1: SRTP profile chosen by the DTLS server's order.
 t -p rtci-dtls --lib --no-fail-fast srtp
 t -p rtci --no-fail-fast --test dtls_use_srtp
+# Item 2: T_max_fb_delay (RFC 4585 3.4, 3.5.2 step 4a). --nocapture: the counts.
+t -p rtci-interceptor --no-fail-fast --test rtcp_session_feedback -- --nocapture
 echo "may-speedups-ci: status $status"
 exit $status

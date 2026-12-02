@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`T_max_fb_delay` for the RTCP session: feedback that would reach the sender too late
+  is discarded** (`feat/may-speedups`; RFC 4585 sections 3.4 and 3.5.2 step 4a; audit rows
+  RFC4585-3.4-3 (was `missing`), RFC4585-3.5.2-5). `RtcpSessionBuilder::with_max_feedback_delay`
+  and `DefaultInterceptorOptions::rtcp_max_feedback_delay` (`None` by default: RFC 4585
+  defines no value, and nothing changes without one). With a bound, a NACK, PLI or FIR
+  detected when no Early RTCP packet is allowed is dropped when the next regular packet is
+  due that long or longer after it, and kept for it otherwise; in a session of more than two
+  members none is sent when the dither exceeds the bound. Other feedback, and feedback that
+  joins an already scheduled packet, is kept.
+  Performance: rtcp-max-feedback-delay
+
 - **`RTCPeerConnection::withdraw_local_candidates_of_base(base)`: the host no longer has a
   local address; its candidates leave every transport** (`fix/driver-host-priority`; RFC 8445
   sections 5.1.1.4 and 9). Withdrawn are the UDP candidates based on `base` (the host

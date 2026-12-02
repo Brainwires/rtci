@@ -1662,6 +1662,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "DTLS 1.2: ECDSA-AES128-GCM, RSA-AES128-GCM, ECDSA-CHACHA20. libwebrtc offers BoringSSL's \"DEFAULT:!NULL:!aNULL:!SHA256:!SHA384:!aECDH:!AESGCM+AES256:!aPSK:!3DES\" (rtc_base/openssl_stream_adapter.cc @ a222406d), the same AEAD suites in BoringSSL's order and the ECDHE CBC-SHA suites as well, which the engine leaves out (a hardening, kept in every profile); DTLS 1.3 (TLS_AES_128_GCM_SHA256 first) both offer",
     },
     NotGoverned {
+        setting: "DefaultInterceptorOptions::rtcp_max_feedback_delay",
+        class: NotGovernedClass::Same,
+        note: "None in every profile: RFC 4585 3.4 leaves T_max_fb_delay to the application (\"no values are defined in this document\"), and libwebrtc holds no feedback to discard: modules/rtp_rtcp/source/rtcp_sender.cc::RTCPSender::SendRTCP @ a222406d sends each NACK and PLI in a compound packet at once (rtp_rtcp_impl2.cc SendNack), with no Early-packet allowance",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_dtls_srtp_server_preference",
         class: NotGovernedClass::Same,
         note: "on: as the DTLS server the engine answers use_srtp with the first of its own profiles the client offered (RFC 5764 4.1.1 leaves the choice to the server), as libwebrtc's BoringSSL does (ssl/extensions.cc::ext_srtp_parse_clienthello @ 289645a4: \"Pick the server's most preferred profile\"); off follows the client's order",
