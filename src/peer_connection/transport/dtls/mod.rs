@@ -676,7 +676,7 @@ impl DtlsTransport {
             // check of this agent was answered from with the peer's password (RFC 8445
             // section 12.2, `IceHandler`): the return routability the cookie proves. Without
             // it the server answers the first ClientHello, one round trip less.
-            .with_cookie_exchange(self.cookie_exchange)
+            .with_cookie_exchange(true)
             .with_connection_id(self.connection_id_length.or(Some(0)))
             // RFC 8835 section 3.5 (RFC 8833 section 2): a client offers both WebRTC
             // identifiers, a server selects `webrtc`; it never promises the media
