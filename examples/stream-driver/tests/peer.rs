@@ -12,6 +12,7 @@ use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::{
     RTCLocalCandidatesNeededEvent, RTCLocalCandidatesNeededReason, RTCPeerConnectionEvent,
+    RTCTransportEventKind,
 };
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::state::{RTCPeerConnectionState, RTCSignalingState};
@@ -45,6 +46,12 @@ struct Side {
     discarded: Vec<(u64, bool, Instant)>,
     /// When each new association's DTLS transport connected.
     dtls_connected: Vec<Instant>,
+    /// When the selected candidate pair changed.
+    selected: Vec<Instant>,
+    /// When the driver's open sockets changed, and to what.
+    addresses: Vec<(Instant, Vec<SocketAddr>)>,
+    /// When the driver's unsent datagrams grew, and to how many.
+    unsent: Vec<(Instant, u64)>,
     /// Only TCP candidates of this type are carried to the other side (all candidates when
     /// `None`).
     carry: Option<&'static str>,
@@ -70,6 +77,9 @@ impl Side {
             rtp: vec![],
             discarded: vec![],
             dtls_connected: vec![],
+            selected: vec![],
+            addresses: vec![],
+            unsent: vec![],
             carry: None,
         })
     }
@@ -100,8 +110,28 @@ impl Side {
                 RTCPeerConnectionEvent::OnDtlsTransportStateChange(
                     RTCDtlsTransportState::Connected,
                 ) => self.dtls_connected.push(Instant::now()),
+                RTCPeerConnectionEvent::OnTransportEvent(event)
+                    if matches!(
+                        event.event,
+                        RTCTransportEventKind::SelectedCandidatePairChange(_)
+                    ) =>
+                {
+                    self.selected.push(Instant::now())
+                }
                 _ => {}
             }
+        }
+        let addresses = self.driver.local_addresses();
+        if self
+            .addresses
+            .last()
+            .is_none_or(|(_, last)| *last != addresses)
+        {
+            self.addresses.push((Instant::now(), addresses));
+        }
+        let unsent = self.driver.unsent_datagrams();
+        if unsent > self.unsent.last().map_or(0, |(_, n)| *n) {
+            self.unsent.push((Instant::now(), unsent));
         }
         while let Some(read) = self.driver.pc_mut().poll_read() {
             if let RTCMessage::RtpPacket(_, packet) = read.message {
@@ -334,14 +364,22 @@ async fn automatic_srtp_re_keying_carries_every_packet_onto_new_sockets() -> Res
     let before = (a.driver.local_addresses(), b.driver.local_addresses());
     b.rtp.clear();
     let mut renewals = 0;
+    // Per packet: when it was written, and how many datagrams a's driver sent in that flush
+    // (0: it waited for its socket, or the engine wrote nothing).
+    let mut written: Vec<(Instant, u64)> = vec![];
+    let mut exchanged: Vec<(u16, Instant)> = vec![];
+    let sent = |side: &Side| side.driver.sent_by_traffic_class().values().sum::<u64>();
     for seq in 1..=PACKETS {
+        let before_write = sent(&a);
         write_audio(&mut a, audio, seq)?;
+        written.push((Instant::now(), sent(&a) - before_write));
         run_for(&mut a, &mut b, Duration::from_millis(10)).await?;
         if a.negotiation_needed
             && [&a, &b]
                 .iter()
                 .all(|s| s.driver.pc().signaling_state() == RTCSignalingState::Stable)
         {
+            exchanged.push((seq, Instant::now()));
             exchange(&mut a, &mut b)?;
             renewals += 1;
         }
@@ -359,16 +397,58 @@ async fn automatic_srtp_re_keying_carries_every_packet_onto_new_sockets() -> Res
         .copied()
         .unwrap_or_else(Instant::now);
     let at = |t: &Instant| t.saturating_duration_since(start);
+    // Where a loss happened: datagrams a driver did not send (`unsent_datagrams`), and when
+    // each side's selected pair and b's DTLS association changed (a packet a sends on a new
+    // pair before b's own check on it succeeded is dropped by b's ICE agent, silently).
     assert!(
         missing.is_empty(),
         "{} packets lost across {renewals} renewals: {missing:?}; discarded by SRTP at b \
-         (index, replay, at): {:?}; b's DTLS connected at {:?}",
+         (index, replay, at): {:?}; b's DTLS connected at {:?}; selected pair changed at a \
+         {:?}, at b {:?}; unsent datagrams a {}, b {}; missing (seq, written at, datagrams a \
+         sent on writing): {:?}; exchanged after (seq, at): {:?}; unsent media a {}, b {}; \
+         discarded RTP at b {}, unnegotiated PT at b {}; sockets a {:?}, b {:?}; unsent grew a \
+         {:?}, b {:?}",
         missing.len(),
         b.discarded
             .iter()
             .map(|(i, r, t)| (*i, *r, at(t)))
             .collect::<Vec<_>>(),
-        b.dtls_connected.iter().map(at).collect::<Vec<_>>()
+        b.dtls_connected.iter().map(at).collect::<Vec<_>>(),
+        a.selected.iter().map(at).collect::<Vec<_>>(),
+        b.selected.iter().map(at).collect::<Vec<_>>(),
+        a.driver.unsent_datagrams(),
+        b.driver.unsent_datagrams(),
+        missing
+            .iter()
+            .map(|s| {
+                let (t, n) = &written[usize::from(*s) - 1];
+                (*s, at(t), *n)
+            })
+            .collect::<Vec<_>>(),
+        exchanged
+            .iter()
+            .map(|(s, t)| (*s, at(t)))
+            .collect::<Vec<_>>(),
+        a.driver.pc().unsent_media_packets(),
+        b.driver.pc().unsent_media_packets(),
+        b.driver.pc().discarded_rtp_packets(),
+        b.driver.pc().unnegotiated_payload_type_rtp_packets(),
+        a.addresses
+            .iter()
+            .map(|(t, s)| (at(t), s))
+            .collect::<Vec<_>>(),
+        b.addresses
+            .iter()
+            .map(|(t, s)| (at(t), s))
+            .collect::<Vec<_>>(),
+        a.unsent
+            .iter()
+            .map(|(t, n)| (at(t), *n))
+            .collect::<Vec<_>>(),
+        b.unsent
+            .iter()
+            .map(|(t, n)| (at(t), *n))
+            .collect::<Vec<_>>()
     );
     for (who, side, reason) in [
         ("a", &a, RTCLocalCandidatesNeededReason::SrtpRekeying),

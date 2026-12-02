@@ -55,6 +55,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gap filler through a closed window (up to 12 times), and only then judge the renege.
   `hosted-cell.sh` takes `RTC_HOSTED_CELL_REPEAT` (Playwright `--repeat-each`).
 
+- **`rtci-stream-driver`: a datagram the socket is only not ready for waits for it instead of
+  being lost and counted as discarded** (`fix/driver-first-send`; W3C webrtc-stats 8.20:
+  `packetsDiscardedOnSend` / `bytesDiscardedOnSend` count packets "discarded due to socket
+  errors"; audit rows STATS-8.20-packetsDiscardedOnSend, -bytesDiscardedOnSend). `PeerDriver`
+  offered each datagram to its socket once, with `try_send`: a socket the runtime's reactor had
+  not reported writable yet (tokio before the first readiness event after the bind) answered
+  `WouldBlock`, and the datagram (often the first of a new socket) was dropped, counted in
+  `unsent_datagrams` and charged to the selected pair as discarded. Now a send that is
+  `Pending` keeps the datagram, in order, for that socket (at most 64), and `step` waits for the
+  socket and sends it; a real refusal (an error, `WouldBlock` returned as one included) is still
+  counted unsent and discarded. What still waits when a socket closes counts as unsent. The mock
+  runtime has `MockNet::set_send_not_ready` (sends that find a socket not ready, then a wake).
+- **`rtci-stream-driver`: the answerer of a new DTLS association keeps its previous socket
+  until the restart selects a pair** (`fix/driver-first-send`; RFC 8445 section 9: "during the
+  restart, data can continue to be sent using existing data sessions"; RFC 8842 section 5.5).
+  The engine reaches the stable state on the answer before it fires the answer's
+  `OnLocalCandidatesNeeded`, so `PeerDriver` matched its sockets to the candidates first and
+  closed the selected pair's socket at once (its candidate was already dropped), before the
+  event retired it. The peer goes on sending on that pair until its own selection, and those
+  packets met a closed port: a re-keying lost the media sent while the restart's checks ran
+  (4 to 6 packets in `automatic_srtp_re_keying_carries_every_packet_onto_new_sockets` once the
+  first datagram of a new socket was no longer lost, the fix above). The socket of the selected
+  pair is now retired instead, and closes once a pair on a new socket is selected plus
+  `retired_socket_linger`, as the offerer's does. The re-keying test's failure message names
+  what each layer counted.
+
 ## [0.6.0] - 2026-12-01
 
 The first release of the 0.6 line. It carries the work planned for 0.5.1 together with a
