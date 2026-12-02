@@ -1815,9 +1815,33 @@ test("loss recovery with the browser's SSRCs unsignalled: RTX is associated by i
 // removed usrsctp in bug 2072337 (the image's Firefox is 157, Playwright 1.64.1). Observed,
 // that is the cell's na-browser, the evidence that keeps the RFC form out of the default; a
 // browser that sends the chunk again makes the cell a pass.
+//
+// Whether the window is advertised closed when the gap filler arrives is the browser's sending
+// pattern, not Rust's: the sender counts the lost chunk as outstanding against Rust's a_rwnd,
+// so it can stop with Rust's window still advertised open, and then the gap is filled through
+// an open window (no renege, everything delivered in under a second). WebKit did so in about
+// two runs of three (test-env 46501450388, 46502439942, ...: reneged 0, 200 of 200 after 0.6 s,
+// as the default cell), Chromium and Firefox not once. Rust reports how many gap fillers arrived
+// through a window it last advertised as 0 (`closedWindowGapFills`,
+// `AssociationStats::get_num_closed_window_gap_fills`), whatever the setting does with them;
+// the scenario runs again, on a new association, until that happened, up to
+// ZERO_WINDOW_ATTEMPTS times.
 const ZERO_WINDOW_COUNT = 200;
+const ZERO_WINDOW_ATTEMPTS = 12;
 
 async function zeroWindowGapFill(page, query) {
+  const misses = [];
+  for (let attempt = 1; ; attempt++) {
+    const r = await zeroWindowGapFillOnce(page, query);
+    r.openWindowAttempts = misses;
+    if ((r.sctpStats?.closedWindowGapFills || 0) > 0 || attempt >= ZERO_WINDOW_ATTEMPTS) return r;
+    // Only a gap filled through an open window is run again; anything else is the cell's to judge.
+    if (r.errors.length > 0 || r.dropped?.count !== 2 || (r.sctpStats?.reneged || 0) > 0) return r;
+    misses.push({ received: r.received, seconds: r.seconds, datas: r.sctpStats?.datas });
+  }
+}
+
+async function zeroWindowGapFillOnce(page, query) {
   return page.evaluate(async ([ws, count]) => {
     const s = await Interop.open(ws, { echo: false });
     const dc = s.pc.createDataChannel("zero-window", { ordered: true });
@@ -1854,9 +1878,14 @@ function expectGapFillScenario(r) {
   console.log(`[${test.info().project.name}] zero window gap fill: ${JSON.stringify(r)}`);
   expect(r.errors).toEqual([]);
   expect(r.dropped?.count, `precondition: a DATA chunk and its first retransmission lost: ${JSON.stringify(r)}`).toBe(2);
+  expect(
+    r.sctpStats?.closedWindowGapFills,
+    `precondition: a gap filler reached Rust through a window it advertised closed (in ${ZERO_WINDOW_ATTEMPTS} associations): ${JSON.stringify(r)}`,
+  ).toBeGreaterThan(0);
 }
 
 test("SCTP: a gap filled through a closed receive window, the default: taken with nothing dropped", async ({ page }) => {
+  test.setTimeout(120_000);
   const r = await zeroWindowGapFill(page, "");
   expectGapFillScenario(r);
   expect(r.sctpStats?.reneged, JSON.stringify(r)).toBe(0);
@@ -1864,9 +1893,11 @@ test("SCTP: a gap filled through a closed receive window, the default: taken wit
 });
 
 test("SCTP: a gap filled through a closed receive window, with_sctp_zero_window_renege(true): the browser sends the reneged chunk again", async ({ page }) => {
+  test.setTimeout(120_000);
   const r = await zeroWindowGapFill(page, "&zero_window_renege=1");
   expectGapFillScenario(r);
-  expect(r.sctpStats?.reneged, `precondition: Rust reneged on the largest TSN held: ${JSON.stringify(r)}`).toBeGreaterThan(0);
+  // Rust's own part: a gap filler through a closed window, so the setting must renege.
+  expect(r.sctpStats?.reneged, `Rust reneged on the largest TSN held: ${JSON.stringify(r)}`).toBeGreaterThan(0);
   // dcSCTP in every browser of the matrix (Firefox since 146).
   const dcsctp = /^(chromium|webkit|firefox)/.test(test.info().project.name);
   naBrowser(

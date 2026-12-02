@@ -58,8 +58,8 @@ WebRTC uses); every row names the code and the test that proves it. From
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5229 | 5229 (100.0 %) | 5189 (99.2 %) |
-| SHOULD | 1072 | 1072 (100.0 %) | 1055 (98.4 %) |
+| MUST | 5230 | 5230 (100.0 %) | 5190 (99.2 %) |
+| SHOULD | 1074 | 1074 (100.0 %) | 1057 (98.4 %) |
 | MAY | 612 | 511 (83.5 %) | 508 (83.0 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
@@ -710,7 +710,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.6.0 release); the fuzz crates, the benchmark and the test environment's peers.
+the 0.6.1 release); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 

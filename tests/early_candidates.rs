@@ -512,20 +512,3 @@ fn a_restart_candidate_gathered_before_its_description_waits_for_it() -> Result<
     );
     Ok(())
 }
-
-/// RFC 9429 section 4.1.1 with W3C webrtc-pc 4.4.1.5: the engine keeps no candidate pool, so
-/// a non-zero `iceCandidatePoolSize` pre-gathers nothing either: no STUN request and no
-/// Allocate before the first local description.
-#[test]
-fn a_pool_size_above_zero_pre_gathers_nothing_either() -> Result<()> {
-    let mut w = World::new(config(2, RTCIceTransportPolicy::All), Duration::ZERO, false)?;
-    w.a.add_local_candidate(host(A_HOST))?;
-    w.run_for(Duration::from_secs(5))?;
-    assert_eq!(w.bindings_to(STUN), 0);
-    assert_eq!(w.allocates_to(TURN), 0);
-    w.signal()?;
-    w.run_for(Duration::from_secs(1))?;
-    assert_eq!(w.bindings_to(STUN), 1, "from the description on");
-    assert_eq!(w.allocates_to(TURN), 2);
-    Ok(())
-}

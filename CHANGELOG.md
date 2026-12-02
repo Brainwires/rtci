@@ -7,6 +7,157 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-02
+
+A patch release of the 0.6 line: three fixes found while moving ParolNet onto `PeerDriver`, the
+ICE candidate pool, and no API break (additions only). Fixed: host candidates an application or
+`rtci-stream-driver`'s `PeerDriver` adds one at a time now get unique, family-interleaved local
+preferences, IPv6 first (RFC 8445 section 5.1.2.1 MUST, RFC 8421; in 0.6.0 every such host
+candidate had local preference 65535); an ICE restart no longer offers the candidates of an
+address the host has lost (new `RTCPeerConnection::withdraw_local_candidates_of_base`, which the
+driver calls whenever it retires an address); the answerer of a new DTLS association keeps its
+previous socket until the new pair is selected (0.6.0 dropped the packets sent on the old path for
+about one round trip at every SRTP re-keying); a datagram the socket is not ready for waits for it
+instead of being dropped. New: with `iceCandidatePoolSize` above zero the engine pre-gathers (W3C
+webrtc-pc 4.2.1, RFC 9429 3.5.4); ChannelData goes unpadded over UDP (RFC 8656 12.5). Audit: 0
+MUST and 0 SHOULD rows open.
+
+### Behaviour changes
+
+- **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
+  12.5: "Over UDP, the padding is not required but MAY be included"; audit row RFC8656-12.5-4).
+  0 to 3 bytes less per relayed packet; over TCP and TLS it stays padded (a MUST). libwebrtc
+  sends it unpadded over UDP (`p2p/base/turn_port.cc` `TurnEntry::Send`), and receivers take
+  the datagram's length (section 12.6). `rtci-turn`: `ChannelData::encode_unpadded`.
+  Performance: channeldata-unpadded
+
+### Added
+
+- **`RTCPeerConnection::withdraw_local_candidates_of_base(base)`: the host no longer has a
+  local address; its candidates leave every transport** (`fix/driver-host-priority`; RFC 8445
+  sections 5.1.1.4 and 9). Withdrawn are the UDP candidates based on `base` (the host
+  candidate, the engine's server-reflexive ones from it) and, when no other UDP host candidate
+  of the transport is on that IP, the engine's TCP host candidates there. No later
+  description signals them, no new pair is made with them, the selected pair keeps carrying
+  data until a restart selects another, and the next ICE restart drops them. Built on
+  `rtci_ice::Agent::withdraw_local_candidate`. An addition: nothing else changes.
+
+- **The ICE candidate pool pre-gathers: with `iceCandidatePoolSize` above zero the engine
+  makes its TURN allocations and STUN requests before the first `set_local_description`, and
+  hands the candidates out at once when it is set** (`conf/perf-4-ice-pool-turn`; W3C webrtc-pc
+  4.2.1 and 4.4.1.5; RFC 9429 sections 3.5.4, 4.1.1, 4.1.18, 5.11; audit rows RFC9429-3.5.4-1,
+  -3.5.4-2 (were `n/a`), RFC9429-4.1.1-2, WEBRTC-4.4.1.5-11, WEBRTC-4.2.1-10 (0.5.0: "no pool
+  is kept"), new RFC9429-4.1.18-4 to -6 and RFC9429-5.11-15). Through 0.6.0 the size was only
+  stored, and nothing went to a server before the first local description whatever the size.
+  Now, with a non-zero size, the host candidates the application adds before the first local
+  description are the pool's bases: the engine allocates on its TURN servers and asks its STUN
+  servers from them, keeps the server-reflexive bindings alive (a Binding every 15 s, as every
+  such binding until ICE completes) and the allocations refreshed, and holds every candidate
+  gathered; the first local description hands them out at once, after the gathering state's
+  move to "gathering". A size changed before the description takes effect at once (to zero:
+  the pooled allocations are deleted), new servers discard the pool and gather from them, a new
+  candidate policy filters it (neither flags an ICE restart while the pool is open: nothing it
+  gathered was conveyed), an answer discards what the first description did not use, and
+  the pool serves the first exchange only. One component is pooled: the connection's first
+  transport, the only one under `max-bundle`; later components gather from the description, as
+  RFC 9429 3.5.4 allows when the pool is depleted. Default size 0: nothing changes without it
+  (the 0.5.0 rule, no request before the first local description, stands). To use it, add the
+  host candidates right after building the connection. `rtci-ice`:
+  `Agent::forget_unconveyed_local_candidate`.
+  Performance: ice-candidate-pool
+
+- `rtci-sctp`: `AssociationStats::get_num_closed_window_gap_fills`, the DATA chunks that arrived
+  below the largest TSN received while the window last advertised was 0 (RFC 9260 6.2's case for
+  the zero window renege), counted with or without `with_zero_window_renege`.
+
+### Fixed
+
+- **`rtci-sctp`: the SACK benches are back at 0.6.0's figures** (`fix/sctp-sack-cost-061`).
+  The counter `AssociationStats::get_num_closed_window_gap_fills` (above) was a fourteenth u64
+  in the stats `Association` holds inline; the bench gate measured
+  `SCTP/sack-duplicate-tsns/{1000,4000}-x300` x1.34 against 0.6.0 (run 46889174082), though the
+  SACK path's instructions were 0.6.0's except for field offsets and its work the same. The
+  renege count and the new count now share 8 bytes (u32 each, saturating; the getters still
+  return u64), so `Association` and its stats keep 0.6.0's size and layout, and the SACK path
+  is 0.6.0's code. A DATA chunk looks up the largest TSN received for the count only while the
+  window last advertised is 0, once, and the zero window renege uses that answer instead of a
+  second lookup. Tests: `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
+  (counted: 1,303 steps for the bench's first SACK, 303 for it again) and
+  `::the_association_keeps_0_6_0_layout` (with its mutation).
+- **A timer no longer builds the local description** (`fix/capacity-slowdown`; a regression of
+  the ICE candidate pool before this release). `start_turn_links`, which every `handle_timeout`
+  runs (`turn_handle_timeout`), asked `local_description()` whether there was one, and with the
+  pool it asked twice: each call parses the stored SDP, adds the local candidates and marshals
+  it again (`populate_local_candidates`). The capacity instrument
+  (`tests/capacity_instrument.rs`), whose virtual-time loop fires both peers' timers at every
+  step, no longer finished in the capacity-compare job's 150 minutes (its gate cells took 110
+  minutes against 32 to 50 on 0.6.0). It now reads whether there is one from the stored
+  descriptions (`has_local_description`), so a timer of a connected call builds none (0.6.0
+  built one per timer, too). Test `timer_cost_test` counts the descriptions built in 4000 timer
+  wake-ups of a connected audio and video call: none.
+
+- **An ICE restart no longer offers the candidates of an address the host has lost**
+  (`fix/driver-host-priority`; RFC 8445 sections 5.1.1.1, 5.1.1.4 and 9; W3C webrtc-pc
+  `restartIce`; audit rows RFC8445-9-2, RFC8445-5.1.1.4-3, RFC8445-5.1.1.1-1). A restart keeps
+  the local candidates by default (`with_discard_local_candidates_during_ice_restart` off), and
+  `rtci-stream-driver`'s `PeerDriver` retired the socket of an address no longer selected but
+  left its candidate with the agent: a host that went from 127.0.0.1 and ::1 to ::1 alone
+  restarted with 127.0.0.1 still in its offer. The driver now withdraws those candidates
+  (`withdraw_local_candidates_of_base`) when a restart finds an address gone and when its
+  interface monitor does (before the monitor's restart), and with the discard setting it
+  selects the addresses again instead of giving every socket it still holds to the new
+  generation. The candidates of addresses still present are kept, on their sockets, as before.
+  libwebrtc does the same on a network change: `BasicPortAllocatorSession::OnNetworksChanged`
+  prunes the ports of networks that went and removes their candidates
+  (`PrunePortsAndRemoveCandidates`, `p2p/client/basic_port_allocator.cc`).
+
+- **Host candidates an application (or `rtci-stream-driver`'s `PeerDriver`) adds through
+  `RTCPeerConnection::add_local_candidate` get a local preference each, the families
+  interleaved** (`fix/driver-host-priority`; RFC 8445 section 5.1.2.1: "the local preference
+  MUST be unique for each one"; RFC 8421 sections 4 and 5; audit rows RFC8445-5.1.2-1,
+  RFC8445-5.1.2.1-5, RFC8421-5-2, RFC8421-4-1, RFC8421-4-3). A candidate built without a
+  priority (`CandidateHostConfig`, as the driver does) writes the priority of a lone candidate
+  of its type into its string, and the agent kept that as the application's own: a host with
+  127.0.0.1 and ::1 offered both at 2130706431. Such a string is now read as "no priority",
+  like a priority of 0, and the agent ranks it in the order the candidates come: the first
+  keeps 65535, the other family takes the odd ranks. The driver adds its sockets in its address
+  selection's order, IPv6 first, so the IPv6 candidate leads. The candidate announced
+  (`OnIceCandidateEvent`, the local description) carries the ranked priority; any other
+  priority the application writes is still kept as written.
+
+- Test environment: the interop cells "SCTP: a gap filled through a closed receive window" failed
+  their precondition in about two WebKit runs of three: WebKit can stop sending with Rust's window
+  still advertised open, so the gap was filled through an open window and nothing was reneged
+  (correctly). The cells now run the scenario again, on a new association, until Rust reports a
+  gap filler through a closed window (up to 12 times), and only then judge the renege.
+  `hosted-cell.sh` takes `RTC_HOSTED_CELL_REPEAT` (Playwright `--repeat-each`).
+
+- **`rtci-stream-driver`: a datagram the socket is only not ready for waits for it instead of
+  being lost and counted as discarded** (`fix/driver-first-send`; W3C webrtc-stats 8.20:
+  `packetsDiscardedOnSend` / `bytesDiscardedOnSend` count packets "discarded due to socket
+  errors"; audit rows STATS-8.20-packetsDiscardedOnSend, -bytesDiscardedOnSend). `PeerDriver`
+  offered each datagram to its socket once, with `try_send`: a socket the runtime's reactor had
+  not reported writable yet (tokio before the first readiness event after the bind) answered
+  `WouldBlock`, and the datagram (often the first of a new socket) was dropped, counted in
+  `unsent_datagrams` and charged to the selected pair as discarded. Now a send that is
+  `Pending` keeps the datagram, in order, for that socket (at most 64), and `step` waits for the
+  socket and sends it; a real refusal (an error, `WouldBlock` returned as one included) is still
+  counted unsent and discarded. What still waits when a socket closes counts as unsent. The mock
+  runtime has `MockNet::set_send_not_ready` (sends that find a socket not ready, then a wake).
+- **`rtci-stream-driver`: the answerer of a new DTLS association keeps its previous socket
+  until the restart selects a pair** (`fix/driver-first-send`; RFC 8445 section 9: "during the
+  restart, data can continue to be sent using existing data sessions"; RFC 8842 section 5.5).
+  The engine reaches the stable state on the answer before it fires the answer's
+  `OnLocalCandidatesNeeded`, so `PeerDriver` matched its sockets to the candidates first and
+  closed the selected pair's socket at once (its candidate was already dropped), before the
+  event retired it. The peer goes on sending on that pair until its own selection, and those
+  packets met a closed port: a re-keying lost the media sent while the restart's checks ran
+  (4 to 6 packets in `automatic_srtp_re_keying_carries_every_packet_onto_new_sockets` once the
+  first datagram of a new socket was no longer lost, the fix above). The socket of the selected
+  pair is now retired instead, and closes once a pair on a new socket is selected plus
+  `retired_socket_linger`, as the offerer's does. The re-keying test's failure message names
+  what each layer counted.
+
 ## [0.6.0] - 2026-12-01
 
 The first release of the 0.6 line. It carries the work planned for 0.5.1 together with a

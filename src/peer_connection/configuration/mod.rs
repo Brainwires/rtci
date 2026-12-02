@@ -313,7 +313,10 @@ pub struct RTCConfiguration {
     #[serde(skip)]
     pub(crate) certificates: Vec<RTCCertificate>,
 
-    /// ice_candidate_pool_size describes the size of the prefetched ICE pool.
+    /// The size of the prefetched ICE pool (W3C 4.2.1 `iceCandidatePoolSize`; RFC 9429
+    /// sections 3.5.4, 4.1.1): the ICE components the engine pre-gathers for before the first
+    /// local description. 0 (the default, a MUST of RFC 9429 section 4.1.1) pre-gathers
+    /// nothing.
     pub(crate) ice_candidate_pool_size: u8,
 
     /// webrtc-extensions 10.2 `rtpHeaderEncryptionPolicy` (Cryptex, RFC 9335), default
@@ -793,14 +796,51 @@ impl RTCConfigurationBuilder {
         self
     }
 
-    /// Sets the ICE candidate pool size (W3C webrtc-pc 4.2.1 `iceCandidatePoolSize`).
+    /// Sets the ICE candidate pool size (W3C webrtc-pc 4.2.1 `iceCandidatePoolSize`, RFC 9429
+    /// sections 3.5.4 and 4.1.1): the number of ICE components to pre-gather candidates for
+    /// before the first `set_local_description`. The default, 0, pre-gathers nothing (RFC 9429
+    /// section 4.1.1: "this MUST only occur upon application request, and therefore the
+    /// default candidate pool size MUST be zero").
     ///
-    /// The size is stored and returned, and cannot change once a local description was set
-    /// (W3C 4.4.1.5). The engine keeps no candidate pool: it pre-gathers nothing, whatever the
-    /// size. It sends nothing to a STUN or TURN server before the first `set_local_description`
-    /// (RFC 9429 section 4.1.1: pre-gathering "MUST only occur upon application request"),
-    /// unless the application asks for its STUN requests to go earlier with
-    /// `SettingEngineBuilder::with_gathering_before_local_description`.
+    /// With a non-zero size the engine gathers what it gathers itself for the connection's
+    /// first ICE component before any local description: the TURN allocations (which without
+    /// a pool wait for the local description) and the server-reflexive candidates, from the
+    /// UDP host candidates the application has added. The engine has no sockets, so the
+    /// application adds its host candidates right after building the connection (or after the
+    /// `set_configuration` that sets the size), before `set_local_description`; the engine
+    /// holds every candidate gathered then, the host candidates included, and hands them out
+    /// (`OnIceCandidateEvent`) at once when the first local description is set, after the
+    /// gathering state's move to "gathering" (RFC 9429 section 3.5.4). Measured in virtual
+    /// time (`tests/ice_candidate_pool.rs`): the server-reflexive and relayed candidates
+    /// arrive with the description instead of one and two round trips to the servers after
+    /// it. Until then the pooled server-reflexive bindings are kept alive with a Binding
+    /// every 15 s (as every server-reflexive binding is until ICE completes) and the
+    /// allocations refreshed; pooling holds TURN server resources for that
+    /// time (section 3.5.4's note).
+    ///
+    /// Before the first local description a new size takes effect at once (a size of 0
+    /// deletes the pooled allocations), new STUN / TURN servers discard the pooled
+    /// candidates and gather anew from them, and a new candidate policy filters the pool
+    /// (RFC 9429 section 4.1.18); after it, a different size is refused
+    /// (`ErrModifyingICECandidatePoolSize`). The pool serves the first offer/answer exchange
+    /// only, and an answer discards what the first description did not use (section 5.11).
+    /// **Limit: one component.** The pool pre-gathers for the connection's first transport
+    /// only, whatever the size above 0. With `max-bundle` (or a description that bundles
+    /// every section) that is the only transport. The second and later components (the
+    /// transports `balanced` or `max-compat` give further m= sections) gather from
+    /// `set_local_description` on, as RFC 9429 section 3.5.4 allows when the pool is
+    /// depleted: "If the pool becomes depleted, either because a larger-than-expected number
+    /// of ICE components are used or because the pool has not had enough time to gather
+    /// candidates, the remaining candidates are gathered as usual." Those transports exist
+    /// only once `create_offer` or a remote offer made them, and the application has no handle
+    /// to give them host candidates before that. See the module documentation of
+    /// `candidate_pool`.
+    ///
+    /// Without a pool (size 0) the engine sends nothing to a STUN or TURN server before the
+    /// first local description, whatever host candidates the application adds before it
+    /// (`SettingEngineBuilder::with_gathering_before_local_description` lets the STUN
+    /// requests go earlier); the candidates the engine gathers are surfaced only once a local
+    /// description represents their ICE generation (W3C webrtc-pc 5.6).
     ///
     /// # Examples
     ///

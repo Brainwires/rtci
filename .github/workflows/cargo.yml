@@ -685,7 +685,8 @@ jobs:
           cargo test --release --package rtci --test dtls_secret_erasure --test dtls_srtp_keying_material_erasure
 
   crypto_backend_baseline:
-    timeout-minutes: 45
+    # 75: on 0.6.0 the both-provider leg took 35-37 min; slow hosted runners pushed it past 45.
+    timeout-minutes: 75
     name: Crypto baseline (${{ matrix.backend }})
     runs-on: ubuntu-latest
     # The whole workspace's test build of every feature set outgrew the hosted runner's disk
@@ -785,7 +786,8 @@ jobs:
         run: df -h
 
   workspace_provider_matrix:
-    timeout-minutes: 45
+    # 75: on 0.6.0 the both-provider leg took 35-37 min; slow hosted runners pushed it past 45.
+    timeout-minutes: 75
     name: Workspace (${{ matrix.name }})
     runs-on: ubuntu-latest
     # The whole workspace's test build of every feature set outgrew the hosted runner's disk

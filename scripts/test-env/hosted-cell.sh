@@ -15,6 +15,8 @@
 #
 #   scripts/test-env/hosted-cell.sh '<grep>' [project]      (project: chromium | firefox | webkit;
 #                                                           chromium by default)
+#   RTC_HOSTED_CELL_REPEAT=N runs each matched cell N times (Playwright --repeat-each), for a
+#   cell suspected of being flaky.
 #
 # Never on a machine that matters: it changes the machine's network namespaces and installs
 # packages. The exit status is Playwright's.
@@ -76,7 +78,7 @@ sudo ip netns exec open-a setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-g
   RTC_INTEROP_WS=ws://203.0.113.51:8080 RTC_INTEROP_JSON="$A/results.json" \
   RTC_INTEROP_SDP_DIR="$A/browser-sdp" RTC_TESTENV_MEDIA="$MEDIA" \
   npx playwright test --config playwright.config.mjs \
-  --project "$PROJECT" -g "$GREP" || rc=$?
+  --project "$PROJECT" -g "$GREP" --repeat-each "${RTC_HOSTED_CELL_REPEAT:-1}" || rc=$?
 echo "== interop-peer log (tail)"
 tail -40 "$A/interop-peer.log" || true
 sudo bash "$HERE/topology.sh" down > /dev/null 2>&1 || true

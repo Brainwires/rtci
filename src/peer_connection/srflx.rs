@@ -363,6 +363,35 @@ impl EngineSrflx {
         found
     }
 
+    /// Ends every probe of `transport` and forgets the servers its generation took (a
+    /// discarded candidate pool gathers anew from the configuration's list, RFC 9429 section
+    /// 4.1.18). Returns the connections to close and the mapped addresses announced for it,
+    /// each with whether it is a TCP candidate's.
+    fn forget_transport(
+        &mut self,
+        transport: TransportId,
+    ) -> (Vec<StreamId>, Vec<(SocketAddr, bool)>) {
+        let mut streams = vec![];
+        self.probes.retain(|p| {
+            if p.transport != transport {
+                return true;
+            }
+            streams.extend(p.attempts.iter().filter_map(|a| a.stream));
+            streams.extend(p.kept.map(|(id, _)| id));
+            false
+        });
+        let mut announced = vec![];
+        self.announced.retain(|(t, mapped, kind, _)| {
+            if *t != transport {
+                return true;
+            }
+            announced.push((*mapped, *kind != Base::Udp));
+            false
+        });
+        self.servers.forget(transport);
+        (streams, announced)
+    }
+
     /// The application gathers for `base` itself: the engine's probes from it stop.
     pub(crate) fn application_gathers(&mut self, base: SocketAddr) {
         if !self.application_bases.contains(&base) {
@@ -604,6 +633,49 @@ impl RTCPeerConnection {
         let bases = self.ice_transport().previous_association_addresses.clone();
         if !bases.is_empty() {
             self.streams.srflx.forget_bases(on, &bases);
+        }
+    }
+
+    /// Ends the probes of `transport` and closes their connections; the servers it took are
+    /// forgotten. Returns the mapped addresses announced for it, each with whether it is a
+    /// TCP candidate's (`candidate_pool`: the pool's candidates are gathered anew).
+    pub(crate) fn forget_srflx_of_transport(
+        &mut self,
+        transport: TransportId,
+    ) -> Vec<(SocketAddr, bool)> {
+        let (streams, announced) = self.streams.srflx.forget_transport(transport);
+        for id in streams {
+            self.streams.table.close(id);
+        }
+        announced
+    }
+
+    /// Probes again from every base of the active transport: its UDP host candidates and the
+    /// engine's bound passive and simultaneous-open ICE-TCP listeners (after
+    /// [`Self::forget_srflx_of_transport`], with the servers in force now).
+    pub(crate) fn gather_srflx_again(&mut self) {
+        if !self.srflx_wanted() {
+            return;
+        }
+        let on = self.pipeline_context.transports.active_id();
+        let hosts: Vec<ice::candidate::Candidate> = self
+            .ice_transport()
+            .agent
+            .get_local_candidates()
+            .iter()
+            .filter(|c| {
+                c.candidate_type() == ice::candidate::CandidateType::Host
+                    && !c.network_type().is_tcp()
+            })
+            .cloned()
+            .collect();
+        self.report_rejected_srflx_servers_after(|pc| {
+            for host in &hosts {
+                pc.gather_srflx_for_base(host);
+            }
+        });
+        for (addr, tcp_type) in self.streams.bound_tcp_listeners(on) {
+            self.gather_srflx_tcp(on, addr, tcp_type);
         }
     }
 

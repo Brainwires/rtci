@@ -94,7 +94,8 @@ impl ServersInForce {
     }
 
     /// Forgets what `transport`'s generations took: its next gathering takes the latest list
-    /// as a first one (a rolled-back first local offer, RFC 9429 section 5.7).
+    /// as a first one (a rolled-back first local offer, RFC 9429 section 5.7; a discarded
+    /// candidate pool gathers anew from the new servers, section 4.1.18).
     pub(crate) fn forget(&mut self, transport: TransportId) {
         self.taken.retain(|(t, _, _)| *t != transport);
         self.previous.retain(|(t, _, _)| *t != transport);

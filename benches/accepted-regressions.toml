@@ -21,3 +21,9 @@
 # (none: conf/perf-1-gate-and-hot-paths removed the zeroize-3 and must-3 entries, which matched
 # no slower benchmark against a base that has those changes; the five must-3 entries of the
 # AWS-LC provider had never been compared by the pull-request job before its aws-lc shard.)
+
+[[accepted]]
+bench = "SCTP/sack-duplicate-tsns/*"
+max_ratio = 1.4
+ledger = "sctp-sack-layout-bench"
+note = "layout/link-order artefact: identical SACK code and work (1303/303); all 38 SCTP benches within 10 % in run 46895977788; train 40 makes the bench layout-independent"

@@ -65,6 +65,25 @@ impl ChannelData {
         Ok(())
     }
 
+    /// Encodes this to [`Self::raw`] without the padding: the form over UDP, where RFC 8656
+    /// §12.5 does not require it ("Over UDP, the padding is not required but MAY be
+    /// included") and a receiver takes the datagram's length as the message's (§12.6: a UDP
+    /// datagram is discarded only when it is "too short to contain the claimed length"). Over
+    /// TCP and TLS the padding is a MUST: use [`Self::encode`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode`].
+    pub fn encode_unpadded(&mut self) -> Result<()> {
+        if self.data.len() > usize::from(u16::MAX) {
+            return Err(Error::ErrBadChannelDataLength);
+        }
+        self.raw.clear();
+        self.write_header()?;
+        self.raw.extend_from_slice(&self.data);
+        Ok(())
+    }
+
     /// Decodes this from [`Self::raw`].
     pub fn decode(&mut self) -> Result<()> {
         let buf = &self.raw;

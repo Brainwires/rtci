@@ -783,6 +783,15 @@ impl MockNet {
         }
     }
 
+    /// The next `sends` sends from a UDP socket of `from` find it not ready (`Pending`, the
+    /// datagram not taken), as a real socket is before the runtime's reactor reports it
+    /// writable (the first send after the bind); each such send wakes its task at once, as
+    /// the reactor does when the readiness comes, and a later send goes through. A
+    /// [`try_send`](crate::runtime::AsyncUdpSocket::try_send) sees `WouldBlock`.
+    pub fn set_send_not_ready(&self, from: IpAddr, sends: usize) {
+        lock(&self.shared.state).net.not_ready.insert(from, sends);
+    }
+
     /// Every datagram sent so far, in order.
     pub fn log(&self) -> Vec<DatagramRecord> {
         lock(&self.shared.state).net.log.clone()
@@ -822,6 +831,8 @@ struct Net {
     multicast: Vec<(SocketAddr, Weak<UdpEndpoint>)>,
     default_multicast_interfaces: Vec<IpAddr>,
     send_errors: HashMap<IpAddr, io::ErrorKind>,
+    /// Sends from a socket of the address that are still to find it not ready.
+    not_ready: HashMap<IpAddr, usize>,
     listeners: HashMap<SocketAddr, Weak<ListenerEndpoint>>,
     tcp_ports: HashMap<SocketAddr, usize>,
     /// The next ephemeral port of each address: each address has its own ports, as on a real
@@ -849,6 +860,7 @@ impl Net {
             multicast: Vec::new(),
             default_multicast_interfaces: Vec::new(),
             send_errors: HashMap::new(),
+            not_ready: HashMap::new(),
             listeners: HashMap::new(),
             tcp_ports: HashMap::new(),
             next_port: HashMap::new(),
@@ -1064,7 +1076,22 @@ impl fmt::Debug for MockUdp {
 }
 
 impl AsyncUdpSocket for MockUdp {
-    fn poll_send(&self, _: &mut Context<'_>, transmit: &Transmit<'_>) -> Poll<io::Result<usize>> {
+    fn poll_send(&self, cx: &mut Context<'_>, transmit: &Transmit<'_>) -> Poll<io::Result<usize>> {
+        let not_ready = {
+            let mut state = lock(&self.runtime.shared.state);
+            match state.net.not_ready.get_mut(&self.endpoint.local.ip()) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if not_ready {
+            // The reactor's readiness, at once (outside the lock: waking schedules the task).
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         self.endpoint
             .traffic_class
             .store(transmit.traffic_class, Ordering::Relaxed);

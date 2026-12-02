@@ -285,6 +285,13 @@ pub(super) fn new_dtls_transport(
     Ok(dtls_transport)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread built a local description with its candidates
+    /// (`populate_local_candidates`): a parse and a marshal of the SDP each (`timer_cost_test`).
+    pub(crate) static LOCAL_DESCRIPTION_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl RTCPeerConnection {
     pub(super) fn new(
         now: Instant,
@@ -510,6 +517,8 @@ impl RTCPeerConnection {
             }
         }
 
+        // The ICE candidate pool gathers for the connection's first transport.
+        let pool_transport = pipeline_context.transports.default_id();
         Ok(Self {
             configuration,
             media_engine,
@@ -560,6 +569,7 @@ impl RTCPeerConnection {
                 engine_turn,
                 engine_srflx,
             ),
+            candidate_pool: super::candidate_pool::CandidatePool::new(pool_transport),
             early_candidates: Default::default(),
             pair_removals: Default::default(),
         })
@@ -1576,6 +1586,8 @@ impl RTCPeerConnection {
         }
 
         if let Some(sd) = session_description {
+            #[cfg(test)]
+            LOCAL_DESCRIPTION_BUILDS.with(|builds| builds.set(builds.get() + 1));
             // The candidates to signal: not the peer-reflexive ones the agent learned from
             // its checks (RFC 8445 section 7.2.5.3.1).
             let candidates = rtc_ice_candidates_from_ice_candidates(
@@ -4755,14 +4767,17 @@ impl RTCPeerConnection {
             self.stats_mut()
                 .register_local_candidate(candidate_id, accumulator);
 
-            // Emit OnIceCandidateEvent, or hold it until a local description represents its
-            // generation (W3C 5.6, `early_candidates`).
+            // Emit OnIceCandidateEvent, or hold it: in the ICE candidate pool until the first
+            // local description (RFC 9429 section 3.5.4, `candidate_pool`), or until a local
+            // description represents its generation (W3C 5.6, `early_candidates`).
             let event = RTCPeerConnectionEvent::OnIceCandidateEvent(RTCPeerConnectionIceEvent {
                 candidate: Some(rtc_candidate),
                 url: url.map(str::to_owned),
                 ice_transport: Some(self.ice_transport().id),
             });
-            if let Some(event) = self.hold_early_candidate(event, &generation) {
+            if let Some(event) = self.hold_in_pool(event)
+                && let Some(event) = self.hold_early_candidate(event, &generation)
+            {
                 self.pipeline_context.event_outs.push_back(event);
             }
         }

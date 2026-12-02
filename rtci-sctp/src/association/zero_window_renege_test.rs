@@ -95,9 +95,15 @@ fn with_zero_window_renege_a_gap_filler_through_a_closed_window_takes_the_place_
                 .collect::<Vec<_>>()
         );
         assert!(ssn >= 3, "at least two messages held: {ssn}");
+        assert_eq!(a.stats().get_num_closed_window_gap_fills(), 0);
 
         a.immediate_ack_triggered = false;
         a.handle_data(&whole_message(first, 0))?;
+        assert_eq!(
+            a.stats().get_num_closed_window_gap_fills(),
+            1,
+            "the gap filler arrived through the closed window, counted with or without the setting"
+        );
         assert!(
             a.immediate_ack_triggered,
             "taken through a closed window: SACK at once"
@@ -145,6 +151,49 @@ fn with_zero_window_renege_a_gap_filler_through_a_closed_window_takes_the_place_
         let again = a.stream(0)?.read_sctp()?.map(|c| c.ssn);
         assert_eq!(again, Some(ssn - 1));
     }
+    Ok(())
+}
+
+/// The renege keys on the window last advertised: a gap filler that arrives while it is open
+/// (the sender stopped short of closing it) is taken with nothing dropped, with the setting
+/// too, and is not counted among the closed window gap fills (the interop cell for the setting
+/// retries its scenario until that count shows the case happened).
+#[test]
+fn with_zero_window_renege_a_gap_filled_through_an_open_window_reneges_nothing() -> Result<()> {
+    let mut a = create_association(
+        TransportConfig::default()
+            .with_max_receive_buffer_size(BUFFER)
+            .with_max_message_size(16 * 1024)
+            .with_zero_window_renege(true),
+    );
+    a.set_state(AssociationState::Established);
+    assert!(
+        a.create_stream(0, true, PayloadProtocolIdentifier::Binary)
+            .is_some()
+    );
+    let first = a.peer_last_tsn.wrapping_add(1);
+    for ssn in 1..3u16 {
+        a.handle_data(&whole_message(first.wrapping_add(u32::from(ssn)), ssn))?;
+    }
+    let open = a.create_selective_ack_chunk();
+    assert!(
+        open.advertised_receiver_window_credit > 0,
+        "precondition: the window advertised open with two messages held"
+    );
+    assert_eq!(
+        gap_acked(&open),
+        vec![first.wrapping_add(1), first.wrapping_add(2)]
+    );
+
+    a.handle_data(&whole_message(first, 0))?;
+    let sack = a.create_selective_ack_chunk();
+    assert_eq!(
+        sack.cumulative_tsn_ack,
+        first.wrapping_add(2),
+        "nothing dropped"
+    );
+    assert_eq!(a.stats().get_num_reneged(), 0);
+    assert_eq!(a.stats().get_num_closed_window_gap_fills(), 0);
     Ok(())
 }
 

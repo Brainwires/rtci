@@ -4021,6 +4021,18 @@ impl Association {
         // takes then is acknowledged at once.
         let window_was_closed = self.last_advertised_window == 0;
         let mut taken_through_closed_window = false;
+        // RFC 9260 6.2's case for the zero window renege: a new chunk below the largest TSN
+        // received while the window last advertised was 0. Looked up once, only with the
+        // window closed; counted whether or not the renege is taken, which uses it below.
+        let fills_gap_through_closed_window = can_push
+            && window_was_closed
+            && self
+                .payload_queue
+                .get_last_tsn_received()
+                .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn));
+        if fills_gap_through_closed_window {
+            self.stats.inc_closed_window_gap_fills();
+        }
         if can_push {
             if self.get_or_create_stream(d.stream_identifier).is_some() {
                 // RFC 9260 6.2: "When the receiver's advertised window is 0, ... if the new
@@ -4033,13 +4045,7 @@ impl Association {
                 // free (`advertised_window`), and a sender stopped by that a_rwnd sends nothing
                 // more that would use the rest. Not taken past one inbound message beyond the
                 // buffer, as below.
-                let renege = if self.zero_window_renege
-                    && window_was_closed
-                    && self
-                        .payload_queue
-                        .get_last_tsn_received()
-                        .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn))
-                {
+                let renege = if self.zero_window_renege && fills_gap_through_closed_window {
                     let held = self.bytes_in_reassembly_queues();
                     let limit = self.max_receive_buffer_size as usize
                         + self.max_receive_message_size as usize;

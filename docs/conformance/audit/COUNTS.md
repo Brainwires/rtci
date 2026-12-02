@@ -13,11 +13,11 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 
 | Level | tested | setting | conflict | untested | partial | missing | violated | n/a | rows |
 |---|---|---|---|---|---|---|---|---|---|
-| MUST | 5189 | 28 | 12 | 0 | 0 | 0 | 0 | 542 | 5771 |
-| SHOULD | 1055 | 14 | 3 | 0 | 0 | 0 | 0 | 244 | 1316 |
+| MUST | 5190 | 28 | 12 | 0 | 0 | 0 | 0 | 542 | 5772 |
+| SHOULD | 1057 | 14 | 3 | 0 | 0 | 0 | 0 | 242 | 1316 |
 | MAY | 508 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 783 |
-| PROC | 75 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 81 |
-| all | 6827 | 44 | 16 | 12 | 25 | 69 | 0 | 958 | 7951 |
+| PROC | 78 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 84 |
+| all | 6833 | 44 | 16 | 12 | 25 | 69 | 0 | 956 | 7955 |
 
 ## RFC behaviour tested
 
@@ -26,10 +26,10 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 
 | Level | rows that apply | RFC behaviour tested | % | tested as the default | % |
 |---|---|---|---|---|---|
-| MUST | 5229 | 5229 | 100.0 | 5189 | 99.2 |
-| SHOULD | 1072 | 1072 | 100.0 | 1055 | 98.4 |
+| MUST | 5230 | 5230 | 100.0 | 5190 | 99.2 |
+| SHOULD | 1074 | 1074 | 100.0 | 1057 | 98.4 |
 | MAY | 612 | 511 | 83.5 | 508 | 83.0 |
-| PROC | 80 | 75 | 93.8 | 75 | 93.8 |
+| PROC | 83 | 78 | 94.0 | 78 | 94.0 |
 
 ## Per file
 
@@ -326,9 +326,10 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc9335.md` | MUST | 23 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 23 |
 | `rfc9335.md` | SHOULD | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | `rfc9335.md` | MAY | 1 | 0 | 0 | 1 | 2 | 0 | 0 | 0 | 4 |
-| `rfc9429.md` | MUST | 285 | 12 | 4 | 0 | 0 | 0 | 0 | 10 | 311 |
-| `rfc9429.md` | SHOULD | 13 | 0 | 1 | 0 | 0 | 0 | 0 | 5 | 19 |
+| `rfc9429.md` | MUST | 286 | 12 | 4 | 0 | 0 | 0 | 0 | 10 | 312 |
+| `rfc9429.md` | SHOULD | 15 | 0 | 1 | 0 | 0 | 0 | 0 | 3 | 19 |
 | `rfc9429.md` | MAY | 5 | 0 | 0 | 0 | 0 | 2 | 0 | 3 | 10 |
+| `rfc9429.md` | PROC | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | `rfc9443.md` | MUST | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 7 |
 | `rfc9443.md` | MAY | 0 | 0 | 0 | 1 | 0 | 1 | 0 | 1 | 3 |
 | `rfc9605.md` | MUST | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 32 |
