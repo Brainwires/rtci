@@ -2336,7 +2336,7 @@ impl RtcpSessionInterceptor {
         }
         // Step 4a: "If tn - t0 < T_max_fb_delay, then the feedback could still be useful ...
         // Otherwise, R MUST discard the RTCP FB message."
-        !timing.allow_early && seconds_between(now, timing.tn) >= t_max_fb_delay
+        !timing.allow_early && seconds_between(now, timing.tn) < t_max_fb_delay
     }
 
     /// RFC 4585 3.5.2: feedback was detected at `now`.
