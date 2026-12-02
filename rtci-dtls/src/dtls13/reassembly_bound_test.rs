@@ -100,9 +100,10 @@ fn a_dtls13_association_holds_at_most_its_bound_and_drops_the_messages_furthest_
     Ok(())
 }
 
-/// What a message holds is its length and the ranges of what has arrived, one per gap a
-/// sender leaves between fragments: fragments one byte apart cannot grow what is held past the
-/// bound by their bookkeeping, unseen. Unprotected fragments (anyone's) of a message ahead.
+/// What a message holds is its length, the ranges of what has arrived, one per gap a sender
+/// leaves between fragments, and the records it came in (the latest 64, acknowledged once it is
+/// processed): fragments one byte apart cannot grow what is held past the bound by their
+/// bookkeeping, unseen. Unprotected fragments (anyone's) of a message ahead.
 #[test]
 fn the_ranges_between_fragments_count_toward_what_is_held() -> Result<()> {
     const FRAGMENTS: usize = 100;
@@ -124,8 +125,69 @@ fn the_ranges_between_fragments_count_toward_what_is_held() -> Result<()> {
     }
     assert_eq!(
         conn.reassembly_bytes(),
-        length + FRAGMENTS * std::mem::size_of::<(usize, usize)>(),
-        "the message's length and a range per fragment"
+        length
+            + FRAGMENTS * std::mem::size_of::<(usize, usize)>()
+            + 64 * std::mem::size_of::<RecordNumber>(),
+        "the message's length, a range per fragment and the latest 64 records"
+    );
+    Ok(())
+}
+
+/// One-byte fragments with a gap after each, then the bytes in the gaps (S13 b): each fragment
+/// costs a lookup and a step per range it joins, so the work is in proportion to the fragments,
+/// not to their number times the ranges held. The ranges used to be re-sorted and rebuilt, and
+/// every range compared with the fragment, on every fragment: 4,096 gapped fragments looked at
+/// about 8 million ranges, and the bound allows some 57,000 ranges. Counted, not timed (as the
+/// SCTP reassembly tests, S11): `range_steps` counts the ranges looked at on this thread.
+#[test]
+fn gapped_fragments_cost_work_in_proportion_to_their_number() -> Result<()> {
+    const GAPPED: usize = 4096;
+    let mut pair = waiting_server()?;
+    let conn = pair.server_conn();
+    let next = conn.next_receive_seq_for_test();
+    let length = 2 * GAPPED;
+    let mut sequence = 1000;
+    let mut read = |conn: &mut Conn13, offset: usize| {
+        sequence += 1;
+        let number = RecordNumber { epoch: 0, sequence };
+        let fragment =
+            messages::handshake_fragment(messages::CERTIFICATE, length, next + 1, offset, &[0xee]);
+        assert_eq!(
+            conn.read_handshake_record_for_test(number, &fragment, false),
+            Ok(true)
+        );
+    };
+
+    let before = range_steps();
+    for offset in (1..length).step_by(2) {
+        read(conn, offset);
+    }
+    let gapped = range_steps() - before;
+    assert!(
+        conn.reassembly_bytes() >= length + GAPPED * std::mem::size_of::<(usize, usize)>(),
+        "a range per gapped fragment is held"
+    );
+    eprintln!("{GAPPED} gapped fragments: {gapped} ranges looked at");
+    assert!(
+        gapped <= 2 * GAPPED,
+        "{GAPPED} gapped fragments looked at {gapped} ranges"
+    );
+
+    // The gaps, each joining the ranges on both sides of it.
+    let before = range_steps();
+    for offset in (0..length).step_by(2) {
+        read(conn, offset);
+    }
+    let filled = range_steps() - before;
+    eprintln!("{GAPPED} fragments into the gaps: {filled} ranges looked at");
+    assert!(
+        filled <= 4 * GAPPED,
+        "{GAPPED} fragments into the gaps looked at {filled} ranges"
+    );
+    // The message is whole: one range, its length and the latest records held.
+    assert_eq!(
+        conn.reassembly_bytes(),
+        length + std::mem::size_of::<(usize, usize)>() + 64 * std::mem::size_of::<RecordNumber>()
     );
     Ok(())
 }

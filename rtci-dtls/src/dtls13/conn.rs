@@ -90,36 +90,75 @@ pub(crate) enum HandshakeState {
     Established,
 }
 
-/// A set of byte ranges, kept sorted and merged.
+#[cfg(test)]
+thread_local! {
+    /// Ranges looked at by [`Ranges::add`] and [`Ranges::overlapping`] on this thread; see
+    /// [`range_steps`].
+    static RANGE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one range looked at while adding a range or finding the ranges a fragment overlaps.
+/// The cost test bounds it by the fragments read, not by the ranges held times them.
+fn range_step() {
+    #[cfg(test)]
+    RANGE_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+/// Ranges looked at so far on this thread ([`range_step`]).
+#[cfg(test)]
+pub(crate) fn range_steps() -> usize {
+    RANGE_STEPS.with(|steps| steps.get())
+}
+
+/// A set of byte ranges, kept merged: no two of them overlap or touch. Adding a range costs
+/// a lookup in the ordered map and one step per range it merges with (each of which then goes),
+/// so fragments that leave gaps between them cost work in proportion to their number, not to
+/// its square (the set used to be re-sorted and rebuilt on every fragment).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Ranges(Vec<(usize, usize)>);
+pub(crate) struct Ranges {
+    /// Each range's start to its end.
+    map: BTreeMap<usize, usize>,
+    /// The bytes the ranges cover.
+    covered: usize,
+}
 
 impl Ranges {
-    pub(crate) fn add(&mut self, start: usize, end: usize) {
+    pub(crate) fn add(&mut self, mut start: usize, mut end: usize) {
         if start >= end {
             return;
         }
-        self.0.push((start, end));
-        self.0.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.0.len());
-        for (start, end) in self.0.drain(..) {
-            match merged.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
+        range_step();
+        // The range that starts at or before `start`, if it reaches it.
+        if let Some((&have_start, &have_end)) = self.map.range(..=start).next_back()
+            && have_end >= start
+        {
+            if have_end >= end {
+                return;
             }
+            self.map.remove(&have_start);
+            self.covered -= have_end - have_start;
+            start = have_start;
         }
-        self.0 = merged;
+        // The ranges that start inside the new one, or where it ends.
+        while let Some((&have_start, &have_end)) = self.map.range(start..=end).next() {
+            range_step();
+            self.map.remove(&have_start);
+            self.covered -= have_end - have_start;
+            end = end.max(have_end);
+        }
+        self.map.insert(start, end);
+        self.covered += end - start;
     }
 
     pub(crate) fn covers(&self, length: usize) -> bool {
-        length == 0 || self.0 == [(0, length)]
+        length == 0 || (self.map.len() == 1 && self.map.first_key_value() == Some((&0, &length)))
     }
 
     /// The parts of `0..length` not in the set.
     pub(crate) fn gaps(&self, length: usize) -> Vec<(usize, usize)> {
         let mut gaps = vec![];
         let mut at = 0;
-        for (start, end) in &self.0 {
+        for (start, end) in &self.map {
             if *start > at {
                 gaps.push((at, (*start).min(length)));
             }
@@ -132,7 +171,46 @@ impl Ranges {
     }
 
     pub(crate) fn contains(&self, start: usize, end: usize) -> bool {
-        self.0.iter().any(|(s, e)| *s <= start && end <= *e)
+        self.map
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, have_end)| end <= *have_end)
+    }
+
+    /// The ranges that share a byte with `start..end`, in order.
+    pub(crate) fn overlapping(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        use std::ops::Bound::Excluded;
+        let some = start < end;
+        let before = self
+            .map
+            .range(..=start)
+            .next_back()
+            .filter(move |(_, have_end)| some && **have_end > start);
+        let inside = some
+            .then(|| self.map.range((Excluded(start), Excluded(end))))
+            .into_iter()
+            .flatten();
+        before
+            .into_iter()
+            .chain(inside)
+            .map(|(have_start, have_end)| {
+                range_step();
+                (*have_start, *have_end)
+            })
+    }
+
+    /// How many ranges there are.
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// The bytes the ranges cover.
+    pub(crate) fn covered(&self) -> usize {
+        self.covered
     }
 }
 
@@ -151,13 +229,78 @@ struct Reassembly {
     epoch: u64,
     data: Vec<u8>,
     received: Ranges,
+    /// The records its fragments came in, the latest [`MAX_ACK_RECORDS`] of them: they are
+    /// acknowledged once the message has been processed, not while it is buffered, since a
+    /// buffered message can still go (see [`Conn13::acknowledge_processed`]).
+    records: Vec<RecordNumber>,
 }
 
-/// The bytes a message under reassembly holds: its whole length, taken when its first
-/// fragment arrives, and the ranges of what has arrived (one per gap a sender leaves between
-/// fragments).
-fn reassembly_cost(message: &Reassembly) -> usize {
-    message.data.len() + message.received.0.len() * std::mem::size_of::<(usize, usize)>()
+impl Reassembly {
+    /// A message `fragment` starts, in records of `epoch`.
+    fn new(fragment: &HandshakeFragment<'_>, epoch: u64) -> Self {
+        Reassembly {
+            handshake_type: fragment.handshake_type,
+            epoch,
+            data: vec![0; fragment.length],
+            received: Ranges::default(),
+            records: vec![],
+        }
+    }
+
+    /// Whether `fragment` is a fragment of this message as far as it goes: the same type and
+    /// length, and the same bytes wherever it overlaps what has arrived.
+    fn agrees(&self, fragment: &HandshakeFragment<'_>) -> bool {
+        let start = fragment.fragment_offset;
+        let end = start + fragment.fragment.len();
+        self.handshake_type == fragment.handshake_type
+            && self.data.len() == fragment.length
+            && self
+                .received
+                .overlapping(start, end)
+                .all(|(have_start, have_end)| {
+                    let from = start.max(have_start);
+                    let to = end.min(have_end);
+                    self.data[from..to] == fragment.fragment[from - start..to - start]
+                })
+    }
+
+    /// Takes `fragment`, which [`Self::agrees`], from record `number`.
+    fn take(&mut self, number: RecordNumber, fragment: &HandshakeFragment<'_>) {
+        let start = fragment.fragment_offset;
+        let end = start + fragment.fragment.len();
+        self.data[start..end].copy_from_slice(fragment.fragment);
+        self.received.add(start, end);
+        if self.records.last() != Some(&number) {
+            self.records.push(number);
+            if self.records.len() > MAX_ACK_RECORDS {
+                self.records.remove(0);
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.received.covers(self.data.len())
+    }
+}
+
+/// The most readings of one unprotected message (its type and length, and its bytes where
+/// fragments overlap) held at once, as in DTLS 1.2 (`fragment_buffer`'s
+/// `MAX_ASSEMBLY_CANDIDATES`): anyone can send an unprotected fragment that disagrees with the
+/// genuine ones, and it must not keep them out.
+const MAX_UNPROTECTED_READINGS: usize = 8;
+
+/// The bytes the readings of a message under reassembly hold: each its whole length, taken
+/// when its first fragment arrives, the ranges of what has arrived (one per gap a sender leaves
+/// between fragments) and the records it came in.
+fn reassembly_cost(readings: &[Reassembly]) -> usize {
+    readings
+        .iter()
+        .map(|message| {
+            message.data.len()
+                + message.received.len() * std::mem::size_of::<(usize, usize)>()
+                + message.records.len() * std::mem::size_of::<RecordNumber>()
+        })
+        .sum()
 }
 
 /// One message of an outgoing flight.
@@ -265,8 +408,13 @@ struct ReadEpoch {
 /// What became of a record handed to the handshake layer.
 #[derive(Default)]
 struct RecordOutcome {
-    /// A fragment of it was processed or buffered: the record may be acknowledged.
+    /// A fragment of it was processed or buffered.
     kept: bool,
+    /// A message was processed: the record delivered something.
+    processed: bool,
+    /// The records, this one or earlier ones, whose fragments are all in messages now
+    /// processed: those may be acknowledged (RFC 9147 section 7).
+    acknowledge: Vec<RecordNumber>,
     /// It repeated a message already processed: the peer is retransmitting.
     repeated: bool,
     /// It held something other than the next expected piece.
@@ -360,7 +508,10 @@ pub(crate) struct Conn13 {
     // Receiving the handshake.
     pub(crate) state: HandshakeState,
     next_receive_seq: u16,
-    reassembly: BTreeMap<u16, Reassembly>,
+    /// The messages under reassembly, each as one or more readings: a protected message has
+    /// one, the peer's; an unprotected one may have several (anyone's, see
+    /// [`MAX_UNPROTECTED_READINGS`]), of which the first to complete and hold up is taken.
+    reassembly: BTreeMap<u16, Vec<Reassembly>>,
     /// What `reassembly` holds (see [`reassembly_cost`]), counted with what the endpoint's
     /// other associations hold.
     reassembly_count: crate::fragment_buffer::ReassemblyCount,
@@ -1547,11 +1698,13 @@ impl Conn13 {
                 }
                 match self.read_handshake_record(number, fragment, false) {
                     Ok(outcome) => {
-                        if outcome.kept || outcome.repeated {
+                        // Not for a fragment only buffered: anyone can send one, and one far
+                        // ahead would move the window past the genuine records.
+                        if outcome.processed || outcome.repeated {
                             self.plaintext_replay.accept();
                         }
-                        if outcome.kept {
-                            self.note_received_record(number);
+                        for record in &outcome.acknowledge {
+                            self.note_received_record(*record);
                         }
                         if outcome.repeated {
                             // The peer sent its hello again: our answer was lost.
@@ -1706,7 +1859,12 @@ impl Conn13 {
         match content_type {
             CONTENT_TYPE_HANDSHAKE => {
                 let outcome = self.read_handshake_record(number, &content, true)?;
-                if outcome.kept || (outcome.repeated && self.established) {
+                // What has been processed may be acknowledged; a repeat of a message processed
+                // long since is acknowledged after the handshake (section 7).
+                for record in &outcome.acknowledge {
+                    self.note_received_record(*record);
+                }
+                if outcome.repeated && self.established {
                     self.note_received_record(number);
                 }
                 if self.failed {
@@ -1867,7 +2025,11 @@ impl Conn13 {
     /// The bytes held for reassembly are counted afresh: a handful of messages
     /// ([`MESSAGE_SEQ_WINDOW`]) at most.
     fn count_reassembly(&mut self) {
-        let held = self.reassembly.values().map(reassembly_cost).sum();
+        let held = self
+            .reassembly
+            .values()
+            .map(|readings| reassembly_cost(readings))
+            .sum();
         self.reassembly_count.set(held);
     }
 
@@ -1973,71 +2135,21 @@ impl Conn13 {
             if fragment.message_seq != self.next_receive_seq {
                 outcome.out_of_order = true;
             }
-            let entry = match self.reassembly.get_mut(&fragment.message_seq) {
-                Some(entry) => entry,
-                None => self
-                    .reassembly
-                    .entry(fragment.message_seq)
-                    .or_insert(Reassembly {
-                        handshake_type: fragment.handshake_type,
-                        epoch: number.epoch,
-                        data: vec![0; fragment.length],
-                        received: Ranges::default(),
-                    }),
+            let readings = self.reassembly.entry(fragment.message_seq).or_default();
+            let taken = if authenticated {
+                Self::take_protected(readings, number, &fragment)?
+            } else {
+                Self::take_unprotected(readings, number, &fragment)
             };
-            // RFC 8446 section 5.1: "Handshake messages MUST NOT span key changes.
-            // Implementations MUST verify that all messages immediately preceding a key change
-            // align with a record boundary; if not, then they MUST terminate the connection
-            // with an "unexpected_message" alert." In DTLS a message's fragments carry its
-            // sequence number and offset (RFC 9147 section 5.5), so the check is that they
-            // all came in one epoch. An unprotected fragment proves nothing: one of epoch 0
-            // never joins a protected message, and gives way to a protected one.
-            if entry.epoch != number.epoch {
-                if !authenticated {
-                    continue;
-                }
-                if entry.epoch != 0 {
-                    return Err(refuse(
-                        alert::UNEXPECTED_MESSAGE,
-                        Error::Other("a handshake message spans a key change".to_owned()),
-                    ));
-                }
-                *entry = Reassembly {
-                    handshake_type: fragment.handshake_type,
-                    epoch: number.epoch,
-                    data: vec![0; fragment.length],
-                    received: Ranges::default(),
-                };
+            if readings.is_empty() {
+                self.reassembly.remove(&fragment.message_seq);
             }
-            if entry.handshake_type != fragment.handshake_type
-                || entry.data.len() != fragment.length
-            {
-                // Not a fragment of the message the others are of.
-                if authenticated {
-                    return Err(refuse(alert::ILLEGAL_PARAMETER, Error::ErrLengthMismatch));
-                }
+            let Some(in_order) = taken else {
                 continue;
-            }
-            let start = fragment.fragment_offset;
-            let end = start + fragment.fragment.len();
-            // RFC 9147 section 5.5: overlapping fragments are taken, and a byte that
-            // changes between two of them is an illegal_parameter.
-            let conflict = entry.received.0.iter().any(|(have_start, have_end)| {
-                let from = start.max(*have_start);
-                let to = end.min(*have_end);
-                from < to && entry.data[from..to] != fragment.fragment[from - start..to - start]
-            });
-            if conflict {
-                if authenticated {
-                    return Err(refuse(alert::ILLEGAL_PARAMETER, Error::ErrLengthMismatch));
-                }
-                continue;
-            }
-            if start != 0 && !entry.received.contains(0, start) {
+            };
+            if !in_order {
                 outcome.out_of_order = true;
             }
-            entry.data[start..end].copy_from_slice(fragment.fragment);
-            entry.received.add(start, end);
             if !self.keep_reassembly_within_bound(fragment.message_seq) {
                 continue;
             }
@@ -2045,13 +2157,11 @@ impl Conn13 {
             let epoch = number.epoch;
 
             // Process every message that is now complete and next in order.
-            while let Some(entry) = self.reassembly.get(&self.next_receive_seq) {
-                if !entry.received.covers(entry.data.len()) {
-                    break;
-                }
-                let Some(message) = self.reassembly.remove(&self.next_receive_seq) else {
+            while let Some(readings) = self.reassembly.get_mut(&self.next_receive_seq) {
+                let Some(index) = readings.iter().position(Reassembly::is_complete) else {
                     break;
                 };
+                let message = readings.remove(index);
                 let message_seq = self.next_receive_seq;
                 self.next_receive_seq = self.next_receive_seq.wrapping_add(1);
                 debug!(
@@ -2059,10 +2169,17 @@ impl Conn13 {
                     message.handshake_type
                 );
                 match self.on_handshake_message(message.handshake_type, &message.data, epoch) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // Its other readings, if any, were not the peer's.
+                        self.reassembly.remove(&message_seq);
+                        outcome.kept = true;
+                        outcome.processed = true;
+                        self.acknowledge_processed(&message.records, &mut outcome);
+                    }
                     // An unprotected message that does not hold up is anyone's: it is
                     // dropped and its place kept for the genuine one, unless this side has
-                    // nothing to go back to.
+                    // nothing to go back to. Another reading of it, complete as well, may be
+                    // the genuine one.
                     Err(refusal) if !authenticated && self.forgives_plaintext(&refusal) => {
                         debug!(
                             "discarded an unprotected handshake message: {}",
@@ -2070,7 +2187,20 @@ impl Conn13 {
                         );
                         self.next_receive_seq = message_seq;
                         outcome.kept = false;
-                        return Ok(outcome);
+                        let another = self
+                            .reassembly
+                            .get(&message_seq)
+                            .is_some_and(|readings| readings.iter().any(Reassembly::is_complete));
+                        if !another {
+                            if self
+                                .reassembly
+                                .get(&message_seq)
+                                .is_some_and(|readings| readings.is_empty())
+                            {
+                                self.reassembly.remove(&message_seq);
+                            }
+                            return Ok(outcome);
+                        }
                     }
                     Err(refusal) => return Err(refusal),
                 }
@@ -2083,8 +2213,124 @@ impl Conn13 {
                 self.ack_delayed = true;
             }
         }
-        let _ = number;
         Ok(outcome)
+    }
+
+    /// Takes a fragment from a record that deprotected: only the peer could send it, so its
+    /// message has one reading, and a fragment that disagrees with it is an illegal_parameter
+    /// (RFC 9147 section 5.5: "SHOULD abort the handshake with an "illegal_parameter" alert if
+    /// the value of a byte changes"; BoringSSL's `dtls1_get_incoming_message` does the same
+    /// for another type or length). Unprotected readings give way to it. Whether it continued
+    /// what had arrived from offset 0 (`Some(false)`: it came out of order), or `None` when it
+    /// was not taken.
+    fn take_protected(
+        readings: &mut Vec<Reassembly>,
+        number: RecordNumber,
+        fragment: &HandshakeFragment<'_>,
+    ) -> std::result::Result<Option<bool>, Refusal> {
+        // RFC 8446 section 5.1: "Handshake messages MUST NOT span key changes.
+        // Implementations MUST verify that all messages immediately preceding a key change
+        // align with a record boundary; if not, then they MUST terminate the connection
+        // with an "unexpected_message" alert." In DTLS a message's fragments carry its
+        // sequence number and offset (RFC 9147 section 5.5), so the check is that they
+        // all came in one epoch. An unprotected fragment proves nothing: one of epoch 0
+        // never joins a protected message, and gives way to a protected one.
+        if let Some(first) = readings.first()
+            && first.epoch != number.epoch
+        {
+            if first.epoch != 0 {
+                return Err(refuse(
+                    alert::UNEXPECTED_MESSAGE,
+                    Error::Other("a handshake message spans a key change".to_owned()),
+                ));
+            }
+            readings.clear();
+        }
+        if readings.is_empty() {
+            readings.push(Reassembly::new(fragment, number.epoch));
+        }
+        let message = &mut readings[0];
+        // RFC 9147 section 5.5: overlapping fragments are taken, and a byte that changes
+        // between two of them is an illegal_parameter; so is another type or length (not a
+        // fragment of the message the others are of).
+        if !message.agrees(fragment) {
+            return Err(refuse(alert::ILLEGAL_PARAMETER, Error::ErrLengthMismatch));
+        }
+        let start = fragment.fragment_offset;
+        let in_order = start == 0 || message.received.contains(0, start);
+        message.take(number, fragment);
+        Ok(Some(in_order))
+    }
+
+    /// Takes a fragment from an unprotected record: anyone's. It goes into every reading of its
+    /// message it agrees with (type, length, and bytes where they overlap), or else starts a
+    /// reading of its own, so that a forged fragment, before or after the genuine ones, never
+    /// keeps them out: the first reading to complete and hold up is the message (S3 did the
+    /// same for DTLS 1.2, `fragment_buffer::assemble_message`). Past
+    /// [`MAX_UNPROTECTED_READINGS`] the reading with the fewest bytes, the furthest from
+    /// complete, goes. Nothing unprotected joins a protected message. As
+    /// [`Self::take_protected`].
+    fn take_unprotected(
+        readings: &mut Vec<Reassembly>,
+        number: RecordNumber,
+        fragment: &HandshakeFragment<'_>,
+    ) -> Option<bool> {
+        if readings
+            .first()
+            .is_some_and(|first| first.epoch != number.epoch)
+        {
+            return None;
+        }
+        let start = fragment.fragment_offset;
+        let mut in_order = None;
+        for message in readings.iter_mut() {
+            if message.agrees(fragment) {
+                let continues = start == 0 || message.received.contains(0, start);
+                in_order = Some(in_order.unwrap_or(false) || continues);
+                message.take(number, fragment);
+            }
+        }
+        if in_order.is_some() {
+            return in_order;
+        }
+        let mut message = Reassembly::new(fragment, number.epoch);
+        message.take(number, fragment);
+        readings.push(message);
+        if readings.len() > MAX_UNPROTECTED_READINGS {
+            let newest = readings.len() - 1;
+            if let Some(fewest) = readings[..newest]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, message)| message.received.covered())
+                .map(|(index, _)| index)
+            {
+                readings.remove(fewest);
+            }
+        }
+        Some(start == 0)
+    }
+
+    /// The records of a message just processed that may now be acknowledged: those no message
+    /// still under reassembly holds a fragment of. RFC 9147 section 7: an implementation "MUST
+    /// NOT acknowledge records containing handshake messages or fragments which have not been
+    /// processed or buffered. Otherwise, deadlock can ensue", and section 7.2: a record "MUST" be
+    /// treated as acknowledged "if it appears in any ACK", so an acknowledgement cannot be taken
+    /// back. A buffered message here can still go (the bounds, per association and per
+    /// endpoint, shed messages, and a reading of an unprotected message can give way to
+    /// another), and the peer never sends again what was acknowledged, so a record is
+    /// acknowledged only once everything in it has been processed. BoringSSL acknowledges on
+    /// buffering (`dtls1_process_handshake_fragments`), but never drops a buffered message.
+    fn acknowledge_processed(&self, records: &[RecordNumber], outcome: &mut RecordOutcome) {
+        for record in records {
+            let still_held = self
+                .reassembly
+                .values()
+                .flatten()
+                .any(|message| message.records.contains(record));
+            if !still_held && !outcome.acknowledge.contains(record) {
+                outcome.acknowledge.push(*record);
+            }
+        }
     }
 
     /// Whether a refusal of an unprotected message is better not acted on: a message that

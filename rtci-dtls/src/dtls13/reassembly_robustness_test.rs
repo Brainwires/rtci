@@ -1,0 +1,214 @@
+//! What a sender who can spoof the peer's address can do to DTLS 1.3 reassembly with
+//! unprotected records, and what the reassembly bounds can do to a genuine handshake: neither may
+//! keep the genuine messages out for good (S13 c and d; RFC 9147 sections 5.5 and 7).
+
+use super::handshake_test::*;
+use super::messages::{self, HandshakeFragment};
+use super::record::*;
+use crate::curve::named_curve::NamedCurve;
+use bytes::BytesMut;
+use shared::error::Result;
+use std::sync::Arc;
+
+/// Fires the earliest timer of the client (`client`) or the server.
+fn fire(pair: &mut Pair, client: bool) {
+    let (endpoint, remote) = if client {
+        (&mut pair.client, server_addr())
+    } else {
+        (&mut pair.server, client_addr())
+    };
+    let at = endpoint.poll_timeout(&remote).expect("a timer is armed");
+    pair.now = pair.now.max(at);
+    let _ = endpoint.handle_timeout(remote, at);
+}
+
+/// A server without the cookie exchange that has a group the client sent no key share for: it
+/// answers the first ClientHello with a HelloRetryRequest, and its association then reads the
+/// second ClientHello from unprotected records, as anyone can send them. Returns the pair and
+/// the client's second ClientHello, not yet delivered.
+fn pair_after_hello_retry_request() -> Result<(Pair, Vec<BytesMut>)> {
+    let client = Arc::new(client_builder().build(true, None)?);
+    let mut server = server_builder()
+        .with_cookie_exchange(false)
+        .build(false, None)?;
+    server.local_tls13_groups = vec![NamedCurve::P384];
+    let mut pair = Pair::with(client, Arc::new(server))?;
+    let (_, hello_retry_request) = pair.round();
+    assert_eq!(
+        &hello_retry_request[0][27..59],
+        &messages::HELLO_RETRY_REQUEST_RANDOM
+    );
+    let second = take(&mut pair.client);
+    assert!(!second.is_empty(), "the client answers with a ClientHello");
+    Ok((pair, second))
+}
+
+/// The record sequence number and the content of the first record of `datagram`, a plaintext
+/// handshake record.
+fn first_plaintext_record(datagram: &[u8]) -> (u64, Vec<u8>) {
+    assert_eq!(datagram[0], CONTENT_TYPE_HANDSHAKE);
+    let mut sequence = [0u8; 8];
+    sequence[2..].copy_from_slice(&datagram[5..11]);
+    let length = usize::from(u16::from_be_bytes([datagram[11], datagram[12]]));
+    (
+        u64::from_be_bytes(sequence),
+        datagram[PLAINTEXT_HEADER_LEN..PLAINTEXT_HEADER_LEN + length].to_vec(),
+    )
+}
+
+/// An unprotected fragment of the next expected message that disagrees with the genuine one,
+/// in its type, its length or its bytes, arriving first, used to fix what the message was: the
+/// genuine fragments were then dropped (or, past the replay window it moved, the genuine
+/// record itself), and the handshake waited for a message that never came (S13 c). RFC 9147
+/// section 5.5 lets a receiver check retransmitted bytes and abort on a change; for an
+/// unprotected fragment, which anyone can send, that would let anyone end the handshake, and
+/// BoringSSL (`dtls1_get_incoming_message`) does end it on another type or length. Here the
+/// forged fragment is a reading of its own, the genuine one completes beside it, and only a
+/// record that delivered a message moves the window for unprotected records.
+#[test]
+fn a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out() -> Result<()> {
+    for forgery in ["another length", "another type", "other bytes"] {
+        let (mut pair, second) = pair_after_hello_retry_request()?;
+        let (sequence, content) = first_plaintext_record(&second[0]);
+        let fragments = HandshakeFragment::parse_all(&content)?;
+        let hello = &fragments[0];
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(hello.handshake_type, messages::CLIENT_HELLO);
+        assert_eq!(hello.fragment_offset, 0);
+        assert_eq!(hello.fragment.len(), hello.length, "one whole ClientHello");
+        assert_eq!(
+            pair.server_conn().next_receive_seq_for_test(),
+            hello.message_seq,
+            "the server waits for the second ClientHello"
+        );
+
+        let forged = match forgery {
+            "another length" => messages::handshake_fragment(
+                messages::CLIENT_HELLO,
+                hello.length + 5,
+                hello.message_seq,
+                0,
+                &hello.fragment[..32],
+            ),
+            "another type" => messages::handshake_fragment(
+                messages::ENCRYPTED_EXTENSIONS,
+                hello.length,
+                hello.message_seq,
+                0,
+                &hello.fragment[..32],
+            ),
+            _ => {
+                let mut bytes = hello.fragment[..64].to_vec();
+                bytes[40] ^= 0xff;
+                messages::handshake_fragment(
+                    messages::CLIENT_HELLO,
+                    hello.length,
+                    hello.message_seq,
+                    0,
+                    &bytes,
+                )
+            }
+        };
+        // Its record number is far ahead of the genuine record's, more than the replay window
+        // of unprotected records is wide.
+        let forged = plaintext_record(CONTENT_TYPE_HANDSHAKE, sequence + 1000, &forged);
+        pair.deliver_to_server(vec![BytesMut::from(&forged[..])]);
+        assert!(pair.server_error.is_none(), "{forgery}: no alert for it");
+        assert_eq!(
+            pair.server_conn().reassembly_seqs_for_test(),
+            [hello.message_seq],
+            "{forgery}: the forged fragment is held"
+        );
+
+        pair.deliver_to_server(second);
+        assert_eq!(
+            pair.server_conn().next_receive_seq_for_test(),
+            hello.message_seq + 1,
+            "{forgery}: the genuine second ClientHello is taken"
+        );
+        assert!(
+            pair.server_conn().reassembly_seqs_for_test().is_empty(),
+            "{forgery}: the forged reading went with it"
+        );
+        let _ = pair.complete();
+    }
+    Ok(())
+}
+
+/// Whether the client's association has gone over to DTLS 1.3 (its ServerHello was taken).
+fn client_is_dtls13(pair: &mut Pair) -> bool {
+    pair.client
+        .connection_mut(&server_addr())
+        .is_some_and(|conn| conn.v13.is_some())
+}
+
+/// Records whose fragments were buffered used to be acknowledged at once. When the bytes were
+/// then shed (the endpoint's bound takes from the association holding the most, and junk on
+/// other associations can make that this one), the peer, which never sends an acknowledged
+/// record again (RFC 9147 section 7.2), retransmitted only the rest, and the handshake waited
+/// for good (S13 d). RFC 9147 section 7: "Implementations MUST NOT acknowledge records
+/// containing handshake messages or fragments which have not been processed or buffered.
+/// Otherwise, deadlock can ensue." A record is now acknowledged once everything in it has
+/// been processed, so what was shed is sent again and the handshake completes.
+#[test]
+fn records_trimmed_from_reassembly_are_sent_again() -> Result<()> {
+    let mut pair = Pair::new(
+        client_builder(),
+        server_builder().with_cookie_exchange(false).with_mtu(300),
+    )?;
+    let client_hello = take(&mut pair.client);
+    pair.deliver_to_server(client_hello);
+    let mut flight = take(&mut pair.server).into_iter();
+    // Up to the ServerHello.
+    while !client_is_dtls13(&mut pair) {
+        let datagram = flight.next().expect("the flight holds a ServerHello");
+        pair.deliver_to_client(vec![datagram]);
+    }
+    // The datagram after it is lost; the rest arrives, and is buffered behind the gap.
+    let _lost = flight
+        .next()
+        .expect("the flight goes on after the ServerHello");
+    let rest: Vec<BytesMut> = flight.collect();
+    assert!(
+        !rest.is_empty(),
+        "the flight goes on after the lost datagram"
+    );
+    pair.deliver_to_client(rest);
+    assert!(!pair.client_complete);
+    let buffered = pair.client_conn().reassembly_bytes();
+    assert!(buffered > 0, "what came after the gap is buffered");
+
+    // Part of a flight: an ACK a quarter of the timer later (RFC 9147 section 7.1).
+    fire(&mut pair, true);
+    let ack = take(&mut pair.client);
+    assert!(
+        !ack.is_empty(),
+        "the client acknowledges part of the flight"
+    );
+
+    // The endpoint's bound takes everything this association holds.
+    while pair.client_conn().shed_least_wanted_reassembly() > 0 {}
+    assert_eq!(pair.client_conn().reassembly_bytes(), 0);
+
+    pair.deliver_to_server(ack);
+    for _ in 0..8 {
+        let down = take(&mut pair.server);
+        if down.is_empty() {
+            fire(&mut pair, false);
+            continue;
+        }
+        pair.deliver_to_client(down);
+        if pair.client_complete {
+            break;
+        }
+        let up = take(&mut pair.client);
+        pair.deliver_to_server(up);
+    }
+    assert!(
+        pair.client_complete,
+        "the server sent again what was shed (client error: {:?})",
+        pair.client_error
+    );
+    let _ = pair.complete();
+    Ok(())
+}
