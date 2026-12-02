@@ -113,6 +113,11 @@ pub struct CandidatePair {
     /// not answered either ("After consent is lost, the same ICE credentials MUST NOT be used
     /// on the affected 5-tuple again", RFC 7675 Section 5.1).
     pub(crate) consent_lost: bool,
+    /// When the agent stopped sending on this pair before the selection because a consent
+    /// request on it went unanswered for `disconnected_timeout` while another valid pair with
+    /// consent could take its place (`Agent::update_preselection`). It carries no data again
+    /// before the selection unless consent on it is given after that instant.
+    pub(crate) left_silent_at: Option<Instant>,
     // STUN transaction stats
     /// Total number of STUN connectivity check requests sent (not including retransmissions).
     pub(crate) requests_sent: u64,
@@ -204,6 +209,7 @@ impl CandidatePair {
             nomination_pending: false,
             removed: false,
             consent_lost: false,
+            left_silent_at: None,
             // STUN transaction stats
             requests_sent: 0,
             requests_received: 0,

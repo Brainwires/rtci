@@ -303,6 +303,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   either: `P2PTransportChannel::ComputeIceTransportState` reports "disconnected" when the
   selected connection, chosen before the nomination, stops being writable.
 
+- **Before the nomination, data leaves a silent pair for another valid pair at once**
+  (`fix/early-pair-switch`; RFC 8445 section 12.1, W3C webrtc-pc 5.6.4; audit rows
+  RFC8445-12.1-1, WEBRTC-5.6.4-7). When a consent request on the pair data goes on before the
+  nomination had gone unanswered for `disconnected_timeout` (5 s), the agent kept sending on it
+  until its consent expired, 30 seconds after the last response, although another valid pair
+  might have consent. Now, at that instant, if another valid pair that is not relayed and whose
+  consent has not expired exists, data moves to the best such pair by priority
+  (`Agent::leave_a_silent_preselected_pair`): a `SelectedCandidatePairChange` announces it, its
+  consent is checked at once, the agent stays `connected`, and the silent pair carries nothing
+  again before the selection unless a response gives it consent. With no such pair the agent is
+  `disconnected` as before. RFC 8445 12.1 lets an agent send on any valid pair before selected
+  pairs are produced; W3C 5.6.4 leaves "connected" only when consent fails "and there are no
+  other successful candidate pairs available"; libwebrtc switches when its selected connection
+  stops being writable (`BasicIceController::SortAndSwitchConnection`, `ShouldSwitchConnection`,
+  `CompareConnectionStates`). Not after the nomination: "Once selected pairs have been produced
+  for a data stream, an agent MUST send data on those pairs only" (12.1). Data resumes about
+  25 seconds sooner on a path whose early pair went dark while another stayed usable.
+  Performance: early-pair-switch
+
 - **ICE-TCP: two connections of one simultaneous-open 5-tuple converge on one** (`feat/may-speedups`;
   RFC 6544 section 7.1, "if none yet exists, for the 5-tuple", sections 8 and 9.2; audit rows
   RFC6544-8-2, RFC6544-9.2-3, RFC6544-9.2-2 (`missing` to `partial`)). When both ends'

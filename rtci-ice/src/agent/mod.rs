@@ -3202,8 +3202,14 @@ impl Agent {
 
     /// The pair [`Agent::valid_media_path`] sends on: with
     /// [`AgentConfig::send_data_before_nomination`], the highest-priority valid pair whose
-    /// local candidate is not relayed (a learned one counts as its base's type).
+    /// local candidate is not relayed (a learned one counts as its base's type), whose consent
+    /// has not expired, and that was not left for its silence (`left_silent`).
     fn best_pre_selection_pair(&self) -> Option<usize> {
+        self.best_pre_selection_pair_other_than(None)
+    }
+
+    /// [`Agent::best_pre_selection_pair`] among the pairs whose 5-tuple is not `except`'s.
+    fn best_pre_selection_pair_other_than(&self, except: Option<usize>) -> Option<usize> {
         if !self.send_data_before_nomination {
             return None;
         }
@@ -3219,6 +3225,8 @@ impl Agent {
                     && self.pair_consent(index).is_some_and(|consent| {
                         self.clock.saturating_duration_since(consent) < self.consent_expiry()
                     })
+                    && !self.left_silent(index)
+                    && except.is_none_or(|except| !self.same_five_tuple(except, index))
             })
             // The first of equal priorities, as `get_best_valid_candidate_pair`.
             .fold(None, |best: Option<(usize, u64)>, (index, p)| match best {
@@ -3226,6 +3234,20 @@ impl Agent {
                 _ => Some((index, p.priority())),
             })
             .map(|(index, _)| index)
+    }
+
+    /// The pair (its 5-tuple) was left before the selection because its consent requests went
+    /// unanswered (`CandidatePair::left_silent_at`), and no response on it has given consent
+    /// since.
+    fn left_silent(&self, pair_index: usize) -> bool {
+        let left = (0..self.candidate_pairs.len())
+            .filter(|&other| self.same_five_tuple(pair_index, other))
+            .filter_map(|other| self.candidate_pairs[other].left_silent_at)
+            .max();
+        left.is_some_and(|left| {
+            self.pair_consent(pair_index)
+                .is_none_or(|consent| consent <= left)
+        })
     }
 
     /// The type of the local candidate [`Agent::media_path`] leaves from, found the way
@@ -4096,6 +4118,12 @@ impl Agent {
     /// [`Event::SelectedCandidatePairNominated`] when it is the same pair. Only before a pair
     /// was selected in this ICE session, never during an ICE restart that keeps its previous
     /// path (Section 9), and never on a relayed pair (`best_pre_selection_pair`).
+    ///
+    /// When a consent request on the pair in use has gone unanswered for
+    /// `disconnected_timeout` and another valid pair with consent exists, data moves to the
+    /// best such pair at once (`leave_a_silent_preselected_pair`), announced as a new selected
+    /// pair, and the agent stays (or is again) `Connected`; only with no such pair is it
+    /// `Disconnected` (`validate_preselected_pair`).
     pub(crate) fn update_preselection(&mut self, now: Instant) {
         // A lite agent sends nothing before its valid list has a pair (Section 12.1.1), which
         // only a nomination gives it.
@@ -4113,6 +4141,7 @@ impl Agent {
             ) {
             None
         } else {
+            self.leave_a_silent_preselected_pair(now);
             self.best_pre_selection_pair()
         };
         if wanted == self.preselected_pair {
@@ -4168,6 +4197,71 @@ impl Agent {
         }
     }
 
+    /// Before the selection, the pair data goes on stops being used once a consent request on
+    /// it has gone unanswered for `disconnected_timeout` (the instant the agent would be
+    /// `Disconnected`) if another valid pair whose consent has not expired can take its place:
+    /// the pair is marked (`CandidatePair::left_silent_at`) and `best_pre_selection_pair` then
+    /// picks the best other one by priority, as it picks the first.
+    ///
+    /// RFC 8445 Section 12.1: "An ICE agent MAY send data on any valid pair before selected
+    /// pairs have been produced for the data stream", so the agent may change the pair before
+    /// the nomination; W3C webrtc-pc 5.6.4, "connected": the state leaves "connected" only "If
+    /// consent checks [RFC7675] fail on the connection in use, and there are no other
+    /// successful candidate pairs available", and `selectedcandidatepairchange` fires "any
+    /// time the RTCIceTransport's selected candidate pair changes". libwebrtc moves the same
+    /// way: a connection whose pings go unanswered (5 pings and 5 s, `kConnectionWriteConnectFailures`,
+    /// `kConnectionWriteConnectTimeout`) is no longer writable (`Connection::UpdateState`,
+    /// `STATE_WRITE_UNRELIABLE`), which resorts the connections (`OnConnectionStateChange`,
+    /// `CONNECT_STATE_CHANGE`), and `BasicIceController::SortAndSwitchConnection` /
+    /// `ShouldSwitchConnection` switch to a writable one (`CompareConnectionStates` ranks
+    /// writability above priority). Before, data stayed on the silent pair until its consent
+    /// expired, 30 seconds after the last response, about 25 seconds later.
+    ///
+    /// Not after the nomination: "Once selected pairs have been produced for a data stream, an
+    /// agent MUST send data on those pairs only" (Section 12.1), and the controlling agent
+    /// "MUST NOT nominate another pair for same component of the data stream within the ICE
+    /// session" (Section 8.1.1). A response on the left pair later gives it consent again, and
+    /// it is a candidate once more.
+    fn leave_a_silent_preselected_pair(&mut self, now: Instant) {
+        let Some(in_use) = self.preselected_pair else {
+            return;
+        };
+        if self.selected_pair.is_some()
+            || !self.preselected_pair_silent(now)
+            || self
+                .best_pre_selection_pair_other_than(Some(in_use))
+                .is_none()
+        {
+            return;
+        }
+        info!(
+            "[{}]: consent request unanswered on the pair in use before the selection {}: moving to another valid pair",
+            self.get_name(),
+            self.candidate_pairs[in_use]
+        );
+        self.candidate_pairs[in_use].left_silent_at = Some(now);
+    }
+
+    /// A consent request on the pair data goes on before the selection has gone unanswered for
+    /// `disconnected_timeout` (with no consent requests, consent itself is that old).
+    fn preselected_pair_silent(&self, now: Instant) -> bool {
+        let Some(pair_index) = self.preselected_pair else {
+            return false;
+        };
+        if self.disconnected_timeout == ZERO_DURATION {
+            return false;
+        }
+        let unanswered = if self.keepalive_interval == ZERO_DURATION {
+            let last_consent = self.pair_consent(pair_index).unwrap_or(self.start_time);
+            now.saturating_duration_since(last_consent)
+        } else {
+            self.consent_unanswered_since
+                .map(|since| now.saturating_duration_since(since))
+                .unwrap_or(ZERO_DURATION)
+        };
+        unanswered >= self.disconnected_timeout
+    }
+
     /// The pair data went on before the selection is gone (its consent expired, or it failed
     /// or was removed) and no other valid pair may take its place. W3C webrtc-pc 5.6.4,
     /// "connected": "If consent checks [RFC7675] fail on the connection in use, and there are
@@ -4194,8 +4288,10 @@ impl Agent {
 
     /// Consent on the pair data goes on before the selection, judged as on a selected pair
     /// (`validate_selected_pair`; RFC 7675 Section 5.1 holds for any pair data is sent on,
-    /// nominated or not): `Disconnected` once a consent request has gone unanswered for
-    /// `disconnected_timeout`, `Connected` again when one is answered; at the consent expiry
+    /// nominated or not): once a consent request has gone unanswered for
+    /// `disconnected_timeout`, data moves to another valid pair with consent if there is one
+    /// (`leave_a_silent_preselected_pair`), else the agent is `Disconnected`, and `Connected`
+    /// again when one is answered (or another pair can take its place); at the consent expiry
     /// the pair is no longer used, its consent transactions are discarded and it is removed
     /// (Section 5.1: "the same ICE credentials MUST NOT be used on the affected 5-tuple
     /// again"), and `update_preselection` moves to another valid pair with consent or decides
@@ -4232,14 +4328,13 @@ impl Agent {
             self.update_preselection(now);
             return false;
         }
-        let unanswered = if self.keepalive_interval == ZERO_DURATION {
-            since_consent
-        } else {
-            self.consent_unanswered_since
-                .map(|since| now.saturating_duration_since(since))
-                .unwrap_or(ZERO_DURATION)
-        };
-        if self.disconnected_timeout != ZERO_DURATION && unanswered >= self.disconnected_timeout {
+        if self.preselected_pair_silent(now) {
+            // Another valid pair with consent takes its place (`leave_a_silent_preselected_pair`):
+            // the agent is not `Disconnected`.
+            self.update_preselection(now);
+            if self.preselected_pair != Some(pair_index) {
+                return self.preselected_pair.is_some();
+            }
             if self.connection_state == ConnectionState::Connected {
                 self.update_connection_state(Some(now), ConnectionState::Disconnected);
             }
