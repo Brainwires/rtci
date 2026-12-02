@@ -270,12 +270,14 @@ fn in_sdp(addr: SocketAddr) -> String {
     format!(" {} {} typ ", addr.ip(), addr.port())
 }
 
-/// RFC8656-8-2 with a lost address: the allocation made from the address the host lost is let
-/// go with one Refresh of LIFETIME 0 from that address (lost on the way here, as it would be
-/// from an address the host no longer has), which is not sent again, nor is anything else from
-/// there; the engine no longer lists the address as one its TURN client uses, says the release
-/// ended, withdraws the relayed candidate, and the next ICE generation allocates from the
-/// address the host kept.
+/// RFC8656-8-2 with a lost address. The engine allocates from every UDP base (rtci 0.5.0,
+/// RFC 8828 section 5.2), here from the address the host loses and from the one it keeps. The
+/// lost address's allocation is let go with one Refresh of LIFETIME 0 from that address (lost
+/// on the way here, as it would be from an address the host no longer has), which is not sent
+/// again, nor is anything else from there; the engine no longer lists the address as one its
+/// TURN client uses and says the release ended; the next ICE generation does not carry its
+/// relayed candidate. The kept address's allocation is untouched: it is refreshed, and its
+/// relayed candidate stays.
 #[test]
 fn a_lost_address_lets_its_turn_allocation_go_with_one_release() -> Result<()> {
     let start = Instant::now();
@@ -287,17 +289,21 @@ fn a_lost_address_lets_its_turn_allocation_go_with_one_release() -> Result<()> {
         &[LOST, KEPT],
     )?;
     world.run(&mut pc, start + Duration::from_secs(5))?;
-    assert_eq!(
-        world
-            .turn
+    let relayed_from = |w: &World, base: &str| {
+        w.turn
             .allocations
-            .keys()
-            .map(|k| k.0)
-            .collect::<Vec<_>>(),
-        vec![a(LOST)],
-        "allocated from the first UDP base"
-    );
-    let relayed = world.turn.allocations.values().next().unwrap().relayed;
+            .iter()
+            .find(|(k, _)| k.0 == a(base))
+            .map(|(_, al)| al.relayed)
+    };
+    let (Some(lost_relay), Some(kept_relay)) =
+        (relayed_from(&world, LOST), relayed_from(&world, KEPT))
+    else {
+        panic!(
+            "an allocation from each UDP base: {:?}",
+            world.turn.allocations.keys().collect::<Vec<_>>()
+        );
+    };
     assert!(pc.turn_local_addresses_in_use().contains(&a(LOST)));
 
     world.turn.lose_releases = 1;
@@ -310,31 +316,67 @@ fn a_lost_address_lets_its_turn_allocation_go_with_one_release() -> Result<()> {
     world.run(&mut pc, lost_at + Duration::from_secs(15 * 60))?;
 
     let from_lost = world.sent_from(a(LOST), lost_at);
+    let releases = from_lost.iter().filter(|d| is_release(d)).count();
+    assert_eq!(
+        releases, 1,
+        "one Refresh of LIFETIME 0 from the lost address, not retransmitted: {releases}"
+    );
     assert_eq!(
         from_lost.len(),
         1,
-        "one datagram from the lost address, not retransmitted: {} sent",
+        "nothing else from the lost address: {} datagrams",
         from_lost.len()
     );
-    assert!(is_release(from_lost[0]), "a Refresh of LIFETIME 0");
     assert!(!pc.turn_local_addresses_in_use().contains(&a(LOST)));
-    assert_eq!(world.released(), vec![a(LOST)], "the release ended");
+    assert_eq!(
+        world.released(),
+        vec![a(LOST)],
+        "the lost address's release ended"
+    );
 
-    // A new ICE generation does not carry the relayed candidate, and allocates from the
-    // address the host kept.
+    // The kept allocation goes on: refreshed in the 15 minutes (its lifetime is 10), and
+    // still in use.
+    assert!(
+        world
+            .turn
+            .requests
+            .iter()
+            .any(|r| r.0 == a(KEPT) && r.2 == METHOD_REFRESH && r.4 != Some(Duration::ZERO)),
+        "the allocation from {KEPT} is refreshed"
+    );
+    assert_eq!(relayed_from(&world, KEPT), Some(kept_relay), "and alive");
+    assert_eq!(relayed_from(&world, LOST), None, "the lost one is gone");
+    assert!(pc.turn_local_addresses_in_use().contains(&a(KEPT)));
+
+    // A new ICE generation carries the kept relayed candidate, not the lost one.
+    let announced_before = world.events.len();
     let sdp = restart_offer(&mut pc, &mut world)?;
+    let mut offered: Vec<String> = world.events[announced_before..]
+        .iter()
+        .filter_map(|e| match e {
+            RTCPeerConnectionEvent::OnIceCandidateEvent(ev) => {
+                ev.candidate.as_ref()?.to_json().ok().map(|c| c.candidate)
+            }
+            _ => None,
+        })
+        .collect();
+    offered.push(sdp);
+    let any_has = |addr: SocketAddr| {
+        let needle = in_sdp(addr);
+        offered.iter().any(|c| c.contains(&needle))
+    };
     assert!(
-        !sdp.contains(&in_sdp(relayed)),
-        "the relayed candidate is withdrawn:\n{sdp}"
+        !any_has(lost_relay),
+        "the lost relayed candidate is withdrawn: {offered:?}"
     );
-    assert!(!sdp.contains(&in_sdp(a(LOST))), "{sdp}");
+    assert!(!any_has(a(LOST)), "{offered:?}");
     assert!(
-        world.turn.allocations.keys().any(|k| k.0 == a(KEPT)),
-        "allocated again from {KEPT}: {:?}",
-        world.turn.allocations.keys().collect::<Vec<_>>()
+        any_has(kept_relay),
+        "the kept relayed candidate stays: {offered:?}"
     );
-    assert!(
-        world.sent_from(a(LOST), lost_at).len() == 1,
+    assert_eq!(
+        world.sent_from(a(LOST), lost_at).len(),
+        1,
         "nothing more from {LOST}"
     );
     Ok(())

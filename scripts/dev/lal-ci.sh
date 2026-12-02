@@ -31,8 +31,10 @@ tests)
     ;;
 mut)
     git fetch --quiet origin 'refs/heads/mut/lost-address-*:refs/remotes/origin/mut/lost-address-*'
+    # Each target's failing tests once (`FAILS <target>: ...`), so that a commit's verdict
+    # shows which test broke and where, for the engine and the driver separately.
     "$here/run-at-commits.sh" \
-        'cargo test -p rtci --test lost_address_rtc --no-fail-fast; a=$?; cargo test -p rtci-stream-driver --test engine_gathering --no-fail-fast; b=$?; [ $a -eq 0 ] && [ $b -eq 0 ]' \
+        'f() { n=$1; shift; cargo test "$@" --no-fail-fast >/tmp/lal-$n.log 2>&1; r=$?; echo "FAILS $n: $(grep -E "^test .* FAILED$" /tmp/lal-$n.log | sort -u | tr "\n" " ") $(grep -E "panicked at" /tmp/lal-$n.log | sed "s/.*panicked at //" | sort -u | tr "\n" " ")"; grep -E "^test result" /tmp/lal-$n.log | sed "s/^/$n /"; return $r; }; f engine -p rtci --test lost_address_rtc; a=$?; f driver -p rtci-stream-driver --test engine_gathering; b=$?; [ $a -eq 0 ] && [ $b -eq 0 ]' \
         HEAD origin/mut/lost-address-1 origin/mut/lost-address-2 origin/mut/lost-address-3 \
         origin/mut/lost-address-4 origin/mut/lost-address-5 origin/mut/lost-address-6
     ;;
