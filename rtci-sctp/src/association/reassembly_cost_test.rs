@@ -452,3 +452,78 @@ fn a_cumulative_tsn_jump_looks_at_no_stream_without_a_candidate_orphan() -> Resu
     );
     Ok(())
 }
+
+/// The constant a fragment pays besides its own insertion, in the queue the bench
+/// `SCTP/recv-reverse-fragments/{ordered,unordered}-N` drives (`ReassemblyQueue::push`, middle
+/// fragments in reverse order). The placement bound above stays at two per chunk when each
+/// insertion grows dearer: after perf-1 the indexes added for later passes (a byte-sum treap and
+/// a cut set per message, the per-message facts) made every fragment remove its key from the
+/// treap before putting it in and rewrite every index of its message, and the bench went from
+/// 398 µs to 3.14 ms at 4,096 fragments with no test noticing
+/// (`handoff/sctp-reassembly-regression.md`). Bounded here, per case:
+///
+/// * tree nodes entered (`aug_tree::visits`). DATA keeps its runs in a map of runs and needs no
+///   byte sums (every removal is at an end of a run): none for unordered DATA, one per
+///   fragment for ordered DATA (its message's lowest TSN in `ordered_lowest`). I-DATA keeps the
+///   sums (its renege can split a run): one descent per fragment, about ln N + 1 nodes for keys
+///   in descending order, 8.3 on average at N = 4,096 in a model of the treap, against 26 to 39
+///   for the removal-first insertion;
+/// * index entries written (`reassembly_queue::index_writes`): only facts that changed are
+///   rewritten, the first fragment's message once and then two entries and the facts per
+///   fragment (ordered DATA: the first fragment moves; I-DATA: its TSN map, and the highest TSN
+///   and the first fragment move);
+/// * fragments walked (`fragments_walked`): none (a DATA run split would walk).
+#[test]
+fn a_fragment_in_reverse_order_costs_one_descent_and_few_index_writes() {
+    use crate::queue::aug_tree::visits;
+    use crate::queue::reassembly_queue::{ReassemblyQueue, fragments_walked, index_writes};
+
+    let n = N as usize;
+    /// What the removal-first insertion entered per fragment (fewest seen in the model).
+    const REMOVAL_FIRST: usize = 26;
+    // (case, unordered, I-DATA, tree nodes bound, index writes bound)
+    for (case, unordered, interleaved, visit_bound, write_bound) in [
+        ("ordered DATA", false, false, n, 3 * n + 4),
+        ("unordered DATA", true, false, 0, 0),
+        ("ordered I-DATA", false, true, 12 * n, 6 * n),
+        ("unordered I-DATA", true, true, 12 * n, 6 * n),
+    ] {
+        let mut q = ReassemblyQueue::new(0);
+        q.interleaved = interleaved;
+        let (visits_before, writes_before, walked_before) =
+            (visits(), index_writes(), fragments_walked());
+        for (i, position) in (1..=N).rev().enumerate() {
+            q.push(ChunkPayloadData {
+                // DATA: the TSN gives the order (descending); I-DATA: the FSN does, and the TSNs
+                // rise as they are sent.
+                tsn: 1000u32.wrapping_add(if interleaved { 1 + i as u32 } else { position }),
+                stream_identifier: 0,
+                fsn: if interleaved { position } else { 0 },
+                i_data: interleaved,
+                unordered,
+                payload_type: PayloadProtocolIdentifier::Binary,
+                user_data: byte(position),
+                ..Default::default()
+            });
+        }
+        let entered = visits() - visits_before;
+        let written = index_writes() - writes_before;
+        let walked = fragments_walked() - walked_before;
+        eprintln!(
+            "{case}: {entered} tree nodes entered (bound {visit_bound}; a removal-first treap \
+             insertion per fragment about {} or more), {written} index entries written (bound \
+             {write_bound}), {walked} fragments walked for {N} fragments in reverse order",
+            REMOVAL_FIRST * n
+        );
+        assert_eq!(q.get_num_bytes(), n, "{case}: every fragment is held");
+        assert!(
+            entered <= visit_bound,
+            "{case}: {entered} tree nodes entered for {N} fragments, bound {visit_bound}"
+        );
+        assert!(
+            written <= write_bound,
+            "{case}: {written} index entries written for {N} fragments, bound {write_bound}"
+        );
+        assert_eq!(walked, 0, "{case}: fragments walked");
+    }
+}

@@ -5,6 +5,7 @@ use shared::error::{Error, Result};
 
 use super::aug_tree::AugTree;
 use bytes::{Bytes, BytesMut};
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A chunk of data from the stream
@@ -201,6 +202,29 @@ fn walked(n: usize) {
     let _ = n;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Index entries written on this thread; see [`index_writes`].
+    static INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` entries written to (or taken out of) the indexes the queue keeps besides the
+/// fragments themselves: a message's TSN map (I-DATA), and the per-message facts
+/// ([`ReassemblyQueue::note_ordered`], [`ReassemblyQueue::note_partial`]).
+fn indexed(n: usize) {
+    #[cfg(test)]
+    INDEXED.with(|w| w.set(w.get() + n));
+    let _ = n;
+}
+
+/// Index entries written so far on this thread (see `indexed`): with the trees' node visits
+/// (`aug_tree::visits`), the constant a fragment pays besides its own insertion. Tests bound it
+/// per fragment.
+#[cfg(test)]
+pub(crate) fn index_writes() -> usize {
+    INDEXED.with(|w| w.get())
+}
+
 /// Fragments and messages walked so far on this thread by the queue's bookkeeping: the
 /// recomputation of a leading run, the split of a run of unordered fragments, a look through
 /// the messages for one that can start delivering in parts. Tests bound it per chunk.
@@ -211,8 +235,7 @@ pub(crate) fn fragments_walked() -> usize {
 
 /// A run of consecutive fragments with a beginning fragment only at its start and an ending one
 /// only at its end: what [`Assembly::leading_run`] reports for the run at the first fragment, and
-/// what an unordered DATA message can hand on in parts. Read from the fragments' cut points and
-/// their byte sums in O(log n) (perf-1), never walked.
+/// what an unordered DATA message can hand on in parts. Kept per run ([`Runs`]), never walked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Chain {
     count: usize,
@@ -220,81 +243,220 @@ struct Chain {
     ends: bool,
 }
 
-/// Fragments by key, with the keys where a run starts ("cuts": after a gap, at a beginning
-/// fragment, after an ending one) and the bytes of every range of keys: the run at any key, and
-/// its bytes, in O(log n).
+/// One run of [`Runs`], under its first key.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    last: u64,
+    count: usize,
+    bytes: u64,
+    /// The first fragment begins a message (B bit).
+    begins: bool,
+    /// The last fragment ends a message (E bit).
+    ends: bool,
+}
+
+/// Fragments by key, and the runs they form (a run starts after a gap, at a beginning fragment
+/// and after an ending one) by their first key, each with its last key, fragment count and
+/// bytes: the run at any key and its bytes in O(log n) of the runs.
+///
+/// A fragment put in joins at most the run before it and the one after it, and one taken out
+/// at either end of its run shortens it: neither needs the bytes of a range of fragments. Only
+/// one taken out of the middle of a run (splitting it) does: `sums` (a byte-sum treap) answers
+/// that where it can happen, the fragments of an I-DATA message (whose renege takes out the
+/// highest TSN, anywhere by FSN); with DATA, keyed by TSN, every removal is at an end of its run
+/// (a renege takes the highest TSN, the rest go from the front), and a split counts the
+/// fragments it walks (`walked`). perf-1's regression fix: the cut set and the byte-sum treap
+/// that every DATA fragment paid for (`handoff/sctp-reassembly-regression.md`).
 #[derive(Debug, Clone, Default)]
 struct Runs {
     frags: BTreeMap<u64, ChunkPayloadData>,
-    cuts: BTreeSet<u64>,
-    bytes: AugTree,
+    runs: BTreeMap<u64, Run>,
+    bytes: u64,
+    sums: Option<AugTree>,
 }
 
 impl Runs {
-    fn is_cut(&self, key: u64) -> bool {
-        let Some(c) = self.frags.get(&key) else {
-            return false;
-        };
-        c.beginning_fragment
-            || key
-                .checked_sub(1)
-                .and_then(|before| self.frags.get(&before))
-                .is_none_or(|before| before.ending_fragment)
-    }
-
-    fn fix_cut(&mut self, key: u64) {
-        if self.is_cut(key) {
-            self.cuts.insert(key);
-        } else {
-            self.cuts.remove(&key);
+    /// With a byte-sum treap, for fragments that can be taken out of the middle of a run.
+    fn with_sums() -> Self {
+        Runs {
+            sums: Some(AugTree::default()),
+            ..Runs::default()
         }
     }
 
-    fn insert(&mut self, key: u64, chunk: ChunkPayloadData) {
-        self.bytes.insert(key, chunk.user_data.len() as u64, 0);
-        self.frags.insert(key, chunk);
-        self.fix_cut(key);
-        self.fix_cut(key + 1);
+    /// Puts `chunk` under `key`; `false` (and nothing changed) when a fragment is held there.
+    fn insert(&mut self, key: u64, chunk: ChunkPayloadData) -> bool {
+        let (begins, ends, len) = (
+            chunk.beginning_fragment,
+            chunk.ending_fragment,
+            chunk.user_data.len() as u64,
+        );
+        match self.frags.entry(key) {
+            std::collections::btree_map::Entry::Occupied(_) => return false,
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(chunk);
+            }
+        }
+        self.bytes += len;
+        if let Some(sums) = self.sums.as_mut() {
+            sums.insert_new(key, len, 0);
+        }
+        // The run that ends just before `key`, if `key` continues it.
+        let before = if begins {
+            None
+        } else {
+            self.runs
+                .range(..key)
+                .next_back()
+                .filter(|(_, r)| r.last + 1 == key && !r.ends)
+                .map(|(&start, _)| start)
+        };
+        // The run that starts just after `key`, if it continues `key`.
+        let after = if ends {
+            None
+        } else {
+            self.runs.get(&(key + 1)).filter(|r| !r.begins).copied()
+        };
+        match (before, after) {
+            (Some(start), after) => {
+                if let Some(run) = self.runs.get_mut(&start) {
+                    run.last = key;
+                    run.count += 1;
+                    run.bytes += len;
+                    run.ends = ends;
+                    if let Some(after) = after {
+                        run.last = after.last;
+                        run.count += after.count;
+                        run.bytes += after.bytes;
+                        run.ends = after.ends;
+                    }
+                }
+            }
+            (None, Some(after)) => {
+                self.runs.insert(
+                    key,
+                    Run {
+                        last: after.last,
+                        count: after.count + 1,
+                        bytes: after.bytes + len,
+                        begins,
+                        ends: after.ends,
+                    },
+                );
+            }
+            (None, None) => {
+                self.runs.insert(
+                    key,
+                    Run {
+                        last: key,
+                        count: 1,
+                        bytes: len,
+                        begins,
+                        ends,
+                    },
+                );
+            }
+        }
+        // Taken out after the run that replaces it went in: a map holding one run is not
+        // emptied (and its node freed) for every fragment.
+        if after.is_some() {
+            self.runs.remove(&(key + 1));
+        }
+        true
     }
 
     fn remove(&mut self, key: u64) -> Option<ChunkPayloadData> {
         let chunk = self.frags.remove(&key)?;
-        self.bytes.remove(key);
-        self.cuts.remove(&key);
-        self.fix_cut(key + 1);
+        let len = chunk.user_data.len() as u64;
+        self.bytes -= len;
+        if let Some(sums) = self.sums.as_mut() {
+            sums.remove(key);
+        }
+        let Some((&start, &run)) = self.runs.range(..=key).next_back() else {
+            return Some(chunk);
+        };
+        // What follows `key` in its run (count, bytes): all of the rest when `key` starts it;
+        // otherwise a split, answered by the sums, or walked (counted) without them.
+        let tail = if run.last <= key {
+            None
+        } else if start == key {
+            Some((run.count - 1, run.bytes - len))
+        } else if let Some(sums) = self.sums.as_ref() {
+            Some(sums.range(key + 1, run.last))
+        } else {
+            let mut tail = (0, 0);
+            for (_, c) in self.frags.range(key + 1..=run.last) {
+                tail = (tail.0 + 1, tail.1 + c.user_data.len() as u64);
+            }
+            walked(tail.0);
+            Some(tail)
+        };
+        if start == key {
+            self.runs.remove(&start);
+        } else if let Some(left) = self.runs.get_mut(&start) {
+            let (count, bytes) = tail.unwrap_or((0, 0));
+            left.last = key - 1;
+            left.count = run.count - 1 - count;
+            left.bytes = run.bytes - len - bytes;
+            // Inside a run no fragment ends a message (it would end the run).
+            left.ends = false;
+        }
+        if let Some((count, bytes)) = tail {
+            // Inside a run no fragment begins a message (it would start a run).
+            self.runs.insert(
+                key + 1,
+                Run {
+                    last: run.last,
+                    count,
+                    bytes,
+                    begins: false,
+                    ends: run.ends,
+                },
+            );
+        }
         Some(chunk)
     }
 
     fn clear(&mut self) {
         self.frags.clear();
-        self.cuts.clear();
-        self.bytes.clear();
-    }
-
-    /// The first key of the run that holds `key` (held).
-    fn run_start(&self, key: u64) -> Option<u64> {
-        self.cuts.range(..=key).next_back().copied()
-    }
-
-    /// The run that starts at `start` (a cut): its fragments, bytes, and whether its last
-    /// fragment ends a message; and its last key.
-    fn run_at(&self, start: u64) -> (Chain, u64) {
-        let next = self.cuts.range(start + 1..).next().copied();
-        let last = match next {
-            Some(next) => self.frags.range(..next).next_back(),
-            None => self.frags.last_key_value(),
+        self.runs.clear();
+        self.bytes = 0;
+        if let Some(sums) = self.sums.as_mut() {
+            sums.clear();
         }
-        .map_or(start, |(&k, _)| k);
-        let (count, bytes) = self.bytes.range(start, last);
-        let ends = self.frags.get(&last).is_some_and(|c| c.ending_fragment);
-        (
-            Chain {
-                count,
-                bytes: bytes as usize,
-                ends,
-            },
-            last,
-        )
+    }
+
+    /// The first key of the last run starting at or before `key`: the run that holds `key`
+    /// when it is held.
+    fn run_start(&self, key: u64) -> Option<u64> {
+        self.runs.range(..=key).next_back().map(|(&start, _)| start)
+    }
+
+    /// Whether a run starts at `key`.
+    fn starts_run(&self, key: u64) -> bool {
+        self.runs.contains_key(&key)
+    }
+
+    /// The run that starts at `start`, if one does.
+    fn run(&self, start: u64) -> Option<&Run> {
+        self.runs.get(&start)
+    }
+
+    /// The run that starts at `start` (a run's first key): its fragments, bytes, and whether its
+    /// last fragment ends a message; and its last key.
+    fn run_at(&self, start: u64) -> (Chain, u64) {
+        self.runs
+            .get(&start)
+            .map_or((Chain::default(), start), |r| {
+                (
+                    Chain {
+                        count: r.count,
+                        bytes: r.bytes as usize,
+                        ends: r.ends,
+                    },
+                    r.last,
+                )
+            })
     }
 }
 
@@ -310,8 +472,10 @@ pub(crate) struct Assembly {
     ppid: u32,
     keys: SerialKeys,
     frags: Runs,
-    /// The fragments by TSN (`tsn_keys`): the lowest and highest TSN held, and a fragment by
-    /// its TSN, in O(log n) with I-DATA too, whose fragments are keyed by FSN.
+    /// I-DATA only (`by_fsn`), whose fragments are keyed by FSN: the fragments by TSN
+    /// (`tsn_keys`), for the lowest and highest TSN held and a fragment by its TSN in O(log n).
+    /// DATA fragments are keyed by TSN already: `frags` answers those, and this stays empty
+    /// (one map write less per fragment; it was an identity map for DATA).
     tsn_keys: SerialKeys,
     by_tsn: BTreeMap<u64, u64>,
     /// Arrival order, used only to decide which of two ready messages came first.
@@ -363,7 +527,8 @@ impl Assembly {
             ppi: PayloadProtocolIdentifier::default(),
             ppid: 0,
             keys: SerialKeys::default(),
-            frags: Runs::default(),
+            // An I-DATA renege takes out the highest TSN, anywhere by FSN: runs can split.
+            frags: Runs::with_sums(),
             tsn_keys: SerialKeys::default(),
             by_tsn: BTreeMap::new(),
             arrival,
@@ -377,66 +542,85 @@ impl Assembly {
         self.keys.key32(value)
     }
 
-    /// The key a new fragment numbered `value` goes under; `None` when one is held there.
-    fn place(&mut self, value: u32) -> Option<u64> {
+    /// The key a new fragment numbered `value` goes under (an empty set starts its keys
+    /// afresh).
+    fn place(&mut self, value: u32) -> u64 {
         if self.frags.frags.is_empty() {
             self.keys.reset();
             self.tsn_keys.reset();
         }
-        let key = self.map_key(value);
-        (!self.frags.frags.contains_key(&key)).then_some(key)
+        self.map_key(value)
     }
 
     /// Adds an I-DATA fragment at its place by Fragment Sequence Number. `false` for a
     /// fragment already held.
     fn insert_fragment(&mut self, chunk: ChunkPayloadData) -> bool {
-        let Some(key) = self.place(chunk.fsn) else {
+        let key = self.place(chunk.fsn);
+        // Only the first fragment carries the Payload Protocol Identifier.
+        let first = chunk
+            .beginning_fragment
+            .then(|| (chunk.payload_type, chunk.ppid()));
+        if !self.insert_at(key, chunk) {
             return false;
-        };
-        if chunk.beginning_fragment {
-            // Only the first fragment carries the Payload Protocol Identifier.
-            self.ppi = chunk.payload_type;
-            self.ppid = chunk.ppid();
         }
-        self.insert_at(key, chunk);
+        if let Some((ppi, ppid)) = first {
+            self.ppi = ppi;
+            self.ppid = ppid;
+        }
+        true
+    }
+
+    /// Adds a DATA fragment at its place by TSN; whether it was not held already. Whether the
+    /// message is complete with it is [`is_complete`](Self::is_complete).
+    fn push_fragment(&mut self, chunk: ChunkPayloadData) -> bool {
+        let key = self.place(chunk.tsn);
+        let ppid = (self.frags.frags.is_empty() && self.next_part.is_none()).then(|| chunk.ppid());
+        if !self.insert_at(key, chunk) {
+            return false;
+        }
+        if let Some(ppid) = ppid {
+            self.ppid = ppid;
+        }
         true
     }
 
     /// Adds a DATA fragment at its place by TSN; whether the message is complete with it
     /// (`false` for a fragment already held).
     pub(crate) fn push(&mut self, chunk: ChunkPayloadData) -> bool {
-        let Some(key) = self.place(chunk.tsn) else {
-            return false;
-        };
-        if self.frags.frags.is_empty() && self.next_part.is_none() {
-            self.ppid = chunk.ppid();
-        }
-        self.insert_at(key, chunk);
-        self.is_complete()
+        self.push_fragment(chunk) && self.is_complete()
     }
 
     /// Adds a DATA fragment the caller knows is not held, by TSN.
     fn append(&mut self, chunk: ChunkPayloadData) {
-        if let Some(key) = self.place(chunk.tsn) {
-            self.insert_at(key, chunk);
-        }
+        let key = self.place(chunk.tsn);
+        self.insert_at(key, chunk);
     }
 
-    /// Puts `chunk` under `key` (not held).
-    fn insert_at(&mut self, key: u64, chunk: ChunkPayloadData) {
+    /// Puts `chunk` under `key`; `false` (nothing changed) when a fragment is held there.
+    fn insert_at(&mut self, key: u64, chunk: ChunkPayloadData) -> bool {
+        let tsn = chunk.tsn;
+        if !self.frags.insert(key, chunk) {
+            return false;
+        }
         self.keys.note(key);
-        let tsn_key = self.tsn_keys.key32(chunk.tsn);
-        self.tsn_keys.note(tsn_key);
-        self.by_tsn.insert(tsn_key, key);
-        self.frags.insert(key, chunk);
+        if self.by_fsn {
+            let tsn_key = self.tsn_keys.key32(tsn);
+            self.tsn_keys.note(tsn_key);
+            self.by_tsn.insert(tsn_key, key);
+            indexed(1);
+        }
+        true
     }
 
     /// Takes out the fragment under `key`.
     fn remove_key(&mut self, key: u64) -> Option<ChunkPayloadData> {
         let chunk = self.frags.remove(key)?;
-        let tsn_key = self.tsn_keys.key32(chunk.tsn);
-        if self.by_tsn.get(&tsn_key) == Some(&key) {
-            self.by_tsn.remove(&tsn_key);
+        if self.by_fsn {
+            let tsn_key = self.tsn_keys.key32(chunk.tsn);
+            if self.by_tsn.get(&tsn_key) == Some(&key) {
+                self.by_tsn.remove(&tsn_key);
+                indexed(1);
+            }
         }
         Some(chunk)
     }
@@ -444,11 +628,17 @@ impl Assembly {
     /// Takes out the fragments whose TSN is below `tsn` (serial order); how many, and their
     /// bytes.
     fn remove_below_tsn(&mut self, tsn: u32) -> (usize, usize) {
-        if self.by_tsn.is_empty() {
+        if self.frags.frags.is_empty() {
             return (0, 0);
         }
-        let limit = self.tsn_keys.key32(tsn);
-        let keys: Vec<u64> = self.by_tsn.range(..limit).map(|(_, &k)| k).collect();
+        let keys: Vec<u64> = if self.by_fsn {
+            let limit = self.tsn_keys.key32(tsn);
+            self.by_tsn.range(..limit).map(|(_, &k)| k).collect()
+        } else {
+            // Keyed by TSN: the same extension as `tsn_keys` would give.
+            let limit = self.map_key(tsn);
+            self.frags.frags.range(..limit).map(|(&k, _)| k).collect()
+        };
         let (mut count, mut bytes) = (0, 0);
         for key in keys {
             if let Some(c) = self.remove_key(key) {
@@ -466,11 +656,17 @@ impl Assembly {
 
     /// The lowest and highest TSN held (serial order).
     fn lowest_tsn(&self) -> Option<u32> {
+        if !self.by_fsn {
+            return self.first().map(|c| c.tsn);
+        }
         let (_, key) = self.by_tsn.first_key_value()?;
         self.frags.frags.get(key).map(|c| c.tsn)
     }
 
     fn highest_tsn(&self) -> Option<u32> {
+        if !self.by_fsn {
+            return self.frags.frags.last_key_value().map(|(_, c)| c.tsn);
+        }
         let (_, key) = self.by_tsn.last_key_value()?;
         self.frags.frags.get(key).map(|c| c.tsn)
     }
@@ -490,7 +686,7 @@ impl Assembly {
 
     /// The bytes held.
     fn len(&self) -> usize {
-        self.frags.bytes.range(0, u64::MAX).1 as usize
+        self.frags.bytes as usize
     }
 
     /// The message whole, as the application reads it.
@@ -516,10 +712,14 @@ impl Assembly {
 
     /// The key of the fragment with `tsn`, if it is held.
     fn key_of_tsn(&self, tsn: u32) -> Option<u64> {
-        if self.by_tsn.is_empty() {
+        if self.frags.frags.is_empty() {
             return None;
         }
-        let key = *self.by_tsn.get(&self.tsn_keys.key32(tsn))?;
+        let key = if self.by_fsn {
+            *self.by_tsn.get(&self.tsn_keys.key32(tsn))?
+        } else {
+            self.map_key(tsn)
+        };
         self.frags
             .frags
             .get(&key)
@@ -547,6 +747,20 @@ impl Assembly {
     }
 
     pub(crate) fn is_complete(&self) -> bool {
+        self.complete_between(self.first(), self.last())
+    }
+
+    /// The last fragment held (by FSN or TSN).
+    fn last(&self) -> Option<&ChunkPayloadData> {
+        self.frags.frags.last_key_value().map(|(_, c)| c)
+    }
+
+    /// [`is_complete`](Self::is_complete), given the first and last fragments held.
+    fn complete_between(
+        &self,
+        first: Option<&ChunkPayloadData>,
+        last: Option<&ChunkPayloadData>,
+    ) -> bool {
         // A message in partial delivery is never whole again: part of it was read.
         if self.next_part.is_some() {
             return false;
@@ -555,10 +769,7 @@ impl Assembly {
         // is held (the map holds each once, so the span of the first and last numbers is one
         // less than their count). Constant work, so a message of many fragments costs no
         // rescan on every arrival.
-        let (Some((_, first)), Some((_, last))) = (
-            self.frags.frags.first_key_value(),
-            self.frags.frags.last_key_value(),
-        ) else {
+        let (Some(first), Some(last)) = (first, last) else {
             return false;
         };
         if !first.beginning_fragment || !last.ending_fragment {
@@ -597,15 +808,14 @@ impl Assembly {
             Some(next) => self.key(first) == next,
             None => first.beginning_fragment,
         };
-        // The run at the first fragment, from the cuts and the byte sums (`Runs`): this is
-        // asked after every DATA chunk, and walking a run that only grows made each chunk cost
-        // the run (perf-1).
+        // The run at the first fragment, kept with its count and bytes (`Runs`): this is asked
+        // after every DATA chunk, and walking a run that only grows made each chunk cost the
+        // run (perf-1).
         if !starts {
             return None;
         }
-        let (&start, _) = self.frags.frags.first_key_value()?;
-        let (chain, _) = self.frags.run_at(start);
-        Some((chain.count, chain.bytes, chain.ends))
+        let (_, run) = self.frags.runs.first_key_value()?;
+        Some((run.count, run.bytes as usize, run.ends))
     }
 
     /// Whether every fragment of a message in partial delivery that is still to be read has
@@ -819,12 +1029,15 @@ impl UnorderedData {
 
     /// Whether the fragment under `key` follows a gap and does not begin a message.
     fn fix_headless(&mut self, key: u64) {
-        let headless = self.runs.frags.get(&key).is_some_and(|c| {
-            !c.beginning_fragment
-                && key
-                    .checked_sub(1)
-                    .is_none_or(|before| !self.runs.frags.contains_key(&before))
-        });
+        // Held and without the B bit after a gap: a run starts there that does not begin a
+        // message, and the run before it (if any) does not end just before it.
+        let headless = self.runs.run(key).is_some_and(|r| !r.begins)
+            && self
+                .runs
+                .runs
+                .range(..key)
+                .next_back()
+                .is_none_or(|(_, before)| before.last + 1 != key);
         if headless {
             self.headless.insert(key);
         } else {
@@ -835,20 +1048,29 @@ impl UnorderedData {
     /// The runs that may have changed around `key`, as candidates for partial delivery: a run
     /// that begins a message and does not end one.
     fn fix_around(&mut self, key: u64) {
-        let mut starts = vec![key, key + 1];
-        starts.extend(self.runs.run_start(key));
-        starts.extend(key.checked_sub(1).and_then(|k| self.runs.run_start(k)));
-        starts.extend(self.runs.run_start(key + 1));
-        for start in starts {
-            let bytes = (self.runs.cuts.contains(&start)
-                && self
-                    .runs
-                    .frags
-                    .get(&start)
-                    .is_some_and(|c| c.beginning_fragment))
-            .then(|| self.runs.run_at(start).0)
-            .filter(|run| !run.ends)
-            .map(|run| run.bytes);
+        // No allocation, and each start looked at once (they are often the same key): this
+        // runs for every unordered fragment.
+        let starts = [
+            Some(key),
+            Some(key + 1),
+            self.runs.run_start(key),
+            key.checked_sub(1).and_then(|k| self.runs.run_start(k)),
+            self.runs.run_start(key + 1),
+        ];
+        for (i, start) in starts.iter().enumerate() {
+            let Some(start) = *start else {
+                continue;
+            };
+            if starts[..i].contains(&Some(start)) {
+                continue;
+            }
+            let bytes = self
+                .runs
+                .run(start)
+                .is_some_and(|r| r.begins)
+                .then(|| self.runs.run_at(start).0)
+                .filter(|run| !run.ends)
+                .map(|run| run.bytes);
             self.candidates.set(start, bytes);
         }
         self.fix_headless(key);
@@ -861,11 +1083,10 @@ impl UnorderedData {
             self.keys.reset();
         }
         let key = self.key(chunk.tsn);
-        if self.runs.frags.contains_key(&key) {
+        if !self.runs.insert(key, chunk) {
             return false;
         }
         self.keys.note(key);
-        self.runs.insert(key, chunk);
         self.fix_around(key);
         true
     }
@@ -944,12 +1165,7 @@ impl UnorderedData {
     /// and ends one.
     fn complete_around(&self, tsn: u32) -> Option<(u64, u64)> {
         let start = self.runs.run_start(self.key(tsn))?;
-        if !self
-            .runs
-            .frags
-            .get(&start)
-            .is_some_and(|c| c.beginning_fragment)
-        {
+        if !self.runs.run(start).is_some_and(|r| r.begins) {
             return None;
         }
         let (run, last) = self.runs.run_at(start);
@@ -993,7 +1209,7 @@ impl UnorderedData {
 }
 
 /// What the queue's indexes hold of one message ([`ReassemblyQueue::note_ordered`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SetFacts {
     lowest: u64,
     highest: u64,
@@ -1042,11 +1258,11 @@ pub(crate) struct ReassemblyQueue {
     ordered_highest: BTreeSet<(u64, u64)>,
     ordered_headless: BTreeSet<(u64, u64)>,
     ordered_unfinished: BTreeSet<u64>,
-    ordered_noted: std::collections::HashMap<u64, SetFacts>,
+    ordered_noted: FxHashMap<u64, SetFacts>,
     /// The same of the unordered I-DATA messages.
     partial_highest: BTreeSet<(u64, u64)>,
     partial_headless: BTreeSet<(u64, u64)>,
-    partial_noted: std::collections::HashMap<u64, SetFacts>,
+    partial_noted: FxHashMap<u64, SetFacts>,
     /// The message of this stream in partial delivery, if one is (RFC 9260 6.9): at most one
     /// per stream, and no other message of the stream is read until it ends (RFC 6458 3.1.4).
     partial: Option<Partial>,
@@ -1091,10 +1307,10 @@ impl ReassemblyQueue {
             ordered_highest: BTreeSet::new(),
             ordered_headless: BTreeSet::new(),
             ordered_unfinished: BTreeSet::new(),
-            ordered_noted: std::collections::HashMap::new(),
+            ordered_noted: FxHashMap::default(),
             partial_highest: BTreeSet::new(),
             partial_headless: BTreeSet::new(),
-            partial_noted: std::collections::HashMap::new(),
+            partial_noted: FxHashMap::default(),
             partial: None,
             partial_aborted: None,
             orphans_dropped: 0,
@@ -1235,7 +1451,18 @@ impl ReassemblyQueue {
     /// (`ordered_headless`).
     fn note_ordered(&mut self, key: u64) {
         let noted = self.ordered.get(&key).map(|set| self.facts(set));
-        let old = self.ordered_noted.remove(&key);
+        self.note_ordered_facts(key, noted);
+    }
+
+    /// [`note_ordered`](Self::note_ordered) with the message's facts known (`None`: gone).
+    fn note_ordered_facts(&mut self, key: u64, noted: Option<SetFacts>) {
+        let old = self.ordered_noted.get(&key).copied();
+        // Unchanged facts change no index. Every fragment notes its message, and rewriting
+        // every index each time was most of what a fragment cost (the regression after perf-1:
+        // `handoff/sctp-reassembly-regression.md`); only what changed is rewritten.
+        if old == noted {
+            return;
+        }
         Self::reindex_set(
             key,
             old,
@@ -1246,30 +1473,38 @@ impl ReassemblyQueue {
         );
         match noted {
             Some(facts) => {
-                self.ordered_lowest.insert(key, 0, facts.lowest);
+                if old.is_none_or(|old| old.lowest != facts.lowest) {
+                    self.ordered_lowest.insert(key, 0, facts.lowest);
+                }
                 self.ordered_noted.insert(key, facts);
             }
             None => {
                 self.ordered_lowest.remove(key);
+                self.ordered_noted.remove(&key);
             }
         }
+        indexed(1);
     }
 
     /// As [`note_ordered`](Self::note_ordered), for an unordered I-DATA message, with its
     /// candidacy for partial delivery.
     fn note_partial(&mut self, key: u64) {
         let noted = self.unordered_partial.get(&key).map(|set| self.facts(set));
-        let old = self.partial_noted.remove(&key);
-        Self::reindex_set(
-            key,
-            old,
-            noted,
-            &mut self.partial_highest,
-            &mut self.partial_headless,
-            None,
-        );
-        if let Some(facts) = noted {
-            self.partial_noted.insert(key, facts);
+        let old = self.partial_noted.get(&key).copied();
+        if old != noted {
+            Self::reindex_set(
+                key,
+                old,
+                noted,
+                &mut self.partial_highest,
+                &mut self.partial_headless,
+                None,
+            );
+            match noted {
+                Some(facts) => self.partial_noted.insert(key, facts),
+                None => self.partial_noted.remove(&key),
+            };
+            indexed(1);
         }
         let bytes = self
             .unordered_partial
@@ -1282,18 +1517,34 @@ impl ReassemblyQueue {
 
     /// What the indexes hold of `set`, its TSNs as `tsn_keys` keys.
     fn facts(&self, set: &Assembly) -> SetFacts {
-        let key = |tsn: Option<u32>| tsn.map_or(u64::MAX, |tsn| self.tsn_keys.key32(tsn));
+        Self::facts_of(&self.tsn_keys, set)
+    }
+
+    /// [`facts`](Self::facts), the first and last fragments looked up once each (every
+    /// fragment notes its message).
+    fn facts_of(tsn_keys: &SerialKeys, set: &Assembly) -> SetFacts {
+        let key = |tsn: Option<u32>| tsn.map_or(u64::MAX, |tsn| tsn_keys.key32(tsn));
+        let (first, last) = (set.first(), set.last());
+        let (lowest, highest) = if set.by_fsn {
+            (set.lowest_tsn(), set.highest_tsn())
+        } else {
+            // Keyed by TSN: the first and last fragments are the lowest and highest TSN.
+            (first.map(|c| c.tsn), last.map(|c| c.tsn))
+        };
         SetFacts {
-            lowest: key(set.lowest_tsn()),
-            highest: key(set.highest_tsn()),
-            headless: set
-                .first()
+            lowest: key(lowest),
+            highest: key(highest),
+            headless: first
                 .filter(|c| !c.beginning_fragment && set.next_part.is_none())
-                .map(|c| self.tsn_keys.key32(c.tsn)),
-            unfinished: !set.is_complete(),
+                .map(|c| tsn_keys.key32(c.tsn)),
+            unfinished: !set.complete_between(first, last),
         }
     }
 
+    /// Moves the entries of the message under `key` in the indexes from what `old` says to
+    /// what `new` says, touching only those that differ. Each index holds an entry exactly when
+    /// the noted facts call for one (they are set and cleared together), so an unchanged fact's
+    /// entry is already right.
     fn reindex_set(
         key: u64,
         old: Option<SetFacts>,
@@ -1302,23 +1553,42 @@ impl ReassemblyQueue {
         headless: &mut BTreeSet<(u64, u64)>,
         unfinished: Option<&mut BTreeSet<u64>>,
     ) {
-        if let Some(old) = old {
-            highest.remove(&(old.highest, key));
-            if let Some(first) = old.headless {
-                headless.remove(&(first, key));
+        let old_highest = old.map(|o| o.highest);
+        let new_highest = new.map(|n| n.highest);
+        // The new entry first, then the old: a set holding one entry is not emptied (and its
+        // node freed) for every fragment.
+        if old_highest != new_highest {
+            if let Some(h) = new_highest {
+                highest.insert((h, key));
+                indexed(1);
+            }
+            if let Some(h) = old_highest {
+                highest.remove(&(h, key));
+                indexed(1);
             }
         }
-        if let Some(new) = new {
-            highest.insert((new.highest, key));
-            if let Some(first) = new.headless {
+        let old_headless = old.and_then(|o| o.headless);
+        let new_headless = new.and_then(|n| n.headless);
+        if old_headless != new_headless {
+            if let Some(first) = new_headless {
                 headless.insert((first, key));
+                indexed(1);
+            }
+            if let Some(first) = old_headless {
+                headless.remove(&(first, key));
+                indexed(1);
             }
         }
         if let Some(unfinished) = unfinished {
-            if new.is_some_and(|n| n.unfinished) {
-                unfinished.insert(key);
-            } else {
-                unfinished.remove(&key);
+            let was = old.is_some_and(|o| o.unfinished);
+            let is = new.is_some_and(|n| n.unfinished);
+            if was != is {
+                if is {
+                    unfinished.insert(key);
+                } else {
+                    unfinished.remove(&key);
+                }
+                indexed(1);
             }
         }
     }
@@ -1475,13 +1745,13 @@ impl ReassemblyQueue {
         }
 
         if chunk.unordered {
-            let tsn = chunk.tsn;
-            if self.unordered_chunks.contains(tsn) {
+            let (tsn, len) = (chunk.tsn, chunk.user_data.len());
+            // One lookup: the insertion refuses a TSN held already.
+            if !self.unordered_chunks.insert(chunk) {
                 return false;
             }
-            self.n_bytes += chunk.user_data.len();
+            self.n_bytes += len;
             self.placement_work += 1;
-            self.unordered_chunks.insert(chunk);
 
             // Find the message this chunk completes, if any, and append it to the
             // unordered array.
@@ -1513,9 +1783,13 @@ impl ReassemblyQueue {
             if let Some(s) = self.ordered.get_mut(&key)
                 && s.ssn == ssn
             {
-                let complete = s.push(chunk);
-                self.note_ordered(key);
-                return complete;
+                // A fragment held already changes nothing (its facts included).
+                if !s.push_fragment(chunk) {
+                    return false;
+                }
+                let facts = Self::facts_of(&self.tsn_keys, s);
+                self.note_ordered_facts(key, Some(facts));
+                return !facts.unfinished;
             }
 
             // If not found, create a new chunkSet and insert it in SSN order
@@ -2232,5 +2506,104 @@ impl ReassemblyQueue {
             && self.unordered.is_empty()
             && self.unordered_chunks.is_empty()
             && self.unordered_partial.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod runs_model_test {
+    use super::*;
+
+    /// A run as recomputed: last key, count, bytes, B of the first, E of the last.
+    type ModelRun = (u64, usize, u64, bool, bool);
+
+    /// The runs as the cut points define them (a run starts after a gap, at a beginning
+    /// fragment and after an ending one), recomputed from the fragments: first key ->
+    /// (last key, count, bytes, B of the first, E of the last).
+    fn recomputed(frags: &BTreeMap<u64, ChunkPayloadData>) -> BTreeMap<u64, ModelRun> {
+        let mut out = BTreeMap::new();
+        let mut current: Option<(u64, ModelRun)> = None;
+        for (&key, c) in frags {
+            let continues = current
+                .as_ref()
+                .is_some_and(|(_, r)| r.0 + 1 == key && !r.4 && !c.beginning_fragment);
+            let len = c.user_data.len() as u64;
+            if continues {
+                let (_, r) = current.as_mut().unwrap();
+                *r = (key, r.1 + 1, r.2 + len, r.3, c.ending_fragment);
+            } else {
+                if let Some((start, r)) = current.take() {
+                    out.insert(start, r);
+                }
+                current = Some((key, (key, 1, len, c.beginning_fragment, c.ending_fragment)));
+            }
+        }
+        if let Some((start, r)) = current {
+            out.insert(start, r);
+        }
+        out
+    }
+
+    /// Random insertions and removals (at the front, the back and the middle of runs), with and
+    /// without the byte sums: the runs kept are those the cut points define, and every query
+    /// answers as a recomputation does.
+    #[test]
+    fn the_runs_kept_are_the_runs_the_cut_points_define() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for case in 0..400 {
+            let mut runs = if case % 2 == 0 {
+                Runs::default()
+            } else {
+                Runs::with_sums()
+            };
+            let base = 1u64 << 40;
+            for step in 0..300 {
+                let key = base + next(64);
+                if next(3) == 0 {
+                    let expected = runs.frags.contains_key(&key);
+                    assert_eq!(
+                        expected,
+                        runs.remove(key).is_some(),
+                        "case {case} step {step}"
+                    );
+                } else {
+                    let len = 1 + next(4) as usize;
+                    let chunk = ChunkPayloadData {
+                        tsn: key as u32,
+                        beginning_fragment: next(5) == 0,
+                        ending_fragment: next(5) == 0,
+                        user_data: Bytes::from(vec![0u8; len]),
+                        ..Default::default()
+                    };
+                    let held = runs.frags.contains_key(&key);
+                    assert_eq!(!held, runs.insert(key, chunk), "case {case} step {step}");
+                }
+                let model = recomputed(&runs.frags);
+                let kept: BTreeMap<u64, ModelRun> = runs
+                    .runs
+                    .iter()
+                    .map(|(&k, r)| (k, (r.last, r.count, r.bytes, r.begins, r.ends)))
+                    .collect();
+                assert_eq!(model, kept, "case {case} step {step}");
+                let total: u64 = runs.frags.values().map(|c| c.user_data.len() as u64).sum();
+                assert_eq!(total, runs.bytes, "case {case} step {step}");
+                let probe = base + next(66);
+                let start = model.range(..=probe).next_back().map(|(&k, _)| k);
+                assert_eq!(start, runs.run_start(probe), "case {case} step {step}");
+                if let Some(start) = start {
+                    let (chain, last) = runs.run_at(start);
+                    let r = model[&start];
+                    assert_eq!(
+                        (r.0, r.1, r.2 as usize, r.4),
+                        (last, chain.count, chain.bytes, chain.ends)
+                    );
+                }
+            }
+        }
     }
 }
