@@ -3834,7 +3834,7 @@ impl Agent {
             ) {
             None
         } else {
-            self.best_pre_selection_pair()
+            None
         };
         if wanted == self.preselected_pair {
             return;
