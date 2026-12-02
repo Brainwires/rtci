@@ -673,7 +673,8 @@ impl RTCPeerConnection {
             .discard_local_candidates_during_ice_restart
             && !self.restart_needs_new_local_addresses_of(id, false)
         {
-            return ice_transport.get_local_candidates().map(Some);
+            // Not those withdrawn since they were gathered (their base went away).
+            return Ok(Some(ice_transport.get_describable_local_candidates()));
         }
         Ok(Some(
             ice_transport.get_restart_generation_local_candidates(),
@@ -687,7 +688,8 @@ impl RTCPeerConnection {
         if let Some(candidates) = self.restart_offered_local_candidates(active, offer)? {
             return Ok(candidates);
         }
-        let candidates = self.ice_transport().get_local_candidates()?;
+        // Not the withdrawn ones: a description made after the withdrawal does not name them.
+        let candidates = self.ice_transport().get_describable_local_candidates();
         // Two lite agents (RFC 8445 section 8.2, RFC 8839 sections 4.4.1.3 and 4.4.2.2): the
         // controlling agent's updated offer lists the local candidate of the pair it chose,
         // and the answer to it the local candidate its `a=remote-candidates` names.
@@ -1621,6 +1623,14 @@ impl RTCPeerConnection {
                     return Some(sd.clone());
                 };
                 let mut m = parsed.media_descriptions.remove(at);
+                // A candidate withdrawn since the description was created (its base went
+                // away: `withdraw_local_candidates_of_base`, RFC 8445 section 5.1.1.4) is not
+                // read back with it, so that no description signals it once it is gone. An
+                // answer to an ICE restart lists the candidates the restart keeps
+                // (`restart_offered_local_candidates`), and the application's driver learns
+                // which of them the host still has only once the answer is set and the
+                // restart's gathering begins.
+                self.drop_withdrawn_candidate_lines(&mut m, &candidates);
                 m = match add_candidates_to_media_descriptions(
                     &candidates,
                     m,
@@ -1642,6 +1652,44 @@ impl RTCPeerConnection {
         } else {
             None
         }
+    }
+
+    /// Removes from `m` (the default transport's section of a description read back) the
+    /// `a=candidate` lines of local candidates the agent has withdrawn. When none is left and
+    /// `candidates` (what the agent signals now) is empty too, `m=` / `c=` go back to the
+    /// dummy destination of a section without candidates (RFC 9429 section 5.2.1: port 9,
+    /// `c=IN IP4 0.0.0.0`), not the withdrawn candidate's.
+    fn drop_withdrawn_candidate_lines(
+        &self,
+        m: &mut MediaDescription,
+        candidates: &[RTCIceCandidate],
+    ) {
+        let withdrawn = self.ice_transport().withdrawn_local_candidates();
+        if withdrawn.is_empty() {
+            return;
+        }
+        let before = m.attributes.len();
+        m.attributes.retain(|a| {
+            a.key != ATTR_KEY_CANDIDATE
+                || !a
+                    .value
+                    .as_deref()
+                    .and_then(|value| unmarshal_candidate(value).ok())
+                    .is_some_and(|line| withdrawn.iter().any(|w| w.equal(&line)))
+        });
+        if m.attributes.len() == before
+            || !candidates.is_empty()
+            || m.media_name.port.value == 0
+            || m.attributes.iter().any(|a| a.key == ATTR_KEY_CANDIDATE)
+        {
+            return;
+        }
+        crate::peer_connection::sdp::set_default_destination(
+            m,
+            std::net::Ipv4Addr::UNSPECIFIED.into(),
+            9,
+        );
+        crate::peer_connection::sdp::set_tcp_connection(m, None);
     }
 
     /// The signaling state a description leads to (W3C webrtc-pc "set a session description",

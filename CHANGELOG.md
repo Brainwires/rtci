@@ -285,6 +285,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The answer to an ICE restart no longer lists the candidate of an address the answering
+  host lost** (`fix/answer-withdrawn-candidates`; RFC 8445 sections 5.1.1.4 and 9, RFC 9429
+  section 5.3.1). rtci 0.6.1 and earlier are affected. An answer to a restart lists the
+  candidates the restart keeps, written into it when it is created; a `PeerDriver` learns of the
+  restart only once the answer is set and its gathering begins, and then withdraws the candidate
+  of an address the host no longer has (`withdraw_local_candidates_of_base`). The answer read
+  back (`local_description`, what an application that does not trickle sends) still had the
+  withdrawn candidate's line, and its default destination (ParolNet PR #72: an answerer moved
+  from 127.0.0.1 and ::1 to ::1 answered with both). A description read back now leaves out the
+  lines of candidates withdrawn since it was created, its `m=` / `c=` follow the candidates still
+  signalled, and an offer or answer created after a withdrawal does not list the withdrawn
+  candidate. Tests: `src/peer_connection/mod.rs::a_restart_answer_read_back_leaves_out_a_candidate_withdrawn_after_it`,
+  `examples/stream-driver/tests/engine_gathering.rs::a_restart_answer_lists_only_the_addresses_the_host_has_now`.
 - **`rtci-sctp`: the SACK benches are back at 0.6.0's figures** (`fix/sctp-sack-cost-061`).
   The counter `AssociationStats::get_num_closed_window_gap_fills` (above) was a fourteenth u64
   in the stats `Association` holds inline; the bench gate measured

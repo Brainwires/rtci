@@ -4435,6 +4435,11 @@ impl RTCPeerConnection {
     /// engine runs through that address ends. A driver calls this when it stops gathering on
     /// an address. Returns how many candidates were withdrawn.
     ///
+    /// No description lists them from then on: one created later leaves them out, and one set
+    /// earlier (the answer to an ICE restart, which lists the candidates the restart keeps and
+    /// is set before a driver learns of the restart) is read back without their lines
+    /// ([`local_description`](Self::local_description) and the other description getters).
+    ///
     /// Withdrawn are the UDP candidates whose base is `base` (the host candidate and the
     /// server-reflexive candidates the engine gathered from it) and, when no other UDP host
     /// candidate of that transport is on the same IP address (the address itself is gone), the
@@ -6516,6 +6521,94 @@ mod tests {
             held,
             vec!["[::1]:5001".to_owned()],
             "the restart keeps the present address's candidate and drops the withdrawn one"
+        );
+    }
+
+    /// The addresses of a description's host candidate lines, in order.
+    fn host_candidate_addresses(sdp: &str) -> Vec<String> {
+        sdp.lines()
+            .filter_map(|l| l.trim().strip_prefix("a=candidate:"))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .filter(|f| f.len() >= 8 && f[7] == "host")
+            .map(|f| f[4].to_owned())
+            .collect()
+    }
+
+    // RFC 8445 sections 5.1.1.4 and 9, RFC 9429 section 5.3.1: the answer to an ICE restart
+    // lists the candidates the restart keeps (`restart_offered_local_candidates`). The answerer's
+    // driver learns of the restart only once the answer is set (its gathering begins), and then
+    // withdraws the candidate of an address the host lost (`withdraw_local_candidates_of_base`).
+    // The answer read back after that (what a non-trickle application sends) no longer lists it,
+    // its default destination is not that candidate's, and a description made afterwards does
+    // not list it either.
+    #[test]
+    fn a_restart_answer_read_back_leaves_out_a_candidate_withdrawn_after_it() {
+        let peer = || {
+            RTCPeerConnectionBuilder::new()
+                .with_setting_engine(
+                    SettingEngineBuilder::new()
+                        .with_tcp_candidate_gathering(false)
+                        .build(),
+                )
+                .build(Instant::now())
+                .unwrap()
+        };
+        let now = Instant::now();
+        let (mut offerer, mut answerer) = (peer(), peer());
+        offerer.create_data_channel("data", None).unwrap();
+        let offer = offerer.create_offer(None).unwrap();
+        offerer.set_local_description(now, offer.clone()).unwrap();
+        answerer.set_remote_description(now, offer).unwrap();
+        let answer = answerer.create_answer(None).unwrap();
+        answerer.set_local_description(now, answer.clone()).unwrap();
+        offerer.set_remote_description(now, answer).unwrap();
+        for candidate in [
+            "candidate:1 1 udp 2130706431 127.0.0.1 5000 typ host",
+            "candidate:2 1 udp 2130706175 ::1 5001 typ host",
+        ] {
+            answerer
+                .add_local_candidate(RTCIceCandidateInit {
+                    sdp_mline_index: Some(0),
+                    candidate: candidate.to_owned(),
+                    ..Default::default()
+                })
+                .expect("add local candidate");
+        }
+
+        offerer.restart_ice();
+        let offer = offerer.create_offer(None).unwrap();
+        offerer.set_local_description(now, offer.clone()).unwrap();
+        answerer.set_remote_description(now, offer).unwrap();
+        let answer = answerer.create_answer(None).unwrap();
+        assert_eq!(
+            host_candidate_addresses(&answer.sdp),
+            vec!["127.0.0.1".to_owned(), "::1".to_owned()],
+            "precondition: the restart's answer lists the candidates it keeps\n{}",
+            answer.sdp
+        );
+        answerer.set_local_description(now, answer).unwrap();
+        assert_eq!(
+            1,
+            answerer.withdraw_local_candidates_of_base("127.0.0.1:5000".parse().unwrap())
+        );
+
+        let read_back = answerer.local_description().expect("the answer").sdp;
+        assert_eq!(
+            host_candidate_addresses(&read_back),
+            vec!["::1".to_owned()],
+            "the withdrawn candidate is not read back with the answer\n{read_back}"
+        );
+        assert!(
+            read_back.contains("c=IN IP6 ::1"),
+            "the default destination is a candidate still signalled\n{read_back}"
+        );
+        // A description made after the withdrawal (no restart staged) does not list it.
+        let later = answerer.create_offer(None).unwrap();
+        assert_eq!(
+            host_candidate_addresses(&later.sdp),
+            vec!["::1".to_owned()],
+            "an offer made after the withdrawal\n{}",
+            later.sdp
         );
     }
 

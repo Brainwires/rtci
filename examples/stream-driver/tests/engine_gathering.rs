@@ -808,6 +808,95 @@ fn a_discarding_restart_offers_only_the_addresses_the_host_has_now() -> Result<(
     restart_after_losing_an_address(RestartBy::ApplicationDiscarding)
 }
 
+/// RFC8445-5.1.1.4-3, RFC8445-9-2, RFC 9429 section 5.3.1, on the answering side: a host with an
+/// IPv4 and an IPv6 address answers, loses the IPv4 address, and then answers its peer's ICE
+/// restart (the interface monitor off: the answerer learns of the change from the restart).
+/// The answer as the application reads it once its gathering is done (what a non-trickle
+/// application sends) lists the IPv6 host candidate alone, on the socket it had, and nothing of
+/// the lost address is trickled. The engine writes the kept candidates into the answer when it
+/// is created; the driver withdraws the lost one when the restart's gathering begins, after the
+/// answer is set.
+#[test]
+fn a_restart_answer_lists_only_the_addresses_the_host_has_now() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let v6: IpAddr = "2001:db8:1::7".parse()?;
+    runtime.net().set_interfaces(vec![
+        LocalInterface::new("eth0", A),
+        LocalInterface::new("eth1", v6).with_prefix_len(64),
+    ]);
+    runtime.net().set_preferred_source(A);
+    runtime.net().set_preferred_source(v6);
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let config = PeerDriverConfig::on_interfaces(AddressSelection::new())
+        .with_interface_check_interval(None);
+    let mut offerer = Peer::new(shared.clone(), B)?;
+    let mut answerer = peer_with(shared, vec![], config)?;
+    runtime.run(common::connect_and_exchange(
+        &mut offerer,
+        &mut answerer,
+        STEP,
+        10_000,
+    ))?;
+    let before = offered_hosts(&answerer)?;
+    let v6_host = *before
+        .iter()
+        .find(|h| h.ip() == v6)
+        .ok_or_else(|| format!("an IPv6 host candidate first: {before:?}"))?;
+    assert!(before.iter().any(|h| h.ip() == A), "{before:?}");
+
+    // The answering host loses its IPv4 address; the offerer restarts ICE.
+    runtime
+        .net()
+        .set_interfaces(vec![LocalInterface::new("eth1", v6).with_prefix_len(64)]);
+    offerer.collect();
+    answerer.collect();
+    offerer.outgoing.clear();
+    answerer.outgoing.clear();
+    offerer.driver.pc_mut().restart_ice();
+    let mut trickled: Vec<String> = Vec::new();
+    runtime.run(async {
+        negotiate(&mut offerer, &mut answerer)?;
+        for _ in 0..5 {
+            offerer.driver.step(STEP).await?;
+            answerer.driver.step(STEP).await?;
+            offerer.collect();
+            answerer.collect();
+            for candidate in std::mem::take(&mut answerer.outgoing) {
+                trickled.push(candidate.candidate.clone());
+                offerer.driver.pc_mut().add_remote_candidate(candidate)?;
+            }
+            for candidate in std::mem::take(&mut offerer.outgoing) {
+                answerer.driver.pc_mut().add_remote_candidate(candidate)?;
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    let answer = answerer
+        .driver
+        .pc()
+        .local_description()
+        .ok_or("the answer")?;
+    assert_eq!(
+        offered_hosts(&answerer)?,
+        vec![v6_host],
+        "the restart's answer lists the address the host has now, on its socket\n{}",
+        answer.sdp
+    );
+    assert!(
+        !answer.sdp.contains(&format!("c=IN IP4 {A}")),
+        "the default destination is not the lost address\n{}",
+        answer.sdp
+    );
+    let lost = A.to_string();
+    assert!(
+        !trickled
+            .iter()
+            .any(|c| c.split_whitespace().nth(4) == Some(lost.as_str())),
+        "nothing of the lost address is trickled: {trickled:?}"
+    );
+    Ok(())
+}
+
 /// A host with an IPv4 and an IPv6 address whose driver watches its interfaces, the engine's
 /// TURN allocation made from the IPv4 address (the server is IPv4), connected to `b`.
 fn turn_through_ipv4(runtime: &MockRuntime) -> Result<(Peer, Peer, Arc<Mutex<TurnServer>>)> {
