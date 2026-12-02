@@ -492,6 +492,10 @@ impl MdnsFamily {
     /// Offers the first waiting route to the socket: it and the send's result once the
     /// socket took or refused it, `Pending` (the route kept first) while it is not ready.
     fn poll_waiting(&mut self, cx: &mut Context<'_>) -> Poll<(MdnsWaiting, io::Result<usize>)> {
+        // MUTATION: a waiting route is never offered again.
+        if !cx.waker().will_wake(cx.waker()) || self.socket.is_some() {
+            return Poll::Pending;
+        }
         let Some((socket, _)) = &self.socket else {
             return Poll::Pending;
         };
