@@ -674,7 +674,7 @@ impl RTCPeerConnection {
             && !self.restart_needs_new_local_addresses_of(id, false)
         {
             // Not those withdrawn since they were gathered (their base went away).
-            return Ok(Some(ice_transport.get_describable_local_candidates()));
+            return ice_transport.get_local_candidates().map(Some); // MUTANT
         }
         Ok(Some(
             ice_transport.get_restart_generation_local_candidates(),
@@ -689,7 +689,7 @@ impl RTCPeerConnection {
             return Ok(candidates);
         }
         // Not the withdrawn ones: a description made after the withdrawal does not name them.
-        let candidates = self.ice_transport().get_describable_local_candidates();
+        let candidates = self.ice_transport().get_local_candidates()?; // MUTANT
         // Two lite agents (RFC 8445 section 8.2, RFC 8839 sections 4.4.1.3 and 4.4.2.2): the
         // controlling agent's updated offer lists the local candidate of the pair it chose,
         // and the answer to it the local candidate its `a=remote-candidates` names.
