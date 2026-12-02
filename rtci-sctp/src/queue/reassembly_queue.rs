@@ -1460,9 +1460,7 @@ impl ReassemblyQueue {
         // Unchanged facts change no index. Every fragment notes its message, and rewriting
         // every index each time was most of what a fragment cost (the regression after perf-1:
         // `handoff/sctp-reassembly-regression.md`); only what changed is rewritten.
-        if old == noted {
-            return;
-        }
+        // MUTATION (sctp-reassembly-regression): every entry rewritten for every fragment.
         Self::reindex_set(
             key,
             old,
@@ -1473,9 +1471,7 @@ impl ReassemblyQueue {
         );
         match noted {
             Some(facts) => {
-                if old.is_none_or(|old| old.lowest != facts.lowest) {
-                    self.ordered_lowest.insert(key, 0, facts.lowest);
-                }
+                self.ordered_lowest.insert(key, 0, facts.lowest);
                 self.ordered_noted.insert(key, facts);
             }
             None => {
@@ -1557,7 +1553,7 @@ impl ReassemblyQueue {
         let new_highest = new.map(|n| n.highest);
         // The new entry first, then the old: a set holding one entry is not emptied (and its
         // node freed) for every fragment.
-        if old_highest != new_highest {
+        if old.is_some() || new.is_some() {
             if let Some(h) = new_highest {
                 highest.insert((h, key));
                 indexed(1);
@@ -1569,7 +1565,7 @@ impl ReassemblyQueue {
         }
         let old_headless = old.and_then(|o| o.headless);
         let new_headless = new.and_then(|n| n.headless);
-        if old_headless != new_headless {
+        if old_headless.is_some() || new_headless.is_some() {
             if let Some(first) = new_headless {
                 headless.insert((first, key));
                 indexed(1);
@@ -1582,7 +1578,7 @@ impl ReassemblyQueue {
         if let Some(unfinished) = unfinished {
             let was = old.is_some_and(|o| o.unfinished);
             let is = new.is_some_and(|n| n.unfinished);
-            if was != is {
+            if was || is {
                 if is {
                     unfinished.insert(key);
                 } else {
