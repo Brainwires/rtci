@@ -2594,6 +2594,53 @@ impl Agent {
         Ok(())
     }
 
+    /// Forgets the local candidate whose transport address is `addr` (of `protocol`) when it
+    /// was never conveyed to the peer, and so never paired (RFC 8838 Section 10): as if it had
+    /// not been gathered, so that the same candidate gathered again later is a new one. For a
+    /// discarded ICE candidate pool (RFC 9429 Section 4.1.18: "any existing candidates will be
+    /// discarded, and new candidates will be gathered"). Not while an ICE restart is staged
+    /// (its undo record holds the candidates as they are). Returns whether it was forgotten;
+    /// [`Agent::withdraw_local_candidate`] is for a candidate that was conveyed.
+    pub fn forget_unconveyed_local_candidate(
+        &mut self,
+        addr: SocketAddr,
+        protocol: TransportProtocol,
+    ) -> bool {
+        if self.has_pending_restart() || self.restart_undo.is_some() {
+            return false;
+        }
+        let Some(index) = self.local_candidates.iter().position(|c| {
+            c.unconveyed && c.addr() == addr && c.network_type().to_protocol() == protocol
+        }) else {
+            return false;
+        };
+        if self.candidate_pairs.iter().any(|p| p.local_index == index)
+            || self
+                .pending_binding_requests
+                .iter()
+                .any(|r| r.local_index == index)
+            || self.triggered_queue.iter().any(|(l, _)| *l == index)
+        {
+            return false;
+        }
+        self.local_candidates.remove(index);
+        let shift = |i: &mut usize| {
+            if *i > index {
+                *i -= 1;
+            }
+        };
+        for p in self.candidate_pairs.iter_mut() {
+            shift(&mut p.local_index);
+        }
+        for r in self.pending_binding_requests.iter_mut() {
+            shift(&mut r.local_index);
+        }
+        for (l, _) in self.triggered_queue.iter_mut() {
+            shift(l);
+        }
+        true
+    }
+
     /// Withdraws the local candidate whose transport address is `addr` (of `protocol`): no
     /// session after the current one has it, and the current one keeps of it only what carries
     /// its data. For a relayed candidate whose allocation is to be let go (its server left the

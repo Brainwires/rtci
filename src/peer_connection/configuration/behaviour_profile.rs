@@ -1554,7 +1554,7 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     NotGoverned {
         setting: "SettingEngineBuilder::with_gathering_before_local_description",
         class: NotGovernedClass::Same,
-        note: "off: the engine sends nothing to a STUN or TURN server before the first local description (RFC 9429 4.1.1: pre-gathering only on request; 3.5.4; it keeps no candidate pool); libwebrtc starts gathering in SetLocalDescription too (pc/sdp_offer_answer.cc SdpOfferAnswerHandler::DoSetLocalDescription calls MaybeStartGathering @ a222406d). On: the STUN probes start when a host candidate is added",
+        note: "off: with an ICE candidate pool size of zero the engine sends nothing to a STUN or TURN server before the first local description (RFC 9429 4.1.1: pre-gathering only on request; 3.5.4); libwebrtc starts gathering in SetLocalDescription too (pc/sdp_offer_answer.cc SdpOfferAnswerHandler::DoSetLocalDescription calls MaybeStartGathering @ a222406d). On: the STUN probes start when a host candidate is added",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_turn_unauthenticated_allocations",

@@ -101,18 +101,19 @@ fn test_a_send_indication_carries_the_peer_address_and_the_data() -> Result<()> 
     client.close()
 }
 
-/// RFC 8656 §12.4, §12.5: once the channel is bound the data goes as ChannelData: the channel
-/// number, the length of the data without padding, the data, and padding to four bytes.
-#[test]
-fn test_data_on_a_bound_channel_goes_as_padded_channel_data() -> Result<()> {
+/// The ChannelData each payload goes as on a bound channel, over `transport_protocol`:
+/// checks the number, the length (the data's, without padding) and the data, and returns the
+/// message lengths.
+fn channel_data_lengths(transport_protocol: TransportProtocol) -> Result<Vec<(usize, usize)>> {
     let now = Instant::now();
     let server = TestServer::new()?;
-    let mut client = new_client(TransportProtocol::UDP)?;
+    let mut client = new_client(transport_protocol)?;
     let (relayed, bind) = binding(&server, &mut client, now)?;
     let number = channel_number_of(&bind)?;
     assert!((0x4000..=0x4FFF).contains(&number));
     server.succeed(&mut client, now, &bind)?;
 
+    let mut lengths = vec![];
     for payload in [&b""[..], b"a", b"ab", b"abc", b"abcd", b"abcde"] {
         client.relay(relayed)?.send_to(now, payload, peer())?;
         match sent(&mut client).as_slice() {
@@ -124,14 +125,37 @@ fn test_data_on_a_bound_channel_goes_as_padded_channel_data() -> Result<()> {
                     "the length leaves the padding out"
                 );
                 assert_eq!(&raw[4..4 + payload.len()], payload);
-                assert_eq!(raw.len() % 4, 0, "padded to a multiple of four");
-                assert_eq!(raw.len(), 4 + payload.len().div_ceil(4) * 4);
                 assert!(raw[4 + payload.len()..].iter().all(|b| *b == 0));
+                lengths.push((payload.len(), raw.len()));
             }
             other => panic!("expected one ChannelData, got {other:?}"),
         }
     }
-    client.close()
+    client.close()?;
+    Ok(lengths)
+}
+
+/// RFC 8656 §12.4, §12.5: once the channel is bound the data goes as ChannelData: the channel
+/// number, the length of the data without padding, the data, and over TCP and TLS padding to
+/// four bytes ("MUST be padded").
+#[test]
+fn test_data_on_a_bound_channel_goes_as_padded_channel_data() -> Result<()> {
+    for (payload, len) in channel_data_lengths(TransportProtocol::TCP)? {
+        assert_eq!(len % 4, 0, "padded to a multiple of four");
+        assert_eq!(len, 4 + payload.div_ceil(4) * 4);
+    }
+    Ok(())
+}
+
+/// RFC 8656 §12.5: "Over UDP, the padding is not required but MAY be included." Over UDP the
+/// client leaves it out (as libwebrtc does), 0 to 3 bytes less per relayed packet: the message
+/// is the header and the data.
+#[test]
+fn test_over_udp_channel_data_goes_without_padding() -> Result<()> {
+    for (payload, len) in channel_data_lengths(TransportProtocol::UDP)? {
+        assert_eq!(len, 4 + payload, "no padding over UDP");
+    }
+    Ok(())
 }
 
 /// RFC 8656 §12: the client is prepared to receive ChannelData on a channel as soon as it has

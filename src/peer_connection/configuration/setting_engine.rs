@@ -1217,15 +1217,15 @@ impl SettingEngineBuilder {
     ///
     /// RFC 9429 section 4.1.1: pre-gathering "MUST only occur upon application request, and
     /// therefore the default candidate pool size MUST be zero"; section 3.5.4 has gathering
-    /// begin with `set_local_description`. The engine keeps no candidate pool, so by default it
-    /// pre-gathers nothing, whatever `iceCandidatePoolSize`: a host candidate added before the
-    /// first local description gets its server-reflexive probes from `set_local_description`
-    /// on, and its TURN allocations too. On (an explicit request of the application), the
-    /// STUN probes start when the host candidate is added, as rtci 0.4 did (TURN still waits);
-    /// the candidates found are held until a description all the same (W3C webrtc-pc 5.6,
-    /// `[[EarlyCandidates]]`). libwebrtc starts gathering in `set_local_description` too
-    /// (`pc/sdp_offer_answer.cc` `SdpOfferAnswerHandler::DoSetLocalDescription`, which calls
-    /// `MaybeStartGathering`), unless a pool was asked for.
+    /// begin with `set_local_description` otherwise. So by default, with an ICE candidate pool
+    /// size of zero, a host candidate added before the first local description gets its
+    /// server-reflexive probes from `set_local_description` on, and no TURN allocation either
+    /// (the pool, `RTCConfigurationBuilder::with_ice_candidate_pool_size`, is the request that
+    /// starts both earlier). On, the probes start when the host candidate is added, as before
+    /// rtci 0.5 (TURN still waits); the candidates found are held until the description all
+    /// the same (W3C webrtc-pc 5.6, `[[EarlyCandidates]]`). libwebrtc gathers nothing before
+    /// `SetLocalDescription` without a pool either (`pc/sdp_offer_answer.cc`: gathering starts
+    /// from `SdpOfferAnswerHandler::DoSetLocalDescription`, which calls `MaybeStartGathering`).
     pub fn with_gathering_before_local_description(mut self, on: bool) -> Self {
         self.0.gathering_before_local_description = on;
         self

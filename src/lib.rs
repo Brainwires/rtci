@@ -405,10 +405,24 @@
 //! [`RTCPeerConnection::ice_transport_sections`]), signals each candidate the engine surfaces
 //! (`OnIceCandidateEvent`) to the peer, and ends a generation with an empty candidate. From a
 //! host candidate the engine gathers the rest by itself when it is configured to, from the first
-//! local description on (RFC 9429 section 3.5.4; what it finds for an ICE generation no local
-//! description represents yet waits for one, W3C webrtc-pc 5.6): the
+//! local description on (before it only with a candidate pool, below; RFC 9429 section 3.5.4;
+//! what it finds for an ICE generation no local description represents yet waits for one, W3C
+//! webrtc-pc 5.6): the
 //! server-reflexive candidates of the STUN servers, the TURN allocations, the ICE-TCP
 //! candidates (through the stream interface).
+//!
+//! ### Pre-gathering: the ICE candidate pool
+//!
+//! With [`RTCConfigurationBuilder::with_ice_candidate_pool_size`](peer_connection::configuration::RTCConfigurationBuilder::with_ice_candidate_pool_size)
+//! above zero (W3C `iceCandidatePoolSize`, RFC 9429 section 3.5.4) the engine starts its STUN
+//! requests and TURN allocations before the first `set_local_description`, from the host
+//! candidates the application adds before it, and hands everything gathered so far out at
+//! once when the description is set. To use it, add the host candidates of the connection's
+//! first transport right after building it (no `sdp_mid` is needed; nothing is surfaced
+//! until the description), then create and set the description when the call starts. The
+//! TURN allocations' two round trips and the STUN round trip leave the call set-up.
+//! The pool covers the connection's first transport only (the only one under `max-bundle`);
+//! later transports gather from the description on.
 //!
 //! ### A transport that needs new candidates
 //!

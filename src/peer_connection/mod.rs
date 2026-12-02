@@ -242,6 +242,7 @@
 //! [RFC 8445]: https://datatracker.ietf.org/doc/html/rfc8445
 //! [RFC 8831]: https://datatracker.ietf.org/doc/html/rfc8831
 
+pub(crate) mod candidate_pool;
 pub mod certificate;
 pub mod configuration;
 pub mod cryptex;
@@ -986,6 +987,8 @@ pub struct RTCPeerConnection {
     pub(crate) data_channel_coupling: priority::DataChannelCoupling,
     /// The engine's stream transports: its ICE-TCP candidates and their connections.
     pub(crate) streams: streams::EngineStreams,
+    /// The ICE candidate pool (`iceCandidatePoolSize`, RFC 9429 section 3.5.4).
+    pub(crate) candidate_pool: candidate_pool::CandidatePool,
     /// The engine's candidates waiting for a local description of their ICE generation (W3C
     /// webrtc-pc 5.6, `early_candidates`).
     pub(crate) early_candidates: early_candidates::EarlyCandidates,
@@ -1588,8 +1591,15 @@ impl RTCPeerConnection {
                 self.prepare_offered_receive(&offer);
             }
             self.after_local_description(sdp_type);
+            // RFC 9429 section 3.5.4: the first local description takes the ICE candidate
+            // pool, handing its candidates out at once; section 5.11: an answer discards what
+            // remains of it (`candidate_pool`).
+            if sdp_type != RTCSdpType::Rollback {
+                let parsed = self.local_description().and_then(|d| d.parsed);
+                self.take_candidate_pool(sdp_type == RTCSdpType::Answer, parsed.as_ref());
+            }
             // W3C 4.4.1.4: release early candidates; RFC 9429 3.5.4: gathering begins with the
-            // description (the server-reflexive probes that waited for it start).
+            // description (the probes and allocations that waited for it start).
             self.release_early_candidates();
             if sdp_type != RTCSdpType::Rollback {
                 // An IPv6-only host's NAT64 prefix query waited for the description too.
@@ -2021,9 +2031,15 @@ impl RTCPeerConnection {
         now: Instant,
         remote_description: RTCSessionDescription,
     ) -> Result<()> {
+        let is_answer = remote_description.sdp_type == RTCSdpType::Answer;
         let applied = self.set_remote_description_with_rollback(now, remote_description);
         if applied.is_ok() {
             self.discard_peer_identity_if_fingerprints_changed();
+            // RFC 9429 section 5.11: "If the description is of type "answer" and there are
+            // still remaining candidates in the ICE candidate pool, discard them."
+            if is_answer {
+                self.discard_remaining_candidate_pool();
+            }
         }
         applied
     }
@@ -4593,22 +4609,32 @@ impl RTCPeerConnection {
                     .zip(&new)
                     .any(|(a, b)| !crate::peer_connection::servers_in_force::same_url(a, b))
         };
+        // Before any local description an open candidate pool takes new servers and a new
+        // policy itself (RFC 9429 section 4.1.18: the pooled candidates are discarded and
+        // gathered anew from the new servers, or filtered): nothing it gathered was conveyed,
+        // and new credentials would orphan what it holds (`reconfigure_candidate_pool`).
+        let pool_takes_it = !self.local_description_was_set
+            && self.candidate_pool_reconfigurable(configuration.ice_candidate_pool_size);
         let gathering_started = self.local_description_was_set
-            || self
-                .pipeline_context
-                .transports
-                .ids()
-                .into_iter()
-                .any(|id| {
-                    !self
-                        .ice_transport_of(id)
-                        .agent
-                        .get_local_candidates()
-                        .is_empty()
-                });
+            || (!pool_takes_it
+                && self
+                    .pipeline_context
+                    .transports
+                    .ids()
+                    .into_iter()
+                    .any(|id| {
+                        !self
+                            .ice_transport_of(id)
+                            .agent
+                            .get_local_candidates()
+                            .is_empty()
+                    }));
         let needs_ice_restart = gathering_started
             && (servers_changed
                 || configuration.ice_transport_policy != self.configuration.ice_transport_policy);
+        let old_pool_size = self.configuration.ice_candidate_pool_size;
+        let policy_changed =
+            configuration.ice_transport_policy != self.configuration.ice_transport_policy;
 
         // Every check passed: the configuration is stored, and the ICE agent's transport
         // setting follows; candidates already added stay, and the new setting applies from
@@ -4658,6 +4684,10 @@ impl RTCPeerConnection {
             &mut self.configuration.ice_servers,
         );
         self.configuration.ice_servers = configuration.ice_servers;
+        // RFC 9429 section 4.1.18, W3C "set the configuration": before a local description a
+        // new pool size takes effect at once, and new servers discard the pooled candidates
+        // and gather anew from them (`candidate_pool`).
+        self.reconfigure_candidate_pool(old_pool_size, servers_changed, policy_changed);
         if needs_ice_restart {
             self.restart_ice();
             // Before any local description there are no described credentials to replace:

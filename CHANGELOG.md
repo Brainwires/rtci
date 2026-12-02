@@ -7,7 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
+  12.5: "Over UDP, the padding is not required but MAY be included"; audit row RFC8656-12.5-4).
+  0 to 3 bytes less per relayed packet; over TCP and TLS it stays padded (a MUST). libwebrtc
+  sends it unpadded over UDP (`p2p/base/turn_port.cc` `TurnEntry::Send`), and receivers take
+  the datagram's length (section 12.6). `rtci-turn`: `ChannelData::encode_unpadded`.
+  Performance: channeldata-unpadded
+
 ### Added
+
+- **The ICE candidate pool pre-gathers: with `iceCandidatePoolSize` above zero the engine
+  makes its TURN allocations and STUN requests before the first `set_local_description`, and
+  hands the candidates out at once when it is set** (`conf/perf-4-ice-pool-turn`; W3C webrtc-pc
+  4.2.1 and 4.4.1.5; RFC 9429 sections 3.5.4, 4.1.1, 4.1.18, 5.11; audit rows RFC9429-3.5.4-1,
+  -3.5.4-2 (were `n/a`), RFC9429-4.1.1-2, WEBRTC-4.4.1.5-11, WEBRTC-4.2.1-10 (0.5.0: "no pool
+  is kept"), new RFC9429-4.1.18-4 to -6 and RFC9429-5.11-15). Through 0.6.0 the size was only
+  stored, and nothing went to a server before the first local description whatever the size.
+  Now, with a non-zero size, the host candidates the application adds before the first local
+  description are the pool's bases: the engine allocates on its TURN servers and asks its STUN
+  servers from them, keeps the server-reflexive bindings alive (a Binding every 15 s, as every
+  such binding until ICE completes) and the allocations refreshed, and holds every candidate
+  gathered; the first local description hands them out at once, after the gathering state's
+  move to "gathering". A size changed before the description takes effect at once (to zero:
+  the pooled allocations are deleted), new servers discard the pool and gather from them, a new
+  candidate policy filters it (neither flags an ICE restart while the pool is open: nothing it
+  gathered was conveyed), an answer discards what the first description did not use, and
+  the pool serves the first exchange only. One component is pooled: the connection's first
+  transport, the only one under `max-bundle`; later components gather from the description, as
+  RFC 9429 3.5.4 allows when the pool is depleted. Default size 0: nothing changes without it
+  (the 0.5.0 rule, no request before the first local description, stands). To use it, add the
+  host candidates right after building the connection. `rtci-ice`:
+  `Agent::forget_unconveyed_local_candidate`.
+  Performance: ice-candidate-pool
 
 - `rtci-sctp`: `AssociationStats::get_num_closed_window_gap_fills`, the DATA chunks that arrived
   below the largest TSN received while the window last advertised was 0 (RFC 9260 6.2's case for
