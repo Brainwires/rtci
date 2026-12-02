@@ -57,6 +57,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The controlling ICE agent no longer nominates a lower-priority pair while a better one is
+  still being checked, just because both end-of-candidates indications are in**
+  (`fix/lost-address-and-loss`; RFC 8445 section 8.1.1, RFC 8838 section 14; audit rows
+  RFC8838-14-1, RFC8445-8.1.1-2). End-of-candidates ended the per-type wait outright, so a
+  relayed pair that became valid a moment before the server-reflexive pair's check was answered
+  (the check through a restricted-cone NAT waits for the peer's own check to open it) was
+  nominated, and a single nomination is final for the session: the test-environment cell
+  `nat_matrix_with_turn::fullcone_restricted` connected through TURN although the direct path
+  worked (run 46852037316). End-of-candidates now ends the wait only when no pair of higher
+  priority is Frozen, Waiting or In-Progress; otherwise the candidate types' waits (500 ms
+  server-reflexive, 2 s relayed by default) bound it as before end-of-candidates. Sessions
+  whose better pairs have all succeeded or failed nominate as before.
+
 - **A local address the host lost leaves nothing running behind it** (`fix/lost-address-and-loss`;
   RFC 8445 section 5.1.1.4, RFC 8656 section 8, RFC 6544 section 4.1, RFC 9429 section 5.7;
   audit rows RFC8656-8-2, RFC8445-5.1.1.4-3, RFC8445-5.1.1.4-1). `withdraw_local_candidates_of_base`

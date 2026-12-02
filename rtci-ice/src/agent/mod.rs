@@ -23,6 +23,8 @@ mod agent_nat_1to1_test;
 #[cfg(test)]
 mod agent_nomination_test;
 #[cfg(test)]
+mod agent_nomination_wait_test;
+#[cfg(test)]
 mod agent_open_rows_test;
 #[cfg(test)]
 mod agent_ported_test;
