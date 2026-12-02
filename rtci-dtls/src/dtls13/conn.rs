@@ -127,6 +127,27 @@ impl Ranges {
         if start >= end {
             return;
         }
+        // MUTATION S13 b: the whole set re-sorted and rebuilt on every range added.
+        if start < end {
+            let mut all: Vec<(usize, usize)> = self.map.iter().map(|(s, e)| (*s, *e)).collect();
+            all.push((start, end));
+            all.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = vec![];
+            for (s, e) in all {
+                range_step();
+                match merged.last_mut() {
+                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                    _ => merged.push((s, e)),
+                }
+            }
+            self.map.clear();
+            self.covered = 0;
+            for (s, e) in merged {
+                self.covered += e - s;
+                self.map.insert(s, e);
+            }
+            return;
+        }
         range_step();
         // The range that starts at or before `start`, if it reaches it.
         if let Some((&have_start, &have_end)) = self.map.range(..=start).next_back()
