@@ -464,3 +464,42 @@ fn messages_already_handed_out_go_before_messages_to_come() -> Result<()> {
     );
     Ok(())
 }
+
+/// A message of length 0 holds no bytes. When it is the least wanted, shedding used to drop it
+/// alone and report 0 bytes freed, and the endpoint, taking 0 for "nothing held", stopped
+/// trimming while this buffer still held a message's bytes (S13 a). Shedding now goes on past
+/// the empty messages to bytes, as the DTLS 1.3 reassembly does.
+#[test]
+fn shedding_goes_past_empty_messages_to_bytes() -> Result<()> {
+    let mut f = FragmentBuffer::new();
+    // Bytes of message 1, and two empty messages further ahead, the least wanted.
+    f.push(&fragment_record(0, 11, 100, 1, 0, &[0xee; 50]))?;
+    f.push(&fragment_record(
+        1,
+        14,
+        0,
+        MESSAGE_SEQUENCE_WINDOW - 1,
+        0,
+        &[],
+    ))?;
+    f.push(&fragment_record(
+        2,
+        14,
+        0,
+        MESSAGE_SEQUENCE_WINDOW - 2,
+        0,
+        &[],
+    ))?;
+    assert_eq!(f.cache.len(), 3);
+    assert_eq!(f.held(), 50);
+
+    assert_eq!(
+        f.shed_least_wanted(),
+        50,
+        "the bytes of message 1 are freed"
+    );
+    assert!(f.cache.is_empty(), "the empty messages went on the way");
+    assert_eq!(f.held(), 0);
+    assert_eq!(f.shed_least_wanted(), 0, "nothing is held");
+    Ok(())
+}

@@ -187,13 +187,18 @@ impl FragmentBuffer {
         self.cache.keys().copied().max_by_key(|seq| self.rank(*seq))
     }
 
-    /// Drops the least wanted message held whole, and returns the bytes that freed: what an
-    /// endpoint over its overall budget takes from its largest holder.
+    /// Drops the least wanted message held whole, and returns the bytes that freed (0 when
+    /// nothing is held): what an endpoint over its overall budget takes from its largest
+    /// holder. Messages that hold nothing (of length 0) go on the way, so that they cannot stop
+    /// the endpoint from taking bytes (as in `Conn13::shed_least_wanted_reassembly`).
     pub(crate) fn shed_least_wanted(&mut self) -> usize {
-        let Some(seq) = self.least_wanted() else {
-            return 0;
-        };
-        self.remove_message(seq).map_or(0, |frags| bytes_of(&frags))
+        while let Some(seq) = self.least_wanted() {
+            let freed = self.remove_message(seq).map_or(0, |frags| bytes_of(&frags));
+            if freed > 0 {
+                return freed;
+            }
+        }
+        0
     }
 
     /// Keeps the bytes held within [`MAX_BUFFERED_BYTES`] after a fragment for `seq` came in:

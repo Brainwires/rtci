@@ -2335,7 +2335,10 @@ fn a_completed_new_association_replaces_the_old_one() -> Result<()> {
 }
 
 /// RFC 9147 section 7: a handshake message that is discarded, here one beyond the window
-/// of messages taken out of order, is not acknowledged; one inside it is.
+/// of messages taken out of order, is not acknowledged. Nor is one inside it, buffered:
+/// a buffered message can still go (the reassembly bounds shed it), and an acknowledged record
+/// is never sent again (section 7.2), so records are acknowledged once what they hold has been
+/// processed (`dtls13/reassembly_robustness_test.rs::records_trimmed_from_reassembly_are_sent_again`).
 #[test]
 fn a_discarded_handshake_message_is_not_acknowledged() -> Result<()> {
     let mut pair = Pair::new(client_builder(), no_cookies())?;
@@ -2351,10 +2354,18 @@ fn a_discarded_handshake_message_is_not_acknowledged() -> Result<()> {
         epoch: 0,
         sequence: 40
     }));
-    assert!(noted.contains(&RecordNumber {
-        epoch: 0,
-        sequence: 41
-    }));
+    assert!(
+        !noted.contains(&RecordNumber {
+            epoch: 0,
+            sequence: 41
+        }),
+        "buffered, not processed: not acknowledged yet"
+    );
+    assert_eq!(
+        pair.server_conn().reassembly_seqs_for_test(),
+        [next + 1],
+        "the message inside the window is buffered"
+    );
     Ok(())
 }
 

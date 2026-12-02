@@ -59,6 +59,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the_ranges_between_fragments_count_toward_what_is_held}`,
   `rtci-dtls/src/endpoint.rs::{dtls13_junk_counts_toward_the_endpoint_total,
   dtls12_and_dtls13_associations_together_hold_at_most_the_endpoint_bound}`.
+- **The endpoint's reassembly bound is no longer stopped by a DTLS 1.2 message of length 0**
+  (`fix/dtls-hardening-2`, S13 a; RFC 6347 section 4.2.3; medium for a server endpoint, as S3).
+  rtci 0.6.0 and earlier with S3 are affected. A DTLS 1.2 association that shed its least wanted
+  message, an empty one, reported 0 bytes freed, and the endpoint took 0 for "nothing held" and
+  stopped trimming: one empty message under the furthest message sequence number of the
+  association holding the most kept the endpoint past `MAX_ENDPOINT_REASSEMBLY_BYTES` for every
+  later datagram. Shedding now goes on past the empty messages to bytes, as the DTLS 1.3
+  reassembly already did. Test:
+  `rtci-dtls/src/fragment_buffer/fragment_buffer_robustness_test.rs::shedding_goes_past_empty_messages_to_bytes`.
+- **DTLS 1.3 handshake fragments cost reassembly work in proportion to their number**
+  (`fix/dtls-hardening-2`, S13 b; RFC 9147 section 5.5; low). rtci 0.6.0 and earlier are
+  affected. The ranges of a message that had arrived were re-sorted and rebuilt, and every one
+  of them compared with the new fragment, on every fragment: one-byte fragments with gaps between
+  them cost work quadratic in their number, about 8,000 ranges for a 16 KiB unprotected message
+  that anyone spoofing the peer's address can send, and some 57,000 under the per-association
+  bound for the peer. The ranges are now an ordered map merged on insert: a fragment costs a
+  lookup and a step per range it joins or overlaps. Test:
+  `rtci-dtls/src/dtls13/reassembly_bound_test.rs::gapped_fragments_cost_work_in_proportion_to_their_number`
+  (4,096 gapped fragments looked at about 8 million ranges; bound 8,192, and 16,384 for the
+  fragments that fill the gaps).
+- **A forged unprotected fragment of the next DTLS 1.3 handshake message no longer locks the
+  genuine one out** (`fix/dtls-hardening-2`, S13 c; RFC 9147 section 5.5; medium: one spoofed
+  datagram, in handshakes with a HelloRetryRequest). rtci 0.6.0 and earlier are affected. The
+  first fragment of a message fixed its type and length, and the bytes it carried: a later
+  unprotected fragment that disagreed was dropped. After a HelloRetryRequest the client's DTLS 1.3
+  association reads the ServerHello from unprotected records (as a server's association does the
+  second ClientHello when the first came in fragments), so one forged fragment for that message, of another type or length or with other bytes, sent before the
+  genuine one, made the handshake wait until it timed out; and since a buffered fragment moved
+  the replay window of unprotected records, one with a record number far ahead made the genuine
+  records too old to be read at all. Now an unprotected fragment that disagrees with the
+  readings held starts a reading of its own (up to 8 per message, the one with the fewest bytes
+  going first, as DTLS 1.2 does since S3), a fragment goes into every reading it agrees with, the
+  first reading to complete and parse is the message (another complete one is tried when it does
+  not parse), and only a record that delivered a message, or repeated one (since S14: only one
+  that delivered a message), moves the window. A
+  protected fragment that disagrees is still an illegal_parameter (RFC 9147 section 5.5 SHOULD;
+  BoringSSL `dtls1_get_incoming_message`). Test:
+  `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out`.
+- **A forged repeat of a DTLS 1.3 hello no longer pushes the genuine handshake out of the replay
+  window** (`fix/dtls-hardening-3`, S14; RFC 9147 section 4.5.1; medium: one spoofed datagram, by
+  anyone who can send from the peer's address, off-path included, in handshakes with a
+  HelloRetryRequest). rtci 0.6.0 and earlier are affected. An unprotected handshake record that
+  repeated a message already taken moved the replay window of unprotected (epoch 0) records, and
+  a repeat needs nothing but an old message_seq: one forged copy of the first ClientHello with a
+  record number more than the window (64) ahead, arriving after the HelloRetryRequest, made the
+  genuine second ClientHello, and every retransmission of it, too old to be read, so the
+  handshake waited until it timed out; on the client, a forged repeat of the HelloRetryRequest
+  did the same to the ServerHello. Now only a record that delivered a message moves that window:
+  RFC 9147 section 4.5.1 says the window "MUST NOT be updated due to a received record until that
+  record has been deprotected successfully", an unprotected record proves nothing until it
+  delivers what was expected, and message_seq already tells a repeat apart (section 5.2). A
+  repeat still draws the answer again (section 5.8.1). BoringSSL records every epoch-0 record that
+  parses in its bitmap (`dtls_open_record`, `ssl/dtls_record.cc`, window 256), so it is no
+  ground here. Tests:
+  `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::{a_forged_repeat_of_the_first_client_hello_does_not_keep_the_second_out,
+  a_forged_repeat_of_the_hello_retry_request_does_not_keep_the_server_hello_out}`.
+- **DTLS 1.3 records are acknowledged once what they carry has been processed, so data the
+  reassembly bounds shed is sent again** (`fix/dtls-hardening-2`, S13 d; RFC 9147 section 7;
+  low: only past the reassembly bounds). rtci 0.6.0 and earlier with S3b are affected. A record
+  whose fragments were buffered was acknowledged at once; when the per-association or endpoint
+  bound then shed the message (junk on other associations can make a genuine handshake the one
+  that gives up bytes), the peer, which never sends an acknowledged record again (section 7.2:
+  a record "MUST" be treated as acknowledged "if it appears in any ACK"), retransmitted only
+  the rest, and the handshake waited until it timed out. Section 7 forbids acknowledging
+  fragments that were not processed or buffered ("Otherwise, deadlock can ensue"); a buffered
+  message here can still go, and an ACK cannot be taken back, so a record is now acknowledged
+  once every message it holds a fragment of has been processed. BoringSSL acknowledges on
+  buffering (`dtls1_process_handshake_fragments`) but never drops a buffered message. Behaviour
+  change: an ACK sent on a sign of disruption (section 7.1) names the records processed so far,
+  not those buffered behind a gap, so the peer sends those again with what was lost (section 7.3:
+  such ACKs are an optimisation; the flight is retransmitted in any case). Test:
+  `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::records_trimmed_from_reassembly_are_sent_again`;
+  `rfc8446_conformance_test.rs::a_discarded_handshake_message_is_not_acknowledged` now checks
+  that a buffered message is not acknowledged either.
 - **An SCTP peer's requests to reset every stream no longer copy the streams still to drain,
   once per request** (`fix/peer-cost-bounds`, S4 a; RFC 6525 section 5.2.2; low: a connected
   SCTP peer, so a data channel peer). rtci 0.6.0 and earlier are affected. An Outgoing SSN Reset
