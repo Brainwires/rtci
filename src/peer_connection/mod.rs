@@ -4313,7 +4313,8 @@ impl RTCPeerConnection {
             // announced (`OnIceCandidateEvent`, the local description) carries the ranked
             // priority.
             let unranked = streams::lone_priority_unranked(candidate_value);
-            let candidate_value = unranked.as_deref().unwrap_or(candidate_value);
+            // MUTANT (mut/driver-host-priority-1): the lone priority is kept as written.
+            let _ = unranked;
             // RFC 8305 section 4: a host address not seen before means the network changed,
             // and the history of server addresses is flushed.
             if is_host
