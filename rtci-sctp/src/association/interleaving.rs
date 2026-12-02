@@ -99,11 +99,12 @@ impl Association {
         // Advance peer_last_tsn. Drop only the chunks actually queued below the new point and
         // jump straight to it: stepping one TSN at a time let a FORWARD-TSN about 2^31 ahead
         // spin for billions of iterations.
-        while let Some(front) = self.payload_queue.front() {
+        // Mutation: the old loop, one TSN at a time up to the new cumulative TSN.
+        let mut tsn = self.peer_last_tsn;
+        while sna32lt(tsn, new_cumulative_tsn) {
+            tsn = tsn.wrapping_add(1);
             forward_step();
-            if !sna32lte(front, new_cumulative_tsn) || self.payload_queue.pop(front).is_none() {
-                break;
-            }
+            self.payload_queue.pop(tsn);
         }
         let prev_peer_last_tsn = self.peer_last_tsn;
         self.peer_last_tsn = new_cumulative_tsn;
