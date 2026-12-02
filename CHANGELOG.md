@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the setting off. Data from a relayed pair's remote candidate is still taken (section
   12.2). `rtci-ice`: `Agent::media_path`. Test:
   `agent_relay_policy_restart_test.rs::test_a_relayed_pair_carries_no_data_before_the_selection`.
+
 - **A DTLS server no longer asks for a second SRTP re-keying right after the peer's**
   (`feat/fast-setup-1`; RFC 5764 section 4.3, the re-keying rule of
   `SettingEngineBuilder::with_srtp_rekeying_dtls_client_first`). A key-lifetime warning about
