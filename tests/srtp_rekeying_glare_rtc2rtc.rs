@@ -287,13 +287,13 @@ impl World {
             path_delay: scenario.path_delay,
             delayed: vec![],
         };
-        for i in 0..2 {
+        for (i, peer) in world.peers.iter_mut().enumerate() {
             for k in 0..scenario.tracks {
-                let ssrc = world.peers[i].ssrc + 100 * k as u32;
-                let sender = world.peers[i]
+                let ssrc = peer.ssrc + 100 * k as u32;
+                let sender = peer
                     .pc
                     .add_track(audio_track(ssrc, &format!("audio-{i}-{k}")))?;
-                world.peers[i].senders.push(sender);
+                peer.senders.push(sender);
             }
         }
         world.peers[0].pc.create_data_channel("survives", None)?;
