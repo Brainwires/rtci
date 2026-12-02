@@ -35,6 +35,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   messages_already_handed_out_go_before_messages_to_come}`,
   `rtci-dtls/src/endpoint.rs::all_associations_together_hold_at_most_the_endpoint_bound`.
   Performance: dtls-reassembly-bounds
+- **What a DTLS 1.3 association holds for handshake reassembly counts toward the endpoint's
+  bound, and is bounded and evicted as in DTLS 1.2** (`fix/dtls13-bound-and-counter-tests`, S3b;
+  RFC 9147 sections 5.2 and 5.5; medium for a server endpoint, low per association). rtci 0.6.0
+  and earlier are affected. The DTLS 1.3 reassembly (`dtls13/conn.rs`) kept its own 512 KiB per
+  association outside the endpoint total that S3 added, so a client (or anyone sending from
+  addresses that each echo a cookie, one association per address and port) made the endpoint
+  hold 512 KiB more per association without limit. It is cheap junk: a DTLS 1.3 message takes
+  its whole length from its first fragment, so one byte claiming 16 KiB (unprotected, the
+  hellos' limit, which anyone spoofing the client's address can send before the handshake
+  completes) or 256 KiB (protected, the client itself) holds that much. Now a DTLS 1.3
+  association counts what it holds, its messages' lengths and the ranges of what has arrived
+  (one per gap between fragments), in the endpoint's `MAX_ENDPOINT_REASSEMBLY_BYTES` with its
+  DTLS 1.2 fragments, and the endpoint sheds from it as from a DTLS 1.2 association (its DTLS
+  1.2 fragments first, which nothing reads once DTLS 1.3 is in use). Per association it holds at
+  most `MAX_BUFFERED_BYTES` (896 KiB, BoringSSL's `SSL_MAX_HANDSHAKE_FLIGHT` = 7 messages of the
+  longest length, the bound S3 gave DTLS 1.2; a DTLS 1.3 flight with the longest certificate chain
+  taken, 256 KiB, is well within it), up from 512 KiB, and past it the messages furthest ahead of
+  the next expected one go first; a fragment of the least wanted message, arriving last, is
+  refused (it was refused before too, as any new message past 512 KiB was; a message already
+  held is no longer kept at the expense of the next expected one). Handshakes are unchanged below
+  the bounds. Tests: `rtci-dtls/src/dtls13/reassembly_bound_test.rs::{a_dtls13_association_holds_at_most_its_bound_and_drops_the_messages_furthest_ahead_first,
+  the_ranges_between_fragments_count_toward_what_is_held}`,
+  `rtci-dtls/src/endpoint.rs::{dtls13_junk_counts_toward_the_endpoint_total,
+  dtls12_and_dtls13_associations_together_hold_at_most_the_endpoint_bound}`.
 - **An SCTP peer's requests to reset every stream no longer copy the streams still to drain,
   once per request** (`fix/peer-cost-bounds`, S4 a; RFC 6525 section 5.2.2; low: a connected
   SCTP peer, so a data channel peer). rtci 0.6.0 and earlier are affected. An Outgoing SSN Reset

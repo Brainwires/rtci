@@ -89,8 +89,8 @@ const MAX_UNVERIFIED_ASSOCIATIONS: usize = 32;
 const UNVERIFIED_ASSOCIATION_LIFETIME: Duration =
     Duration::from_secs(2 * crate::conn::MAXIMUM_RETRANSMIT_INTERVAL.as_secs());
 
-/// Most handshake fragment bytes all of an endpoint's associations hold together: what its
-/// unverified associations alone may hold ([`MAX_UNVERIFIED_ASSOCIATIONS`] times
+/// Most handshake bytes all of an endpoint's associations hold together for reassembly, DTLS 1.2
+/// fragments and DTLS 1.3 messages alike: what its unverified associations alone may hold ([`MAX_UNVERIFIED_ASSOCIATIONS`] times
 /// [`MAX_BUFFERED_BYTES`](crate::fragment_buffer::MAX_BUFFERED_BYTES)), however many verified
 /// ones there are. BoringSSL bounds each connection only; an endpoint here holds any number of
 /// associations, one per address that has echoed a cookie, so the sum needs its own bound. Past
@@ -166,8 +166,10 @@ impl Endpoint {
     /// Keeps what the associations hold for reassembly within [`MAX_ENDPOINT_REASSEMBLY_BYTES`]:
     /// past it, the association holding the most drops its least wanted message, again until
     /// one association's bound ([`MAX_BUFFERED_BYTES`](crate::fragment_buffer::MAX_BUFFERED_BYTES))
-    /// below the overall one. That margin means a sender has to send that many bytes again
-    /// before the associations are walked again, so the walk costs no more than the bytes do.
+    /// below the overall one. That margin means a sender has to make the endpoint hold that many
+    /// bytes again before the associations are walked again, so the walk costs no more than the
+    /// bytes held do (a DTLS 1.3 message holds its whole length from its first fragment on, so
+    /// fewer datagrams claim them than in DTLS 1.2, a 16 KiB unprotected message per fragment).
     fn keep_reassembly_within_bound(&mut self) {
         if self.reassembly_bytes() <= MAX_ENDPOINT_REASSEMBLY_BYTES {
             return;
@@ -1833,6 +1835,206 @@ mod tests {
         );
 
         // Associations that go give their bytes back.
+        server.connections.clear();
+        assert_eq!(server.reassembly_bytes(), 0);
+        Ok(())
+    }
+
+    /// A DTLS 1.3 server association for `remote`, made as a client makes one: its
+    /// ClientHello, and with the cookie exchange the HelloRetryRequest and the ClientHello that
+    /// echoes its cookie (RFC 9147 section 5.1). The server has sent its flight and waits for
+    /// the client's, which never comes. Returns the message_seq the association expects next.
+    fn dtls13_server_association(
+        server: &mut Endpoint,
+        now: Instant,
+        remote: SocketAddr,
+    ) -> Result<u16> {
+        let client_config = crate::dtls13::handshake_test::client_builder().build(true, None)?;
+        let mut client = Endpoint::new(remote, TransportProtocol::UDP, None);
+        client.connect(now, server_addr(), Arc::new(client_config), None)?;
+        for _ in 0..4 {
+            while let Some(transmit) = client.poll_transmit() {
+                let _ = server.read(now, remote, None, transmit.message);
+            }
+            if let Some(v13) = server
+                .connections
+                .get(&remote)
+                .and_then(|conn| conn.v13.as_deref())
+            {
+                return Ok(v13.next_receive_seq_for_test());
+            }
+            while let Some(transmit) = server.poll_transmit() {
+                if transmit.transport.peer_addr == remote {
+                    let _ = client.read(now, server_addr(), None, transmit.message);
+                }
+            }
+        }
+        panic!("no DTLS 1.3 association for {remote}");
+    }
+
+    /// A server endpoint that speaks DTLS 1.3 (and 1.2), with the default cookie exchange.
+    fn dtls13_server() -> Result<Endpoint> {
+        let config = crate::dtls13::handshake_test::server_builder().build(false, None)?;
+        Ok(Endpoint::new(
+            server_addr(),
+            TransportProtocol::UDP,
+            Some(Arc::new(config)),
+        ))
+    }
+
+    /// One byte, at offset 1, of an unprotected Certificate `message_sequence` claiming the
+    /// longest length a DTLS 1.3 association takes unprotected (16 KiB): a DTLS 1.3 association
+    /// holds that much for it from its first fragment on.
+    fn dtls13_junk_datagram(record_sequence: u64, message_sequence: u16) -> BytesMut {
+        certificate_fragment_datagram(
+            record_sequence,
+            message_sequence,
+            crate::dtls13::conn::MAX_PLAINTEXT_MESSAGE,
+            1,
+            1,
+            0xee,
+        )
+    }
+
+    /// What a DTLS 1.3 association holds for reassembly counts toward the endpoint's total
+    /// (`MAX_ENDPOINT_REASSEMBLY_BYTES`), as a DTLS 1.2 association's fragments do: it used to
+    /// hold up to 512 KiB each outside it, so associations made one per address that echoes a
+    /// cookie held without limit together. Junk in every message_seq the association's window
+    /// takes is counted, and given back when the association goes.
+    #[test]
+    fn dtls13_junk_counts_toward_the_endpoint_total() -> Result<()> {
+        use crate::dtls13::conn::{MAX_PLAINTEXT_MESSAGE, MESSAGE_SEQ_WINDOW};
+        let mut server = dtls13_server()?;
+        let now = Instant::now();
+        let remote = client_addr();
+        let next = dtls13_server_association(&mut server, now, remote)?;
+        let before = server.connections[&remote].reassembly_bytes();
+        for ahead in 0..=MESSAGE_SEQ_WINDOW {
+            let _ = server.read(
+                now,
+                remote,
+                None,
+                dtls13_junk_datagram(1000 + u64::from(ahead), next + ahead),
+            );
+        }
+        let conn = &server.connections[&remote];
+        assert!(conn.is_dtls13());
+        let junk = usize::from(MESSAGE_SEQ_WINDOW + 1) * MAX_PLAINTEXT_MESSAGE;
+        assert!(
+            conn.reassembly_bytes() >= before + junk,
+            "the association holds the junk ({} bytes, {before} before)",
+            conn.reassembly_bytes()
+        );
+        assert_eq!(
+            server.reassembly_bytes(),
+            conn.reassembly_bytes(),
+            "the endpoint counts what its DTLS 1.3 association holds"
+        );
+        server.connections.clear();
+        assert_eq!(
+            server.reassembly_bytes(),
+            0,
+            "given back when the association goes"
+        );
+        Ok(())
+    }
+
+    /// DTLS 1.3 associations holding junk, then DTLS 1.2 associations each sent junk up to
+    /// their own bound, many more than the endpoint's bound holds: together they stay within
+    /// `MAX_ENDPOINT_REASSEMBLY_BYTES` after every datagram, the endpoint's count is the sum of
+    /// both versions', and once the DTLS 1.3 associations are among those holding the most they
+    /// give up bytes too, the messages furthest ahead first.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn dtls12_and_dtls13_associations_together_hold_at_most_the_endpoint_bound() -> Result<()> {
+        use crate::dtls13::conn::{MAX_PLAINTEXT_MESSAGE, MESSAGE_SEQ_WINDOW};
+        use crate::fragment_buffer::{MAX_BUFFERED_BYTES, MAX_HANDSHAKE_MESSAGE_LENGTH};
+        const CHUNK: usize = 16_000;
+        const DTLS13_ASSOCIATIONS: u16 = 16;
+        // Enough that, levelled from the largest down, the DTLS 1.2 associations hold less
+        // than a DTLS 1.3 association's junk (9 x 16 KiB): 240 x 896 KiB against 28 MiB.
+        const DTLS12_ASSOCIATIONS: u16 = 240;
+        let provider: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
+        let suites = [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+        let dtls12_config = config(provider, false, &suites)?;
+        let mut server = dtls13_server()?;
+        let now = Instant::now();
+        let address = |index: u16| SocketAddr::from(([127, 0, 0, 3], 10_000 + index));
+        let within = |server: &Endpoint| {
+            assert!(
+                server.reassembly_bytes() <= MAX_ENDPOINT_REASSEMBLY_BYTES,
+                "the endpoint holds at most {MAX_ENDPOINT_REASSEMBLY_BYTES} bytes ({} held)",
+                server.reassembly_bytes()
+            );
+        };
+
+        let mut junk13 = 0;
+        for index in 0..DTLS13_ASSOCIATIONS {
+            let remote = address(index);
+            let next = dtls13_server_association(&mut server, now, remote)?;
+            for ahead in 0..=MESSAGE_SEQ_WINDOW {
+                let datagram = dtls13_junk_datagram(1000 + u64::from(ahead), next + ahead);
+                let _ = server.read(now, remote, None, datagram);
+                within(&server);
+            }
+            let conn = &server.connections[&remote];
+            assert!(conn.is_dtls13());
+            junk13 = conn.reassembly_bytes();
+        }
+        assert!(junk13 >= usize::from(MESSAGE_SEQ_WINDOW + 1) * MAX_PLAINTEXT_MESSAGE);
+
+        let length = MAX_HANDSHAKE_MESSAGE_LENGTH;
+        let messages = (MAX_BUFFERED_BYTES / length) as u16;
+        let mut sent = 0;
+        for index in 0..DTLS12_ASSOCIATIONS {
+            let remote = address(DTLS13_ASSOCIATIONS + index);
+            let mut conn = DTLSConn::accept(dtls12_config.clone(), 0, 0)?;
+            server.adopt(&mut conn);
+            server.connections.insert(remote, conn);
+            let mut record_sequence = 0;
+            for message_sequence in 1..=messages {
+                // One byte short of complete.
+                for offset in (0..length - 1).step_by(CHUNK) {
+                    let fragment_length = CHUNK.min(length - 1 - offset);
+                    let datagram = certificate_fragment_datagram(
+                        record_sequence,
+                        message_sequence,
+                        length,
+                        offset,
+                        fragment_length,
+                        0xee,
+                    );
+                    record_sequence += 1;
+                    sent += fragment_length;
+                    let _ = server.read(now, remote, None, datagram);
+                    within(&server);
+                }
+            }
+        }
+        assert!(sent > 2 * MAX_ENDPOINT_REASSEMBLY_BYTES);
+        let counted: usize = server
+            .connections
+            .values()
+            .map(DTLSConn::reassembly_bytes)
+            .sum();
+        assert_eq!(
+            server.reassembly_bytes(),
+            counted,
+            "the endpoint's count is the sum of its associations', of both versions"
+        );
+        assert!(
+            counted >= MAX_ENDPOINT_REASSEMBLY_BYTES - 2 * MAX_BUFFERED_BYTES,
+            "the junk was held up to the bound ({counted} bytes held), not dropped on the way"
+        );
+        let held13: Vec<usize> = (0..DTLS13_ASSOCIATIONS)
+            .map(|index| server.connections[&address(index)].reassembly_bytes())
+            .collect();
+        assert!(
+            held13.iter().any(|held| *held < junk13),
+            "the DTLS 1.3 associations gave up bytes once they held the most: {held13:?} \
+             (each held {junk13})"
+        );
+
         server.connections.clear();
         assert_eq!(server.reassembly_bytes(), 0);
         Ok(())

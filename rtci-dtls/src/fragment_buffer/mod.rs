@@ -62,23 +62,70 @@ pub(crate) struct Fragment {
     data: Vec<u8>,
 }
 
+/// The bytes one association holds for handshake reassembly, counted as well in a total that
+/// every association of one endpoint shares (see [`Self::share`]): the DTLS 1.2 fragments of a
+/// [`FragmentBuffer`], and the messages a DTLS 1.3 association puts together
+/// (`dtls13::conn::Conn13`), so that the endpoint bounds both versions' together
+/// (`endpoint::MAX_ENDPOINT_REASSEMBLY_BYTES`). What is held is given back when it goes.
+pub(crate) struct ReassemblyCount {
+    held: usize,
+    /// The bytes held by every count that shares this counter.
+    total: Arc<AtomicUsize>,
+}
+
+impl Drop for ReassemblyCount {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.held, Ordering::Relaxed);
+    }
+}
+
+impl Default for ReassemblyCount {
+    fn default() -> Self {
+        ReassemblyCount {
+            held: 0,
+            total: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl ReassemblyCount {
+    /// Counts what is held in `total` from now on, with what other counts hold.
+    pub(crate) fn share(&mut self, total: Arc<AtomicUsize>) {
+        self.total.fetch_sub(self.held, Ordering::Relaxed);
+        total.fetch_add(self.held, Ordering::Relaxed);
+        self.total = total;
+    }
+
+    /// The counter shared (see [`Self::share`]).
+    pub(crate) fn total(&self) -> Arc<AtomicUsize> {
+        self.total.clone()
+    }
+
+    /// The bytes held.
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+
+    /// The bytes held are now `held`.
+    pub(crate) fn set(&mut self, held: usize) {
+        if held >= self.held {
+            self.total.fetch_add(held - self.held, Ordering::Relaxed);
+        } else {
+            self.total.fetch_sub(self.held - held, Ordering::Relaxed);
+        }
+        self.held = held;
+    }
+}
+
 pub(crate) struct FragmentBuffer {
     // map of MessageSequenceNumbers that hold slices of fragments
     cache: HashMap<u16, Vec<Fragment>>,
 
     current_message_sequence_number: u16,
 
-    /// The fragment bytes in `cache`.
-    held: usize,
-    /// The fragment bytes held by every buffer that shares this counter: those of one
-    /// endpoint's associations (see [`Self::share_total`]).
-    total: Arc<AtomicUsize>,
-}
-
-impl Drop for FragmentBuffer {
-    fn drop(&mut self) {
-        self.total.fetch_sub(self.held, Ordering::Relaxed);
-    }
+    /// The fragment bytes in `cache`, also counted with those of the endpoint's other
+    /// associations (see [`Self::share_total`]).
+    count: ReassemblyCount,
 }
 
 impl FragmentBuffer {
@@ -86,21 +133,23 @@ impl FragmentBuffer {
         FragmentBuffer {
             cache: HashMap::new(),
             current_message_sequence_number: 0,
-            held: 0,
-            total: Arc::new(AtomicUsize::new(0)),
+            count: ReassemblyCount::default(),
         }
     }
 
     /// Counts what this buffer holds in `total` from now on, with what other buffers hold.
     pub(crate) fn share_total(&mut self, total: Arc<AtomicUsize>) {
-        self.total.fetch_sub(self.held, Ordering::Relaxed);
-        total.fetch_add(self.held, Ordering::Relaxed);
-        self.total = total;
+        self.count.share(total);
+    }
+
+    /// The counter this buffer's bytes are counted in, with those of the buffers sharing it.
+    pub(crate) fn total(&self) -> Arc<AtomicUsize> {
+        self.count.total()
     }
 
     /// The fragment bytes held.
     pub(crate) fn held(&self) -> usize {
-        self.held
+        self.count.held()
     }
 
     /// Forgets every fragment, and the message sequence reached; the shared count stays shared.
@@ -111,18 +160,13 @@ impl FragmentBuffer {
     }
 
     fn set_held(&mut self, held: usize) {
-        if held >= self.held {
-            self.total.fetch_add(held - self.held, Ordering::Relaxed);
-        } else {
-            self.total.fetch_sub(self.held - held, Ordering::Relaxed);
-        }
-        self.held = held;
+        self.count.set(held);
     }
 
     /// Takes `seq` and its fragments out of the cache, and out of the bytes held.
     fn remove_message(&mut self, seq: u16) -> Option<Vec<Fragment>> {
         let frags = self.cache.remove(&seq)?;
-        self.set_held(self.held - bytes_of(&frags));
+        self.set_held(self.held() - bytes_of(&frags));
         Some(frags)
     }
 
@@ -156,7 +200,7 @@ impl FragmentBuffer {
     /// the least wanted messages go whole, and when `seq` is itself the least wanted, its newest
     /// fragment goes instead, so what came in last is what is refused.
     fn keep_within_bound(&mut self, seq: u16) {
-        while self.held > MAX_BUFFERED_BYTES {
+        while self.held() > MAX_BUFFERED_BYTES {
             let Some(victim) = self.least_wanted() else {
                 break;
             };
@@ -171,7 +215,7 @@ impl FragmentBuffer {
             if frags.is_empty() {
                 self.cache.remove(&seq);
             }
-            self.set_held(self.held - freed);
+            self.set_held(self.held() - freed);
         }
     }
 
@@ -293,7 +337,7 @@ impl FragmentBuffer {
             }
         }
         let after = bytes_of(frags);
-        self.set_held(self.held - before + after);
+        self.set_held(self.held() - before + after);
         self.keep_within_bound(seq);
     }
 

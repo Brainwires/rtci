@@ -42,13 +42,20 @@ pub(crate) const HANDSHAKE_KEYS_LINGER: Duration = Duration::from_secs(240);
 /// 5.8.2 sets none; a handshake over loopback would otherwise retransmit at once).
 pub(crate) const MINIMUM_MEASURED_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(100);
 /// The longest handshake message taken from plaintext records: the hellos.
-const MAX_PLAINTEXT_MESSAGE: usize = 16 * 1024;
+pub(crate) const MAX_PLAINTEXT_MESSAGE: usize = 16 * 1024;
 /// The longest handshake message taken at all (a certificate chain).
-const MAX_MESSAGE: usize = 256 * 1024;
+pub(crate) const MAX_MESSAGE: usize = 256 * 1024;
 /// How far ahead of the next expected message_seq a message is buffered.
-const MESSAGE_SEQ_WINDOW: u16 = 8;
-/// The most bytes of handshake messages under reassembly at once.
-const MAX_REASSEMBLY_BYTES: usize = 512 * 1024;
+pub(crate) const MESSAGE_SEQ_WINDOW: u16 = 8;
+/// The most bytes one association holds for handshake messages under reassembly, ranges of
+/// what has arrived included: the DTLS 1.2 bound
+/// ([`MAX_BUFFERED_BYTES`](crate::fragment_buffer::MAX_BUFFERED_BYTES), BoringSSL's
+/// `SSL_MAX_HANDSHAKE_FLIGHT` messages of the longest length), which holds a whole flight with
+/// the longest certificate chain taken ([`MAX_MESSAGE`]) several times over. Past it the
+/// messages furthest ahead go first, as in DTLS 1.2 (see `Conn13::keep_reassembly_within_bound`),
+/// and what every association of an endpoint holds, of either version, is bounded together
+/// (`endpoint::MAX_ENDPOINT_REASSEMBLY_BYTES`).
+pub(crate) const MAX_REASSEMBLY_BYTES: usize = crate::fragment_buffer::MAX_BUFFERED_BYTES;
 /// The most records an outgoing flight remembers having been sent in, for matching ACKs.
 const MAX_SENT_RECORDS: usize = 512;
 /// The most record numbers kept to acknowledge.
@@ -144,6 +151,13 @@ struct Reassembly {
     epoch: u64,
     data: Vec<u8>,
     received: Ranges,
+}
+
+/// The bytes a message under reassembly holds: its whole length, taken when its first
+/// fragment arrives, and the ranges of what has arrived (one per gap a sender leaves between
+/// fragments).
+fn reassembly_cost(message: &Reassembly) -> usize {
+    message.data.len() + message.received.0.len() * std::mem::size_of::<(usize, usize)>()
 }
 
 /// One message of an outgoing flight.
@@ -347,6 +361,9 @@ pub(crate) struct Conn13 {
     pub(crate) state: HandshakeState,
     next_receive_seq: u16,
     reassembly: BTreeMap<u16, Reassembly>,
+    /// What `reassembly` holds (see [`reassembly_cost`]), counted with what the endpoint's
+    /// other associations hold.
+    reassembly_count: crate::fragment_buffer::ReassemblyCount,
 
     // Sending the handshake.
     pub(crate) next_send_seq: u16,
@@ -500,6 +517,7 @@ impl Conn13 {
             state,
             next_receive_seq: 0,
             reassembly: BTreeMap::new(),
+            reassembly_count: crate::fragment_buffer::ReassemblyCount::default(),
             next_send_seq: 0,
             flight: None,
             post_handshake: vec![],
@@ -803,6 +821,28 @@ impl Conn13 {
     #[cfg(test)]
     pub(crate) fn next_receive_seq_for_test(&self) -> u16 {
         self.next_receive_seq
+    }
+
+    /// Reads the handshake fragments `content` as from a record numbered `number` that
+    /// deprotected (`authenticated`) or arrived in the clear, past the record layer: for the
+    /// tests of what reassembly holds. Whether a fragment of it was kept, or the alert it
+    /// drew.
+    #[cfg(test)]
+    pub(crate) fn read_handshake_record_for_test(
+        &mut self,
+        number: RecordNumber,
+        content: &[u8],
+        authenticated: bool,
+    ) -> std::result::Result<bool, u8> {
+        self.read_handshake_record(number, content, authenticated)
+            .map(|outcome| outcome.kept)
+            .map_err(|refusal| refusal.alert)
+    }
+
+    /// The message_seq of every message under reassembly, in order.
+    #[cfg(test)]
+    pub(crate) fn reassembly_seqs_for_test(&self) -> Vec<u16> {
+        self.reassembly.keys().copied().collect()
     }
 
     /// The connection ids this side takes records under, in the order they were handed out:
@@ -1819,6 +1859,91 @@ impl Conn13 {
         content: &[u8],
         authenticated: bool,
     ) -> std::result::Result<RecordOutcome, Refusal> {
+        let result = self.read_handshake_fragments(number, content, authenticated);
+        self.count_reassembly();
+        result
+    }
+
+    /// The bytes held for reassembly are counted afresh: a handful of messages
+    /// ([`MESSAGE_SEQ_WINDOW`]) at most.
+    fn count_reassembly(&mut self) {
+        let held = self.reassembly.values().map(reassembly_cost).sum();
+        self.reassembly_count.set(held);
+    }
+
+    /// How little message `message_seq` is wanted: 0 for the next expected one, then by how far
+    /// ahead it is. Older messages are not held (RFC 9147 section 5.2 discards them).
+    fn reassembly_rank(&self, message_seq: u16) -> u16 {
+        message_seq.wrapping_sub(self.next_receive_seq)
+    }
+
+    /// The message under reassembly that is least wanted (see [`Self::reassembly_rank`]).
+    fn least_wanted_reassembly(&self) -> Option<u16> {
+        self.reassembly
+            .keys()
+            .copied()
+            .max_by_key(|seq| self.reassembly_rank(*seq))
+    }
+
+    /// Keeps what is held for reassembly within [`MAX_REASSEMBLY_BYTES`] after a fragment of
+    /// `message_seq` came in, as DTLS 1.2 does (`FragmentBuffer::keep_within_bound`): the
+    /// messages least wanted go whole, furthest ahead first, and when `message_seq` is itself
+    /// the least wanted it goes, so what came in last is what is refused (a message is held as
+    /// one buffer of its length, so the fragment cannot be taken out alone). `false` when
+    /// `message_seq` went.
+    fn keep_reassembly_within_bound(&mut self, message_seq: u16) -> bool {
+        self.count_reassembly();
+        while self.reassembly_count.held() > MAX_REASSEMBLY_BYTES {
+            let Some(victim) = self.least_wanted_reassembly() else {
+                break;
+            };
+            self.reassembly.remove(&victim);
+            self.count_reassembly();
+            if victim == message_seq {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Counts what is held for reassembly in `total` from now on, with what the endpoint's
+    /// other associations hold.
+    pub(crate) fn share_reassembly_total(
+        &mut self,
+        total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        self.reassembly_count.share(total);
+    }
+
+    /// The bytes held for reassembly (see [`reassembly_cost`]).
+    pub(crate) fn reassembly_bytes(&self) -> usize {
+        self.reassembly_count.held()
+    }
+
+    /// Drops the message under reassembly that is least wanted, and returns the bytes that
+    /// freed (0 when nothing is held): what an endpoint over its overall bound takes from the
+    /// association holding the most. Messages that hold nothing (of length 0) go on the way,
+    /// so that they cannot stop the endpoint from taking bytes.
+    pub(crate) fn shed_least_wanted_reassembly(&mut self) -> usize {
+        let before = self.reassembly_count.held();
+        while let Some(victim) = self.least_wanted_reassembly() {
+            self.reassembly.remove(&victim);
+            self.count_reassembly();
+            if self.reassembly_count.held() < before {
+                break;
+            }
+        }
+        before - self.reassembly_count.held()
+    }
+
+    /// The handshake fragments of one record, put in their messages, and the messages that are
+    /// complete and next in order processed.
+    fn read_handshake_fragments(
+        &mut self,
+        number: RecordNumber,
+        content: &[u8],
+        authenticated: bool,
+    ) -> std::result::Result<RecordOutcome, Refusal> {
         let mut outcome = RecordOutcome::default();
         let fragments = match HandshakeFragment::parse_all(content) {
             Ok(fragments) => fragments,
@@ -1848,22 +1973,17 @@ impl Conn13 {
             if fragment.message_seq != self.next_receive_seq {
                 outcome.out_of_order = true;
             }
-            let buffered: usize = self.reassembly.values().map(|r| r.data.len()).sum();
             let entry = match self.reassembly.get_mut(&fragment.message_seq) {
                 Some(entry) => entry,
-                None => {
-                    if buffered + fragment.length > MAX_REASSEMBLY_BYTES {
-                        continue;
-                    }
-                    self.reassembly
-                        .entry(fragment.message_seq)
-                        .or_insert(Reassembly {
-                            handshake_type: fragment.handshake_type,
-                            epoch: number.epoch,
-                            data: vec![0; fragment.length],
-                            received: Ranges::default(),
-                        })
-                }
+                None => self
+                    .reassembly
+                    .entry(fragment.message_seq)
+                    .or_insert(Reassembly {
+                        handshake_type: fragment.handshake_type,
+                        epoch: number.epoch,
+                        data: vec![0; fragment.length],
+                        received: Ranges::default(),
+                    }),
             };
             // RFC 8446 section 5.1: "Handshake messages MUST NOT span key changes.
             // Implementations MUST verify that all messages immediately preceding a key change
@@ -1918,6 +2038,9 @@ impl Conn13 {
             }
             entry.data[start..end].copy_from_slice(fragment.fragment);
             entry.received.add(start, end);
+            if !self.keep_reassembly_within_bound(fragment.message_seq) {
+                continue;
+            }
             outcome.kept = true;
             let epoch = number.epoch;
 
