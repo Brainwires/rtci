@@ -671,6 +671,28 @@ pub fn reconfig_data_past_stored_requests(
     crate::Association::bench_data_past_stored_requests(requests, named, n, now)
 }
 
+/// Benchmarks (S4 a): `streams` streams each holding a message the application has not read,
+/// then `requests` requests of the peer for the reset of every stream, each kept for the
+/// streams still to drain. Returns the requests kept.
+pub fn reconfig_every_stream_requests_kept(
+    streams: u16,
+    requests: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_every_stream_requests_kept(streams, requests, now)
+}
+
+/// Benchmarks (S4 b): `streams` streams, then `rounds` rounds of: one stream sends, the peer
+/// asks for the reset of every stream of this side's, and answers this side's reset of every
+/// stream at once. Returns the answers taken.
+pub fn reconfig_every_stream_reset_answers(
+    streams: u16,
+    rounds: u32,
+    now: std::time::Instant,
+) -> Result<usize> {
+    crate::Association::bench_every_stream_reset_answers(streams, rounds, now)
+}
+
 /// Benchmarks (perf-1, Batch A): `n` received TSNs put in a fresh payload queue above a gap at
 /// the cumulative TSN plus one, each followed by the Gap Ack Blocks of the SACK that answers it
 /// (at most `room`). `alternate`: every other TSN, ascending (as many runs as TSNs); otherwise
