@@ -61,21 +61,18 @@ fn a_data_channel_session_negotiates_dtls_1_3() -> Result<()> {
         world.connect()?;
         world.ping_pong(&what)?;
         let now = world.now;
-        for i in 0..2 {
+        for (i, peer) in world.peers.iter_mut().enumerate() {
             assert_eq!(
-                world.peers[i].dtls_state(now),
+                peer.dtls_state(now),
                 RTCDtlsTransportState::Connected,
                 "{what}: peer {i}"
             );
-            let (version, cipher) = version_and_cipher(&mut world.peers[i], now);
+            let (version, cipher) = version_and_cipher(peer, now);
             assert_eq!(version, "FEFC", "{what}: peer {i}");
             assert_eq!(cipher, "TLS_AES_128_GCM_SHA256", "{what}: peer {i}");
             // The fingerprint check ran on the certificate of the DTLS 1.3 handshake.
-            assert!(
-                world.peers[i].remote_certificate().is_some(),
-                "{what}: peer {i}"
-            );
-            assert!(!world.peers[i].failed(), "{what}: peer {i}");
+            assert!(peer.remote_certificate().is_some(), "{what}: peer {i}");
+            assert!(!peer.failed(), "{what}: peer {i}");
         }
     }
     Ok(())
@@ -94,11 +91,11 @@ fn a_media_session_keys_srtp_from_dtls_1_3() -> Result<()> {
         world.connect()?;
         world.ping_pong("a media session under DTLS 1.3")?;
         let now = world.now;
-        for i in 0..2 {
-            let (version, _) = version_and_cipher(&mut world.peers[i], now);
+        for (i, peer) in world.peers.iter_mut().enumerate() {
+            let (version, _) = version_and_cipher(peer, now);
             assert_eq!(version, "FEFC", "peer {i}");
             assert_eq!(
-                world.peers[i].srtp_cipher(now),
+                peer.srtp_cipher(now),
                 "SRTP_AEAD_AES_256_GCM",
                 "peer {i}: use_srtp was answered in EncryptedExtensions"
             );
@@ -125,18 +122,14 @@ fn a_peer_without_tls_1_3_suites_gets_dtls_1_2() -> Result<()> {
             world.connect()?;
             world.ping_pong(&what)?;
             let now = world.now;
-            for i in 0..2 {
-                let (version, cipher) = version_and_cipher(&mut world.peers[i], now);
+            for (i, peer) in world.peers.iter_mut().enumerate() {
+                let (version, cipher) = version_and_cipher(peer, now);
                 assert_eq!(version, "FEFD", "{what}: peer {i}");
                 assert_eq!(
                     cipher, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
                     "{what}: peer {i}"
                 );
-                assert_eq!(
-                    world.peers[i].srtp_cipher(now),
-                    "SRTP_AEAD_AES_256_GCM",
-                    "{what}"
-                );
+                assert_eq!(peer.srtp_cipher(now), "SRTP_AEAD_AES_256_GCM", "{what}");
             }
         }
     }

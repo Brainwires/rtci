@@ -55,14 +55,14 @@ fn a_data_channel_session_is_set_up_without_use_srtp() -> Result<()> {
             answering_role.unwrap_or(RTCDtlsRole::Client),
             "{what}"
         );
-        for i in 0..2 {
+        for (i, peer) in world.peers.iter_mut().enumerate() {
             assert_eq!(
-                world.peers[i].dtls_state(now),
+                peer.dtls_state(now),
                 RTCDtlsTransportState::Connected,
                 "{what}: peer {i}"
             );
-            assert_eq!(world.peers[i].srtp_cipher(now), "", "{what}: peer {i}");
-            assert!(!world.peers[i].failed(), "{what}: peer {i}");
+            assert_eq!(peer.srtp_cipher(now), "", "{what}: peer {i}");
+            assert!(!peer.failed(), "{what}: peer {i}");
         }
     }
     Ok(())
@@ -80,8 +80,8 @@ fn a_media_session_negotiates_use_srtp() -> Result<()> {
         world.connect()?;
         world.ping_pong("a media session")?;
         let now = world.now;
-        for i in 0..2 {
-            assert_eq!(world.peers[i].srtp_cipher(now), GCM, "peer {i}");
+        for (i, peer) in world.peers.iter_mut().enumerate() {
+            assert_eq!(peer.srtp_cipher(now), GCM, "peer {i}");
         }
     }
     Ok(())
@@ -106,12 +106,8 @@ fn use_srtp_on_every_association_is_an_option() -> Result<()> {
                 1
             };
             let expected = if always[client] { GCM } else { "" };
-            for i in 0..2 {
-                assert_eq!(
-                    world.peers[i].srtp_cipher(now),
-                    expected,
-                    "{what}: peer {i}"
-                );
+            for (i, peer) in world.peers.iter_mut().enumerate() {
+                assert_eq!(peer.srtp_cipher(now), expected, "{what}: peer {i}");
             }
         }
     }
@@ -208,8 +204,8 @@ fn media_added_keeps_an_association_that_has_use_srtp() -> Result<()> {
         "a handshake record was sent"
     );
     let now = world.now;
-    for i in 0..2 {
-        assert_eq!(world.peers[i].srtp_cipher(now), GCM, "peer {i}");
+    for (i, peer) in world.peers.iter_mut().enumerate() {
+        assert_eq!(peer.srtp_cipher(now), GCM, "peer {i}");
     }
     Ok(())
 }
@@ -226,8 +222,8 @@ fn by_default_use_srtp_is_offered_on_every_association() -> Result<()> {
     world.connect()?;
     world.ping_pong("default settings")?;
     let now = world.now;
-    for i in 0..2 {
-        assert_eq!(world.peers[i].srtp_cipher(now), GCM, "peer {i}");
+    for (i, peer) in world.peers.iter_mut().enumerate() {
+        assert_eq!(peer.srtp_cipher(now), GCM, "peer {i}");
     }
     Ok(())
 }
@@ -271,9 +267,9 @@ fn as_the_dtls_server_the_engine_takes_aes_gcm_from_a_client_that_lists_aes_cm_f
         world.ping_pong("a media session")?;
         let now = world.now;
         assert_eq!(world.peers[0].dtls_role(now), RTCDtlsRole::Server);
-        for i in 0..2 {
+        for (i, peer) in world.peers.iter_mut().enumerate() {
             assert_eq!(
-                world.peers[i].srtp_cipher(now),
+                peer.srtp_cipher(now),
                 expected,
                 "server preference {server_preference:?}: peer {i}"
             );

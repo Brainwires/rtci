@@ -34,9 +34,9 @@ fn the_dtls_handshake_negotiates_the_webrtc_alpn_identifier() -> Result<()> {
         );
         world.connect()?;
         world.ping_pong(&what)?;
-        for i in 0..2 {
+        for (i, peer) in world.peers.iter_mut().enumerate() {
             assert_eq!(
-                world.peers[i].pc.dtls_application_protocol(),
+                peer.pc.dtls_application_protocol(),
                 Some("webrtc"),
                 "{what}: peer {i}"
             );
@@ -61,14 +61,14 @@ fn a_peer_without_alpn_still_connects() -> Result<()> {
             world.connect()?;
             world.ping_pong(&what)?;
             let now = world.now;
-            for i in 0..2 {
+            for (i, peer) in world.peers.iter_mut().enumerate() {
                 assert_eq!(
-                    world.peers[i].dtls_state(now),
+                    peer.dtls_state(now),
                     RTCDtlsTransportState::Connected,
                     "{what}: peer {i}"
                 );
                 assert_eq!(
-                    world.peers[i].pc.dtls_application_protocol(),
+                    peer.pc.dtls_application_protocol(),
                     None,
                     "{what}: peer {i}"
                 );

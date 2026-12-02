@@ -162,13 +162,13 @@ fn assert_new_association(
         anyhow::bail!("{err}; {}", sent.join("; "));
     }
     let now = world.now;
-    for i in 0..2 {
+    for (i, peer) in world.peers.iter_mut().enumerate() {
         assert_eq!(
-            world.peers[i].dtls_state(now),
+            peer.dtls_state(now),
             RTCDtlsTransportState::Connected,
             "{what}: peer {i}"
         );
-        assert!(!world.peers[i].failed(), "{what}: peer {i}");
+        assert!(!peer.failed(), "{what}: peer {i}");
     }
     assert_eq!(world.peers[0].dtls_role(now), a_role, "{what}");
     Ok(())
@@ -339,13 +339,13 @@ fn a_successor_is_connected_whichever_agent_wins_the_ice_role_conflict() -> Resu
                     == Some(new_certificate.dtls_certificate.certificate[0].as_ref())
         })?;
         let now = world.now;
-        for i in 0..2 {
+        for (i, peer) in world.peers.iter_mut().enumerate() {
             assert_eq!(
-                world.peers[i].dtls_state(now),
+                peer.dtls_state(now),
                 RTCDtlsTransportState::Connected,
                 "{what}: peer {i}"
             );
-            assert!(!world.peers[i].failed(), "{what}: peer {i}");
+            assert!(!peer.failed(), "{what}: peer {i}");
         }
         let role = |peer: &Peer| {
             peer.pc

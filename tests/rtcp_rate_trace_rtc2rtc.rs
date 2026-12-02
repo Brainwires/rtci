@@ -333,16 +333,16 @@ impl World {
                 message: data,
             });
         }
-        for i in 0..2 {
-            while let Some(event) = self.peers[i].pc.poll_event() {
+        for (i, peer) in self.peers.iter_mut().enumerate() {
+            while let Some(event) = peer.pc.poll_event() {
                 if let RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) = event {
                     if state == RTCPeerConnectionState::Failed {
                         bail!("peer {i} failed");
                     }
-                    self.peers[i].connected = state == RTCPeerConnectionState::Connected;
+                    peer.connected = state == RTCPeerConnectionState::Connected;
                 }
             }
-            while self.peers[i].pc.poll_read().is_some() {}
+            while peer.pc.poll_read().is_some() {}
         }
         Ok(())
     }
