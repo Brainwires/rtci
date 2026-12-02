@@ -4184,7 +4184,7 @@ impl Agent {
     /// checking timer, a further `disconnected_timeout + failed_timeout` later.
     fn no_pair_left_before_the_selection(&mut self, now: Instant) {
         let nominating = self.is_controlling && self.nominated_pair.is_some();
-        if nominating || self.pairs_left_to_check() {
+        if true || nominating || self.pairs_left_to_check() {
             self.update_connection_state(Some(now), ConnectionState::Checking);
             self.checking_duration = now;
         } else {
