@@ -874,7 +874,9 @@ impl RTCPeerConnection {
                 || self
                     .ice_transport_of(transport)
                     .agent
-                    .get_selected_candidate_pair()
+                    // RFC 8445's selection, not the pair data goes on before it: the binding
+                    // is kept until ICE has completed.
+                    .get_nominated_candidate_pair()
                     .is_some();
             if completed || self.is_closed() {
                 self.streams.srflx.probes[index].refresh = None;
@@ -1481,7 +1483,9 @@ impl RTCPeerConnection {
                 || self
                     .ice_transport_of(transport)
                     .agent
-                    .get_selected_candidate_pair()
+                    // RFC 8445's selection, not the pair data goes on before it: the binding
+                    // is kept until ICE has completed.
+                    .get_nominated_candidate_pair()
                     .is_some();
             if settled {
                 self.streams.srflx.probes[index].kept = None;
@@ -1992,7 +1996,24 @@ mod tests {
         let mut pair = Pair::new(offerer, answerer);
         pair.connect().unwrap();
         drain(&mut pair.offerer, &mut commands);
-        assert!(closed(&commands), "closed once ICE has completed");
+        // `connected` can come before ICE completes (data before the selection, RFC 8445
+        // section 12.1, the W3C selected pair): until the nomination the binding stays open.
+        if pair
+            .offerer
+            .ice_transport()
+            .agent
+            .get_nominated_candidate_pair()
+            .is_none()
+        {
+            assert!(!closed(&commands), "open while ICE has not completed");
+        }
+        let completed = pair
+            .run_until(Duration::from_secs(5), |p| {
+                drain(&mut p.offerer, &mut commands);
+                closed(&commands)
+            })
+            .unwrap();
+        assert!(completed, "closed once ICE has completed");
     }
 
     /// The SOFTWARE attribute of the first server-reflexive Binding request the engine's

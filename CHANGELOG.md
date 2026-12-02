@@ -9,6 +9,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Data goes on the first valid ICE pair, before the nomination, by default; that pair is
+  the selected candidate pair, `connected` comes with it, and the DTLS handshake starts on it**
+  (`feat/fast-setup-3`; RFC 8445 section 12.1, W3C webrtc-pc 5.6; audit rows RFC8445-12.1-1,
+  RFC8842-6-1, WEBRTC-5.6.4-7, WEBRTC-5.6-14, WEBRTC-5.6-24). RFC 8445 section 12.1: "An ICE
+  agent MAY send data on any valid pair before selected pairs have been produced for the data
+  stream." `SettingEngineBuilder::with_ice_data_before_nomination` is now on by default (it was
+  on only in the `Chrome` profile; `StrictRfc` keeps it off), and the pair data goes on before
+  the nomination is the transport's selected candidate pair, as W3C webrtc-pc has it
+  (`getSelectedCandidatePair`: "the selected candidate pair on which packets are sent";
+  `connected`: "has found a usable connection") and as libwebrtc does (its selected connection
+  is the best writable one, nominated or not: `p2p/base/basic_ice_controller.cc`
+  `ShouldSwitchConnection` / `ReadyToSend`; `p2p_transport_channel.cc`
+  `ComputeIceTransportState`). So `OnSelectedCandidatePairChange` comes for it, the ICE
+  transport is `connected`, and the DTLS client sends its ClientHello on it without waiting for
+  the controlling agent's nomination; behind NATs, where the nomination of a server-reflexive
+  pair waits 500 ms, the data channel is open before the nomination comes
+  (`tests/ice_data_before_selection_rtc2rtc.rs`). The nomination then confirms the pair (no
+  second event; `rtci_ice::Event::SelectedCandidatePairNominated`, new, and the pair's
+  statistics say `nominated`) or moves to the pair it selects (one more
+  `OnSelectedCandidatePairChange`). Consent on the pair is kept while data goes on it (RFC
+  7675), relayed pairs are excepted (they wait for their channel, `feat/fast-setup-2`), and it
+  happens only before a pair was selected in the ICE session, not during an ICE restart that
+  keeps its previous path, and not with candidate-pair proposals (webrtc-extensions 7: the
+  application picks the pair). When the pair goes and no other is valid, the transport is
+  `checking` again. What keeps RFC 8445's selection (now `rtci_ice::Agent::
+  get_nominated_candidate_pair`, new): the `a=remote-candidates` and default-destination
+  lines of later descriptions (RFC 8839), the end of server-reflexive keepalives and of unused
+  TURN connections once ICE completes. `with_ice_data_before_nomination(false)` restores the
+  previous form: nothing is sent, selected or `connected` before the nomination. perf-2's first
+  form of this (reporting `connected` without a selected pair) broke 40 tests that read
+  `connected` as "a pair is selected", which W3C says it is.
+  Performance: ice-data-before-selection
+
+- **A peer connection's DTLS server answers the first ClientHello: no cookie exchange over
+  ICE, one round trip less per handshake** (`feat/fast-setup-1`; RFC 9147 section 5.1, RFC 6347
+  section 4.2.1; audit rows RFC9147-5.1-7, RFC6347-4.2.1-15). The peer connection's DTLS server
+  (the offerer, as a rule: an answer to `actpass` takes `active`) answered every first
+  ClientHello with a HelloRetryRequest carrying a cookie (DTLS 1.3) or a HelloVerifyRequest
+  (DTLS 1.2), and the client sent its ClientHello again. RFC 9147 section 5.1: "If the server is
+  being operated in an environment where amplification is not a problem, e.g., where ICE
+  [RFC8445] has been used to establish bidirectional connectivity, the server MAY be configured
+  not to perform a cookie exchange." The connection's DTLS server takes datagrams only from the
+  remote candidate of a valid pair, an address an ICE check was answered from with the peer's
+  password (RFC 8445 section 12.2), which is what the cookie proves. libwebrtc's server never
+  runs the exchange (BoringSSL `ssl/tls13_server.cc` `do_send_hello_retry_request`: "Although a
+  server could HelloRetryRequest with PAKEs to request a cookie, we never do so"; no
+  HelloVerifyRequest is built anywhere in `ssl/`; BoringSSL `main` at `18d1ab4f`, 2026-12-02).
+  Now the ClientHello (about 1.4 KB with the post-quantum key share) is sent once and the
+  connection is up at least one round trip sooner, to DTLS `connected` and to an open data
+  channel. `SettingEngineBuilder::with_dtls_cookie_exchange(true)` and the `StrictRfc` profile
+  keep the exchange; `rtci-dtls` used on its own keeps it on by default
+  (`ConfigBuilder::with_cookie_exchange`), as RFC 9147 section 5.1's "The default SHOULD be that
+  the exchange is performed" asks of a server that knows nothing of its transport. A client is
+  prepared for the exchange either way. New: `SettingEngineBuilder::with_dtls_cookie_exchange`,
+  behaviour-profile row `dtls.cookie-exchange`. Tests: `tests/dtls_cookie_exchange_rtc2rtc.rs`.
+  Performance: dtls-cookie-over-ice
+
+- **Data before the ICE selection goes only on pairs whose local candidate is not relayed**
+  (`feat/fast-setup-2`; RFC 8445 sections 12.1 and 7.2.1, RFC 8656 section 3.7; audit rows
+  RFC8445-12.1-1, RFC8445-7.2.1-3, RFC8656-3.7-1). With
+  `SettingEngineBuilder::with_ice_data_before_nomination(true)` (on in the `Chrome` profile)
+  data went on the best valid pair, a relayed one included, before a pair was selected; the
+  engine binds a relayed pair's TURN channel only once the pair is selected (7.2.1: "it is
+  RECOMMENDED that the agent defer creation of a TURN channel until ICE completes"), so that
+  data went as Send indications, and a 1200-byte DTLS record as an IPv6 Send indication
+  exceeds the 1280-byte path MTU a TURN client MUST assume (RFC 8656 section 3.7). Now the
+  best valid pair whose local candidate is not relayed carries it (a peer-reflexive one counts
+  as its base's type); a connection with only relayed valid pairs sends at the selection, as
+  with the setting off. Data from a relayed pair's remote candidate is still taken (section
+  12.2). `rtci-ice`: `Agent::media_path`. Test:
+  `agent_relay_policy_restart_test.rs::test_a_relayed_pair_carries_no_data_before_the_selection`.
+
+- **A DTLS server no longer asks for a second SRTP re-keying right after the peer's**
+  (`feat/fast-setup-1`; RFC 5764 section 4.3, the re-keying rule of
+  `SettingEngineBuilder::with_srtp_rekeying_dtls_client_first`). A key-lifetime warning about
+  the keys a new association was about to replace (raised while the client's re-keying
+  handshake ran, and taken after it completed) set the transport's re-keying wish again, and
+  the server offered one more new association about 40 ms after the client's had given it new
+  keys. The connection's one-round-trip-shorter DTLS start (above) moved the warnings into that
+  window (`tests/srtp_rekeying_glare_rtc2rtc.rs::packets_under_the_new_keys_before_the_handshake_completes_are_held_not_dropped`:
+  4 associations instead of 3). Now the wish is dropped when a handshake gives new keys, and a
+  warning raised before the keys in use were installed asks for nothing.
 - **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
   12.5: "Over UDP, the padding is not required but MAY be included"; audit row RFC8656-12.5-4).
   0 to 3 bytes less per relayed packet; over TCP and TLS it stays padded (a MUST). libwebrtc

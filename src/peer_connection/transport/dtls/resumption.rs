@@ -88,7 +88,8 @@ pub(crate) const SESSION_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// flight intervals (RFC 9147 section 5.8.2: 1.5 times the round trip time ICE measured, or
 /// 400 ms) from the moment its own handshake was due, then runs a full handshake. A leader
 /// that started no later than the waiter completes a DTLS 1.3 handshake with a cookie
-/// exchange in about 2.5 round trips.
+/// exchange in about 2.5 round trips, and without one (the default over ICE,
+/// `SettingEngineBuilder::with_dtls_cookie_exchange`) in about 1.5.
 pub(crate) const LEADER_WAIT_FLIGHTS: u32 = 3;
 /// The longest a client transport waits for the leader's handshake, whatever its flight
 /// interval: the round trip time ICE measured is one sample, which a peer that answers

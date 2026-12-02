@@ -250,6 +250,11 @@ fn once_ice_selected_a_pair_descriptions_name_it() -> Result<()> {
     world.run("the connection", |peers| {
         peers.iter().all(|p| p.connected && p.channel_open)
     })?;
+    // RFC 8839 sections 4.3.4 and 4.4.1.2.2 name the pair ICE selected, the nominated one
+    // (RFC 8445 section 8.1.1). Data, and so `connected` and the open channel, may come before
+    // the nomination (RFC 8445 section 12.1; the W3C selected pair is the one data goes on):
+    // the nomination is waited for.
+    world.run("settle", |_| false).ok();
 
     let offer = world.peers[0].pc.create_offer(None)?;
     assert_eq!(
@@ -332,6 +337,11 @@ fn answer_to_an_offer_naming_the_other_candidate(
     world.run("the connection", |peers| {
         peers.iter().all(|p| p.connected && p.channel_open)
     })?;
+    // RFC 8839 sections 4.3.4 and 4.4.1.2.2 name the pair ICE selected, the nominated one
+    // (RFC 8445 section 8.1.1). Data, and so `connected` and the open channel, may come before
+    // the nomination (RFC 8445 section 12.1; the W3C selected pair is the one data goes on):
+    // the nomination is waited for.
+    world.run("settle", |_| false).ok();
 
     let selected = selected_local(&world.peers[1]).expect("the answerer selected a pair");
     let offer = world.peers[0].pc.create_offer(None)?;
@@ -567,6 +577,11 @@ fn a_later_offer_lists_the_selected_candidate_alone_when_asked() -> Result<()> {
     world.run("the connection", |peers| {
         peers.iter().all(|p| p.connected && p.channel_open)
     })?;
+    // RFC 8839 sections 4.3.4 and 4.4.1.2.2 name the pair ICE selected, the nominated one
+    // (RFC 8445 section 8.1.1). Data, and so `connected` and the open channel, may come before
+    // the nomination (RFC 8445 section 12.1; the W3C selected pair is the one data goes on):
+    // the nomination is waited for.
+    world.run("settle", |_| false).ok();
     let offer = world.peers[0].pc.create_offer(None)?;
     let candidates = attributes(&offer.sdp, "candidate");
     assert_eq!(candidates.len(), 1, "{}", offer.sdp);

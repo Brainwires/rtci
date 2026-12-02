@@ -438,6 +438,12 @@ pub enum Event {
     ///
     /// Media should be sent on this pair from now on.
     SelectedCandidatePairChange(Box<Candidate>, Box<Candidate>),
+    /// The pair data already went on before the nomination
+    /// ([`AgentConfig::send_data_before_nomination`]: it was announced with
+    /// [`Event::SelectedCandidatePairChange`]) was selected by the nomination (RFC 8445
+    /// Section 8.1.1), local and remote candidate: the pair in use did not change, so no
+    /// second `SelectedCandidatePairChange` comes; it is now nominated.
+    SelectedCandidatePairNominated(Box<Candidate>, Box<Candidate>),
     /// Emitted when the ICE role switches due to a role conflict (RFC 8445 §7.3.1.1).
     /// The bool is `true` if the agent is now controlling, `false` if now controlled.
     RoleChange(bool),
@@ -553,6 +559,17 @@ pub struct Agent {
     /// When the controlling agent nominated `nominated_pair`.
     pub(crate) nomination_started: Option<Instant>,
     pub(crate) selected_pair: Option<usize>,
+    /// The pair data goes on before any pair is selected, with
+    /// [`AgentConfig::send_data_before_nomination`] (RFC 8445 Section 12.1): the "selected
+    /// candidate pair" of W3C webrtc-pc until the nomination selects one. See
+    /// [`Agent::update_preselection`].
+    pub(crate) preselected_pair: Option<usize>,
+    /// When the next consent request on `preselected_pair` goes (RFC 7675 Section 5.1: data
+    /// goes on the pair, so its consent is kept fresh).
+    pub(crate) preselected_consent_at: Option<Instant>,
+    /// Whether a pair was selected in this ICE session (since the last `start`): Section 12.1
+    /// lets data go on a valid pair only "before selected pairs have been produced".
+    pub(crate) selection_produced: bool,
     /// The selected pair's path at the moment an ICE restart was applied, kept until the
     /// restart selects a pair (or the agent fails or closes). See [`Agent::media_path`].
     pub(crate) previous_media_path: Option<MediaPath>,
@@ -861,6 +878,9 @@ impl Agent {
             declined_nominations: Vec::new(),
             nomination_started: None,
             selected_pair: None,
+            preselected_pair: None,
+            preselected_consent_at: None,
+            selection_produced: false,
             previous_media_path: None,
             retired_media_path: None,
             previous_generation: None,
@@ -1800,7 +1820,10 @@ impl Agent {
             && self
                 .find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
                 .is_none();
-        self.read_datagram(msg, mdns_socket.then_some(destination))
+        let now = msg.now;
+        let result = self.read_datagram(msg, mdns_socket.then_some(destination));
+        self.update_preselection(self.clock.max(now));
+        result
     }
 
     /// The host's network may have changed: it woke from sleep, a link came up or changed, an
@@ -2995,19 +3018,53 @@ impl Agent {
 
     /// The best valid pair's path, when data may be sent before a pair is selected. A lite
     /// agent has no valid pair before a nomination (Section 12.1.1).
+    ///
+    /// Only pairs whose local candidate is not relayed carry data before the selection: a
+    /// relayed pair carries data once it is selected, when its TURN channel is bound. RFC 8445
+    /// Section 7.2.1 has an agent defer binding channels until ICE completes ("it is
+    /// RECOMMENDED that the agent defer creation of a TURN channel until ICE completes"), and
+    /// without the channel data would go as Send indications, where a 1200-byte DTLS record
+    /// exceeds the 1280-byte path MTU RFC 8656 Section 3.7 has a TURN client assume over IPv6
+    /// ("the application MUST assume a Path MTU (PMTU) of 1280 bytes"). A relay-only
+    /// connection starts its data at the selection, as without this setting.
     fn valid_media_path(&self) -> Option<MediaPath> {
+        let pair = &self.candidate_pairs[self.best_pre_selection_pair()?];
+        Some(self.path_of(pair.local_index, pair.remote_index))
+    }
+
+    /// The pair [`Agent::valid_media_path`] sends on: with
+    /// [`AgentConfig::send_data_before_nomination`], the highest-priority valid pair whose
+    /// local candidate is not relayed (a learned one counts as its base's type).
+    fn best_pre_selection_pair(&self) -> Option<usize> {
         if !self.send_data_before_nomination {
             return None;
         }
-        let pair = &self.candidate_pairs[self.get_best_valid_candidate_pair()?];
-        Some(self.path_of(pair.local_index, pair.remote_index))
+        self.candidate_pairs
+            .iter()
+            .enumerate()
+            .filter(|&(index, p)| {
+                p.state == CandidatePairState::Succeeded
+                    && p.valid
+                    && !p.removed
+                    && self.path_local_type(p.local_index) != CandidateType::Relay
+                    // RFC 7675 Section 5.1: no data once consent has expired.
+                    && self.pair_consent(index).is_some_and(|consent| {
+                        self.clock.saturating_duration_since(consent) < self.consent_expiry()
+                    })
+            })
+            // The first of equal priorities, as `get_best_valid_candidate_pair`.
+            .fold(None, |best: Option<(usize, u64)>, (index, p)| match best {
+                Some((_, priority)) if priority >= p.priority() => best,
+                _ => Some((index, p.priority())),
+            })
+            .map(|(index, _)| index)
     }
 
     /// The type of the local candidate [`Agent::media_path`] leaves from, found the way
     /// `media_path` finds the path. A learned (peer-reflexive) local candidate is of its base's
     /// type: its packets leave from that candidate's base (RFC 8445 Section 7.2.5.3.1).
     fn media_path_local_type(&self) -> Option<CandidateType> {
-        if let Some(pair_index) = self.get_selected_pair() {
+        if let Some(pair_index) = self.get_selected_pair().or(self.preselected_pair) {
             return Some(self.path_local_type(self.candidate_pairs[pair_index].local_index));
         }
         if self.previous_media_path.is_some() {
@@ -3017,8 +3074,8 @@ impl Agent {
             let pair = self.candidate_pairs[self.nominated_pair?];
             return Some(self.path_local_type(pair.local_index));
         }
-        if self.valid_media_path().is_some() {
-            let pair = self.candidate_pairs[self.get_best_valid_candidate_pair()?];
+        if let Some(pair_index) = self.best_pre_selection_pair() {
+            let pair = self.candidate_pairs[pair_index];
             return Some(self.path_local_type(pair.local_index));
         }
         None
@@ -3140,8 +3197,13 @@ impl Agent {
     }
 
     /// Returns the selected pair (local_candidate, remote_candidate) or none
+    ///
+    /// Before a pair is selected, with [`AgentConfig::send_data_before_nomination`], the pair
+    /// data goes on (W3C webrtc-pc `getSelectedCandidatePair`: "the selected candidate pair on
+    /// which packets are sent"; libwebrtc's selected connection, chosen before the nomination).
+    /// [`Agent::get_nominated_candidate_pair`] is the pair RFC 8445 selected.
     pub fn get_selected_candidate_pair(&self) -> Option<(&Candidate, &Candidate)> {
-        if let Some(pair_index) = self.get_selected_pair() {
+        if let Some(pair_index) = self.get_selected_pair().or(self.preselected_pair) {
             let candidate_pair = &self.candidate_pairs[pair_index];
             Some((
                 &self.local_candidates[candidate_pair.local_index],
@@ -3150,6 +3212,17 @@ impl Agent {
         } else {
             None
         }
+    }
+
+    /// The pair RFC 8445 selected (Section 8.1.1: a nominated valid pair), local and remote
+    /// candidate; `None` before the nomination, when [`Agent::get_selected_candidate_pair`]
+    /// may already name the pair data goes on.
+    pub fn get_nominated_candidate_pair(&self) -> Option<(&Candidate, &Candidate)> {
+        let pair = &self.candidate_pairs[self.get_selected_pair()?];
+        Some((
+            &self.local_candidates[pair.local_index],
+            &self.remote_candidates[pair.remote_index],
+        ))
     }
 
     /// The highest-priority pair that is still usable, whether or not it has been nominated.
@@ -3531,6 +3604,14 @@ impl Agent {
             self.conclude_lite_to_lite(now);
         }
 
+        // Connected through the pair data goes on before the selection: the nomination still
+        // runs to its end (the state is `Connected`, so the `Checking` branch above does not
+        // see it), and the pair's consent is kept fresh while data goes on it.
+        if self.selected_pair.is_none() && self.preselected_pair.is_some() {
+            self.expire_unanswered_nomination(now);
+            self.preselected_keepalive(now);
+        }
+
         if self.selected_pair.is_some() && self.validate_selected_pair(now) {
             if self.lite && (!self.is_controlling || self.remote_lite) {
                 self.lite_keepalive(now);
@@ -3545,6 +3626,7 @@ impl Agent {
         ) {
             self.maybe_nominate(now);
             self.run_ta(now);
+            self.update_preselection(now);
             self.update_checklist_failure(now);
         }
 
@@ -3577,6 +3659,16 @@ impl Agent {
         // Connected: the next consent request, or the moment its silence counts.
         if let Some(at) = self.selected_pair_deadline() {
             by(at);
+        }
+        // Connected through the pair data goes on before the selection: its next consent
+        // request, and the moment its consent expires.
+        if let Some(pair_index) = self.preselected_pair {
+            if let Some(at) = self.preselected_consent_at {
+                by(at);
+            }
+            if let Some(consent) = self.pair_consent(pair_index) {
+                by(consent + self.consent_expiry());
+            }
         }
         // Connecting (and a lite agent always): a periodic look at the state.
         if self.selected_pair.is_none() || self.lite {
@@ -3632,7 +3724,14 @@ impl Agent {
     }
 
     pub(crate) fn set_selected_pair(&mut self, now: Option<Instant>, selected_pair: Option<usize>) {
+        // The nomination ends the time before the selection (and a cleared selection with it).
+        let preselected = self.preselected_pair.take();
+        self.preselected_consent_at = None;
         if let Some(pair_index) = selected_pair {
+            // The nomination selected the pair data already went on: the pair in use is the
+            // same, announced already (`update_preselection`); it is now nominated.
+            let confirms = self.selected_pair.is_none() && preselected == Some(pair_index);
+            self.selection_produced = true;
             trace!(
                 "[{}]: Set selected candidate pair: {:?}",
                 self.get_name(),
@@ -3677,12 +3776,17 @@ impl Agent {
             // Notify when the selected pair changes
             let candidate_pair = &self.candidate_pairs[pair_index];
             if let Some(now) = now {
+                let (local, remote) = (
+                    Box::new(self.local_candidates[candidate_pair.local_index].clone()),
+                    Box::new(self.remote_candidates[candidate_pair.remote_index].clone()),
+                );
                 self.event_outs.push_back(TaggedEvent {
                     now,
-                    event: Event::SelectedCandidatePairChange(
-                        Box::new(self.local_candidates[candidate_pair.local_index].clone()),
-                        Box::new(self.remote_candidates[candidate_pair.remote_index].clone()),
-                    ),
+                    event: if confirms {
+                        Event::SelectedCandidatePairNominated(local, remote)
+                    } else {
+                        Event::SelectedCandidatePairChange(local, remote)
+                    },
                 });
             }
         } else {
@@ -3690,6 +3794,112 @@ impl Agent {
             self.next_consent_at = None;
             self.consent_unanswered_since = None;
         }
+    }
+
+    /// Data before the selection (RFC 8445 Section 12.1: "An ICE agent MAY send data on any
+    /// valid pair before selected pairs have been produced for the data stream"), with
+    /// [`AgentConfig::send_data_before_nomination`]: the pair it goes on is, until the
+    /// nomination selects one, the selected candidate pair of W3C webrtc-pc
+    /// (`RTCIceTransport.getSelectedCandidatePair`, "the selected candidate pair on which
+    /// packets are sent"), and the agent is `Connected` ("The RTCIceTransport has found a
+    /// usable connection, but is still checking other candidate pairs to see if there is a
+    /// better connection"). libwebrtc does the same: its selected connection is the best
+    /// writable one, nominated or not (`p2p/base/basic_ice_controller.cc`
+    /// `BasicIceController::ShouldSwitchConnection`, `ReadyToSend`), and
+    /// `P2PTransportChannel::SwitchSelectedConnectionInternal` sends on it and announces it.
+    ///
+    /// Announces a new pair with [`Event::SelectedCandidatePairChange`]. When the pair goes
+    /// (its consent expired, it failed or was removed) and no other is valid, the agent is
+    /// `Checking` again (W3C webrtc-pc 5.6: "If consent checks [RFC7675] fail on the connection
+    /// in use, and there are no other successful candidate pairs available, then the state
+    /// transitions to checking"). The nomination (RFC 8445 Section 8.1.1) ends it: the
+    /// nominated pair is selected (`set_selected_pair`), with
+    /// [`Event::SelectedCandidatePairNominated`] when it is the same pair. Only before a pair
+    /// was selected in this ICE session, never during an ICE restart that keeps its previous
+    /// path (Section 9), and never on a relayed pair (`best_pre_selection_pair`).
+    pub(crate) fn update_preselection(&mut self, now: Instant) {
+        // A lite agent sends nothing before its valid list has a pair (Section 12.1.1), which
+        // only a nomination gives it.
+        // With candidate-pair proposals (webrtc-extensions 7) the application decides the pair:
+        // the agent takes none on its own before it does (`icecandidatepairnominate`, then
+        // `selectCandidatePair`).
+        let wanted = if self.lite
+            || self.candidate_pair_proposals
+            || self.selected_pair.is_some()
+            || self.selection_produced
+            || self.previous_media_path.is_some()
+            || matches!(
+                self.connection_state,
+                ConnectionState::New | ConnectionState::Failed | ConnectionState::Closed
+            ) {
+            None
+        } else {
+            self.best_pre_selection_pair()
+        };
+        if wanted == self.preselected_pair {
+            return;
+        }
+        let had = self.preselected_pair.is_some();
+        self.preselected_pair = wanted;
+        match wanted {
+            Some(pair_index) => {
+                trace!(
+                    "[{}]: data before the selection on {:?}",
+                    self.get_name(),
+                    self.candidate_pairs[pair_index]
+                );
+                // Consent was given by the response that validated the pair; the first
+                // consent request follows one interval after it.
+                let interval = self.next_consent_interval();
+                self.preselected_consent_at = Some(
+                    self.pair_consent(pair_index)
+                        .map_or(now, |at| (at + interval).max(now)),
+                );
+                if !matches!(
+                    self.connection_state,
+                    ConnectionState::Connected | ConnectionState::Completed
+                ) {
+                    self.update_connection_state(Some(now), ConnectionState::Connected);
+                }
+                let pair = &self.candidate_pairs[pair_index];
+                self.event_outs.push_back(TaggedEvent {
+                    now,
+                    event: Event::SelectedCandidatePairChange(
+                        Box::new(self.local_candidates[pair.local_index].clone()),
+                        Box::new(self.remote_candidates[pair.remote_index].clone()),
+                    ),
+                });
+            }
+            None => {
+                self.preselected_consent_at = None;
+                if had
+                    && self.selected_pair.is_none()
+                    && self.connection_state == ConnectionState::Connected
+                {
+                    self.update_connection_state(Some(now), ConnectionState::Checking);
+                    self.checking_duration = now;
+                }
+            }
+        }
+    }
+
+    /// The consent requests on the pair data goes on before the selection (RFC 7675 Section
+    /// 5.1), one per interval, each a new transaction sent once; the controlling agent's are
+    /// plain Binding requests (the nomination is its own check).
+    fn preselected_keepalive(&mut self, now: Instant) {
+        if self.keepalive_interval == ZERO_DURATION {
+            return;
+        }
+        let (Some(pair_index), Some(at)) = (self.preselected_pair, self.preselected_consent_at)
+        else {
+            return;
+        };
+        if now < at {
+            return;
+        }
+        self.preselected_consent_at = Some(now + self.next_consent_interval());
+        self.candidate_pairs[pair_index].on_consent_request_sent();
+        self.send_check(now, pair_index, false, true);
     }
 
     /// The state of a connected agent whose consent is fresh: `Completed` once both sides
@@ -4193,6 +4403,8 @@ impl Agent {
         self.announce_all_pairs_removed();
         self.candidate_pairs = Vec::new();
         self.selected_pair = None;
+        self.preselected_pair = None;
+        self.preselected_consent_at = None;
         self.nominated_pair = None;
         self.nomination_proposal = None;
         self.declined_nominations.clear();

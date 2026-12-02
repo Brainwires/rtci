@@ -131,6 +131,9 @@ impl Agent {
         self.candidate_pairs = undo.candidate_pairs;
         self.nominated_pair = undo.nominated_pair;
         self.selected_pair = undo.selected_pair;
+        // The pair data went on before the selection is found again from the restored pairs.
+        self.preselected_pair = None;
+        self.preselected_consent_at = None;
         self.previous_media_path = undo.previous_media_path;
         self.previous_generation = undo.previous_generation;
         self.previous_media_path_type = undo.previous_media_path_type;

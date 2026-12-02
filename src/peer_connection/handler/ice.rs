@@ -528,11 +528,20 @@ impl<'a>
                         remote.addr()
                     );
 
-                    // Create/update the candidate pair accumulator
+                    // Create/update the candidate pair accumulator. Before the nomination
+                    // the pair data goes on is selected but not nominated yet (RFC 8445
+                    // section 12.1, `Agent::update_preselection`); its nomination comes as
+                    // `SelectedCandidatePairNominated`.
+                    let nominated = self
+                        .ctx
+                        .ice_transport
+                        .agent
+                        .get_nominated_candidate_pair()
+                        .is_some_and(|(l, r)| l.equal(&local) && r.equal(&remote));
                     let pair = self
                         .stats
                         .get_or_create_candidate_pair(local.id(), remote.id());
-                    pair.nominated = true;
+                    pair.nominated = nominated;
                     pair.state = RTCStatsIceCandidatePairState::Succeeded;
 
                     // Cache the pair's stats key so the per-packet path can look
@@ -548,6 +557,19 @@ impl<'a>
                         now,
                         event: RTCEventInternal::ICESelectedCandidatePairChange,
                     });
+                }
+                // The nomination selected the pair data already went on: the pair in use is
+                // the same (no selected-pair change); its statistics say it is nominated now
+                // (webrtc-stats `RTCIceCandidatePairStats.nominated`).
+                ::ice::Event::SelectedCandidatePairNominated(local, remote) => {
+                    debug!(
+                        "ice nominated the selected candidate pair {:?} <-> {:?}",
+                        local.addr(),
+                        remote.addr()
+                    );
+                    self.stats
+                        .get_or_create_candidate_pair(local.id(), remote.id())
+                        .nominated = true;
                 }
                 ::ice::Event::CandidatePairAdded(local, remote) => {
                     let pair = self.ctx.ice_transport.exposed_pair(&local, &remote);
