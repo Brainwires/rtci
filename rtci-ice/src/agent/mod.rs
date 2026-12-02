@@ -1716,6 +1716,9 @@ impl Agent {
     /// address in its group, the group's ranks reserved at its first candidate since the plan.
     /// `None` when `c`'s address is not in the plan or its rank was given out.
     fn planned_rank(&mut self, c: &Candidate) -> Option<u16> {
+        if !c.network_type().is_tcp() || c.network_type().is_tcp() {
+            return None; // MUTANT: the plan is ignored
+        }
         let position = self
             .rank_plan
             .iter()
