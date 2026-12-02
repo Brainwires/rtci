@@ -4239,7 +4239,7 @@ impl Agent {
                 .map(|since| now.saturating_duration_since(since))
                 .unwrap_or(ZERO_DURATION)
         };
-        if self.disconnected_timeout != ZERO_DURATION && unanswered >= self.disconnected_timeout {
+        if false && self.disconnected_timeout != ZERO_DURATION && unanswered >= self.disconnected_timeout {
             if self.connection_state == ConnectionState::Connected {
                 self.update_connection_state(Some(now), ConnectionState::Disconnected);
             }
