@@ -27,53 +27,313 @@
 # The job's summary lists the new benchmarks that have no figure here. An entry is used only
 # while a base lacks the benchmark; it can be removed once every base compared against has it.
 
-# perf-1 (conf/perf-1-gate-and-hot-paths at 4feee19c, run 46391022694, ubuntu-latest), the SCTP
-# benches' first figures. The reverse-fragment ones are the figures the regression after perf-1
-# moved (e48f3c76: 3.14 ms at 4,096 ordered fragments).
+# The rtci-sctp benches (`--features bench`) at the reassembly fix's head (cac5b696,
+# `fix/sctp-reassembly-regression`): the head's medians in run 46851002321 (ubuntu-latest), from
+# its comparison with rtci 0.6.0 (3da6cc54). The gate guards this level, not perf-1's: the
+# reverse-fragment benches stay x1.3-1.8 above perf-1's first figures (4feee19c, run
+# 46391022694: 379 us / 802 us / 2.86 ms / 3.41 ms in that run), the cost of the run map and
+# indexes perf-1 rounds 4-6 added (ledger row sctp-reassembly-constant).
+
 [[recorded]]
-bench = "SCTP/recv-reverse-fragments/ordered-4096"
-ns = 398333.0
+bench = "SCTP/forward-tsn-streams/1000-x1000"
+ns = 1746739.5
 os = "linux"
 arch = "x86_64"
-sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
-run = "46391022694"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/forward-tsn-streams/4000-x1000"
+ns = 9310923.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/orphan-looks/16384"
+ns = 33369472.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/orphan-looks/4096"
+ns = 6474869.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-messages/idata-16384"
+ns = 38962437.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-messages/idata-4096"
+ns = 6712990.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-messages/ordered-16384"
+ns = 38517775.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-messages/ordered-4096"
+ns = 7080010.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-messages/unordered-16384"
+ns = 23555517.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-messages/unordered-4096"
+ns = 4729750.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-run/idata-16384"
+ns = 10053151.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-run/idata-4096"
+ns = 1806057.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-run/ordered-16384"
+ns = 3822198.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-run/ordered-4096"
+ns = 621551.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-run/unordered-16384"
+ns = 4102514.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/part-candidate-run/unordered-4096"
+ns = 705620.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/reconfig-data-past-requests/64x4000-1024"
+ns = 2156581.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/reconfig-data-past-requests/64x4000-4096"
+ns = 5162205.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/reconfig-performed-with-held/1024-x256"
+ns = 391371.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/reconfig-performed-with-held/4096-x256"
+ns = 1156606.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/recv-gap-blocks/alternate-16384"
+ns = 16830625.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/recv-gap-blocks/alternate-4096"
+ns = 3818764.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/recv-gap-blocks/middle-16384"
+ns = 2073341.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/recv-gap-blocks/middle-4096"
+ns = 406707.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
 
 [[recorded]]
 bench = "SCTP/recv-reverse-fragments/ordered-16384"
-ns = 3805769.0
+ns = 4401550.5
 os = "linux"
 arch = "x86_64"
-sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
-run = "46391022694"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
 
 [[recorded]]
-bench = "SCTP/recv-reverse-fragments/unordered-4096"
-ns = 1020324.5
+bench = "SCTP/recv-reverse-fragments/ordered-4096"
+ns = 680104.5
 os = "linux"
 arch = "x86_64"
-sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
-run = "46391022694"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
 
 [[recorded]]
 bench = "SCTP/recv-reverse-fragments/unordered-16384"
-ns = 4088785.0
+ns = 4540436.5
 os = "linux"
 arch = "x86_64"
-sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
-run = "46391022694"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/recv-reverse-fragments/unordered-4096"
+ns = 1102781.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/renege-largest/16384"
+ns = 37747573.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/renege-largest/4096"
+ns = 6804034.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/sack-duplicate-tsns/1000-x300"
+ns = 1052.5
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/sack-duplicate-tsns/4000-x300"
+ns = 1053.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
 
 [[recorded]]
 bench = "SCTP/sack-overlapping-blocks/1000-x300"
-ns = 31622.0
+ns = 16406.5
 os = "linux"
 arch = "x86_64"
-sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
-run = "46391022694"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
 
 [[recorded]]
 bench = "SCTP/sack-overlapping-blocks/4000-x300"
-ns = 73247.0
+ns = 16468.0
 os = "linux"
 arch = "x86_64"
-sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
-run = "46391022694"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/sack-pattern/repeat-2000-x1000"
+ns = 1001323.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/sack-pattern/repeat-8000-x1000"
+ns = 3899500.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/sack-pattern/top-down-2000-x1000"
+ns = 1268979.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
+
+[[recorded]]
+bench = "SCTP/sack-pattern/top-down-8000-x1000"
+ns = 4462238.0
+os = "linux"
+arch = "x86_64"
+sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
+run = "46851002321"
