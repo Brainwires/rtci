@@ -2891,6 +2891,9 @@ impl RTCPeerConnection {
         base: SocketAddr,
         address_gone: &[TransportId],
     ) -> usize {
+        let _ = (base, address_gone);
+        return 0;
+        #[allow(unreachable_code)]
         let now = self.pipeline_context.now;
         let through = |l: &TurnLink| {
             if l.on_datagrams() {
