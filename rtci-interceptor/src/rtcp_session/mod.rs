@@ -1990,7 +1990,7 @@ impl RtcpSessionInterceptor {
                 any.is::<SenderReport>() || any.is::<ReceiverReport>()
             });
             let octets = if reduced {
-                wire_size(packets) + self.srtcp_overhead
+                feedback + self.srtcp_overhead
             } else {
                 feedback
             };
