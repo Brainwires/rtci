@@ -165,6 +165,10 @@ fn test_fragment_buffer_overflow() -> Result<()> {
         0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xfe, 0xff, 0x00,
     ])?;
 
+    let held = fragment_buffer.held();
+
+    // 2 MB that is no record: refused, and nothing of it held. (What a peer can make an
+    // association hold is bounded by `MAX_BUFFERED_BYTES`: see the robustness tests.)
     let big_buffer = vec![0; 2_000_000];
     let result = fragment_buffer.push(&big_buffer);
 
@@ -172,6 +176,7 @@ fn test_fragment_buffer_overflow() -> Result<()> {
         result.is_err(),
         "Pushing a buffer of size 2MB should have caused FragmentBuffer::push to return an error"
     );
+    assert_eq!(fragment_buffer.held(), held);
 
     Ok(())
 }

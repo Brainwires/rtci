@@ -23,6 +23,7 @@ use std::collections::hash_map::Keys;
 use std::collections::{HashMap, VecDeque, hash_map::Entry::Vacant};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// What [`Endpoint::datagram_too_big`] made of a report that a datagram was too big for the
@@ -88,6 +89,17 @@ const MAX_UNVERIFIED_ASSOCIATIONS: usize = 32;
 const UNVERIFIED_ASSOCIATION_LIFETIME: Duration =
     Duration::from_secs(2 * crate::conn::MAXIMUM_RETRANSMIT_INTERVAL.as_secs());
 
+/// Most handshake fragment bytes all of an endpoint's associations hold together: what its
+/// unverified associations alone may hold ([`MAX_UNVERIFIED_ASSOCIATIONS`] times
+/// [`MAX_BUFFERED_BYTES`](crate::fragment_buffer::MAX_BUFFERED_BYTES)), however many verified
+/// ones there are. BoringSSL bounds each connection only; an endpoint here holds any number of
+/// associations, one per address that has echoed a cookie, so the sum needs its own bound. Past
+/// it the association holding the most gives up its least wanted messages first (see
+/// [`Endpoint::keep_reassembly_within_bound`]): one that holds little, a genuine handshake's,
+/// keeps what it has.
+pub(crate) const MAX_ENDPOINT_REASSEMBLY_BYTES: usize =
+    MAX_UNVERIFIED_ASSOCIATIONS * crate::fragment_buffer::MAX_BUFFERED_BYTES;
+
 /// What a server endpoint makes of a datagram before an association sees it.
 enum Admission {
     /// It has been dealt with (answered with a HelloVerifyRequest, or dropped).
@@ -120,6 +132,9 @@ pub struct Endpoint {
     server_config: Option<Arc<HandshakeConfig>>,
     /// What the server's cookies are made with.
     cookie_secrets: CookieSecrets,
+    /// The handshake fragment bytes every association here holds (see
+    /// [`MAX_ENDPOINT_REASSEMBLY_BYTES`]).
+    reassembly_total: Arc<AtomicUsize>,
 }
 
 impl Endpoint {
@@ -139,7 +154,40 @@ impl Endpoint {
             pending: HashMap::new(),
             server_config,
             cookie_secrets: CookieSecrets::default(),
+            reassembly_total: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// The handshake fragment bytes every association of this endpoint holds.
+    pub(crate) fn reassembly_bytes(&self) -> usize {
+        self.reassembly_total.load(Ordering::Relaxed)
+    }
+
+    /// Keeps what the associations hold for reassembly within [`MAX_ENDPOINT_REASSEMBLY_BYTES`]:
+    /// past it, the association holding the most drops its least wanted message, again until
+    /// one association's bound ([`MAX_BUFFERED_BYTES`](crate::fragment_buffer::MAX_BUFFERED_BYTES))
+    /// below the overall one. That margin means a sender has to send that many bytes again
+    /// before the associations are walked again, so the walk costs no more than the bytes do.
+    fn keep_reassembly_within_bound(&mut self) {
+        if self.reassembly_bytes() <= MAX_ENDPOINT_REASSEMBLY_BYTES {
+            return;
+        }
+        let target = MAX_ENDPOINT_REASSEMBLY_BYTES - crate::fragment_buffer::MAX_BUFFERED_BYTES;
+        while self.reassembly_bytes() > target {
+            let largest = self
+                .connections
+                .values_mut()
+                .chain(self.pending.values_mut())
+                .max_by_key(|conn| conn.reassembly_bytes());
+            if largest.map_or(0, DTLSConn::shed_reassembly) == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Counts what `conn` holds for reassembly with the endpoint's other associations.
+    fn adopt(&self, conn: &mut DTLSConn) {
+        conn.share_reassembly_total(self.reassembly_total.clone());
     }
 
     /// Replace the server configuration, affecting new incoming associations only
@@ -276,6 +324,7 @@ impl Endpoint {
 
         if let Vacant(e) = self.connections.entry(remote) {
             let mut conn = DTLSConn::new(client_config, true, initial_state);
+            conn.share_reassembly_total(self.reassembly_total.clone());
             conn.state.early_data = early_data.to_vec();
             conn.handshake(now)?;
             Self::queue_transmits(
@@ -472,11 +521,12 @@ impl Endpoint {
         // The client receives at `remote`: it gets an association. Beside the established one,
         // if there is one, which stays until the new handshake completes (RFC 6347 4.2.8); in
         // place of a failed one.
-        let conn = DTLSConn::accept(
+        let mut conn = DTLSConn::accept(
             config.clone(),
             hello.message_sequence,
             hello.record_sequence,
         )?;
+        self.adopt(&mut conn);
         if established {
             self.pending.insert(remote, conn);
         } else {
@@ -522,6 +572,7 @@ impl Endpoint {
                     return Ok(Some(Admission::Done));
                 }
                 let mut conn = DTLSConn::new(config.clone(), false, None);
+                self.adopt(&mut conn);
                 // A DTLS 1.3 ClientHello that answers a HelloRetryRequest has message_seq 1
                 // (RFC 9147 section 5.2): it is put together from there.
                 conn.start_reassembly_at(prefix.message_sequence);
@@ -643,6 +694,7 @@ impl Endpoint {
         };
 
         let mut conn = DTLSConn::accept(config.clone(), message_seq, record_sequence)?;
+        self.adopt(&mut conn);
         conn.verified_retry = verified_retry;
         if established {
             self.pending.insert(remote, conn);
@@ -913,6 +965,18 @@ impl Endpoint {
 
     /// Process an incoming UDP datagram
     pub fn read(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        ecn: Option<EcnCodepoint>,
+        data: BytesMut,
+    ) -> Result<Vec<EndpointEvent>> {
+        let result = self.read_datagram(now, remote, ecn, data);
+        self.keep_reassembly_within_bound();
+        result
+    }
+
+    fn read_datagram(
         &mut self,
         now: Instant,
         remote: SocketAddr,
@@ -1651,6 +1715,129 @@ mod tests {
     /// well-formed fragment header over a junk payload: [`crate::fragment_buffer::FragmentBuffer`]
     /// classifies the datagram as a handshake record — arming the RFC 6347 4.2.4 retransmission
     /// trigger — although nothing in it is authenticated (epoch 0 carries no MAC).
+    /// One epoch-0 record holding one fragment of a Certificate (type 11) of `length` bytes
+    /// under `message_sequence`, filled with `fill`.
+    fn certificate_fragment_datagram(
+        record_sequence: u64,
+        message_sequence: u16,
+        length: usize,
+        offset: usize,
+        fragment_length: usize,
+        fill: u8,
+    ) -> BytesMut {
+        let mut body = vec![11];
+        body.extend_from_slice(&(length as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(&message_sequence.to_be_bytes());
+        body.extend_from_slice(&(offset as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(&(fragment_length as u32).to_be_bytes()[1..]);
+        body.resize(body.len() + fragment_length, fill);
+        let mut raw = vec![0x16, 0xfe, 0xfd, 0x00, 0x00];
+        raw.extend_from_slice(&record_sequence.to_be_bytes()[2..]);
+        raw.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        raw.extend_from_slice(&body);
+        BytesMut::from(&raw[..])
+    }
+
+    /// Many associations, each sent junk up to its own bound (`MAX_BUFFERED_BYTES`): together
+    /// they would hold more than the endpoint's bound, and used to, without limit in the number
+    /// of associations (one per address that echoes a cookie). The endpoint holds at most
+    /// `MAX_ENDPOINT_REASSEMBLY_BYTES` (plus the one datagram being read), and the bytes go
+    /// from the associations holding the most: one holding a little, as a genuine handshake
+    /// under way does, keeps it.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn all_associations_together_hold_at_most_the_endpoint_bound() -> Result<()> {
+        use crate::fragment_buffer::{MAX_BUFFERED_BYTES, MAX_HANDSHAKE_MESSAGE_LENGTH};
+        const CHUNK: usize = 16_000;
+        let provider: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
+        let suites = [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+        let server_config = config(provider, false, &suites)?;
+        let mut server = Endpoint::new(
+            server_addr(),
+            TransportProtocol::UDP,
+            Some(server_config.clone()),
+        );
+        let now = Instant::now();
+        let address = |index: u16| SocketAddr::from(([127, 0, 0, 2], 10_000 + index));
+
+        // A handshake under way, holding the first part of a message.
+        let genuine = address(0);
+        let mut conn = DTLSConn::accept(server_config.clone(), 0, 0)?;
+        server.adopt(&mut conn);
+        server.connections.insert(genuine, conn);
+        let _ = server.read(
+            now,
+            genuine,
+            None,
+            certificate_fragment_datagram(0, 1, 4000, 0, 1000, 0x01),
+        );
+        let genuine_bytes = server.connections[&genuine].reassembly_bytes();
+        assert_eq!(genuine_bytes, 1000);
+
+        let associations = (MAX_UNVERIFIED_ASSOCIATIONS + 8) as u16;
+        let length = MAX_HANDSHAKE_MESSAGE_LENGTH;
+        let messages = (MAX_BUFFERED_BYTES / length) as u16;
+        let mut sent = 0;
+        for index in 1..=associations {
+            let remote = address(index);
+            let mut conn = DTLSConn::accept(server_config.clone(), 0, 0)?;
+            server.adopt(&mut conn);
+            server.connections.insert(remote, conn);
+            let mut record_sequence = 0;
+            for message_sequence in 1..=messages {
+                // One byte short of complete.
+                for offset in (0..length - 1).step_by(CHUNK) {
+                    let fragment_length = CHUNK.min(length - 1 - offset);
+                    let datagram = certificate_fragment_datagram(
+                        record_sequence,
+                        message_sequence,
+                        length,
+                        offset,
+                        fragment_length,
+                        0xee,
+                    );
+                    record_sequence += 1;
+                    sent += fragment_length;
+                    let _ = server.read(now, remote, None, datagram);
+                    assert!(
+                        server.reassembly_bytes() <= MAX_ENDPOINT_REASSEMBLY_BYTES,
+                        "the endpoint holds at most {MAX_ENDPOINT_REASSEMBLY_BYTES} bytes ({} held)",
+                        server.reassembly_bytes()
+                    );
+                }
+            }
+            assert!(server.connections[&remote].reassembly_bytes() <= MAX_BUFFERED_BYTES);
+        }
+        assert!(
+            sent > MAX_ENDPOINT_REASSEMBLY_BYTES + MAX_BUFFERED_BYTES,
+            "more was sent than the endpoint may hold ({sent} bytes)"
+        );
+        let counted: usize = server
+            .connections
+            .values()
+            .map(DTLSConn::reassembly_bytes)
+            .sum();
+        assert_eq!(
+            server.reassembly_bytes(),
+            counted,
+            "the endpoint's count is the sum of its associations'"
+        );
+        assert!(
+            counted >= MAX_ENDPOINT_REASSEMBLY_BYTES - 2 * MAX_BUFFERED_BYTES,
+            "the junk was held up to the bound ({counted} bytes held), not dropped on the way"
+        );
+        assert_eq!(
+            server.connections[&genuine].reassembly_bytes(),
+            genuine_bytes,
+            "the association holding little keeps what it holds"
+        );
+
+        // Associations that go give their bytes back.
+        server.connections.clear();
+        assert_eq!(server.reassembly_bytes(), 0);
+        Ok(())
+    }
+
     fn junk_epoch_zero_handshake_datagram(sequence_number: u64) -> BytesMut {
         use crate::content::ContentType;
         use crate::record_layer::record_layer_header::{PROTOCOL_VERSION1_2, RecordLayerHeader};
