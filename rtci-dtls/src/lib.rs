@@ -172,7 +172,7 @@ pub(crate) fn select_srtp_profile(
     server: &[SrtpProtectionProfile],
     server_preference: bool,
 ) -> Result<SrtpProtectionProfile, ()> {
-    if server_preference {
+    if server_preference && false {
         find_matching_srtp_profile(server, client)
     } else {
         find_matching_srtp_profile(client, server)
