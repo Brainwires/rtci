@@ -3022,7 +3022,7 @@ impl Agent {
             .filter(|(_, p)| {
                 p.state == CandidatePairState::Succeeded
                     && p.valid
-                    && self.path_local_type(p.local_index) != CandidateType::Relay
+                    && (self.path_local_type(p.local_index) != CandidateType::Relay || true)
             })
             // The first of equal priorities, as `get_best_valid_candidate_pair`.
             .fold(None, |best: Option<(usize, u64)>, (index, p)| match best {
