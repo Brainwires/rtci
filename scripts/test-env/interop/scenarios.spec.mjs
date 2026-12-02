@@ -102,13 +102,35 @@ async function lossRecoveryAttempt(page) {
           freezeCount: x.freezeCount,
           totalFreezesDuration: x.totalFreezesDuration,
         };
+      // The browser's own send side (webrtc-stats): what its video source gave the encoder
+      // (media-source `frames`) and what the encoder made of it (outbound-rtp), read with the
+      // receive side, so a short span says where the browser's video stopped.
+      const sendSide = async () => {
+        let source = null;
+        let enc = null;
+        (await S.pc.getStats()).forEach((x) => {
+          if (x.type === "media-source" && x.kind === "video") source = x;
+          if (x.type === "outbound-rtp" && x.kind === "video") enc = x;
+        });
+        return {
+          sourceFrames: source?.frames,
+          sourceFramesPerSecond: source?.framesPerSecond,
+          framesEncoded: enc?.framesEncoded,
+          packetsSent: enc?.packetsSent,
+          targetBitrate: enc?.targetBitrate,
+          qualityLimitationReason: enc?.qualityLimitationReason,
+        };
+      };
       const inbound = [pick(await Interop.inbound(S.pc, "video"))];
+      const sending = [await sendSide()];
       const views = [await Interop.codecView(S.pc)];
       await Interop.sleep(6000);
       inbound.push(pick(await Interop.inbound(S.pc, "video")));
+      sending.push(await sendSide());
       views.push(await Interop.codecView(S.pc));
       await Interop.sleep(6000);
       inbound.push(pick(await Interop.inbound(S.pc, "video")));
+      sending.push(await sendSide());
       views.push(await Interop.codecView(S.pc));
       let out = null;
       (await S.pc.getStats()).forEach((x) => {
@@ -119,7 +141,7 @@ async function lossRecoveryAttempt(page) {
       const notInAnswer = Interop.receivedOutside(report, S.pc.remoteDescription.sdp);
       const defaults = offPt.length ? await Interop.defaultCodecLines("video") : null;
       return {
-        out, inbound, report, views, offPt, notInAnswer, defaults, descriptions: S.descriptions,
+        out, inbound, sending, report, views, offPt, notInAnswer, defaults, descriptions: S.descriptions,
         rtx: Interop.mlines(S.pc.remoteDescription.sdp)[0].rtx,
       };
     });
@@ -133,10 +155,68 @@ async function lossRecoveryAttempt(page) {
   return { r, drops, dropsToBrowser };
 }
 
+// The span the cell needs (sequence numbers from the first to the newest 50 left out).
+const LOSS_RECOVERY_SPAN = 150;
+// Frames a browser's video makes in the 12 s window when it runs at all: about 320 in WebKit's
+// passing runs (27 a second); Firefox sends about 20 packets a second (above). Fewer than 10
+// frames a second is a starved sender.
+const LOSS_RECOVERY_MIN_FRAMES = 120;
+
+// Whether an attempt's span is short because the browser's own video source stopped, told by
+// the browser's counters (webrtc-stats) and Rust's wire count; null when it is not, and the
+// span is then judged as it is.
+//
+// NACK and RTX (RFC 4585 section 6.2.1, RFC 4588) repair packets the path lost from what the
+// browser sent; with too little sent there is nothing to judge. In two WebKit runs (46871822652,
+// 46881580412) the browser encoded 27 and 58 frames in the whole call where passing runs
+// encode about 320, with its target bitrate unlimited by bandwidth ("none"; 1.4 Mbit/s in the
+// second), and Rust's socket received 41 of its 43 and 96 of its 97 packets: the browser did
+// not send, nothing was lost on the way to Rust that NACK could have asked for.
+//
+// Only a starvation Rust cannot cause is retried: its socket received what the browser counts
+// as sent (so no packet of it went missing in the engine), the browser does not name
+// bandwidth as what limits its video (qualityLimitationReason "bandwidth": "congestion cues
+// during bandwidth estimation", which Rust's feedback gives), and, where the browser reports
+// its media-source, the source itself gave the encoder few frames (an encoder that drops
+// frames it was given, as a congestion window does, is not retried).
+function lossRecoveryStarved({ r }) {
+  const video = (r?.report?.coverage || []).filter((c) => c.key.startsWith("video:"));
+  const v = video.length ? video.reduce((a, b) => (b.span > a.span ? b : a)) : null;
+  if (!v || v.span > LOSS_RECOVERY_SPAN) return null;
+  const first = r.sending?.[0];
+  const last = r.sending?.[r.sending.length - 1];
+  if (last?.framesEncoded === undefined || last?.packetsSent === undefined) return null;
+  const encoded = last.framesEncoded - (first?.framesEncoded ?? 0);
+  if (encoded >= LOSS_RECOVERY_MIN_FRAMES) return null;
+  if (last.qualityLimitationReason === "bandwidth") return null;
+  if (last.sourceFrames !== undefined && last.sourceFrames - (first?.sourceFrames ?? 0) >= LOSS_RECOVERY_MIN_FRAMES) {
+    return null;
+  }
+  const wire = Object.values(r.report?.wireRtp?.received || {}).reduce((a, x) => a + (x.packets || 0), 0);
+  // 5% netem loss plus slack: Rust received nearly all the browser sent.
+  if (wire < 0.85 * last.packetsSent) return null;
+  return { coverage: v, encodedInWindow: encoded, sending: r.sending, rustWireReceived: wire };
+}
+
 test("loss recovery: NACK and RTX repair a browser's video under netem", async ({ page }) => {
-  // Room for the second attempt of a WebKit payload type switch.
-  test.setTimeout(120_000);
-  const { r, drops, dropsToBrowser } = await unlessOffFormat(page, await lossRecoveryAttempt(page), lossRecoveryAttempt);
+  // Room for three attempts of a starved browser source, each with the second attempt of a
+  // WebKit payload type switch.
+  test.setTimeout(240_000);
+  const starved = [];
+  let run;
+  for (let attempt = 1; ; attempt++) {
+    run = await unlessOffFormat(page, await lossRecoveryAttempt(page), lossRecoveryAttempt);
+    const why = lossRecoveryStarved(run);
+    if (!why || attempt === 3) break;
+    starved.push(why);
+    const description =
+      `attempt ${attempt}: the browser's own video source stopped (its counters, webrtc-stats), ` +
+      `nothing for NACK / RTX to repair; the cell ran again on a new session: ${JSON.stringify(why)}`;
+    test.info().annotations.push({ type: "precondition-not-met", description });
+    console.log(`[${test.info().project.name}] loss recovery precondition, ${description}`);
+    await page.evaluate(() => window.S?.pc.getSenders().forEach((x) => x.track && x.track.stop()));
+  }
+  const { r, drops, dropsToBrowser } = run;
   expect(drops, "netem dropped nothing: the filter did not apply").toBeGreaterThan(0);
   expect(dropsToBrowser, "netem dropped nothing on the way to the browser: the filter did not apply").toBeGreaterThan(0);
   expect(r.rtx, "the Rust answer negotiates no RTX for the video").toBe(true);
@@ -158,7 +238,9 @@ test("loss recovery: NACK and RTX repair a browser's video under netem", async (
     firCount: r.out.firCount,
     nackCount: r.out.nackCount,
   };
-  expect(v.span, JSON.stringify({ ...v, browser: sent })).toBeGreaterThan(150);
+  expect(v.span, JSON.stringify({ ...v, browser: sent, sending: r.sending, starvedAttempts: starved })).toBeGreaterThan(
+    LOSS_RECOVERY_SPAN,
+  );
   // After repair nothing older than the newest 50 packets may still be missing.
   expect(v.missing / v.span, `still missing after NACK/RTX: ${JSON.stringify(v)}`).toBeLessThan(0.005);
   // The browser saw our NACKs and answered them (webrtc-stats: nackCount,
@@ -190,6 +272,7 @@ test("loss recovery: NACK and RTX repair a browser's video under netem", async (
   const rustOut = (r.report.stats?.outbound || []).find((o) => o.kind === "video")?.w3c || {};
   console.log(
     `[${test.info().project.name}] loss recovery, the browser's receive side: ${JSON.stringify({ first, mid, last })}; ` +
+      `its send side: ${JSON.stringify(r.sending)}; attempts with a starved source before this one ${starved.length}; ` +
       `dropped toward the browser ${dropsToBrowser}; Rust's outbound-rtp: ${JSON.stringify({ nackCount: rustOut.nackCount, retransmittedPacketsSent: rustOut.retransmittedPacketsSent, retransmittedBytesSent: rustOut.retransmittedBytesSent, pliCount: rustOut.pliCount })}; key-frame requests passed to the browser ${r.report.plisForwarded}`,
   );
   expect(rustOut.nackCount || 0, `Rust saw no NACK from the browser: ${JSON.stringify(rustOut)}`).toBeGreaterThan(0);
