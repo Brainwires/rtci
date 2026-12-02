@@ -19,8 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ("the selected pairs can quickly change after ICE has completed"): libwebrtc nominates its
   own selected connection towards a lite peer (`basic_ice_controller.cc`, semi-aggressive
   nomination), and that connection may change. The agent keeps the candidates themselves; an
-  ICE restart takes them back. New `rtci_ice::Event::LocalCandidateFreed`; full agents are not
-  affected. `AgentConfig::lite_keeps_unselected_candidates` keeps the previous behaviour.
+  ICE restart takes them back. New `rtci_ice::Event::LocalCandidateFreed` (the enum is
+  `#[non_exhaustive]`); full agents are not affected. The previous behaviour is
+  `SettingEngineBuilder::with_ice_lite_keeps_unselected_candidates(true)` (on the agent,
+  `Agent::set_lite_keeps_unselected_candidates`); both are new methods, nothing breaks.
   Performance: lite-frees-unselected
 
 - **Host candidates the driver gathers get RFC 8421's IPv6 head start, IPv6 first by family**
@@ -94,13 +96,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rtci-sctp`: `AssociationStats::get_num_closed_window_gap_fills`, the DATA chunks that arrived
   below the largest TSN received while the window last advertised was 0 (RFC 9260 6.2's case for
   the zero window renege), counted with or without `with_zero_window_renege`.
-
-### Breaking changes
-
-- **`rtci_ice::AgentConfig` has a new public field, `lite_keeps_unselected_candidates`**
-  (`fix/ice-ranking-and-lite`). Migration: a struct literal without `..Default::default()` adds
-  `lite_keeps_unselected_candidates: false` (the default: a lite agent frees its unselected
-  candidates) or `true` (the previous behaviour).
 
 ### Fixed
 

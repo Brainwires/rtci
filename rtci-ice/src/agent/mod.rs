@@ -499,7 +499,7 @@ pub enum Event {
     /// the candidate itself, and the next ICE restart (which keeps the local candidates unless
     /// told otherwise) takes it back into the new generation: the socket under it stays open
     /// as long as the application means to restart on it. See
-    /// [`AgentConfig::lite_keeps_unselected_candidates`].
+    /// [`Agent::set_lite_keeps_unselected_candidates`].
     LocalCandidateFreed(Box<Candidate>),
 }
 
@@ -763,7 +763,7 @@ pub struct Agent {
     /// For each rank group ([`rank_group`]) a candidate of which came since the plan: the rank
     /// reserved for each address of the plan, `None` once given out.
     pub(crate) rank_plan_groups: Vec<(RankGroup, Vec<Option<u16>>)>,
-    /// [`AgentConfig::lite_keeps_unselected_candidates`].
+    /// [`Agent::set_lite_keeps_unselected_candidates`].
     pub(crate) lite_keeps_unselected_candidates: bool,
     /// A lite agent with a selected pair: when it frees the candidates that did not become
     /// selected ones (RFC 8445 Section 8.3.2), [`LITE_FREE_DELAY`] after the selection.
@@ -1066,7 +1066,7 @@ impl Agent {
             path_mtu: config.path_mtu,
             rank_plan: Vec::new(),
             rank_plan_groups: Vec::new(),
-            lite_keeps_unselected_candidates: config.lite_keeps_unselected_candidates,
+            lite_keeps_unselected_candidates: false,
             lite_free_at: None,
             software: match &config.software {
                 None => Some(DEFAULT_SOFTWARE.to_owned()),
@@ -2915,6 +2915,19 @@ impl Agent {
     /// The tiebreaker the agent's checks carry (RFC 8445 Section 5.2).
     pub fn tie_breaker(&self) -> u64 {
         self.tie_breaker
+    }
+
+    /// A lite agent keeps answering on the local candidates that did not become the selected
+    /// pair's (`true`). Off by default: once the selected pair has held for three seconds
+    /// (ICE Completed, RFC 8445 Section 8.2), a lite agent frees them (Section 8.3.2: "A lite
+    /// implementation can free candidates that did not become selected candidates as soon as
+    /// ICE processing has reached the Completed state"; see [`Event::LocalCandidateFreed`]).
+    /// Turned on, a wait already running frees nothing. A full agent is not affected.
+    pub fn set_lite_keeps_unselected_candidates(&mut self, keep: bool) {
+        self.lite_keeps_unselected_candidates = keep;
+        if keep {
+            self.lite_free_at = None;
+        }
     }
 
     /// Whether this agent is a lite implementation.

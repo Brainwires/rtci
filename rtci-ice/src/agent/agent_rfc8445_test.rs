@@ -1375,15 +1375,12 @@ fn rfc8445_8_3_2_a_lite_agent_frees_the_candidates_that_were_not_selected() {
     assert!(a.local_candidates.iter().all(|c| !c.freed));
 }
 
-/// `AgentConfig::lite_keeps_unselected_candidates`: nothing is freed.
+/// `Agent::set_lite_keeps_unselected_candidates`: nothing is freed.
 #[test]
 fn a_lite_agent_told_to_keep_its_candidates_frees_none() {
     let now = Instant::now();
-    let cfg = AgentConfig {
-        lite_keeps_unselected_candidates: true,
-        ..config(false)
-    };
-    let mut a = lite_agent_selected_on_local(now, cfg);
+    let mut a = lite_agent_selected_on_local(now, config(false));
+    a.set_lite_keeps_unselected_candidates(true);
     run(&mut a, now, now + Duration::from_secs(10));
     assert!(freed_events(&mut a).is_empty());
     assert_eq!(a.get_local_candidates_to_signal().len(), 2);

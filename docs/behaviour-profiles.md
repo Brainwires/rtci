@@ -251,7 +251,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `DefaultInterceptorOptions::rtcp_share_follows_send_rate` | tuning with NO specification behind it, off in every profile (opt-in): this endpoint's own SSRCs schedule their regular reports with at most 5% of a session in which every endpoint sends at this endpoint's congestion-controlled rate (5% x send rate x members / local SSRCs), so the endpoint behind a link that collapsed one way stops spending the other direction's share on it; the intervals calculated for the peer are untouched. RFC 3550 6.2 sizes the RTCP bandwidth from the session bandwidth and 6.3.1 shares it equally among the members, whatever each direction carries; RFC 4585 4.3 leaves an asymmetric link to the application's b=RS / b=RR. Not a Performance value: that profile's T_rr_interval of 1 s already takes regular RTCP to about 22 kbit/s on such a link, and measured beside it the option adds nothing (CHANGELOG, docs/capacity-instrument.md). libwebrtc computes no RTCP bandwidth (modules/rtp_rtcp/source/rtcp_sender.cc::RTCPSender::ComputeTimeUntilNextReport @ a222406d: a fixed report interval, 1 s video, 5 s audio), so there is no share to follow |
 | `DefaultInterceptorOptions::circuit_breaker_automatic_restart` | RFC 8083 4.5: a ceased flow is restarted by the breaker on the receiver's reports that the cause has gone, on in every profile that has a breaker (cb.enabled); off leaves every restart to the application. libwebrtc has no circuit breaker |
 
-## Examined: the default is libwebrtc's too, or already the RFC's (53)
+## Examined: the default is libwebrtc's too, or already the RFC's (54)
 
 | Setting | Note |
 |---|---|
@@ -292,6 +292,7 @@ Chromium leaves), and Chromium adds the X25519MLKEM768 key share under its
 | `SettingEngineBuilder::with_disable_certificate_fingerprint_verification` | verification on in every profile (a security check) |
 | `SettingEngineBuilder::with_allow_insecure_verification_algorithm` | off in every profile (a security check) |
 | `SettingEngineBuilder::with_lite` | full ICE, as a browser |
+| `SettingEngineBuilder::with_ice_lite_keeps_unselected_candidates` | a lite agent only (no browser is one); freeing the unselected candidates three seconds after the selection, RFC 8445 8.3.2 MAY with 8.3.1's delay, in every profile |
 | `SettingEngineBuilder::with_remote_candidate_scopes` | loopback / link-local remote candidates paired only within their scope (a hardening, kept in every profile) |
 | `SettingEngineBuilder::with_multicast_dns_first_query_delay` | RFC 6762 5.2 delay on (mDNS rows are the engine's; Chrome's resolver is the platform's) |
 | `SettingEngineBuilder::with_multicast_dns_multi_question_delay` | RFC 6762 6.3 delay on |

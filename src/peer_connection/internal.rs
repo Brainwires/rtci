@@ -371,6 +371,9 @@ impl RTCPeerConnection {
         ice_transport.agent.set_failed_without_end_of_candidates(
             setting_engine.ice_failed_without_end_of_candidates,
         );
+        ice_transport.agent.set_lite_keeps_unselected_candidates(
+            setting_engine.ice_lite_keeps_unselected_candidates,
+        );
 
         // Create the DTLS transport
         // The configuration keeps its certificates: `get_configuration` reports them and

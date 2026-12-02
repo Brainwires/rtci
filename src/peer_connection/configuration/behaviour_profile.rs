@@ -1737,6 +1737,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "full ICE, as a browser",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_ice_lite_keeps_unselected_candidates",
+        class: NotGovernedClass::Same,
+        note: "a lite agent only (no browser is one); freeing the unselected candidates three seconds after the selection, RFC 8445 8.3.2 MAY with 8.3.1's delay, in every profile",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_remote_candidate_scopes",
         class: NotGovernedClass::Same,
         note: "loopback / link-local remote candidates paired only within their scope (a hardening, kept in every profile)",

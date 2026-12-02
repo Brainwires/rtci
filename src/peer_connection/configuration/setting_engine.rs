@@ -564,6 +564,9 @@ pub struct SettingEngine {
     /// [`SettingEngineBuilder::with_ice_failed_without_end_of_candidates`]. `false` (the
     /// default) is W3C webrtc-pc 5.6.4's "failed".
     pub(crate) ice_failed_without_end_of_candidates: bool,
+    /// [`SettingEngineBuilder::with_ice_lite_keeps_unselected_candidates`]. `false` (the
+    /// default): a lite agent frees them (RFC 8445 section 8.3.2).
+    pub(crate) ice_lite_keeps_unselected_candidates: bool,
     /// A message over 16 KB is refused on an association without message interleaving
     /// (RFC 8831 section 6.6). `None` is the default, on.
     pub(crate) sctp_message_size_limit_without_interleaving: Option<bool>,
@@ -799,6 +802,7 @@ impl SettingEngine {
             sctp_handshake_timers_back_off_rto: true,
             sctp_zero_window_renege: false,
             ice_failed_without_end_of_candidates: false,
+            ice_lite_keeps_unselected_candidates: false,
             sctp_message_size_limit_without_interleaving: Default::default(),
             data_channel_max_buffer_size: Default::default(),
             data_channel_send_before_ack: true,
@@ -2183,6 +2187,32 @@ impl SettingEngineBuilder {
     /// ```
     pub fn with_ice_failed_without_end_of_candidates(mut self, enabled: bool) -> Self {
         self.0.ice_failed_without_end_of_candidates = enabled;
+        self
+    }
+
+    /// A lite agent ([`with_lite`](Self::with_lite)) keeps answering on its local candidates
+    /// that did not become the selected pair's (`true`).
+    ///
+    /// Off by default: three seconds after its selection (ICE Completed for a lite agent, RFC
+    /// 8445 section 8.2) a lite agent frees them, as section 8.3.2 allows ("A lite
+    /// implementation can free candidates that did not become selected candidates as soon as
+    /// ICE processing has reached the Completed state"): their pairs go, checks and data that
+    /// reach them are dropped unanswered, and no later description lists them; an ICE restart
+    /// takes them back. The three seconds are section 8.3.1's, for a peer whose selection may
+    /// still move. A full agent is not affected.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+    ///
+    /// let _setting_engine = SettingEngineBuilder::new()
+    ///     .with_lite(true)
+    ///     .with_ice_lite_keeps_unselected_candidates(true)
+    ///     .build();
+    /// ```
+    pub fn with_ice_lite_keeps_unselected_candidates(mut self, keep: bool) -> Self {
+        self.0.ice_lite_keeps_unselected_candidates = keep;
         self
     }
 
