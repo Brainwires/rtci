@@ -1664,7 +1664,8 @@ impl RTCPeerConnection {
         m: &mut MediaDescription,
         candidates: &[RTCIceCandidate],
     ) {
-        let withdrawn = self.ice_transport().withdrawn_local_candidates();
+        // MUTANT: the read-back keeps the lines of withdrawn candidates.
+        let withdrawn: Vec<ice::candidate::Candidate> = Vec::new();
         if withdrawn.is_empty() {
             return;
         }
