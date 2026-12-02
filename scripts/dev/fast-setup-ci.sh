@@ -39,7 +39,9 @@ relayed)
 preselect)
     t -p rtci --no-fail-fast --test ice_data_before_selection_rtc2rtc --test jsep_selected_pair_sdp \
         --test states_events_rtc2rtc --test dtls_first_flight_rtc2rtc --test lossy_link_rtc2rtc \
-        --test srtp_rekeying_glare_rtc2rtc --test ice_candidate_pairs_rtc2rtc -- --nocapture
+        --test srtp_rekeying_glare_rtc2rtc --test ice_candidate_pairs_rtc2rtc --test ice_tcp_rtc2rtc \
+        -- --nocapture
+    t -p rtci --lib --no-fail-fast srflx::tests::the_binding_connection_stays_open_until_ice_has_completed
     t -p rtci-ice --lib --no-fail-fast agent::
     ;;
 *)

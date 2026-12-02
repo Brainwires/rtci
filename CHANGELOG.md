@@ -31,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OnSelectedCandidatePairChange`). Consent on the pair is kept while data goes on it (RFC
   7675), relayed pairs are excepted (they wait for their channel, `feat/fast-setup-2`), and it
   happens only before a pair was selected in the ICE session, not during an ICE restart that
-  keeps its previous path. When the pair goes and no other is valid, the transport is
+  keeps its previous path, and not with candidate-pair proposals (webrtc-extensions 7: the
+  application picks the pair). When the pair goes and no other is valid, the transport is
   `checking` again. What keeps RFC 8445's selection (now `rtci_ice::Agent::
   get_nominated_candidate_pair`, new): the `a=remote-candidates` and default-destination
   lines of later descriptions (RFC 8839), the end of server-reflexive keepalives and of unused
