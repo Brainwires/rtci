@@ -3222,9 +3222,7 @@ impl Agent {
                     && !p.removed
                     && self.path_local_type(p.local_index) != CandidateType::Relay
                     // RFC 7675 Section 5.1: no data once consent has expired.
-                    && self.pair_consent(index).is_some_and(|consent| {
-                        self.clock.saturating_duration_since(consent) < self.consent_expiry()
-                    })
+                    && self.pair_consent(index).is_some()
                     && !self.left_silent(index)
                     && except.is_none_or(|except| !self.same_five_tuple(except, index))
             })
