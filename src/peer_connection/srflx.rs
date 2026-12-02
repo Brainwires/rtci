@@ -874,7 +874,9 @@ impl RTCPeerConnection {
                 || self
                     .ice_transport_of(transport)
                     .agent
-                    .get_selected_candidate_pair()
+                    // RFC 8445's selection, not the pair data goes on before it: the binding
+                    // is kept until ICE has completed.
+                    .get_nominated_candidate_pair()
                     .is_some();
             if completed || self.is_closed() {
                 self.streams.srflx.probes[index].refresh = None;
@@ -1481,7 +1483,9 @@ impl RTCPeerConnection {
                 || self
                     .ice_transport_of(transport)
                     .agent
-                    .get_selected_candidate_pair()
+                    // RFC 8445's selection, not the pair data goes on before it: the binding
+                    // is kept until ICE has completed.
+                    .get_nominated_candidate_pair()
                     .is_some();
             if settled {
                 self.streams.srflx.probes[index].kept = None;

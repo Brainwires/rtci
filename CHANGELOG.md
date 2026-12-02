@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Data goes on the first valid ICE pair, before the nomination, by default; that pair is
+  the selected candidate pair, `connected` comes with it, and the DTLS handshake starts on it**
+  (`feat/fast-setup-3`; RFC 8445 section 12.1, W3C webrtc-pc 5.6; audit rows RFC8445-12.1-1,
+  RFC8842-6-1, WEBRTC-5.6.4-7, WEBRTC-5.6-14, WEBRTC-5.6-24). RFC 8445 section 12.1: "An ICE
+  agent MAY send data on any valid pair before selected pairs have been produced for the data
+  stream." `SettingEngineBuilder::with_ice_data_before_nomination` is now on by default (it was
+  on only in the `Chrome` profile; `StrictRfc` keeps it off), and the pair data goes on before
+  the nomination is the transport's selected candidate pair, as W3C webrtc-pc has it
+  (`getSelectedCandidatePair`: "the selected candidate pair on which packets are sent";
+  `connected`: "has found a usable connection") and as libwebrtc does (its selected connection
+  is the best writable one, nominated or not: `p2p/base/basic_ice_controller.cc`
+  `ShouldSwitchConnection` / `ReadyToSend`; `p2p_transport_channel.cc`
+  `ComputeIceTransportState`). So `OnSelectedCandidatePairChange` comes for it, the ICE
+  transport is `connected`, and the DTLS client sends its ClientHello on it without waiting for
+  the controlling agent's nomination; behind NATs, where the nomination of a server-reflexive
+  pair waits 500 ms, the data channel is open before the nomination comes
+  (`tests/ice_data_before_selection_rtc2rtc.rs`). The nomination then confirms the pair (no
+  second event; `rtci_ice::Event::SelectedCandidatePairNominated`, new, and the pair's
+  statistics say `nominated`) or moves to the pair it selects (one more
+  `OnSelectedCandidatePairChange`). Consent on the pair is kept while data goes on it (RFC
+  7675), relayed pairs are excepted (they wait for their channel, `feat/fast-setup-2`), and it
+  happens only before a pair was selected in the ICE session, not during an ICE restart that
+  keeps its previous path. When the pair goes and no other is valid, the transport is
+  `checking` again. What keeps RFC 8445's selection (now `rtci_ice::Agent::
+  get_nominated_candidate_pair`, new): the `a=remote-candidates` and default-destination
+  lines of later descriptions (RFC 8839), the end of server-reflexive keepalives and of unused
+  TURN connections once ICE completes. `with_ice_data_before_nomination(false)` restores the
+  previous form: nothing is sent, selected or `connected` before the nomination. perf-2's first
+  form of this (reporting `connected` without a selected pair) broke 40 tests that read
+  `connected` as "a pair is selected", which W3C says it is.
+  Performance: ice-data-before-selection
+
 - **A peer connection's DTLS server answers the first ClientHello: no cookie exchange over
   ICE, one round trip less per handshake** (`feat/fast-setup-1`; RFC 9147 section 5.1, RFC 6347
   section 4.2.1; audit rows RFC9147-5.1-7, RFC6347-4.2.1-15). The peer connection's DTLS server

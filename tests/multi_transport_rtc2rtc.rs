@@ -4252,18 +4252,23 @@ fn connected_count(peer: &Peer) -> usize {
 // The session tests run with the DTLS server's cookie exchange on, as they were measured
 // (review 2, before the peer connection left it out over ICE): the round trips they count
 // include the exchange's (a HelloRetryRequest), and what they compare, the session on against
-// off, is the same either way.
+// off, is the same either way. They also start the handshakes at the nomination, as measured
+// (`with_ice_data_before_nomination(false)`): `connected_step` finds a transport by the local
+// address of its selected pair, which a handshake begun on the pair used before the
+// nomination need not share; what they compare does not depend on it.
 
 fn resumption_on() -> SettingEngineBuilder {
     SettingEngineBuilder::new()
         .with_dtls_session_resumption(true)
         .with_dtls_cookie_exchange(true)
+        .with_ice_data_before_nomination(false)
 }
 
 fn resumption_off() -> SettingEngineBuilder {
     SettingEngineBuilder::new()
         .with_dtls_session_resumption(false)
         .with_dtls_cookie_exchange(true)
+        .with_ice_data_before_nomination(false)
 }
 
 /// DTLS 1.2 only (an ECDHE suite, no DTLS 1.3 suite).
@@ -4271,6 +4276,7 @@ fn dtls12_only(resumption: bool) -> SettingEngineBuilder {
     SettingEngineBuilder::new()
         .with_dtls_session_resumption(resumption)
         .with_dtls_cookie_exchange(true)
+        .with_ice_data_before_nomination(false)
         .with_dtls_cipher_suites(vec![
             dtls::cipher_suite::CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
         ])

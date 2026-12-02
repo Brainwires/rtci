@@ -4,7 +4,8 @@
 #   bash scripts/dev/run-at-commits.sh 'bash scripts/dev/fast-setup-ci.sh <group>' <head> <mutation> ...
 #
 # Groups: `cookie` (feat/fast-setup-1: the DTLS server's cookie exchange over ICE), `relayed`
-# (feat/fast-setup-2: no data on a relayed pair before the selection).
+# (feat/fast-setup-2: no data on a relayed pair before the selection), `preselect`
+# (feat/fast-setup-3: data before the selection by default, the W3C selected pair).
 # Runs every named test target of the group in the current tree, all of them even when one
 # fails; exits 1 when any failed. --nocapture: the tests print their virtual-time figures,
 # which the ledger rows quote.
@@ -33,6 +34,12 @@ cookie)
 relayed)
     t -p rtci-ice --lib --no-fail-fast agent::
     t -p rtci --no-fail-fast --test turn_udp --test lossy_link_rtc2rtc --test behaviour_profiles
+    ;;
+preselect)
+    t -p rtci --no-fail-fast --test ice_data_before_selection_rtc2rtc --test jsep_selected_pair_sdp \
+        --test states_events_rtc2rtc --test dtls_first_flight_rtc2rtc --test lossy_link_rtc2rtc \
+        --test srtp_rekeying_glare_rtc2rtc --test ice_candidate_pairs_rtc2rtc -- --nocapture
+    t -p rtci-ice --lib --no-fail-fast agent::
     ;;
 *)
     echo "fast-setup-ci: unknown group '$group'" >&2

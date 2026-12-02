@@ -2257,6 +2257,8 @@ impl Agent {
     /// Called when the session (re)starts.
     pub(crate) fn start(&mut self, now: Instant) {
         self.nominated_pair = None;
+        // A new ICE session: no pair selected in it yet (RFC 8445 Section 12.1).
+        self.selection_produced = false;
         self.start_time = now;
         self.next_check_at = now;
     }

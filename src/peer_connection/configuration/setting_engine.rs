@@ -757,7 +757,12 @@ impl SettingEngine {
             turn_unauthenticated_allocations: false,
             gathering_before_local_description: false,
             candidates: Default::default(),
-            ice: Default::default(),
+            // RFC 8445 Section 12.1's MAY, taken: data before the selection
+            // (`SettingEngineBuilder::with_ice_data_before_nomination`).
+            ice: IceBehaviour {
+                send_data_before_nomination: true,
+                ..Default::default()
+            },
             multicast_dns: Default::default(),
             replay_protection: Default::default(),
             sdp_session_level_fingerprints: Default::default(),
@@ -2277,8 +2282,20 @@ impl SettingEngineBuilder {
 
     /// Lets data be sent on the best valid candidate pair before a pair is selected (RFC 8445
     /// section 12.1: "An ICE agent MAY send data on any valid pair before selected pairs have
-    /// been produced"). Off by default. With it a DTLS server answers a ClientHello that
-    /// arrives before the nomination does.
+    /// been produced"). On by default (off in the `StrictRfc` profile).
+    ///
+    /// The pair data goes on before the nomination is the transport's selected candidate pair
+    /// (W3C webrtc-pc: `getSelectedCandidatePair` is "the selected candidate pair on which
+    /// packets are sent", `connected` means it "has found a usable connection"): it is
+    /// announced with `OnSelectedCandidatePairChange`, the ICE transport is `connected`, and
+    /// the DTLS client starts its handshake on it, so the connection does not wait for the
+    /// nomination's round trip. The nomination (RFC 8445 section 8.1.1) then confirms the pair
+    /// (no second event) or moves to the pair it selects. libwebrtc does the same: its selected
+    /// connection is the best writable one, nominated or not
+    /// (`p2p/base/basic_ice_controller.cc` `ShouldSwitchConnection` / `ReadyToSend`), and its
+    /// transport state is `connected` once that connection is writable
+    /// (`p2p/base/p2p_transport_channel.cc` `ComputeIceTransportState`). `false` restores the
+    /// earlier form: nothing is sent and nothing announced before the nomination.
     ///
     /// Only a pair whose local candidate is not relayed carries data before the selection; a
     /// relayed pair carries data once it is selected and its TURN channel is bound (RFC 8445

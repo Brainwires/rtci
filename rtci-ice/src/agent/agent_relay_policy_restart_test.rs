@@ -402,7 +402,7 @@ fn test_a_relayed_pair_carries_no_data_before_the_selection() {
     // The host pair becomes valid: data may go on it before the selection.
     let later = now + Duration::from_secs(5);
     run_peer(&mut a, now, later, None);
-    assert!(a.get_selected_candidate_pair().is_none());
+    assert!(a.get_nominated_candidate_pair().is_none());
     assert_eq!(
         a.media_path().map(|p| p.local_addr),
         Some(addr(LOCAL)),

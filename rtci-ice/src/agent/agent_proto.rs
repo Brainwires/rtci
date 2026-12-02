@@ -41,7 +41,11 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
     /// received on, not `0.0.0.0:port` / `[::]:port`. A datagram on an address that is no
     /// local candidate's is discarded with [`Error::ErrUnhandledStunpacket`].
     fn handle_read(&mut self, msg: TaggedBytesMut) -> Result<()> {
-        self.read_datagram(msg, None)
+        let now = msg.now;
+        let result = self.read_datagram(msg, None);
+        // A response that made a pair valid lets data go on it at once (Section 12.1).
+        self.update_preselection(self.clock.max(now));
+        result
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
