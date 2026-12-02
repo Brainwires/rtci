@@ -4421,6 +4421,10 @@ impl RTCPeerConnection {
         self.revert_srflx_generation(transport, &abandoned, &restored);
         // And what its TURN gathering allocated.
         self.revert_turn_generation(transport, &abandoned, &restored);
+        // The restored session is as it was before the restart, the candidates of the
+        // addresses the host lost since then included: the host still does not have them
+        // (`withdraw_local_candidates_of_base`).
+        self.withdraw_lost_candidates_again();
         if let Some(gathering) = gathering {
             self.restore_announced_gathering(gathering);
         }

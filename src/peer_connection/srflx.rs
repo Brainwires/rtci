@@ -1274,6 +1274,33 @@ impl RTCPeerConnection {
         }
     }
 
+    /// `base` is a local address the host no longer has (`withdraw_local_candidates_of_base`):
+    /// the probes from it end, with their transactions, their keepalives (RFC 8445 section
+    /// 5.1.1.4: a binding is kept alive while its candidate may be used, and one whose base is
+    /// gone cannot be) and their connections; and, on the transports in `address_gone`, the
+    /// probes over TCP or TLS from a listener on its IP address.
+    pub(crate) fn end_srflx_of_lost_base(
+        &mut self,
+        base: SocketAddr,
+        address_gone: &[TransportId],
+    ) {
+        let mut ended = vec![];
+        self.streams.srflx.probes.retain(|p| {
+            let lost = match p.kind {
+                Base::Udp => p.base == base,
+                Base::Tcp(_) => address_gone.contains(&p.transport) && p.base.ip() == base.ip(),
+            };
+            if lost {
+                ended.extend(p.attempts.iter().filter_map(|a| a.stream));
+                ended.extend(p.kept.map(|(id, _)| id));
+            }
+            !lost
+        });
+        for id in ended {
+            self.streams.table.close(id);
+        }
+    }
+
     /// Ends every probe of `on`, with its transactions and connections, and forgets what it
     /// announced and the servers its generation took: the gathering of a rolled-back first
     /// local offer is discarded (RFC 9429 section 5.7).

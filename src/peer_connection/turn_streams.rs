@@ -2278,12 +2278,18 @@ impl RTCPeerConnection {
             return;
         };
         let (url, protocol, transport) = (link.url_string(), link.protocol(), link.transport);
+        let relays: Vec<SocketAddr> = link.relays().collect();
         if !link.relay_tcp {
-            let relays: Vec<SocketAddr> = link.relays().collect();
-            for r in relays {
-                self.streams.turn.dead_relays.remove(&r);
+            for r in &relays {
+                self.streams.turn.dead_relays.remove(r);
             }
         }
+        // A relayed address given again is a live candidate, not one of a lost address.
+        self.streams.lost_relays.retain(|(a, _)| {
+            !relays
+                .iter()
+                .any(|r| r.ip() == a.ip() && (r.port() == a.port() || a.port() == 9))
+        });
         let link = &self.streams.turn.links[index];
         // A TCP allocation: a passive relayed candidate, and on port 9 an active one (RFC
         // 6544 sections 4.5 and 5.5). A UDP allocation: one per relayed address (two of a dual
@@ -2867,6 +2873,89 @@ impl RTCPeerConnection {
                         && p.local_addr.ip() == relay.ip()
                         && p.local_addr.port() == 9)
             })
+    }
+
+    /// `base` is a local address the host no longer has (`withdraw_local_candidates_of_base`).
+    /// The links whose allocation was made through it (from `base` over UDP or DTLS, or, on
+    /// the transports in `address_gone`, over a TCP or TLS connection from its IP address) are
+    /// let go as `release_turn_link_in_place` does (one Refresh of LIFETIME 0 over UDP,
+    /// close_notify over DTLS, the connection's end over TCP or TLS), their relayed candidates
+    /// are withdrawn and what the agent still writes from them goes nowhere; Allocates under
+    /// way from `base` are dropped. Nothing is retransmitted from an address the host no longer
+    /// has (libwebrtc's `TurnPort` sends its Refresh of LIFETIME 0 once when its port goes): the
+    /// releases from `base` end at once (`OnTurnAllocationReleased`), and `base` is no longer a
+    /// base links start from, so a later ICE generation allocates from another one. Returns how
+    /// many relayed candidates were withdrawn.
+    pub(crate) fn let_go_of_turn_through(
+        &mut self,
+        base: SocketAddr,
+        address_gone: &[TransportId],
+    ) -> usize {
+        let now = self.pipeline_context.now;
+        let through = |l: &TurnLink| {
+            if l.on_datagrams() {
+                (l.link_local == Some(base) && (l.client.is_some() || l.dtls.is_some()))
+                    || l.udp_attempts.iter().any(|a| a.base == base)
+                    || l.dtls_attempts.iter().any(|a| a.base == base)
+            } else {
+                address_gone.contains(&l.transport)
+                    && l.link_local.is_some_and(|local| local.ip() == base.ip())
+                    && (l.client.is_some() || matches!(l.state, LinkState::Open(_)))
+            }
+        };
+        let mut withdrawn = 0;
+        for i in 0..self.streams.turn.links.len() {
+            if !through(&self.streams.turn.links[i]) {
+                continue;
+            }
+            let (transport, tcp) = {
+                let l = &self.streams.turn.links[i];
+                (l.transport, l.relay_tcp)
+            };
+            let relays: Vec<SocketAddr> = self.streams.turn.links[i].relays().collect();
+            debug!(
+                "{}: made through {base}, which the host no longer has: released",
+                self.streams.turn.links[i].url
+            );
+            for relay in relays {
+                let targets = if tcp {
+                    vec![
+                        (relay, TransportProtocol::TCP),
+                        (SocketAddr::new(relay.ip(), 9), TransportProtocol::TCP),
+                    ]
+                } else {
+                    self.streams.turn.dead_relays.insert(relay);
+                    vec![(relay, TransportProtocol::UDP)]
+                };
+                for (addr, protocol) in targets {
+                    if !self.streams.lost_relays.contains(&(addr, protocol)) {
+                        self.streams.lost_relays.push((addr, protocol));
+                    }
+                    withdrawn += usize::from(self.with_transport(transport, |pc| {
+                        pc.ice_transport_mut()
+                            .agent
+                            .withdraw_local_candidate(now, addr, protocol)
+                    }));
+                }
+            }
+            self.release_turn_link_in_place(i);
+            let l = &mut self.streams.turn.links[i];
+            // Not brought back by a rollback (`revert_turn_generation`): its allocation is gone.
+            l.retired_for = None;
+        }
+        self.streams
+            .turn
+            .links
+            .retain(|l| !(l.retiring && l.state == LinkState::Released));
+        self.streams.turn.udp_losers.retain(|a| a.base != base);
+        self.streams.turn.udp_bases.retain(|(_, b)| *b != base);
+        for r in self.streams.turn.releases.iter_mut() {
+            if r.base == base {
+                r.done = true;
+            }
+        }
+        self.pump_turn_releases(now);
+        withdrawn
     }
 
     /// Withdraws the relayed candidate(s) of `relay` from the agent of `transport` (UDP, or

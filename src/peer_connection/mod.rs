@@ -4393,6 +4393,10 @@ impl RTCPeerConnection {
             {
                 self.streams.history.interface(ip);
                 self.nat64_note_host(ip);
+                // The address is the host's again (`withdraw_local_candidates_of_base`).
+                if c.network_type().is_udp() {
+                    self.streams.lost_bases.retain(|b| *b != c.addr());
+                }
             }
             self.add_ice_local_candidate(
                 candidate_value,
@@ -4417,14 +4421,31 @@ impl RTCPeerConnection {
 
     /// The host no longer has the local transport address `base` (its interface went, or the
     /// application closed the socket): the local candidates based on it are withdrawn from
-    /// every transport, so that no later description or ICE restart signals them. A driver
-    /// calls this when it stops gathering on an address. Returns how many were withdrawn.
+    /// every transport, so that no later description or ICE restart signals them, and what the
+    /// engine runs through that address ends. A driver calls this when it stops gathering on
+    /// an address. Returns how many candidates were withdrawn.
     ///
     /// Withdrawn are the UDP candidates whose base is `base` (the host candidate and the
     /// server-reflexive candidates the engine gathered from it) and, when no other UDP host
-    /// candidate of that transport is on the same IP address, the TCP host candidates the
-    /// engine gathered on that address (RFC 6544 section 4.1). Relayed candidates are not:
-    /// their base is the relayed address on the TURN server.
+    /// candidate of that transport is on the same IP address (the address itself is gone), the
+    /// TCP candidates the engine gathered on that address (RFC 6544 section 4.1: the host
+    /// candidates and the server-reflexive ones of its listeners), and the relayed candidates
+    /// of the engine's TURN allocations made through it.
+    ///
+    /// What the engine ran through the address ends with it (libwebrtc prunes the ports of a
+    /// network that is gone, `BasicPortAllocatorSession::OnNetworksChanged`):
+    ///
+    /// - its TURN allocations made from `base` (over UDP or DTLS), or over a TCP or TLS
+    ///   connection from the address that is gone, are let go: over UDP with one Refresh of
+    ///   LIFETIME 0 (RFC 8656 section 8; sent once and not retransmitted, as libwebrtc's
+    ///   `TurnPort` does when its port goes, since no answer can come back to an address the
+    ///   host no longer has: `turn_local_addresses_in_use` no longer lists it and
+    ///   `OnTurnAllocationReleased` names it at once), over DTLS with close_notify, over TCP
+    ///   or TLS by closing the connection (the allocation lives as long as it, RFC 8656
+    ///   section 3.1); Allocates under way from it are dropped, and a later ICE generation
+    ///   allocates from another base;
+    /// - its server-reflexive probes and their keepalives (RFC 8445 section 5.1.1.4) end;
+    /// - the engine's ICE-TCP listeners on the address that is gone stop.
     ///
     /// RFC 8445 section 5.1.1.4: an agent that monitors its interfaces "SHOULD ... invalidate
     /// candidates whose base has gone away"; section 5.1.1.1: host candidates come from the IP
@@ -4437,61 +4458,75 @@ impl RTCPeerConnection {
     /// What the session in use keeps (`rtci_ice::Agent::withdraw_local_candidate`): the
     /// selected pair goes on carrying data and consent until a restart selects another (RFC
     /// 8445 section 9); every other pair with a withdrawn candidate is removed, and none is
-    /// made. The next ICE restart (or the one staged) drops the candidates; a rollback of a
-    /// local offer whose restart was applied before the call restores them. Not a W3C API: a
-    /// fork addition. A closed connection withdraws nothing.
+    /// made. The next ICE restart (or the one staged) drops the candidates. A rollback of a
+    /// local offer whose restart was applied before the call (RFC 9429 section 5.7) restores
+    /// the session as it was, and the candidates of the address are withdrawn from it again:
+    /// the address is still gone. A host candidate of `base` added later (the address came
+    /// back) ends that. Not a W3C API: a fork addition. A closed connection withdraws nothing.
     pub fn withdraw_local_candidates_of_base(&mut self, base: std::net::SocketAddr) -> usize {
-        use ice::candidate::CandidateType;
-        use shared::TransportProtocol;
         if self.is_closed() {
             return 0;
         }
-        let now = self.pipeline_context.now;
-        let mut withdrawn = 0;
-        for id in self.pipeline_context.transports.ids() {
-            withdrawn += self.with_transport(id, |pc| {
-                let agent = &mut pc.ice_transport_mut().agent;
-                let held = agent.get_local_candidates_to_signal();
-                let on_base: Vec<(std::net::SocketAddr, TransportProtocol)> = held
-                    .iter()
-                    .filter(|c| {
-                        c.network_type().is_udp()
-                            && c.candidate_type() != CandidateType::Relay
-                            && c.base_addr() == base
-                    })
-                    .map(|c| (c.addr(), TransportProtocol::UDP))
-                    .collect();
-                if on_base.is_empty() {
-                    return 0;
-                }
-                let other_host_on_ip = held.iter().any(|c| {
-                    c.network_type().is_udp()
-                        && c.candidate_type() == CandidateType::Host
-                        && c.addr().ip() == base.ip()
-                        && c.addr() != base
-                });
-                let tcp: Vec<(std::net::SocketAddr, TransportProtocol)> = if other_host_on_ip {
-                    Vec::new()
-                } else {
-                    held.iter()
-                        .filter(|c| {
-                            c.network_type().is_tcp()
-                                && c.candidate_type() == CandidateType::Host
-                                && c.addr().ip() == base.ip()
-                        })
-                        .map(|c| (c.addr(), TransportProtocol::TCP))
-                        .collect()
-                };
-                on_base
-                    .into_iter()
-                    .chain(tcp)
-                    .filter(|(addr, protocol)| {
-                        agent.withdraw_local_candidate(now, *addr, *protocol)
-                    })
-                    .count()
-            });
+        if !self.streams.lost_bases.contains(&base) {
+            self.streams.lost_bases.push(base);
         }
+        let mut withdrawn = 0;
+        let mut address_gone = Vec::new();
+        for id in self.pipeline_context.transports.ids() {
+            let (count, gone) =
+                self.with_transport(id, |pc| pc.withdraw_candidates_of_lost_base(base));
+            withdrawn += count;
+            if gone {
+                address_gone.push(id);
+            }
+        }
+        withdrawn += self.let_go_of_lost_base(base, &address_gone);
         withdrawn
+    }
+
+    /// The candidates of the active transport's agent that `withdraw_local_candidates_of_base`
+    /// withdraws for `base`: how many, and whether the address itself is gone from the
+    /// transport (no other UDP host candidate on its IP address).
+    pub(crate) fn withdraw_candidates_of_lost_base(
+        &mut self,
+        base: std::net::SocketAddr,
+    ) -> (usize, bool) {
+        use ice::candidate::CandidateType;
+        use shared::TransportProtocol;
+        let now = self.pipeline_context.now;
+        let agent = &mut self.ice_transport_mut().agent;
+        let held = agent.get_local_candidates_to_signal();
+        let other_host_on_ip = held.iter().any(|c| {
+            c.network_type().is_udp()
+                && c.candidate_type() == CandidateType::Host
+                && c.addr().ip() == base.ip()
+                && c.addr() != base
+        });
+        let mut targets: Vec<(std::net::SocketAddr, TransportProtocol)> = held
+            .iter()
+            .filter(|c| {
+                c.network_type().is_udp()
+                    && c.candidate_type() != CandidateType::Relay
+                    && c.base_addr() == base
+            })
+            .map(|c| (c.addr(), TransportProtocol::UDP))
+            .collect();
+        if !other_host_on_ip {
+            targets.extend(
+                held.iter()
+                    .filter(|c| {
+                        c.network_type().is_tcp()
+                            && c.candidate_type() != CandidateType::Relay
+                            && c.base_addr().ip() == base.ip()
+                    })
+                    .map(|c| (c.addr(), TransportProtocol::TCP)),
+            );
+        }
+        let count = targets
+            .into_iter()
+            .filter(|(addr, protocol)| agent.withdraw_local_candidate(now, *addr, *protocol))
+            .count();
+        (count, !other_host_on_ip)
     }
 
     /// W3C "set the RTCSessionDescription", for an answer or a provisional answer: once the

@@ -72,7 +72,13 @@ impl Agent {
     ///
     /// `now` is supplied by the caller rather than sampled here so that one nomination decision
     /// makes one time observation: both halves of a pair are tested against the same instant.
-    fn is_nominatable(&self, now: Instant, index: usize, is_local: bool) -> bool {
+    fn is_nominatable(
+        &self,
+        now: Instant,
+        index: usize,
+        is_local: bool,
+        better_pending: bool,
+    ) -> bool {
         let c = if is_local {
             &self.local_candidates[index]
         } else {
@@ -92,9 +98,14 @@ impl Agent {
             }
         };
         // RFC 8838 Section 14: the wait is for higher-priority candidates; once both sides
-        // have said they have no more (end-of-candidates, and local gathering complete), there
-        // is nothing left to wait for.
-        if self.remote_end_of_candidates && self.local_gathering_complete {
+        // have said they have no more (end-of-candidates, and local gathering complete), none
+        // is to come. What is left to wait for then is the checks of the higher-priority pairs
+        // already formed (`better_pending`): without them there is nothing to wait for, and
+        // the pair is nominated at once. With one still being checked the wait runs out as
+        // before: a single nomination cannot be taken back (RFC 8445 Section 8.1.1: no other
+        // pair "within the ICE session"), so a relayed pair valid a moment before the direct
+        // pair's check is answered would carry the whole session.
+        if self.remote_end_of_candidates && self.local_gathering_complete && !better_pending {
             return true;
         }
         now.saturating_duration_since(self.start_time) > min_wait
@@ -1989,8 +2000,22 @@ impl Agent {
             .enumerate()
             .find(|(index, c)| *index != pair_index && c.valid_pair == Some(pair_index))
             .map_or(p.local_index, |(_, c)| c.local_index);
-        if !self.is_nominatable(now, checked_local, true)
-            || !self.is_nominatable(now, p.remote_index, false)
+        // RFC 8445 Section 8.1.1: "Prior to nominating, the controlling agent lets
+        // connectivity checks continue until some stopping criterion is met". A pair of higher
+        // priority whose check may still succeed is part of that criterion.
+        let priority = p.priority();
+        let better_pending = self.candidate_pairs.iter().any(|c| {
+            !c.removed
+                && c.priority() > priority
+                && matches!(
+                    c.state,
+                    CandidatePairState::Frozen
+                        | CandidatePairState::Waiting
+                        | CandidatePairState::InProgress
+                )
+        });
+        if !self.is_nominatable(now, checked_local, true, better_pending)
+            || !self.is_nominatable(now, p.remote_index, false, better_pending)
         {
             return;
         }

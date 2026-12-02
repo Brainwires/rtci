@@ -194,6 +194,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   11.1). Both ends now use and keep the one the controlling agent opened, and close the other.
   Performance: so-twin-converge
 
+- **The controlling ICE agent no longer nominates a lower-priority pair while a better one is
+  still being checked, just because both end-of-candidates indications are in**
+  (`fix/lost-address-and-loss`; RFC 8445 section 8.1.1, RFC 8838 section 14; audit rows
+  RFC8838-14-1, RFC8445-8.1.1-2). End-of-candidates ended the per-type wait outright, so a
+  relayed pair that became valid a moment before the server-reflexive pair's check was answered
+  (the check through a restricted-cone NAT waits for the peer's own check to open it) was
+  nominated, and a single nomination is final for the session: the test-environment cell
+  `nat_matrix_with_turn::fullcone_restricted` connected through TURN although the direct path
+  worked (run 46852037316). End-of-candidates now ends the wait only when no pair of higher
+  priority is Frozen, Waiting or In-Progress; otherwise the candidate types' waits (500 ms
+  server-reflexive, 2 s relayed by default) bound it as before end-of-candidates. Sessions
+  whose better pairs have all succeeded or failed nominate as before.
+
+- **A local address the host lost leaves nothing running behind it** (`fix/lost-address-and-loss`;
+  RFC 8445 section 5.1.1.4, RFC 8656 section 8, RFC 6544 section 4.1, RFC 9429 section 5.7;
+  audit rows RFC8656-8-2, RFC8445-5.1.1.4-3, RFC8445-5.1.1.4-1). `withdraw_local_candidates_of_base`
+  withdrew the candidates of the address but left three things running: the engine's TURN
+  allocation made through it (refreshed from an address the host no longer had, which kept the
+  driver's socket open for the TURN client), its server-reflexive keepalives and the engine's
+  ICE-TCP listeners on it; and a rollback of a local offer whose ICE restart was applied before
+  the address went brought its candidate back, and `PeerDriver` took the socket back into
+  service. Now the allocation is let go with one Refresh of LIFETIME 0 (not retransmitted: no
+  answer can come back to a lost address; libwebrtc's `TurnPort` sends it once as the port of a
+  network that went is pruned, `BasicPortAllocatorSession::OnNetworksChanged`), over DTLS with
+  close_notify, over TCP or TLS by closing its connection; its relayed candidate is withdrawn,
+  `turn_local_addresses_in_use` no longer lists the address and `OnTurnAllocationReleased` names
+  it at once; the next ICE generation allocates from another base. The keepalives end, the
+  listeners stop (`StopListening`) and the TCP server-reflexive candidates of the address are
+  withdrawn too. After a rollback the candidates of the addresses lost since the restart are
+  withdrawn from the restored session again (an address whose host candidate is added again is
+  the host's again). `PeerDriver` sends what the engine let go before it closes the socket of a
+  lost address, and does not take a retired socket of an address it no longer selects back into
+  service at a rollback.
+
 - **An ICE restart no longer offers the candidates of an address the host has lost**
   (`fix/driver-host-priority`; RFC 8445 sections 5.1.1.1, 5.1.1.4 and 9; W3C webrtc-pc
   `restartIce`; audit rows RFC8445-9-2, RFC8445-5.1.1.4-3, RFC8445-5.1.1.1-1). A restart keeps
