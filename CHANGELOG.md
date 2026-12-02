@@ -415,6 +415,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   25 seconds sooner on a path whose early pair went dark while another stayed usable.
   Performance: early-pair-switch
 
+- **Before the nomination, backup valid pairs keep their consent, and the controlling agent
+  nominates a pair with consent** (`fix/ice-consent-robustness`; RFC 8445 sections 8.1.1 and
+  12.1, RFC 7675 section 5.1; audit rows RFC8445-8.1.1-2, RFC8445-12.1-1, RFC7675-1-1,
+  RFC7675-5.1-3). Only the pair data went on had consent requests, so another valid pair's
+  consent was its check's response alone and expired 30 seconds later: a pair in use that went
+  silent after that had nothing to move to (the move above), and the agent went `disconnected`
+  and `failed` with a working pair. While data goes on a pair before the selection, the two best
+  other valid pairs it could move to (not relayed, one per 5-tuple, consent not expired, not
+  left for silence; `MAX_BACKUP_CONSENT_PAIRS`) now get consent requests of their own at the
+  consent period, 4 to 6 seconds apart (`Agent::backup_keepalive`); none after the selection,
+  when data goes on the selected pair only (12.1) and no other pair can be nominated (8.1.1).
+  libwebrtc pings every writable connection before ICE completes, 2.5 s apart once stable
+  (`BasicIceController::IsPingable`, `kStrongAndStableWritableConnectionPingInterval`). And the
+  controlling agent nominated its best valid pair whatever its consent, so after data had moved
+  off a silent pair it could nominate that pair, whose nomination then went unanswered (the
+  checklist failed by default, or the next pair was tried 30 s later): it now nominates the best
+  valid pair with no evidence of lost consent, while there is one (`Agent::best_pair_to_nominate`,
+  `consent_lost_evidence`): not one left for silence, nor one whose consent request went
+  unanswered for `disconnected_timeout` or until its consent expired. Consent that merely aged,
+  no request having been sent on the pair (data before the nomination off), is no evidence: such
+  a pair keeps its rank (RFC 7675 5.1 measures the expiry from responses to requests sent). The
+  same evidence now keeps data from moving to a backup found silent (S16's move): a backup whose
+  consent request went unanswered for `disconnected_timeout` is passed over for a healthy one, or,
+  with none, the agent is `disconnected` as with a single pair (RFC 7675 5.1, W3C 5.6.4). Cost: at most 30 extra Binding requests (and their
+  responses) a minute, and only while data goes on a pair before the nomination.
+  Performance: backup-pair-consent
+
 - **ICE-TCP: two connections of one simultaneous-open 5-tuple converge on one** (`feat/may-speedups`;
   RFC 6544 section 7.1, "if none yet exists, for the 5-tuple", sections 8 and 9.2; audit rows
   RFC6544-8-2, RFC6544-9.2-3, RFC6544-9.2-2 (`missing` to `partial`)). When both ends'
