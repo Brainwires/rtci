@@ -102,13 +102,59 @@ async function lossRecoveryAttempt(page) {
           freezeCount: x.freezeCount,
           totalFreezesDuration: x.totalFreezesDuration,
         };
+      // The browser's own send side (webrtc-stats), read with the receive side, so a short
+      // span says where the browser's video stopped: its source (media-source `frames`), its
+      // encoder and packetizer (outbound-rtp), or its transport (the selected candidate pair:
+      // STUN checks and consent answered, the bandwidth it estimates; the ICE and connection
+      // states).
+      const sendSide = async () => {
+        const stats = await S.pc.getStats();
+        let source = null;
+        let enc = null;
+        let transport = null;
+        stats.forEach((x) => {
+          if (x.type === "media-source" && x.kind === "video") source = x;
+          if (x.type === "outbound-rtp" && x.kind === "video") enc = x;
+          if (x.type === "transport" && !transport) transport = x;
+        });
+        const pair = transport?.selectedCandidatePairId && stats.get(transport.selectedCandidatePairId);
+        return {
+          t: Math.round(performance.now()),
+          ice: S.pc.iceConnectionState,
+          connection: S.pc.connectionState,
+          sourceFrames: source?.frames,
+          sourceFramesPerSecond: source?.framesPerSecond,
+          framesEncoded: enc?.framesEncoded,
+          framesPerSecond: enc?.framesPerSecond,
+          packetsSent: enc?.packetsSent,
+          retransmittedPacketsSent: enc?.retransmittedPacketsSent,
+          targetBitrate: enc?.targetBitrate,
+          qualityLimitationReason: enc?.qualityLimitationReason,
+          totalPacketSendDelay: enc?.totalPacketSendDelay,
+          active: enc?.active,
+          pairChanges: transport?.selectedCandidatePairChanges,
+          pair: pair && {
+            state: pair.state,
+            packetsSent: pair.packetsSent,
+            packetsReceived: pair.packetsReceived,
+            requestsSent: pair.requestsSent,
+            responsesReceived: pair.responsesReceived,
+            consentRequestsSent: pair.consentRequestsSent,
+            availableOutgoingBitrate: pair.availableOutgoingBitrate,
+            currentRoundTripTime: pair.currentRoundTripTime,
+          },
+        };
+      };
       const inbound = [pick(await Interop.inbound(S.pc, "video"))];
+      const sending = [await sendSide()];
       const views = [await Interop.codecView(S.pc)];
       await Interop.sleep(6000);
       inbound.push(pick(await Interop.inbound(S.pc, "video")));
+      sending.push(await sendSide());
       views.push(await Interop.codecView(S.pc));
       await Interop.sleep(6000);
       inbound.push(pick(await Interop.inbound(S.pc, "video")));
+      sending.push(await sendSide());
       views.push(await Interop.codecView(S.pc));
       let out = null;
       (await S.pc.getStats()).forEach((x) => {
@@ -119,7 +165,7 @@ async function lossRecoveryAttempt(page) {
       const notInAnswer = Interop.receivedOutside(report, S.pc.remoteDescription.sdp);
       const defaults = offPt.length ? await Interop.defaultCodecLines("video") : null;
       return {
-        out, inbound, report, views, offPt, notInAnswer, defaults, descriptions: S.descriptions,
+        out, inbound, sending, report, views, offPt, notInAnswer, defaults, descriptions: S.descriptions,
         rtx: Interop.mlines(S.pc.remoteDescription.sdp)[0].rtx,
       };
     });
@@ -158,7 +204,22 @@ test("loss recovery: NACK and RTX repair a browser's video under netem", async (
     firCount: r.out.firCount,
     nackCount: r.out.nackCount,
   };
-  expect(v.span, JSON.stringify({ ...v, browser: sent })).toBeGreaterThan(150);
+  // With it, the browser's send side at the start, middle and end of the window, and what
+  // crossed Rust's socket each second of the session (`wireTimeline`, its age at the report
+  // `wireTimelineNow`; the window is its last 12 s): in WebKit run 46889437754 the source
+  // gave 4, 167 and 330 frames while the encoder stopped at 25 frames and 48 packets before
+  // the middle, its target 1 Mbit/s and quality "none"; this says whether the transport and
+  // Rust's RTCP went on meanwhile.
+  expect(
+    v.span,
+    JSON.stringify({
+      ...v,
+      browser: sent,
+      sending: r.sending,
+      wireTimelineNow: r.report.wireTimelineNow,
+      wireTimeline: r.report.wireTimeline,
+    }),
+  ).toBeGreaterThan(150);
   // After repair nothing older than the newest 50 packets may still be missing.
   expect(v.missing / v.span, `still missing after NACK/RTX: ${JSON.stringify(v)}`).toBeLessThan(0.005);
   // The browser saw our NACKs and answered them (webrtc-stats: nackCount,
@@ -190,6 +251,7 @@ test("loss recovery: NACK and RTX repair a browser's video under netem", async (
   const rustOut = (r.report.stats?.outbound || []).find((o) => o.kind === "video")?.w3c || {};
   console.log(
     `[${test.info().project.name}] loss recovery, the browser's receive side: ${JSON.stringify({ first, mid, last })}; ` +
+      `its send side: ${JSON.stringify(r.sending)}; ` +
       `dropped toward the browser ${dropsToBrowser}; Rust's outbound-rtp: ${JSON.stringify({ nackCount: rustOut.nackCount, retransmittedPacketsSent: rustOut.retransmittedPacketsSent, retransmittedBytesSent: rustOut.retransmittedBytesSent, pliCount: rustOut.pliCount })}; key-frame requests passed to the browser ${r.report.plisForwarded}`,
   );
   expect(rustOut.nackCount || 0, `Rust saw no NACK from the browser: ${JSON.stringify(rustOut)}`).toBeGreaterThan(0);

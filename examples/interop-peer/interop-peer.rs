@@ -21,6 +21,8 @@
 //!   `wireRtp` counts the RTP packets and octets by payload type as they crossed the wire in
 //!   each direction (`received`, `sent`), read from the SRTP header, which is in the clear:
 //!   what the browser actually sent (Opus or RED, RFC 2198) before the engine took RED apart.
+//!   `wireTimeline` counts the datagrams each way by second of the session and kind (STUN,
+//!   DTLS, RTP, RTCP; RFC 7983 section 7), `wireTimelineNow` the session's age at the report.
 //!   `unnegotiatedPayloadTypeRtp` counts the packets the engine ignored for a payload type
 //!   their m= section did not negotiate (`RTCPeerConnection::unnegotiated_payload_type_rtp_packets`,
 //!   RFC 3550 section 5.1).
@@ -598,6 +600,10 @@ struct Session {
     wire_rtp_received: BTreeMap<u8, (u64, u64)>,
     /// The same for what the engine put on the wire.
     wire_rtp_sent: BTreeMap<u8, (u64, u64)>,
+    /// Datagrams each way by second of the session and kind (RFC 7983 section 7: STUN, DTLS,
+    /// RTP, RTCP), for a cell to tell when the peer's media stopped and whether the
+    /// transport and this side's RTCP went on (`wireTimeline` in the report).
+    wire_timeline: WireTimeline,
     /// Video media packets `?drop_video_every=N` discarded.
     video_dropped: Arc<AtomicU64>,
     /// RTCP packets received, by type (`sr`, `rr`, `nack`, `pli`, `fir`, `twcc`, ...).
@@ -776,6 +782,7 @@ impl Session {
             rtp_by_key: BTreeMap::new(),
             wire_rtp_received: BTreeMap::new(),
             wire_rtp_sent: BTreeMap::new(),
+            wire_timeline: WireTimeline::new(Instant::now()),
             video_dropped,
             rtcp_by_type: BTreeMap::new(),
             reflected_from: HashMap::new(),
@@ -891,6 +898,8 @@ impl Session {
             return;
         }
         count_wire_rtp(&mut self.wire_rtp_received, data);
+        self.wire_timeline
+            .count(Instant::now(), WireDirection::Received, data);
         let _ = self.pc.handle_read(TaggedBytesMut {
             now: Instant::now(),
             transport: TransportContext {
@@ -1355,6 +1364,8 @@ impl Session {
                         "received": wire_rtp_json(&self.wire_rtp_received),
                         "sent": wire_rtp_json(&self.wire_rtp_sent),
                     },
+                    "wireTimeline": self.wire_timeline.json(),
+                    "wireTimelineNow": self.wire_timeline.start.elapsed().as_secs_f64(),
                     "dc_echoed": self.dc_echoed,
                     "dcReceived": self.dc_received,
                     "sent": sent,
@@ -1694,6 +1705,8 @@ impl Session {
         }
         while let Some(m) = self.pc.poll_write() {
             count_wire_rtp(&mut self.wire_rtp_sent, &m.message);
+            self.wire_timeline
+                .count(Instant::now(), WireDirection::Sent, &m.message);
             let peer = m.transport.peer_addr;
             if self.udp_blocked
                 && m.transport.transport_protocol == TransportProtocol::UDP
@@ -2185,6 +2198,68 @@ fn count_wire_rtp(counts: &mut BTreeMap<u8, (u64, u64)>, datagram: &[u8]) {
     let entry = counts.entry(datagram[1] & 0x7f).or_default();
     entry.0 += 1;
     entry.1 += datagram.len() as u64;
+}
+
+/// Which way a datagram crossed the wire, for [`WireTimeline`].
+#[derive(Clone, Copy)]
+enum WireDirection {
+    Received,
+    Sent,
+}
+
+/// The most seconds [`WireTimeline`] keeps (a cell's session is shorter).
+const WIRE_TIMELINE_SECONDS: usize = 300;
+
+/// Datagrams by second of the session, direction and kind: STUN (first octet 0..=3), DTLS
+/// (20..=63), RTP and RTCP (128..=191, RTCP's second octet 192..=223), RFC 7983 section 7 and
+/// RFC 5761 section 4. SRTCP leaves the first packet's header in the clear (RFC 3711 3.4).
+struct WireTimeline {
+    start: Instant,
+    /// Per second: [stun, dtls, rtp, rtcp] received, then the same sent.
+    seconds: Vec<[u32; 8]>,
+}
+
+impl WireTimeline {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            seconds: vec![],
+        }
+    }
+
+    fn count(&mut self, now: Instant, direction: WireDirection, datagram: &[u8]) {
+        let second = now.saturating_duration_since(self.start).as_secs() as usize;
+        if second >= WIRE_TIMELINE_SECONDS || datagram.is_empty() {
+            return;
+        }
+        let kind = match datagram[0] {
+            0..=3 => 0,
+            20..=63 => 1,
+            128..=191 if datagram.len() > 1 && (192..=223).contains(&datagram[1]) => 3,
+            128..=191 => 2,
+            _ => return,
+        };
+        if self.seconds.len() <= second {
+            self.seconds.resize(second + 1, [0; 8]);
+        }
+        let offset = match direction {
+            WireDirection::Received => 0,
+            WireDirection::Sent => 4,
+        };
+        self.seconds[second][offset + kind] += 1;
+    }
+
+    /// `[{"s": second, "in": {"stun","dtls","rtp","rtcp"}, "out": {...}}]`.
+    fn json(&self) -> Value {
+        let side = |c: &[u32]| json!({"stun": c[0], "dtls": c[1], "rtp": c[2], "rtcp": c[3]});
+        Value::Array(
+            self.seconds
+                .iter()
+                .enumerate()
+                .map(|(s, c)| json!({"s": s, "in": side(&c[0..4]), "out": side(&c[4..8])}))
+                .collect(),
+        )
+    }
 }
 
 /// `{"<payload type>": {"packets": n, "octets": n}}`.
