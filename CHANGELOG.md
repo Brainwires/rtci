@@ -309,6 +309,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   descriptions (`has_local_description`), so a timer of a connected call builds none (0.6.0
   built one per timer, too). Test `timer_cost_test` counts the descriptions built in 4000 timer
   wake-ups of a connected audio and video call: none.
+
+- **The pair data goes on before the nomination loses consent as a nominated pair does**
+  (`fix/early-pair-consent`; RFC 7675 section 5.1, W3C webrtc-pc 5.6.4; audit rows
+  RFC7675-5.1-2, RFC7675-5.1-9, RFC7675-5.1-15, WEBRTC-5.6.4-2, WEBRTC-5.6.4-3,
+  WEBRTC-5.6.4-7). Since data goes on a valid pair before the nomination (the W3C selected
+  pair, `feat/fast-setup-3`), a path that went dark before the nomination never made the agent
+  `disconnected`: at the consent expiry it went from `connected` to `checking` and failed only
+  by the checking timer, about 60 seconds after the path went dark. Consent on that pair is now
+  judged as on a nominated one (`Agent::validate_preselected_pair`): `disconnected` once a
+  consent request has gone unanswered for `disconnected_timeout` (5 s), `connected` again when
+  one is answered; at the expiry (30 s after the last response) its consent transactions are
+  discarded, the pair is removed and no longer answered, and the agent fails at once (or, as
+  before, stays `disconnected` until the end-of-candidates indications are in and the PAC timer
+  has expired). It is `checking` instead only while a pair is left to check or a nomination is
+  in flight, either of which may still be nominated ("connected": "transitions to "checking"
+  (if there are candidate pairs remaining to be checked)"). libwebrtc does not distinguish
+  either: `P2PTransportChannel::ComputeIceTransportState` reports "disconnected" when the
+  selected connection, chosen before the nomination, stops being writable.
+
 - **ICE-TCP: two connections of one simultaneous-open 5-tuple converge on one** (`feat/may-speedups`;
   RFC 6544 section 7.1, "if none yet exists, for the 5-tuple", sections 8 and 9.2; audit rows
   RFC6544-8-2, RFC6544-9.2-3, RFC6544-9.2-2 (`missing` to `partial`)). When both ends'

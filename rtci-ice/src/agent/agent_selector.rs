@@ -1191,9 +1191,12 @@ impl Agent {
             remote.last_consent = Some(now);
         }
         self.candidate_pairs[checked].last_consent = Some(now);
+        // The pair in use: the selected one, or before the nomination the one data goes on
+        // (`update_preselection`), whose consent is judged the same way.
         if self
             .selected_pair
-            .is_some_and(|selected| self.same_five_tuple(selected, checked))
+            .or(self.preselected_pair)
+            .is_some_and(|in_use| self.same_five_tuple(in_use, checked))
         {
             self.consent_unanswered_since = None;
             // Consent is back: the state is looked at now, not at the next consent check.
