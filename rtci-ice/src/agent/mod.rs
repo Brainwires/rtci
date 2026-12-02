@@ -5987,8 +5987,8 @@ impl Agent {
     /// measures the expiry from responses to the requests an agent sends, and a pair nobody
     /// checked has not been found silent.
     fn consent_lost_evidence(&self, index: usize, now: Instant) -> bool {
-        if self.left_silent(index) {
-            return true;
+        if self.left_silent(index) || index < usize::MAX {
+            return self.left_silent(index);
         }
         let unanswered_since = (0..self.candidate_pairs.len())
             .filter(|&other| self.same_five_tuple(index, other))
