@@ -1596,7 +1596,8 @@ impl PeerDriver {
                 // stable state before its `OnLocalCandidatesNeeded` retires the socket: it is
                 // retired here, and closes once the new pair is selected plus the linger, as
                 // every retired socket does.
-                host.retired_for = Some(transport);
+                // MUTATION: closed at once, as before the fix.
+                let _ = transport;
             } else if host.retired_for.is_none()
                 && !holds(&host.local)
                 && in_use.contains(&host.local)
