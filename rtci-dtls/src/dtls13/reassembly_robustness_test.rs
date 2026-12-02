@@ -49,6 +49,24 @@ fn client_waiting_for_the_server_hello() -> Result<(Pair, Vec<BytesMut>)> {
     Ok((pair, flight))
 }
 
+/// A client whose datagrams are 128 bytes long, so that its ClientHellos come in fragments, and
+/// a server with the cookie exchange: the fragmented first ClientHello gets an association for
+/// the unverified address, which puts it together and answers with a HelloRetryRequest itself,
+/// and then reads the second ClientHello, message 1, from unprotected records, as anyone can
+/// send them (a whole first ClientHello is answered by the endpoint without an association).
+/// Returns the pair and the client's second ClientHello, not yet delivered.
+fn server_waiting_for_the_second_client_hello() -> Result<(Pair, Vec<BytesMut>)> {
+    let mut pair = Pair::new(client_builder().with_mtu(128), server_builder())?;
+    let (_, hello_retry_request) = pair.round();
+    assert!(
+        !hello_retry_request.is_empty(),
+        "the server answers the first ClientHello"
+    );
+    let second = take(&mut pair.client);
+    assert!(!second.is_empty(), "the client answers with a ClientHello");
+    Ok((pair, second))
+}
+
 /// The record sequence number and the content of the first record of `datagram`, a plaintext
 /// handshake record.
 fn first_plaintext_record(datagram: &[u8]) -> (u64, Vec<u8>) {
@@ -153,7 +171,7 @@ fn a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out() -> 
 /// delivered a message.
 #[test]
 fn a_forged_repeat_of_the_first_client_hello_does_not_keep_the_second_out() -> Result<()> {
-    let (mut pair, second) = pair_after_hello_retry_request()?;
+    let (mut pair, second) = server_waiting_for_the_second_client_hello()?;
     let (sequence, content) = first_plaintext_record(&second[0]);
     let fragments = HandshakeFragment::parse_all(&content)?;
     let hello = &fragments[0];
@@ -195,9 +213,7 @@ fn a_forged_repeat_of_the_first_client_hello_does_not_keep_the_second_out() -> R
 /// the genuine ServerHello out of the window (S14).
 #[test]
 fn a_forged_repeat_of_the_hello_retry_request_does_not_keep_the_server_hello_out() -> Result<()> {
-    let (mut pair, second) = pair_after_hello_retry_request()?;
-    pair.deliver_to_server(second);
-    let flight = take(&mut pair.server);
+    let (mut pair, flight) = client_waiting_for_the_server_hello()?;
     assert!(
         !flight.is_empty(),
         "the server answers the second ClientHello"
