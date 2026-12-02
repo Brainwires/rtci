@@ -122,6 +122,9 @@ pub struct CandidatePair {
     /// may move to before the selection, not the one in use (`Agent::backup_keepalive`).
     /// `None` while it is not one.
     pub(crate) backup_consent_at: Option<Instant>,
+    /// When the first consent request sent on this pair since a response last gave its 5-tuple
+    /// consent went out (`Agent::consent_lost_evidence`); `None` once a response answers.
+    pub(crate) consent_unanswered_since: Option<Instant>,
     // STUN transaction stats
     /// Total number of STUN connectivity check requests sent (not including retransmissions).
     pub(crate) requests_sent: u64,
@@ -215,6 +218,7 @@ impl CandidatePair {
             consent_lost: false,
             left_silent_at: None,
             backup_consent_at: None,
+            consent_unanswered_since: None,
             // STUN transaction stats
             requests_sent: 0,
             requests_received: 0,
@@ -275,5 +279,12 @@ impl CandidatePair {
     /// Called when a consent freshness request is sent (keepalive).
     pub fn on_consent_request_sent(&mut self) {
         self.consent_requests_sent += 1;
+    }
+
+    /// A consent request goes out on the pair at `now`: counted, and the instant its consent
+    /// went unanswered from is kept unless an earlier request is still unanswered.
+    pub(crate) fn on_consent_request_sent_at(&mut self, now: Instant) {
+        self.on_consent_request_sent();
+        self.consent_unanswered_since.get_or_insert(now);
     }
 }

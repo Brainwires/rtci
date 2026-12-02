@@ -1191,6 +1191,12 @@ impl Agent {
             remote.last_consent = Some(now);
         }
         self.candidate_pairs[checked].last_consent = Some(now);
+        // Its 5-tuple's consent requests are answered (`Agent::consent_lost_evidence`).
+        for other in 0..self.candidate_pairs.len() {
+            if self.same_five_tuple(checked, other) {
+                self.candidate_pairs[other].consent_unanswered_since = None;
+            }
+        }
         // The pair in use: the selected one, or before the nomination the one data goes on
         // (`update_preselection`), whose consent is judged the same way.
         if self

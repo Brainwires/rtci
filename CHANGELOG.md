@@ -338,8 +338,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controlling agent nominated its best valid pair whatever its consent, so after data had moved
   off a silent pair it could nominate that pair, whose nomination then went unanswered (the
   checklist failed by default, or the next pair was tried 30 s later): it now nominates the best
-  valid pair whose consent has not expired and that was not left for silence, while there is one
-  (`Agent::best_pair_to_nominate`). Cost: at most 30 extra Binding requests (and their
+  valid pair with no evidence of lost consent, while there is one (`Agent::best_pair_to_nominate`,
+  `consent_lost_evidence`): not one left for silence, nor one whose consent request went
+  unanswered for `disconnected_timeout` or until its consent expired. Consent that merely aged,
+  no request having been sent on the pair (data before the nomination off), is no evidence: such
+  a pair keeps its rank (RFC 7675 5.1 measures the expiry from responses to requests sent). Cost: at most 30 extra Binding requests (and their
   responses) a minute, and only while data goes on a pair before the nomination.
   Performance: backup-pair-consent
 

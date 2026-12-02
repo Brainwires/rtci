@@ -4382,7 +4382,7 @@ impl Agent {
         }
         self.preselected_consent_at = Some(now + self.next_consent_interval());
         self.consent_unanswered_since.get_or_insert(now);
-        self.candidate_pairs[pair_index].on_consent_request_sent();
+        self.candidate_pairs[pair_index].on_consent_request_sent_at(now);
         self.send_check(now, pair_index, false, true);
     }
 
@@ -4467,7 +4467,7 @@ impl Agent {
             }
             let next = now + self.next_consent_interval();
             self.candidate_pairs[index].backup_consent_at = Some(next);
-            self.candidate_pairs[index].on_consent_request_sent();
+            self.candidate_pairs[index].on_consent_request_sent_at(now);
             self.send_check(now, index, false, true);
         }
     }
@@ -4684,7 +4684,7 @@ impl Agent {
             Some(at) if now >= at => {
                 self.next_consent_at = Some(now + self.next_consent_interval());
                 self.consent_unanswered_since.get_or_insert(now);
-                self.candidate_pairs[pair_index].on_consent_request_sent();
+                self.candidate_pairs[pair_index].on_consent_request_sent_at(now);
                 // A consent check is a plain Binding request (RFC 7675 Section 5.1); RFC 8445
                 // Section 7.1.2 asks for USE-CANDIDATE "in order to nominate a candidate
                 // pair", which was done. libwebrtc's controlling agent repeats it on every
@@ -5966,19 +5966,39 @@ impl Agent {
     }
 
     /// The valid pair the controlling agent nominates (RFC 8445 Section 8.1.1: "the
-    /// controlling agent picks a valid pair"): the best valid pair whose 5-tuple has consent
-    /// (RFC 7675 Section 5.1: its consent has not expired as of `now`) and that was not left
-    /// for its silence before the selection (`left_silent`), while there is one; the best valid
-    /// pair otherwise. A pair left silent, or whose consent has expired, would carry no data
-    /// while it is nominated (`nominating_media_path`) and its nomination would likely go
-    /// unanswered, the next valid pair being tried only when it fails; libwebrtc likewise
+    /// controlling agent picks a valid pair"): the best valid pair with no evidence that its
+    /// consent is lost (`consent_lost_evidence`: left for its silence, or a consent request on
+    /// it unanswered for `disconnected_timeout` or until its consent expired), while there is
+    /// one; the best valid pair otherwise. A pair whose consent merely aged, no request having
+    /// been sent on it (data before the nomination off), keeps its rank. A pair found silent
+    /// would likely leave its nomination unanswered, the next valid pair being tried only when
+    /// it fails; libwebrtc likewise
     /// nominates its selected connection, which is writable whenever another is
     /// (`BasicIceController::CompareConnectionStates` ranks writability above priority).
     pub(crate) fn best_pair_to_nominate(&self, now: Instant) -> Option<usize> {
-        self.best_valid_pair_where(|index| {
-            self.consent_alive(index, now) && !self.left_silent(index)
+        self.best_valid_pair_where(|index| !self.consent_lost_evidence(index, now))
+            .or_else(|| self.get_best_valid_candidate_pair())
+    }
+
+    /// The pair's 5-tuple has shown that its consent is lost, as of `now`: it was left for its
+    /// silence before the selection (`left_silent`), or a consent request on it has gone
+    /// unanswered for `disconnected_timeout`, or until its consent expired. Consent that merely
+    /// aged because no request was sent on the pair is no such evidence: RFC 7675 Section 5.1
+    /// measures the expiry from responses to the requests an agent sends, and a pair nobody
+    /// checked has not been found silent.
+    fn consent_lost_evidence(&self, index: usize, now: Instant) -> bool {
+        if self.left_silent(index) {
+            return true;
+        }
+        let unanswered_since = (0..self.candidate_pairs.len())
+            .filter(|&other| self.same_five_tuple(index, other))
+            .filter_map(|other| self.candidate_pairs[other].consent_unanswered_since)
+            .min();
+        unanswered_since.is_some_and(|since| {
+            (self.disconnected_timeout != ZERO_DURATION
+                && now.saturating_duration_since(since) >= self.disconnected_timeout)
+                || !self.consent_alive(index, now)
         })
-        .or_else(|| self.get_best_valid_candidate_pair())
     }
 
     pub(crate) fn get_best_valid_candidate_pair(&self) -> Option<usize> {

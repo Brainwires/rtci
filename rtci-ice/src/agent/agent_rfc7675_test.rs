@@ -714,12 +714,64 @@ fn test_the_controlling_agent_nominates_a_pair_with_consent_not_the_one_left_sil
     );
 }
 
-/// The same choice by consent alone, without data before the nomination: the best pair was
-/// validated at the start and nothing was sent on it since, so its consent expired 30 s later;
-/// a pair of lower priority, validated at 35 s, has consent when the nomination goes at 40 s,
-/// and is the one nominated (RFC 8445 Section 8.1.1, RFC 7675 Section 5.1).
+/// A pair whose consent requests went unanswered is not nominated either, though it was never
+/// left: three valid pairs A > B > C, data on A, B dark from the start (its backup consent
+/// requests unanswered, its consent expired 30 s after its check), C answered. A goes silent at
+/// 40 s and data moves to C (B's consent has expired, so it cannot take A's place); at 60 s
+/// the nomination goes to C, not to B, whose requests went unanswered (RFC 7675 Section 5.1),
+/// nor to A, left silent (RFC 8445 Section 8.1.1: the controlling agent picks the pair).
 #[test]
-fn test_the_controlling_agent_nominates_a_pair_with_consent_over_one_whose_consent_expired() {
+fn test_the_controlling_agent_does_not_nominate_a_pair_whose_consent_requests_went_unanswered() {
+    let cfg = AgentConfig {
+        send_data_before_nomination: true,
+        host_acceptance_min_wait: Some(Duration::from_secs(60)),
+        ..config(true)
+    };
+    let (mut a, now) = valid_pairs_before_the_nomination(
+        cfg,
+        &[
+            (REMOTE_A, PRIORITY_A),
+            (REMOTE_B, PRIORITY_B),
+            (REMOTE_C, PRIORITY_C),
+        ],
+    );
+    let silent_from = now + Duration::from_secs(40);
+    let trace = run_traced_to(&mut a, now, now + Duration::from_secs(80), |at, _, to| {
+        to == addr(REMOTE_C) || (to == addr(REMOTE_A) && at < silent_from)
+    });
+    assert!(
+        !requests_to(&trace, REMOTE_B).is_empty(),
+        "the precondition: consent requests went to B, unanswered"
+    );
+    let moved = trace
+        .pair_changes
+        .first()
+        .copied()
+        .expect("the precondition: data moved off the silent pair");
+    assert_eq!(moved.1, addr(REMOTE_C));
+    let sent = nominations(&trace);
+    assert!(
+        sent.first().is_some_and(|(at, _)| *at > moved.0),
+        "the precondition: nominated after the move: {sent:?}"
+    );
+    assert!(
+        sent.iter().all(|(_, to)| *to == addr(REMOTE_C)),
+        "a pair found silent is nominated: {sent:?}"
+    );
+    assert_eq!(
+        a.get_nominated_candidate_pair().map(|(_, r)| r.addr()),
+        Some(addr(REMOTE_C))
+    );
+}
+
+/// Consent that merely aged is no evidence against a pair: without data before the nomination
+/// no consent request goes on any pair before the selection, so the best pair's consent, from
+/// its check at the start, is past 30 s when a nomination held by a 40 s host acceptance wait
+/// goes; a pair of lower priority validated at 35 s is fresher. The best pair is nominated
+/// still (RFC 8445 Section 8.1.1; RFC 7675 Section 5.1 measures the expiry from responses to
+/// requests actually sent).
+#[test]
+fn test_the_controlling_agent_nominates_the_best_pair_whose_consent_merely_aged() {
     let cfg = AgentConfig {
         host_acceptance_min_wait: Some(Duration::from_secs(40)),
         ..config(true)
@@ -728,27 +780,30 @@ fn test_the_controlling_agent_nominates_a_pair_with_consent_over_one_whose_conse
     let added = now + Duration::from_secs(34);
     let first = run_traced(&mut a, now, added, |_, _| true);
     assert!(
-        nominations(&first).is_empty(),
-        "the precondition: no nomination yet"
+        first.requests.is_empty(),
+        "the precondition: nothing checks the valid pair: {:?}",
+        first.requests.len()
     );
     a.add_remote_candidate(host_with_priority(addr(REMOTE_B), PRIORITY_B))
         .unwrap();
     let second = run_traced(&mut a, added, added + Duration::from_secs(25), |_, _| true);
+    assert!(
+        !requests_to(&second, REMOTE_B).is_empty(),
+        "the precondition: the second pair was checked"
+    );
+    assert!(
+        a.candidate_pairs.iter().filter(|p| p.valid).count() == 2,
+        "the precondition: both pairs are valid"
+    );
     let sent = nominations(&second);
     assert!(!sent.is_empty(), "a nomination");
     assert!(
-        sent.iter().all(|(_, to)| *to == addr(REMOTE_B)),
-        "the pair whose consent expired is nominated: {sent:?}"
+        sent.iter().all(|(_, to)| *to == addr(REMOTE_A)),
+        "the best pair, whose consent merely aged, is passed over: {sent:?}"
     );
     assert_eq!(
         a.get_nominated_candidate_pair().map(|(_, r)| r.addr()),
-        Some(addr(REMOTE_B))
-    );
-    assert!(
-        a.candidate_pairs.iter().any(|p| p.valid
-            && p.state == CandidatePairState::Succeeded
-            && a.remote_candidates[p.remote_index].addr() == addr(REMOTE_A)),
-        "the precondition: the better pair is still valid"
+        Some(addr(REMOTE_A))
     );
 }
 
