@@ -1707,7 +1707,7 @@ impl Conn13 {
                         // that record has been deprotected successfully"; an unprotected record
                         // proves nothing until it delivers what was expected, and message_seq
                         // already tells a repeat apart (section 5.2).
-                        if outcome.processed {
+                        if outcome.processed || outcome.repeated {
                             self.plaintext_replay.accept();
                         }
                         for record in &outcome.acknowledge {
