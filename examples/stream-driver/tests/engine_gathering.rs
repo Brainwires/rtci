@@ -9,7 +9,7 @@ mod common;
 #[path = "../../../tests/common/turn_server.rs"]
 mod turn_server;
 
-use common::{Peer, Result, negotiate, run_until};
+use common::{Peer, Result, negotiate, round, run_until};
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCConfigurationBuilder, RTCIceServer};
@@ -736,4 +736,191 @@ fn the_monitors_restart_offers_only_the_addresses_the_host_has_now() -> Result<(
 #[test]
 fn a_discarding_restart_offers_only_the_addresses_the_host_has_now() -> Result<()> {
     restart_after_losing_an_address(RestartBy::ApplicationDiscarding)
+}
+
+/// A host with an IPv4 and an IPv6 address whose driver watches its interfaces, the engine's
+/// TURN allocation made from the IPv4 address (the server is IPv4), connected to `b`.
+fn turn_through_ipv4(runtime: &MockRuntime) -> Result<(Peer, Peer, Arc<Mutex<TurnServer>>)> {
+    runtime
+        .net()
+        .set_default_link(LinkConfig::new().with_delay(Duration::from_millis(15)));
+    let v6: IpAddr = "2001:db8:1::7".parse()?;
+    runtime.net().set_interfaces(vec![
+        LocalInterface::new("eth0", A),
+        LocalInterface::new("eth1", v6).with_prefix_len(64),
+    ]);
+    runtime.net().set_preferred_source(A);
+    runtime.net().set_preferred_source(v6);
+    let server = turn_server(runtime);
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let servers = vec![RTCIceServer {
+        urls: vec![format!("turn:{TURN}")],
+        username: "u1".to_owned(),
+        credential: "p1".to_owned(),
+    }];
+    let config = PeerDriverConfig::on_interfaces(AddressSelection::new())
+        .with_interface_check_interval(Some(Duration::from_millis(500)));
+    let mut a = peer_with(shared.clone(), servers, config)?;
+    let mut b = Peer::new(shared, B)?;
+    let relayed = runtime.run(async {
+        negotiate(&mut a, &mut b)?;
+        for _ in 0..1000 {
+            a.driver.step(STEP).await?;
+            a.collect();
+            if !candidates_of(&a, "relay").is_empty() {
+                return Ok::<_, Box<dyn std::error::Error>>(true);
+            }
+        }
+        Ok(false)
+    })?;
+    assert!(relayed, "a relayed candidate: {:?}", a.outgoing);
+    Ok((a, b, server))
+}
+
+/// RFC8656-8-2, RFC8445-5.1.1.4-3: the interface monitor sees the IPv4 address go. The TURN
+/// allocation made from it is let go (a Refresh of LIFETIME 0 from its socket, sent once,
+/// before the socket closes: libwebrtc's `TurnPort` does the same as the port of a network
+/// that went is pruned), and the socket closes at once instead of being kept open for the
+/// engine's TURN client: nothing of the address stays behind. Before, the allocation lived on
+/// (refreshed from an address the host no longer had) and kept the socket open.
+#[test]
+fn the_monitor_lets_the_turn_allocation_of_a_lost_address_go() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let (mut a, _b, server) = turn_through_ipv4(&runtime)?;
+    {
+        let s = server.lock().unwrap();
+        assert_eq!(
+            s.allocations.keys().map(|k| k.0.ip()).collect::<Vec<_>>(),
+            vec![A],
+            "allocated from the IPv4 address"
+        );
+    }
+    let v6: IpAddr = "2001:db8:1::7".parse()?;
+    runtime
+        .net()
+        .set_interfaces(vec![LocalInterface::new("eth1", v6).with_prefix_len(64)]);
+    let mut changed = false;
+    runtime.run(async {
+        for _ in 0..300 {
+            a.driver.step(STEP).await?;
+            if driver_events(&mut a).iter().any(|e| {
+                matches!(e, PeerDriverEvent::AddressesChanged { removed, .. } if removed == &vec![A])
+            }) {
+                changed = true;
+            }
+            if changed && !local_ips(&a).contains(&A) {
+                break;
+            }
+        }
+        // Long enough for a refresh or a retransmission to show.
+        for _ in 0..100 {
+            a.driver.step(Duration::from_secs(10)).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    assert!(changed, "the monitor saw the address go");
+    let s = server.lock().unwrap();
+    let releases: Vec<_> = s
+        .requests
+        .iter()
+        .filter(|r| r.0.ip() == A && r.2 == METHOD_REFRESH && r.4 == Some(Duration::ZERO))
+        .collect();
+    assert_eq!(releases.len(), 1, "one Refresh of LIFETIME 0 from {A}");
+    assert!(
+        s.allocations.is_empty(),
+        "the server deleted the allocation"
+    );
+    assert!(
+        !s.requests
+            .iter()
+            .any(|r| r.0.ip() == A && r.2 == METHOD_REFRESH && r.4 != Some(Duration::ZERO)),
+        "no refresh keeps it alive"
+    );
+    assert!(!local_ips(&a).contains(&A), "the socket of {A} is closed");
+    assert!(
+        !a.driver
+            .pc()
+            .turn_local_addresses_in_use()
+            .iter()
+            .any(|l| l.ip() == A)
+    );
+    Ok(())
+}
+
+/// RFC 9429 section 5.7 with RFC8445-5.1.1.4-3: the application restarts ICE and sets its
+/// offer after the host lost its IPv4 address (the driver retires that socket and withdraws
+/// its candidates as the new generation begins), then rolls the offer back. The rollback
+/// restores the session as it was, but not the lost address: its socket stays retired, and
+/// closes once the session's pair (on the IPv6 address) is announced again, and the next
+/// restart's offer does not carry its candidate. Before, the rollback brought the candidate
+/// back and the driver took the socket back into service.
+#[test]
+fn a_rollback_does_not_bring_back_the_socket_of_a_lost_address() -> Result<()> {
+    use rtci::peer_connection::sdp::RTCSessionDescription;
+    let runtime = MockRuntime::new();
+    let v6: IpAddr = "2001:db8:1::7".parse()?;
+    let v6_b: IpAddr = "2001:db8:2::9".parse()?;
+    runtime.net().set_interfaces(vec![
+        LocalInterface::new("eth0", A),
+        LocalInterface::new("eth1", v6).with_prefix_len(64),
+    ]);
+    runtime.net().set_preferred_source(A);
+    runtime.net().set_preferred_source(v6);
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let config = PeerDriverConfig::on_interfaces(AddressSelection::new())
+        .with_interface_check_interval(None);
+    let mut a = peer_with(shared.clone(), vec![], config)?;
+    // The peer has an IPv6 address only: the session's pair is on a's IPv6 address.
+    let mut b = Peer::new(shared, v6_b)?;
+    runtime.run(common::connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    assert!(local_ips(&a).contains(&A) && local_ips(&a).contains(&v6));
+
+    runtime
+        .net()
+        .set_interfaces(vec![LocalInterface::new("eth1", v6).with_prefix_len(64)]);
+    a.driver.pc_mut().restart_ice();
+    let offer = a.driver.pc_mut().create_offer(None)?;
+    let now = a.now();
+    a.driver.pc_mut().set_local_description(now, offer)?;
+    runtime.run(async {
+        for _ in 0..5 {
+            a.driver.step(STEP).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    let now = a.now();
+    a.driver
+        .pc_mut()
+        .set_local_description(now, RTCSessionDescription::rollback(None)?)?;
+    a.collect();
+    a.outgoing.clear();
+    runtime.run(async {
+        // Past the retired sockets' linger (5 s by default).
+        for _ in 0..800 {
+            round(&mut a, &mut b, STEP).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    assert!(
+        !local_ips(&a).contains(&A),
+        "the socket of the lost address stays retired and closes: {:?}",
+        local_ips(&a)
+    );
+    assert!(a.connected(), "the session goes on on the IPv6 address");
+
+    // The next restart does not offer the lost address.
+    a.driver.pc_mut().restart_ice();
+    runtime.run(async {
+        negotiate(&mut a, &mut b)?;
+        for _ in 0..5 {
+            round(&mut a, &mut b, STEP).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    let offered = offered_hosts(&a)?;
+    assert!(
+        !offered.iter().any(|h| h.ip() == A),
+        "the restart after the rollback does not offer {A}: {offered:?}"
+    );
+    Ok(())
 }

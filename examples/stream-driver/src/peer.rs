@@ -1598,8 +1598,16 @@ impl PeerDriver {
         };
         let in_use = self.pc.turn_local_addresses_in_use();
         let now = self.runtime.now();
+        let addresses = self.config.addresses.clone();
         for host in self.sockets.iter_mut() {
-            if host.retired_for.is_some() && holds(&host.local) {
+            // A socket of an address the host no longer has stays retired: the rollback
+            // restores the session's candidates as they were, but the engine has withdrawn
+            // that address's again (`withdraw_local_candidates_of_base`), and the socket
+            // closes once the session's pair is elsewhere, as before the rollback.
+            if host.retired_for.is_some()
+                && holds(&host.local)
+                && addresses.contains(&host.local.ip())
+            {
                 host.retired_for = None;
                 host.close_at = None;
             } else if host.retired_for.is_none()
@@ -1879,6 +1887,13 @@ impl PeerDriver {
             }
             for local in gone {
                 self.pc.withdraw_local_candidates_of_base(local);
+            }
+            // What the engine let go with them leaves before their sockets close, if the
+            // system still takes it: the Refresh of LIFETIME 0 of a TURN allocation made
+            // through such an address (RFC 8656 section 8; sent once, the engine does not wait
+            // for an answer that cannot come back).
+            while let Some(datagram) = self.pc.poll_write() {
+                self.send(datagram);
             }
             self.close_due_sockets(now);
             // A new generation gathers on the addresses the host has now.

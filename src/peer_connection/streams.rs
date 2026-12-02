@@ -159,6 +159,15 @@ pub(crate) struct EngineStreams {
     pub(crate) history: shared::stream::happy_eyeballs::AddressHistory,
     /// NAT64 on an IPv6-only host (RFC 8305 section 7, RFC 8445 section 5.1.1.2).
     pub(crate) nat64: Nat64,
+    /// Local transport addresses the host no longer has
+    /// (`RTCPeerConnection::withdraw_local_candidates_of_base`): a rollback withdraws their
+    /// candidates from the restored session again. A host candidate of one added later takes
+    /// it off the list.
+    pub(crate) lost_bases: Vec<SocketAddr>,
+    /// The relayed candidates of the TURN allocations let go with a lost address, as the agent
+    /// knows them (address, protocol): withdrawn again after a rollback. An allocation that
+    /// gets such an address again takes it off the list.
+    pub(crate) lost_relays: Vec<(SocketAddr, shared::TransportProtocol)>,
     /// Per transport, the selected pair (local, remote) and when it was first seen selected:
     /// connections and allocations that did not become the selected pair's are let go
     /// [`CONCLUSION_GRACE`] after that, not at once ([`RTCPeerConnection::ice_settled`]).
@@ -260,6 +269,8 @@ impl EngineStreams {
             end_of_gathering_deferred: HashSet::new(),
             unroutable: 0,
             concluded: Vec::new(),
+            lost_bases: Vec::new(),
+            lost_relays: Vec::new(),
             history: shared::stream::happy_eyeballs::AddressHistory::default(),
             nat64: Nat64::default(),
         }
@@ -1212,6 +1223,49 @@ impl RTCPeerConnection {
             }
             // `finish_local_gathering` does nothing for a transport that has finished.
             self.with_transport(t, |pc| pc.finish_local_gathering());
+        }
+    }
+
+    /// What the engine runs through `base`, a local address the host no longer has
+    /// (`withdraw_local_candidates_of_base`), ends: the TURN allocations made through it
+    /// (`let_go_of_turn_through`), its server-reflexive probes and keepalives
+    /// (`end_srflx_of_lost_base`) and, on the transports in `address_gone` (no other UDP host
+    /// candidate on its IP address), the ICE-TCP listeners on its IP address. Returns how
+    /// many relayed candidates were withdrawn.
+    pub(crate) fn let_go_of_lost_base(
+        &mut self,
+        base: SocketAddr,
+        address_gone: &[TransportId],
+    ) -> usize {
+        let relays = self.let_go_of_turn_through(base, address_gone);
+        self.end_srflx_of_lost_base(base, address_gone);
+        let mut stopped = Vec::new();
+        self.streams.gathers.retain(|g| {
+            let gone = g.ip == base.ip() && address_gone.contains(&g.transport);
+            if gone {
+                stopped.extend(g.listeners.iter().map(|l| l.id));
+            }
+            !gone
+        });
+        for listener in stopped {
+            debug!("{listener}: the host no longer has {}: stopped", base.ip());
+            self.streams.table.stop_listening(listener);
+        }
+        relays
+    }
+
+    /// After a rollback (`revert_local_ice_restart`): the candidates of the addresses the
+    /// host lost since the restart was applied, and the relayed candidates of the allocations
+    /// let go with them, are withdrawn from the restored session of the active transport.
+    pub(crate) fn withdraw_lost_candidates_again(&mut self) {
+        for base in self.streams.lost_bases.clone() {
+            self.withdraw_candidates_of_lost_base(base);
+        }
+        let now = self.pipeline_context.now;
+        let relays = self.streams.lost_relays.clone();
+        let agent = &mut self.ice_transport_mut().agent;
+        for (addr, protocol) in relays {
+            agent.withdraw_local_candidate(now, addr, protocol);
         }
     }
 
