@@ -12,6 +12,7 @@ use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::{
     RTCLocalCandidatesNeededEvent, RTCLocalCandidatesNeededReason, RTCPeerConnectionEvent,
+    RTCTransportEventKind,
 };
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::state::{RTCPeerConnectionState, RTCSignalingState};
@@ -45,6 +46,8 @@ struct Side {
     discarded: Vec<(u64, bool, Instant)>,
     /// When each new association's DTLS transport connected.
     dtls_connected: Vec<Instant>,
+    /// When the selected candidate pair changed.
+    selected: Vec<Instant>,
     /// Only TCP candidates of this type are carried to the other side (all candidates when
     /// `None`).
     carry: Option<&'static str>,
@@ -70,6 +73,7 @@ impl Side {
             rtp: vec![],
             discarded: vec![],
             dtls_connected: vec![],
+            selected: vec![],
             carry: None,
         })
     }
@@ -100,6 +104,14 @@ impl Side {
                 RTCPeerConnectionEvent::OnDtlsTransportStateChange(
                     RTCDtlsTransportState::Connected,
                 ) => self.dtls_connected.push(Instant::now()),
+                RTCPeerConnectionEvent::OnTransportEvent(event)
+                    if matches!(
+                        event.event,
+                        RTCTransportEventKind::SelectedCandidatePairChange(_)
+                    ) =>
+                {
+                    self.selected.push(Instant::now())
+                }
                 _ => {}
             }
         }
@@ -359,16 +371,24 @@ async fn automatic_srtp_re_keying_carries_every_packet_onto_new_sockets() -> Res
         .copied()
         .unwrap_or_else(Instant::now);
     let at = |t: &Instant| t.saturating_duration_since(start);
+    // Where a loss happened: datagrams a driver did not send (`unsent_datagrams`), and when
+    // each side's selected pair and b's DTLS association changed (a packet a sends on a new
+    // pair before b's own check on it succeeded is dropped by b's ICE agent, silently).
     assert!(
         missing.is_empty(),
         "{} packets lost across {renewals} renewals: {missing:?}; discarded by SRTP at b \
-         (index, replay, at): {:?}; b's DTLS connected at {:?}",
+         (index, replay, at): {:?}; b's DTLS connected at {:?}; selected pair changed at a \
+         {:?}, at b {:?}; unsent datagrams a {}, b {}",
         missing.len(),
         b.discarded
             .iter()
             .map(|(i, r, t)| (*i, *r, at(t)))
             .collect::<Vec<_>>(),
-        b.dtls_connected.iter().map(at).collect::<Vec<_>>()
+        b.dtls_connected.iter().map(at).collect::<Vec<_>>(),
+        a.selected.iter().map(at).collect::<Vec<_>>(),
+        b.selected.iter().map(at).collect::<Vec<_>>(),
+        a.driver.unsent_datagrams(),
+        b.driver.unsent_datagrams()
     );
     for (who, side, reason) in [
         ("a", &a, RTCLocalCandidatesNeededReason::SrtpRekeying),

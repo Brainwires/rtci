@@ -1570,8 +1570,15 @@ impl PeerDriver {
                 host.close_at = Some(now);
             }
         }
-        self.sockets
-            .retain(|s| s.retired_for.is_some() || holds(&s.local) || s.close_at.is_some());
+        let unsent = &mut self.unsent;
+        self.sockets.retain(|s| {
+            let keep = s.retired_for.is_some() || holds(&s.local) || s.close_at.is_some();
+            if !keep {
+                // What still waited for the socket is not sent.
+                *unsent += s.waiting.len() as u64;
+            }
+            keep
+        });
     }
 
     /// A transport begins gathering an ICE generation the driver was not told about: the
