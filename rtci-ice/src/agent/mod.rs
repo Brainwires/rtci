@@ -3203,7 +3203,7 @@ impl Agent {
     /// which packets are sent"; libwebrtc's selected connection, chosen before the nomination).
     /// [`Agent::get_nominated_candidate_pair`] is the pair RFC 8445 selected.
     pub fn get_selected_candidate_pair(&self) -> Option<(&Candidate, &Candidate)> {
-        if let Some(pair_index) = self.get_selected_pair().or(self.preselected_pair) {
+        if let Some(pair_index) = self.get_selected_pair() {
             let candidate_pair = &self.candidate_pairs[pair_index];
             Some((
                 &self.local_candidates[candidate_pair.local_index],
