@@ -72,6 +72,18 @@ MUST and 0 SHOULD rows open.
 
 ### Fixed
 
+- **A timer no longer builds the local description** (`fix/capacity-slowdown`; a regression of
+  the ICE candidate pool before this release). `start_turn_links`, which every `handle_timeout`
+  runs (`turn_handle_timeout`), asked `local_description()` whether there was one, and with the
+  pool it asked twice: each call parses the stored SDP, adds the local candidates and marshals
+  it again (`populate_local_candidates`). The capacity instrument
+  (`tests/capacity_instrument.rs`), whose virtual-time loop fires both peers' timers at every
+  step, no longer finished in the capacity-compare job's 150 minutes (its gate cells took 110
+  minutes against 32 to 50 on 0.6.0). It now reads whether there is one from the stored
+  descriptions (`has_local_description`), so a timer of a connected call builds none (0.6.0
+  built one per timer, too). Test `timer_cost_test` counts the descriptions built in 4000 timer
+  wake-ups of a connected audio and video call: none.
+
 - **An ICE restart no longer offers the candidates of an address the host has lost**
   (`fix/driver-host-priority`; RFC 8445 sections 5.1.1.1, 5.1.1.4 and 9; W3C webrtc-pc
   `restartIce`; audit rows RFC8445-9-2, RFC8445-5.1.1.4-3, RFC8445-5.1.1.1-1). A restart keeps

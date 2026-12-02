@@ -285,6 +285,13 @@ pub(super) fn new_dtls_transport(
     Ok(dtls_transport)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread built a local description with its candidates
+    /// (`populate_local_candidates`): a parse and a marshal of the SDP each (`timer_cost_test`).
+    pub(crate) static LOCAL_DESCRIPTION_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl RTCPeerConnection {
     pub(super) fn new(
         now: Instant,
@@ -1579,6 +1586,8 @@ impl RTCPeerConnection {
         }
 
         if let Some(sd) = session_description {
+            #[cfg(test)]
+            LOCAL_DESCRIPTION_BUILDS.with(|builds| builds.set(builds.get() + 1));
             // The candidates to signal: not the peer-reflexive ones the agent learned from
             // its checks (RFC 8445 section 7.2.5.3.1).
             let candidates = rtc_ice_candidates_from_ice_candidates(

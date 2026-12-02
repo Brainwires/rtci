@@ -928,17 +928,20 @@ impl RTCPeerConnection {
     /// pooled transport's while the ICE candidate pool is open: `candidate_pool`), and
     /// announces the relayed candidates again for a new ICE generation.
     pub(crate) fn start_turn_links(&mut self) {
+        // Called on every timer (`turn_handle_timeout`): whether there is a local description
+        // is read without building it (`has_local_description`).
         let pre_gathering = self.pre_gathering();
+        let described = self.has_local_description();
         if !(self.streams.turn.enabled
             || self.streams.turn.relay_gathering == RelayGathering::Engine)
             || self.is_closed()
-            || (self.local_description().is_none() && !pre_gathering)
+            || (!described && !pre_gathering)
         {
             return;
         }
         // RFC 9429 section 4.1.1: before a local description the engine allocates only for
         // the pool the application asked for.
-        let only = (self.local_description().is_none()).then_some(self.candidate_pool.transport);
+        let only = (!described).then_some(self.candidate_pool.transport);
         self.release_retired_turn_links();
         // Again for the links already retiring: an ICE restart taken back
         // (`Agent::revert_restart`) restores a session as it was before the withdrawal.
