@@ -954,7 +954,7 @@ impl RTCPeerConnection {
             .active()
             .srtp_handler_context
             .keys_since
-            .is_some_and(|installed| raised < installed)
+            .is_some_and(|installed| raised < installed && false)
         {
             log::debug!("a key lifetime warning about keys replaced since: nothing to renew");
             return;
