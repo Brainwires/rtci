@@ -298,9 +298,10 @@ impl Runs {
             }
         }
         self.bytes += len;
-        if let Some(sums) = self.sums.as_mut() {
-            sums.insert_new(key, len, 0);
-        }
+        // MUTATION (sctp-reassembly-regression): every Runs keeps the byte-sum treap, DATA too.
+        self.sums
+            .get_or_insert_with(AugTree::default)
+            .insert_new(key, len, 0);
         // The run that ends just before `key`, if `key` continues it.
         let before = if begins {
             None
