@@ -16,6 +16,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the datagram's length (section 12.6). `rtci-turn`: `ChannelData::encode_unpadded`.
   Performance: channeldata-unpadded
 
+- **The measured session bandwidth counts the SRTP authentication tag and MKI**
+  (`fix/rtcp-share-low-rate`; RFC 3550 6.2: "Bandwidth calculations for control and data
+  traffic include lower-layer transport and network protocols"; RFC 3711 3.1: the tag, and the
+  MKI when one is used, are part of every SRTP packet; audit rows RFC3550-6.2-1,
+  RFC3711-3.4-18). Without a `b=` line the RTCP session sizes the RTCP bandwidth from the media
+  measured both ways; each RTP packet now counts with what SRTP adds to it, as the RTCP sizes
+  already counted the SRTCP fields: 10 octets with the `_80` profiles, 4 with `_32`, 16 with
+  AEAD-GCM, plus the MKI (`RtcpSessionControl::SrtpOverhead`, told by the peer connection from
+  the negotiated profile; SRTCP's overhead now counts an MKI too). Every profile's session
+  bandwidth rises by the tag's share of the packet: about 9% for 24 kbit/s of audio (78-octet
+  packets), under 1% for video. No setting restores the old count: it understated what goes on
+  the wire, and `b=RS` / `b=RR` or `T_rr_interval` set RTCP lower where wanted. In the
+  `Performance` profile at 24 kbit/s the regular reports go from every five seconds to every
+  four, and the call's RTCP is RFC 3550's 5% (the unit test's figures: 4.81% -> 5.00% of the
+  session, 4.82% -> 5.00% of the SRTP octets).
+  Performance: rtcp-share-low-rate
+
 ### Added
 
 - **`RTCPeerConnection::withdraw_local_candidates_of_base(base)`: the host no longer has a
@@ -67,8 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   24 kbit/s of audio it saw 180 instead of 236 octets a second of feedback and sent its regular
   reports every 2.5 s instead of the five seconds its peer keeps. The RTCP share of that call
   (SRTCP over SRTP octets) sat at 5.0% (mean of 8 seeded 60 s calls 0.05003, CI run
-  46863158205); the unit test's figures give 4.82% (5.17% before). The default profile does not
-  space its reports by the feedback and is unchanged. Test:
+  46863158205); the unit test's figures give 5.17% before, 4.82% with this fix alone, 5.00% with
+  the SRTP tag counted (Behaviour changes). The default profile does not space its reports by
+  the feedback and is unchanged. Test:
   `rtcp_session::tests::congestion_feedback_received_counts_against_the_rtcp_budget_as_sent`.
 
 - **An ICE restart no longer offers the candidates of an address the host has lost**

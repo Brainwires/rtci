@@ -101,6 +101,12 @@ class Ledger(unittest.TestCase):
         unnamed = queued.replace("`conf/zeroize-1-key-erasure`", "the zeroize branch")
         problems = Tree(HEADER + GOOD_ROW + unnamed).problems()
         self.assertTrue(any("names its branch" in p for p in problems), problems)
+        # The fix/ and feat/ branches of trains 39 and 40 name their branch too.
+        for branch in ("`fix/rtcp-share-low-rate`", "`feat/fast-setup-2`"):
+            named = queued.replace("`conf/zeroize-1-key-erasure`", branch)
+            self.assertEqual([], Tree(HEADER + GOOD_ROW + named).problems(), branch)
+        other = queued.replace("`conf/zeroize-1-key-erasure`", "`main/zeroize`")
+        self.assertTrue(Tree(HEADER + GOOD_ROW + other).problems())
 
     def test_unknown_status_and_duplicate_id(self):
         bad = GOOD_ROW.replace("| master |", "| maybe |")

@@ -1129,18 +1129,20 @@ impl<'a> InterceptorHandler<'a> {
     }
 
     /// The RTCP session of RTP session `session` (a transport) joins, under the connection's
-    /// CNAME and with what SRTCP adds to each of its packets (RFC 3711 section 3.4): the
-    /// transport has SRTP keys and carries a negotiated RTP m= section (RFC 3550 section 6;
+    /// CNAME and with what SRTCP adds to each of its packets (RFC 3711 section 3.4) and SRTP to
+    /// each RTP packet (section 3.1, counted in the measured media): the transport has SRTP keys and carries a negotiated RTP m= section (RFC 3550 section 6;
     /// RFC 8834 section 4.1). Before this the session sends nothing.
     pub(crate) fn join_rtcp_session(
         &mut self,
         now: Instant,
         session: usize,
         srtcp_overhead: usize,
+        srtp_overhead: usize,
     ) -> Result<()> {
         for control in [
             RtcpSessionControl::Cname(self.ctx.cname.clone()),
             RtcpSessionControl::SrtcpOverhead(srtcp_overhead),
+            RtcpSessionControl::SrtpOverhead(srtp_overhead),
             RtcpSessionControl::Start,
         ] {
             let mut packet = control.into_packet(now);
@@ -3456,13 +3458,28 @@ mod interceptor_circuit_breaker_test;
 mod interceptor_key_frame_request_test;
 
 /// The octets SRTCP adds to a compound packet under `context`'s profile (RFC 3711 section
-/// 3.3 and 3.4, RFC 7714 section 9): the E flag and SRTCP index, and the HMAC or AEAD tag. No
-/// MKI is used (RFC 8827 section 6.5). 0 without SRTP.
+/// 3.3 and 3.4, RFC 7714 section 9): the E flag and SRTCP index, the MKI when the context uses
+/// one (DTLS-SRTP does not, RFC 8827 section 6.5), and the HMAC or AEAD tag. 0 without SRTP.
 pub(crate) fn srtcp_overhead(context: Option<&srtp::context::Context>) -> usize {
     context.map_or(0, |context| {
         let profile = context.profile();
-        4 + profile.rtcp_auth_tag_len() + profile.aead_auth_tag_len()
+        4 + mki_len(context) + profile.rtcp_auth_tag_len() + profile.aead_auth_tag_len()
     })
+}
+
+/// The octets SRTP adds to an RTP packet under `context`'s profile (RFC 3711 section 3.1, RFC
+/// 7714 section 8): the MKI when the context uses one and the authentication tag, 80 or 32
+/// bits of HMAC-SHA1 or the 16-octet AEAD tag. 0 without SRTP.
+pub(crate) fn srtp_overhead(context: Option<&srtp::context::Context>) -> usize {
+    context.map_or(0, |context| {
+        let profile = context.profile();
+        mki_len(context) + profile.rtp_auth_tag_len() + profile.aead_auth_tag_len()
+    })
+}
+
+/// The length of the MKI the context puts in each packet it protects, 0 when it uses none.
+fn mki_len(context: &srtp::context::Context) -> usize {
+    context.sending_mki().map_or(0, <[u8]>::len)
 }
 
 #[cfg(test)]

@@ -748,7 +748,13 @@ impl RTCPeerConnection {
                     })
             });
             if carries_rtp {
-                wanted.insert(id.0, self::interceptor::srtcp_overhead(context));
+                wanted.insert(
+                    id.0,
+                    (
+                        self::interceptor::srtcp_overhead(context),
+                        self::interceptor::srtp_overhead(context),
+                    ),
+                );
             }
         }
         let joined = std::mem::take(
@@ -762,7 +768,7 @@ impl RTCPeerConnection {
             .copied()
             .filter(|session| !wanted.contains_key(session))
             .collect();
-        let joining: Vec<(usize, usize)> = wanted
+        let joining: Vec<(usize, (usize, usize))> = wanted
             .iter()
             .filter(|(session, _)| !joined.contains(session))
             .map(|(session, overhead)| (*session, *overhead))
@@ -782,8 +788,9 @@ impl RTCPeerConnection {
                 }
             }
         }
-        for (session, overhead) in joining {
-            if let Err(err) = handler.join_rtcp_session(now, session, overhead) {
+        for (session, (srtcp_overhead, srtp_overhead)) in joining {
+            if let Err(err) = handler.join_rtcp_session(now, session, srtcp_overhead, srtp_overhead)
+            {
                 warn!("the RTCP session of transport {session} could not join: {err}");
             }
         }
