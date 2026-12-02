@@ -174,3 +174,72 @@ fn the_walk_and_the_coverage_are_the_blocks_taken_once() {
         }
     }
 }
+
+/// The SACK of the bench `SCTP/sack-overlapping-blocks/1000-x300` (`fuzzing::SackGapBlocks`):
+/// 300 blocks that each cover every TSN in flight, handled twice. Its work is the blocks put in
+/// order, the one range walked and, the first time only, each TSN gap-acknowledged: 1,303 steps,
+/// then 303 for the same SACK again, as in rtci 0.6.0. What the bench gate measured slower after
+/// 0.6.0 (x1.19 to x1.35, runs 46887863614 and 46889174082) was not work: it was the layout of
+/// `Association` ([`the_association_keeps_0_6_0_layout`]).
+#[test]
+fn the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else() -> Result<()> {
+    let now = Instant::now();
+    let (mut a, first) = Association::bench_with_in_flight(IN_FLIGHT, now)?;
+    let every = GapAckBlock {
+        start: 1,
+        end: IN_FLIGHT as u16,
+    };
+    let d = sack(first, vec![every; BLOCKS]);
+
+    let before = a.gap_block_work;
+    a.handle_sack(&d, now)?;
+    let first_sack = a.gap_block_work - before;
+    assert_eq!(IN_FLIGHT as usize, gap_acknowledged(&a, first));
+
+    let before = a.gap_block_work;
+    a.handle_sack(&d, now)?;
+    let again = a.gap_block_work - before;
+
+    eprintln!(
+        "{BLOCKS} blocks over {IN_FLIGHT} TSNs: {first_sack} steps the first time, {again} for \
+         the same SACK again"
+    );
+    // The blocks counted, the one range covered, one for the renege check, one range walked.
+    let per_sack = BLOCKS + 3;
+    assert_eq!(per_sack + IN_FLIGHT as usize, first_sack, "the first SACK");
+    assert_eq!(per_sack, again, "the same SACK again");
+    Ok(())
+}
+
+/// `Association` at rtci 0.6.0 (bb425e1e): 4,416 bytes on x86_64 Linux and on aarch64 macOS.
+const ASSOCIATION_BYTES_0_6_0: usize = 4416;
+/// `AssociationStats` at rtci 0.6.0: thirteen u64 counters.
+const STATS_BYTES_0_6_0: usize = 13 * 8;
+
+/// `Association` keeps rtci 0.6.0's size, and its stats theirs. One u64 counter more in the
+/// stats (`get_num_closed_window_gap_fills`, held inline) moved the association's fields: the
+/// SACK path ran the same instructions with other offsets, did the same work
+/// ([`the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`]), and measured x1.34
+/// (`SCTP/sack-duplicate-tsns/{1000,4000}-x300`, run 46889174082) and x1.19
+/// (`SCTP/sack-overlapping-blocks/{1000,4000}-x300` with train/40's fields, run 46887863614)
+/// against 0.6.0, in every round, the shuffled-layout rounds included. A field added to
+/// `Association` fails this: hold it out of line where its size is absorbed, or measure the SACK
+/// benches against the base (`scripts/bench-compare.sh`) and raise the bound with the run that
+/// shows them unchanged.
+#[test]
+fn the_association_keeps_0_6_0_layout() {
+    let size = std::mem::size_of::<Association>();
+    let stats = std::mem::size_of::<AssociationStats>();
+    eprintln!(
+        "Association: {size} bytes (0.6.0: {ASSOCIATION_BYTES_0_6_0}); AssociationStats: {stats} \
+         bytes (0.6.0: {STATS_BYTES_0_6_0})"
+    );
+    assert!(
+        stats <= STATS_BYTES_0_6_0,
+        "AssociationStats is {stats} bytes, 0.6.0's {STATS_BYTES_0_6_0}"
+    );
+    assert!(
+        size <= ASSOCIATION_BYTES_0_6_0,
+        "Association is {size} bytes, 0.6.0's {ASSOCIATION_BYTES_0_6_0}"
+    );
+}

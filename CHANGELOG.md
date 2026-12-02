@@ -72,6 +72,18 @@ MUST and 0 SHOULD rows open.
 
 ### Fixed
 
+- **`rtci-sctp`: the SACK benches are back at 0.6.0's figures** (`fix/sctp-sack-cost-061`).
+  The counter `AssociationStats::get_num_closed_window_gap_fills` (above) was a fourteenth u64
+  in the stats `Association` holds inline; the bench gate measured
+  `SCTP/sack-duplicate-tsns/{1000,4000}-x300` x1.34 against 0.6.0 (run 46889174082), though the
+  SACK path's instructions were 0.6.0's except for field offsets and its work the same. The
+  renege count and the new count now share 8 bytes (u32 each, saturating; the getters still
+  return u64), so `Association` and its stats keep 0.6.0's size and layout, and the SACK path
+  is 0.6.0's code. A DATA chunk looks up the largest TSN received for the count only while the
+  window last advertised is 0, once, and the zero window renege uses that answer instead of a
+  second lookup. Tests: `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
+  (counted: 1,303 steps for the bench's first SACK, 303 for it again) and
+  `::the_association_keeps_0_6_0_layout` (with its mutation).
 - **A timer no longer builds the local description** (`fix/capacity-slowdown`; a regression of
   the ICE candidate pool before this release). `start_turn_links`, which every `handle_timeout`
   runs (`turn_handle_timeout`), asked `local_description()` whether there was one, and with the

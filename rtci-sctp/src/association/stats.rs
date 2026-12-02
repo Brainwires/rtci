@@ -13,8 +13,12 @@ pub struct AssociationStats {
     n_fast_retrans_abandoned: u64,
     t3_wait_ms: u64,
     n_sack_losses: u64,
-    n_reneged: u64,
-    n_closed_window_gap_fills: u64,
+    // The two rare-event counters share 8 bytes: with a ninth u64 field the stats, held inline
+    // in `Association`, moved its other fields, and the SACK benches measured x1.19-1.35 against
+    // 0.6.0 for the same instructions (`association::sack_gap_cost_test::
+    // the_association_keeps_0_6_0_layout`, run 46889174082). A count saturates at u32::MAX.
+    n_reneged: u32,
+    n_closed_window_gap_fills: u32,
 }
 
 impl AssociationStats {
@@ -157,7 +161,7 @@ impl AssociationStats {
 
     /// Counts one DATA chunk this receiver dropped from those it held above its cumulative TSN.
     pub fn inc_reneged(&mut self) {
-        self.n_reneged += 1;
+        self.n_reneged = self.n_reneged.saturating_add(1);
     }
 
     /// The DATA chunks this receiver reneged on (RFC 9260 6.2.1): held above its cumulative TSN,
@@ -166,13 +170,13 @@ impl AssociationStats {
     /// `TransportConfig::with_zero_window_renege` does so (RFC 9260 6.2: a chunk filling a
     /// gap through a closed window takes the place of the largest TSN held for reordering).
     pub fn get_num_reneged(&mut self) -> u64 {
-        self.n_reneged
+        u64::from(self.n_reneged)
     }
 
     /// Counts one DATA chunk that arrived below the largest TSN received while the window
     /// last advertised was 0.
     pub fn inc_closed_window_gap_fills(&mut self) {
-        self.n_closed_window_gap_fills += 1;
+        self.n_closed_window_gap_fills = self.n_closed_window_gap_fills.saturating_add(1);
     }
 
     /// The DATA chunks, new to this receiver, that arrived with a TSN below the largest TSN
@@ -180,7 +184,7 @@ impl AssociationStats {
     /// window renege, counted whether or not `TransportConfig::with_zero_window_renege` takes
     /// it. A gap filled while the window was open is not counted (and not reneged for).
     pub fn get_num_closed_window_gap_fills(&mut self) -> u64 {
-        self.n_closed_window_gap_fills
+        u64::from(self.n_closed_window_gap_fills)
     }
 
     /// Zeroes every counter.
