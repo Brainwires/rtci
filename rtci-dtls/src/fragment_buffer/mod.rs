@@ -192,13 +192,11 @@ impl FragmentBuffer {
     /// holder. Messages that hold nothing (of length 0) go on the way, so that they cannot stop
     /// the endpoint from taking bytes (as in `Conn13::shed_least_wanted_reassembly`).
     pub(crate) fn shed_least_wanted(&mut self) -> usize {
-        while let Some(seq) = self.least_wanted() {
-            let freed = self.remove_message(seq).map_or(0, |frags| bytes_of(&frags));
-            if freed > 0 {
-                return freed;
-            }
-        }
-        0
+        // MUTATION S13 a: stops at the first message shed, empty or not.
+        let Some(seq) = self.least_wanted() else {
+            return 0;
+        };
+        self.remove_message(seq).map_or(0, |frags| bytes_of(&frags))
     }
 
     /// Keeps the bytes held within [`MAX_BUFFERED_BYTES`] after a fragment for `seq` came in:
