@@ -1530,8 +1530,8 @@ impl PeerDriver {
             // addresses no longer selected are retired for the transport (closed once a pair
             // on a new one is selected); the others give their candidates again, and new
             // addresses get sockets.
-            self.reselect_addresses();
-            let addresses = self.config.addresses.clone();
+            // MUTANT (mut/driver-restart-addresses-2): the addresses are not selected again.
+            let addresses: Vec<IpAddr> = self.sockets.iter().map(|s| s.local.ip()).collect();
             for host in self.sockets.iter_mut().filter(|s| {
                 s.serves() && needed.mids.contains(&s.mid) && !addresses.contains(&s.local.ip())
             }) {
