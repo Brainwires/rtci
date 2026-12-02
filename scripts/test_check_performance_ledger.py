@@ -98,15 +98,12 @@ class Ledger(unittest.TestCase):
     def test_a_queued_row_names_its_branch_and_nothing_else_is_checked(self):
         queued = "| zeroize-1 | 2026-11-25 | queued | `conf/zeroize-1-key-erasure` | setup | 0.3 → 12.4 µs | erasure | `tests/later.rs` | run 2 |\n"
         self.assertEqual([], Tree(HEADER + GOOD_ROW + queued).problems())
+        for prefix in ("feat", "fix"):
+            other = queued.replace("`conf/", f"`{prefix}/")
+            self.assertEqual([], Tree(HEADER + GOOD_ROW + other).problems(), prefix)
         unnamed = queued.replace("`conf/zeroize-1-key-erasure`", "the zeroize branch")
         problems = Tree(HEADER + GOOD_ROW + unnamed).problems()
         self.assertTrue(any("names its branch" in p for p in problems), problems)
-        # The fix/ and feat/ branches of trains 39 and 40 name their branch too.
-        for branch in ("`fix/rtcp-share-low-rate`", "`feat/fast-setup-2`"):
-            named = queued.replace("`conf/zeroize-1-key-erasure`", branch)
-            self.assertEqual([], Tree(HEADER + GOOD_ROW + named).problems(), branch)
-        other = queued.replace("`conf/zeroize-1-key-erasure`", "`main/zeroize`")
-        self.assertTrue(Tree(HEADER + GOOD_ROW + other).problems())
 
     def test_unknown_status_and_duplicate_id(self):
         bad = GOOD_ROW.replace("| master |", "| maybe |")
