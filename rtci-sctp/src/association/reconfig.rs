@@ -1017,8 +1017,8 @@ impl Association {
                     all.into_iter().partition(|id| self.awaits_drain(*id));
                 assert_eq!((&d, &r), (&draining, &to_reset), "drain sets");
             }
-            // The streams still to drain are not copied (`every_kept_for`).
-            (to_reset, Some(vec![]), vec![])
+            let draining: Vec<u16> = self.draining_streams.iter().copied().collect();
+            (to_reset, Some(draining), vec![])
         } else if deferred {
             let to_reset: Vec<u16> = self
                 .deferred_resets
@@ -1128,7 +1128,8 @@ impl Association {
         }
 
         let mut result = ReconfigResult::SuccessPerformed;
-        let kept_every = every_kept_for.filter(|(_, draining)| *draining > 0);
+        let _ = every_kept_for;
+        let kept_every: Option<(u64, usize)> = None;
         match (draining, kept_every) {
             (_, Some((cut, count))) => {
                 debug!(
