@@ -197,6 +197,11 @@ impl HeldResetData {
         self.by_stream.keys().copied().collect()
     }
 
+    /// The number of streams holding a chunk.
+    pub(crate) fn stream_count(&self) -> usize {
+        self.by_stream.len()
+    }
+
     pub(crate) fn holds_stream(&self, stream: StreamId) -> bool {
         self.by_stream.contains_key(&stream)
     }

@@ -11,9 +11,23 @@ use shared::error::*;
 
 use std::collections::HashMap;
 use std::io::{BufWriter, Cursor};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-// 2 mb max buffer size
-const FRAGMENT_BUFFER_MAX_SIZE: usize = 2_000_000;
+/// The most messages of one handshake flight, ChangeCipherSpec included: BoringSSL's
+/// `SSL_MAX_HANDSHAKE_FLIGHT` (ssl/internal.h), the client's second flight with a client
+/// certificate. BoringSSL holds at most this many messages under reassembly, each no longer
+/// than its largest acceptable handshake message (ssl/d1_both.cc,
+/// `dtls1_get_incoming_message`).
+const MAX_HANDSHAKE_FLIGHT: usize = 7;
+
+/// Most fragment bytes one association holds, all message sequence numbers together: a whole
+/// flight of the longest messages, as BoringSSL bounds it (see [`MAX_HANDSHAKE_FLIGHT`]; its
+/// longest is `max_cert_list`, 100 KiB by default, ours [`MAX_HANDSHAKE_MESSAGE_LENGTH`]).
+/// Past it whole messages go, the ones least wanted first (see [`FragmentBuffer::rank`]), so
+/// that bytes held for other message sequence numbers never keep the next expected message
+/// out. A genuine flight is far smaller: one certificate chain and a few short messages.
+pub(crate) const MAX_BUFFERED_BYTES: usize = MAX_HANDSHAKE_FLIGHT * MAX_HANDSHAKE_MESSAGE_LENGTH;
 
 /// Most fragments held for one message sequence number. A peer fragments at its path MTU, so
 /// even a large certificate chain needs a few dozen; past this the oldest fragment of another
@@ -53,6 +67,18 @@ pub(crate) struct FragmentBuffer {
     cache: HashMap<u16, Vec<Fragment>>,
 
     current_message_sequence_number: u16,
+
+    /// The fragment bytes in `cache`.
+    held: usize,
+    /// The fragment bytes held by every buffer that shares this counter: those of one
+    /// endpoint's associations (see [`Self::share_total`]).
+    total: Arc<AtomicUsize>,
+}
+
+impl Drop for FragmentBuffer {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.held, Ordering::Relaxed);
+    }
 }
 
 impl FragmentBuffer {
@@ -60,6 +86,92 @@ impl FragmentBuffer {
         FragmentBuffer {
             cache: HashMap::new(),
             current_message_sequence_number: 0,
+            held: 0,
+            total: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Counts what this buffer holds in `total` from now on, with what other buffers hold.
+    pub(crate) fn share_total(&mut self, total: Arc<AtomicUsize>) {
+        self.total.fetch_sub(self.held, Ordering::Relaxed);
+        total.fetch_add(self.held, Ordering::Relaxed);
+        self.total = total;
+    }
+
+    /// The fragment bytes held.
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+
+    /// Forgets every fragment, and the message sequence reached; the shared count stays shared.
+    pub(crate) fn clear(&mut self) {
+        self.cache.clear();
+        self.current_message_sequence_number = 0;
+        self.set_held(0);
+    }
+
+    fn set_held(&mut self, held: usize) {
+        if held >= self.held {
+            self.total.fetch_add(held - self.held, Ordering::Relaxed);
+        } else {
+            self.total.fetch_sub(self.held - held, Ordering::Relaxed);
+        }
+        self.held = held;
+    }
+
+    /// Takes `seq` and its fragments out of the cache, and out of the bytes held.
+    fn remove_message(&mut self, seq: u16) -> Option<Vec<Fragment>> {
+        let frags = self.cache.remove(&seq)?;
+        self.set_held(self.held - bytes_of(&frags));
+        Some(frags)
+    }
+
+    /// How little message `seq` is wanted: 0 for the next expected one, then further ahead, then
+    /// messages already handed out (kept only to see a retransmitted flight), oldest last. The
+    /// highest goes first when bytes have to go.
+    fn rank(&self, seq: u16) -> u32 {
+        let current = self.current_message_sequence_number;
+        if seq >= current {
+            u32::from(seq - current)
+        } else {
+            0x1_0000 + u32::from(current - seq)
+        }
+    }
+
+    /// The message sequence number held that is least wanted (see [`Self::rank`]).
+    fn least_wanted(&self) -> Option<u16> {
+        self.cache.keys().copied().max_by_key(|seq| self.rank(*seq))
+    }
+
+    /// Drops the least wanted message held whole, and returns the bytes that freed: what an
+    /// endpoint over its overall budget takes from its largest holder.
+    pub(crate) fn shed_least_wanted(&mut self) -> usize {
+        let Some(seq) = self.least_wanted() else {
+            return 0;
+        };
+        self.remove_message(seq).map_or(0, |frags| bytes_of(&frags))
+    }
+
+    /// Keeps the bytes held within [`MAX_BUFFERED_BYTES`] after a fragment for `seq` came in:
+    /// the least wanted messages go whole, and when `seq` is itself the least wanted, its newest
+    /// fragment goes instead, so what came in last is what is refused.
+    fn keep_within_bound(&mut self, seq: u16) {
+        while self.held > MAX_BUFFERED_BYTES {
+            let Some(victim) = self.least_wanted() else {
+                break;
+            };
+            if victim != seq {
+                self.remove_message(victim);
+                continue;
+            }
+            let Some(frags) = self.cache.get_mut(&seq) else {
+                break;
+            };
+            let freed = frags.pop().map_or(0, |f| f.data.len());
+            if frags.is_empty() {
+                self.cache.remove(&seq);
+            }
+            self.set_held(self.held - freed);
         }
     }
 
@@ -74,14 +186,6 @@ impl FragmentBuffer {
     // when it returns true it means the FragmentBuffer has inserted and the buffer shouldn't be handled
     // when an error returns it is fatal, and the DTLS connection should be stopped
     pub fn push(&mut self, mut buf: &[u8]) -> Result<bool> {
-        let current_size = self.size();
-        if current_size + buf.len() >= FRAGMENT_BUFFER_MAX_SIZE {
-            return Err(Error::ErrFragmentBufferOverflow {
-                new_size: current_size + buf.len(),
-                max_size: FRAGMENT_BUFFER_MAX_SIZE,
-            });
-        }
-
         let mut reader = Cursor::new(buf);
         let record_layer_header = RecordLayerHeader::unmarshal(&mut reader)?;
 
@@ -145,10 +249,9 @@ impl FragmentBuffer {
         {
             return;
         }
-        let frags = self
-            .cache
-            .entry(fragment.handshake_header.message_sequence)
-            .or_default();
+        let seq = fragment.handshake_header.message_sequence;
+        let frags = self.cache.entry(seq).or_default();
+        let before = bytes_of(frags);
         if frags
             .iter()
             .any(|held| reading_of(held) == reading && carries(held, &fragment))
@@ -189,6 +292,9 @@ impl FragmentBuffer {
                 break;
             }
         }
+        let after = bytes_of(frags);
+        self.set_held(self.held - before + after);
+        self.keep_within_bound(seq);
     }
 
     /// The reading other than `keep` with the most fragments held, or `keep` when there is
@@ -228,7 +334,7 @@ impl FragmentBuffer {
             return Err(Error::ErrEmptyFragment);
         };
 
-        self.cache.remove(&seq_num);
+        self.remove_message(seq_num);
         self.current_message_sequence_number = next_seq_num;
 
         Ok((content, epoch))
@@ -255,6 +361,8 @@ impl FragmentBuffer {
             .current_message_sequence_number
             .saturating_add(MESSAGE_SEQUENCE_WINDOW);
         self.cache.retain(|seq, _| *seq < limit);
+        let held = self.cache.values().map(|frags| bytes_of(frags)).sum();
+        self.set_held(held);
     }
 
     /// Takes a complete message whose sequence number [`Self::pop`] has already handed out: the
@@ -272,7 +380,7 @@ impl FragmentBuffer {
         stale.sort_unstable();
         for seq in stale {
             if let Some((content, epoch)) = self.assemble(seq) {
-                self.cache.remove(&seq);
+                self.remove_message(seq);
                 return Some((content, epoch, seq));
             }
         }
@@ -301,13 +409,11 @@ impl FragmentBuffer {
 
         Some((raw_header, message_epoch))
     }
+}
 
-    fn size(&self) -> usize {
-        self.cache
-            .values()
-            .map(|fragment| fragment.iter().map(|f| f.data.len()).sum::<usize>())
-            .sum()
-    }
+/// The fragment bytes in `frags`.
+fn bytes_of(frags: &[Fragment]) -> usize {
+    frags.iter().map(|f| f.data.len()).sum()
 }
 
 /// What the fragments of one message agree on: its type, its length, and the epoch they came

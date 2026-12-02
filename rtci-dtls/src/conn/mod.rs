@@ -470,7 +470,7 @@ impl DTLSConn {
         self.replay_detector.clear();
         self.incoming_decrypted_packets.clear();
         self.incoming_encrypted_packets.clear();
-        self.fragment_buffer = FragmentBuffer::new();
+        self.fragment_buffer.clear();
         self.cache = HandshakeCache::new();
         self.closed = false;
         self.closed_by_peer = false;
@@ -1093,6 +1093,26 @@ impl DTLSConn {
     /// on (a DTLS 1.3 ClientHello that answers a HelloRetryRequest has 1).
     pub(crate) fn start_reassembly_at(&mut self, message_sequence: u16) {
         self.fragment_buffer.start_at(message_sequence);
+    }
+
+    /// Counts the handshake fragment bytes this association holds in `total`, with those of the
+    /// other associations of its endpoint.
+    pub(crate) fn share_reassembly_total(
+        &mut self,
+        total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        self.fragment_buffer.share_total(total);
+    }
+
+    /// The handshake fragment bytes this association holds for reassembly.
+    pub(crate) fn reassembly_bytes(&self) -> usize {
+        self.fragment_buffer.held()
+    }
+
+    /// Drops the handshake message under reassembly that is least wanted, and returns the bytes
+    /// that freed (0 when nothing is held).
+    pub(crate) fn shed_reassembly(&mut self) -> usize {
+        self.fragment_buffer.shed_least_wanted()
     }
 
     /// How often the handshake flight under way has been sent again: zero once the handshake

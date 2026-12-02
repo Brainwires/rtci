@@ -522,6 +522,21 @@ pub struct Association {
     deferred_resets: FxHashMap<u32, reconfig::DeferredList>,
     /// The requests of `deferred_resets` naming each stream.
     deferred_listing: FxHashMap<StreamId, FxHashSet<u32>>,
+    /// Counts the streams that began to await draining (`draining_streams`).
+    drain_epoch: u64,
+    /// Of each stream in `draining_streams`, `drain_epoch` when it began to await draining.
+    drain_entered: FxHashMap<StreamId, u64>,
+    /// The peer's Outgoing SSN Reset Requests for every stream kept for the streams still to
+    /// drain (`deferred_resets` with a `cut`): each names the streams that were draining when
+    /// it was kept, by when they began to, rather than in a copy of them.
+    every_stream_kept: FxHashSet<u32>,
+    /// The streams that may have an outgoing reset pending set on their own, or writes held
+    /// for one (a superset): what an answer to this side's reset of every stream visits
+    /// (`finish_outgoing_reset`).
+    reset_flagged: BTreeSet<StreamId>,
+    /// The streams whose outgoing Stream Sequence Number or Message Identifiers may be past 0
+    /// (a superset): what a performed reset of every stream visits as well.
+    outgoing_numbered: BTreeSet<StreamId>,
     /// The peer's latest Incoming SSN Reset Request for every stream that this side performs
     /// (RFC 6525 5.2.3): the stream generation it came before (the streams held then have
     /// lower ones) and `reset_flag_clock` then. It sets each such stream's outgoing reset
@@ -872,6 +887,11 @@ impl Default for Association {
             undrained_streams: BTreeSet::new(),
             deferred_resets: FxHashMap::default(),
             deferred_listing: FxHashMap::default(),
+            drain_epoch: 0,
+            drain_entered: FxHashMap::default(),
+            every_stream_kept: FxHashSet::default(),
+            reset_flagged: BTreeSet::new(),
+            outgoing_numbered: BTreeSet::new(),
             all_streams_reset: None,
             reset_flag_clock: 0,
             all_streams_pending: 0,
@@ -7293,6 +7313,7 @@ impl Association {
         if s.generation == generation {
             self.maybe_touched.insert(id);
             self.numbering_dirty.insert(id);
+            self.outgoing_numbered.insert(id);
             self.pending_queue.number_head(id, generation, |unordered| {
                 s.next_message_numbers(unordered)
             });
@@ -7922,6 +7943,82 @@ impl Association {
             a.handle_data(&Self::bench_message(base.wrapping_add(101 + i), 1))?;
         }
         Ok(a.reconfig_requests.len())
+    }
+
+    /// `streams` streams each holding a message the application has not read, then
+    /// `requests` requests of the peer for the reset of every stream, each kept for the streams
+    /// still to drain. Returns the requests kept.
+    pub(crate) fn bench_every_stream_requests_kept(
+        streams: u16,
+        requests: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        let base = a.peer_last_tsn;
+        for i in 0..streams {
+            a.handle_data(&Self::bench_message(base.wrapping_add(1 + u32::from(i)), i))?;
+        }
+        let cum = a.peer_last_tsn;
+        for k in 0..requests {
+            a.handle_reconfig(&Self::bench_reset_request(
+                cum.wrapping_add(1 + k),
+                cum,
+                vec![],
+            ))?;
+        }
+        Ok(a.reconfig_requests.len())
+    }
+
+    /// `streams` streams, then `rounds` rounds of: stream 0 sends a message, the peer asks for
+    /// the reset of every stream of this side's, this side asks the peer to perform it, and
+    /// the peer answers that it did. Returns the answers taken.
+    pub(crate) fn bench_every_stream_reset_answers(
+        streams: u16,
+        rounds: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        a.peer_supports_reconfig = true;
+        a.cwnd = 1 << 20;
+        a.rwnd = 1 << 20;
+        let base = a.peer_last_tsn;
+        for i in 0..streams {
+            a.handle_data(&Self::bench_message(base.wrapping_add(1 + u32::from(i)), i))?;
+        }
+        let rsn = a.peer_last_tsn.wrapping_add(1);
+        let mut answers = 0;
+        for k in 0..rounds {
+            a.stream(0)?.write_sctp(
+                now,
+                &Bytes::from_static(b"x"),
+                PayloadProtocolIdentifier::Binary,
+            )?;
+            let _ = a.gather_outbound(now);
+            a.handle_reconfig(&ChunkReconfig {
+                param_a: Some(Box::new(
+                    crate::param::param_incoming_reset_request::ParamIncomingResetRequest {
+                        reconfig_request_sequence_number: rsn.wrapping_add(k),
+                        stream_identifiers: vec![],
+                    },
+                )),
+                param_b: None,
+            })?;
+            let _ = a.gather_outbound(now);
+            let _ = a.gather_outbound(now);
+            let Some(own) = a.reconfigs.keys().next().copied() else {
+                continue;
+            };
+            a.handle_reconfig(&ChunkReconfig {
+                param_a: Some(Box::new(ParamReconfigResponse {
+                    reconfig_response_sequence_number: own,
+                    result: ReconfigResult::SuccessPerformed,
+                    next_tsns: None,
+                })),
+                param_b: None,
+            })?;
+            answers += 1;
+        }
+        Ok(answers)
     }
 }
 

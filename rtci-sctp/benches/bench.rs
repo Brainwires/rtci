@@ -22,6 +22,14 @@
 //!   at every chunk held (sorted them and checked each against every request).
 //! * `SCTP/reconfig-data-past-requests/64x4000-N`: 64 stored requests naming 4,000 streams
 //!   each, then N DATA chunks past them on another stream. Each chunk searched every list.
+//! * `SCTP/reconfig-every-stream-kept/N-xR`: N streams each holding a message the application
+//!   has not read, then R requests of the peer for the reset of every stream, each kept for the
+//!   streams still to drain. Each copied the N streams (S4 a); `x1` is a peer that keeps one
+//!   request in flight (RFC 6525 5.1.1), `x60` one that keeps many.
+//! * `SCTP/reconfig-every-stream-answers/N-x200`: N streams, then 200 rounds of the peer asking
+//!   for the reset of every stream of this side's and answering this side's reset of every
+//!   stream. Each answer visited every stream (S4 b); `8` streams is a data channel peer's
+//!   usual few, `4000` many.
 //! * `SCTP/sack-pattern/{repeat,top-down}-N-x1000`: N TSNs in flight, then 1,000 SACKs that
 //!   repeat one block over half of them, or acknowledge one TSN more at the top each time.
 //!   Each SACK walked what was in flight (earliest outstanding, renege check, the block's
@@ -37,7 +45,8 @@ use criterion::{Criterion, criterion_main};
 use rtci_sctp::fuzzing::{
     SackGapBlocks, forward_tsns_over_streams, payload_queue_gap_blocks, reassembly_orphan_looks,
     reassembly_part_candidate, reassembly_renege_largest, reassembly_reverse_fragments,
-    reconfig_data_past_stored_requests, reconfig_performed_with_held, sack_pattern,
+    reconfig_data_past_stored_requests, reconfig_every_stream_requests_kept,
+    reconfig_every_stream_reset_answers, reconfig_performed_with_held, sack_pattern,
 };
 
 fn benches() {
@@ -122,6 +131,42 @@ fn benches() {
                 )
             });
         });
+    }
+    for (streams, requests) in [(4000u16, 1u32), (4000, 60)] {
+        g.bench_function(
+            format!("reconfig-every-stream-kept/{streams}-x{requests}"),
+            |b| {
+                b.iter(|| {
+                    assert_eq!(
+                        requests as usize,
+                        reconfig_every_stream_requests_kept(
+                            streams,
+                            requests,
+                            std::time::Instant::now()
+                        )
+                        .expect("requests taken")
+                    )
+                });
+            },
+        );
+    }
+    for streams in [8u16, 4000] {
+        g.bench_function(
+            format!("reconfig-every-stream-answers/{streams}-x200"),
+            |b| {
+                b.iter(|| {
+                    assert_eq!(
+                        200,
+                        reconfig_every_stream_reset_answers(
+                            streams,
+                            200,
+                            std::time::Instant::now()
+                        )
+                        .expect("answers taken")
+                    )
+                });
+            },
+        );
     }
     for (kind, alternate) in [("middle", false), ("alternate", true)] {
         for n in [4096u32, 16384] {
