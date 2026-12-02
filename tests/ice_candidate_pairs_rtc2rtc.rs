@@ -186,6 +186,14 @@ fn pairs(pc: &RTCPeerConnection) -> Vec<RTCIceCandidatePair> {
         .get_candidate_pairs()
 }
 
+/// Whether a candidate pair of `pc` is nominated (webrtc-stats
+/// `RTCIceCandidatePairStats.nominated`, RFC 8445 section 7.2.5.3.4).
+fn nominated(pc: &mut RTCPeerConnection, now: Instant) -> bool {
+    pc.get_stats(now, rtci::statistics::StatsSelector::None)
+        .candidate_pairs()
+        .any(|pair| pair.nominated)
+}
+
 fn selected(pc: &RTCPeerConnection) -> Option<RTCIceCandidatePair> {
     pc.sctp()
         .expect("sctp")
@@ -336,8 +344,12 @@ fn an_accepted_nomination_proposal_nominates_the_pair() -> Result<()> {
     let until = world.now + Duration::from_secs(3);
     world.run_until(|w| w.now >= until)?;
     assert_eq!(nominations(&world.peers[0]).len(), 1, "proposed once");
+    // webrtc-extensions 7 [[ProposalPending]]: nothing is nominated. The answerer (no
+    // proposals of its own) may already send on a valid pair, its W3C selected pair (RFC 8445
+    // section 12.1); nomination is what is asserted (webrtc-stats `nominated`).
+    let now = world.now;
     assert!(
-        selected(&world.peers[1].pc).is_none(),
+        !world.peers.iter_mut().any(|p| nominated(&mut p.pc, now)),
         "nothing nominated yet"
     );
     let now = world.now;
@@ -376,8 +388,9 @@ fn a_cancelled_nomination_proposal_keeps_the_agent_checking() -> Result<()> {
         .resolve_candidate_pair_nomination(now, false);
     let until = world.now + Duration::from_secs(5);
     world.run_until(|w| w.now >= until)?;
+    let now = world.now;
     assert!(
-        selected(&world.peers[1].pc).is_none(),
+        !world.peers.iter_mut().any(|p| nominated(&mut p.pc, now)),
         "the declined pair was not nominated"
     );
     assert_eq!(

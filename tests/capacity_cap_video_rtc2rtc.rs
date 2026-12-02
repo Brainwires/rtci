@@ -1876,41 +1876,57 @@ fn the_received_rate_bound_as_a_clamp_pulls_an_audio_only_estimate_down() -> Res
 /// and halves, again and again, on a link that loses and queues nothing. The default (the
 /// feedback leaves as it is built) keeps the start rate. The second measurement behind the
 /// default; the first is `rfc_4585_timing_of_congestion_feedback_measured_against_immediate`.
+///
+/// Whether a given draw halves depends on where the randomised RTCP intervals (RFC 3550
+/// 6.3.1) put the feedback gaps, and those come from the peers' seeded random source, which
+/// ICE and DTLS draw from too (`capacity_common::Perturbation::Draws`): seed 1 halved twice
+/// (3.1 s, 4.3 s) until the pair data goes on before the nomination got its consent requests
+/// (feat/fast-setup-3), whose randoms re-drew every later interval; the traces of both runs
+/// are the same up to 3.1 s (runs 46863158205 and 46863177379). So the harm is shown over
+/// three seeds; the default is held to as in
+/// `an_estimate_is_held_while_only_audio_is_sent_in_the_default_chain`.
 #[test]
 fn feedback_inside_the_rtcp_bandwidth_halves_an_estimate_while_only_audio_is_sent() -> Result<()> {
-    let seed = 1;
-    let setup = Setup::new(seed, None)
-        .chain(Chain::Default)
-        .anchor(ANCHORS[0]);
-    let default = camera_run(&setup)?;
-    let in_budget = camera_run(&setup.immediate_congestion_feedback(false))?;
-    println!(
-        "default lowest {:?}, step down {:?}, at off {:?}; inside the RTCP bandwidth lowest {:?}, step down {:?}, at off {:?}",
-        default.lowest,
-        default.step_down,
-        default.at_off,
-        in_budget.lowest,
-        in_budget.step_down,
-        in_budget.at_off
-    );
-    for i in 0..2 {
-        assert!(
-            default.lowest[i].is_some_and(|lowest| lowest >= 300_000),
-            "{default:?}"
+    let mut halved = vec![];
+    for seed in 1..=3 {
+        let setup = Setup::new(seed, None)
+            .chain(Chain::Default)
+            .anchor(ANCHORS[0]);
+        // The default on the seeds `an_estimate_is_held_while_only_audio_is_sent_in_the_default_chain`
+        // checks (`seed_range(1, 3)`: one, three under `RTC_CAP_FULL`).
+        if seed_range(1, 3).contains(&seed) {
+            let default = camera_run(&setup)?;
+            println!(
+                "seed {seed}: default lowest {:?}, step down {:?}, at off {:?}",
+                default.lowest, default.step_down, default.at_off
+            );
+            for i in 0..2 {
+                assert!(
+                    default.lowest[i].is_some_and(|lowest| lowest >= 300_000),
+                    "seed {seed}: {default:?}"
+                );
+                assert_eq!(None, default.step_down[i], "seed {seed}: {default:?}");
+            }
+        }
+        let in_budget = camera_run(&setup.immediate_congestion_feedback(false))?;
+        println!(
+            "seed {seed}: inside the RTCP bandwidth lowest {:?}, step down {:?}, at off {:?}",
+            in_budget.lowest, in_budget.step_down, in_budget.at_off
         );
-        assert_eq!(None, default.step_down[i], "{default:?}");
-    }
-    assert!(
-        in_budget
+        if in_budget
             .lowest
             .iter()
-            .any(|lowest| lowest.is_some_and(|lowest| lowest <= 150_000)),
-        "{in_budget:?}"
-    );
+            .any(|lowest| lowest.is_some_and(|lowest| lowest <= 150_000))
+            && in_budget.step_down.iter().any(Option::is_some)
+        {
+            halved.push(seed);
+        }
+    }
     assert!(
-        in_budget.step_down.iter().any(Option::is_some),
-        "{in_budget:?}"
+        !halved.is_empty(),
+        "inside the RTCP bandwidth no seed halved the estimate (seeds 1 to 3)"
     );
+    println!("halved inside the RTCP bandwidth: seeds {halved:?}");
     Ok(())
 }
 
