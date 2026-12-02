@@ -3241,7 +3241,7 @@ impl Agent {
             .preselected_pair
             .is_some_and(|in_use| self.same_five_tuple(in_use, index));
         self.may_back_up_data_before_selection(index)
-            && (in_use || !self.consent_lost_evidence(index, self.clock))
+            && (in_use || !self.left_silent(index))
     }
 
     /// A pair whose consent is worth keeping for data before the selection (`backup_pairs`):
