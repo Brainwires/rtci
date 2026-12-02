@@ -67,6 +67,7 @@ fn mdns_egress_ip() -> Option<IpAddr> {
 /// exited (hosted Windows, agent-test run 46049295359; the `netsh` joins table entry alone does
 /// not move it): the Windows pre- and post-condition of
 /// `by_default_drivers_on_loopback_leave_the_group_route_off_loopback`.
+#[cfg(windows)]
 fn group_answer() -> Option<IpAddr> {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
@@ -86,10 +87,9 @@ fn group_answer() -> Option<IpAddr> {
 fn mdns_egress_or_skip(test: &str) -> Option<IpAddr> {
     let ip = mdns_egress_ip();
     if ip.is_none() {
-        assert!(
-            !cfg!(target_os = "linux"),
-            "{test} needs an interface that carries multicast to the mDNS group"
-        );
+        if cfg!(target_os = "linux") {
+            panic!("{test} needs an interface that carries multicast to the mDNS group");
+        }
         println!("SKIPPED {test}: no interface on this host carries multicast to the mDNS group");
         return None;
     }
