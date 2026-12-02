@@ -5976,7 +5976,8 @@ impl Agent {
     /// (`BasicIceController::CompareConnectionStates` ranks writability above priority).
     pub(crate) fn best_pair_to_nominate(&self, now: Instant) -> Option<usize> {
         self.best_valid_pair_where(|index| {
-            self.consent_alive(index, now) && !self.left_silent(index)
+            let _ = now;
+            !self.left_silent(index)
         })
         .or_else(|| self.get_best_valid_candidate_pair())
     }
