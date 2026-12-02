@@ -4372,9 +4372,10 @@ impl RTCPeerConnection {
     pub fn withdraw_local_candidates_of_base(&mut self, base: std::net::SocketAddr) -> usize {
         use ice::candidate::CandidateType;
         use shared::TransportProtocol;
-        if self.is_closed() {
-            return 0;
-        }
+        // MUTANT (mut/driver-restart-addresses-1): nothing is withdrawn.
+        let _ = base;
+        return 0;
+        #[allow(unreachable_code)]
         let now = self.pipeline_context.now;
         let mut withdrawn = 0;
         for id in self.pipeline_context.transports.ids() {
