@@ -8,11 +8,11 @@
 
 mod common;
 
-use common::{Peer, Result, negotiate, run_until};
+use common::{Peer, Result, negotiate, round, run_until};
 use rtci::ice::mdns::MulticastDnsMode;
 use rtci::mdns::{MDNS_MULTICAST_IPV4, MDNS_PORT, MdnsRateLimit};
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
-use rtci::peer_connection::transport::RTCIceCandidateType;
+use rtci::peer_connection::transport::{RTCIceCandidateInit, RTCIceCandidateType};
 use rtci_stream_driver::peer::PeerDriverConfig;
 use rtci_stream_driver::runtime::mock::LinkConfig;
 use rtci_stream_driver::runtime::{MockRuntime, Runtime};
@@ -84,6 +84,93 @@ fn two_publishing_drivers_resolve_each_other_and_connect_on_virtual_time() -> Re
         ),
         (1, 1),
         "each driver still holds the UDP socket of its .local candidate"
+    );
+    Ok(())
+}
+
+/// The first mDNS datagram of a connection goes on the mDNS socket bound for it, which the
+/// runtime's reactor has not reported writable yet (tokio: a new socket's readiness is empty
+/// until the reactor's next turn), so the send is `Pending`. The driver keeps the datagram
+/// and sends it when the socket is ready: not lost, not counted unsent. Here that datagram is
+/// a's query for the peer's `.local` name (a resolves, the default `QueryOnly`; b publishes
+/// nothing, so a is the only mDNS sender): it leaves within the engine's first-query delay
+/// (RFC 6762 section 5.2: 20 to 120 ms), not one second later with the resolver's
+/// retransmission, which is when a lost query would have been asked again. Until the name
+/// resolves the engine forms no pair with the candidate (draft-ietf-mmusic-mdns-ice-candidates
+/// section 3.2.1), so nothing is sent to it in the meantime; the query itself was the one
+/// thing that could be lost.
+#[test]
+fn a_first_mdns_query_its_socket_is_not_ready_for_waits_for_it_and_is_not_lost() -> Result<()> {
+    const PEER_NAME: &str = "9b36eaac-bb2e-49bb-bb78-21c41c499900.local";
+    let runtime = MockRuntime::new();
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let mut a = Peer::new(shared.clone(), A)?;
+    let mut b = Peer::new(shared, B)?;
+    let mdns_from_a = |runtime: &MockRuntime| {
+        runtime
+            .net()
+            .log()
+            .into_iter()
+            .filter(|d| d.to.port() == MDNS_PORT && d.from.ip() == A)
+            .collect::<Vec<_>>()
+    };
+    runtime.run(async {
+        negotiate(&mut a, &mut b)?;
+        round(&mut a, &mut b, STEP).await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    assert!(
+        mdns_from_a(&runtime).is_empty(),
+        "no mDNS before a .local candidate"
+    );
+    assert!(
+        !a.driver.mdns_available(false),
+        "a's mDNS socket is bound at its first datagram, not before"
+    );
+    let unsent = a.driver.unsent_datagrams();
+    // The IPv4 mDNS socket (bound to 0.0.0.0:5353) is not ready for its first send.
+    runtime
+        .net()
+        .set_send_not_ready(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1);
+    let added = a.now();
+    a.driver
+        .pc_mut()
+        .add_remote_candidate(RTCIceCandidateInit {
+            candidate: format!("candidate:1 1 udp 2113939711 {PEER_NAME} 50000 typ host"),
+            sdp_mid: Some("0".to_owned()),
+            sdp_mline_index: Some(0),
+            ..Default::default()
+        })?;
+    let window = Duration::from_millis(900);
+    runtime.run(async {
+        while a.now() < added + window {
+            round(&mut a, &mut b, STEP).await?;
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    let queries = mdns_from_a(&runtime);
+    let first = queries.first().unwrap_or_else(|| {
+        panic!(
+            "a's first query left within {window:?} of the candidate (a lost one is asked \
+             again only after a second): mDNS sent {}, unsent {} (was {unsent})",
+            a.driver.mdns_datagrams_sent(),
+            a.driver.unsent_datagrams()
+        )
+    });
+    assert!(
+        first.at.duration_since(added) < window,
+        "the first query left {:?} after the candidate",
+        first.at.duration_since(added)
+    );
+    assert_eq!(
+        a.driver.unsent_datagrams(),
+        unsent,
+        "the query that waited for its socket is not counted unsent"
+    );
+    assert_eq!(
+        a.driver.mdns_datagrams_sent(),
+        queries.len() as u64,
+        "every mDNS datagram a sent is on the wire, the one that waited included"
     );
     Ok(())
 }

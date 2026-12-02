@@ -340,6 +340,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 
+- **`rtci-stream-driver`: the first mDNS datagram of a connection is no longer lost**
+  (`fix/robustness-s19`; draft-ietf-mmusic-mdns-ice-candidates section 3.2.1 step 3, RFC 6762
+  section 5.2). rtci 0.6.1 and earlier are affected. A `PeerDriver` binds its mDNS sockets at
+  the connection's first mDNS datagram and sent it at once with `try_send`; a socket the
+  runtime's reactor has not reported writable yet (tokio: a new socket's readiness is empty
+  until the reactor's next turn) answers `Pending`, which the mDNS path took for a full send
+  buffer: the datagram was dropped and counted in `unsent_datagrams`. With the default
+  `QueryOnly` that datagram is the query for a peer's `.local` candidate (a browser's host
+  candidate), so the name resolved only at the resolver's retransmission, one second later,
+  and the host pair with it formed a second late. A route of an mDNS datagram whose socket is
+  not ready now waits for it (at most 64 per family, in order; `step` sends it when the socket
+  is ready, `shutdown` lingers for it), as the connection's own datagrams have since
+  `fix/driver-first-send`; it is unsent only when its socket closes first. The engine side was
+  already right and is unchanged: a `.local` candidate is paired only once its name resolves
+  (`Agent::add_remote_candidate` holds it as a pending query; libwebrtc
+  `P2PTransportChannel::AddRemoteCandidate` / `FinishAddingRemoteCandidate` likewise creates
+  connections only after resolution), so nothing is addressed to an unresolved candidate.
+  Test: `mdns_virtual_time.rs::a_first_mdns_query_its_socket_is_not_ready_for_waits_for_it_and_is_not_lost`.
+
 - **The answer to an ICE restart no longer lists the candidate of an address the answering
   host lost** (`fix/answer-withdrawn-candidates`; RFC 8445 sections 5.1.1.4 and 9, RFC 9429
   section 5.3.1). rtci 0.6.1 and earlier are affected. An answer to a restart lists the

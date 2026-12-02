@@ -365,7 +365,9 @@ impl Default for RecvMeta {
 /// (`sendmmsg`, `recvmmsg`, GSO, GRO) fit.
 pub trait AsyncUdpSocket: Send + Sync + Debug {
     /// Sends `transmit`, marked with its `traffic_class`. `Pending` when the socket cannot take
-    /// it now (the driver then counts it lost, as UDP would).
+    /// it now (not writable yet, as right after the bind), with `cx` woken when it may: the
+    /// driver keeps the datagram and offers it again then. `Ready(Err(WouldBlock))` is a
+    /// refusal (a full send buffer): the driver counts it lost, as UDP would.
     fn poll_send(&self, cx: &mut Context<'_>, transmit: &Transmit<'_>) -> Poll<io::Result<usize>>;
 
     /// Receives up to `bufs.len()` datagrams (at most [`max_receive_batch`](Self::max_receive_batch)),
