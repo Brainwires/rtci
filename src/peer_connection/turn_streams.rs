@@ -931,17 +931,17 @@ impl RTCPeerConnection {
         // Called on every timer (`turn_handle_timeout`): whether there is a local description
         // is read without building it (`has_local_description`).
         let pre_gathering = self.pre_gathering();
-        let described = self.has_local_description();
+        let _described = self.has_local_description();
         if !(self.streams.turn.enabled
             || self.streams.turn.relay_gathering == RelayGathering::Engine)
             || self.is_closed()
-            || (!described && !pre_gathering)
+            || (self.local_description().is_none() && !pre_gathering)
         {
             return;
         }
         // RFC 9429 section 4.1.1: before a local description the engine allocates only for
         // the pool the application asked for.
-        let only = (!described).then_some(self.candidate_pool.transport);
+        let only = (self.local_description().is_none()).then_some(self.candidate_pool.transport);
         self.release_retired_turn_links();
         // Again for the links already retiring: an ICE restart taken back
         // (`Agent::revert_restart`) restores a session as it was before the withdrawal.
