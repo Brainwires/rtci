@@ -83,9 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   genuine one out** (`fix/dtls-hardening-2`, S13 c; RFC 9147 section 5.5; medium: one spoofed
   datagram, in handshakes with a HelloRetryRequest). rtci 0.6.0 and earlier are affected. The
   first fragment of a message fixed its type and length, and the bytes it carried: a later
-  unprotected fragment that disagreed was dropped. After a HelloRetryRequest the server reads the
-  second ClientHello, and the client the ServerHello, from unprotected records, so one forged
-  fragment for that message, of another type or length or with other bytes, sent before the
+  unprotected fragment that disagreed was dropped. After a HelloRetryRequest the client's DTLS 1.3
+  association reads the ServerHello from unprotected records (as a server's association does the
+  second ClientHello when the first came in fragments), so one forged fragment for that message, of another type or length or with other bytes, sent before the
   genuine one, made the handshake wait until it timed out; and since a buffered fragment moved
   the replay window of unprotected records, one with a record number far ahead made the genuine
   records too old to be read at all. Now an unprotected fragment that disagrees with the

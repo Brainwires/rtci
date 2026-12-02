@@ -22,11 +22,13 @@ fn fire(pair: &mut Pair, client: bool) {
     let _ = endpoint.handle_timeout(remote, at);
 }
 
-/// A server without the cookie exchange that has a group the client sent no key share for: it
-/// answers the first ClientHello with a HelloRetryRequest, and its association then reads the
-/// second ClientHello from unprotected records, as anyone can send them. Returns the pair and
-/// the client's second ClientHello, not yet delivered.
-fn pair_after_hello_retry_request() -> Result<(Pair, Vec<BytesMut>)> {
+/// A server without the cookie exchange that has a group the client sent no key share for: the
+/// endpoint answers the first ClientHello with a HelloRetryRequest (stateless; it keeps no
+/// association), the client's association goes over to DTLS 1.3 with it and sends a second
+/// ClientHello, and then reads the ServerHello, message 1, from unprotected records, as anyone
+/// can send them. Returns the pair, the client waiting for the ServerHello, and the server's
+/// flight, not yet delivered.
+fn client_waiting_for_the_server_hello() -> Result<(Pair, Vec<BytesMut>)> {
     let client = Arc::new(client_builder().build(true, None)?);
     let mut server = server_builder()
         .with_cookie_exchange(false)
@@ -40,7 +42,11 @@ fn pair_after_hello_retry_request() -> Result<(Pair, Vec<BytesMut>)> {
     );
     let second = take(&mut pair.client);
     assert!(!second.is_empty(), "the client answers with a ClientHello");
-    Ok((pair, second))
+    pair.deliver_to_server(second);
+    assert!(pair.server_error.is_none(), "{:?}", pair.server_error);
+    let flight = take(&mut pair.server);
+    assert!(!flight.is_empty(), "the server answers with its flight");
+    Ok((pair, flight))
 }
 
 /// The record sequence number and the content of the first record of `datagram`, a plaintext
@@ -68,23 +74,23 @@ fn first_plaintext_record(datagram: &[u8]) -> (u64, Vec<u8>) {
 #[test]
 fn a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out() -> Result<()> {
     for forgery in ["another length", "another type", "other bytes"] {
-        let (mut pair, second) = pair_after_hello_retry_request()?;
-        let (sequence, content) = first_plaintext_record(&second[0]);
+        let (mut pair, flight) = client_waiting_for_the_server_hello()?;
+        let (sequence, content) = first_plaintext_record(&flight[0]);
         let fragments = HandshakeFragment::parse_all(&content)?;
         let hello = &fragments[0];
         assert_eq!(fragments.len(), 1);
-        assert_eq!(hello.handshake_type, messages::CLIENT_HELLO);
+        assert_eq!(hello.handshake_type, messages::SERVER_HELLO);
         assert_eq!(hello.fragment_offset, 0);
-        assert_eq!(hello.fragment.len(), hello.length, "one whole ClientHello");
+        assert_eq!(hello.fragment.len(), hello.length, "one whole ServerHello");
         assert_eq!(
-            pair.server_conn().next_receive_seq_for_test(),
+            pair.client_conn().next_receive_seq_for_test(),
             hello.message_seq,
-            "the server waits for the second ClientHello"
+            "the client waits for the ServerHello, after the HelloRetryRequest"
         );
 
         let forged = match forgery {
             "another length" => messages::handshake_fragment(
-                messages::CLIENT_HELLO,
+                messages::SERVER_HELLO,
                 hello.length + 5,
                 hello.message_seq,
                 0,
@@ -101,7 +107,7 @@ fn a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out() -> 
                 let mut bytes = hello.fragment[..64].to_vec();
                 bytes[40] ^= 0xff;
                 messages::handshake_fragment(
-                    messages::CLIENT_HELLO,
+                    messages::SERVER_HELLO,
                     hello.length,
                     hello.message_seq,
                     0,
@@ -112,22 +118,24 @@ fn a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out() -> 
         // Its record number is far ahead of the genuine record's, more than the replay window
         // of unprotected records is wide.
         let forged = plaintext_record(CONTENT_TYPE_HANDSHAKE, sequence + 1000, &forged);
-        pair.deliver_to_server(vec![BytesMut::from(&forged[..])]);
-        assert!(pair.server_error.is_none(), "{forgery}: no alert for it");
+        pair.deliver_to_client(vec![BytesMut::from(&forged[..])]);
+        assert!(pair.client_error.is_none(), "{forgery}: no alert for it");
         assert_eq!(
-            pair.server_conn().reassembly_seqs_for_test(),
+            pair.client_conn().reassembly_seqs_for_test(),
             [hello.message_seq],
             "{forgery}: the forged fragment is held"
         );
 
-        pair.deliver_to_server(second);
-        assert_eq!(
-            pair.server_conn().next_receive_seq_for_test(),
-            hello.message_seq + 1,
-            "{forgery}: the genuine second ClientHello is taken"
+        pair.deliver_to_client(flight);
+        assert!(
+            pair.client_conn().next_receive_seq_for_test() > hello.message_seq,
+            "{forgery}: the genuine ServerHello is taken"
         );
         assert!(
-            pair.server_conn().reassembly_seqs_for_test().is_empty(),
+            !pair
+                .client_conn()
+                .reassembly_seqs_for_test()
+                .contains(&hello.message_seq),
             "{forgery}: the forged reading went with it"
         );
         let _ = pair.complete();
@@ -178,9 +186,13 @@ fn records_trimmed_from_reassembly_are_sent_again() -> Result<()> {
     let buffered = pair.client_conn().reassembly_bytes();
     assert!(buffered > 0, "what came after the gap is buffered");
 
-    // Part of a flight: an ACK a quarter of the timer later (RFC 9147 section 7.1).
-    fire(&mut pair, true);
-    let ack = take(&mut pair.client);
+    // Records after a gap are out of order: an ACK at once (RFC 9147 section 7.1), or, had
+    // they not been, a quarter of the timer later.
+    let mut ack = take(&mut pair.client);
+    if ack.is_empty() {
+        fire(&mut pair, true);
+        ack = take(&mut pair.client);
+    }
     assert!(
         !ack.is_empty(),
         "the client acknowledges part of the flight"
