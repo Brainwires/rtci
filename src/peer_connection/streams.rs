@@ -373,7 +373,7 @@ impl EngineStreams {
             if fits {
                 if c.state == StreamState::Open {
                     let opened_here = matches!(c.origin, StreamOrigin::Connected);
-                    if opened_here == controlling {
+                    if opened_here == controlling || true {
                         // The controlling agent's connection (see above).
                         return Some(c.id);
                     }
