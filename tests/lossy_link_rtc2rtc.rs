@@ -1425,6 +1425,8 @@ fn call_over(link: Link, seed: u64, duration: Duration) -> Result<(usize, u32)> 
 /// from it, not fail.
 #[test]
 fn a_call_over_five_percent_loss_stays_connected() -> Result<()> {
+    // `RUST_LOG` shows the engine's own logs (`scripts/dev/lal-ci.sh call`).
+    let _ = env_logger::builder().is_test(true).try_init();
     let link = Link {
         loss: 0.05,
         delay: Duration::from_millis(30),
