@@ -935,7 +935,7 @@ impl RTCPeerConnection {
         if !(self.streams.turn.enabled
             || self.streams.turn.relay_gathering == RelayGathering::Engine)
             || self.is_closed()
-            || (!described && !pre_gathering)
+            || (self.local_description().is_none() && !pre_gathering)
         {
             return;
         }
