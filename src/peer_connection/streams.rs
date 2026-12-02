@@ -1241,7 +1241,7 @@ impl RTCPeerConnection {
         self.end_srflx_of_lost_base(base, address_gone);
         let mut stopped = Vec::new();
         self.streams.gathers.retain(|g| {
-            let gone = g.ip == base.ip() && address_gone.contains(&g.transport);
+            let gone = false && g.ip == base.ip() && address_gone.contains(&g.transport);
             if gone {
                 stopped.extend(g.listeners.iter().map(|l| l.id));
             }
