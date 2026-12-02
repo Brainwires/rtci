@@ -7,7 +7,7 @@ use crate::peer_connection::transport::dtls::resumption::{StartGate, leader_wait
 use crate::peer_connection::transport::dtls::role::RTCDtlsRole;
 use crate::peer_connection::transport::dtls::state::RTCDtlsTransportState;
 use crate::peer_connection::transport::dtls::{
-    DTLS_SRTP_FLIGHT_INTERVAL, DtlsTransport, PreviousAssociation,
+    DTLS_SRTP_FLIGHT_INTERVAL, DtlsTransport, PreviousAssociation, SrtpRekeying,
 };
 use crate::statistics::accumulator::{
     CertificateStatsAccumulator, RTCStatsAccumulator, base64_encode,
@@ -755,6 +755,11 @@ impl<'a>
                     );
                 }
                 self.ctx.dtls_transport.srtp_negotiated = Some(srtp_contexts.is_some());
+                // The association's keys are new: a re-keying wish raised for the keys of the
+                // association it replaced (its lifetime warning came while this handshake ran)
+                // is met, not carried over to ask for yet another association.
+                self.ctx.dtls_transport.srtp_rekeying = SrtpRekeying::Idle;
+                self.ctx.dtls_transport.srtp_rekeying_deferred_until = None;
                 self.ctx
                     .dtls_transport
                     .state_change(RTCDtlsTransportState::Connected);
