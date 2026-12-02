@@ -122,23 +122,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Performance
 
 - **`rtci-sctp`: the constant cost of a received DATA or I-DATA fragment, which grew about 8x
-  after perf-1, is cut back**
-  (`fix/sctp-reassembly-regression`). The bench `SCTP/recv-reverse-fragments/ordered-4096`
-  went from 398 µs (4feee19c) to 3.14 ms (e48f3c76's indexes, measured at 81d3452d) and 3.75 ms
-  in 0.6.0, still linear in the fragments held: every fragment removed its key from the byte-sum
-  treap before inserting it (a removal, a split and two joins over the whole tree, about 30
-  nodes entered at 4,096 fragments), rewrote every index entry of its message whether a fact
-  had changed or not, and a DATA message kept a TSN map that repeated its fragment map. The
-  treap now inserts with one descent (about 8 nodes) and removes with one, only changed index
-  entries are rewritten (ordered DATA: 7 entries per fragment to 3), DATA messages keep no TSN
-  map, and an unordered fragment's neighbouring runs are looked at once each without an
-  allocation. What the queue holds and delivers is unchanged. New counted test
-  `reassembly_cost_test::a_fragment_in_reverse_order_costs_one_descent_and_few_index_writes`.
-  The bench gate missed it because these benches were "new" against every base they were
-  measured with: `scripts/bench-compare.py` now compares a benchmark the base lacks with its
-  figure in `benches/recorded-figures.toml` (first figures by kind of runner) and fails it
-  beyond 3x; the summary lists new benchmarks that have no recorded figure.
-  `scripts/check-performance-ledger.py` accepts a `fix/...` branch on a queued row.
+  after perf-1, is cut back** (`fix/sctp-reassembly-regression`). The bench
+  `SCTP/recv-reverse-fragments/ordered-4096` went from 398 µs (4feee19c) to 3.14 ms
+  (e48f3c76's indexes, measured at 81d3452d) and 3.75 ms in 0.6.0, still linear in the
+  fragments held: every fragment removed its key from a byte-sum treap before inserting it (a
+  removal, a split and two joins), kept a cut set, rewrote every index entry of its message
+  whether a fact had changed or not, and a DATA message kept a TSN map that repeated its
+  fragment map. Now DATA keeps its runs in a map of runs (each with its last key, count and
+  bytes), joined and shortened in place, and needs neither the cut set nor the treap (with DATA
+  a fragment only ever leaves at an end of its run); I-DATA keeps the treap for its renege, which
+  can split a run, and the treap inserts and removes with one descent; a message's facts are
+  read once and only changed index entries are rewritten; DATA messages keep no TSN map; the
+  duplicate check is the insertion's own lookup. What the queue holds and delivers is
+  unchanged. Tests: `reassembly_cost_test::a_fragment_in_reverse_order_costs_one_descent_and_few_index_writes`
+  (counted) and a model test of the runs against the cut points. The bench gate missed it
+  because these benches were "new" against every base they were measured with:
+  `scripts/bench-compare.py` now compares a benchmark the base lacks with its figure in
+  `benches/recorded-figures.toml` (first figures by kind of runner) and fails it beyond 3x; the
+  summary lists new benchmarks that have no recorded figure. `scripts/check-performance-ledger.py`
+  accepts a `fix/...` branch on a queued row.
   Performance: sctp-reassembly-constant
 
 ## [0.6.0] - 2026-12-01
