@@ -7,6 +7,27 @@ use crate::chunk::chunk_i_forward_tsn::{
 };
 use crate::chunk::chunk_payload_data::{I_DATA_HEADER_SIZE, PAYLOAD_DATA_HEADER_SIZE};
 
+#[cfg(test)]
+thread_local! {
+    /// Queued chunks looked at by `forward_cumulative_tsn` on this thread; see
+    /// [`forward_tsn_steps`].
+    static FORWARD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one step of the move of the cumulative TSN to a FORWARD TSN's (or I-FORWARD-TSN's):
+/// a queued chunk looked at. The cost test bounds it by what is queued, not by how far the
+/// cumulative TSN moves.
+fn forward_step() {
+    #[cfg(test)]
+    FORWARD_STEPS.with(|w| w.set(w.get() + 1));
+}
+
+/// Steps of `forward_cumulative_tsn` so far on this thread ([`forward_step`]).
+#[cfg(test)]
+pub(crate) fn forward_tsn_steps() -> usize {
+    FORWARD_STEPS.with(|w| w.get())
+}
+
 impl Association {
     /// Whether user message interleaving (RFC 8260) is in use: both sides announced the
     /// I-DATA chunk. `false` while the association is being set up.
@@ -39,6 +60,7 @@ impl Association {
     pub(super) fn set_interleaving(&mut self, interleaving: bool) {
         self.use_interleaving = interleaving;
         self.pending_queue.set_interleaving(interleaving);
+        walk_streams(self.streams.len());
         for s in self.streams.values_mut() {
             s.reassembly_queue.interleaved = interleaving;
         }
@@ -78,6 +100,7 @@ impl Association {
         // jump straight to it: stepping one TSN at a time let a FORWARD-TSN about 2^31 ahead
         // spin for billions of iterations.
         while let Some(front) = self.payload_queue.front() {
+            forward_step();
             if !sna32lte(front, new_cumulative_tsn) || self.payload_queue.pop(front).is_none() {
                 break;
             }

@@ -1234,23 +1234,62 @@ fn unordered_fragment(tsn: u32, beginning: bool, ending: bool) -> ChunkPayloadDa
     }
 }
 
+/// The work a reassembly queue has done so far on this thread, by its counters: placements
+/// (`placement_work`, one per insertion), fragments and messages walked
+/// (`reassembly_queue::fragments_walked`), index entries written
+/// (`reassembly_queue::index_writes`) and tree nodes entered (`aug_tree::visits`). The cost
+/// tests below bound them instead of timing the pushes: a wall-clock bound flaked on slow
+/// runners (S11: 200,000 ordered fragments took 5.133 s against 5 s under coverage).
+fn queue_work(rq: &ReassemblyQueue) -> [usize; 4] {
+    [
+        rq.placement_work,
+        super::reassembly_queue::fragments_walked(),
+        super::reassembly_queue::index_writes(),
+        super::aug_tree::visits(),
+    ]
+}
+
+/// The work done since `before` (see [`queue_work`]), printed for the log, then bounded per
+/// counter: `bounds` in the order of [`queue_work`].
+fn bound_queue_work(case: &str, rq: &ReassemblyQueue, before: [usize; 4], bounds: [usize; 4]) {
+    const NAMES: [&str; 4] = [
+        "placements",
+        "fragments walked",
+        "index writes",
+        "tree nodes entered",
+    ];
+    let after = queue_work(rq);
+    for i in 0..4 {
+        let work = after[i] - before[i];
+        eprintln!("{case}: {work} {} (bound {})", NAMES[i], bounds[i]);
+        assert!(
+            work <= bounds[i],
+            "{case}: {work} {}, bound {} (a rescan of what is held per fragment is about n^2 / 2)",
+            NAMES[i],
+            bounds[i]
+        );
+    }
+}
+
 /// Unordered fragments that never form a message are held without rescanning everything
-/// held on each arrival: pushing many costs time linear in their number.
+/// held on each arrival: pushing many costs work linear in their number (one placement each,
+/// nothing walked, no index or tree for unordered DATA).
 #[test]
 fn test_reassembly_queue_unordered_fragments_are_linear() -> Result<()> {
-    const N: u32 = 200_000;
+    const N: u32 = 4096;
+    let n = N as usize;
     let mut rq = ReassemblyQueue::new(0);
-    let start = std::time::Instant::now();
+    let before = queue_work(&rq);
     for tsn in 1..=N {
         assert!(!rq.push(unordered_fragment(tsn, false, false)));
     }
-    assert_eq!(N as usize, rq.unordered_chunks.len());
-    assert_eq!(N as usize, rq.get_num_bytes());
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(5),
-        "{} unordered fragments took {:?}",
-        N,
-        start.elapsed()
+    assert_eq!(n, rq.unordered_chunks.len());
+    assert_eq!(n, rq.get_num_bytes());
+    bound_queue_work(
+        "unordered middle fragments in TSN order",
+        &rq,
+        before,
+        [n, 0, 0, 0],
     );
     Ok(())
 }
@@ -1293,12 +1332,16 @@ fn test_reassembly_queue_unordered_completes_in_any_order() -> Result<()> {
 }
 
 /// An ordered message of many fragments is reassembled without rescanning its fragments on
-/// each arrival.
+/// each arrival: its message found by its number and the fragment placed (two placements for
+/// the first, one for each other), nothing walked, the message's facts rewritten only where
+/// they changed (its highest TSN: about three index writes per fragment, bound four) and its
+/// lowest TSN put in the tree once (bound one node per fragment).
 #[test]
 fn test_reassembly_queue_ordered_many_fragments_are_linear() -> Result<()> {
-    const N: u32 = 200_000;
+    const N: u32 = 4096;
+    let n = N as usize;
     let mut rq = ReassemblyQueue::new(0);
-    let start = std::time::Instant::now();
+    let before = queue_work(&rq);
     for tsn in 1..=N {
         let complete = rq.push(ChunkPayloadData {
             payload_type: PayloadProtocolIdentifier::Binary,
@@ -1311,11 +1354,11 @@ fn test_reassembly_queue_ordered_many_fragments_are_linear() -> Result<()> {
         assert_eq!(complete, tsn == N);
         assert_eq!(rq.is_readable(), tsn == N);
     }
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(5),
-        "{} ordered fragments took {:?}",
-        N,
-        start.elapsed()
+    bound_queue_work(
+        "one ordered message, fragments in TSN order",
+        &rq,
+        before,
+        [2 * n, 0, 4 * n, n],
     );
     let msg = rq.read().expect("message is readable");
     assert_eq!(N as usize, msg.len());
