@@ -2995,12 +2995,41 @@ impl Agent {
 
     /// The best valid pair's path, when data may be sent before a pair is selected. A lite
     /// agent has no valid pair before a nomination (Section 12.1.1).
+    ///
+    /// Only pairs whose local candidate is not relayed carry data before the selection: a
+    /// relayed pair carries data once it is selected, when its TURN channel is bound. RFC 8445
+    /// Section 7.2.1 has an agent defer binding channels until ICE completes ("it is
+    /// RECOMMENDED that the agent defer creation of a TURN channel until ICE completes"), and
+    /// without the channel data would go as Send indications, where a 1200-byte DTLS record
+    /// exceeds the 1280-byte path MTU RFC 8656 Section 3.7 has a TURN client assume over IPv6
+    /// ("the application MUST assume a Path MTU (PMTU) of 1280 bytes"). A relay-only
+    /// connection starts its data at the selection, as without this setting.
     fn valid_media_path(&self) -> Option<MediaPath> {
+        let pair = &self.candidate_pairs[self.best_pre_selection_pair()?];
+        Some(self.path_of(pair.local_index, pair.remote_index))
+    }
+
+    /// The pair [`Agent::valid_media_path`] sends on: with
+    /// [`AgentConfig::send_data_before_nomination`], the highest-priority valid pair whose
+    /// local candidate is not relayed (a learned one counts as its base's type).
+    fn best_pre_selection_pair(&self) -> Option<usize> {
         if !self.send_data_before_nomination {
             return None;
         }
-        let pair = &self.candidate_pairs[self.get_best_valid_candidate_pair()?];
-        Some(self.path_of(pair.local_index, pair.remote_index))
+        self.candidate_pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.state == CandidatePairState::Succeeded
+                    && p.valid
+                    && self.path_local_type(p.local_index) != CandidateType::Relay
+            })
+            // The first of equal priorities, as `get_best_valid_candidate_pair`.
+            .fold(None, |best: Option<(usize, u64)>, (index, p)| match best {
+                Some((_, priority)) if priority >= p.priority() => best,
+                _ => Some((index, p.priority())),
+            })
+            .map(|(index, _)| index)
     }
 
     /// The type of the local candidate [`Agent::media_path`] leaves from, found the way
@@ -3017,8 +3046,8 @@ impl Agent {
             let pair = self.candidate_pairs[self.nominated_pair?];
             return Some(self.path_local_type(pair.local_index));
         }
-        if self.valid_media_path().is_some() {
-            let pair = self.candidate_pairs[self.get_best_valid_candidate_pair()?];
+        if let Some(pair_index) = self.best_pre_selection_pair() {
+            let pair = self.candidate_pairs[pair_index];
             return Some(self.path_local_type(pair.local_index));
         }
         None

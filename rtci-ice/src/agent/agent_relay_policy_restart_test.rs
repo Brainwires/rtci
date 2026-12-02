@@ -55,6 +55,17 @@ struct Out {
 /// default, the request's source), received on the address the request left from. Returns
 /// everything the agent wrote.
 fn run_peer(a: &mut Agent, from: Instant, until: Instant, mapped: Option<SocketAddr>) -> Vec<Out> {
+    run_peer_answering(a, from, until, mapped, |_| true)
+}
+
+/// [`run_peer`], the peer answering only the checks `answer` takes.
+fn run_peer_answering(
+    a: &mut Agent,
+    from: Instant,
+    until: Instant,
+    mapped: Option<SocketAddr>,
+    answer: impl Fn(&Out) -> bool,
+) -> Vec<Out> {
     let mut out = vec![];
     let mut now = from;
     loop {
@@ -77,7 +88,7 @@ fn run_peer(a: &mut Agent, from: Instant, until: Instant, mapped: Option<SocketA
                 break;
             }
             for o in &batch {
-                if o.message.typ != BINDING_REQUEST {
+                if o.message.typ != BINDING_REQUEST || !answer(o) {
                     continue;
                 }
                 let response = peer_response(
@@ -345,4 +356,56 @@ fn test_a_relayed_path_through_a_learned_candidate_is_kept_across_the_restart() 
         "a relayed path is kept across the restart"
     );
     assert_eq!(a.state(), ConnectionState::Connected);
+}
+
+/// RFC 8445 Section 12.1 ("An ICE agent MAY send data on any valid pair before selected pairs
+/// have been produced") is taken, with `send_data_before_nomination`, only on pairs whose local
+/// candidate is not relayed: Section 7.2.1 defers the TURN channel until ICE completes, and
+/// without it a 1200-byte DTLS record as a Send indication exceeds the 1280-byte path MTU of
+/// RFC 8656 Section 3.7. A controlled agent with a host and a relayed candidate, the peer
+/// answering only the relayed candidate's checks: a valid relayed pair, no path before the
+/// selection. Once the host pair is valid too, data may go on it.
+#[test]
+fn test_a_relayed_pair_carries_no_data_before_the_selection() {
+    let start = Instant::now();
+    let mut a = bare_agent(
+        start,
+        AgentConfig {
+            send_data_before_nomination: true,
+            ..config(false)
+        },
+    );
+    assert!(a.add_local_candidate(relay(RELAY)).unwrap());
+    a.add_remote_candidate(host(addr(REMOTE_A))).unwrap();
+    a.start_connectivity_checks(start, false, REMOTE_UFRAG.to_owned(), REMOTE_PWD.to_owned())
+        .unwrap();
+    // Short of the host checks' 39.5 s transaction (Section 14.3): they are retransmitted
+    // still, and answered in the second phase.
+    let now = start + Duration::from_secs(1);
+    let out = run_peer_answering(&mut a, start, now, None, |o| o.local == addr(RELAY));
+    assert!(
+        out.iter().any(|o| o.local == addr(RELAY)),
+        "the precondition: the relayed candidate was checked"
+    );
+    assert!(
+        a.candidate_pairs.iter().any(|p| p.valid
+            && a.local_candidates[p.local_index].candidate_type() == CandidateType::Relay),
+        "the precondition: the relayed pair is valid"
+    );
+    assert!(a.get_selected_candidate_pair().is_none());
+    assert_eq!(
+        a.media_path(),
+        None,
+        "no data on a relayed pair before the selection"
+    );
+
+    // The host pair becomes valid: data may go on it before the selection.
+    let later = now + Duration::from_secs(5);
+    run_peer(&mut a, now, later, None);
+    assert!(a.get_selected_candidate_pair().is_none());
+    assert_eq!(
+        a.media_path().map(|p| p.local_addr),
+        Some(addr(LOCAL)),
+        "data before the selection on the valid host pair"
+    );
 }

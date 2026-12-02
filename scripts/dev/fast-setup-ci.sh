@@ -3,7 +3,8 @@
 #
 #   bash scripts/dev/run-at-commits.sh 'bash scripts/dev/fast-setup-ci.sh <group>' <head> <mutation> ...
 #
-# Groups: `cookie` (feat/fast-setup-1: the DTLS server's cookie exchange over ICE).
+# Groups: `cookie` (feat/fast-setup-1: the DTLS server's cookie exchange over ICE), `relayed`
+# (feat/fast-setup-2: no data on a relayed pair before the selection).
 # Runs every named test target of the group in the current tree, all of them even when one
 # fails; exits 1 when any failed. --nocapture: the tests print their virtual-time figures,
 # which the ledger rows quote.
@@ -28,6 +29,10 @@ cookie)
     t -p rtci --no-fail-fast --test dtls_cookie_exchange_rtc2rtc --test dtls_early_client_hello \
         --test dtls_first_flight_rtc2rtc --test behaviour_profiles -- --nocapture
     t -p rtci --lib --no-fail-fast behaviour_profile
+    ;;
+relayed)
+    t -p rtci-ice --lib --no-fail-fast agent::
+    t -p rtci --no-fail-fast --test turn_udp --test lossy_link_rtc2rtc --test behaviour_profiles
     ;;
 *)
     echo "fast-setup-ci: unknown group '$group'" >&2

@@ -2279,6 +2279,13 @@ impl SettingEngineBuilder {
     /// section 12.1: "An ICE agent MAY send data on any valid pair before selected pairs have
     /// been produced"). Off by default. With it a DTLS server answers a ClientHello that
     /// arrives before the nomination does.
+    ///
+    /// Only a pair whose local candidate is not relayed carries data before the selection; a
+    /// relayed pair carries data once it is selected and its TURN channel is bound (RFC 8445
+    /// section 7.2.1 defers the channel until ICE completes, and a 1200-byte DTLS record as a
+    /// Send indication would exceed RFC 8656 section 3.7's 1280-byte path MTU). libwebrtc also
+    /// sends on a relayed connection before the nomination, as Send indications until its
+    /// channel is bound (`p2p/base/turn_port.cc` `TurnEntry::Send`).
     pub fn with_ice_data_before_nomination(mut self, enabled: bool) -> Self {
         self.0.ice.send_data_before_nomination = enabled;
         self

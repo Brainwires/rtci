@@ -33,6 +33,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behaviour-profile row `dtls.cookie-exchange`. Tests: `tests/dtls_cookie_exchange_rtc2rtc.rs`.
   Performance: dtls-cookie-over-ice
 
+- **Data before the ICE selection goes only on pairs whose local candidate is not relayed**
+  (`feat/fast-setup-2`; RFC 8445 sections 12.1 and 7.2.1, RFC 8656 section 3.7; audit rows
+  RFC8445-12.1-1, RFC8445-7.2.1-3, RFC8656-3.7-1). With
+  `SettingEngineBuilder::with_ice_data_before_nomination(true)` (on in the `Chrome` profile)
+  data went on the best valid pair, a relayed one included, before a pair was selected; the
+  engine binds a relayed pair's TURN channel only once the pair is selected (7.2.1: "it is
+  RECOMMENDED that the agent defer creation of a TURN channel until ICE completes"), so that
+  data went as Send indications, and a 1200-byte DTLS record as an IPv6 Send indication
+  exceeds the 1280-byte path MTU a TURN client MUST assume (RFC 8656 section 3.7). Now the
+  best valid pair whose local candidate is not relayed carries it (a peer-reflexive one counts
+  as its base's type); a connection with only relayed valid pairs sends at the selection, as
+  with the setting off. Data from a relayed pair's remote candidate is still taken (section
+  12.2). `rtci-ice`: `Agent::media_path`. Test:
+  `agent_relay_policy_restart_test.rs::test_a_relayed_pair_carries_no_data_before_the_selection`.
+
 - **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
   12.5: "Over UDP, the padding is not required but MAY be included"; audit row RFC8656-12.5-4).
   0 to 3 bytes less per relayed packet; over TCP and TLS it stays padded (a MUST). libwebrtc
