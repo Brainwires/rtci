@@ -1662,6 +1662,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "DTLS 1.2: ECDSA-AES128-GCM, RSA-AES128-GCM, ECDSA-CHACHA20. libwebrtc offers BoringSSL's \"DEFAULT:!NULL:!aNULL:!SHA256:!SHA384:!aECDH:!AESGCM+AES256:!aPSK:!3DES\" (rtc_base/openssl_stream_adapter.cc @ a222406d), the same AEAD suites in BoringSSL's order and the ECDHE CBC-SHA suites as well, which the engine leaves out (a hardening, kept in every profile); DTLS 1.3 (TLS_AES_128_GCM_SHA256 first) both offer",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_dtls_srtp_server_preference",
+        class: NotGovernedClass::Same,
+        note: "on: as the DTLS server the engine answers use_srtp with the first of its own profiles the client offered (RFC 5764 4.1.1 leaves the choice to the server), as libwebrtc's BoringSSL does (ssl/extensions.cc::ext_srtp_parse_clienthello @ 289645a4: \"Pick the server's most preferred profile\"); off follows the client's order",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_answering_dtls_role",
         class: NotGovernedClass::Same,
         note: "an answer to actpass takes the client role (a=setup:active), as libwebrtc",

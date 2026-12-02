@@ -583,6 +583,9 @@ pub struct SettingEngine {
     pub(crate) dtls_connection_id_length: Option<usize>,
     /// [`SettingEngineBuilder::with_dtls_alpn`]: `true` when it is turned off.
     pub(crate) dtls_alpn_off: bool,
+    /// [`SettingEngineBuilder::with_dtls_srtp_server_preference`]: `true` when it is turned off
+    /// (the server follows the client's order).
+    pub(crate) dtls_srtp_client_preference: bool,
     /// [`SettingEngineBuilder::with_dtls_session_resumption`]: `true` when it is turned on.
     pub(crate) dtls_session_resumption: bool,
     /// [`SettingEngineBuilder::with_srtp_automatic_rekeying`]: `true` when it is turned off.
@@ -833,6 +836,7 @@ impl SettingEngine {
             cryptex_required_on_every_bundled_section: Default::default(),
             dtls_connection_id_length: Default::default(),
             dtls_alpn_off: Default::default(),
+            dtls_srtp_client_preference: false,
             dtls_session_resumption: Default::default(),
             write_ssrc_attributes_for_simulcast: Default::default(),
             ecn: Default::default(),
@@ -3707,6 +3711,24 @@ impl SettingEngineBuilder {
     /// gives what was selected. `false` leaves the extension out.
     pub fn with_dtls_alpn(mut self, alpn: bool) -> Self {
         self.0.dtls_alpn_off = !alpn;
+        self
+    }
+
+    /// Whose order the engine follows as the DTLS server when the client's `use_srtp` offers
+    /// several SRTP protection profiles it supports. RFC 5764 section 4.1.1 leaves the choice
+    /// to the server ("a single SRTPProtectionProfile value that the server has chosen", one
+    /// the client offered). The default is `true`: the first of this engine's own profiles
+    /// ([`with_srtp_protection_profiles`](Self::with_srtp_protection_profiles), AES-GCM first
+    /// by default) that the client offered, as BoringSSL does and so Chrome as the server
+    /// (`ssl/extensions.cc::ext_srtp_parse_clienthello`). A browser client lists
+    /// AES_CM_128_HMAC_SHA1_80 first and AES-GCM after it (libwebrtc
+    /// `CryptoOptions::GetSupportedDtlsSrtpCryptoSuites`), so with this the association runs
+    /// AEAD_AES_256_GCM, whose per-packet protection costs about a third of AES-CM with
+    /// HMAC-SHA1 (docs/performance.md, row `srtp-server-preference`). `false` follows the
+    /// client's order, the rule of rtci 0.5 and earlier. As the DTLS client the server's
+    /// choice is taken whatever this says.
+    pub fn with_dtls_srtp_server_preference(mut self, server_preference: bool) -> Self {
+        self.0.dtls_srtp_client_preference = !server_preference;
         self
     }
 

@@ -163,6 +163,22 @@ pub(crate) fn find_matching_srtp_profile(
     Err(())
 }
 
+/// The profile a server answers a client's `use_srtp` with (RFC 5764 section 4.1.1): the first
+/// of the server's own profiles that the client offered when `server_preference` is set
+/// (`ConfigBuilder::with_srtp_server_preference`), else the first of the client's that the
+/// server supports. Either way one the client offered.
+pub(crate) fn select_srtp_profile(
+    client: &[SrtpProtectionProfile],
+    server: &[SrtpProtectionProfile],
+    server_preference: bool,
+) -> Result<SrtpProtectionProfile, ()> {
+    if server_preference {
+        find_matching_srtp_profile(server, client)
+    } else {
+        find_matching_srtp_profile(client, server)
+    }
+}
+
 pub(crate) fn find_matching_cipher_suite(
     a: &[CipherSuiteId],
     b: &[CipherSuiteId],

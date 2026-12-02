@@ -278,6 +278,7 @@ pub(super) fn new_dtls_transport(
     dtls_transport.flight_interval_rule = setting_engine.dtls_flight_interval;
     dtls_transport.connection_id_length = setting_engine.dtls_connection_id_length;
     dtls_transport.alpn = !setting_engine.dtls_alpn_off;
+    dtls_transport.srtp_server_preference = !setting_engine.dtls_srtp_client_preference;
     dtls_transport.resumption = resumption;
     if setting_engine.deterministic_ecdsa {
         dtls_transport.sign_ecdsa_deterministically()?;

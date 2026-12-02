@@ -580,7 +580,9 @@ fn test_srtp_configuration() -> Result<()> {
             None,
         ),
         (
-            "Multiple Suites, Client Chooses",
+            // RFC 5764 4.1.1: the server chooses; by default the first of its own profiles
+            // that the client offered (`with_srtp_server_preference`).
+            "Multiple Suites, Server Chooses",
             vec![
                 SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
                 SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
@@ -589,7 +591,7 @@ fn test_srtp_configuration() -> Result<()> {
                 SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
                 SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
             ],
-            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
             None,
             None,
         ),
