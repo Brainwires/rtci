@@ -4187,7 +4187,8 @@ impl RTCPeerConnection {
     /// string), is ranked by the ICE agent: each candidate of a type gets a local preference
     /// of its own (RFC 8445 section 5.1.2.1), the two address families interleaved in the
     /// order the candidates are added, the family of the first one ahead (RFC 8421 sections
-    /// 4 and 5). Add the IPv6 candidates first for RFC 8421's IPv6 head start. The candidate
+    /// 4 and 5). For RFC 8421's IPv6 head start, add a gathering's host candidates together
+    /// with [`add_local_candidates`](Self::add_local_candidates). The candidate
     /// announced (`OnIceCandidateEvent`, the local description) carries the priority it was
     /// given; signal that one. Any other priority is kept as written, and keeping it unique
     /// is the caller's part.
@@ -4267,6 +4268,76 @@ impl RTCPeerConnection {
             }
         }
         self.add_local_candidate_on_default(local_candidate)
+    }
+
+    /// Adds the local candidates of one gathering together: as
+    /// [`add_local_candidate`](Self::add_local_candidate) for each, in order, except that the
+    /// candidates the agent ranks (see "Priority" there) are ranked as RFC 8421 section 4
+    /// recommends for a dual-stack host, whatever order they come in: in each transport, the
+    /// host candidates' addresses are given an IPv6 head start of `Hi = (N_4 + N_6) / N_4`
+    /// places, then the families alternate, each family in the order given (RFC 6724's default
+    /// policy puts IPv6 ahead of IPv4; libwebrtc's `SortNetworks` does the same). The TCP
+    /// and server-reflexive candidates the engine gathers on those addresses follow the same
+    /// order. Priorities the agent gave before are kept (RFC 8838: a trickled candidate is not
+    /// trickled again), so the batch ranks below the candidates already ranked. One
+    /// end-of-candidates value in the batch ends the gathering as it does alone.
+    ///
+    /// An addition: `add_local_candidate` one at a time ranks as before.
+    ///
+    /// # Errors
+    ///
+    /// As [`add_local_candidate`](Self::add_local_candidate), for the first candidate that
+    /// fails; the candidates after it are not added.
+    pub fn add_local_candidates(
+        &mut self,
+        local_candidates: Vec<RTCIceCandidateInit>,
+    ) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::ErrConnectionClosed);
+        }
+        // The host candidates' addresses, by the transport they are for (the routing of
+        // `add_local_candidate`).
+        let local = self.local_description().and_then(|l| l.parsed);
+        let mut plans: Vec<(TransportId, Vec<std::net::IpAddr>)> = Vec::new();
+        for init in &local_candidates {
+            let value = init
+                .candidate
+                .strip_prefix("candidate:")
+                .unwrap_or(&init.candidate);
+            let Ok(c) = ice::candidate::unmarshal_candidate(value) else {
+                continue;
+            };
+            if c.candidate_type() != ice::candidate::CandidateType::Host {
+                continue;
+            }
+            let Ok(ip) = c.address().parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let id = if self.pipeline_context.transports.len() > 1 {
+                self.transport_of_candidate(
+                    init.sdp_mid.as_deref(),
+                    init.sdp_mline_index,
+                    local.as_ref(),
+                )
+            } else {
+                self.pipeline_context.transports.default_id()
+            };
+            match plans.iter_mut().find(|(t, _)| *t == id) {
+                Some((_, ips)) => ips.push(ip),
+                None => plans.push((id, vec![ip])),
+            }
+        }
+        for (id, ips) in plans {
+            self.with_transport(id, |pc| {
+                pc.ice_transport_mut()
+                    .agent
+                    .plan_local_candidate_addresses(&ips);
+            });
+        }
+        for init in local_candidates {
+            self.add_local_candidate(init)?;
+        }
+        Ok(())
     }
 
     /// `add_local_candidate` on the active transport (the default one, unless the candidate

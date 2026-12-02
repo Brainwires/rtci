@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A lite ICE agent frees the local candidates that did not become selected ones, three
+  seconds after its selection** (`fix/ice-ranking-and-lite`; RFC 8445 section 8.3.2, MAY: "A
+  lite implementation can free candidates that did not become selected candidates as soon as
+  ICE processing has reached the Completed state"; audit row RFC8445-8.3.2-1, was `missing`).
+  The other candidates' pairs leave the agent (each with `CandidatePairRemoved`), checks and
+  data reaching them are dropped unanswered, and no later description of the session lists
+  them (RFC 8839 section 4.4.1.3). The three seconds are section 8.3.1's, for its reason
+  ("the selected pairs can quickly change after ICE has completed"): libwebrtc nominates its
+  own selected connection towards a lite peer (`basic_ice_controller.cc`, semi-aggressive
+  nomination), and that connection may change. The agent keeps the candidates themselves; an
+  ICE restart takes them back. New `rtci_ice::Event::LocalCandidateFreed`; full agents are not
+  affected. `AgentConfig::lite_keeps_unselected_candidates` keeps the previous behaviour.
+  Performance: lite-frees-unselected
+
+- **Host candidates the driver gathers get RFC 8421's IPv6 head start, IPv6 first by family**
+  (`fix/ice-ranking-and-lite`; RFC 8421 sections 4 and 5, RFC 6724 section 2.1; audit rows
+  RFC8421-4-1, -4-3, -5-2). `rtci-stream-driver`'s `PeerDriver` binds a gathering's sockets
+  first and adds their host candidates together (`RTCPeerConnection::add_local_candidates`):
+  `Hi = (N_4 + N_6) / N_4` IPv6 candidates lead, then the families alternate, whatever order
+  the addresses are in. Before, candidates added one at a time alternated from the first one,
+  and a host whose preferred source was IPv4 with no preferred IPv6 source offered its IPv4
+  candidate at 65535. libwebrtc ranks its networks by adapter type and then RFC 6724
+  precedence (`rtc_base/network.cc` `SortNetworks`), IPv6 ahead. No priority already given out
+  changes (RFC 8838). The engine's TCP and server-reflexive candidates on those addresses
+  follow the same order.
+
+- **A lite agent's candidates added together take RFC 8445 section 5.2's precedence form**
+  (`fix/ice-ranking-and-lite`; audit row RFC8445-5.2-9). `Agent::add_local_candidates` used to
+  preset the ranks, which skipped the RFC 6724 precedence of a dual-stack lite host, and the
+  IPv4 candidate of a batch that listed it first got the IPv4-only form; now the batch's
+  addresses decide that the host is dual stack.
+
 - **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
   12.5: "Over UDP, the padding is not required but MAY be included"; audit row RFC8656-12.5-4).
   0 to 3 bytes less per relayed packet; over TCP and TLS it stays padded (a MUST). libwebrtc
@@ -17,6 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Performance: channeldata-unpadded
 
 ### Added
+
+- **`RTCPeerConnection::add_local_candidates(candidates)` and
+  `rtci_ice::Agent::plan_local_candidate_addresses(addresses)`: a gathering's candidates ranked
+  in RFC 8421 section 4's order although they come one at a time** (`fix/ice-ranking-and-lite`).
+  The agent orders the addresses (IPv6 head start, then alternating) and reserves, in each
+  group of candidates whose local preferences must differ, one rank per address; candidates on
+  those addresses take theirs on arrival. `add_local_candidate` alone ranks as before. An
+  addition.
 
 - **`RTCPeerConnection::withdraw_local_candidates_of_base(base)`: the host no longer has a
   local address; its candidates leave every transport** (`fix/driver-host-priority`; RFC 8445
@@ -54,6 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rtci-sctp`: `AssociationStats::get_num_closed_window_gap_fills`, the DATA chunks that arrived
   below the largest TSN received while the window last advertised was 0 (RFC 9260 6.2's case for
   the zero window renege), counted with or without `with_zero_window_renege`.
+
+### Breaking changes
+
+- **`rtci_ice::AgentConfig` has a new public field, `lite_keeps_unselected_candidates`**
+  (`fix/ice-ranking-and-lite`). Migration: a struct literal without `..Default::default()` adds
+  `lite_keeps_unselected_candidates: false` (the default: a lite agent frees its unselected
+  candidates) or `true` (the previous behaviour).
 
 ### Fixed
 

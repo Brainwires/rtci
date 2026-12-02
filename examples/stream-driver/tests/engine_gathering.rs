@@ -498,8 +498,8 @@ fn offered_host_priorities(peer: &Peer) -> Result<Vec<(IpAddr, u32)>> {
 /// for a particular component for a particular data stream that have the same type, the local
 /// preference MUST be unique for each one") and RFC8421-4-1 / 4-3 (the families interleaved,
 /// IPv6 ahead), through the driver: on a host with an IPv4 and an IPv6 interface (the IPv4 one
-/// listed first), the host candidates the driver adds one socket at a time through
-/// `RTCPeerConnection::add_local_candidate` get distinct priorities in the offer, the IPv6
+/// listed first), the host candidates the driver adds through
+/// `RTCPeerConnection::add_local_candidates` get distinct priorities in the offer, the IPv6
 /// candidate's the higher; the candidates trickled carry the same priorities.
 #[test]
 fn the_offers_host_candidates_of_two_families_have_unique_priorities_ipv6_first() -> Result<()> {
@@ -565,6 +565,76 @@ fn the_offers_host_candidates_of_two_families_have_unique_priorities_ipv6_first(
     let mut expected = offered.clone();
     expected.sort();
     assert_eq!(trickled, expected);
+    Ok(())
+}
+
+/// RFC8421-4-1 / 4-3 / 5-2 through the driver, with RFC 8421 section 4's head start: a host
+/// whose preferred source is IPv4 and that has no preferred IPv6 source lists the IPv4
+/// address first (`select_addresses`), with two IPv6 interfaces besides (Mode 1). The driver
+/// adds the gathering's host candidates together (`RTCPeerConnection::add_local_candidates`),
+/// so the offer ranks them IPv6 first by family with `Hi = (1 + 2) / 1 = 3`: both IPv6
+/// candidates, then IPv4; IPv6 keeps 65535; the priorities are unique and the trickled ones
+/// are the offer's. One at a time, the IPv4 candidate came first and kept 65535.
+#[test]
+fn the_offer_gives_ipv6_its_head_start_when_the_host_prefers_an_ipv4_source() -> Result<()> {
+    let runtime = MockRuntime::new();
+    let v6a: IpAddr = "2001:db8:1::7".parse()?;
+    let v6b: IpAddr = "2001:db8:2::7".parse()?;
+    runtime.net().set_interfaces(vec![
+        LocalInterface::new("eth0", A),
+        LocalInterface::new("eth1", v6a).with_prefix_len(64),
+        LocalInterface::new("eth2", v6b).with_prefix_len(64),
+    ]);
+    runtime.net().set_preferred_source(A);
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let mut a = peer_with(
+        shared.clone(),
+        vec![],
+        PeerDriverConfig::on_interfaces(AddressSelection::new().with_user_consent(true)),
+    )?;
+    let mut b = Peer::new(shared, B)?;
+    runtime.run(async {
+        negotiate(&mut a, &mut b)?;
+        a.driver.step(STEP).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    a.collect();
+
+    let mut offered = offered_host_priorities(&a)?;
+    assert_eq!(offered.len(), 3, "{offered:?}");
+    offered.sort_by_key(|(_, priority)| std::cmp::Reverse(*priority));
+    assert_eq!(
+        offered.iter().map(|(ip, _)| *ip).collect::<Vec<_>>(),
+        vec![v6a, v6b, A],
+        "IPv6 first with its head start: {offered:?}"
+    );
+    assert_eq!(
+        offered
+            .iter()
+            .map(|(_, p)| (p >> 8) & 0xffff)
+            .collect::<Vec<_>>(),
+        vec![65535, 65534, 65533],
+        "{offered:?}"
+    );
+
+    let mut trickled: Vec<(IpAddr, u32)> = a
+        .outgoing
+        .iter()
+        .filter_map(|init| {
+            let fields: Vec<&str> = init
+                .candidate
+                .strip_prefix("candidate:")
+                .unwrap_or(&init.candidate)
+                .split_whitespace()
+                .collect();
+            (fields.len() >= 8 && fields[2].eq_ignore_ascii_case("udp") && fields[7] == "host")
+                .then(|| Some((fields[4].parse().ok()?, fields[3].parse().ok()?)))
+                .flatten()
+        })
+        .collect();
+    trickled.sort();
+    offered.sort();
+    assert_eq!(trickled, offered);
     Ok(())
 }
 

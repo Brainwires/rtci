@@ -574,4 +574,13 @@ pub struct AgentConfig {
     /// version. `Some("")`: none, for an application that would not tell its software to the
     /// path (Section 16.1.2).
     pub software: Option<String>,
+
+    /// A lite agent keeps answering on the local candidates that did not become the selected
+    /// pair's. Off by default: once the selected pair has held for three seconds (ICE
+    /// Completed, RFC 8445 Section 8.2), a lite agent frees them (Section 8.3.2: "A lite
+    /// implementation can free candidates that did not become selected candidates as soon as
+    /// ICE processing has reached the Completed state"; see
+    /// [`Event::LocalCandidateFreed`](crate::agent::Event::LocalCandidateFreed)). A full agent
+    /// is not affected.
+    pub lite_keeps_unselected_candidates: bool,
 }
