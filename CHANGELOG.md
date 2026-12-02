@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rtci-sctp`: `AssociationStats::get_num_closed_window_gap_fills`, the DATA chunks that arrived
+  below the largest TSN received while the window last advertised was 0 (RFC 9260 6.2's case for
+  the zero window renege), counted with or without `with_zero_window_renege`.
+
+### Fixed
+
+- Test environment: the interop cells "SCTP: a gap filled through a closed receive window" failed
+  their precondition in about two WebKit runs of three: WebKit can stop sending with Rust's window
+  still advertised open, so the gap was filled through an open window and nothing was reneged
+  (correctly). The cells now run the scenario again, on a new association, until Rust reports a
+  gap filler through a closed window (up to 12 times), and only then judge the renege.
+  `hosted-cell.sh` takes `RTC_HOSTED_CELL_REPEAT` (Playwright `--repeat-each`).
+
 ## [0.6.0] - 2026-12-01
 
 The first release of the 0.6 line. It carries the work planned for 0.5.1 together with a

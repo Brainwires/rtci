@@ -1339,6 +1339,7 @@ impl Session {
                                 "datas": st.get_num_datas(),
                                 "sacks": st.get_num_sacks(),
                                 "reneged": st.get_num_reneged(),
+                                "closedWindowGapFills": st.get_num_closed_window_gap_fills(),
                                 "retransmissions": st.get_num_retransmissions(),
                             })
                         });
