@@ -1706,6 +1706,10 @@ impl Conn13 {
                         for record in &outcome.acknowledge {
                             self.note_received_record(*record);
                         }
+                        // MUTATION S13 d: a record acknowledged once buffered.
+                        if outcome.kept {
+                            self.note_received_record(number);
+                        }
                         if outcome.repeated {
                             // The peer sent its hello again: our answer was lost.
                             self.peer_retransmitted = true;
@@ -1863,6 +1867,10 @@ impl Conn13 {
                 // long since is acknowledged after the handshake (section 7).
                 for record in &outcome.acknowledge {
                     self.note_received_record(*record);
+                }
+                // MUTATION S13 d: a record acknowledged once buffered.
+                if outcome.kept {
+                    self.note_received_record(number);
                 }
                 if outcome.repeated && self.established {
                     self.note_received_record(number);
