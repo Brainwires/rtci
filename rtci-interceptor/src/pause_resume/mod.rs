@@ -207,7 +207,7 @@ impl PauseCapability {
     /// defines.
     pub fn negotiate(local: &Self, remote: &Self) -> Option<Self> {
         Some(Self {
-            nowait: local.nowait || remote.nowait,
+            nowait: local.nowait && remote.nowait,
             config: pause_config_answer(remote.config)?,
         })
     }
@@ -783,7 +783,7 @@ impl PauseResumeInterceptor {
                     // Section 6.2: 0 with `nowait`, unless the sender learned that there are
                     // several receivers after all: then "it MUST change the hold-off period
                     // to be based on the above formula instead".
-                    let hold_off = if stream.capability.nowait && !several_receivers {
+                    let hold_off = if !several_receivers {
                         Duration::ZERO
                     } else {
                         round_trip_time * 2 + dither_max
