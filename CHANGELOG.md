@@ -119,6 +119,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `retired_socket_linger`, as the offerer's does. The re-keying test's failure message names
   what each layer counted.
 
+### Testing
+
+- **A DTLS 1.3 record benchmark** (`docs/perf-ledger-060`): `DTLS/Record/DTLS-1.3/{AES-128-GCM,
+  CHACHA20-POLY1305}/{ring,aws-lc-rs}` in `rtci-dtls/benches/record_protection.rs` sends one
+  1200-byte application-data record between two in-memory endpoints with an established DTLS 1.3
+  association (one record protected and one opened, each with its record-number mask). No DTLS
+  1.3 record was benchmarked before, so the ledger row `erase-2-aws-lc-header-mask` (the AWS-LC
+  AES mask without the record overwrite, rtci 0.6.0) had no figure. The ledger's rows of the
+  0.5.0 and 0.6.0 changes are moved to `master` with the figures of the release comparisons
+  (`docs/performance.md`).
+
 ## [0.6.0] - 2026-12-01
 
 The first release of the 0.6 line. It carries the work planned for 0.5.1 together with a
