@@ -228,6 +228,172 @@ fn test_disconnected_after_an_unanswered_consent_request_and_back() {
     assert!(a.media_path().is_some());
 }
 
+/// A controlled agent connected through the pair data goes on before the nomination (RFC 8445
+/// Section 12.1, `send_data_before_nomination`): one pair, `LOCAL` to `REMOTE_A`, the W3C
+/// selected pair, not nominated (the peer never nominates it).
+fn connected_before_the_nomination() -> (Agent, Instant) {
+    let start = Instant::now();
+    let cfg = AgentConfig {
+        send_data_before_nomination: true,
+        ..config(false)
+    };
+    let mut a = started_agent(start, cfg, &[REMOTE_A]);
+    let now = start + Duration::from_millis(500);
+    run_traced(&mut a, start, now, |_, _| true);
+    assert_eq!(a.state(), ConnectionState::Connected);
+    assert!(a.get_selected_candidate_pair().is_some());
+    assert!(a.get_nominated_candidate_pair().is_none());
+    (a, now)
+}
+
+/// The agent connected through a nominated pair (`true`) or through the pair data goes on
+/// before the nomination (`false`).
+fn connected_either_way(nominated: bool) -> (Agent, Instant) {
+    if nominated {
+        connected(config(true))
+    } else {
+        connected_before_the_nomination()
+    }
+}
+
+/// The instant of the last request answered before `silent_from` (the last consent), and of
+/// the first one left unanswered from then on.
+fn last_answered_and_first_unanswered(trace: &Trace, silent_from: Instant) -> (Instant, Instant) {
+    let last = trace
+        .requests
+        .iter()
+        .map(|(at, _, _)| *at)
+        .rfind(|at| *at < silent_from)
+        .expect("a consent request was answered");
+    let first = trace
+        .requests
+        .iter()
+        .map(|(at, _, _)| *at)
+        .find(|at| *at >= silent_from)
+        .expect("a consent request went unanswered");
+    (last, first)
+}
+
+/// RFC 7675 Section 5.1 and W3C webrtc-pc 5.6.4 hold for the pair data goes on, nominated or
+/// not: the path goes dark, the agent is `Disconnected` `disconnected_timeout` (5 s) after the
+/// first unanswered consent request, and `Failed` as consent expires, 30 seconds after the
+/// last response, at the same instants for the pair in use before the nomination as for a
+/// nominated one. (Before, the early pair never reported `Disconnected`: it went `Checking`
+/// at the expiry and failed only by the checking timer, 30 seconds after that.)
+#[test]
+fn test_the_pair_in_use_before_the_nomination_loses_consent_as_a_nominated_pair_does() {
+    for nominated in [true, false] {
+        let (mut a, now) = connected_either_way(nominated);
+        a.set_local_gathering_complete();
+        a.set_remote_end_of_candidates();
+        // Past the PAC timer (39.5 s, RFC 8863): consent that expires fails the agent at once.
+        let silent_from = now + Duration::from_secs(40);
+        let trace = run_traced(
+            &mut a,
+            now,
+            silent_from + Duration::from_secs(120),
+            |at, _| at < silent_from,
+        );
+        let (last_consent, first_unanswered) =
+            last_answered_and_first_unanswered(&trace, silent_from);
+        assert_eq!(
+            trace.states,
+            vec![
+                (
+                    first_unanswered + Duration::from_secs(5),
+                    ConnectionState::Disconnected
+                ),
+                (
+                    last_consent + Duration::from_secs(30),
+                    ConnectionState::Failed
+                ),
+            ],
+            "nominated: {nominated}"
+        );
+        assert_eq!(
+            trace.lost,
+            Some(last_consent + Duration::from_secs(30)),
+            "nominated: {nominated}"
+        );
+        assert!(a.media_path().is_none(), "nothing is sent without consent");
+        assert!(a.get_selected_candidate_pair().is_none());
+        // "All outstanding STUN consent transactions [...] MUST be discarded".
+        assert!(a.pending_binding_requests.is_empty());
+        assert!(a.poll_timeout().is_none());
+    }
+}
+
+/// Consent requests on the pair in use before the nomination that go unanswered for
+/// `disconnected_timeout` make the agent `Disconnected`, and an answered one `Connected`
+/// again, as on a nominated pair; the pair stays the one data goes on.
+#[test]
+fn test_the_pair_in_use_before_the_nomination_is_disconnected_and_back_as_a_nominated_pair_is() {
+    for nominated in [true, false] {
+        let (mut a, now) = connected_either_way(nominated);
+        let silent_from = now + Duration::from_secs(20);
+        let silent_until = silent_from + Duration::from_secs(14);
+        let trace = run_traced(&mut a, now, now + Duration::from_secs(60), |at, _| {
+            at < silent_from || at >= silent_until
+        });
+        let (_, first_unanswered) = last_answered_and_first_unanswered(&trace, silent_from);
+        assert_eq!(
+            trace.states.len(),
+            2,
+            "nominated {nominated}: {:?}",
+            trace.states
+        );
+        assert_eq!(trace.states[0].1, ConnectionState::Disconnected);
+        assert_eq!(
+            trace.states[0].0.duration_since(first_unanswered),
+            Duration::from_secs(5),
+            "nominated: {nominated}"
+        );
+        assert_eq!(trace.states[1].1, ConnectionState::Connected);
+        assert!(trace.states[1].0 >= silent_until);
+        assert!(a.media_path().is_some());
+        assert_eq!(a.get_nominated_candidate_pair().is_some(), nominated);
+    }
+}
+
+/// W3C webrtc-pc 5.6.4, "connected": consent that fails on the connection in use with no
+/// other successful pair "transitions to "checking" (if there are candidate pairs remaining
+/// to be checked)". Before the nomination a pair still being checked may yet be nominated
+/// (RFC 8445 Section 8.1.1), so the agent is `Checking` at the expiry, not `Failed`.
+#[test]
+fn test_the_pair_in_use_before_the_nomination_expiring_with_a_pair_left_to_check_is_checking() {
+    let (mut a, now) = connected_before_the_nomination();
+    a.set_local_gathering_complete();
+    let silent_from = now + Duration::from_secs(40);
+    let first = run_traced(
+        &mut a,
+        now,
+        silent_from + Duration::from_secs(20),
+        |at, _| at < silent_from,
+    );
+    // A new remote candidate: its pair is being checked when consent on the first expires.
+    let added = silent_from + Duration::from_secs(20);
+    a.add_remote_candidate(host(addr(REMOTE_B))).unwrap();
+    a.set_remote_end_of_candidates();
+    let second = run_traced(&mut a, added, added + Duration::from_secs(20), |_, _| false);
+    let (last_consent, _) = last_answered_and_first_unanswered(&first, silent_from);
+    let expiry = last_consent + Duration::from_secs(30);
+    assert!(
+        expiry > added,
+        "the new pair is checked when consent expires"
+    );
+    assert_eq!(
+        second.lost,
+        Some(expiry),
+        "no data once consent has expired"
+    );
+    assert_eq!(
+        second.states.first(),
+        Some(&(expiry, ConnectionState::Checking)),
+        "{:?}",
+        second.states
+    );
+}
+
 /// The peer's request on the old generation, as it keeps sending them during a restart.
 fn old_generation_request(local: &Credentials) -> Message {
     let mut msg = Message::new();

@@ -537,8 +537,8 @@ pub(crate) enum HeldFailure {
     /// The checking timeout (`disconnected_timeout + failed_timeout`) passed with nothing left
     /// that could produce a selected pair.
     CheckingTimeout,
-    /// Consent expired on the selected pair (RFC 7675 Section 5.1) and no pair is left to
-    /// check.
+    /// Consent expired on the pair in use, selected or, before the nomination, the one data
+    /// goes on (RFC 7675 Section 5.1), and no pair is left to check.
     ConsentExpired,
     /// The nomination failed (RFC 8445 Section 7.2.5.3.4, `FailedNomination::FailChecklist`):
     /// the checklist is Failed.
@@ -3779,7 +3779,9 @@ impl Agent {
         // see it), and the pair's consent is kept fresh while data goes on it.
         if self.selected_pair.is_none() && self.preselected_pair.is_some() {
             self.expire_unanswered_nomination(now);
-            self.preselected_keepalive(now);
+            if self.validate_preselected_pair(now) {
+                self.preselected_keepalive(now);
+            }
         }
 
         if self.selected_pair.is_some() && self.validate_selected_pair(now) {
@@ -3836,8 +3838,23 @@ impl Agent {
             if let Some(at) = self.preselected_consent_at {
                 by(at);
             }
-            if let Some(consent) = self.pair_consent(pair_index) {
+            let consent = self.pair_consent(pair_index);
+            if let Some(consent) = consent {
                 by(consent + self.consent_expiry());
+            }
+            // The moment its unanswered consent request makes the agent `Disconnected`, as on
+            // a selected pair (`selected_pair_deadline`).
+            if self.disconnected_timeout != ZERO_DURATION
+                && self.connection_state != ConnectionState::Disconnected
+            {
+                let unanswered_since = if self.keepalive_interval == ZERO_DURATION {
+                    consent
+                } else {
+                    self.consent_unanswered_since
+                };
+                if let Some(since) = unanswered_since {
+                    by(since + self.disconnected_timeout);
+                }
             }
         }
         // Connecting (and a lite agent always): a periodic look at the state.
@@ -4072,9 +4089,9 @@ impl Agent {
     ///
     /// Announces a new pair with [`Event::SelectedCandidatePairChange`]. When the pair goes
     /// (its consent expired, it failed or was removed) and no other is valid, the agent is
-    /// `Checking` again (W3C webrtc-pc 5.6: "If consent checks [RFC7675] fail on the connection
-    /// in use, and there are no other successful candidate pairs available, then the state
-    /// transitions to checking"). The nomination (RFC 8445 Section 8.1.1) ends it: the
+    /// `Checking` while pairs are left to check, else `Failed` (or `Disconnected` until it may
+    /// fail): `no_pair_left_before_the_selection`. Its consent is judged as a selected pair's
+    /// (`validate_preselected_pair`). The nomination (RFC 8445 Section 8.1.1) ends it: the
     /// nominated pair is selected (`set_selected_pair`), with
     /// [`Event::SelectedCandidatePairNominated`] when it is the same pair. Only before a pair
     /// was selected in this ICE session, never during an ICE restart that keeps its previous
@@ -4103,6 +4120,10 @@ impl Agent {
         }
         let had = self.preselected_pair.is_some();
         self.preselected_pair = wanted;
+        if self.selected_pair.is_none() {
+            // Another pair in use (or none): its consent is judged afresh.
+            self.consent_unanswered_since = None;
+        }
         match wanted {
             Some(pair_index) => {
                 trace!(
@@ -4136,13 +4157,99 @@ impl Agent {
                 self.preselected_consent_at = None;
                 if had
                     && self.selected_pair.is_none()
-                    && self.connection_state == ConnectionState::Connected
+                    && matches!(
+                        self.connection_state,
+                        ConnectionState::Connected | ConnectionState::Disconnected
+                    )
                 {
-                    self.update_connection_state(Some(now), ConnectionState::Checking);
-                    self.checking_duration = now;
+                    self.no_pair_left_before_the_selection(now);
                 }
             }
         }
+    }
+
+    /// The pair data went on before the selection is gone (its consent expired, or it failed
+    /// or was removed) and no other valid pair may take its place. W3C webrtc-pc 5.6.4,
+    /// "connected": "If consent checks [RFC7675] fail on the connection in use, and there are
+    /// no other successful candidate pairs available, then the state transitions to
+    /// "checking" (if there are candidate pairs remaining to be checked) or "disconnected"
+    /// (if there are no candidate pairs to check, but the peer is still gathering and/or
+    /// waiting for additional remote candidates)". `Checking` while a pair is still to be
+    /// checked or a nomination is in flight: no pair has been nominated, so either may still
+    /// produce one (RFC 8445 Section 8.1.1), which is where this differs from a nominated
+    /// pair that loses consent (`lose_consent_waiting_for_candidates`: no other pair may be
+    /// nominated in the session). Otherwise `Failed` at once, as a nominated pair is, or
+    /// `Disconnected` until the indications are in and the PAC timer has expired
+    /// ([`Agent::fail_or_hold`]). Before, the agent went `Checking` and failed only by the
+    /// checking timer, a further `disconnected_timeout + failed_timeout` later.
+    fn no_pair_left_before_the_selection(&mut self, now: Instant) {
+        let nominating = self.is_controlling && self.nominated_pair.is_some();
+        if nominating || self.pairs_left_to_check() {
+            self.update_connection_state(Some(now), ConnectionState::Checking);
+            self.checking_duration = now;
+        } else {
+            self.fail_or_hold(now, HeldFailure::ConsentExpired);
+        }
+    }
+
+    /// Consent on the pair data goes on before the selection, judged as on a selected pair
+    /// (`validate_selected_pair`; RFC 7675 Section 5.1 holds for any pair data is sent on,
+    /// nominated or not): `Disconnected` once a consent request has gone unanswered for
+    /// `disconnected_timeout`, `Connected` again when one is answered; at the consent expiry
+    /// the pair is no longer used, its consent transactions are discarded and it is removed
+    /// (Section 5.1: "the same ICE credentials MUST NOT be used on the affected 5-tuple
+    /// again"), and `update_preselection` moves to another valid pair with consent or decides
+    /// the state (`no_pair_left_before_the_selection`). Returns whether the pair is still in
+    /// use.
+    ///
+    /// libwebrtc judges its selected connection the same way whether or not it was nominated:
+    /// `P2PTransportChannel::ComputeIceTransportState` (p2p/base/p2p_transport_channel.cc) is
+    /// "disconnected" when the selected connection is no longer writable after having been,
+    /// with no nomination term, and its selected connection is chosen before the nomination
+    /// (basic_ice_controller.cc). Before, the pair never reported `Disconnected` and the agent
+    /// failed only by its checking timer, about 60 seconds after the path went dark.
+    fn validate_preselected_pair(&mut self, now: Instant) -> bool {
+        let Some(pair_index) = self.preselected_pair else {
+            return false;
+        };
+        let last_consent = self.pair_consent(pair_index).unwrap_or(self.start_time);
+        let since_consent = now.saturating_duration_since(last_consent);
+        if since_consent >= self.consent_expiry() {
+            let (local_index, remote_index) = (
+                self.candidate_pairs[pair_index].local_index,
+                self.candidate_pairs[pair_index].remote_index,
+            );
+            warn!(
+                "[{}]: consent expired on the pair in use before the selection {}: no longer sending on it",
+                self.get_name(),
+                self.candidate_pairs[pair_index]
+            );
+            self.pending_binding_requests.retain(|r| {
+                !(r.consent && r.local_index == local_index && r.remote_index == remote_index)
+            });
+            self.remove_pair_at(now, pair_index, true);
+            self.candidate_pairs[pair_index].consent_lost = true;
+            self.update_preselection(now);
+            return false;
+        }
+        let unanswered = if self.keepalive_interval == ZERO_DURATION {
+            since_consent
+        } else {
+            self.consent_unanswered_since
+                .map(|since| now.saturating_duration_since(since))
+                .unwrap_or(ZERO_DURATION)
+        };
+        if self.disconnected_timeout != ZERO_DURATION && unanswered >= self.disconnected_timeout {
+            if self.connection_state == ConnectionState::Connected {
+                self.update_connection_state(Some(now), ConnectionState::Disconnected);
+            }
+        } else if self.connection_state == ConnectionState::Disconnected
+            && self.failure_held.is_none()
+        {
+            // Not `Completed`: the checks have not ended without a nomination.
+            self.update_connection_state(Some(now), ConnectionState::Connected);
+        }
+        true
     }
 
     /// The consent requests on the pair data goes on before the selection (RFC 7675 Section
@@ -4160,6 +4267,7 @@ impl Agent {
             return;
         }
         self.preselected_consent_at = Some(now + self.next_consent_interval());
+        self.consent_unanswered_since.get_or_insert(now);
         self.candidate_pairs[pair_index].on_consent_request_sent();
         self.send_check(now, pair_index, false, true);
     }
@@ -4340,7 +4448,18 @@ impl Agent {
         // ICE session (Section 8.1.1: "the agent MUST NOT nominate another pair for same
         // component of the data stream within the ICE session. Doing so requires an ICE
         // restart").
-        let to_check = !self.triggered_queue.is_empty()
+        if self.pairs_left_to_check() {
+            self.update_connection_state(Some(now), ConnectionState::Checking);
+            self.checking_duration = now;
+        } else {
+            self.fail_or_hold(now, HeldFailure::ConsentExpired);
+        }
+    }
+
+    /// Whether a pair is still to be checked (W3C webrtc-pc 5.6.4 "candidate pairs remaining
+    /// to be checked"): a triggered check queued, or a pair Frozen, Waiting or In Progress.
+    fn pairs_left_to_check(&self) -> bool {
+        !self.triggered_queue.is_empty()
             || self.candidate_pairs.iter().any(|p| {
                 matches!(
                     p.state,
@@ -4348,13 +4467,7 @@ impl Agent {
                         | CandidatePairState::Waiting
                         | CandidatePairState::InProgress
                 )
-            });
-        if to_check {
-            self.update_connection_state(Some(now), ConnectionState::Checking);
-            self.checking_duration = now;
-        } else {
-            self.fail_or_hold(now, HeldFailure::ConsentExpired);
-        }
+            })
     }
 
     /// Sends a STUN Binding request on the selected pair when the consent interval has run
