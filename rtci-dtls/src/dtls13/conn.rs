@@ -1882,7 +1882,7 @@ impl Conn13 {
         self.reassembly
             .keys()
             .copied()
-            .max_by_key(|seq| self.reassembly_rank(*seq))
+            .min_by_key(|seq| self.reassembly_rank(*seq))
     }
 
     /// Keeps what is held for reassembly within [`MAX_REASSEMBLY_BYTES`] after a fragment of
