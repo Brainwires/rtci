@@ -1121,3 +1121,186 @@ fn a_repeated_tmmbr_waits_for_the_regular_compound_packet() {
         );
     }
 }
+
+/// The datagrams of a two-party session (64 kbit/s, video SSRC 200) in which a NACK at 10 ms
+/// uses the Early packet and a NACK for 12 and a PLI follow at 20 ms, when no Early packet is
+/// allowed, with `T_max_fb_delay` `bound`; up to 900 ms, past the next regular packet.
+fn held_feedback(bound: Option<std::time::Duration>) -> Vec<Sent> {
+    let mut chain = chain(
+        builder()
+            .with_bandwidth(RtcpBandwidth {
+                session: Some(64_000),
+                ..Default::default()
+            })
+            .with_max_feedback_delay(bound),
+    );
+    let base = Instant::now();
+    chain.bind_remote_stream(&video(200));
+    control(&mut chain, base, RtcpSessionControl::Start);
+    chain
+        .handle_write(rtcp(base + secs(0.01), nack(200, 10)))
+        .unwrap();
+    let mut sent = written(&mut chain);
+    assert_eq!(1, sent.len(), "the Early packet");
+    let mut held = nack(200, 12);
+    held.extend(pli(200));
+    chain.handle_write(rtcp(base + secs(0.02), held)).unwrap();
+    sent.extend(run(&mut chain, base + secs(0.9)));
+    sent
+}
+
+/// RFC 4585 3.5.2, step 4a, with `T_max_fb_delay` set
+/// (`RtcpSessionBuilder::with_max_feedback_delay`): feedback detected when no Early packet is
+/// allowed goes with the next regular packet if "tn - t0 < T_max_fb_delay", and is discarded
+/// otherwise ("R MUST discard the RTCP FB message"). The time the held NACK and PLI wait is
+/// read from the session without a bound (the fixed random numbers make the two sessions
+/// alike); a bound under it discards both, one over it keeps them. Feedback detected later, when the regular packet is due
+/// within the bound, is kept.
+#[test]
+fn feedback_that_would_reach_the_sender_after_t_max_fb_delay_is_discarded() {
+    let unbounded = held_feedback(None);
+    let carrier = unbounded
+        .iter()
+        .skip(1)
+        .find(|datagram| datagram.has::<PictureLossIndication>())
+        .expect("without a bound the held feedback goes with the regular packet");
+    assert_eq!(vec![12], nacked(std::slice::from_ref(carrier), 200));
+    let base = unbounded[0].at - secs(0.01);
+    let wait = carrier.at - (base + secs(0.02));
+    assert!(wait > secs(0.01), "{wait:?}");
+
+    let discarded = held_feedback(Some(wait / 2));
+    assert!(
+        discarded.iter().skip(1).all(|datagram| {
+            !datagram.has::<PictureLossIndication>() && !datagram.has::<TransportLayerNack>()
+        }),
+        "tn - t0 >= T_max_fb_delay: discarded"
+    );
+    assert!(
+        discarded.len() <= unbounded.len(),
+        "no packet more: {} against {}",
+        discarded.len(),
+        unbounded.len()
+    );
+
+    let kept = held_feedback(Some(wait + secs(0.01)));
+    assert_eq!(unbounded.len(), kept.len());
+    assert!(kept.iter().skip(1).any(|datagram| {
+        datagram.has::<PictureLossIndication>()
+            && nacked(std::slice::from_ref(datagram), 200) == vec![12]
+    }));
+
+    // With the bound under the wait, a NACK detected close enough to the regular packet is
+    // kept for it.
+    let mut chain = chain(
+        builder()
+            .with_bandwidth(RtcpBandwidth {
+                session: Some(64_000),
+                ..Default::default()
+            })
+            .with_max_feedback_delay(Some(wait / 2)),
+    );
+    let base = Instant::now();
+    chain.bind_remote_stream(&video(200));
+    control(&mut chain, base, RtcpSessionControl::Start);
+    chain
+        .handle_write(rtcp(base + secs(0.01), nack(200, 10)))
+        .unwrap();
+    assert_eq!(1, written(&mut chain).len());
+    chain
+        .handle_write(rtcp(base + secs(0.02), nack(200, 12)))
+        .unwrap();
+    let late = base + secs(0.02) + wait * 3 / 4;
+    let mut sent = run(&mut chain, late);
+    chain.handle_write(rtcp(late, nack(200, 13))).unwrap();
+    sent.extend(run(&mut chain, base + secs(0.9)));
+    assert_eq!(vec![13], nacked(&sent, 200), "12 discarded, 13 kept");
+}
+
+/// RFC 4585 section 3.4: in a multiparty session `T_dither_max` is half the regular interval,
+/// and when it exceeds `T_max_fb_delay` the receiver "MAY decide not to send any feedback at
+/// all": a PLI is then not sent. Without the bound it leaves dithered
+/// (`early_feedback_is_dithered_in_a_multiparty_session`).
+#[test]
+fn a_multiparty_dither_beyond_t_max_fb_delay_sends_no_feedback() {
+    for (bound, sends) in [(None, true), (Some(secs(0.001)), false)] {
+        let mut chain = chain(builder().with_max_feedback_delay(bound));
+        let base = Instant::now();
+        control(&mut chain, base, RtcpSessionControl::Start);
+        chain
+            .handle_read(rtcp(base, vec![sdes(200, "alice"), sdes(201, "bob")]))
+            .unwrap();
+        read(&mut chain);
+        chain
+            .handle_write(rtcp(base + secs(0.01), pli(200)))
+            .unwrap();
+        let sent = run(&mut chain, base + secs(2.0));
+        assert_eq!(
+            sends,
+            sent.iter()
+                .any(|datagram| datagram.has::<PictureLossIndication>()),
+            "bound {bound:?}"
+        );
+    }
+}
+
+/// What `T_max_fb_delay` saves on a lossy stream: a NACK every 20 ms for 3 s (one new
+/// sequence number each) in a two-party session at 64 kbit/s, without a bound and with 100 ms.
+/// Counted: the sequence numbers asked for (each a retransmission the sender makes), the
+/// datagrams with a NACK, and how long after its loss was detected each request left. With
+/// the bound fewer are made and the longest wait is shorter (a request is held only when the
+/// regular packet is due within 100 ms of its detection); without it every one is made and
+/// some wait longer than 100 ms.
+#[test]
+fn t_max_fb_delay_counts_the_nacks_it_saves_on_a_lossy_stream() {
+    let measure = |bound: Option<std::time::Duration>| {
+        let mut chain = chain(
+            builder()
+                .with_bandwidth(RtcpBandwidth {
+                    session: Some(64_000),
+                    ..Default::default()
+                })
+                .with_max_feedback_delay(bound),
+        );
+        let base = Instant::now();
+        chain.bind_remote_stream(&video(200));
+        control(&mut chain, base, RtcpSessionControl::Start);
+        let mut detected = std::collections::HashMap::new();
+        let mut sent = vec![];
+        for i in 0..150u16 {
+            let now = base + secs(0.01 + 0.02 * f64::from(i));
+            sent.extend(run(&mut chain, now));
+            detected.insert(i, now);
+            chain.handle_write(rtcp(now, nack(200, i))).unwrap();
+            sent.extend(written(&mut chain));
+        }
+        sent.extend(run(&mut chain, base + secs(6.0)));
+        let mut requested = 0usize;
+        let mut longest = std::time::Duration::ZERO;
+        for datagram in &sent {
+            for sequence_number in nacked(std::slice::from_ref(datagram), 200) {
+                requested += 1;
+                longest = longest.max(datagram.at - detected[&sequence_number]);
+            }
+        }
+        let datagrams = sent
+            .iter()
+            .filter(|datagram| datagram.has::<TransportLayerNack>())
+            .count();
+        println!(
+            "T_max_fb_delay {bound:?}: {requested} of 150 sequence numbers asked for, \
+             {datagrams} datagrams with a NACK, {} RTCP datagrams, longest wait {longest:?}",
+            sent.len()
+        );
+        (requested, longest)
+    };
+    let (unbounded, unbounded_longest) = measure(None);
+    let (bounded, bounded_longest) = measure(Some(secs(0.1)));
+    assert_eq!(150, unbounded, "without a bound every request is sent");
+    assert!(unbounded_longest >= secs(0.1), "{unbounded_longest:?}");
+    assert!(
+        bounded_longest < unbounded_longest,
+        "{bounded_longest:?} against {unbounded_longest:?}"
+    );
+    assert!(bounded < unbounded, "{bounded} against {unbounded}");
+}

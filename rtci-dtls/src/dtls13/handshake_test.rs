@@ -1806,3 +1806,55 @@ fn a_provider_that_cannot_answer_a_hybrid_share_is_not_offered_the_group() -> Re
     }
     Ok(())
 }
+
+/// RFC 5764 section 4.1.1: the server chooses the profile, one the client offered. By default
+/// it takes the first of its own that the client offered (BoringSSL's rule,
+/// `ssl/extensions.cc::ext_srtp_parse_clienthello`); with
+/// `ConfigBuilder::with_srtp_server_preference(false)` the first of the client's it supports.
+/// The client offers libwebrtc's order (AES_CM_128_HMAC_SHA1_80 first, then the AES-GCM
+/// profiles), the server the engine's (AES-GCM first): the default answers AEAD_AES_256_GCM,
+/// the client's order AES_CM_128_HMAC_SHA1_80. DTLS 1.2 and DTLS 1.3; both ends agree.
+#[test]
+fn a_server_answers_use_srtp_with_its_own_most_preferred_profile() -> Result<()> {
+    let libwebrtc_order = vec![
+        SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+        SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm,
+        SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+    ];
+    let engine_order = vec![
+        SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm,
+        SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+        SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+    ];
+    for version in [DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_3] {
+        for (server_preference, expected) in [
+            (None, SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm),
+            (Some(true), SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm),
+            (
+                Some(false),
+                SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+            ),
+        ] {
+            let what = format!("{version:?}, server preference {server_preference:?}");
+            let mut server = server_builder()
+                .with_protocol_versions(version, version)
+                .with_srtp_protection_profiles(engine_order.clone());
+            if let Some(server_preference) = server_preference {
+                server = server.with_srtp_server_preference(server_preference);
+            }
+            let pair = Pair::new(
+                client_builder()
+                    .with_protocol_versions(version, version)
+                    .with_srtp_protection_profiles(libwebrtc_order.clone()),
+                server,
+            )?
+            .complete();
+            assert_eq!(pair.versions(), (Some(version), Some(version)), "{what}");
+            let client = pair.client.get_connection_state(server_addr()).unwrap();
+            let server = pair.server.get_connection_state(client_addr()).unwrap();
+            assert_eq!(client.srtp_protection_profile(), expected, "{what}: client");
+            assert_eq!(server.srtp_protection_profile(), expected, "{what}: server");
+        }
+    }
+    Ok(())
+}

@@ -70,6 +70,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **As the DTLS server the engine answers `use_srtp` with its own most preferred SRTP profile
+  the client offered** (`feat/may-speedups`; RFC 5764 section 4.1.1: the server answers with "a
+  single SRTPProtectionProfile value that the server has chosen"; audit rows RFC5764-4.1.1-4,
+  RFC8827-6.5-14, RFC7714-14.2-1). Through 0.5 it took the first of the client's profiles it
+  supported, so a browser client, which lists AES_CM_128_HMAC_SHA1_80 first (libwebrtc
+  `CryptoOptions::GetSupportedDtlsSrtpCryptoSuites`), always got AES-CM with HMAC-SHA1; now it
+  gets AEAD_AES_256_GCM, the engine's first, as BoringSSL and so Chrome choose as the server
+  (`ssl/extensions.cc::ext_srtp_parse_clienthello`). Per 1200-octet packet with ring about
+  1.22 → 0.34 µs to protect and 0.99 → 0.28 µs to unprotect (bench run 46386861158). The
+  offer is unchanged (AES-GCM 256, 128, then AES-CM 80). The old rule:
+  `SettingEngineBuilder::with_dtls_srtp_server_preference(false)`; in `rtci-dtls`,
+  `ConfigBuilder::with_srtp_server_preference(false)` (new; `true` by default).
+  Performance: srtp-server-preference
+
 - **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
   12.5: "Over UDP, the padding is not required but MAY be included"; audit row RFC8656-12.5-4).
   0 to 3 bytes less per relayed packet; over TCP and TLS it stays padded (a MUST). libwebrtc
@@ -78,6 +92,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Performance: channeldata-unpadded
 
 ### Added
+
+- **`T_max_fb_delay` for the RTCP session: feedback that would reach the sender too late
+  is discarded** (`feat/may-speedups`; RFC 4585 sections 3.4 and 3.5.2 step 4a; audit rows
+  RFC4585-3.4-3 (was `missing`), RFC4585-3.5.2-5). `RtcpSessionBuilder::with_max_feedback_delay`
+  and `DefaultInterceptorOptions::rtcp_max_feedback_delay` (`None` by default: RFC 4585
+  defines no value, and nothing changes without one). With a bound, a NACK, PLI or FIR
+  detected when no Early RTCP packet is allowed is dropped when the next regular packet is
+  due that long or longer after it, and kept for it otherwise; in a session of more than two
+  members none is sent when the dither exceeds the bound. Other feedback, and feedback that
+  joins an already scheduled packet, is kept.
+  Performance: rtcp-max-feedback-delay
 
 - **`RTCPeerConnection::withdraw_local_candidates_of_base(base)`: the host no longer has a
   local address; its candidates leave every transport** (`fix/driver-host-priority`; RFC 8445
@@ -117,6 +142,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the zero window renege), counted with or without `with_zero_window_renege`.
 
 ### Fixed
+
+- **ICE-TCP: two connections of one simultaneous-open 5-tuple converge on one** (`feat/may-speedups`;
+  RFC 6544 section 7.1, "if none yet exists, for the 5-tuple", sections 8 and 9.2; audit rows
+  RFC6544-8-2, RFC6544-9.2-3, RFC6544-9.2-2 (`missing` to `partial`)). When both ends'
+  simultaneous-open checks cross, each end opens a connection and accepts the other's. Each
+  end used, and at completion kept, the first established one in its own table, normally its
+  own, so the other end closed it: both connections were closed and one reopened (section
+  11.1). Both ends now use and keep the one the controlling agent opened, and close the other.
+  Performance: so-twin-converge
 
 - **An ICE restart no longer offers the candidates of an address the host has lost**
   (`fix/driver-host-priority`; RFC 8445 sections 5.1.1.1, 5.1.1.4 and 9; W3C webrtc-pc

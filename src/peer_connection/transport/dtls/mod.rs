@@ -238,6 +238,9 @@ pub(crate) struct DtlsTransport {
     /// Whether the handshake config of the current association offers (as the client) or
     /// accepts (as the server) `use_srtp`.
     pub(crate) srtp_configured: bool,
+    /// As the server, answer `use_srtp` with the first of this transport's profiles the client
+    /// offered (`SettingEngineBuilder::with_dtls_srtp_server_preference`).
+    pub(crate) srtp_server_preference: bool,
     /// Empty means "use the WebRTC default set", [`webrtc_default_cipher_suites`] (see
     /// [`SettingEngineBuilder::with_dtls_cipher_suites`](crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_dtls_cipher_suites)).
     pub(crate) dtls_cipher_suites: Vec<CipherSuiteId>,
@@ -419,6 +422,7 @@ impl DtlsTransport {
             srtp_protection_profiles,
             use_srtp_always,
             srtp_configured: false,
+            srtp_server_preference: true,
             dtls_cipher_suites,
             allow_insecure_verification_algorithm,
             disable_certificate_fingerprint_verification,
@@ -634,6 +638,9 @@ impl DtlsTransport {
             .with_crypto_provider(self.crypto_provider.clone())
             .with_certificates(vec![certificate])
             .with_srtp_protection_profiles(profiles)
+            // RFC 5764 section 4.1.1: the server chooses among the client's profiles; by
+            // default by its own order (AES-GCM first), as BoringSSL does.
+            .with_srtp_server_preference(self.srtp_server_preference)
             // A server that leaves `use_srtp` out is a data-channel-only peer, not a
             // failed handshake: whether the session can do without SRTP is decided when
             // the handshake completes (`DtlsHandler`), from the session's media sections.

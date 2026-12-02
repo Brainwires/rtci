@@ -314,9 +314,10 @@ pub(crate) fn negotiate_client_hello(
     if let Some(use_srtp) = client_use_srtp
         && !cfg.local_srtp_protection_profiles.is_empty()
     {
-        match find_matching_srtp_profile(
+        match select_srtp_profile(
             &use_srtp.protection_profiles,
             &cfg.local_srtp_protection_profiles,
+            cfg.srtp_server_preference,
         ) {
             Ok(profile) => state.srtp_protection_profile = profile,
             Err(_) if cfg.use_srtp_required => {

@@ -15,9 +15,9 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 |---|---|---|---|---|---|---|---|---|---|
 | MUST | 5190 | 28 | 12 | 0 | 0 | 0 | 0 | 542 | 5772 |
 | SHOULD | 1057 | 14 | 3 | 0 | 0 | 0 | 0 | 242 | 1316 |
-| MAY | 508 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 783 |
+| MAY | 509 | 2 | 1 | 11 | 23 | 66 | 0 | 171 | 783 |
 | PROC | 78 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 84 |
-| all | 6833 | 44 | 16 | 12 | 25 | 69 | 0 | 956 | 7955 |
+| all | 6834 | 44 | 16 | 12 | 26 | 67 | 0 | 956 | 7955 |
 
 ## RFC behaviour tested
 
@@ -28,7 +28,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 |---|---|---|---|---|---|
 | MUST | 5230 | 5230 | 100.0 | 5190 | 99.2 |
 | SHOULD | 1074 | 1074 | 100.0 | 1057 | 98.4 |
-| MAY | 612 | 511 | 83.5 | 508 | 83.0 |
+| MAY | 612 | 512 | 83.7 | 509 | 83.2 |
 | PROC | 83 | 78 | 94.0 | 78 | 94.0 |
 
 ## Per file
@@ -84,7 +84,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc4571.md` | MAY | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 2 |
 | `rfc4585.md` | MUST | 55 | 1 | 0 | 0 | 0 | 0 | 0 | 11 | 67 |
 | `rfc4585.md` | SHOULD | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 5 | 12 |
-| `rfc4585.md` | MAY | 13 | 0 | 0 | 1 | 0 | 1 | 0 | 0 | 15 |
+| `rfc4585.md` | MAY | 14 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 15 |
 | `rfc4588.md` | MUST | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 9 | 38 |
 | `rfc4588.md` | SHOULD | 11 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 13 |
 | `rfc4588.md` | MAY | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 6 |
@@ -153,7 +153,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc6525.md` | MAY | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 6 |
 | `rfc6544.md` | MUST | 36 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 39 |
 | `rfc6544.md` | SHOULD | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 33 |
-| `rfc6544.md` | MAY | 7 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 9 |
+| `rfc6544.md` | MAY | 7 | 0 | 0 | 0 | 1 | 0 | 0 | 1 | 9 |
 | `rfc6679.md` | MUST | 45 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 55 |
 | `rfc6679.md` | SHOULD | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 24 |
 | `rfc6679.md` | MAY | 4 | 0 | 0 | 1 | 0 | 2 | 0 | 0 | 7 |

@@ -440,6 +440,12 @@ pub struct DefaultInterceptorOptions {
     /// or waits its turn under RFC 4585 section 3.5.2 like other feedback. See
     /// [`RtcpSessionBuilder::with_immediate_congestion_feedback`](interceptor::RtcpSessionBuilder::with_immediate_congestion_feedback).
     pub rtcp_immediate_congestion_feedback: bool,
+    /// `T_max_fb_delay` (RFC 4585 section 3.4): with a value, a NACK, PLI or FIR that could
+    /// reach the sender only after it is discarded instead of held for the next regular RTCP
+    /// packet (section 3.5.2, step 4a). `None` (the default): no bound, as RFC 4585 defines no
+    /// value. See
+    /// [`RtcpSessionBuilder::with_max_feedback_delay`](interceptor::RtcpSessionBuilder::with_max_feedback_delay).
+    pub rtcp_max_feedback_delay: Option<Duration>,
     /// Whether every local SSRC carries a report block for every remote SSRC and for the
     /// endpoint's other SSRCs (RFC 8108 section 5.1: "each SSRC will send RTCP reports for all
     /// other SSRCs, including those co-located at the same endpoint"). `false` by default:
@@ -688,6 +694,7 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 "rtcp_immediate_congestion_feedback",
                 &self.rtcp_immediate_congestion_feedback,
             )
+            .field("rtcp_max_feedback_delay", &self.rtcp_max_feedback_delay)
             .field(
                 "rtcp_report_from_every_ssrc",
                 &self.rtcp_report_from_every_ssrc,
@@ -791,6 +798,7 @@ impl DefaultInterceptorOptions {
             audio_level_encryption: RTCRtpHeaderExtensionEncryption::BestEffort,
             rtcp_t_rr_interval: Duration::ZERO,
             rtcp_immediate_congestion_feedback: true,
+            rtcp_max_feedback_delay: None,
             rtcp_report_from_every_ssrc: false,
             rtcp_report_aggregation_limit: None,
             twcc_rereport_received: false,
@@ -895,6 +903,7 @@ impl DefaultInterceptorOptions {
         let session = RtcpSessionBuilder::new()
             .with_t_rr_interval(self.rtcp_t_rr_interval)
             .with_immediate_congestion_feedback(self.rtcp_immediate_congestion_feedback)
+            .with_max_feedback_delay(self.rtcp_max_feedback_delay)
             .with_report_from_every_ssrc(self.rtcp_report_from_every_ssrc)
             .with_report_aggregation_limit(self.rtcp_report_aggregation_limit)
             .with_congestion_feedback_in_budget(self.rtcp_congestion_feedback_in_budget)
