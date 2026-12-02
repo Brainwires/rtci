@@ -3,12 +3,13 @@
 use std::time::{Duration, Instant};
 
 use sansio::Protocol;
-use stun::attributes::ATTR_USERNAME;
+use stun::attributes::{ATTR_USE_CANDIDATE, ATTR_USERNAME};
 
 use super::agent_rfc8445_test::*;
 use super::*;
 use crate::attributes::control::AttrControlling;
 use crate::attributes::priority::PriorityAttr;
+use crate::attributes::use_candidate::UseCandidateAttr;
 
 /// What happened while the agent's timer ran: Binding requests it sent (when, what, where to)
 /// and its connection states (when, which).
@@ -514,11 +515,18 @@ fn test_the_pair_in_use_before_the_nomination_moves_to_another_valid_pair_when_s
         Some(addr(REMOTE_B))
     );
     assert!(a.get_nominated_candidate_pair().is_none());
-    // Its consent is checked from the move on, at once and then every 4 to 6 seconds; the
-    // silent pair is not checked any more.
+    // Its consent is checked every 4 to 6 seconds, as a backup before the move
+    // (`backup_keepalive`) and as the pair in use after it, with no gap or burst at the move;
+    // the silent pair is not checked any more.
     let to_b = requests_to(&trace, REMOTE_B);
-    assert_eq!(to_b.first(), Some(&switched_at), "{to_b:?}");
-    assert!(to_b.len() >= 6, "{to_b:?}");
+    assert!(
+        to_b.first().is_some_and(|first| *first < switched_at),
+        "{to_b:?}"
+    );
+    assert!(
+        to_b.iter().filter(|at| **at >= switched_at).count() >= 6,
+        "{to_b:?}"
+    );
     assert!(
         to_b.windows(2).all(|w| {
             let gap = w[1].duration_since(w[0]);
@@ -532,10 +540,11 @@ fn test_the_pair_in_use_before_the_nomination_moves_to_another_valid_pair_when_s
     );
 }
 
-/// With no other valid pair whose consent is fresh (the other pair's consent, from its check,
-/// expired before the first went silent), the pair in use stays and the agent is
-/// `Disconnected` 5 s after the first unanswered consent request and `Failed` as consent
-/// expires, as with a single pair (S10's behaviour): no pair change.
+/// With no other valid pair whose consent is fresh (the other pair went dark from the start:
+/// its consent, from its check, expired before the first went silent, its backup consent
+/// requests unanswered), the pair in use stays and the agent is `Disconnected` 5 s after the
+/// first unanswered consent request and `Failed` as consent expires, as with a single pair
+/// (S10's behaviour): no pair change. The dark backup is checked only while its consent lasts.
 #[test]
 fn test_the_pair_in_use_before_the_nomination_stays_when_no_other_pair_has_consent() {
     let (mut a, now) = two_pairs_before_the_nomination();
@@ -547,13 +556,22 @@ fn test_the_pair_in_use_before_the_nomination_stays_when_no_other_pair_has_conse
         &mut a,
         now,
         silent_from + Duration::from_secs(120),
-        |at, _, to| to != addr(REMOTE_A) || at < silent_from,
+        |at, _, to| to == addr(REMOTE_A) && at < silent_from,
     );
     let to_a = requests_to(&trace, REMOTE_A);
     let last_consent = *to_a.iter().rfind(|at| **at < silent_from).unwrap();
     let first_unanswered = *to_a.iter().find(|at| **at >= silent_from).unwrap();
     assert!(trace.pair_changes.is_empty(), "{:?}", trace.pair_changes);
-    assert!(requests_to(&trace, REMOTE_B).is_empty());
+    // B's consent came from its check, before `now`: it expired by `now + 30 s`.
+    let to_b = requests_to(&trace, REMOTE_B);
+    assert!(
+        !to_b.is_empty(),
+        "the backup is checked while it has consent"
+    );
+    assert!(
+        to_b.iter().all(|at| *at < now + Duration::from_secs(30)),
+        "no consent request on a backup whose consent has expired: {to_b:?}"
+    );
     let after_dark: Vec<_> = trace
         .states
         .iter()
@@ -574,6 +592,281 @@ fn test_the_pair_in_use_before_the_nomination_stays_when_no_other_pair_has_conse
         ]
     );
     assert!(a.media_path().is_none(), "nothing is sent without consent");
+}
+
+const REMOTE_C: &str = "192.168.0.5:4000";
+const REMOTE_D: &str = "192.168.0.6:5000";
+/// Remote host priorities, highest first: `REMOTE_A`'s pair is the best.
+const PRIORITY_A: u32 = 2_130_706_431;
+const PRIORITY_B: u32 = 2_130_706_175;
+const PRIORITY_C: u32 = 2_130_705_919;
+const PRIORITY_D: u32 = 2_130_705_663;
+
+/// An agent configured by `cfg` (`send_data_before_nomination` or not) with one pair per
+/// remote host candidate of `remotes` (address, priority), every check answered for a second:
+/// all of them valid, none nominated.
+fn valid_pairs_before_the_nomination(
+    cfg: AgentConfig,
+    remotes: &[(&str, u32)],
+) -> (Agent, Instant) {
+    let start = Instant::now();
+    let controlling = cfg.is_controlling;
+    let early_data = cfg.send_data_before_nomination;
+    let mut a = bare_agent(start, cfg);
+    for (remote, priority) in remotes {
+        a.add_remote_candidate(host_with_priority(addr(remote), *priority))
+            .unwrap();
+    }
+    a.start_connectivity_checks(
+        start,
+        controlling,
+        REMOTE_UFRAG.to_owned(),
+        REMOTE_PWD.to_owned(),
+    )
+    .unwrap();
+    let now = start + Duration::from_secs(1);
+    run_traced(&mut a, start, now, |_, _| true);
+    assert!(a.get_nominated_candidate_pair().is_none());
+    assert_eq!(
+        a.candidate_pairs.iter().filter(|p| p.valid).count(),
+        remotes.len(),
+        "every pair is valid"
+    );
+    if early_data {
+        assert_eq!(a.state(), ConnectionState::Connected);
+        assert_eq!(
+            a.get_selected_candidate_pair().map(|(_, r)| r.addr()),
+            Some(addr(remotes[0].0)),
+            "data goes on the best pair"
+        );
+    }
+    (a, now)
+}
+
+/// The nominations (requests with USE-CANDIDATE) in `trace`: when, and where to.
+fn nominations(trace: &Trace) -> Vec<(Instant, SocketAddr)> {
+    trace
+        .requests
+        .iter()
+        .filter(|(_, m, _)| m.contains(ATTR_USE_CANDIDATE))
+        .map(|(at, _, to)| (*at, *to))
+        .collect()
+}
+
+/// Every two consecutive instants are 4 to 6 seconds apart (RFC 7675 Section 5.1).
+fn four_to_six_seconds_apart(at: &[Instant]) -> bool {
+    at.windows(2).all(|w| {
+        let gap = w[1].duration_since(w[0]);
+        gap >= Duration::from_secs(4) && gap <= Duration::from_secs(6)
+    })
+}
+
+/// RFC 8445 Section 8.1.1 leaves the choice of the valid pair to nominate to the controlling
+/// agent; RFC 7675 Section 5.1 sends nothing on a 5-tuple without consent. A controlling agent
+/// sending data before the nomination (two valid pairs, the nomination held back by a 30 s
+/// host acceptance wait) moved off the better pair when it went silent (S16); when it
+/// nominates, it nominates the pair it moved to, not the silent one of higher priority. Before,
+/// it nominated the best valid pair whatever its consent: the nomination went unanswered and
+/// the agent failed (by default, Section 7.2.5.3.4) or tried the next pair 30 s later.
+#[test]
+fn test_the_controlling_agent_nominates_a_pair_with_consent_not_the_one_left_silent() {
+    let cfg = AgentConfig {
+        send_data_before_nomination: true,
+        host_acceptance_min_wait: Some(Duration::from_secs(30)),
+        ..config(true)
+    };
+    let (mut a, now) =
+        valid_pairs_before_the_nomination(cfg, &[(REMOTE_A, PRIORITY_A), (REMOTE_B, PRIORITY_B)]);
+    let silent_from = now + Duration::from_secs(10);
+    let trace = run_traced_to(&mut a, now, now + Duration::from_secs(60), |at, _, to| {
+        to != addr(REMOTE_A) || at < silent_from
+    });
+    let moved = trace
+        .pair_changes
+        .first()
+        .copied()
+        .expect("the precondition: data moved off the silent pair");
+    assert_eq!(moved.1, addr(REMOTE_B));
+    let to_a = requests_to(&trace, REMOTE_A);
+    let last_consent_a = *to_a.iter().rfind(|at| **at < silent_from).unwrap();
+    let sent = nominations(&trace);
+    let first = sent.first().expect("a nomination").0;
+    assert!(
+        first > moved.0,
+        "the precondition: nominated after the move"
+    );
+    assert!(
+        first < last_consent_a + Duration::from_secs(30),
+        "the precondition: the silent pair's consent has not expired when the nomination goes"
+    );
+    assert!(
+        sent.iter().all(|(_, to)| *to == addr(REMOTE_B)),
+        "the silent pair is nominated: {sent:?}"
+    );
+    assert_eq!(
+        a.get_nominated_candidate_pair().map(|(_, r)| r.addr()),
+        Some(addr(REMOTE_B))
+    );
+    assert!(
+        trace.states.is_empty(),
+        "the agent stays connected: {:?}",
+        trace.states
+    );
+}
+
+/// The same choice by consent alone, without data before the nomination: the best pair was
+/// validated at the start and nothing was sent on it since, so its consent expired 30 s later;
+/// a pair of lower priority, validated at 35 s, has consent when the nomination goes at 40 s,
+/// and is the one nominated (RFC 8445 Section 8.1.1, RFC 7675 Section 5.1).
+#[test]
+fn test_the_controlling_agent_nominates_a_pair_with_consent_over_one_whose_consent_expired() {
+    let cfg = AgentConfig {
+        host_acceptance_min_wait: Some(Duration::from_secs(40)),
+        ..config(true)
+    };
+    let (mut a, now) = valid_pairs_before_the_nomination(cfg, &[(REMOTE_A, PRIORITY_A)]);
+    let added = now + Duration::from_secs(34);
+    let first = run_traced(&mut a, now, added, |_, _| true);
+    assert!(
+        nominations(&first).is_empty(),
+        "the precondition: no nomination yet"
+    );
+    a.add_remote_candidate(host_with_priority(addr(REMOTE_B), PRIORITY_B))
+        .unwrap();
+    let second = run_traced(&mut a, added, added + Duration::from_secs(25), |_, _| true);
+    let sent = nominations(&second);
+    assert!(!sent.is_empty(), "a nomination");
+    assert!(
+        sent.iter().all(|(_, to)| *to == addr(REMOTE_B)),
+        "the pair whose consent expired is nominated: {sent:?}"
+    );
+    assert_eq!(
+        a.get_nominated_candidate_pair().map(|(_, r)| r.addr()),
+        Some(addr(REMOTE_B))
+    );
+    assert!(
+        a.candidate_pairs.iter().any(|p| p.valid
+            && p.state == CandidatePairState::Succeeded
+            && a.remote_candidates[p.remote_index].addr() == addr(REMOTE_A)),
+        "the precondition: the better pair is still valid"
+    );
+}
+
+/// Backups' consent (`backup_keepalive`): before the nomination the other valid pair's consent
+/// is kept by consent requests of its own, so the pair in use going silent a minute on (long
+/// after the other pair's check, whose consent alone lasts 30 s) still moves data to it at the
+/// instant the agent would be `Disconnected`, as in the first 30 s (S16). libwebrtc pings
+/// every writable connection before ICE completes (`BasicIceController::IsPingable`). Before,
+/// the other pair's consent expired 30 s after its check and the agent went `Disconnected`,
+/// then `Failed`, with a working pair.
+#[test]
+fn test_a_backup_pairs_consent_is_kept_so_data_still_moves_to_it_a_minute_on() {
+    let (mut a, now) = two_pairs_before_the_nomination();
+    let silent_from = now + Duration::from_secs(60);
+    let trace = run_traced_to(
+        &mut a,
+        now,
+        silent_from + Duration::from_secs(30),
+        |at, _, to| to != addr(REMOTE_A) || at < silent_from,
+    );
+    let to_a = requests_to(&trace, REMOTE_A);
+    let first_unanswered = *to_a.iter().find(|at| **at >= silent_from).unwrap();
+    let switched_at = first_unanswered + Duration::from_secs(5);
+    assert_eq!(
+        trace.pair_changes,
+        vec![(switched_at, addr(REMOTE_B))],
+        "one change, at the instant the agent would be disconnected"
+    );
+    assert!(
+        trace.states.is_empty(),
+        "the agent stays connected: {:?}",
+        trace.states
+    );
+    assert!(trace.lost.is_none());
+    assert_eq!(a.media_path().map(|p| p.peer_addr), Some(addr(REMOTE_B)));
+    // The backup's consent requests: from its check on, every 4 to 6 s, before and after it
+    // carries the data.
+    let to_b = requests_to(&trace, REMOTE_B);
+    assert!(
+        to_b.first()
+            .is_some_and(|first| *first <= now + Duration::from_secs(6)),
+        "{to_b:?}"
+    );
+    assert!(four_to_six_seconds_apart(&to_b), "{to_b:?}");
+    assert!(
+        to_b.last()
+            .is_some_and(|last| *last >= silent_from + Duration::from_secs(24))
+    );
+}
+
+/// The cost of backups' consent is bounded: before the selection, of four valid pairs, the two
+/// best other than the one in use (`MAX_BACKUP_CONSENT_PAIRS`) get consent requests at the
+/// consent period (4 to 6 s, RFC 7675 Section 5.1), at most 15 a minute each, and the fourth
+/// none: at most 30 extra requests a minute. Once a pair is selected none goes to a backup:
+/// data goes on the selected pair only (RFC 8445 Section 12.1) and no other pair can be
+/// nominated (Section 8.1.1), so their consent has no use.
+#[test]
+fn test_backup_consent_requests_go_to_the_two_best_backups_at_the_consent_period_until_the_selection()
+ {
+    let cfg = AgentConfig {
+        send_data_before_nomination: true,
+        ..config(false)
+    };
+    let (mut a, now) = valid_pairs_before_the_nomination(
+        cfg,
+        &[
+            (REMOTE_A, PRIORITY_A),
+            (REMOTE_B, PRIORITY_B),
+            (REMOTE_C, PRIORITY_C),
+            (REMOTE_D, PRIORITY_D),
+        ],
+    );
+    let minute = now + Duration::from_secs(60);
+    let before = run_traced_to(&mut a, now, minute, |_, _, _| true);
+    assert!(before.pair_changes.is_empty(), "{:?}", before.pair_changes);
+    for checked in [REMOTE_A, REMOTE_B, REMOTE_C] {
+        let at = requests_to(&before, checked);
+        assert!(
+            at.first()
+                .is_some_and(|first| *first <= now + Duration::from_secs(6)),
+            "{checked}: {at:?}"
+        );
+        assert!(four_to_six_seconds_apart(&at), "{checked}: {at:?}");
+        assert!(at.len() <= 15, "{checked}: {at:?}");
+    }
+    assert!(
+        requests_to(&before, REMOTE_D).is_empty(),
+        "a third backup is checked"
+    );
+    assert!(before.requests.len() <= 45, "{}", before.requests.len());
+
+    // The peer nominates the pair in use: no consent request goes to a backup from then on.
+    let nominate = peer_request(
+        &a,
+        vec![
+            Box::new(AttrControlling(1)),
+            Box::new(PriorityAttr(1000)),
+            Box::new(UseCandidateAttr::new()),
+        ],
+    );
+    deliver(&mut a, minute, &nominate, REMOTE_A).unwrap();
+    assert_eq!(
+        a.get_nominated_candidate_pair().map(|(_, r)| r.addr()),
+        Some(addr(REMOTE_A))
+    );
+    let after = run_traced_to(
+        &mut a,
+        minute,
+        minute + Duration::from_secs(60),
+        |_, _, _| true,
+    );
+    assert!(!requests_to(&after, REMOTE_A).is_empty());
+    for backup in [REMOTE_B, REMOTE_C, REMOTE_D] {
+        assert!(
+            requests_to(&after, backup).is_empty(),
+            "{backup} checked after the selection"
+        );
+    }
 }
 
 /// The peer's request on the old generation, as it keeps sending them during a restart.

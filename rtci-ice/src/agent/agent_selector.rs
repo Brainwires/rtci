@@ -1977,8 +1977,8 @@ impl Agent {
         self.enqueue_triggered(selected);
     }
 
-    /// Controlling agent, regular nomination (Section 8.1.1): once its best valid pair has
-    /// waited long enough for its type, that pair is put on the triggered-check queue for a
+    /// Controlling agent, regular nomination (Section 8.1.1): once its best valid pair with
+    /// consent (`best_pair_to_nominate`) has waited long enough for its type, that pair is put on the triggered-check queue for a
     /// check with USE-CANDIDATE. One nomination is in flight at a time; when it fails the
     /// next valid pair is nominated.
     pub(crate) fn maybe_nominate(&mut self, now: Instant) {
@@ -1990,7 +1990,8 @@ impl Agent {
         if self.failure_held.is_some() {
             return;
         }
-        let Some(pair_index) = self.get_best_valid_candidate_pair() else {
+        // The best valid pair with consent, while there is one (`best_pair_to_nominate`).
+        let Some(pair_index) = self.best_pair_to_nominate(now) else {
             return;
         };
         let p = self.candidate_pairs[pair_index];

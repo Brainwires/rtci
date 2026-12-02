@@ -118,6 +118,10 @@ pub struct CandidatePair {
     /// consent could take its place (`Agent::update_preselection`). It carries no data again
     /// before the selection unless consent on it is given after that instant.
     pub(crate) left_silent_at: Option<Instant>,
+    /// When the next consent request goes on this pair while it is a backup: a valid pair data
+    /// may move to before the selection, not the one in use (`Agent::backup_keepalive`).
+    /// `None` while it is not one.
+    pub(crate) backup_consent_at: Option<Instant>,
     // STUN transaction stats
     /// Total number of STUN connectivity check requests sent (not including retransmissions).
     pub(crate) requests_sent: u64,
@@ -210,6 +214,7 @@ impl CandidatePair {
             removed: false,
             consent_lost: false,
             left_silent_at: None,
+            backup_consent_at: None,
             // STUN transaction stats
             requests_sent: 0,
             requests_received: 0,

@@ -3216,16 +3216,8 @@ impl Agent {
         self.candidate_pairs
             .iter()
             .enumerate()
-            .filter(|&(index, p)| {
-                p.state == CandidatePairState::Succeeded
-                    && p.valid
-                    && !p.removed
-                    && self.path_local_type(p.local_index) != CandidateType::Relay
-                    // RFC 7675 Section 5.1: no data once consent has expired.
-                    && self.pair_consent(index).is_some_and(|consent| {
-                        self.clock.saturating_duration_since(consent) < self.consent_expiry()
-                    })
-                    && !self.left_silent(index)
+            .filter(|&(index, _)| {
+                self.may_carry_data_before_selection(index)
                     && except.is_none_or(|except| !self.same_five_tuple(except, index))
             })
             // The first of equal priorities, as `get_best_valid_candidate_pair`.
@@ -3234,6 +3226,25 @@ impl Agent {
                 _ => Some((index, p.priority())),
             })
             .map(|(index, _)| index)
+    }
+
+    /// A pair [`Agent::best_pre_selection_pair`] may choose: valid, not removed, its local
+    /// candidate not relayed, its consent not expired, and not left for its silence.
+    fn may_carry_data_before_selection(&self, index: usize) -> bool {
+        let p = &self.candidate_pairs[index];
+        p.state == CandidatePairState::Succeeded
+            && p.valid
+            && !p.removed
+            && self.path_local_type(p.local_index) != CandidateType::Relay
+            // RFC 7675 Section 5.1: no data once consent has expired.
+            && self.consent_alive(index, self.clock)
+            && !self.left_silent(index)
+    }
+
+    /// Consent on the pair's 5-tuple was given less than the consent expiry before `now`.
+    fn consent_alive(&self, index: usize, now: Instant) -> bool {
+        self.pair_consent(index)
+            .is_some_and(|consent| now.saturating_duration_since(consent) < self.consent_expiry())
     }
 
     /// The pair (its 5-tuple) was left before the selection because its consent requests went
@@ -3803,6 +3814,7 @@ impl Agent {
             self.expire_unanswered_nomination(now);
             if self.validate_preselected_pair(now) {
                 self.preselected_keepalive(now);
+                self.backup_keepalive(now);
             }
         }
 
@@ -3877,6 +3889,13 @@ impl Agent {
                 if let Some(since) = unanswered_since {
                     by(since + self.disconnected_timeout);
                 }
+            }
+            // The backups' next consent requests (`backup_keepalive`); a backup not yet
+            // scheduled is scheduled at once.
+            for index in self.backup_pairs() {
+                by(self.candidate_pairs[index]
+                    .backup_consent_at
+                    .unwrap_or(self.last_checking_time));
             }
         }
         // Connecting (and a lite agent always): a periodic look at the state.
@@ -4365,6 +4384,92 @@ impl Agent {
         self.consent_unanswered_since.get_or_insert(now);
         self.candidate_pairs[pair_index].on_consent_request_sent();
         self.send_check(now, pair_index, false, true);
+    }
+
+    /// The valid pairs whose consent is kept while data goes on another one before the
+    /// selection (`backup_keepalive`): pairs [`Agent::best_pre_selection_pair`] could move data
+    /// to, not of the 5-tuple in use, one per 5-tuple, the [`MAX_BACKUP_CONSENT_PAIRS`] of
+    /// highest priority (the first of equal priorities). None after the selection, for a lite
+    /// agent, or without consent requests (`keepalive_interval` zero). A pair whose consent has
+    /// expired, or that was left for its silence, is not one: its consent is kept, not sought.
+    fn backup_pairs(&self) -> Vec<usize> {
+        let Some(in_use) = self.preselected_pair else {
+            return Vec::new();
+        };
+        if self.lite
+            || self.keepalive_interval == ZERO_DURATION
+            || self.selected_pair.is_some()
+            || self.selection_produced
+        {
+            return Vec::new();
+        }
+        let mut eligible: Vec<usize> = (0..self.candidate_pairs.len())
+            .filter(|&index| {
+                !self.same_five_tuple(in_use, index) && self.may_carry_data_before_selection(index)
+            })
+            .collect();
+        // Highest priority first; the sort is stable, so the first of equal priorities leads.
+        eligible.sort_by_key(|&index| std::cmp::Reverse(self.candidate_pairs[index].priority()));
+        let mut backups = Vec::with_capacity(MAX_BACKUP_CONSENT_PAIRS);
+        for index in eligible {
+            if backups.len() == MAX_BACKUP_CONSENT_PAIRS {
+                break;
+            }
+            if backups
+                .iter()
+                .all(|&backup| !self.same_five_tuple(backup, index))
+            {
+                backups.push(index);
+            }
+        }
+        backups
+    }
+
+    /// Consent requests on the backup pairs (`backup_pairs`) before the selection, at the
+    /// consent period, each a new transaction sent once, as on the pair in use
+    /// (`preselected_keepalive`), so that when the pair in use goes silent data can move to
+    /// one of them (`leave_a_silent_preselected_pair`) however long the nomination takes.
+    /// Without them a valid pair's consent was its check's response alone, and expired 30
+    /// seconds later: a pair in use that went silent after that had nothing to move to.
+    ///
+    /// RFC 8445 Section 12.1 lets data go on any valid pair before selected pairs are
+    /// produced, and RFC 7675 Section 5.1 lets none go on a 5-tuple whose consent has expired;
+    /// keeping a backup's consent is what keeps the first usable. libwebrtc pings every
+    /// writable connection before ICE completes (`BasicIceController::IsPingable`; 2.5 s apart
+    /// once stable, `kStrongAndStableWritableConnectionPingInterval`, p2p_constants.h); these
+    /// requests are fewer: [`MAX_BACKUP_CONSENT_PAIRS`] pairs at the RFC 7675 period (4 to 6
+    /// seconds, never under 4). Not after the selection: data then goes on the selected pair
+    /// only (Section 12.1) and no other pair is nominated (Section 8.1.1), so a backup's
+    /// consent has no use (Section 8.3 lets an agent free the other candidates).
+    fn backup_keepalive(&mut self, now: Instant) {
+        let backups = self.backup_pairs();
+        for (index, pair) in self.candidate_pairs.iter_mut().enumerate() {
+            if !backups.contains(&index) {
+                pair.backup_consent_at = None;
+            }
+        }
+        for index in backups {
+            let at = match self.candidate_pairs[index].backup_consent_at {
+                Some(at) => at,
+                None => {
+                    // Its consent was given by its last response; the first request follows
+                    // one interval after it, as on the pair in use (`update_preselection`).
+                    let interval = self.next_consent_interval();
+                    let at = self
+                        .pair_consent(index)
+                        .map_or(now, |consent| (consent + interval).max(now));
+                    self.candidate_pairs[index].backup_consent_at = Some(at);
+                    at
+                }
+            };
+            if now < at {
+                continue;
+            }
+            let next = now + self.next_consent_interval();
+            self.candidate_pairs[index].backup_consent_at = Some(next);
+            self.candidate_pairs[index].on_consent_request_sent();
+            self.send_check(now, index, false, true);
+        }
     }
 
     /// The state of a connected agent whose consent is fresh: `Completed` once both sides
@@ -5860,11 +5965,32 @@ impl Agent {
         best_pair_index
     }
 
+    /// The valid pair the controlling agent nominates (RFC 8445 Section 8.1.1: "the
+    /// controlling agent picks a valid pair"): the best valid pair whose 5-tuple has consent
+    /// (RFC 7675 Section 5.1: its consent has not expired as of `now`) and that was not left
+    /// for its silence before the selection (`left_silent`), while there is one; the best valid
+    /// pair otherwise. A pair left silent, or whose consent has expired, would carry no data
+    /// while it is nominated (`nominating_media_path`) and its nomination would likely go
+    /// unanswered, the next valid pair being tried only when it fails; libwebrtc likewise
+    /// nominates its selected connection, which is writable whenever another is
+    /// (`BasicIceController::CompareConnectionStates` ranks writability above priority).
+    pub(crate) fn best_pair_to_nominate(&self, now: Instant) -> Option<usize> {
+        self.best_valid_pair_where(|index| {
+            self.consent_alive(index, now) && !self.left_silent(index)
+        })
+        .or_else(|| self.get_best_valid_candidate_pair())
+    }
+
     pub(crate) fn get_best_valid_candidate_pair(&self) -> Option<usize> {
+        self.best_valid_pair_where(|_| true)
+    }
+
+    /// The valid pair of highest priority (the first of equal priorities) that `keep` keeps.
+    fn best_valid_pair_where(&self, keep: impl Fn(usize) -> bool) -> Option<usize> {
         let mut best_pair_index: Option<usize> = None;
 
         for (index, p) in self.candidate_pairs.iter().enumerate() {
-            if p.state != CandidatePairState::Succeeded || !p.valid {
+            if p.state != CandidatePairState::Succeeded || !p.valid || !keep(index) {
                 continue;
             }
 
