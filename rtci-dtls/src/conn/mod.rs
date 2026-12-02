@@ -675,8 +675,7 @@ impl DTLSConn {
                         retry_keys: self.retry_keys.take(),
                         now: self.state.clock,
                     };
-                    let mut v13 = Conn13::server(cfg, body, start);
-                    v13.share_reassembly_total(self.fragment_buffer.total());
+                    let v13 = Conn13::server(cfg, body, start);
                     self.v13 = Some(Box::new(v13));
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_3);
                     self.current_retransmit_timer = None;
@@ -744,7 +743,6 @@ impl DTLSConn {
                         client_hello_seq,
                         next_sequence.unwrap_or(0),
                     );
-                    v13.share_reassembly_total(self.fragment_buffer.total());
                     v13.set_next_receive_seq(message_seq);
                     v13.clock = self.state.clock;
                     v13.continue_retransmit_interval(self.current_retransmit_interval);
