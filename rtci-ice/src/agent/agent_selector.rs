@@ -1195,7 +1195,6 @@ impl Agent {
         // (`update_preselection`), whose consent is judged the same way.
         if self
             .selected_pair
-            .or(self.preselected_pair)
             .is_some_and(|in_use| self.same_five_tuple(in_use, checked))
         {
             self.consent_unanswered_since = None;
