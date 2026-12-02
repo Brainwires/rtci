@@ -5634,7 +5634,12 @@ impl Association {
     }
 
     fn bytes_in_reassembly_queues(&self) -> usize {
-        self.reassembly_bytes
+        // Mutation: the window summed over every stream, as before the running total.
+        walk_streams(self.streams.len());
+        self.streams
+            .values()
+            .map(|s| s.get_num_bytes_in_reassembly_queue())
+            .sum()
     }
 
     /// Brings the running totals up to date after stream `id`'s reassembly queue changed
