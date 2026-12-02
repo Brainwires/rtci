@@ -1700,7 +1700,8 @@ impl Conn13 {
                     Ok(outcome) => {
                         // Not for a fragment only buffered: anyone can send one, and one far
                         // ahead would move the window past the genuine records.
-                        if outcome.processed || outcome.repeated {
+                        // MUTATION S13 c: a buffered fragment moves the window.
+                        if outcome.kept || outcome.repeated {
                             self.plaintext_replay.accept();
                         }
                         for record in &outcome.acknowledge {
