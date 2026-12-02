@@ -294,7 +294,7 @@ impl FragmentBuffer {
         }
         let after = bytes_of(frags);
         self.set_held(self.held - before + after);
-        self.keep_within_bound(seq);
+        let _ = seq;
     }
 
     /// The reading other than `keep` with the most fragments held, or `keep` when there is
