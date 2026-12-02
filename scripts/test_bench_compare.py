@@ -382,6 +382,36 @@ class LayoutBias(unittest.TestCase):
         self.assertEqual("same", r.verdict)
         self.assertIsNone(r.separated)
 
+    def test_slower_by_the_threshold_in_two_rounds_is_measured_again(self):
+        # Run 46895989309: `SCTP/sack-duplicate-tsns/1000-x300` x1.29 in both rounds of one pair
+        # of binaries (1282 -> 1659 ns), a threshold verdict that was never relinked.
+        results = bc.compare([{"D": 1282.0}, {"D": 1281.0}], [{"D": 1660.0}, {"D": 1658.0}])
+        self.assertEqual(("slower", "threshold"), (results[0].verdict, results[0].by))
+        self.assertEqual(["D"], bc.suspects(results))
+
+    def test_relinked_rounds_back_at_the_base_clear_a_threshold_verdict(self):
+        # Run 46895977788 (0.6.1's bde6acde, the SACK path's assembly 0.6.0's): x1.16 and x1.22
+        # in the first two rounds, then x1.16, x1.00, x0.93, x1.00 with the functions shuffled.
+        base = [1345.0, 1345.0, 1345.0, 1345.0, 1345.0, 1345.0]
+        head = [1558.0, 1646.0, 1557.0, 1344.0, 1248.0, 1345.0]
+        r = bc.compare([{"D": v} for v in base], [{"D": v} for v in head])[0]
+        self.assertEqual("same", r.verdict)
+        self.assertEqual([], bc.suspects([r]))
+
+    def test_a_threshold_cost_stays_slower_in_relinked_rounds(self):
+        base = [{"DTLS/Setup/AES-128-GCM/ring": 300.0}] * 6
+        head = [{"DTLS/Setup/AES-128-GCM/ring": v} for v in (12400.0, 12300.0, 12500.0, 12450.0, 12200.0, 12600.0)]
+        r = bc.compare(base, head)[0]
+        self.assertEqual(("slower", "threshold"), (r.verdict, r.by))
+        self.assertEqual([], bc.suspects([r]), "six rounds are a verdict")
+
+    def test_a_new_benchmark_slower_than_its_figure_is_not_measured_again(self):
+        recorded = [bc.Recorded("N", 100.0, "linux", "x86_64", "sha", "run")]
+        r = bc.compare([{"old": 1.0}] * 2, [{"N": 1000.0}] * 2, recorded=recorded, kind=("linux", "x86_64"))
+        slower = by_name(r)["N"]
+        self.assertEqual(("slower", "recorded"), (slower.verdict, slower.by))
+        self.assertEqual([], bc.suspects(r))
+
     def test_a_cost_in_the_code_stays_separated_under_every_layout(self):
         # Train 36's pacer (round 8, base 89-90 ns): the head beyond the base whatever the layout.
         base = [90.0, 89.0, 92.0, 88.0, 91.0, 90.0]

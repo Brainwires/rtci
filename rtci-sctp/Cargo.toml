@@ -51,6 +51,13 @@ name = "bench"
 harness = false
 required-features = ["bench"]
 
+# The every-stream reset benches (S4): a target of their own, so that `bench` builds against an
+# older base's `fuzzing` module (`scripts/bench-compare.sh` runs the head's bench file in both).
+[[bench]]
+name = "reconfig"
+harness = false
+required-features = ["bench"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(fuzzing)'

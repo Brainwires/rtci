@@ -22,14 +22,6 @@
 //!   at every chunk held (sorted them and checked each against every request).
 //! * `SCTP/reconfig-data-past-requests/64x4000-N`: 64 stored requests naming 4,000 streams
 //!   each, then N DATA chunks past them on another stream. Each chunk searched every list.
-//! * `SCTP/reconfig-every-stream-kept/N-xR`: N streams each holding a message the application
-//!   has not read, then R requests of the peer for the reset of every stream, each kept for the
-//!   streams still to drain. Each copied the N streams (S4 a); `x1` is a peer that keeps one
-//!   request in flight (RFC 6525 5.1.1), `x60` one that keeps many.
-//! * `SCTP/reconfig-every-stream-answers/N-x200`: N streams, then 200 rounds of the peer asking
-//!   for the reset of every stream of this side's and answering this side's reset of every
-//!   stream. Each answer visited every stream (S4 b); `8` streams is a data channel peer's
-//!   usual few, `4000` many.
 //! * `SCTP/sack-pattern/{repeat,top-down}-N-x1000`: N TSNs in flight, then 1,000 SACKs that
 //!   repeat one block over half of them, or acknowledge one TSN more at the top each time.
 //!   Each SACK walked what was in flight (earliest outstanding, renege check, the block's
@@ -40,14 +32,38 @@
 //!   the Gap Ack Blocks of its SACK (at most 343, as in a 1400-byte packet): each TSN in the
 //!   middle of those held (two runs), or every other TSN (N runs). Linear in N: a sorted list
 //!   shifted half the TSNs held for each one in the middle, and each SACK walked every TSN held.
+//!
+//! The every-stream reset benches (S4) are the target `reconfig` (`benches/reconfig.rs`): this
+//! file calls only what rtci 0.6.0's `fuzzing` module has, so `scripts/bench-compare.sh` builds a
+//! base from 0.6.0 on with it, and both trees run the same bench code.
+//!
+//! The SACK benches handle one SACK again and again on an association built before the measured
+//! loop. That fixture is held on the heap at the start of a page ([`PageAligned`]), not in this
+//! function's frame: held inline, its address followed the size of `Association` and of this
+//! frame, and eight bytes more in `AssociationStats` made `sack-duplicate-tsns` x1.34 and
+//! `sack-overlapping-blocks` x1.19 against 0.6.0 with the same SACK instructions (runs
+//! 46889174082, 46887863614; `handoff/sctp-sack-cost.md`). The frame no longer holds anything
+//! whose size the library decides, so every bench of this target runs at the same stack depth
+//! whatever `Association` holds.
 
 use criterion::{Criterion, criterion_main};
 use rtci_sctp::fuzzing::{
     SackGapBlocks, forward_tsns_over_streams, payload_queue_gap_blocks, reassembly_orphan_looks,
     reassembly_part_candidate, reassembly_renege_largest, reassembly_reverse_fragments,
-    reconfig_data_past_stored_requests, reconfig_every_stream_requests_kept,
-    reconfig_every_stream_reset_answers, reconfig_performed_with_held, sack_pattern,
+    reconfig_data_past_stored_requests, reconfig_performed_with_held, sack_pattern,
 };
+
+/// A fixture the measured loop works on, on the heap at the start of a page: its address modulo
+/// the page (and so the cache lines, cache sets and 4 KiB aliasing its fields fall on) is fixed by
+/// its own layout alone, not by where the allocator or this function's frame happened to put it.
+#[repr(C, align(4096))]
+struct PageAligned<T>(T);
+
+impl<T> PageAligned<T> {
+    fn boxed(value: T) -> Box<Self> {
+        Box::new(PageAligned(value))
+    }
+}
 
 fn benches() {
     let mut c = Criterion::default().configure_from_args();
@@ -132,42 +148,6 @@ fn benches() {
             });
         });
     }
-    for (streams, requests) in [(4000u16, 1u32), (4000, 60)] {
-        g.bench_function(
-            format!("reconfig-every-stream-kept/{streams}-x{requests}"),
-            |b| {
-                b.iter(|| {
-                    assert_eq!(
-                        requests as usize,
-                        reconfig_every_stream_requests_kept(
-                            streams,
-                            requests,
-                            std::time::Instant::now()
-                        )
-                        .expect("requests taken")
-                    )
-                });
-            },
-        );
-    }
-    for streams in [8u16, 4000] {
-        g.bench_function(
-            format!("reconfig-every-stream-answers/{streams}-x200"),
-            |b| {
-                b.iter(|| {
-                    assert_eq!(
-                        200,
-                        reconfig_every_stream_reset_answers(
-                            streams,
-                            200,
-                            std::time::Instant::now()
-                        )
-                        .expect("answers taken")
-                    )
-                });
-            },
-        );
-    }
     for (kind, alternate) in [("middle", false), ("alternate", true)] {
         for n in [4096u32, 16384] {
             // Two blocks per SACK, or as many as fit (343) once that many runs are held.
@@ -182,17 +162,20 @@ fn benches() {
         }
     }
     for in_flight in [1000u32, 4000] {
-        let mut sack = SackGapBlocks::with_duplicates(in_flight, 0, 300, std::time::Instant::now())
-            .expect("TSNs in flight");
+        let mut sack = PageAligned::boxed(
+            SackGapBlocks::with_duplicates(in_flight, 0, 300, std::time::Instant::now())
+                .expect("TSNs in flight"),
+        );
         g.bench_function(format!("sack-duplicate-tsns/{in_flight}-x300"), |b| {
-            b.iter(|| sack.handle().expect("a SACK of TSNs sent"));
+            b.iter(|| sack.0.handle().expect("a SACK of TSNs sent"));
         });
     }
     for in_flight in [1000u32, 4000] {
-        let mut sack =
-            SackGapBlocks::new(in_flight, 300, std::time::Instant::now()).expect("TSNs in flight");
+        let mut sack = PageAligned::boxed(
+            SackGapBlocks::new(in_flight, 300, std::time::Instant::now()).expect("TSNs in flight"),
+        );
         g.bench_function(format!("sack-overlapping-blocks/{in_flight}-x300"), |b| {
-            b.iter(|| sack.handle().expect("a SACK of TSNs sent"));
+            b.iter(|| sack.0.handle().expect("a SACK of TSNs sent"));
         });
     }
     g.finish();

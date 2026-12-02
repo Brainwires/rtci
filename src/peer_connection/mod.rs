@@ -286,6 +286,8 @@ mod set_description_atomic_test;
 #[cfg(test)]
 mod set_remote_description_test;
 pub mod state;
+#[cfg(test)]
+mod timer_cost_test;
 pub mod transport;
 #[cfg(test)]
 mod transport_close_test;
@@ -1850,6 +1852,14 @@ impl RTCPeerConnection {
             return Some(pending_local_description);
         }
         self.current_local_description()
+    }
+
+    /// Whether there is a local description (pending or current): `local_description()` is
+    /// `Some`, without building it. `local_description` parses the stored SDP, adds the local
+    /// candidates and marshals it again (`populate_local_candidates`), which a path run on every
+    /// timer must not pay for a yes or no (`timer_cost_test`).
+    pub(crate) fn has_local_description(&self) -> bool {
+        self.pending_local_description.is_some() || self.current_local_description.is_some()
     }
 
     /// Returns the current local description as last successfully negotiated since

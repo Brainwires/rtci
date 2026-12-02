@@ -16,7 +16,9 @@ and decides, per benchmark:
   (relative) and ``separation_floor_ns`` (the integer resolution of criterion's bencher lines).
   This one does not depend on how fast the runner is: the noise band is the base's own spread in
   the same job. With two rounds a separation is only a suspect (``--suspects`` lists them, and
-  `scripts/bench-compare.sh` runs those benches for more rounds before the verdict);
+  `scripts/bench-compare.sh` runs those benches for more rounds before the verdict), and so is a
+  bench slower by the threshold rule in two rounds of one pair of binaries: the more rounds are
+  run with the functions laid out otherwise, and every round counts for both rules;
 * ``faster`` symmetrically; ``same`` otherwise; ``new`` when only the head has it and ``gone``
   when only the base does.
 
@@ -406,10 +408,22 @@ def format_ns(value: float | None) -> str:
     return f"{value:.0f} ns"
 
 
-def suspects(results: list[Result]) -> list[str]:
-    """Benchmarks whose trees are separated toward slower but that are not slower yet (too few
-    rounds): the ones to measure again."""
-    return [r.name for r in results if r.separated == "slower" and r.verdict != "slower"]
+def suspects(results: list[Result], separation_rounds: int = DEFAULT_SEPARATION_ROUNDS) -> list[str]:
+    """The benchmarks to measure again, with the code laid out otherwise, before the verdict:
+    those whose trees are separated toward slower but that are not slower yet (too few rounds),
+    and those slower by the threshold rule over fewer than `separation_rounds` rounds. Two rounds
+    of one pair of binaries repeat that pair's code layout: `SCTP/sack-duplicate-tsns` measured
+    x1.29 in both rounds of run 46895989309 and failed on the threshold rule there, while the
+    same SACK path (rtci 0.6.1's bde6acde, its release assembly 0.6.0's) went x1.16 / x1.22 in
+    two rounds and x1.00 / x0.93 in relinked ones (run 46895977788; row bench-6-layout). A cost
+    in the code stays beyond the threshold in every relinked round; a slowdown a new benchmark
+    shows against its recorded figure has no base to relink."""
+    return [
+        r.name
+        for r in results
+        if (r.separated == "slower" and r.verdict != "slower")
+        or (r.verdict == "slower" and r.by == "threshold" and len(r.rounds) < separation_rounds)
+    ]
 
 
 def report(
@@ -547,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--suspects",
         action="store_true",
-        help="print only the benchmarks to measure again (separated, too few rounds), one per line",
+        help="print only the benchmarks to measure again (separated or slower, too few rounds), one per line",
     )
     parser.add_argument("--summary", type=Path, help="append the markdown summary here")
     parser.add_argument(
@@ -613,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
         recorded_ratio=args.recorded_ratio,
     )
     if args.suspects:
-        for name in suspects(results):
+        for name in suspects(results, args.separation_rounds):
             print(name)
         return 0
     summary, failures = report(

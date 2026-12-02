@@ -174,3 +174,60 @@ fn the_walk_and_the_coverage_are_the_blocks_taken_once() {
         }
     }
 }
+
+/// The SACK of the bench `SCTP/sack-overlapping-blocks/1000-x300` (`fuzzing::SackGapBlocks`):
+/// 300 blocks that each cover every TSN in flight, handled twice. Its work is the blocks put in
+/// order, the one range walked and, the first time only, each TSN gap-acknowledged: 1,303 steps,
+/// then 303 for the same SACK again, as in rtci 0.6.0. What the bench gate measured slower after
+/// 0.6.0 (x1.19 to x1.35, runs 46887863614 and 46889174082) was not work: it was the layout of
+/// `Association` and where the bench held it ([`the_association_stats_keep_0_6_0_size`];
+/// `rtci-sctp/benches/bench.rs` holds the fixture page-aligned on the heap since).
+#[test]
+fn the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else() -> Result<()> {
+    let now = Instant::now();
+    let (mut a, first) = Association::bench_with_in_flight(IN_FLIGHT, now)?;
+    let every = GapAckBlock {
+        start: 1,
+        end: IN_FLIGHT as u16,
+    };
+    let d = sack(first, vec![every; BLOCKS]);
+
+    let before = a.gap_block_work;
+    a.handle_sack(&d, now)?;
+    let first_sack = a.gap_block_work - before;
+    assert_eq!(IN_FLIGHT as usize, gap_acknowledged(&a, first));
+
+    let before = a.gap_block_work;
+    a.handle_sack(&d, now)?;
+    let again = a.gap_block_work - before;
+
+    eprintln!(
+        "{BLOCKS} blocks over {IN_FLIGHT} TSNs: {first_sack} steps the first time, {again} for \
+         the same SACK again"
+    );
+    // The blocks counted, the one range covered, one for the renege check, one range walked.
+    let per_sack = BLOCKS + 3;
+    assert_eq!(per_sack + IN_FLIGHT as usize, first_sack, "the first SACK");
+    assert_eq!(per_sack, again, "the same SACK again");
+    Ok(())
+}
+
+/// `AssociationStats` at rtci 0.6.0: thirteen u64 counters.
+const STATS_BYTES_0_6_0: usize = 13 * 8;
+
+/// `AssociationStats` keeps rtci 0.6.0's size. One u64 counter more in the stats
+/// (`get_num_closed_window_gap_fills`, held inline) moved `Association`'s fields: the SACK path
+/// ran the same instructions with other offsets, did the same work
+/// ([`the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`]), and measured x1.34
+/// (`SCTP/sack-duplicate-tsns/{1000,4000}-x300`, run 46889174082) against 0.6.0. The two rare
+/// counters share eight bytes now (run 46895977788: every SCTP bench within 10 % of 0.6.0). The
+/// whole `Association` is not bounded here: a test build carries test-only fields, so its size
+/// is not the release layout the benches measure (`scripts/bench-compare.sh` is that check).
+#[test]
+fn the_association_stats_keep_0_6_0_size() {
+    let stats = std::mem::size_of::<AssociationStats>();
+    assert!(
+        stats <= STATS_BYTES_0_6_0,
+        "AssociationStats is {stats} bytes, 0.6.0's {STATS_BYTES_0_6_0}"
+    );
+}
