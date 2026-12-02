@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`RTCPeerConnection::withdraw_local_candidates_of_base(base)`: the host no longer has a
+  local address; its candidates leave every transport** (`fix/driver-host-priority`; RFC 8445
+  sections 5.1.1.4 and 9). Withdrawn are the UDP candidates based on `base` (the host
+  candidate, the engine's server-reflexive ones from it) and, when no other UDP host candidate
+  of the transport is on that IP, the engine's TCP host candidates there. No later
+  description signals them, no new pair is made with them, the selected pair keeps carrying
+  data until a restart selects another, and the next ICE restart drops them. Built on
+  `rtci_ice::Agent::withdraw_local_candidate`. An addition: nothing else changes.
+
 - **The ICE candidate pool pre-gathers: with `iceCandidatePoolSize` above zero the engine
   makes its TURN allocations and STUN requests before the first `set_local_description`, and
   hands the candidates out at once when it is set** (`conf/perf-4-ice-pool-turn`; W3C webrtc-pc
@@ -47,6 +56,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the zero window renege), counted with or without `with_zero_window_renege`.
 
 ### Fixed
+
+- **An ICE restart no longer offers the candidates of an address the host has lost**
+  (`fix/driver-host-priority`; RFC 8445 sections 5.1.1.1, 5.1.1.4 and 9; W3C webrtc-pc
+  `restartIce`; audit rows RFC8445-9-2, RFC8445-5.1.1.4-3, RFC8445-5.1.1.1-1). A restart keeps
+  the local candidates by default (`with_discard_local_candidates_during_ice_restart` off), and
+  `rtci-stream-driver`'s `PeerDriver` retired the socket of an address no longer selected but
+  left its candidate with the agent: a host that went from 127.0.0.1 and ::1 to ::1 alone
+  restarted with 127.0.0.1 still in its offer. The driver now withdraws those candidates
+  (`withdraw_local_candidates_of_base`) when a restart finds an address gone and when its
+  interface monitor does (before the monitor's restart), and with the discard setting it
+  selects the addresses again instead of giving every socket it still holds to the new
+  generation. The candidates of addresses still present are kept, on their sockets, as before.
+  libwebrtc does the same on a network change: `BasicPortAllocatorSession::OnNetworksChanged`
+  prunes the ports of networks that went and removes their candidates
+  (`PrunePortsAndRemoveCandidates`, `p2p/client/basic_port_allocator.cc`).
 
 - **Host candidates an application (or `rtci-stream-driver`'s `PeerDriver`) adds through
   `RTCPeerConnection::add_local_candidate` get a local preference each, the families

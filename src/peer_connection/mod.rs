@@ -4344,6 +4344,85 @@ impl RTCPeerConnection {
         Ok(())
     }
 
+    /// The host no longer has the local transport address `base` (its interface went, or the
+    /// application closed the socket): the local candidates based on it are withdrawn from
+    /// every transport, so that no later description or ICE restart signals them. A driver
+    /// calls this when it stops gathering on an address. Returns how many were withdrawn.
+    ///
+    /// Withdrawn are the UDP candidates whose base is `base` (the host candidate and the
+    /// server-reflexive candidates the engine gathered from it) and, when no other UDP host
+    /// candidate of that transport is on the same IP address, the TCP host candidates the
+    /// engine gathered on that address (RFC 6544 section 4.1). Relayed candidates are not:
+    /// their base is the relayed address on the TURN server.
+    ///
+    /// RFC 8445 section 5.1.1.4: an agent that monitors its interfaces "SHOULD ... invalidate
+    /// candidates whose base has gone away"; section 5.1.1.1: host candidates come from the IP
+    /// addresses of the host; section 9 (an ICE restart flushes the previous state). An ICE
+    /// restart keeps the local candidates by default
+    /// ([`with_discard_local_candidates_during_ice_restart`](crate::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_discard_local_candidates_during_ice_restart)
+    /// off), and without this a restart would carry a candidate of an address the host has
+    /// lost into its new generation.
+    ///
+    /// What the session in use keeps (`rtci_ice::Agent::withdraw_local_candidate`): the
+    /// selected pair goes on carrying data and consent until a restart selects another (RFC
+    /// 8445 section 9); every other pair with a withdrawn candidate is removed, and none is
+    /// made. The next ICE restart (or the one staged) drops the candidates; a rollback of a
+    /// local offer whose restart was applied before the call restores them. Not a W3C API: a
+    /// fork addition. A closed connection withdraws nothing.
+    pub fn withdraw_local_candidates_of_base(&mut self, base: std::net::SocketAddr) -> usize {
+        use ice::candidate::CandidateType;
+        use shared::TransportProtocol;
+        if self.is_closed() {
+            return 0;
+        }
+        let now = self.pipeline_context.now;
+        let mut withdrawn = 0;
+        for id in self.pipeline_context.transports.ids() {
+            withdrawn += self.with_transport(id, |pc| {
+                let agent = &mut pc.ice_transport_mut().agent;
+                let held = agent.get_local_candidates_to_signal();
+                let on_base: Vec<(std::net::SocketAddr, TransportProtocol)> = held
+                    .iter()
+                    .filter(|c| {
+                        c.network_type().is_udp()
+                            && c.candidate_type() != CandidateType::Relay
+                            && c.base_addr() == base
+                    })
+                    .map(|c| (c.addr(), TransportProtocol::UDP))
+                    .collect();
+                if on_base.is_empty() {
+                    return 0;
+                }
+                let other_host_on_ip = held.iter().any(|c| {
+                    c.network_type().is_udp()
+                        && c.candidate_type() == CandidateType::Host
+                        && c.addr().ip() == base.ip()
+                        && c.addr() != base
+                });
+                let tcp: Vec<(std::net::SocketAddr, TransportProtocol)> = if other_host_on_ip {
+                    Vec::new()
+                } else {
+                    held.iter()
+                        .filter(|c| {
+                            c.network_type().is_tcp()
+                                && c.candidate_type() == CandidateType::Host
+                                && c.addr().ip() == base.ip()
+                        })
+                        .map(|c| (c.addr(), TransportProtocol::TCP))
+                        .collect()
+                };
+                on_base
+                    .into_iter()
+                    .chain(tcp)
+                    .filter(|(addr, protocol)| {
+                        agent.withdraw_local_candidate(now, *addr, *protocol)
+                    })
+                    .count()
+            });
+        }
+        withdrawn
+    }
+
     /// W3C "set the RTCSessionDescription", for an answer or a provisional answer: once the
     /// description has negotiated the DTLS role of the SCTP transport, every in-band channel
     /// whose id is still null is given one by RFC 8832 section 6 (even as the DTLS client, odd
@@ -6247,6 +6326,80 @@ mod tests {
             1,
             restart_with(false),
             "the default keeps them, which is the pre-existing behaviour"
+        );
+    }
+
+    // RFC 8445 sections 5.1.1.4 and 9: a candidate whose base the host lost
+    // (`withdraw_local_candidates_of_base`) is not carried into an ICE restart that keeps the
+    // local candidates (the default); the candidate of an address still present is.
+    #[test]
+    fn a_restart_keeps_the_candidates_of_present_addresses_only() {
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_tcp_candidate_gathering(false)
+                    .build(),
+            )
+            .build(Instant::now())
+            .unwrap();
+        for candidate in [
+            "candidate:1 1 udp 0 127.0.0.1 5000 typ host",
+            "candidate:2 1 udp 0 ::1 5001 typ host",
+        ] {
+            pc.add_local_candidate(RTCIceCandidateInit {
+                sdp_mline_index: Some(0),
+                candidate: candidate.to_owned(),
+                ..Default::default()
+            })
+            .expect("add local candidate");
+        }
+        let addresses = |pc: &RTCPeerConnection| -> Vec<String> {
+            pc.ice_transport()
+                .agent
+                .get_local_candidates_to_signal()
+                .iter()
+                .map(|c| c.addr().to_string())
+                .collect()
+        };
+        assert_eq!(
+            0,
+            pc.withdraw_local_candidates_of_base("10.0.0.1:5000".parse().unwrap()),
+            "no candidate on that base"
+        );
+        assert_eq!(
+            1,
+            pc.withdraw_local_candidates_of_base("127.0.0.1:5000".parse().unwrap())
+        );
+        assert_eq!(
+            addresses(&pc),
+            vec!["[::1]:5001".to_owned()],
+            "not signalled"
+        );
+        assert_eq!(
+            0,
+            pc.withdraw_local_candidates_of_base("127.0.0.1:5000".parse().unwrap()),
+            "once"
+        );
+
+        pc.ice_transport_mut()
+            .generate_restart_credentials(
+                "newufrag".to_owned(),
+                "newpasswordlongenough22".to_owned(),
+            )
+            .expect("stage restart");
+        pc.apply_ice_restart(Instant::now())
+            .expect("apply ice restart");
+        let held: Vec<String> = pc
+            .ice_transport()
+            .agent
+            .get_local_candidates()
+            .iter()
+            .map(|c| c.addr().to_string())
+            .collect();
+        assert_eq!(
+            held,
+            vec!["[::1]:5001".to_owned()],
+            "the restart keeps the present address's candidate and drops the withdrawn one"
         );
     }
 

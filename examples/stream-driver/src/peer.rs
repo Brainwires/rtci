@@ -1525,6 +1525,18 @@ impl PeerDriver {
         self.gathered.insert(needed.ice_transport);
         self.mark_temporary_addresses();
         if !needed.reason.needs_new_addresses() {
+            // The candidates were discarded (`DiscardedBySetting`): the generation gathers on
+            // the addresses the host has now (RFC 8445 section 5.1.1.1). The sockets of
+            // addresses no longer selected are retired for the transport (closed once a pair
+            // on a new one is selected); the others give their candidates again, and new
+            // addresses get sockets.
+            self.reselect_addresses();
+            let addresses = self.config.addresses.clone();
+            for host in self.sockets.iter_mut().filter(|s| {
+                s.serves() && needed.mids.contains(&s.mid) && !addresses.contains(&s.local.ip())
+            }) {
+                host.retired_for = Some(needed.ice_transport);
+            }
             let on: Vec<SocketAddr> = self
                 .sockets
                 .iter()
@@ -1532,9 +1544,14 @@ impl PeerDriver {
                 .map(|s| s.local)
                 .collect();
             if !on.is_empty() {
-                for local in on {
+                for local in &on {
                     self.pc
-                        .add_local_candidate(host_candidate(local, &mid, index)?)?;
+                        .add_local_candidate(host_candidate(*local, &mid, index)?)?;
+                }
+                for ip in addresses {
+                    if !on.iter().any(|local| local.ip() == ip) {
+                        self.open_host_socket(ip, &mid, index)?;
+                    }
                 }
                 return self.end_of_candidates(&mid, index);
             }
@@ -1641,6 +1658,7 @@ impl PeerDriver {
         // addresses get sockets.
         self.reselect_addresses();
         let addresses = self.config.addresses.clone();
+        let mut gone = Vec::new();
         for host in self.sockets.iter_mut().filter(|s| {
             s.retired_for.is_none()
                 && !addresses.contains(&s.local.ip())
@@ -1649,6 +1667,14 @@ impl PeerDriver {
                     .any(|c| names_socket(&c.address, c.port, s.local))
         }) {
             host.retired_for = Some(ice_transport);
+            gone.push(host.local);
+        }
+        // The restart kept their candidates (RFC 8445 section 9 with the default of
+        // `with_discard_local_candidates_during_ice_restart`): the host no longer has those
+        // addresses, so the new generation does not signal or pair them (section 5.1.1.4).
+        // The selected pair, if on one, carries data until the restart selects another.
+        for local in gone {
+            self.pc.withdraw_local_candidates_of_base(local);
         }
         let kept: Vec<(SocketAddr, String)> = self
             .sockets
@@ -1839,14 +1865,20 @@ impl PeerDriver {
                 .filter(|ip| !current.contains(ip))
                 .collect();
             self.monitored = Some(current);
-            // RFC 8445 section 5.1.1.4: candidates whose base went are invalid; their sockets
+            // RFC 8445 section 5.1.1.4: candidates whose base went are invalid: withdrawn, so
+            // that the restart below does not carry them into its generation; their sockets
             // close (once the engine's TURN client is done with them).
+            let mut gone = Vec::new();
             for host in self
                 .sockets
                 .iter_mut()
                 .filter(|s| removed.contains(&s.local.ip()) && s.close_at.is_none())
             {
                 host.close_at = Some(now);
+                gone.push(host.local);
+            }
+            for local in gone {
+                self.pc.withdraw_local_candidates_of_base(local);
             }
             self.close_due_sockets(now);
             // A new generation gathers on the addresses the host has now.
