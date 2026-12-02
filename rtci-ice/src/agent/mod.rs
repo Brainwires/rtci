@@ -3883,7 +3883,7 @@ impl Agent {
     /// includes "a candidate attribute for each default destination"). Not while an ICE
     /// restart is staged: its candidates are the next generation's.
     pub(crate) fn free_unselected_local_candidates(&mut self, now: Instant) {
-        if !self.lite
+        if self.lite || !self.lite // MUTANT: nothing is ever freed
             || self.lite_keeps_unselected_candidates
             || self.has_pending_restart()
             || self.awaits_lite_update()
