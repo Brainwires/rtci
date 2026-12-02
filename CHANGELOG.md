@@ -21,6 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket and sends it; a real refusal (an error, `WouldBlock` returned as one included) is still
   counted unsent and discarded. What still waits when a socket closes counts as unsent. The mock
   runtime has `MockNet::set_send_not_ready` (sends that find a socket not ready, then a wake).
+- **`rtci-stream-driver`: the answerer of a new DTLS association keeps its previous socket
+  until the restart selects a pair** (`fix/driver-first-send`; RFC 8445 section 9: "during the
+  restart, data can continue to be sent using existing data sessions"; RFC 8842 section 5.5).
+  The engine reaches the stable state on the answer before it fires the answer's
+  `OnLocalCandidatesNeeded`, so `PeerDriver` matched its sockets to the candidates first and
+  closed the selected pair's socket at once (its candidate was already dropped), before the
+  event retired it. The peer goes on sending on that pair until its own selection, and those
+  packets met a closed port: a re-keying lost the media sent while the restart's checks ran
+  (4 to 6 packets in `automatic_srtp_re_keying_carries_every_packet_onto_new_sockets` once the
+  first datagram of a new socket was no longer lost, the fix above). The socket of the selected
+  pair is now retired instead, and closes once a pair on a new socket is selected plus
+  `retired_socket_linger`, as the offerer's does. The re-keying test's failure message names
+  what each layer counted.
 
 ## [0.6.0] - 2026-12-01
 

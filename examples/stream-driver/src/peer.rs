@@ -561,6 +561,12 @@ struct HostSocket {
     retired_for: Option<RTCTransportId>,
     /// Once its transport selected a pair on another socket: when it is closed.
     close_at: Option<Instant>,
+    /// The transport whose selected candidate pair has its candidate as the local one (the
+    /// last `SelectedCandidatePairChange`): through an ICE restart the transport keeps sending
+    /// on that pair until the restart selects one (RFC 8445 section 9: "during the restart,
+    /// data can continue to be sent using existing data sessions"), so the socket stays
+    /// open until then ([`PeerDriver::match_sockets_to_candidates`]).
+    selected_by: Option<RTCTransportId>,
     /// Counted in [`PeerDriver::unmarked_sockets`] (the platform refused to mark it: its
     /// datagrams leave unmarked).
     counted_unmarked: bool,
@@ -1477,6 +1483,14 @@ impl PeerDriver {
                 }
                 RTCTransportEventKind::SelectedCandidatePairChange(pair) => {
                     let local = pair.local();
+                    let udp = local.protocol == RTCIceProtocol::Udp;
+                    for host in self.sockets.iter_mut() {
+                        if udp && names_socket(&local.address, local.port, host.local) {
+                            host.selected_by = Some(event.ice_transport);
+                        } else if host.selected_by == Some(event.ice_transport) {
+                            host.selected_by = None;
+                        }
+                    }
                     let on_retired = self.sockets.iter().any(|s| {
                         s.retired_for.is_some() && names_socket(&local.address, local.port, s.local)
                     });
@@ -1486,6 +1500,12 @@ impl PeerDriver {
                     Ok(())
                 }
                 RTCTransportEventKind::IceStateChange(RTCIceTransportState::Closed) => {
+                    // A closed transport sends on no pair any more.
+                    for host in self.sockets.iter_mut() {
+                        if host.selected_by == Some(event.ice_transport) {
+                            host.selected_by = None;
+                        }
+                    }
                     self.release(event.ice_transport);
                     Ok(())
                 }
@@ -1541,7 +1561,11 @@ impl PeerDriver {
     /// socket retired for it whose candidate the transport holds again carries the
     /// transport's packets as before (it is no longer retired), and a socket bound for the
     /// abandoned generation, whose candidate the transport dropped, is closed. The answer to
-    /// the peer's colliding offer, if it sets up a new association, fires its own event.
+    /// the peer's colliding offer, if it sets up a new association, fires its own event. A
+    /// socket whose candidate the transport dropped but which is still its selected pair's
+    /// base (an answer's ICE restart for a new association: the stable state comes before its
+    /// `OnLocalCandidatesNeeded`) is retired, not closed: the transport sends on that pair
+    /// until the restart selects one.
     fn match_sockets_to_candidates(&mut self) {
         let held: Vec<(String, u16)> = self
             .pc
@@ -1561,6 +1585,18 @@ impl PeerDriver {
             if host.retired_for.is_some() && holds(&host.local) {
                 host.retired_for = None;
                 host.close_at = None;
+            } else if host.retired_for.is_none()
+                && !holds(&host.local)
+                && let Some(transport) = host.selected_by
+            {
+                // The base of the pair its transport still sends on: an ICE restart that
+                // dropped the candidate keeps that pair for data until the restart selects one
+                // (RFC 8445 section 9: "during the restart, data can continue to be sent using
+                // existing data sessions"). An answer that sets up a new association reaches the
+                // stable state before its `OnLocalCandidatesNeeded` retires the socket: it is
+                // retired here, and closes once the new pair is selected plus the linger, as
+                // every retired socket does.
+                host.retired_for = Some(transport);
             } else if host.retired_for.is_none()
                 && !holds(&host.local)
                 && in_use.contains(&host.local)
@@ -1686,6 +1722,7 @@ impl PeerDriver {
             mid: mid.to_owned(),
             retired_for: None,
             close_at: None,
+            selected_by: None,
             counted_unmarked: false,
             dont_fragment: None,
             dont_fragment_refused: false,
