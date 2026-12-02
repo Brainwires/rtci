@@ -935,8 +935,28 @@ impl RTCPeerConnection {
     /// handshake through TURN takes seconds, whatever the packet rate). Without an estimate of
     /// that time (no packet yet under these keys) the server does not wait. At the
     /// thirty-second either side asks at once.
-    fn renew_before_the_key_lifetime_ends(&mut self, due: bool) {
+    ///
+    /// `raised`: when the warning was raised. One raised before the keys in use were installed
+    /// (`SrtpHandlerContext::keys_since`) was about the keys a new association has replaced
+    /// since, and asks for nothing: with the DTLS start a round trip sooner (no cookie
+    /// exchange), the server's warning for its old keys could come while the client's renewal
+    /// ran and be taken after its handshake completed, and the server then asked for one more
+    /// association its keys did not need (`tests/srtp_rekeying_glare_rtc2rtc.rs`). The
+    /// transport's wish is also dropped when the new keys come (`DtlsHandler`, handshake
+    /// complete).
+    fn renew_before_the_key_lifetime_ends(&mut self, due: bool, raised: Instant) {
         if self.setting_engine.srtp_automatic_rekeying_off || self.is_closed() {
+            return;
+        }
+        if self
+            .pipeline_context
+            .transports
+            .active()
+            .srtp_handler_context
+            .keys_since
+            .is_some_and(|installed| raised < installed)
+        {
+            log::debug!("a key lifetime warning about keys replaced since: nothing to renew");
             return;
         }
         let client_first = !self.setting_engine.srtp_rekeying_both_at_warning;
@@ -1185,6 +1205,7 @@ impl RTCPeerConnection {
         // and connection state events each causes, in the spec's order: the transport's own
         // event, then the connection's (W3C webrtc-pc 4.4.1.3, 5.5, 5.6).
         while let Some(evt_internal) = intermediate_eouts.pop_front() {
+            let raised = evt_internal.now;
             match evt_internal.event {
                 RTCEventInternal::RTCPeerConnectionEvent(
                     RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(state),
@@ -1220,10 +1241,10 @@ impl RTCPeerConnection {
                     self.update_connection_state(false);
                 }
                 RTCEventInternal::SrtpRekeyingDue => {
-                    self.renew_before_the_key_lifetime_ends(true);
+                    self.renew_before_the_key_lifetime_ends(true, raised);
                 }
                 RTCEventInternal::SrtpRekeyingMarginReached => {
-                    self.renew_before_the_key_lifetime_ends(false);
+                    self.renew_before_the_key_lifetime_ends(false, raised);
                 }
                 RTCEventInternal::SRTPKeyExhausted => {
                     // RFC 3711 section 9.2: re-key or end the session. A new DTLS association
@@ -1266,7 +1287,7 @@ impl RTCPeerConnection {
                     );
                     self.pipeline_context.event_outs.push_back(evt);
                     if expiring {
-                        self.renew_before_the_key_lifetime_ends(false);
+                        self.renew_before_the_key_lifetime_ends(false, raised);
                     }
                 }
                 _ => {}

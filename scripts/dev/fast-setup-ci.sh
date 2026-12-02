@@ -27,7 +27,8 @@ t() {
 case "$group" in
 cookie)
     t -p rtci --no-fail-fast --test dtls_cookie_exchange_rtc2rtc --test dtls_early_client_hello \
-        --test dtls_first_flight_rtc2rtc --test behaviour_profiles -- --nocapture
+        --test dtls_first_flight_rtc2rtc --test behaviour_profiles --test srtp_rekeying_glare_rtc2rtc \
+        --test rtcp_rate_trace_rtc2rtc -- --nocapture
     t -p rtci --lib --no-fail-fast behaviour_profile
     ;;
 relayed)
