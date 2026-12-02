@@ -310,43 +310,44 @@ arch = "x86_64"
 sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
 run = "46851002321"
 
-# The four SACK benches below were measured with their association in the bench function's
-# frame. Since `fix/sctp-bench-layout` (row bench-6-layout) it is page-aligned on the heap,
-# which moves these figures; they are to be replaced with that branch's first bench-compare run
-# (handoff `sctp-bench-layout.md`). Within the 3x recorded ratio either way meanwhile, and used
-# only against a base that lacks these benchmarks (rtci 0.6.0 has them).
+# The four SACK benches below hold their association page-aligned on the heap since
+# `fix/sctp-bench-layout` (row bench-6-layout), which moved their figures: the head's medians in
+# run 46906762547 (ubuntu-latest), c1672942 compared with rtci 0.6.0 (bb425e1e) with the base built
+# from the head's bench file (all four "same" against it). Used only against a base that lacks
+# these benchmarks (rtci 0.6.0 has them). The other benches build their state inside the
+# library's entry points; the fixture change did not touch them.
 
 [[recorded]]
 bench = "SCTP/sack-duplicate-tsns/1000-x300"
-ns = 1052.5
+ns = 1476.0
 os = "linux"
 arch = "x86_64"
-sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
-run = "46851002321"
+sha = "c1672942dbb396e86504bd4a6ac2249b761ca113"
+run = "46906762547"
 
 [[recorded]]
 bench = "SCTP/sack-duplicate-tsns/4000-x300"
-ns = 1053.0
+ns = 1476.0
 os = "linux"
 arch = "x86_64"
-sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
-run = "46851002321"
+sha = "c1672942dbb396e86504bd4a6ac2249b761ca113"
+run = "46906762547"
 
 [[recorded]]
 bench = "SCTP/sack-overlapping-blocks/1000-x300"
-ns = 16406.5
+ns = 18512.0
 os = "linux"
 arch = "x86_64"
-sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
-run = "46851002321"
+sha = "c1672942dbb396e86504bd4a6ac2249b761ca113"
+run = "46906762547"
 
 [[recorded]]
 bench = "SCTP/sack-overlapping-blocks/4000-x300"
-ns = 16468.0
+ns = 18469.5
 os = "linux"
 arch = "x86_64"
-sha = "cac5b6965890a178a2cba8aa6f51b279ac2233ac"
-run = "46851002321"
+sha = "c1672942dbb396e86504bd4a6ac2249b761ca113"
+run = "46906762547"
 
 [[recorded]]
 bench = "SCTP/sack-pattern/repeat-2000-x1000"

@@ -483,8 +483,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `suspects`): run 46895989309 failed `SCTP/sack-duplicate-tsns/*` (x1.29) and
   `SCTP/part-candidate-messages/idata-4096` (x1.41) on two rounds of one pair of binaries, while
   the same code went back to x0.93-1.02 in relinked rounds of other runs (46895977788,
-  46851002321). The figures of the SACK benches in `benches/recorded-figures.toml` were measured
-  with the old fixture. Tests: `scripts/test_bench_compare.py` (class `LayoutBias`).
+  46851002321). With the three, none of the 42 SCTP benches is slower than 0.6.0 (runs
+  46906762547 ubuntu-latest, 46906771860 macOS AArch64), and `benches/recorded-figures.toml`
+  holds the SACK benches' figures with the new fixture. Tests: `scripts/test_bench_compare.py`
+  (class `LayoutBias`).
   Performance: bench-6-layout
 - **A DTLS 1.3 record benchmark** (`docs/perf-ledger-060`): `DTLS/Record/DTLS-1.3/{AES-128-GCM,
   CHACHA20-POLY1305}/{ring,aws-lc-rs}` in `rtci-dtls/benches/record_protection.rs` sends one
