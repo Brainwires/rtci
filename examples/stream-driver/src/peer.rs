@@ -1747,8 +1747,10 @@ impl PeerDriver {
                 batch.push(self.open_host_socket(ip, mid, index)?);
                 Ok::<_, Error>(())
             });
-        // What was bound is added even when a later bind failed, as before one at a time.
-        self.pc.add_local_candidates(batch)?;
+        // MUTANT: one at a time, as before the batch.
+        for init in batch {
+            self.pc.add_local_candidate(init)?;
+        }
         opened?;
         self.end_of_candidates(mid, index)
     }
