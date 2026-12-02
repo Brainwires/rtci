@@ -3228,9 +3228,27 @@ impl Agent {
             .map(|(index, _)| index)
     }
 
-    /// A pair [`Agent::best_pre_selection_pair`] may choose: valid, not removed, its local
-    /// candidate not relayed, its consent not expired, and not left for its silence.
+    /// A pair [`Agent::best_pre_selection_pair`] may choose: one that may be kept in reserve
+    /// for data before the selection (`may_back_up_data_before_selection`) and, unless it is
+    /// the pair in use, with no evidence that its consent is lost (`consent_lost_evidence`, the
+    /// rule the nomination follows too: a consent request on it unanswered for
+    /// `disconnected_timeout` or until its consent expired). RFC 7675 Section 5.1: no data on a
+    /// 5-tuple without consent; W3C webrtc-pc 5.6.4: "connected" holds while a working pair is
+    /// available, and a backup found silent is not one. The pair in use is judged by
+    /// `validate_preselected_pair` (`Disconnected`, then its expiry), as before.
     fn may_carry_data_before_selection(&self, index: usize) -> bool {
+        let in_use = self
+            .preselected_pair
+            .is_some_and(|in_use| self.same_five_tuple(in_use, index));
+        self.may_back_up_data_before_selection(index)
+            && (in_use || !self.consent_lost_evidence(index, self.clock))
+    }
+
+    /// A pair whose consent is worth keeping for data before the selection (`backup_pairs`):
+    /// valid, not removed, its local candidate not relayed, its consent not expired, and not
+    /// left for its silence. A backup whose request went unanswered is still checked until its
+    /// consent expires: one lost request does not end it.
+    fn may_back_up_data_before_selection(&self, index: usize) -> bool {
         let p = &self.candidate_pairs[index];
         p.state == CandidatePairState::Succeeded
             && p.valid
@@ -4405,7 +4423,8 @@ impl Agent {
         }
         let mut eligible: Vec<usize> = (0..self.candidate_pairs.len())
             .filter(|&index| {
-                !self.same_five_tuple(in_use, index) && self.may_carry_data_before_selection(index)
+                !self.same_five_tuple(in_use, index)
+                    && self.may_back_up_data_before_selection(index)
             })
             .collect();
         // Highest priority first; the sort is stable, so the first of equal priorities leads.

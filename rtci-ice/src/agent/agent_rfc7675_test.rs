@@ -661,6 +661,90 @@ fn four_to_six_seconds_apart(at: &[Instant]) -> bool {
     })
 }
 
+/// The pair data moves to is never one found silent (RFC 7675 Section 5.1, W3C webrtc-pc
+/// 5.6.4): A in use, B a backup whose consent requests go unanswered (B dark), C a healthy
+/// backup. A goes silent while B's consent, from its check, has not formally expired; at the
+/// instant the agent would be `Disconnected` data moves to C, not to B of higher priority (the
+/// same evidence as the nomination's, `consent_lost_evidence`).
+#[test]
+fn test_the_pair_in_use_before_the_nomination_moves_past_a_backup_found_silent() {
+    let cfg = AgentConfig {
+        send_data_before_nomination: true,
+        ..config(false)
+    };
+    let (mut a, now) = valid_pairs_before_the_nomination(
+        cfg,
+        &[
+            (REMOTE_A, PRIORITY_A),
+            (REMOTE_B, PRIORITY_B),
+            (REMOTE_C, PRIORITY_C),
+        ],
+    );
+    let silent_from = now + Duration::from_secs(10);
+    let trace = run_traced_to(&mut a, now, now + Duration::from_secs(25), |at, _, to| {
+        to == addr(REMOTE_C) || (to == addr(REMOTE_A) && at < silent_from)
+    });
+    let to_a = requests_to(&trace, REMOTE_A);
+    let first_unanswered = *to_a.iter().find(|at| **at >= silent_from).unwrap();
+    let switched_at = first_unanswered + Duration::from_secs(5);
+    let to_b = requests_to(&trace, REMOTE_B);
+    assert!(
+        to_b.first()
+            .is_some_and(|first| *first + Duration::from_secs(5) <= switched_at),
+        "the precondition: a request to B went unanswered for 5 s by the move: {to_b:?}"
+    );
+    assert!(
+        switched_at < now + Duration::from_secs(29),
+        "the precondition: B's consent, from its check, has not expired at the move"
+    );
+    assert_eq!(
+        trace.pair_changes,
+        vec![(switched_at, addr(REMOTE_C))],
+        "data moves to the healthy backup"
+    );
+    assert!(
+        trace.states.is_empty(),
+        "the agent stays connected: {:?}",
+        trace.states
+    );
+    assert_eq!(a.media_path().map(|p| p.peer_addr), Some(addr(REMOTE_C)));
+}
+
+/// With the only backup found silent (its consent requests unanswered, its consent not
+/// formally expired), the pair in use going silent has nothing to move to: the agent is
+/// `Disconnected` 5 s after the first unanswered request, as with a single pair (S10), and data
+/// stays on A rather than going to the dark backup.
+#[test]
+fn test_the_pair_in_use_before_the_nomination_stays_when_the_only_backup_is_found_silent() {
+    let cfg = AgentConfig {
+        send_data_before_nomination: true,
+        ..config(false)
+    };
+    let (mut a, now) =
+        valid_pairs_before_the_nomination(cfg, &[(REMOTE_A, PRIORITY_A), (REMOTE_B, PRIORITY_B)]);
+    let silent_from = now + Duration::from_secs(10);
+    let trace = run_traced_to(&mut a, now, now + Duration::from_secs(25), |at, _, to| {
+        to == addr(REMOTE_A) && at < silent_from
+    });
+    let to_a = requests_to(&trace, REMOTE_A);
+    let first_unanswered = *to_a.iter().find(|at| **at >= silent_from).unwrap();
+    let disconnected_at = first_unanswered + Duration::from_secs(5);
+    assert!(
+        disconnected_at < now + Duration::from_secs(29),
+        "the precondition: B's consent, from its check, has not expired"
+    );
+    assert!(
+        !requests_to(&trace, REMOTE_B).is_empty(),
+        "the precondition: B was checked, unanswered"
+    );
+    assert!(trace.pair_changes.is_empty(), "{:?}", trace.pair_changes);
+    assert_eq!(
+        trace.states,
+        vec![(disconnected_at, ConnectionState::Disconnected)]
+    );
+    assert_eq!(a.media_path().map(|p| p.peer_addr), Some(addr(REMOTE_A)));
+}
+
 /// RFC 8445 Section 8.1.1 leaves the choice of the valid pair to nominate to the controlling
 /// agent; RFC 7675 Section 5.1 sends nothing on a 5-tuple without consent. A controlling agent
 /// sending data before the nomination (two valid pairs, the nomination held back by a 30 s
