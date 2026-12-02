@@ -183,6 +183,19 @@ impl Ranges {
         start: usize,
         end: usize,
     ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        // MUTATION S13 b: every range looked at for every fragment.
+        if start < end {
+            return self
+                .map
+                .iter()
+                .map(|(s, e)| {
+                    range_step();
+                    (*s, *e)
+                })
+                .filter(move |(s, e)| *s < end && *e > start)
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
         use std::ops::Bound::Excluded;
         let some = start < end;
         let before = self
@@ -201,6 +214,8 @@ impl Ranges {
                 range_step();
                 (*have_start, *have_end)
             })
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     /// How many ranges there are.
