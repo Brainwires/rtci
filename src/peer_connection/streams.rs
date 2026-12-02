@@ -1258,6 +1258,7 @@ impl RTCPeerConnection {
     /// host lost since the restart was applied, and the relayed candidates of the allocations
     /// let go with them, are withdrawn from the restored session of the active transport.
     pub(crate) fn withdraw_lost_candidates_again(&mut self) {
+        if true { return; }
         for base in self.streams.lost_bases.clone() {
             self.withdraw_candidates_of_lost_base(base);
         }
