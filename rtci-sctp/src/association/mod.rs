@@ -814,7 +814,7 @@ pub struct Association {
     pub(crate) stats: AssociationStats,
     ack_state: AckState,
     /// What a reset of every stream visits, kept out of line (`reconfig::EveryStreamIndex`).
-    every_stream: Box<reconfig::EveryStreamIndex>,
+    every_stream: reconfig::EveryStreamIndex,
 
     // for testing
     pub(crate) ack_mode: AckMode,
@@ -1014,7 +1014,7 @@ impl Default for Association {
 
             stats: AssociationStats::default(),
             ack_state: AckState::default(),
-            every_stream: Box::default(),
+            every_stream: reconfig::EveryStreamIndex::default(),
 
             // for testing
             ack_mode: AckMode::default(),
