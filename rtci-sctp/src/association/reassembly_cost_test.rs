@@ -452,3 +452,73 @@ fn a_cumulative_tsn_jump_looks_at_no_stream_without_a_candidate_orphan() -> Resu
     );
     Ok(())
 }
+
+/// The constant a fragment pays besides its own insertion, in the queue the bench
+/// `SCTP/recv-reverse-fragments/{ordered,unordered}-N` drives (`ReassemblyQueue::push`, middle
+/// fragments in reverse order). The placement bound above stays at two per chunk when each insertion grows dearer:
+/// after perf-1 the indexes added for later passes (`aug_tree::AugTree` byte sums, the
+/// per-message facts) made every fragment remove its key from the tree before putting it in and
+/// rewrite every index of its message, and the bench went from 398 µs to 3.14 ms at 4,096
+/// fragments with no test noticing (`handoff/sctp-reassembly-regression.md`). Bounded here:
+/// tree nodes entered (`aug_tree::visits`: an insertion descends once, about ln N + 1 nodes for
+/// keys in descending order, 8.3 on average at N = 4,096 in a model of the treap; the
+/// removal-first insertion entered 26 to 39), and index entries written
+/// (`reassembly_queue::index_writes`: only facts that changed are rewritten).
+#[test]
+fn a_fragment_in_reverse_order_costs_one_descent_and_few_index_writes() {
+    use crate::queue::aug_tree::visits;
+    use crate::queue::reassembly_queue::{ReassemblyQueue, index_writes};
+
+    /// Tree nodes entered per fragment.
+    const VISITS_PER_FRAGMENT: usize = 16;
+    /// What the removal-first insertion entered per fragment (fewest seen in the model).
+    const REMOVAL_FIRST: usize = 26;
+    for (case, unordered, interleaved, writes_per_fragment) in [
+        ("ordered DATA", false, false, 4),
+        ("unordered DATA", true, false, 4),
+        ("ordered I-DATA", false, true, 8),
+        ("unordered I-DATA", true, true, 8),
+    ] {
+        let mut q = ReassemblyQueue::new(0);
+        q.interleaved = interleaved;
+        let (visits_before, writes_before) = (visits(), index_writes());
+        for (i, position) in (1..=N).rev().enumerate() {
+            q.push(ChunkPayloadData {
+                // DATA: the TSN gives the order (descending); I-DATA: the FSN does, and the TSNs
+                // rise as they are sent.
+                tsn: 1000u32.wrapping_add(if interleaved { 1 + i as u32 } else { position }),
+                stream_identifier: 0,
+                fsn: if interleaved { position } else { 0 },
+                i_data: interleaved,
+                unordered,
+                payload_type: PayloadProtocolIdentifier::Binary,
+                user_data: byte(position),
+                ..Default::default()
+            });
+        }
+        let entered = visits() - visits_before;
+        let written = index_writes() - writes_before;
+        let (visit_bound, write_bound) = (
+            VISITS_PER_FRAGMENT * N as usize,
+            writes_per_fragment * N as usize,
+        );
+        eprintln!(
+            "{case}: {entered} tree nodes entered (bound {visit_bound}; removal-first about {} or more), \
+             {written} index entries written (bound {write_bound}) for {N} fragments in reverse order",
+            REMOVAL_FIRST * N as usize
+        );
+        assert_eq!(
+            q.get_num_bytes(),
+            N as usize,
+            "{case}: every fragment is held"
+        );
+        assert!(
+            entered <= visit_bound,
+            "{case}: {entered} tree nodes entered for {N} fragments, bound {visit_bound}"
+        );
+        assert!(
+            written <= write_bound,
+            "{case}: {written} index entries written for {N} fragments, bound {write_bound}"
+        );
+    }
+}

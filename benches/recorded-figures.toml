@@ -1,0 +1,79 @@
+# Figures of benchmarks as first measured, by kind of runner, for comparisons whose base does not
+# have them.
+#
+# scripts/bench-compare.py compares each benchmark with the base measured in the same job. A
+# benchmark the base does not have is "new", and stays new on every branch measured against a base
+# from before it was added: the SCTP benches of perf-1 went from 398 us (4feee19c) to 3.14 ms
+# (81d3452d) and 3.75 ms (rtci 0.6.0, 3da6cc54), each run reporting them as new, so nothing failed
+# (handoff/sctp-reassembly-regression.md, ledger row sctp-reassembly-constant in
+# docs/performance.md). A new benchmark with a figure here for the kind of runner the job runs on
+# (os and arch as Python's platform module names them: "linux" / "x86_64" for ubuntu-latest) is
+# compared with it, and fails when its median exceeds the figure more than 3x (hosted runners of
+# one kind differ by up to 2x; --recorded-ratio). An accepted-regression entry accepts it as it
+# accepts any slower benchmark.
+#
+# A branch that adds benchmarks records their figures from its first bench-compare run (the
+# BENCH lines of the log: name, "new", base, head median) in the same branch:
+#
+#   [[recorded]]
+#   bench = "SCTP/recv-reverse-fragments/ordered-4096"   # the exact name the job prints
+#   ns = 398333.0                                         # the head's median, ns per iteration
+#   os = "linux"
+#   arch = "x86_64"
+#   sha = "<full sha measured>"
+#   run = "<run id>"
+#   note = "optional"
+#
+# The job's summary lists the new benchmarks that have no figure here. An entry is used only
+# while a base lacks the benchmark; it can be removed once every base compared against has it.
+
+# perf-1 (conf/perf-1-gate-and-hot-paths at 4feee19c, run 46391022694, ubuntu-latest), the SCTP
+# benches' first figures. The reverse-fragment ones are the figures the regression after perf-1
+# moved (e48f3c76: 3.14 ms at 4,096 ordered fragments).
+[[recorded]]
+bench = "SCTP/recv-reverse-fragments/ordered-4096"
+ns = 398333.0
+os = "linux"
+arch = "x86_64"
+sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
+run = "46391022694"
+
+[[recorded]]
+bench = "SCTP/recv-reverse-fragments/ordered-16384"
+ns = 3805769.0
+os = "linux"
+arch = "x86_64"
+sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
+run = "46391022694"
+
+[[recorded]]
+bench = "SCTP/recv-reverse-fragments/unordered-4096"
+ns = 1020324.5
+os = "linux"
+arch = "x86_64"
+sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
+run = "46391022694"
+
+[[recorded]]
+bench = "SCTP/recv-reverse-fragments/unordered-16384"
+ns = 4088785.0
+os = "linux"
+arch = "x86_64"
+sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
+run = "46391022694"
+
+[[recorded]]
+bench = "SCTP/sack-overlapping-blocks/1000-x300"
+ns = 31622.0
+os = "linux"
+arch = "x86_64"
+sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
+run = "46391022694"
+
+[[recorded]]
+bench = "SCTP/sack-overlapping-blocks/4000-x300"
+ns = 73247.0
+os = "linux"
+arch = "x86_64"
+sha = "4feee19caaf281bd3be1a6d76e58000f6415a70d"
+run = "46391022694"

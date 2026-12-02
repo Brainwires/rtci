@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/bench-compare.py: the bencher parser, ratios and spread, the verdict's
-threshold and floor, the separation rule and its suspects, new and gone benchmarks, the
-accepted-regression allowlist, and names printed twice or renamed.
+threshold and floor, the separation rule and its suspects, new and gone benchmarks and new ones
+against their recorded figures, the accepted-regression allowlist, and names printed twice or
+renamed.
 
     python3 scripts/test_bench_compare.py
 """
@@ -387,6 +388,87 @@ class LayoutBias(unittest.TestCase):
         head = [102.0, 117.0, 104.0, 100.0, 106.0, 103.0]
         r = bc.compare([{"P": v} for v in base], [{"P": v} for v in head])[0]
         self.assertEqual(("slower", "separation"), (r.verdict, r.by))
+
+
+RECORDED = """
+[[recorded]]
+bench = "SCTP/recv-reverse-fragments/ordered-4096"
+ns = 398333.0
+os = "linux"
+arch = "x86_64"
+sha = "4feee19c"
+run = "46391022694"
+"""
+LINUX = ("linux", "x86_64")
+
+
+class RecordedFigures(unittest.TestCase):
+    """A benchmark the base does not have, against the figure recorded for it."""
+
+    NAME = "SCTP/recv-reverse-fragments/ordered-4096"
+
+    def compare(self, head_ns, kind=LINUX, allowlist=None):
+        recorded = bc.load_recorded(RECORDED)
+        return bc.compare(
+            [{"other": 10.0}] * 2,
+            [{self.NAME: head_ns, "other": 10.0}] * 2,
+            allowlist=allowlist,
+            recorded=recorded,
+            kind=kind,
+        )
+
+    def test_the_perf_1_regression_fails_against_its_recorded_figure(self):
+        # 398 us at 4feee19c (run 46391022694), 3.14 ms at 81d3452d (run 46405548466): "new"
+        # against a base without the bench in both runs, so nothing failed.
+        r = by_name(self.compare(3137959.0))[self.NAME]
+        self.assertEqual("slower", r.verdict)
+        self.assertEqual("recorded", r.by)
+        self.assertTrue(r.fails)
+        self.assertAlmostEqual(3137959.0 / 398333.0, r.ratio)
+        _, failures = bc.report([r], [], bc.DEFAULT_THRESHOLD, bc.DEFAULT_FLOOR_NS)
+        self.assertIn("figure recorded for it", failures[0])
+        self.assertIn("46391022694", failures[0])
+
+    def test_within_the_recorded_ratio_it_stays_new(self):
+        r = by_name(self.compare(398333.0 * 2.9))[self.NAME]
+        self.assertEqual("new", r.verdict)
+        self.assertFalse(r.fails)
+        self.assertEqual(398333.0, r.base_ns)
+
+    def test_another_kind_of_runner_does_not_use_the_figure(self):
+        r = by_name(self.compare(3137959.0, kind=("darwin", "arm64")))[self.NAME]
+        self.assertEqual("new", r.verdict)
+        self.assertIsNone(r.recorded)
+        summary, failures = bc.report([r], [], bc.DEFAULT_THRESHOLD, bc.DEFAULT_FLOOR_NS)
+        self.assertEqual([], failures)
+        self.assertIn("without a figure recorded", summary)
+        self.assertIn(self.NAME, summary)
+
+    def test_an_accepted_entry_accepts_it(self):
+        allow = bc.load_allowlist(
+            '[[accepted]]\nbench = "SCTP/recv-reverse-fragments/*"\nmax_ratio = 10.0\nledger = "x"\n'
+        )
+        r = by_name(self.compare(3137959.0, allowlist=allow))[self.NAME]
+        self.assertEqual("slower", r.verdict)
+        self.assertFalse(r.fails)
+
+    def test_a_base_that_has_it_is_compared_as_before(self):
+        recorded = bc.load_recorded(RECORDED)
+        r = bc.compare([{self.NAME: 3000000.0}] * 2, [{self.NAME: 3100000.0}] * 2, recorded=recorded, kind=LINUX)[0]
+        self.assertEqual("same", r.verdict)
+        self.assertIsNone(r.recorded)
+
+    def test_an_entry_needs_its_fields_once_per_kind_of_runner(self):
+        with self.assertRaises(ValueError):
+            bc.load_recorded('[[recorded]]\nbench = "x"\nns = 5.0\n')
+        with self.assertRaises(ValueError):
+            bc.load_recorded(RECORDED + RECORDED)
+        with self.assertRaises(ValueError):
+            bc.load_recorded(RECORDED.replace("398333.0", "0.0"))
+
+    def test_the_repository_file_reads(self):
+        recorded = bc.load_recorded((HERE.parent / "benches" / "recorded-figures.toml").read_text())
+        self.assertTrue(any(r.bench == self.NAME for r in recorded))
 
 
 class Main(unittest.TestCase):

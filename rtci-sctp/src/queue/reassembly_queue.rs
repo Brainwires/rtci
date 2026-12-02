@@ -201,6 +201,29 @@ fn walked(n: usize) {
     let _ = n;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Index entries written on this thread; see [`index_writes`].
+    static INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` entries written to (or taken out of) the indexes the queue keeps besides the
+/// fragments themselves: a message's TSN map (I-DATA), and the per-message facts
+/// ([`ReassemblyQueue::note_ordered`], [`ReassemblyQueue::note_partial`]).
+fn indexed(n: usize) {
+    #[cfg(test)]
+    INDEXED.with(|w| w.set(w.get() + n));
+    let _ = n;
+}
+
+/// Index entries written so far on this thread (see `indexed`): with the trees' node visits
+/// (`aug_tree::visits`), the constant a fragment pays besides its own insertion. Tests bound it
+/// per fragment.
+#[cfg(test)]
+pub(crate) fn index_writes() -> usize {
+    INDEXED.with(|w| w.get())
+}
+
 /// Fragments and messages walked so far on this thread by the queue's bookkeeping: the
 /// recomputation of a leading run, the split of a run of unordered fragments, a look through
 /// the messages for one that can start delivering in parts. Tests bound it per chunk.
@@ -250,8 +273,9 @@ impl Runs {
         }
     }
 
+    /// Puts `chunk` under `key`, which holds nothing.
     fn insert(&mut self, key: u64, chunk: ChunkPayloadData) {
-        self.bytes.insert(key, chunk.user_data.len() as u64, 0);
+        self.bytes.insert_new(key, chunk.user_data.len() as u64, 0);
         self.frags.insert(key, chunk);
         self.fix_cut(key);
         self.fix_cut(key + 1);
@@ -310,8 +334,10 @@ pub(crate) struct Assembly {
     ppid: u32,
     keys: SerialKeys,
     frags: Runs,
-    /// The fragments by TSN (`tsn_keys`): the lowest and highest TSN held, and a fragment by
-    /// its TSN, in O(log n) with I-DATA too, whose fragments are keyed by FSN.
+    /// I-DATA only (`by_fsn`), whose fragments are keyed by FSN: the fragments by TSN
+    /// (`tsn_keys`), for the lowest and highest TSN held and a fragment by its TSN in O(log n).
+    /// DATA fragments are keyed by TSN already: `frags` answers those, and this stays empty
+    /// (one map write less per fragment; it was an identity map for DATA).
     tsn_keys: SerialKeys,
     by_tsn: BTreeMap<u64, u64>,
     /// Arrival order, used only to decide which of two ready messages came first.
@@ -425,18 +451,24 @@ impl Assembly {
     /// Puts `chunk` under `key` (not held).
     fn insert_at(&mut self, key: u64, chunk: ChunkPayloadData) {
         self.keys.note(key);
-        let tsn_key = self.tsn_keys.key32(chunk.tsn);
-        self.tsn_keys.note(tsn_key);
-        self.by_tsn.insert(tsn_key, key);
+        if self.by_fsn {
+            let tsn_key = self.tsn_keys.key32(chunk.tsn);
+            self.tsn_keys.note(tsn_key);
+            self.by_tsn.insert(tsn_key, key);
+            indexed(1);
+        }
         self.frags.insert(key, chunk);
     }
 
     /// Takes out the fragment under `key`.
     fn remove_key(&mut self, key: u64) -> Option<ChunkPayloadData> {
         let chunk = self.frags.remove(key)?;
-        let tsn_key = self.tsn_keys.key32(chunk.tsn);
-        if self.by_tsn.get(&tsn_key) == Some(&key) {
-            self.by_tsn.remove(&tsn_key);
+        if self.by_fsn {
+            let tsn_key = self.tsn_keys.key32(chunk.tsn);
+            if self.by_tsn.get(&tsn_key) == Some(&key) {
+                self.by_tsn.remove(&tsn_key);
+                indexed(1);
+            }
         }
         Some(chunk)
     }
@@ -444,11 +476,17 @@ impl Assembly {
     /// Takes out the fragments whose TSN is below `tsn` (serial order); how many, and their
     /// bytes.
     fn remove_below_tsn(&mut self, tsn: u32) -> (usize, usize) {
-        if self.by_tsn.is_empty() {
+        if self.frags.frags.is_empty() {
             return (0, 0);
         }
-        let limit = self.tsn_keys.key32(tsn);
-        let keys: Vec<u64> = self.by_tsn.range(..limit).map(|(_, &k)| k).collect();
+        let keys: Vec<u64> = if self.by_fsn {
+            let limit = self.tsn_keys.key32(tsn);
+            self.by_tsn.range(..limit).map(|(_, &k)| k).collect()
+        } else {
+            // Keyed by TSN: the same extension as `tsn_keys` would give.
+            let limit = self.map_key(tsn);
+            self.frags.frags.range(..limit).map(|(&k, _)| k).collect()
+        };
         let (mut count, mut bytes) = (0, 0);
         for key in keys {
             if let Some(c) = self.remove_key(key) {
@@ -466,11 +504,17 @@ impl Assembly {
 
     /// The lowest and highest TSN held (serial order).
     fn lowest_tsn(&self) -> Option<u32> {
+        if !self.by_fsn {
+            return self.first().map(|c| c.tsn);
+        }
         let (_, key) = self.by_tsn.first_key_value()?;
         self.frags.frags.get(key).map(|c| c.tsn)
     }
 
     fn highest_tsn(&self) -> Option<u32> {
+        if !self.by_fsn {
+            return self.frags.frags.last_key_value().map(|(_, c)| c.tsn);
+        }
         let (_, key) = self.by_tsn.last_key_value()?;
         self.frags.frags.get(key).map(|c| c.tsn)
     }
@@ -516,10 +560,14 @@ impl Assembly {
 
     /// The key of the fragment with `tsn`, if it is held.
     fn key_of_tsn(&self, tsn: u32) -> Option<u64> {
-        if self.by_tsn.is_empty() {
+        if self.frags.frags.is_empty() {
             return None;
         }
-        let key = *self.by_tsn.get(&self.tsn_keys.key32(tsn))?;
+        let key = if self.by_fsn {
+            *self.by_tsn.get(&self.tsn_keys.key32(tsn))?
+        } else {
+            self.map_key(tsn)
+        };
         self.frags
             .frags
             .get(&key)
@@ -835,11 +883,22 @@ impl UnorderedData {
     /// The runs that may have changed around `key`, as candidates for partial delivery: a run
     /// that begins a message and does not end one.
     fn fix_around(&mut self, key: u64) {
-        let mut starts = vec![key, key + 1];
-        starts.extend(self.runs.run_start(key));
-        starts.extend(key.checked_sub(1).and_then(|k| self.runs.run_start(k)));
-        starts.extend(self.runs.run_start(key + 1));
-        for start in starts {
+        // No allocation, and each start looked at once (they are often the same key): this
+        // runs for every unordered fragment.
+        let starts = [
+            Some(key),
+            Some(key + 1),
+            self.runs.run_start(key),
+            key.checked_sub(1).and_then(|k| self.runs.run_start(k)),
+            self.runs.run_start(key + 1),
+        ];
+        for (i, start) in starts.iter().enumerate() {
+            let Some(start) = *start else {
+                continue;
+            };
+            if starts[..i].contains(&Some(start)) {
+                continue;
+            }
             let bytes = (self.runs.cuts.contains(&start)
                 && self
                     .runs
@@ -993,7 +1052,7 @@ impl UnorderedData {
 }
 
 /// What the queue's indexes hold of one message ([`ReassemblyQueue::note_ordered`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SetFacts {
     lowest: u64,
     highest: u64,
@@ -1235,7 +1294,13 @@ impl ReassemblyQueue {
     /// (`ordered_headless`).
     fn note_ordered(&mut self, key: u64) {
         let noted = self.ordered.get(&key).map(|set| self.facts(set));
-        let old = self.ordered_noted.remove(&key);
+        let old = self.ordered_noted.get(&key).copied();
+        // Unchanged facts change no index. Every fragment notes its message, and rewriting
+        // every index each time was most of what a fragment cost (the regression after perf-1:
+        // `handoff/sctp-reassembly-regression.md`); only what changed is rewritten.
+        if old == noted {
+            return;
+        }
         Self::reindex_set(
             key,
             old,
@@ -1246,30 +1311,38 @@ impl ReassemblyQueue {
         );
         match noted {
             Some(facts) => {
-                self.ordered_lowest.insert(key, 0, facts.lowest);
+                if old.is_none_or(|old| old.lowest != facts.lowest) {
+                    self.ordered_lowest.insert(key, 0, facts.lowest);
+                }
                 self.ordered_noted.insert(key, facts);
             }
             None => {
                 self.ordered_lowest.remove(key);
+                self.ordered_noted.remove(&key);
             }
         }
+        indexed(1);
     }
 
     /// As [`note_ordered`](Self::note_ordered), for an unordered I-DATA message, with its
     /// candidacy for partial delivery.
     fn note_partial(&mut self, key: u64) {
         let noted = self.unordered_partial.get(&key).map(|set| self.facts(set));
-        let old = self.partial_noted.remove(&key);
-        Self::reindex_set(
-            key,
-            old,
-            noted,
-            &mut self.partial_highest,
-            &mut self.partial_headless,
-            None,
-        );
-        if let Some(facts) = noted {
-            self.partial_noted.insert(key, facts);
+        let old = self.partial_noted.get(&key).copied();
+        if old != noted {
+            Self::reindex_set(
+                key,
+                old,
+                noted,
+                &mut self.partial_highest,
+                &mut self.partial_headless,
+                None,
+            );
+            match noted {
+                Some(facts) => self.partial_noted.insert(key, facts),
+                None => self.partial_noted.remove(&key),
+            };
+            indexed(1);
         }
         let bytes = self
             .unordered_partial
@@ -1294,6 +1367,10 @@ impl ReassemblyQueue {
         }
     }
 
+    /// Moves the entries of the message under `key` in the indexes from what `old` says to
+    /// what `new` says, touching only those that differ. Each index holds an entry exactly when
+    /// the noted facts call for one (they are set and cleared together), so an unchanged fact's
+    /// entry is already right.
     fn reindex_set(
         key: u64,
         old: Option<SetFacts>,
@@ -1302,23 +1379,40 @@ impl ReassemblyQueue {
         headless: &mut BTreeSet<(u64, u64)>,
         unfinished: Option<&mut BTreeSet<u64>>,
     ) {
-        if let Some(old) = old {
-            highest.remove(&(old.highest, key));
-            if let Some(first) = old.headless {
-                headless.remove(&(first, key));
+        let old_highest = old.map(|o| o.highest);
+        let new_highest = new.map(|n| n.highest);
+        if old_highest != new_highest {
+            if let Some(h) = old_highest {
+                highest.remove(&(h, key));
+                indexed(1);
+            }
+            if let Some(h) = new_highest {
+                highest.insert((h, key));
+                indexed(1);
             }
         }
-        if let Some(new) = new {
-            highest.insert((new.highest, key));
-            if let Some(first) = new.headless {
+        let old_headless = old.and_then(|o| o.headless);
+        let new_headless = new.and_then(|n| n.headless);
+        if old_headless != new_headless {
+            if let Some(first) = old_headless {
+                headless.remove(&(first, key));
+                indexed(1);
+            }
+            if let Some(first) = new_headless {
                 headless.insert((first, key));
+                indexed(1);
             }
         }
         if let Some(unfinished) = unfinished {
-            if new.is_some_and(|n| n.unfinished) {
-                unfinished.insert(key);
-            } else {
-                unfinished.remove(&key);
+            let was = old.is_some_and(|o| o.unfinished);
+            let is = new.is_some_and(|n| n.unfinished);
+            if was != is {
+                if is {
+                    unfinished.insert(key);
+                } else {
+                    unfinished.remove(&key);
+                }
+                indexed(1);
             }
         }
     }
