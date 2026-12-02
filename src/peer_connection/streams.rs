@@ -1747,6 +1747,25 @@ impl RTCPeerConnection {
     }
 }
 
+/// Whether the ICE-TCP pair of `local` and `remote` runs on the connection from `local_addr`
+/// to `remote_addr`: TCP candidates on those addresses, an active candidate's port (9, RFC 6544
+/// section 4.5) matching any port.
+fn tcp_pair_on(
+    local: &Candidate,
+    remote: &Candidate,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+) -> bool {
+    let port_matches = |candidate: &Candidate, addr: SocketAddr| {
+        candidate.port() == addr.port() || candidate.tcp_type() == TcpType::Active
+    };
+    local.network_type().to_protocol() == TransportProtocol::TCP
+        && (local.base_addr().ip() == local_addr.ip() || local.addr().ip() == local_addr.ip())
+        && (port_matches(local, local_addr) || local.base_addr().port() == local_addr.port())
+        && remote.addr().ip() == remote_addr.ip()
+        && port_matches(remote, remote_addr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2025,23 +2044,4 @@ mod tests {
             .unwrap();
         assert_eq!(pc.streams.connection_transport.get(&third), Some(&default));
     }
-}
-
-/// Whether the ICE-TCP pair of `local` and `remote` runs on the connection from `local_addr`
-/// to `remote_addr`: TCP candidates on those addresses, an active candidate's port (9, RFC 6544
-/// section 4.5) matching any port.
-fn tcp_pair_on(
-    local: &Candidate,
-    remote: &Candidate,
-    local_addr: SocketAddr,
-    remote_addr: SocketAddr,
-) -> bool {
-    let port_matches = |candidate: &Candidate, addr: SocketAddr| {
-        candidate.port() == addr.port() || candidate.tcp_type() == TcpType::Active
-    };
-    local.network_type().to_protocol() == TransportProtocol::TCP
-        && (local.base_addr().ip() == local_addr.ip() || local.addr().ip() == local_addr.ip())
-        && (port_matches(local, local_addr) || local.base_addr().port() == local_addr.port())
-        && remote.addr().ip() == remote_addr.ip()
-        && port_matches(remote, remote_addr)
 }

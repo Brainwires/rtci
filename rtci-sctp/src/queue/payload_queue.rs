@@ -711,6 +711,17 @@ impl PayloadQueue {
     }
 }
 
+/// The bytes a chunk counts for in the flight size: its size on the wire, or nothing once its
+/// payload was released (a DATA chunk carries at least one byte, RFC 9260 3.3.1, so an empty
+/// one is a released one, already counted out).
+pub(crate) fn counted_wire_size(c: &ChunkPayloadData) -> usize {
+    if c.user_data.is_empty() {
+        0
+    } else {
+        c.wire_size()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,16 +776,5 @@ mod tests {
             assert!(queue.message_tsns(id).is_empty());
             assert_eq!(0, queue.get_num_bytes());
         }
-    }
-}
-
-/// The bytes a chunk counts for in the flight size: its size on the wire, or nothing once its
-/// payload was released (a DATA chunk carries at least one byte, RFC 9260 3.3.1, so an empty
-/// one is a released one, already counted out).
-pub(crate) fn counted_wire_size(c: &ChunkPayloadData) -> usize {
-    if c.user_data.is_empty() {
-        0
-    } else {
-        c.wire_size()
     }
 }

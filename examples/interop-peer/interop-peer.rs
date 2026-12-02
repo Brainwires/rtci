@@ -2355,7 +2355,7 @@ impl rtci::sansio::Protocol<rtci::interceptor::TaggedPacket, rtci::interceptor::
             && p.payload.first().is_some_and(|block| block & 0x7F != fec)
         {
             self.seen += 1;
-            if self.seen % self.every == 0 {
+            if self.seen.is_multiple_of(self.every) {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }

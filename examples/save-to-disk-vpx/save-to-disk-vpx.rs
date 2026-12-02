@@ -139,6 +139,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // every example's `run` takes its command-line options flat; a struct would diverge from its siblings
 async fn run(
     mut stop_rx: Receiver<()>,
     host: String,

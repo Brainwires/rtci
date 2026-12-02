@@ -64,7 +64,9 @@ static INDEX: &str = "examples/perfect-negotiation/index.html";
 #[serde(tag = "type")]
 enum SignalingMessage {
     #[serde(rename = "description")]
-    Description { description: RTCSessionDescription },
+    Description {
+        description: Box<RTCSessionDescription>,
+    },
     #[serde(rename = "candidate")]
     Candidate { candidate: RTCIceCandidateInit },
     #[serde(rename = "message")]
@@ -561,7 +563,7 @@ async fn run_peer(
                     negotiation.is_making_offer = false;
 
                     info!("[{}] Sending Offer", role);
-                    let msg = SignalingMessage::Description { description: offer };
+                    let msg = SignalingMessage::Description { description: Box::new(offer) };
                     let json = serde_json::to_string(&msg)?;
 
                     // Send to OTHER Rust peer via relay channel
@@ -637,10 +639,10 @@ async fn run_peer(
                         Ok(signal_msg) => {
                             match signal_msg {
                                 SignalingMessage::Description { description } => {
-                                    let response = negotiation.handle_remote_description_with_response(description, local_addr)?;
+                                    let response = negotiation.handle_remote_description_with_response(*description, local_addr)?;
                                     if let Some(answer) = response {
                                         info!("[{}] Sending Answer", role);
-                                        let msg = SignalingMessage::Description { description: answer };
+                                        let msg = SignalingMessage::Description { description: Box::new(answer) };
                                         let json = serde_json::to_string(&msg)?;
 
                                         // Send to OTHER peer via relay channel
@@ -680,10 +682,10 @@ async fn run_peer(
                 if let Ok(signal_msg) = serde_json::from_str::<SignalingMessage>(&peer_msg) {
                     match signal_msg {
                         SignalingMessage::Description { description } => {
-                            let response = negotiation.handle_remote_description_with_response(description, local_addr)?;
+                            let response = negotiation.handle_remote_description_with_response(*description, local_addr)?;
                             if let Some(answer) = response {
                                 info!("[{}] Sending Answer", role);
-                                let msg = SignalingMessage::Description { description: answer };
+                                let msg = SignalingMessage::Description { description: Box::new(answer) };
                                 let json = serde_json::to_string(&msg)?;
 
                                 // Send to OTHER peer via relay channel

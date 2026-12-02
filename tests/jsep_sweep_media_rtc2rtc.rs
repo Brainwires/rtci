@@ -450,9 +450,9 @@ fn recvonly_and_inactive_endpoints_still_send_rtcp() -> Result<()> {
     world.run_for(Duration::from_millis(500), |_| false);
     let starts = [world.peers[0].written.len(), world.peers[1].written.len()];
     world.run_for(Duration::from_secs(12), |_| false);
-    for i in 0..2 {
+    for (i, start) in starts.into_iter().enumerate() {
         assert!(
-            rtcp_datagrams(&world.peers[i], starts[i]) >= 1,
+            rtcp_datagrams(&world.peers[i], start) >= 1,
             "inactive: peer {i} sent no RTCP"
         );
     }

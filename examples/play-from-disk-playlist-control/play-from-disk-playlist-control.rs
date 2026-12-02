@@ -633,6 +633,7 @@ async fn handle_whep_connection(
 }
 
 /// Run the peer connection event loop
+#[allow(clippy::too_many_arguments)] // each argument is a distinct piece of state `main` built; a struct would only rename them
 async fn run_peer_connection(
     socket: UdpSocket,
     local_addr: std::net::SocketAddr,

@@ -81,7 +81,7 @@ fn a_sack_that_drops_gap_acknowledged_tsns_is_a_renege() -> Result<()> {
     for tsn in [103, 104] {
         let resent = again.iter().find(|c| c.tsn == tsn);
         assert!(
-            resent.is_some_and(|c| c.user_data == Bytes::from(vec![0x5a; 100])),
+            resent.is_some_and(|c| c.user_data == vec![0x5a; 100]),
             "TSN {tsn} retransmitted whole"
         );
     }

@@ -235,7 +235,7 @@ fn a_shutdown_ack_during_setup_is_answered_with_a_reflected_shutdown_complete() 
     let raw = raw_packet(
         a.destination_port,
         a.source_port,
-        0x0DDB_A11,
+        0x00DD_BA11,
         &[raw_chunk(CT_SHUTDOWN_ACK.0, 0, &[])],
     );
     inject(&mut a, now, raw);
@@ -243,7 +243,7 @@ fn a_shutdown_ack_during_setup_is_answered_with_a_reflected_shutdown_complete() 
     assert_eq!(AssociationState::CookieWait, a.state());
     let sent = sent_datagrams(&mut a, now);
     assert_eq!(1, sent.len());
-    assert_eq!(0x0DDB_A11, tag_of(&sent[0]));
+    assert_eq!(0x00DD_BA11, tag_of(&sent[0]));
     assert_eq!(
         vec![raw_chunk(CT_SHUTDOWN_COMPLETE.0, 1, &[])],
         chunks_of(&sent[0]),

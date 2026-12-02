@@ -261,9 +261,12 @@ struct Opened {
     content: Vec<u8>,
 }
 
+/// One plaintext handshake record fragment of a recording: whether the client sent it, and its bytes.
+type Plaintext = (bool, Vec<u8>);
+
 /// Opens every protected record of `recording` with keys made from its recorded secrets,
 /// and checks that sealing what came out gives the recorded bytes back.
-fn open_all(recording: &Recording) -> Result<(Vec<Opened>, Vec<(bool, Vec<u8>)>)> {
+fn open_all(recording: &Recording) -> Result<(Vec<Opened>, Vec<Plaintext>)> {
     let provider = provider();
     let crypto = provider.crypto();
     let suite = suite_of(recording);

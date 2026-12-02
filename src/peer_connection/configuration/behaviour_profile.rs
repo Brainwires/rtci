@@ -164,6 +164,9 @@ const BOTH_DEFAULT_PROFILE_FEATURES: () = ();
 
 #[cfg(all(feature = "chrome-defaults", feature = "performance-defaults"))]
 #[allow(clippy::let_unit_value)]
+// The deprecation warning is the point of this item (a plain build says so); a clippy run over
+// `--all-features` turns both features on on purpose and must not fail on it.
+#[cfg_attr(clippy, allow(deprecated))]
 const _: () = BOTH_DEFAULT_PROFILE_FEATURES;
 
 impl Default for BehaviourProfile {

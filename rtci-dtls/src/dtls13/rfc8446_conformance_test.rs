@@ -137,6 +137,9 @@ impl Hello {
     }
 }
 
+/// Named changes to an [`Answer`], each applied in turn by a test.
+type AnswerChanges = Vec<(&'static str, Box<dyn Fn(&mut Answer)>)>;
+
 /// A ServerHello (or HelloRetryRequest) whose every field can be changed.
 #[derive(Clone)]
 struct Answer {
@@ -741,7 +744,7 @@ fn a_second_client_hello_that_changes_the_suite_is_an_illegal_parameter() -> Res
 /// protocol_version (RFC 9846 section 4.2.3, the next test).
 #[test]
 fn a_server_hello_or_retry_request_with_wrong_fixed_fields_is_an_illegal_parameter() -> Result<()> {
-    let changes: Vec<(&str, Box<dyn Fn(&mut Answer)>)> = vec![
+    let changes: AnswerChanges = vec![
         (
             "session id echo",
             Box::new(|answer: &mut Answer| answer.session_id_echo = vec![1; 32]),
@@ -943,7 +946,7 @@ fn a_server_hello_with_another_suite_than_its_retry_request_is_refused() -> Resu
 /// (sections 4.2.8.2 and 7.4.2): a P-256 point off the curve, an all-zero X25519 secret.
 #[test]
 fn a_server_share_for_another_group_or_of_a_bad_key_is_refused() -> Result<()> {
-    let changes: Vec<(&str, Box<dyn Fn(&mut Answer)>)> = vec![
+    let changes: AnswerChanges = vec![
         (
             "a group without a client share",
             Box::new(|answer: &mut Answer| {

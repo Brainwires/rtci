@@ -22,7 +22,10 @@ fn pair(client: Option<usize>, server: Option<usize>) -> Result<Pair> {
     .complete())
 }
 
-fn connection_ids(pair: &mut Pair) -> ((Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>)) {
+/// A connection's (local, remote) connection ids.
+type IdPair = (Vec<u8>, Vec<u8>);
+
+fn connection_ids(pair: &mut Pair) -> (IdPair, IdPair) {
     let ids = |conn: &crate::conn::DTLSConn| {
         let (local, remote) = conn.connection_ids().expect("a DTLS 1.3 association");
         (local.to_vec(), remote.to_vec())

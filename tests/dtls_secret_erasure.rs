@@ -151,8 +151,8 @@ static ALLOCATOR: Quarantine = Quarantine;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn open_window() {
-    for slot in 0..LIVE_SLOTS {
-        LIVE_ADDRESS[slot].store(0, Ordering::SeqCst);
+    for address in &LIVE_ADDRESS {
+        address.store(0, Ordering::SeqCst);
     }
     LIVE_FULL.store(0, Ordering::SeqCst);
     TRACKING.store(true, Ordering::SeqCst);
@@ -857,8 +857,9 @@ fn configs(
             server = server.with_certificates(vec![certificate.clone()]);
         }
         Auth::Psk => {
-            let callback: Arc<dyn Fn(&[u8]) -> rtci::shared::error::Result<Vec<u8>> + Send + Sync> =
-                Arc::new(|_hint: &[u8]| Ok(plain_psk()));
+            type PskCallback =
+                Arc<dyn Fn(&[u8]) -> rtci::shared::error::Result<Vec<u8>> + Send + Sync>;
+            let callback: PskCallback = Arc::new(|_hint: &[u8]| Ok(plain_psk()));
             client = client
                 .with_psk(Some(callback.clone()))
                 .with_psk_identity_hint(Some(b"device".to_vec()));
