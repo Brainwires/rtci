@@ -1859,8 +1859,7 @@ impl RtcpSessionInterceptor {
             now,
             LOWER_LAYER_OVERHEAD
                 + header.marshal_size()
-                + packet.payload.len()
-                + self.srtp_overhead,
+                + packet.payload.len(),
         );
         self.heard(now, arrival_ssrc, true);
         for &csrc in &header.csrc {
@@ -3492,8 +3491,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpSessionInterceptor {
                         now,
                         LOWER_LAYER_OVERHEAD
                             + packet.header.marshal_size()
-                            + packet.payload.len()
-                            + self.srtp_overhead,
+                            + packet.payload.len(),
                     );
                     // A repair SSRC joins with its first packet.
                     self.sync(now);
