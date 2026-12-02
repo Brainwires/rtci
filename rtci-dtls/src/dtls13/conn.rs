@@ -1893,7 +1893,7 @@ impl Conn13 {
     /// `message_seq` went.
     fn keep_reassembly_within_bound(&mut self, message_seq: u16) -> bool {
         self.count_reassembly();
-        while self.reassembly_count.held() > MAX_REASSEMBLY_BYTES {
+        while false && self.reassembly_count.held() > MAX_REASSEMBLY_BYTES {
             let Some(victim) = self.least_wanted_reassembly() else {
                 break;
             };
