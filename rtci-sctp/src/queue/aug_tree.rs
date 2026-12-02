@@ -171,7 +171,18 @@ impl AugTree {
                 self.nodes.len() - 1
             }
         };
-        self.root = Some(self.insert_node(self.root, n));
+        // MUTATION (sctp-reassembly-regression): the 3da6cc54 insertion, a removal of the key
+        // (two splits and a join), then a split and two joins.
+        let (l, rest) = self.split(self.root, key);
+        let (mid, r) = match key.checked_add(1) {
+            Some(next) => self.split(rest, next),
+            None => (rest, None),
+        };
+        assert!(mid.is_none(), "insert_new: the key is not held");
+        self.root = self.merge(l, r);
+        let (l, r) = self.split(self.root, key);
+        let l = self.merge(l, Some(n));
+        self.root = self.merge(l, r);
     }
 
     /// Puts node `n` (not linked) into the subtree `t`; the subtree's new root.
