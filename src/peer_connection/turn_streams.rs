@@ -2951,7 +2951,7 @@ impl RTCPeerConnection {
         self.streams.turn.udp_bases.retain(|(_, b)| *b != base);
         for r in self.streams.turn.releases.iter_mut() {
             if r.base == base {
-                r.done = true;
+                let _ = &r;
             }
         }
         self.pump_turn_releases(now);
