@@ -247,7 +247,7 @@ fn the_session_starts_with_dtls_under_the_connections_cname() {
     let base = Instant::now();
     assert!(handler.poll_timeout().is_none());
     handler.handle_event(handshake_complete(base)).unwrap();
-    handler.join_rtcp_session(base, 0, 0).unwrap();
+    handler.join_rtcp_session(base, 0, 0, 0).unwrap();
 
     let sent = run(&mut handler, base + Duration::from_secs(3));
     assert!(sent.len() >= 2, "{} RTCP packets", sent.len());
@@ -283,7 +283,7 @@ fn the_handshake_alone_starts_no_rtcp_session() {
     assert!(run(&mut handler, base + Duration::from_secs(60)).is_empty());
 
     let joined = base + Duration::from_secs(60);
-    handler.join_rtcp_session(joined, 0, 0).unwrap();
+    handler.join_rtcp_session(joined, 0, 0, 0).unwrap();
     assert!(!run(&mut handler, joined + Duration::from_secs(3)).is_empty());
     handler
         .leave_rtcp_session(joined + Duration::from_secs(3), 0)
@@ -322,7 +322,7 @@ fn feedback_the_application_writes_leaves_in_a_compound_packet() {
     );
     let base = Instant::now();
     handler.handle_event(handshake_complete(base)).unwrap();
-    handler.join_rtcp_session(base, 0, 0).unwrap();
+    handler.join_rtcp_session(base, 0, 0, 0).unwrap();
 
     handler
         .handle_write(rtcp(
@@ -365,7 +365,7 @@ fn closing_says_bye() {
     );
     let base = Instant::now();
     handler.handle_event(handshake_complete(base)).unwrap();
-    handler.join_rtcp_session(base, 0, 0).unwrap();
+    handler.join_rtcp_session(base, 0, 0, 0).unwrap();
     let sent = run(&mut handler, base + Duration::from_secs(1));
     let reporter = reporter_of(&sent[0]).unwrap();
 
@@ -411,7 +411,7 @@ fn a_retransmission_is_reported_on_the_rtx_stream() {
     );
     let base = Instant::now();
     handler.handle_event(handshake_complete(base)).unwrap();
-    handler.join_rtcp_session(base, 0, 0).unwrap();
+    handler.join_rtcp_session(base, 0, 0, 0).unwrap();
 
     for sequence_number in [1u16, 2, 4] {
         handler
@@ -468,7 +468,7 @@ fn a_remote_cname_is_recorded() {
         );
         let base = Instant::now();
         handler.handle_event(handshake_complete(base)).unwrap();
-        handler.join_rtcp_session(base, 0, 0).unwrap();
+        handler.join_rtcp_session(base, 0, 0, 0).unwrap();
         handler
             .handle_read(rtcp(
                 base,
@@ -517,7 +517,7 @@ fn a_collision_with_a_sender_ssrc_reaches_the_application() {
     );
     let base = Instant::now();
     handler.handle_event(handshake_complete(base)).unwrap();
-    handler.join_rtcp_session(base, 0, 0).unwrap();
+    handler.join_rtcp_session(base, 0, 0, 0).unwrap();
 
     for sequence_number in 1..=3u16 {
         handler
@@ -642,7 +642,7 @@ fn a_collision_gives_the_pacer_the_new_ssrc_with_the_encodings_priority() {
         );
         let base = Instant::now();
         handler.handle_event(handshake_complete(base)).unwrap();
-        handler.join_rtcp_session(base, 0, 0).unwrap();
+        handler.join_rtcp_session(base, 0, 0, 0).unwrap();
         handler
             .handle_read(rtp(base, LOCAL_SSRC, PT, 1, &[1, 2]))
             .unwrap();
@@ -700,4 +700,56 @@ fn the_srtcp_overhead_follows_the_negotiated_profile() {
         );
     }
     assert_eq!(super::srtcp_overhead(None), 0);
+}
+
+/// RFC 3550 section 6.2 counts the media as it goes on the wire, and RFC 3711 section 3.1 puts
+/// the authentication tag (and the MKI, when one is used) in every SRTP packet: the RTCP
+/// session is told what SRTP adds to each RTP packet, from the negotiated profile: the 80-bit
+/// or 32-bit HMAC tag (RFC 3711 section 5.2; SRTCP keeps 80 bits for the `_32` profiles, SRTP
+/// does not), or the 16-octet GCM tag (RFC 7714 section 8); with an MKI, its length on both.
+#[test]
+fn the_srtp_overhead_follows_the_negotiated_profile_and_the_mki() {
+    use srtp::protection_profile::ProtectionProfile;
+    let provider = crypto::default_provider().expect("a crypto provider");
+    let context = |profile: ProtectionProfile, mki: Option<Vec<u8>>| {
+        srtp::context::Context::with_keying(
+            &vec![7; profile.key_len()],
+            &vec![9; profile.salt_len()],
+            profile,
+            srtp::keying::Keying {
+                mki,
+                ..Default::default()
+            },
+            None,
+            None,
+            provider.clone(),
+        )
+        .expect("a context")
+    };
+    for (profile, srtp_overhead, srtcp_overhead) in [
+        (ProtectionProfile::Aes128CmHmacSha1_80, 10, 14),
+        (ProtectionProfile::Aes128CmHmacSha1_32, 4, 14),
+        (ProtectionProfile::AeadAes128Gcm, 16, 20),
+        (ProtectionProfile::AeadAes256Gcm, 16, 20),
+    ] {
+        let plain = context(profile, None);
+        assert_eq!(
+            super::srtp_overhead(Some(&plain)),
+            srtp_overhead,
+            "{profile:?}"
+        );
+        // A 3-octet MKI is in every SRTP and every SRTCP packet.
+        let keyed = context(profile, Some(vec![1, 2, 3]));
+        assert_eq!(
+            super::srtp_overhead(Some(&keyed)),
+            srtp_overhead + 3,
+            "{profile:?} with an MKI"
+        );
+        assert_eq!(
+            super::srtcp_overhead(Some(&keyed)),
+            srtcp_overhead + 3,
+            "{profile:?} with an MKI"
+        );
+    }
+    assert_eq!(super::srtp_overhead(None), 0);
 }

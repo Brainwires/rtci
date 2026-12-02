@@ -12,7 +12,8 @@ Fails when:
   the default a measured alternative was refused for) names no file or test of the repository,
   or names one that does not exist. A backticked ``path/to/file.ext`` must exist, and a
   backticked ``path/to/file.rs::name`` must also have ``fn name`` in that file;
-* a ``queued`` row does not name its branch (a backticked ``conf/...`` or ``fix/...``);
+* a ``queued`` row does not name its branch (a backticked ``conf/...``, ``feat/...`` or
+  ``fix/...``);
 * an entry of `benches/accepted-regressions.toml` names a ledger id that is not a row.
 
 The ledger rows are the rows of every table in `docs/performance.md` whose first header cell is
@@ -40,7 +41,7 @@ PATH_LIKE = re.compile(
     r"^(?P<path>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:rs|md|py|toml|tsv|yml|yaml|sh|txt|json|mjs))"
     r"(?:::(?P<fn>[A-Za-z_][A-Za-z0-9_]*))?$"
 )
-BRANCH = re.compile(r"^(?:conf|fix)/[A-Za-z0-9._/-]+$")
+BRANCH = re.compile(r"^(?:conf|feat|fix)/[A-Za-z0-9._/-]+$")
 
 
 @dataclass
@@ -141,7 +142,7 @@ def check(root: Path) -> list[str]:
         if row.status == "queued":
             branches = [t for c in row.cells for t in BACKTICKED.findall(c) if BRANCH.match(t)]
             if not branches:
-                problems.append(f"{where}: a queued row names its branch (`conf/...` or `fix/...`)")
+                problems.append(f"{where}: a queued row names its branch (`conf/...`, `feat/...` or `fix/...`)")
             continue
         refs = references(row)
         if not refs:
