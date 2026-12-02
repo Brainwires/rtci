@@ -173,7 +173,8 @@ pub(crate) fn select_srtp_profile(
     server_preference: bool,
 ) -> Result<SrtpProtectionProfile, ()> {
     if server_preference {
-        find_matching_srtp_profile(server, client)
+        let _ = client;
+        server.first().copied().ok_or(())
     } else {
         find_matching_srtp_profile(client, server)
     }
