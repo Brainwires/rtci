@@ -144,8 +144,9 @@ pub(crate) struct DeferredList {
 /// Held out of line, behind one pointer in `Association`, which with `all_streams_pending` moved
 /// here keeps rtci 0.6.0's size and field offsets: inline, the 120 bytes of S4 moved the fields
 /// the SACK path uses, and the Gap Ack Block walk measured 19 % slower for the same
-/// instructions and work (run 46887863614;
-/// `sack_gap_cost_test::the_association_keeps_0_6_0_layout`). None of it is used per SACK.
+/// instructions and work (run 46887863614; the bench held the association in its own frame
+/// then, `rtci-sctp/benches/bench.rs` holds it page-aligned on the heap now). None of it is used
+/// per SACK.
 #[derive(Debug, Default)]
 pub(crate) struct EveryStreamIndex {
     /// Counts the streams that began to await draining (`draining_streams`).

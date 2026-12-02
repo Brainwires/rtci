@@ -296,7 +296,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   window last advertised is 0, once, and the zero window renege uses that answer instead of a
   second lookup. Tests: `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
   (counted: 1,303 steps for the bench's first SACK, 303 for it again) and
-  `::the_association_keeps_0_6_0_layout` (with its mutation).
+  `::the_association_stats_keep_0_6_0_size` (with its mutation; the stats alone: a test build's
+  `Association` carries test-only fields, so its size is not the release layout).
 - **A timer no longer builds the local description** (`fix/capacity-slowdown`; a regression of
   the ICE candidate pool before this release). `start_turn_links`, which every `handle_timeout`
   runs (`turn_handle_timeout`), asked `local_description()` whether there was one, and with the
@@ -459,13 +460,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first such SACK, 303 for it again) were 0.6.0's. They are now one boxed `EveryStreamIndex`,
   with `all_streams_pending` moved in beside them; with the stats of `fix/sctp-sack-cost-061`
   (Fixed) `Association` has 0.6.0's 4,416 bytes and field offsets again, and the SACK path's
-  x86_64 code is 0.6.0's but for a hash map stride (`Stream` is 16 bytes smaller). Tests:
-  `sack_gap_cost_test::the_association_keeps_0_6_0_layout` (with its mutation) and
-  `::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else` (counted).
+  x86_64 code is 0.6.0's but for a hash map stride (`Stream` is 16 bytes smaller). Test:
+  `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
+  (counted); the size bound on the whole `Association` this entry first added is gone (it
+  measured the test build; the benches no longer depend on that size, see bench-6-layout).
   `benches/recorded-figures.toml` records the four new `SCTP/reconfig-every-stream-*` benches.
 
 ### Testing
 
+- **The bench gate no longer measures where a fixture or a function landed**
+  (`fix/sctp-bench-layout`, P8). Three changes. (1) The SCTP SACK benches hold their association
+  on the heap at the start of a page (`rtci-sctp/benches/bench.rs` `PageAligned`), not in the
+  bench function's frame, whose size followed `Association`'s: eight bytes more in
+  `AssociationStats` had made `SCTP/sack-duplicate-tsns/*` x1.34 against 0.6.0 for the same SACK
+  instructions (run 46889174082). The workloads are unchanged. (2) `scripts/bench-compare.sh`
+  builds the base with the head's bench source file where the base can build it (a warning
+  says when it cannot; `BENCH_BASE_CODE=own` keeps the base's), so both trees run the same
+  bench code and the same fixture; the S4 every-stream reset benches moved to their own target
+  `rtci-sctp:reconfig` (`benches/reconfig.rs`, same names) so that `rtci-sctp:bench` builds
+  against 0.6.0. (3) A bench slower by the threshold rule after the first two rounds is
+  measured again with the functions shuffled, as a separated one was (`scripts/bench-compare.py`
+  `suspects`): run 46895989309 failed `SCTP/sack-duplicate-tsns/*` (x1.29) and
+  `SCTP/part-candidate-messages/idata-4096` (x1.41) on two rounds of one pair of binaries, while
+  the same code went back to x0.93-1.02 in relinked rounds of other runs (46895977788,
+  46851002321). The figures of the SACK benches in `benches/recorded-figures.toml` were measured
+  with the old fixture. Tests: `scripts/test_bench_compare.py` (class `LayoutBias`).
+  Performance: bench-6-layout
 - **A DTLS 1.3 record benchmark** (`docs/perf-ledger-060`): `DTLS/Record/DTLS-1.3/{AES-128-GCM,
   CHACHA20-POLY1305}/{ring,aws-lc-rs}` in `rtci-dtls/benches/record_protection.rs` sends one
   1200-byte application-data record between two in-memory endpoints with an established DTLS 1.3

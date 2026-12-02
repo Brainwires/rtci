@@ -10,7 +10,9 @@
 # the same name, so one tree's binary was measured as both (a mutation run measured 51.7 us of
 # DTLS setup for base and head alike). Round r runs every benchmark of the base and then of the head
 # for odd r and the other way round for even r, so drift during the job (a neighbour on the host,
-# thermal state) falls on both trees alike.
+# thermal state) falls on both trees alike. Both trees run the head's bench source file where
+# the base can build it, so what the bench itself lays out is the same in both (BENCH_BASE_CODE
+# below).
 #
 # A bench whose trees come out separated after these rounds (every head round beyond every base
 # round, bench-compare.py's second rule, row bench-2 of docs/performance.md) is run again, alone,
@@ -37,6 +39,8 @@
 # round, so a shard can run part of a target: the AWS-LC shard runs only the benchmarks named
 # `.../aws-lc-rs` (the target's ring benchmarks run in another shard, and the provider-less
 # `SRTP/Encrypt/RTP` would measure whichever provider the build makes the default).
+# BENCH_BASE_CODE [head]: `head` builds the base with the head's bench source file (falling back
+# to the base's own, with a warning, when the base cannot build it); `own` keeps the base's.
 # A benchmark target the base does not have (or cannot build) is reported as new, not compared.
 set -euo pipefail
 
@@ -85,6 +89,25 @@ build() { # tree crate bench
 # middle of the bencher line (run 45664707179); the comparison here needs none of it.
 rm -rf "$head_target/criterion" "$base_dir/target/criterion"
 
+# Both trees run the head's bench code where the base builds it (row bench-6-layout of
+# docs/performance.md): the bench target's source file is copied over the base's. What a bench
+# holds in its own frame or builds before the measured loop (the SCTP SACK benches' association)
+# then sits where it sits in the head, and the comparison measures the library alone: with its
+# own bench file, rtci 0.6.1's base measured the same SACK instructions x1.34 slower because the
+# fixture in the bench's frame had moved (runs 46889174082, 46895977788). A base that cannot
+# build the head's file (a bench calls what the base does not have) is built with its own, said
+# in a warning. BENCH_BASE_CODE=own keeps the base's own bench file throughout.
+bench_source() { # crate bench: the bench target's source file, relative to the root
+  (cd "$root" && cargo metadata --no-deps --format-version 1) | python3 -c 'import json, os, sys
+root, crate, bench = sys.argv[1:]
+for package in json.load(sys.stdin)["packages"]:
+    if package["name"] != crate:
+        continue
+    for target in package["targets"]:
+        if target["name"] == bench and "bench" in target["kind"]:
+            print(os.path.relpath(target["src_path"], root))' "$root" "$1" "$2"
+}
+
 base_has=()
 for target in "$@"; do
   crate=${target%%:*} bench=${target#*:}
@@ -92,10 +115,27 @@ for target in "$@"; do
   build "$root" "$crate" "$bench"
   echo "::endgroup::"
   echo "::group::build $target (base)"
-  if build "$base_dir" "$crate" "$bench"; then
+  source_file=
+  if [ "${BENCH_BASE_CODE:-head}" = head ]; then
+    source_file=$(bench_source "$crate" "$bench" || true)
+  fi
+  if [ -n "$source_file" ] && [ -d "$(dirname "$base_dir/$source_file")" ] \
+     && cp "$root/$source_file" "$base_dir/$source_file" && build "$base_dir" "$crate" "$bench"; then
     base_has+=("$target")
+    echo "the base is built with the head's $source_file"
   else
-    echo "the base has no buildable $target: its benchmarks count as new"
+    if [ -n "$source_file" ]; then
+      # The base's own file back (or none, if it had none).
+      git -C "$base_dir" checkout --quiet -- "$source_file" 2>/dev/null || rm -f "$base_dir/$source_file"
+    fi
+    if build "$base_dir" "$crate" "$bench"; then
+      base_has+=("$target")
+      if [ -n "$source_file" ]; then
+        echo "::warning::the base cannot build the head's $source_file; $target is compared with the base's own bench code, whose fixtures may sit elsewhere (layout)"
+      fi
+    else
+      echo "the base has no buildable $target: its benchmarks count as new"
+    fi
   fi
   echo "::endgroup::"
 done

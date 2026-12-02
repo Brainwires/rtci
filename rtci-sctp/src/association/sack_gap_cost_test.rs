@@ -180,7 +180,8 @@ fn the_walk_and_the_coverage_are_the_blocks_taken_once() {
 /// order, the one range walked and, the first time only, each TSN gap-acknowledged: 1,303 steps,
 /// then 303 for the same SACK again, as in rtci 0.6.0. What the bench gate measured slower after
 /// 0.6.0 (x1.19 to x1.35, runs 46887863614 and 46889174082) was not work: it was the layout of
-/// `Association` ([`the_association_keeps_0_6_0_layout`]).
+/// `Association` and where the bench held it ([`the_association_stats_keep_0_6_0_size`];
+/// `rtci-sctp/benches/bench.rs` holds the fixture page-aligned on the heap since).
 #[test]
 fn the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else() -> Result<()> {
     let now = Instant::now();

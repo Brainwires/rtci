@@ -16,7 +16,7 @@ pub struct AssociationStats {
     // The two rare-event counters share 8 bytes: with a ninth u64 field the stats, held inline
     // in `Association`, moved its other fields, and the SACK benches measured x1.19-1.35 against
     // 0.6.0 for the same instructions (`association::sack_gap_cost_test::
-    // the_association_keeps_0_6_0_layout`, run 46889174082). A count saturates at u32::MAX.
+    // the_association_stats_keep_0_6_0_size`, run 46889174082). A count saturates at u32::MAX.
     n_reneged: u32,
     n_closed_window_gap_fills: u32,
 }
