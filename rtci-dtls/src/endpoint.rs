@@ -971,9 +971,7 @@ impl Endpoint {
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
     ) -> Result<Vec<EndpointEvent>> {
-        let result = self.read_datagram(now, remote, ecn, data);
-        self.keep_reassembly_within_bound();
-        result
+        self.read_datagram(now, remote, ecn, data)
     }
 
     fn read_datagram(
