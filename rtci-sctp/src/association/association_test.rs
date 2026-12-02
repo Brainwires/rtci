@@ -1990,8 +1990,10 @@ mod duplicate_report_test;
 #[path = "stream_scheduler_test.rs"]
 mod stream_scheduler_test;
 
-/// A FORWARD-TSN about 2^31 ahead of the cumulative TSN must be handled in time proportional
-/// to what is queued, not to the TSN distance (the old loop stepped one TSN at a time).
+/// A FORWARD-TSN about 2^31 ahead of the cumulative TSN must be handled in work proportional
+/// to what is queued, not to the TSN distance (the old loop stepped one TSN at a time, 2^31
+/// steps). Counted (`interleaving::forward_tsn_steps`: a queued chunk looked at), not timed:
+/// a wall-clock bound flakes on slow runners (S11).
 #[test]
 fn test_handle_forward_tsn_far_ahead_is_bounded() -> Result<()> {
     let mut a = Association::default();
@@ -2001,13 +2003,15 @@ fn test_handle_forward_tsn_far_ahead_is_bounded() -> Result<()> {
         new_cumulative_tsn: target,
         streams: vec![],
     };
-    let start = std::time::Instant::now();
+    let queued = a.payload_queue.len();
+    let before = super::interleaving::forward_tsn_steps();
     a.handle_forward_tsn(&fwdtsn)?;
     assert_eq!(a.peer_last_tsn, target);
+    let steps = super::interleaving::forward_tsn_steps() - before;
+    eprintln!("FORWARD-TSN 2^31 ahead: {steps} steps, {queued} chunks queued");
     assert!(
-        start.elapsed() < std::time::Duration::from_millis(500),
-        "FORWARD-TSN processing took {:?}",
-        start.elapsed()
+        steps <= queued + 1,
+        "FORWARD-TSN processing took {steps} steps for {queued} queued chunks"
     );
     Ok(())
 }
@@ -2294,7 +2298,9 @@ fn test_handle_data_without_user_data_aborts() -> Result<()> {
 
 /// With the peer holding data on every one of 65,535 streams, a DATA chunk costs the same as
 /// with one stream: the receive window and readability are running totals, not a walk over
-/// every stream, and they stay equal to what the streams hold.
+/// every stream, and they stay equal to what the streams hold. Counted (`streams_walked`: every
+/// pass over every stream counts its streams), not timed: a wall-clock bound flakes on slow
+/// runners (S11). A pass per chunk would be about n^2 / 2 = 2^31 streams.
 #[test]
 fn test_many_streams_do_not_make_each_data_chunk_walk_them_all() -> Result<()> {
     let mut a = create_association(TransportConfig::default());
@@ -2302,7 +2308,7 @@ fn test_many_streams_do_not_make_each_data_chunk_walk_them_all() -> Result<()> {
     a.my_max_num_inbound_streams = u16::MAX;
     let n_streams = u16::MAX as u32;
 
-    let start = std::time::Instant::now();
+    let before = super::streams_walked();
     for i in 0..n_streams {
         let d = ChunkPayloadData {
             tsn: a.peer_last_tsn.wrapping_add(1),
@@ -2314,11 +2320,11 @@ fn test_many_streams_do_not_make_each_data_chunk_walk_them_all() -> Result<()> {
         };
         a.handle_data(&d)?;
     }
+    let walked = super::streams_walked() - before;
+    eprintln!("{n_streams} DATA chunks over as many streams: {walked} streams walked");
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(10),
-        "{} DATA chunks over as many streams took {:?}",
-        n_streams,
-        start.elapsed()
+        walked <= n_streams as usize,
+        "{n_streams} DATA chunks over as many streams walked {walked} streams (one pass at most)"
     );
 
     assert_eq!(a.streams.len(), n_streams as usize);

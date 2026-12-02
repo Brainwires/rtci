@@ -99,6 +99,27 @@ pub(crate) const MAX_PENDING_RECONFIG_REQUESTS: usize = 64;
 /// retransmission is answered again without being performed a second time.
 pub(crate) const MAX_COMPLETED_RECONFIG_REQUESTS: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    /// Streams visited by passes over every stream on this thread; see [`streams_walked`].
+    static STREAMS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a pass over `n` streams, every stream of the association: each such pass in the
+/// association's code calls it, so that the cost tests can bound how often a peer makes one
+/// happen (a pass per DATA chunk over 65,535 streams is 2^32 visits).
+fn walk_streams(n: usize) {
+    #[cfg(test)]
+    STREAMS_WALKED.with(|w| w.set(w.get() + n));
+    let _ = n;
+}
+
+/// Streams visited so far on this thread by passes over every stream ([`walk_streams`]).
+#[cfg(test)]
+pub(crate) fn streams_walked() -> usize {
+    STREAMS_WALKED.with(|w| w.get())
+}
+
 /// Re-configuration requests of this side's own that may wait for the one in flight to be
 /// answered (RFC 6525 5.1.1 has one in flight). Past it a peer's reset is still performed and
 /// answered, but this side's own direction is not reset in turn, and the application's
@@ -1366,6 +1387,7 @@ impl Association {
         self.mtu = mtu;
         self.pmdcs = mtu.saturating_sub(COMMON_HEADER_SIZE);
         self.max_payload_size = crate::config::max_payload_size_for_mtu(mtu);
+        walk_streams(self.streams.len());
         for s in self.streams.values_mut() {
             s.max_payload_size = self.max_payload_size;
         }
@@ -1850,6 +1872,7 @@ impl Association {
 
             self.close_all_timers();
 
+            walk_streams(self.streams.len());
             for si in self.streams.keys().cloned().collect::<Vec<u16>>() {
                 self.unregister_stream(si, reason.clone());
             }
