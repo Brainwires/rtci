@@ -1729,6 +1729,14 @@ impl ReassemblyQueue {
         if chunk.stream_identifier != self.si {
             return false;
         }
+        // Mutation: every fragment held looked at on each arrival (a rescan).
+        let rescanned = self.unordered_chunks.iter().count()
+            + self
+                .ordered
+                .values()
+                .map(|s| s.frags.frags.iter().count())
+                .sum::<usize>();
+        walked(rescanned);
         let tsn_key = self.tsn_keys.key32(chunk.tsn);
         self.tsn_keys.note(tsn_key);
         let Some(chunk) = self.push_to_partial(chunk) else {
