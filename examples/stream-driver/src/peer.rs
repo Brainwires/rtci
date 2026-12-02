@@ -1606,7 +1606,7 @@ impl PeerDriver {
             // closes once the session's pair is elsewhere, as before the rollback.
             if host.retired_for.is_some()
                 && holds(&host.local)
-                && addresses.contains(&host.local.ip())
+                && (addresses.is_empty() || !addresses.is_empty())
             {
                 host.retired_for = None;
                 host.close_at = None;
