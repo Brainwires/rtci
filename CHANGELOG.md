@@ -241,6 +241,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+
+- **The answer to an ICE restart no longer lists the candidate of an address the answering
+  host lost** (`fix/answer-withdrawn-candidates`; RFC 8445 sections 5.1.1.4 and 9, RFC 9429
+  section 5.3.1). rtci 0.6.1 and earlier are affected. An answer to a restart lists the
+  candidates the restart keeps, written into it when it is created; a `PeerDriver` learns of the
+  restart only once the answer is set and its gathering begins, and then withdraws the candidate
+  of an address the host no longer has (`withdraw_local_candidates_of_base`). The answer read
+  back (`local_description`, what an application that does not trickle sends) still had the
+  withdrawn candidate's line, and its default destination (ParolNet PR #72: an answerer moved
+  from 127.0.0.1 and ::1 to ::1 answered with both). A description read back now leaves out the
+  lines of candidates withdrawn since it was created, its `m=` / `c=` follow the candidates still
+  signalled, and an offer or answer created after a withdrawal does not list the withdrawn
+  candidate. Tests: `src/peer_connection/mod.rs::a_restart_answer_read_back_leaves_out_a_candidate_withdrawn_after_it`,
+  `examples/stream-driver/tests/engine_gathering.rs::a_restart_answer_lists_only_the_addresses_the_host_has_now`.
+- **`rtci-sctp`: the SACK benches are back at 0.6.0's figures** (`fix/sctp-sack-cost-061`).
+  The counter `AssociationStats::get_num_closed_window_gap_fills` (above) was a fourteenth u64
+  in the stats `Association` holds inline; the bench gate measured
+  `SCTP/sack-duplicate-tsns/{1000,4000}-x300` x1.34 against 0.6.0 (run 46889174082), though the
+  SACK path's instructions were 0.6.0's except for field offsets and its work the same. The
+  renege count and the new count now share 8 bytes (u32 each, saturating; the getters still
+  return u64), so `Association` and its stats keep 0.6.0's size and layout, and the SACK path
+  is 0.6.0's code. A DATA chunk looks up the largest TSN received for the count only while the
+  window last advertised is 0, once, and the zero window renege uses that answer instead of a
+  second lookup. Tests: `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
+  (counted: 1,303 steps for the bench's first SACK, 303 for it again) and
+  `::the_association_stats_keep_0_6_0_size` (with its mutation; the stats alone: a test build's
+  `Association` carries test-only fields, so its size is not the release layout).
+- **A timer no longer builds the local description** (`fix/capacity-slowdown`; a regression of
+  the ICE candidate pool before this release). `start_turn_links`, which every `handle_timeout`
+  runs (`turn_handle_timeout`), asked `local_description()` whether there was one, and with the
+  pool it asked twice: each call parses the stored SDP, adds the local candidates and marshals
+  it again (`populate_local_candidates`). The capacity instrument
+  (`tests/capacity_instrument.rs`), whose virtual-time loop fires both peers' timers at every
+  step, no longer finished in the capacity-compare job's 150 minutes (its gate cells took 110
+  minutes against 32 to 50 on 0.6.0). It now reads whether there is one from the stored
+  descriptions (`has_local_description`), so a timer of a connected call builds none (0.6.0
+  built one per timer, too). Test `timer_cost_test` counts the descriptions built in 4000 timer
+  wake-ups of a connected audio and video call: none.
+
 - **The pair data goes on before the nomination loses consent as a nominated pair does**
   (`fix/early-pair-consent`; RFC 7675 section 5.1, W3C webrtc-pc 5.6.4; audit rows
   RFC7675-5.1-2, RFC7675-5.1-9, RFC7675-5.1-15, WEBRTC-5.6.4-2, WEBRTC-5.6.4-3,
