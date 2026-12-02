@@ -140,10 +140,12 @@ pub(crate) struct DeferredList {
 }
 
 /// What the resets of every stream (RFC 6525 5.2.2, 5.2.7) visit instead of every stream
-/// (perf-1 follow-up, S4). Held out of line, behind one pointer in `Association`: inline these
-/// 120 bytes moved the fields the SACK path uses to other offsets, and the Gap Ack Block walk
-/// measured 19 % slower for the same instructions (`handoff/sctp-sack-cost.md`, run
-/// 46887863614). None of it is used per SACK.
+/// (perf-1 follow-up, S4), and the count of streams the reset of every stream leaves pending.
+/// Held out of line, behind one pointer in `Association`, which with `all_streams_pending` moved
+/// here keeps rtci 0.6.0's size and field offsets: inline, the 120 bytes of S4 moved the fields
+/// the SACK path uses, and the Gap Ack Block walk measured 19 % slower for the same
+/// instructions and work (run 46887863614;
+/// `sack_gap_cost_test::the_association_keeps_0_6_0_layout`). None of it is used per SACK.
 #[derive(Debug, Default)]
 pub(crate) struct EveryStreamIndex {
     /// Counts the streams that began to await draining (`draining_streams`).
@@ -161,6 +163,8 @@ pub(crate) struct EveryStreamIndex {
     /// The streams whose outgoing Stream Sequence Number or Message Identifiers may be past 0
     /// (a superset): what a performed reset of every stream visits as well.
     pub(super) outgoing_numbered: BTreeSet<StreamId>,
+    /// The streams whose outgoing reset `Association::all_streams_reset` leaves pending.
+    pub(super) all_streams_pending: usize,
 }
 
 /// What a received RE-CONFIG chunk is answered with.
@@ -1709,7 +1713,7 @@ impl Association {
                 .streams
                 .values()
                 .all(|s| s.sequence_number == 0 && !s.reset_pending_under(all));
-            let counted = self.all_streams_pending == 0
+            let counted = self.every_stream.all_streams_pending == 0
                 && self.maybe_touched.iter().all(|id| {
                     self.streams
                         .get(id)
@@ -1723,7 +1727,7 @@ impl Association {
                         s.generation < generation && s.pending_clock < clock
                     }))
                     .count(),
-                self.all_streams_pending,
+                self.every_stream.all_streams_pending,
                 "streams pending for every-stream reset"
             );
         }
@@ -1748,7 +1752,7 @@ impl Association {
         let markers_left = self.pending_queue.push_reset_group(rsn);
         self.reset_flag_clock += 1;
         self.all_streams_reset = Some((self.next_stream_generation, self.reset_flag_clock));
-        self.all_streams_pending = self.streams.len();
+        self.every_stream.all_streams_pending = self.streams.len();
         let waiting = IncomingResetWaiting {
             streams: vec![],
             markers_left,
@@ -1768,7 +1772,7 @@ impl Association {
     /// Whether no stream has a Stream Sequence Number past 0 or an outgoing reset pending.
     /// The streams of `maybe_touched` found with neither leave it, each once.
     fn no_stream_touched(&mut self) -> bool {
-        if self.all_streams_pending > 0 {
+        if self.every_stream.all_streams_pending > 0 {
             return false;
         }
         let mut untouched = vec![];
@@ -1808,7 +1812,7 @@ impl Association {
             return;
         };
         if covered {
-            self.all_streams_pending -= 1;
+            self.every_stream.all_streams_pending -= 1;
         }
         self.reset_flag_clock += 1;
         s.outgoing_reset_pending = pending;
@@ -2124,7 +2128,7 @@ impl Association {
             // generation still says which streams it reset (`reset_started_under`).
             self.all_streams_reset = Some((generation, 0));
         }
-        self.all_streams_pending = 0;
+        self.every_stream.all_streams_pending = 0;
         let mut ids = std::mem::take(&mut self.every_stream.reset_flagged);
         if success {
             ids.append(&mut std::mem::take(

@@ -530,8 +530,6 @@ pub struct Association {
     all_streams_reset: Option<(u64, u64)>,
     /// Counts the changes of `StreamState::outgoing_reset_pending` and of `all_streams_reset`.
     reset_flag_clock: u64,
-    /// The streams whose outgoing reset `all_streams_reset` leaves pending.
-    all_streams_pending: usize,
     /// The streams that may have a Stream Sequence Number past 0 or an outgoing reset
     /// pending set on their own (a superset; see `Association::no_stream_touched`).
     maybe_touched: BTreeSet<StreamId>,
@@ -876,7 +874,6 @@ impl Default for Association {
             deferred_listing: FxHashMap::default(),
             all_streams_reset: None,
             reset_flag_clock: 0,
-            all_streams_pending: 0,
             maybe_touched: BTreeSet::new(),
             orphans_dropped: 0,
             last_orphan_tsn: None,
@@ -1980,7 +1977,7 @@ impl Association {
             debug!("[{}] unregister_stream {}", self.side, stream_identifier);
             self.pending_queue.stream_closed(stream_identifier);
             if self.covered_by_all_streams_reset(&s) {
-                self.all_streams_pending -= 1;
+                self.every_stream.all_streams_pending -= 1;
             }
             self.closed_stream_bytes_dequeued
                 .insert(stream_identifier, s.bytes_dequeued);
@@ -4024,14 +4021,16 @@ impl Association {
         // takes then is acknowledged at once.
         let window_was_closed = self.last_advertised_window == 0;
         let mut taken_through_closed_window = false;
-        if can_push
+        // RFC 9260 6.2's case for the zero window renege: a new chunk below the largest TSN
+        // received while the window last advertised was 0. Looked up once, only with the
+        // window closed; counted whether or not the renege is taken, which uses it below.
+        let fills_gap_through_closed_window = can_push
             && window_was_closed
             && self
                 .payload_queue
                 .get_last_tsn_received()
-                .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn))
-        {
-            // RFC 9260 6.2's case for the zero window renege, whether or not it is taken.
+                .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn));
+        if fills_gap_through_closed_window {
             self.stats.inc_closed_window_gap_fills();
         }
         if can_push {
@@ -4046,13 +4045,7 @@ impl Association {
                 // free (`advertised_window`), and a sender stopped by that a_rwnd sends nothing
                 // more that would use the rest. Not taken past one inbound message beyond the
                 // buffer, as below.
-                let renege = if self.zero_window_renege
-                    && window_was_closed
-                    && self
-                        .payload_queue
-                        .get_last_tsn_received()
-                        .is_some_and(|last_tsn| sna32lt(d.tsn, last_tsn))
-                {
+                let renege = if self.zero_window_renege && fills_gap_through_closed_window {
                     let held = self.bytes_in_reassembly_queues();
                     let limit = self.max_receive_buffer_size as usize
                         + self.max_receive_message_size as usize;
@@ -5550,7 +5543,7 @@ impl Association {
         if let Some(old) = &replaced
             && self.covered_by_all_streams_reset(old)
         {
-            self.all_streams_pending -= 1;
+            self.every_stream.all_streams_pending -= 1;
         }
         let replaced_bytes = replaced.map_or(0, |old| old.get_num_bytes_in_reassembly_queue());
         self.pending_queue.stream_opened(stream_identifier);

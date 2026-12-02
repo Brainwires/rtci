@@ -285,6 +285,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`rtci-sctp`: the SACK benches are back at 0.6.0's figures** (`fix/sctp-sack-cost-061`).
+  The counter `AssociationStats::get_num_closed_window_gap_fills` (above) was a fourteenth u64
+  in the stats `Association` holds inline; the bench gate measured
+  `SCTP/sack-duplicate-tsns/{1000,4000}-x300` x1.34 against 0.6.0 (run 46889174082), though the
+  SACK path's instructions were 0.6.0's except for field offsets and its work the same. The
+  renege count and the new count now share 8 bytes (u32 each, saturating; the getters still
+  return u64), so `Association` and its stats keep 0.6.0's size and layout, and the SACK path
+  is 0.6.0's code. A DATA chunk looks up the largest TSN received for the count only while the
+  window last advertised is 0, once, and the zero window renege uses that answer instead of a
+  second lookup. Tests: `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
+  (counted: 1,303 steps for the bench's first SACK, 303 for it again) and
+  `::the_association_keeps_0_6_0_layout` (with its mutation).
+- **A timer no longer builds the local description** (`fix/capacity-slowdown`; a regression of
+  the ICE candidate pool before this release). `start_turn_links`, which every `handle_timeout`
+  runs (`turn_handle_timeout`), asked `local_description()` whether there was one, and with the
+  pool it asked twice: each call parses the stored SDP, adds the local candidates and marshals
+  it again (`populate_local_candidates`). The capacity instrument
+  (`tests/capacity_instrument.rs`), whose virtual-time loop fires both peers' timers at every
+  step, no longer finished in the capacity-compare job's 150 minutes (its gate cells took 110
+  minutes against 32 to 50 on 0.6.0). It now reads whether there is one from the stored
+  descriptions (`has_local_description`), so a timer of a connected call builds none (0.6.0
+  built one per timer, too). Test `timer_cost_test` counts the descriptions built in 4000 timer
+  wake-ups of a connected audio and video call: none.
 - **ICE-TCP: two connections of one simultaneous-open 5-tuple converge on one** (`feat/may-speedups`;
   RFC 6544 section 7.1, "if none yet exists, for the 5-tuple", sections 8 and 9.2; audit rows
   RFC6544-8-2, RFC6544-9.2-3, RFC6544-9.2-2 (`missing` to `partial`)). When both ends'
@@ -433,10 +456,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SCTP/sack-overlapping-blocks/{1000,4000}-x300` x1.19 slower than in 0.6.0 (10.49 µs to
   12.50 µs, every round beyond, the shuffled-layout rounds included; run 46887863614), although
   the SACK path's instructions (only field offsets differ) and its work (1,303 steps for the
-  first such SACK, 303 for it again, at both commits) were 0.6.0's. They are now one boxed
-  `EveryStreamIndex`; `Association` is 0.6.0's 4,416 bytes plus that pointer and the new
-  counter's 8 bytes. Tests: `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
-  (counted) and `::the_every_stream_index_stays_out_of_line` (size bound, with its mutation).
+  first such SACK, 303 for it again) were 0.6.0's. They are now one boxed `EveryStreamIndex`,
+  with `all_streams_pending` moved in beside them; with the stats of `fix/sctp-sack-cost-061`
+  (Fixed) `Association` has 0.6.0's 4,416 bytes and field offsets again, and the SACK path's
+  x86_64 code is 0.6.0's but for a hash map stride (`Stream` is 16 bytes smaller). Tests:
+  `sack_gap_cost_test::the_association_keeps_0_6_0_layout` (with its mutation) and
+  `::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else` (counted).
   `benches/recorded-figures.toml` records the four new `SCTP/reconfig-every-stream-*` benches.
 
 ### Testing
