@@ -218,6 +218,11 @@ pub(crate) struct DtlsTransport {
     /// (`SettingEngineBuilder::with_dtls_flight_interval`).
     pub(crate) flight_interval_rule:
         crate::peer_connection::configuration::setting_engine::DtlsFlightInterval,
+    /// Whether this side, as the DTLS server, runs the cookie exchange (HelloVerifyRequest in
+    /// DTLS 1.2, a HelloRetryRequest with a cookie in DTLS 1.3) before it answers a
+    /// ClientHello (`SettingEngineBuilder::with_dtls_cookie_exchange`). Off by default: the
+    /// association runs over ICE, which has checked the client's address already.
+    pub(crate) cookie_exchange: bool,
     /// When the current association's handshake began on this side: the client's first
     /// flight, or the first handshake datagram the server read. `None` once it completed.
     pub(crate) handshake_began: Option<std::time::Instant>,
@@ -412,6 +417,7 @@ impl DtlsTransport {
             srtp_negotiated: None,
             flight_interval: None,
             flight_interval_rule: Default::default(),
+            cookie_exchange: false,
             handshake_began: None,
             rekeying_handshake_time: None,
 
@@ -662,6 +668,15 @@ impl DtlsTransport {
             // pair from ICE starts from 1.5 times that instead (`DtlsHandler`); the
             // libwebrtc rule (`DtlsFlightInterval`) from 50 ms, or twice the round trip.
             .with_flight_interval(self.flight_interval_rule.initial(None))
+            // RFC 9147 section 5.1 (RFC 6347 section 4.2.1): "If the server is being operated
+            // in an environment where amplification is not a problem, e.g., where ICE
+            // [RFC8445] has been used to establish bidirectional connectivity, the server MAY
+            // be configured not to perform a cookie exchange." The association runs over ICE
+            // and takes datagrams only from the remote candidate of a valid pair, an address a
+            // check of this agent was answered from with the peer's password (RFC 8445
+            // section 12.2, `IceHandler`): the return routability the cookie proves. Without
+            // it the server answers the first ClientHello, one round trip less.
+            .with_cookie_exchange(self.cookie_exchange)
             .with_connection_id(self.connection_id_length.or(Some(0)))
             // RFC 8835 section 3.5 (RFC 8833 section 2): a client offers both WebRTC
             // identifiers, a server selects `webrtc`; it never promises the media

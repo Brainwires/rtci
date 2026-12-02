@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **A peer connection's DTLS server answers the first ClientHello: no cookie exchange over
+  ICE, one round trip less per handshake** (`feat/fast-setup-1`; RFC 9147 section 5.1, RFC 6347
+  section 4.2.1; audit rows RFC9147-5.1-7, RFC6347-4.2.1-15). The peer connection's DTLS server
+  (the offerer, as a rule: an answer to `actpass` takes `active`) answered every first
+  ClientHello with a HelloRetryRequest carrying a cookie (DTLS 1.3) or a HelloVerifyRequest
+  (DTLS 1.2), and the client sent its ClientHello again. RFC 9147 section 5.1: "If the server is
+  being operated in an environment where amplification is not a problem, e.g., where ICE
+  [RFC8445] has been used to establish bidirectional connectivity, the server MAY be configured
+  not to perform a cookie exchange." The connection's DTLS server takes datagrams only from the
+  remote candidate of a valid pair, an address an ICE check was answered from with the peer's
+  password (RFC 8445 section 12.2), which is what the cookie proves. libwebrtc's server never
+  runs the exchange (BoringSSL `ssl/tls13_server.cc` `do_send_hello_retry_request`: "Although a
+  server could HelloRetryRequest with PAKEs to request a cookie, we never do so"; no
+  HelloVerifyRequest is built anywhere in `ssl/`; BoringSSL `main` at `18d1ab4f`, 2026-12-02).
+  Now the ClientHello (about 1.4 KB with the post-quantum key share) is sent once and the
+  connection is up at least one round trip sooner, to DTLS `connected` and to an open data
+  channel. `SettingEngineBuilder::with_dtls_cookie_exchange(true)` and the `StrictRfc` profile
+  keep the exchange; `rtci-dtls` used on its own keeps it on by default
+  (`ConfigBuilder::with_cookie_exchange`), as RFC 9147 section 5.1's "The default SHOULD be that
+  the exchange is performed" asks of a server that knows nothing of its transport. A client is
+  prepared for the exchange either way. New: `SettingEngineBuilder::with_dtls_cookie_exchange`,
+  behaviour-profile row `dtls.cookie-exchange`. Tests: `tests/dtls_cookie_exchange_rtc2rtc.rs`.
+  Performance: dtls-cookie-over-ice
+
 - **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
   12.5: "Over UDP, the padding is not required but MAY be included"; audit row RFC8656-12.5-4).
   0 to 3 bytes less per relayed packet; over TCP and TLS it stays padded (a MUST). libwebrtc

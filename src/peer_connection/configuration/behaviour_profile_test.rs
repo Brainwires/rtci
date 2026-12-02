@@ -237,6 +237,12 @@ fn a_default_peer_connection_carries_its_profiles_values() -> shared::error::Res
             pc.setting_engine.dtls_flight_interval,
             "{profile}"
         );
+        // The DTLS server runs the cookie exchange by the profile's rule.
+        assert_eq!(
+            pc.dtls_transport().cookie_exchange,
+            pc.setting_engine.dtls_cookie_exchange,
+            "{profile}"
+        );
     }
     Ok(())
 }
