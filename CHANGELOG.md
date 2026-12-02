@@ -57,6 +57,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Congestion control feedback received counts against the RTCP bandwidth with its UDP and IP
+  headers** (`fix/rtcp-share-low-rate`; RFC 3550 6.2: "Bandwidth calculations for control and
+  data traffic include lower-layer transport and network protocols (e.g., UDP and IP)"; audit
+  row RFC3550-6.2-1). With `rtcp.congestion-feedback-in-budget` (the `Performance` profile) the
+  regular reports space out to what the RTCP bandwidth leaves after the feedback. The side that
+  sends the feedback counted each reduced-size packet whole (28 octets of UDP and IPv4, the
+  SRTCP fields); the side that receives it, the media sender, counted it 28 octets short, so at
+  24 kbit/s of audio it saw 180 instead of 236 octets a second of feedback and sent its regular
+  reports every 2.5 s instead of the five seconds its peer keeps. The RTCP share of that call
+  (SRTCP over SRTP octets) sat at 5.0% (mean of 8 seeded 60 s calls 0.05003, CI run
+  46863158205); the unit test's figures give 4.82% (5.17% before). The default profile does not
+  space its reports by the feedback and is unchanged. Test:
+  `rtcp_session::tests::congestion_feedback_received_counts_against_the_rtcp_budget_as_sent`.
+
 - **An ICE restart no longer offers the candidates of an address the host has lost**
   (`fix/driver-host-priority`; RFC 8445 sections 5.1.1.1, 5.1.1.4 and 9; W3C webrtc-pc
   `restartIce`; audit rows RFC8445-9-2, RFC8445-5.1.1.4-3, RFC8445-5.1.1.1-1). A restart keeps

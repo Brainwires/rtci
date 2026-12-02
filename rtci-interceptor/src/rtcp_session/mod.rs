@@ -1965,13 +1965,22 @@ impl RtcpSessionInterceptor {
             .map(|packet| packet.marshal_size())
             .sum();
         if feedback > 0 {
-            // A reduced-size packet's SRTCP fields are the feedback's own.
+            // A reduced-size packet is the feedback's own datagram: it counts whole, its UDP
+            // and IP headers (RFC 3550 6.2: "Bandwidth calculations for control and data
+            // traffic include lower-layer transport and network protocols") and SRTCP fields
+            // included, as the peer counted it when it sent it at once (`send`). Without the
+            // lower layers the media sender saw 28 octets a packet less feedback than its peer
+            // and spent the difference on regular reports.
             let reduced = !packets.iter().any(|packet| {
                 let any = packet.as_any();
                 any.is::<SenderReport>() || any.is::<ReceiverReport>()
             });
-            let overhead = if reduced { self.srtcp_overhead } else { 0 };
-            self.congestion_feedback_rate.add(now, feedback + overhead);
+            let octets = if reduced {
+                wire_size(packets) + self.srtcp_overhead
+            } else {
+                feedback
+            };
+            self.congestion_feedback_rate.add(now, octets);
         }
 
         for packet in packets {
@@ -3841,6 +3850,142 @@ mod tests {
         peer.avg_rtcp_size = 1000.0;
         peer.observe_rtcp(now, &sent[0]);
         assert!((peer.avg_rtcp_size - expected).abs() < 1e-9);
+    }
+
+    /// RFC 3550 6.2 ("Bandwidth calculations for control and data traffic include lower-layer
+    /// transport and network protocols (e.g., UDP and IP)") under
+    /// `with_congestion_feedback_in_budget` (the `Performance` behaviour profile), at the
+    /// figures of the 24 kbit/s audio call of `tests/rtcp_rate_trace_rtc2rtc.rs`: 50 RTP
+    /// packets a second of 78 octets (88 as SRTP, 106 with UDP and IPv4: 42.4 kbit/s, so 265
+    /// octets a second of RTCP), reduced-size transport-wide feedback every 500 ms
+    /// (`cc.feedback-max-interval`) of 76 octets (90 as SRTCP, 118 on the wire), regular
+    /// reports of 108 octets on the wire. The media sender counts the feedback it receives as
+    /// its peer counted it when it sent it, 236 octets a second, and the 29 left for two
+    /// members' regular reports give 7.4 s, held to five (RFC 4585 section 5): both sides
+    /// report every five seconds. Before, the receiving side left out the UDP and IP headers
+    /// (180 octets a second), and its regular reports ran every 2.54 s on the 85 it thought
+    /// were left. The share the call measures (SRTCP over SRTP octets) is then 4.82%, against
+    /// 5.17% with the sender at 2.54 s; with UDP and IP counted (RFC 3550's form) it is 5.27%,
+    /// which the floors set (feedback every 500 ms alone is 4.45%), not the interval.
+    #[test]
+    fn congestion_feedback_received_counts_against_the_rtcp_budget_as_sent() {
+        use rtcp::transport_feedbacks::transport_layer_cc::{
+            PacketStatusChunk, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,
+        };
+        const SESSION: u64 = 42_400;
+        const REGULAR: f64 = 108.0;
+        let base = Instant::now();
+        let build = || {
+            RtcpSessionBuilder::new()
+                .with_t_rr_interval(Duration::from_secs(1))
+                .with_congestion_feedback_in_budget(true)
+                .with_reduced_size(true)
+                .with_bandwidth(RtcpBandwidth {
+                    session: Some(SESSION),
+                    ..Default::default()
+                })
+                .build()
+        };
+        let feedback = |n: u32| -> Vec<Box<dyn rtcp::Packet>> {
+            vec![boxed(TransportLayerCc {
+                sender_ssrc: 0x2222,
+                media_ssrc: 0x1111,
+                base_sequence_number: (n * 25) as u16,
+                packet_status_count: 25,
+                reference_time: n,
+                fb_pkt_count: n as u8,
+                packet_chunks: vec![
+                    PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                        type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+                        packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
+                        run_length: 1,
+                    });
+                    28
+                ],
+                recv_deltas: vec![],
+            })]
+        };
+        assert_eq!(76, feedback(0)[0].marshal_size());
+
+        // The media sender: one audio SSRC, SRTCP.
+        let mut session = build();
+        session.bind_local_stream(&StreamInfo {
+            ssrc: 0x1111,
+            clock_rate: 48_000,
+            mime_type: "audio/opus".to_owned(),
+            ..Default::default()
+        });
+        session.control(base, &RtcpSessionControl::SrtcpOverhead(14));
+        session.control(base, &RtcpSessionControl::Cname("cname".to_owned()));
+        session.control(base, &RtcpSessionControl::Start);
+        while session.poll_write().is_some() {}
+        // The receiver, which sends the feedback at once (`send_congestion_feedback`).
+        let mut peer = build();
+        peer.control(base, &RtcpSessionControl::SrtcpOverhead(14));
+        peer.control(base, &RtcpSessionControl::Cname("peer".to_owned()));
+        peer.control(base, &RtcpSessionControl::Start);
+        while peer.poll_write().is_some() {}
+
+        for n in 0..=8u32 {
+            let now = base + Duration::from_millis(500) * n;
+            session.observe_rtcp(now, &feedback(n));
+            peer.outside_budget = true;
+            peer.send(now, feedback(n));
+            peer.outside_budget = false;
+        }
+        // A quarter second after the last: four packets inside the two-second window.
+        let at = base + Duration::from_millis(4250);
+        session
+            .handle_write(TaggedPacket {
+                now: at,
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+                    header: rtp::header::Header {
+                        version: 2,
+                        ssrc: 0x1111,
+                        payload_type: 111,
+                        ..Default::default()
+                    },
+                    payload: vec![0u8; 66].into(),
+                })),
+            })
+            .unwrap();
+        while session.poll_write().is_some() {}
+        session.regular_size = REGULAR;
+
+        // 265 octets a second of RTCP; the sender and the receiver are its two members, the
+        // sender sent.
+        let (rtcp_bw, _) = session.own_rtcp_bandwidth(at);
+        assert!((rtcp_bw - 265.0).abs() < 1e-9, "{rtcp_bw}");
+        assert_eq!(2, session.member_count());
+        let index = session.local_index(0x1111).expect("the audio SSRC");
+        assert!(session.we_sent(index, at));
+
+        // The feedback, as received and as sent: four packets of 118 octets in two seconds.
+        let received = session.congestion_feedback_rate.bits_per_second(at) / 8.0;
+        let sent = peer.congestion_feedback_rate.bits_per_second(at) / 8.0;
+        assert!((sent - 236.0).abs() < 1e-9, "sent {sent}");
+        assert!(
+            (received - sent).abs() < 1e-9,
+            "received {received}, sent {sent}"
+        );
+
+        // 29 octets a second left: 2 x 108 / 29 = 7.4 s, held to five seconds.
+        let t_rr = session.effective_t_rr_interval(index, at);
+        assert!((t_rr - 5.0).abs() < 1e-9, "T_rr_interval {t_rr}");
+
+        // The long-run RTCP of the call at these figures: the feedback and both members'
+        // regular reports (RFC 4585 3.5.3 draws each wait over [0.5, 1.5] T_rr_interval, a
+        // mean of T_rr_interval).
+        let rtcp = received + 2.0 * REGULAR / t_rr;
+        let rfc_share = rtcp / (SESSION as f64 / 8.0);
+        assert!((rfc_share - 279.2 / 5300.0).abs() < 1e-9, "{rfc_share}");
+        // As the call test measures it: SRTCP over SRTP octets, no UDP and IP.
+        let packets = 2.0 + 2.0 / t_rr;
+        let srtp = 50.0 * 88.0;
+        let wire_share = (rtcp - LOWER_LAYER_OVERHEAD as f64 * packets) / srtp;
+        assert!((wire_share - 212.0 / 4400.0).abs() < 1e-9, "{wire_share}");
+        assert!(wire_share < 0.05, "{wire_share}");
     }
 
     /// RFC 4585 6.1: the packet sender of a feedback message is rewritten, whatever its type.
