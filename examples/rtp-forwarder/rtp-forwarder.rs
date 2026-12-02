@@ -92,7 +92,7 @@ pub struct RtcpForwarderInterceptor {
 }
 
 /// Whether an RTCP packet is a request for a keyframe.
-fn is_keyframe_request(packet: &Box<dyn rtci::rtcp::Packet>) -> bool {
+fn is_keyframe_request(packet: &dyn rtci::rtcp::Packet) -> bool {
     let payload = packet.as_any();
     payload.is::<PictureLossIndication>() || payload.is::<FullIntraRequest>()
 }
@@ -108,7 +108,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpForwarderInterceptor {
         if let Packet::Rtcp(packets) = &msg.message.packet {
             let requests: Vec<Box<dyn rtci::rtcp::Packet>> = packets
                 .iter()
-                .filter(|packet| is_keyframe_request(packet))
+                .filter(|packet| is_keyframe_request(packet.as_ref()))
                 .cloned()
                 .collect();
             if requests.is_empty() {

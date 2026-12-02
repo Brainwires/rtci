@@ -121,6 +121,8 @@ enum Object {
     /// An ECDHE key exchange, completed with the peer's public key when the object is
     /// finished (after the live search); the shared secret it gives must be `expected`
     /// (complemented).
+    // Built only by the `test-support` test below; the other builds see it unused.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     Exchange {
         exchange: Option<Box<dyn ActiveKeyExchange>>,
         peer_public: Vec<u8>,

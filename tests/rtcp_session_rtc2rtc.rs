@@ -980,10 +980,14 @@ fn a_pli_arrives_from_the_receivers_own_ssrc() -> Result<()> {
     // (a NACK, say) already went out since the last Regular one (`allow_early` is false until
     // then, and that Regular packet is put off to `tp + 2 * T_rr`), with the next Regular
     // packet, a randomised interval away. Either way it arrives, once.
-    let is_pli =
-        |packet: &Box<dyn rtci::rtcp::Packet>| packet.as_any().is::<PictureLossIndication>();
+    let is_pli = |packet: &dyn rtci::rtcp::Packet| packet.as_any().is::<PictureLossIndication>();
     let deadline = now + Duration::from_secs(20);
-    while world.now < deadline && !world.peers[0].read_rtcp.iter().any(is_pli) {
+    while world.now < deadline
+        && !world.peers[0]
+            .read_rtcp
+            .iter()
+            .any(|packet| is_pli(packet.as_ref()))
+    {
         let next = world.now + Duration::from_millis(100);
         world.run_until(next)?;
     }
@@ -2594,16 +2598,23 @@ fn a_key_frame_request_reaches_an_application_with_an_empty_registry() -> Result
                 media_ssrc: ssrc,
             })],
         )?;
-    let is_pli =
-        |packet: &Box<dyn rtci::rtcp::Packet>| packet.as_any().is::<PictureLossIndication>();
+    let is_pli = |packet: &dyn rtci::rtcp::Packet| packet.as_any().is::<PictureLossIndication>();
     let deadline = now + Duration::from_secs(20);
     world.pump()?;
-    while world.now < deadline && !world.peers[0].read_rtcp.iter().any(is_pli) {
+    while world.now < deadline
+        && !world.peers[0]
+            .read_rtcp
+            .iter()
+            .any(|packet| is_pli(packet.as_ref()))
+    {
         let next = world.now + Duration::from_millis(100);
         world.run_until(next)?;
     }
     assert!(
-        world.peers[0].read_rtcp.iter().any(is_pli),
+        world.peers[0]
+            .read_rtcp
+            .iter()
+            .any(|packet| is_pli(packet.as_ref())),
         "the PLI was delivered"
     );
     Ok(())

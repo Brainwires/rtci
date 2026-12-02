@@ -1085,7 +1085,7 @@ fn with_the_default_helper_the_amount_of_fec_follows_the_reported_loss() -> Resu
     // every retransmission.
     const QUIET: u16 = 50;
     const FRAMES: u16 = 200;
-    let lossy = |frame: u16| frame >= QUIET && frame % 4 == 0;
+    let lossy = |frame: u16| frame >= QUIET && frame.is_multiple_of(4);
     let mut fec_by_frame = vec![0usize; usize::from(FRAMES)];
     for frame in 0..FRAMES {
         if lossy(frame) {

@@ -1184,7 +1184,7 @@ fn get_rids_orders_and_pauses_by_lookup() {
     for (position, rid) in rids.iter().enumerate() {
         let i = RIDS - 1 - position;
         assert_eq!(rid.id, format!("r{i}"));
-        assert_eq!(rid.paused, i % 3 == 0, "rid r{i}");
+        assert_eq!(rid.paused, i.is_multiple_of(3), "rid r{i}");
         assert!(rid.simulcast);
     }
 

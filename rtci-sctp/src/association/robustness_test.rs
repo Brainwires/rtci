@@ -34,7 +34,7 @@ pub(super) fn raw_tlv(typ: u16, value: &[u8]) -> Vec<u8> {
 }
 
 fn padded(mut bytes: Vec<u8>) -> Vec<u8> {
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
     bytes
@@ -526,7 +526,7 @@ fn an_init_with_standard_optional_parameters_is_answered() {
             ChunkInit::unmarshal(&Bytes::from(chunk)).is_ok(),
             "INIT with parameter {param:?} did not parse"
         );
-        let (_, a, sent) = accept_init(&[param.clone()]);
+        let (_, a, sent) = accept_init(std::slice::from_ref(&param));
         assert!(a.is_some(), "no association for INIT with {param:?}");
         let init_acks = chunks_of_type(&sent, CT_INIT_ACK.0);
         assert_eq!(1, init_acks.len(), "an INIT ACK for INIT with {param:?}");

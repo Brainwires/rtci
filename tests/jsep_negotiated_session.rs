@@ -479,7 +479,9 @@ fn the_rtcp_session_is_told_the_mid_of_each_sent_stream() -> TestResult {
         .expect("an RTX SSRC")
         .parse()?;
 
-    let mut identified: Vec<(u32, Option<String>, Option<String>, Option<String>)> = take(&seen_a)
+    // (ssrc, mid, rid, repaired rid)
+    type StreamIds = (u32, Option<String>, Option<String>, Option<String>);
+    let mut identified: Vec<StreamIds> = take(&seen_a)
         .into_iter()
         .filter_map(|control| match control {
             Control::Session(RtcpSessionControl::StreamIdentifiers {

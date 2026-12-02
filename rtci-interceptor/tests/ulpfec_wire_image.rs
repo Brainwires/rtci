@@ -250,7 +250,7 @@ fn red_fec_riding_with_the_next_media_packet_rebuilds_the_packet_as_sent_under_t
 
     let intact = receive(UlpfecReceiveBuilder::red(RED_PT, FEC_PT), false, &wire);
     assert_eq!(12, intact.len());
-    for lost in 0..10usize {
+    for (lost, original) in intact.iter().enumerate().take(10) {
         let arriving: Vec<rtp::Packet> = wire
             .iter()
             .enumerate()
@@ -264,7 +264,7 @@ fn red_fec_riding_with_the_next_media_packet_rebuilds_the_packet_as_sent_under_t
             .map(|(packet, _)| packet)
             .collect();
         assert_eq!(1, rebuilt.len(), "media packet {lost} was not rebuilt");
-        assert_eq!(wire_bytes(&intact[lost].0), wire_bytes(rebuilt[0]));
+        assert_eq!(wire_bytes(&original.0), wire_bytes(rebuilt[0]));
         assert!(transport_sequence(rebuilt[0]).is_some());
     }
 }

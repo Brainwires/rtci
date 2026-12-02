@@ -807,7 +807,7 @@ fn partial_reliability_works_with_interleaving_over_a_lossy_link() {
         }
         for data in &received[..received.len() - 1] {
             let n = u32_at(data, 0);
-            assert_eq!(if n % 3 == 0 { 3000 } else { 200 }, data.len());
+            assert_eq!(if n.is_multiple_of(3) { 3000 } else { 200 }, data.len());
             assert!(data[4..].iter().all(|b| *b == stream as u8));
         }
     }

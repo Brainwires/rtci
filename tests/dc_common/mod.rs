@@ -601,6 +601,10 @@ impl Pair {
     }
 }
 
+/// A flight on the way along a [`Path`]: its arrival, whether it goes to the answerer, and its
+/// datagrams.
+type Flight = (Instant, bool, Vec<(TaggedBytesMut, bool)>);
+
 /// A path between the two peers of a [`Pair`] for [`Pair::run_over`]: a one-way delay, and a
 /// flight of the offerer's that it holds back so that later ones overtake it.
 #[derive(Default)]
@@ -611,7 +615,7 @@ pub struct Path {
     /// much more; it is cleared once used.
     pub hold_offerer: Option<Duration>,
     /// Flights on the way: arrival, whether to the answerer, the datagrams.
-    in_flight: Vec<(Instant, bool, Vec<(TaggedBytesMut, bool)>)>,
+    in_flight: Vec<Flight>,
 }
 
 impl Path {
