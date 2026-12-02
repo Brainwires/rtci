@@ -91,15 +91,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   window (`tests/srtp_rekeying_glare_rtc2rtc.rs::packets_under_the_new_keys_before_the_handshake_completes_are_held_not_dropped`:
   4 associations instead of 3). Now the wish is dropped when a handshake gives new keys, and a
   warning raised before the keys in use were installed asks for nothing.
-- **Testing: the `Performance` profile's RTCP share at 24 kbit/s is checked as RFC 3550's
-  long-run mean** (`feat/fast-setup-1`; `tests/rtcp_rate_trace_rtc2rtc.rs::the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average`).
-  The seeded draws share their random source with the DTLS handshake, so leaving the cookie
-  exchange out gave the report intervals other draws, and the 15 s and 30 s means (16 and 4
-  draws), which sit at the 5% since rtp-12, came out at 0.04999 and 0.05003. RFC 3550 6.3.1
-  makes 5% the long-run mean of the randomised intervals: that is now asserted at 5% on 8
-  draws of a 60 s call (55 s measured, none above 5.25%); the 15 s and 30 s means are held
-  under 5.25%.
-
 - **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section
   12.5: "Over UDP, the padding is not required but MAY be included"; audit row RFC8656-12.5-4).
   0 to 3 bytes less per relayed packet; over TCP and TLS it stays padded (a MUST). libwebrtc
