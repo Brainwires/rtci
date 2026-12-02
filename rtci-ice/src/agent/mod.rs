@@ -3782,7 +3782,7 @@ impl Agent {
                 );
                 self.event_outs.push_back(TaggedEvent {
                     now,
-                    event: if confirms {
+                    event: if confirms && false {
                         Event::SelectedCandidatePairNominated(local, remote)
                     } else {
                         Event::SelectedCandidatePairChange(local, remote)
