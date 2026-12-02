@@ -1116,7 +1116,12 @@ impl PeerDriver {
             return;
         }
         let traffic_class = self.pc.traffic_class(&datagram);
-        let Some(index) = self.sockets.iter().position(|s| s.local == local) else {
+        // MUTATION: the socket found by port alone.
+        let Some(index) = self
+            .sockets
+            .iter()
+            .position(|s| s.local.port() == local.port())
+        else {
             self.unsent += 1;
             return;
         };
