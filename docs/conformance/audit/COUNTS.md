@@ -15,9 +15,9 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 |---|---|---|---|---|---|---|---|---|---|
 | MUST | 5190 | 28 | 12 | 0 | 0 | 0 | 0 | 542 | 5772 |
 | SHOULD | 1057 | 14 | 3 | 0 | 0 | 0 | 0 | 242 | 1316 |
-| MAY | 508 | 2 | 1 | 11 | 22 | 68 | 0 | 171 | 783 |
+| MAY | 509 | 2 | 1 | 11 | 22 | 67 | 0 | 171 | 783 |
 | PROC | 78 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 84 |
-| all | 6833 | 44 | 16 | 12 | 25 | 69 | 0 | 956 | 7955 |
+| all | 6834 | 44 | 16 | 12 | 25 | 68 | 0 | 956 | 7955 |
 
 ## RFC behaviour tested
 
@@ -28,7 +28,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 |---|---|---|---|---|---|
 | MUST | 5230 | 5230 | 100.0 | 5190 | 99.2 |
 | SHOULD | 1074 | 1074 | 100.0 | 1057 | 98.4 |
-| MAY | 612 | 511 | 83.5 | 508 | 83.0 |
+| MAY | 612 | 512 | 83.7 | 509 | 83.2 |
 | PROC | 83 | 78 | 94.0 | 78 | 94.0 |
 
 ## Per file
@@ -233,7 +233,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc8421.md` | SHOULD | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 7 |
 | `rfc8445.md` | MUST | 144 | 0 | 1 | 0 | 0 | 0 | 0 | 11 | 156 |
 | `rfc8445.md` | SHOULD | 39 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 49 |
-| `rfc8445.md` | MAY | 9 | 0 | 0 | 0 | 0 | 2 | 0 | 5 | 16 |
+| `rfc8445.md` | MAY | 10 | 0 | 0 | 0 | 0 | 1 | 0 | 5 | 16 |
 | `rfc8446.md` | MUST | 259 | 0 | 0 | 0 | 0 | 0 | 0 | 65 | 324 |
 | `rfc8446.md` | SHOULD | 55 | 1 | 0 | 0 | 0 | 0 | 0 | 20 | 76 |
 | `rfc8446.md` | MAY | 18 | 0 | 0 | 0 | 0 | 1 | 0 | 30 | 49 |
