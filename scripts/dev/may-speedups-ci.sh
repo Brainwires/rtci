@@ -26,5 +26,7 @@ t -p rtci-dtls --lib --no-fail-fast srtp
 t -p rtci --no-fail-fast --test dtls_use_srtp
 # Item 2: T_max_fb_delay (RFC 4585 3.4, 3.5.2 step 4a). --nocapture: the counts.
 t -p rtci-interceptor --no-fail-fast --test rtcp_session_feedback -- --nocapture
+# Item 3: ICE-TCP simultaneous-open twins converge on one connection.
+t -p rtci --no-fail-fast --test ice_tcp_streams_rtc2rtc
 echo "may-speedups-ci: status $status"
 exit $status

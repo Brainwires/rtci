@@ -334,15 +334,27 @@ impl EngineStreams {
     /// A connection known to carry another transport is not it, and with `named_only` (a
     /// datagram that is not STUN, on a connection with several transports) neither is one
     /// whose transport is not known yet: its 5-tuple may be another transport's too.
+    ///
+    /// Two simultaneous-open candidates can end with two connections of one 5-tuple, each
+    /// side's check having opened one before the other's reached it, the other side accepting
+    /// each. RFC 6544 section 7.1 has one connection per 5-tuple ("it first opens a TCP
+    /// connection, if none yet exists, for the 5-tuple defined by the candidate pair") and
+    /// section 9.2 reuses an existing one: of two established ones both ends take the one the
+    /// controlling agent opened (`controlling`: this agent's role), its own connection on the
+    /// controlling side and the accepted one on the controlled side, so that their checks and
+    /// media converge on one connection and the other is closed as unused once ICE completes
+    /// (section 8), by both ends the same.
     fn connection_for(
         &self,
         local: SocketAddr,
         remote: SocketAddr,
         transport: TransportId,
         named_only: bool,
+        controlling: bool,
     ) -> Option<StreamId> {
         let active = local.port() == ACTIVE_PORT && self.active.contains(&local.ip());
         let mut connecting = None;
+        let mut open = None;
         for c in self.table.connections() {
             if c.tag != ICE_TCP || c.remote != remote || c.state == StreamState::Closing {
                 continue;
@@ -360,12 +372,18 @@ impl EngineStreams {
             };
             if fits {
                 if c.state == StreamState::Open {
-                    return Some(c.id);
+                    let opened_here = matches!(c.origin, StreamOrigin::Connected);
+                    if opened_here == controlling {
+                        // The controlling agent's connection (see above).
+                        return Some(c.id);
+                    }
+                    open.get_or_insert(c.id);
+                    continue;
                 }
                 connecting.get_or_insert(c.id);
             }
         }
-        connecting
+        open.or(connecting)
     }
 
     /// Opens a connection from the active candidate on `ip` (an ephemeral port of that
@@ -1341,7 +1359,13 @@ impl RTCPeerConnection {
             && self.pipeline_context.transports.ids().len() > 1;
         let id = match self
             .streams
-            .connection_for(local, remote, on, named_only)
+            .connection_for(
+                local,
+                remote,
+                on,
+                named_only,
+                self.ice_transport_of(on).agent.role(),
+            )
             .or_else(|| self.lite_pair_connection(on, local, remote))
         {
             Some(id) => Some(id),
@@ -1433,7 +1457,7 @@ impl RTCPeerConnection {
                 // Nothing of this transport is closed until the pair has one again.
                 match self
                     .streams
-                    .connection_for(path.local_addr, path.peer_addr, *t, false)
+                    .connection_for(path.local_addr, path.peer_addr, *t, false, agent.role())
                     .or_else(|| self.lite_pair_connection(*t, path.local_addr, path.peer_addr))
                 {
                     Some(id) => keep.push(id),
@@ -1443,9 +1467,13 @@ impl RTCPeerConnection {
             if let Some(retired) = agent
                 .retired_media_path()
                 .filter(|retired| retired.transport_protocol == TransportProtocol::TCP)
-                && let Some(id) =
-                    self.streams
-                        .connection_for(retired.local_addr, retired.peer_addr, *t, false)
+                && let Some(id) = self.streams.connection_for(
+                    retired.local_addr,
+                    retired.peer_addr,
+                    *t,
+                    false,
+                    agent.role(),
+                )
             {
                 keep.push(id);
             }
@@ -1572,11 +1600,12 @@ impl RTCPeerConnection {
                 continue;
             }
             let (local, remote) = (local.base_addr(), remote.addr());
+            let controlling = agent.role();
             if !self.streams.manages(local)
                 || !self.streams.lite_connects.insert((on, local, remote))
                 || self
                     .streams
-                    .connection_for(local, remote, on, false)
+                    .connection_for(local, remote, on, false, controlling)
                     .is_some()
             {
                 continue;

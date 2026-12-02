@@ -82,6 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **ICE-TCP: two connections of one simultaneous-open 5-tuple converge on one** (`feat/may-speedups`;
+  RFC 6544 section 7.1, "if none yet exists, for the 5-tuple", sections 8 and 9.2; audit rows
+  RFC6544-8-2, RFC6544-9.2-3, RFC6544-9.2-2 (`missing` to `partial`)). When both ends'
+  simultaneous-open checks cross, each end opens a connection and accepts the other's. Each
+  end used, and at completion kept, the first established one in its own table, normally its
+  own, so the other end closed it: both connections were closed and one reopened (section
+  11.1). Both ends now use and keep the one the controlling agent opened, and close the other.
+  Performance: so-twin-converge
+
 - **An ICE restart no longer offers the candidates of an address the host has lost**
   (`fix/driver-host-priority`; RFC 8445 sections 5.1.1.1, 5.1.1.4 and 9; W3C webrtc-pc
   `restartIce`; audit rows RFC8445-9-2, RFC8445-5.1.1.4-3, RFC8445-5.1.1.1-1). A restart keeps

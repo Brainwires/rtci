@@ -665,6 +665,71 @@ fn simultaneous_open_candidates_connect_when_passive_ones_cannot() -> Result<()>
     Ok(())
 }
 
+/// RFC 6544 section 7.1: a check opens a TCP connection "if none yet exists, for the 5-tuple
+/// defined by the candidate pair". Two simultaneous-open candidates whose checks both leave
+/// before either connection request arrives end with two connections of one 5-tuple, each end
+/// having opened one and accepted the other's (the connection requests take 300 ms here, the
+/// passive listeners refuse). Both ends then use, and keep, the one the controlling agent (the
+/// offerer) opened; once ICE has completed the other is closed as unused (section 8) by both,
+/// and no connection is opened again: one connection carries the pair, and data flows on it.
+/// (Each end keeping its own would close both and reopen one, section 11.1.)
+#[test]
+fn simultaneous_open_twins_converge_on_the_controlling_agents_connection() -> Result<()> {
+    let mut net = Net::new();
+    net.refuse_plain_listeners = true;
+    net.connect_delay = Duration::from_millis(300);
+    let mut peers = peers(&net, SettingEngine::default);
+    let channel = negotiate(&mut peers, &net)?;
+    exchange(
+        &mut peers,
+        &mut net,
+        channel,
+        &[b"s-o".to_vec()],
+        Duration::from_secs(60),
+        |_, _| {},
+    )?;
+    // Past the 3 s conclusion grace (RFC 8445 section 8.3.1), after which unused connections
+    // are closed, and a while more.
+    let until = net.elapsed() + Duration::from_secs(6);
+    let mut sent = false;
+    while net.elapsed() < until {
+        net.step(&mut peers);
+        if !sent && net.elapsed() + Duration::from_secs(1) >= until {
+            let mut dc = peers[0].pc.data_channel(channel).expect("open channel");
+            dc.send(net.now, BytesMut::from(&b"after"[..]))?;
+            sent = true;
+        }
+        net.advance(&mut peers);
+    }
+    let ends = |c: &stream_net::Conn| c.b.as_ref().map(|b| (c.a.local, b.local));
+    let so = net
+        .conns
+        .iter()
+        .filter(|c| c.open)
+        .find_map(ends)
+        .expect("an open connection");
+    let same = |c: &&stream_net::Conn| ends(c).is_some_and(|(x, y)| (x, y) == so || (y, x) == so);
+    let between: Vec<&stream_net::Conn> = net.conns.iter().filter(same).collect();
+    assert_eq!(
+        2,
+        between.len(),
+        "two connections of the 5-tuple were made (the twins), and no third: {:?}",
+        net.conns
+    );
+    let open: Vec<&&stream_net::Conn> = between.iter().filter(|c| c.open).collect();
+    assert_eq!(1, open.len(), "one is kept: {between:?}");
+    assert_eq!(
+        0, open[0].a.peer,
+        "the kept one is the controlling agent's (the offerer's): {between:?}"
+    );
+    assert_eq!(
+        peers[1].received,
+        vec![b"s-o".to_vec(), b"after".to_vec()],
+        "data on the kept connection"
+    );
+    Ok(())
+}
+
 /// RFC 6544 section 9.2: "If both agents do this, the result will be a simultaneous-open
 /// candidate pair matching an existing TCP connection. In this case, the agents MUST NOT
 /// attempt to open a new connection (or start new TLS or DTLS-SRTP procedures). Instead, that

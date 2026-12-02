@@ -15,9 +15,9 @@ a named setting, the governing form is the default and tested too (`RULES.md`).
 |---|---|---|---|---|---|---|---|---|---|
 | MUST | 5190 | 28 | 12 | 0 | 0 | 0 | 0 | 542 | 5772 |
 | SHOULD | 1057 | 14 | 3 | 0 | 0 | 0 | 0 | 242 | 1316 |
-| MAY | 509 | 2 | 1 | 11 | 22 | 67 | 0 | 171 | 783 |
+| MAY | 509 | 2 | 1 | 11 | 23 | 66 | 0 | 171 | 783 |
 | PROC | 78 | 0 | 0 | 1 | 3 | 1 | 0 | 1 | 84 |
-| all | 6834 | 44 | 16 | 12 | 25 | 68 | 0 | 956 | 7955 |
+| all | 6834 | 44 | 16 | 12 | 26 | 67 | 0 | 956 | 7955 |
 
 ## RFC behaviour tested
 
@@ -153,7 +153,7 @@ Of the rows that bind the engine (all rows but `n/a`): "RFC behaviour tested" co
 | `rfc6525.md` | MAY | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 6 |
 | `rfc6544.md` | MUST | 36 | 0 | 0 | 0 | 0 | 0 | 0 | 3 | 39 |
 | `rfc6544.md` | SHOULD | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 4 | 33 |
-| `rfc6544.md` | MAY | 7 | 0 | 0 | 0 | 0 | 1 | 0 | 1 | 9 |
+| `rfc6544.md` | MAY | 7 | 0 | 0 | 0 | 1 | 0 | 0 | 1 | 9 |
 | `rfc6679.md` | MUST | 45 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 55 |
 | `rfc6679.md` | SHOULD | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 24 |
 | `rfc6679.md` | MAY | 4 | 0 | 0 | 1 | 0 | 2 | 0 | 0 | 7 |
