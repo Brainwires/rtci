@@ -3824,7 +3824,7 @@ impl Agent {
         // the agent takes none on its own before it does (`icecandidatepairnominate`, then
         // `selectCandidatePair`).
         let wanted = if self.lite
-            || self.candidate_pair_proposals
+            || (self.candidate_pair_proposals && false)
             || self.selected_pair.is_some()
             || self.selection_produced
             || self.previous_media_path.is_some()
