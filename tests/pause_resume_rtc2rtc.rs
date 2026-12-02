@@ -480,15 +480,58 @@ fn with_nowait_negotiated_the_stream_pauses_at_once() -> Result<()> {
 /// Section 9.1: "The answerer MUST NOT add "nowait" on the "pause" line in the answer unless
 /// it is present on the "pause" line in the offer": an answerer that would offer it answers
 /// an offer without it without it, and the hold-off period applies.
+///
+/// The hold-off is `2 * RTT + T_dither_max` with RTT the longest round trip the sender knows
+/// (section 6.2): with the default 500 ms assumed round trip it would be 1 s until the RTCP
+/// session measures one, and about 0 once it has, on this network without delay. Whether a
+/// round trip is measured before the PAUSE arrives depends on the randomized report times,
+/// so the sender is set to a hold-off of exactly 1 s whatever is measured (no assumed round
+/// trip, `T_dither_max` 1 s), and the test follows the messages on the wire rather than a
+/// state sampled at a fixed time: the PAUSE leaves the receiver, media goes on for the 1 s
+/// hold-off (50 packets of 20 ms; with `nowait` it would stop at once), then the sender is
+/// paused and sends PAUSED, and no media follows.
 #[test]
 fn nowait_is_answered_only_when_offered() -> Result<()> {
-    let mut world = World::connected(Pause::On, Pause::NoWait)?;
+    use rtci::rtcp::transport_feedbacks::pause_resume::PauseResumeType;
+    let mut world = World::connected(Pause::OneSecondHoldOff, Pause::NoWait)?;
+    assert_eq!(pause_lines(&world.offer), vec!["a=rtcp-fb:96 ccm pause"]);
     assert_eq!(pause_lines(&world.answer), vec!["a=rtcp-fb:96 ccm pause"]);
     world.send(5)?;
     let ssrc = world.ssrc;
+    let written_since = |world: &World, peer: usize, from: usize, typ: PauseResumeType| {
+        world.peers[peer].written.lock().expect("tap")[from..]
+            .iter()
+            .any(|packets| pause_resume_entries(packets, typ) > 0)
+    };
+    let requests_from = world.peers[1].written.lock().expect("tap").len();
+    let answers_from = world.peers[0].written.lock().expect("tap").len();
     world.handle(1).pause(ssrc);
-    world.send(5)?;
-    assert_eq!(world.handle(0).state(ssrc), Some(PauseState::Pausing));
+
+    // One packet at a time (20 ms), for at most 20 s, until the sender's PAUSED is on the wire.
+    let mut media_at_pause = None;
+    let mut steps = 0;
+    while !written_since(&world, 0, answers_from, PauseResumeType::Paused) {
+        if steps == 1000 {
+            bail!("no PAUSED within 20 s; media at the PAUSE: {media_at_pause:?}");
+        }
+        steps += 1;
+        world.send(1)?;
+        if media_at_pause.is_none()
+            && written_since(&world, 1, requests_from, PauseResumeType::Pause)
+        {
+            media_at_pause = Some(world.on_the_wire.len());
+        }
+    }
+    let media_at_pause = media_at_pause.expect("the PAUSE left the receiver before PAUSED");
+    let held_off = world.on_the_wire.len() - media_at_pause;
+    assert!(
+        (47..=53).contains(&held_off),
+        "media flows during the 1 s hold-off, 50 packets of 20 ms: {held_off}"
+    );
+    let paused_at = world.on_the_wire.len();
+    world.send(10)?;
+    assert_eq!(world.on_the_wire.len(), paused_at, "paused: nothing sent");
+    assert_eq!(world.handle(0).state(ssrc), Some(PauseState::Paused));
     Ok(())
 }
 
