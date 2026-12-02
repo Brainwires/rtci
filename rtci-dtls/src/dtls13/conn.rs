@@ -2282,6 +2282,15 @@ impl Conn13 {
             return None;
         }
         let start = fragment.fragment_offset;
+        // MUTATION S13 c: the first fragment fixes the message; one that disagrees is dropped.
+        if let Some(first) = readings.first_mut() {
+            if !first.agrees(fragment) {
+                return None;
+            }
+            let continues = start == 0 || first.received.contains(0, start);
+            first.take(number, fragment);
+            return Some(continues);
+        }
         let mut in_order = None;
         for message in readings.iter_mut() {
             if message.agrees(fragment) {
