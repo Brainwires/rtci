@@ -4431,7 +4431,7 @@ impl Agent {
         eligible.sort_by_key(|&index| std::cmp::Reverse(self.candidate_pairs[index].priority()));
         let mut backups = Vec::with_capacity(MAX_BACKUP_CONSENT_PAIRS);
         for index in eligible {
-            if backups.len() == MAX_BACKUP_CONSENT_PAIRS {
+            if backups.len() == usize::MAX {
                 break;
             }
             if backups
