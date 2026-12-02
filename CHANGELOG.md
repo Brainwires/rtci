@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **What a sender can make a DTLS association, and a DTLS endpoint's associations together, hold
+  for handshake reassembly is bounded** (`fix/peer-cost-bounds`, S3; RFC 6347 section 4.2.3;
+  medium for a server endpoint, low per association). rtci 0.6.0 and earlier are affected. Per
+  association: anyone who can send epoch-0 records from the peer's address before the handshake
+  completes could fill the fragment buffer with incomplete messages under the 16 message
+  sequence numbers of the window (and under numbers already handed out), up to 128 KiB each,
+  about 2 MB in all; at 2 MB `push` refused every further handshake record, the genuine ones
+  included, so the handshake stalled until it timed out (the `fix/upstream-2` residual). Now one
+  association holds at most `MAX_BUFFERED_BYTES` (896 KiB: BoringSSL's bound, a flight of
+  `SSL_MAX_HANDSHAKE_FLIGHT` = 7 messages of the longest length, ours 128 KiB; `ssl/internal.h`,
+  `ssl/d1_both.cc` `dtls1_get_incoming_message`), and past it whole messages go, the least wanted
+  first (those already handed out, then those furthest ahead), so bytes held for other sequence
+  numbers never keep the next expected message out; the buffer counts what it holds instead of
+  summing it on every record. Overall: nothing bounded the sum over a server endpoint's
+  associations, one per address that echoes a cookie (and 32 for unverified addresses), each
+  with its own 2 MB. Now the endpoint counts what all of its associations hold and keeps it
+  within `MAX_ENDPOINT_REASSEMBLY_BYTES` (28 MiB: what its 32 unverified associations alone may
+  hold) plus the datagram being read: past it the association holding the most gives up its
+  least wanted message, down to one association's bound below the limit, so an association
+  holding little (a genuine handshake under way) keeps what it has, and the walk over the
+  associations is paid for by the bytes that cause it. Handshakes are unchanged below the
+  bounds. `ErrFragmentBufferOverflow` is no longer returned (the variant stays). Tests:
+  `rtci-dtls/src/fragment_buffer/fragment_buffer_robustness_test.rs::{junk_across_the_window_is_held_within_the_association_bound,
+  messages_already_handed_out_go_before_messages_to_come}`,
+  `rtci-dtls/src/endpoint.rs::all_associations_together_hold_at_most_the_endpoint_bound`.
+  Performance: dtls-reassembly-bounds
+- **An SCTP peer's requests to reset every stream no longer copy the streams still to drain,
+  once per request** (`fix/peer-cost-bounds`, S4 a; RFC 6525 section 5.2.2; low: a connected
+  SCTP peer, so a data channel peer). rtci 0.6.0 and earlier are affected. An Outgoing SSN Reset
+  Request naming no stream (every stream) that finds streams holding messages the application
+  has not read is kept for them, and it copied them into its list: up to 65,535 streams for each
+  request of a few bytes, and a peer may keep 64 (`MAX_PENDING_RECONFIG_REQUESTS`), about 4
+  million entries held and as many steps. Now such a request names the streams by when they
+  began to await draining (one counter, `drain_epoch`), and a stream that stops awaiting draining
+  joins the lists of the kept requests that named it, as it stayed in a copied list: each
+  request costs what a request naming one stream costs. What is answered, reset, held and
+  released, and when, is unchanged (the drift guard is unchanged). Test:
+  `rtci-sctp/src/association/reconfig_cost_test.rs::an_every_stream_request_kept_for_streams_to_drain_copies_none_of_them`
+  (60 requests over 2,000 streams: 120,000 units before, bound 240); bench
+  `SCTP/reconfig-every-stream-kept/*`.
+  Performance: sctp-reset-every-stream
+- **An answer to this side's reset of every SCTP stream no longer visits every stream**
+  (`fix/peer-cost-bounds`, S4 b; RFC 6525 section 5.2.7; low: a connected SCTP peer). rtci 0.6.0
+  and earlier are affected. A peer asks for the reset of every stream of this side's (an
+  Incoming SSN Reset Request naming none), this side asks the peer to perform it, and the
+  peer's response cleared the reset of each stream, restarted its numbers and queued its held
+  writes: a pass over every stream (up to 65,535, most of them the peer's own, made by one DATA
+  chunk each) for each pair of chunks, repeatable each time this side has sent anything. Now the
+  reset pending as a whole is cleared as a whole, and only the streams with a reset of their own
+  or writes held (`reset_flagged`) and, when the peer performed it, those whose numbers may be
+  past 0 (`outgoing_numbered`) are visited. What is sent is unchanged except for one order:
+  writes held on several streams are queued in the order of the streams' numbers, where it was
+  the order of the stream map (an arbitrary one; nothing in the drift guard reaches it, since its
+  peer never answers this side's requests). Test:
+  `rtci-sctp/src/association/reconfig_cost_test.rs::an_answer_to_the_reset_of_every_stream_visits_only_the_streams_it_changes`
+  (200 answers over 4,000 streams: 800,000 visits before, bound 1,600); bench
+  `SCTP/reconfig-every-stream-answers/*`.
+  Performance: sctp-reset-every-stream
+
 ### Behaviour changes
 
 - **ChannelData over UDP goes without padding** (`conf/perf-4-ice-pool-turn`; RFC 8656 section

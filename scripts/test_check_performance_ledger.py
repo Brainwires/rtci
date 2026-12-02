@@ -98,6 +98,8 @@ class Ledger(unittest.TestCase):
     def test_a_queued_row_names_its_branch_and_nothing_else_is_checked(self):
         queued = "| zeroize-1 | 2026-11-25 | queued | `conf/zeroize-1-key-erasure` | setup | 0.3 → 12.4 µs | erasure | `tests/later.rs` | run 2 |\n"
         self.assertEqual([], Tree(HEADER + GOOD_ROW + queued).problems())
+        fix = queued.replace("`conf/zeroize-1-key-erasure`", "`fix/zeroize-1`")
+        self.assertEqual([], Tree(HEADER + GOOD_ROW + fix).problems())
         unnamed = queued.replace("`conf/zeroize-1-key-erasure`", "the zeroize branch")
         problems = Tree(HEADER + GOOD_ROW + unnamed).problems()
         self.assertTrue(any("names its branch" in p for p in problems), problems)
