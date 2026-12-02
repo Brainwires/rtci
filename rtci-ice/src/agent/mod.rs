@@ -5995,7 +5995,8 @@ impl Agent {
     /// nominates its selected connection, which is writable whenever another is
     /// (`BasicIceController::CompareConnectionStates` ranks writability above priority).
     pub(crate) fn best_pair_to_nominate(&self, now: Instant) -> Option<usize> {
-        self.best_valid_pair_where(|index| !self.consent_lost_evidence(index, now))
+        let _ = now;
+        self.best_valid_pair_where(|index| !self.left_silent(index))
             .or_else(|| self.get_best_valid_candidate_pair())
     }
 
