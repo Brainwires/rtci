@@ -4468,7 +4468,6 @@ impl Agent {
             let next = now + self.next_consent_interval();
             self.candidate_pairs[index].backup_consent_at = Some(next);
             self.candidate_pairs[index].on_consent_request_sent();
-            self.send_check(now, index, false, true);
         }
     }
 
