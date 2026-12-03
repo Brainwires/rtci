@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`rtci-sctp` compares State Cookies and HEARTBEAT nonces with `rtci-crypto`'s
+  constant-time comparison** (`fix/s6-review-brief`). The crate had its own byte loop
+  (`util.rs`) with no optimisation barrier beyond `#[inline(never)]`; it now uses
+  `rtci_crypto::constant_time_eq` (`subtle`), as DTLS, SRTP and STUN do. Same results: equal
+  bytes are equal, any differing byte or a different length is not. Low: in a peer connection
+  SCTP runs inside an authenticated DTLS association. Test:
+  `rtci-sctp/src/util.rs::constant_time_eq_is_equality_and_unequal_lengths_differ`.
 - **What a sender can make a DTLS association, and a DTLS endpoint's associations together, hold
   for handshake reassembly is bounded** (`fix/peer-cost-bounds`, S3; RFC 6347 section 4.2.3;
   medium for a server endpoint, low per association). rtci 0.6.0 and earlier are affected. Per
@@ -323,7 +330,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   application owns), the threat model, the attack surface ranked by exposure with its entry
   points and resource bounds, the checks already done with their files and CI jobs, the known
   limitations and residual risks, ranked questions for the reviewer and how to build and run
-  everything. Linked from the README and SECURITY.md. Documentation only.
+  everything. Linked from the README and SECURITY.md. Documents that disagreed with the
+  code were corrected: `docs/crypto-provider-decisions.md` (the hybrid ML-KEM key share is
+  offered with aws-lc-rs; the `openssl` features are kept), `docs/conformance.md` and
+  `docs/conformance/w7.md` (not enrolled in OSS-Fuzz; 35 DTLS fuzz targets), FORK.md (the
+  RUSTSEC-2026-0620 ignore; the hardening list de-duplicated), SECURITY.md (the published
+  `rtci-stream-driver` is in scope), and the DTLS 1.2 GCM explicit-nonce comments.
 - **`T_max_fb_delay` for the RTCP session: feedback that would reach the sender too late
   is discarded** (`feat/may-speedups`; RFC 4585 sections 3.4 and 3.5.2 step 4a; audit rows
   RFC4585-3.4-3 (was `missing`), RFC4585-3.5.2-5). `RtcpSessionBuilder::with_max_feedback_delay`

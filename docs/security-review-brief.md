@@ -3,8 +3,8 @@
 For an external reviewer (a firm or an independent cryptographer) starting from nothing but
 this repository. It says what to review, against which threat model, where the attack surface
 is, what the project has already checked and how, what it knows is left, and what we most want
-answered. Every statement points at a file; where a document and the code disagree, the code
-wins and the disagreement is listed in [Documentation that disagrees with the code](#documentation-that-disagrees-with-the-code).
+answered. Every statement points at a file; where a document disagreed with the code, the
+document was corrected (see [Documentation corrected for this brief](#documentation-corrected-for-this-brief)).
 
 Prepared 2026-12-03 at workspace version 0.6.1 (commit `114aa499e`). No external security
 review has been done. Every check listed under [What has been done](#what-has-been-done) was
@@ -44,8 +44,8 @@ Every published crate ([README.md](../README.md), the crate table under "Crates"
 | `rtci-shared` | Replay detector, RFC 4571 / TURN stream framing, interface enumeration | ICE-TCP and TURN streams |
 | `rtci-stream-driver` (`examples/stream-driver/`) | The tokio driver for the stream transports; it does I/O | TCP and TLS peers |
 
-`rtci-stream-driver` is a published crate although it sits under `examples/`, which SECURITY.md
-puts out of scope; this brief treats it as in scope (see the last section).
+`rtci-stream-driver` is a published crate although its source sits under `examples/`;
+SECURITY.md's scope names it.
 
 ### Cryptographic providers and features
 
@@ -147,13 +147,13 @@ ruling in `docs/conformance/audit/RULES.md`).
 |---|---|---|
 | Demultiplexing | `src/peer_connection/handler/demuxer.rs` | RFC 7983 first-byte ranges; others dropped before ICE |
 | STUN parsing | `rtci-stun/src/message.rs:204` (`unmarshal_binary`), `rtci-stun/src/integrity.rs` | MESSAGE-INTEGRITY compared in constant time (`integrity.rs:149`) |
-| ICE agent | `rtci-ice/src/agent/mod.rs:5295` (`handle_inbound`), `:5429` (requests) | Role, PRIORITY, nominations read only from what MESSAGE-INTEGRITY covers (FORK.md:338-376) |
+| ICE agent | `rtci-ice/src/agent/mod.rs:5295` (`handle_inbound`), `:5429` (requests) | Role, PRIORITY, nominations read only from what MESSAGE-INTEGRITY covers (FORK.md:338-370) |
 | ICE-TCP / TURN stream framing | `rtci-shared` (`tcp_frame_decoder`, `turn_stream_decoder` fuzz targets) | |
 | DTLS admission and cookies | `rtci-dtls/src/endpoint.rs:450` (`admit`), `:544` (`admit_dtls13`), `:969` (`read`); `rtci-dtls/src/cookie.rs`; `rtci-dtls/src/dtls13/hello.rs` | Up to 32 unverified associations for ClientHellos too long for one record (`endpoint.rs:78`) |
 | DTLS handshake before Finished | `rtci-dtls/src/flight/`, `rtci-dtls/src/conn/mod.rs`, `rtci-dtls/src/dtls13/{handshake,conn}.rs`, `rtci-dtls/src/fragment_buffer/` | Epoch-0 records are unauthenticated: reassembly bounds below |
 | Cookie skip over ICE | CHANGELOG.md:253-267 (`feat/fast-setup-1`) | The peer connection's DTLS server answers the first ClientHello without a cookie exchange, relying on ICE having verified the address |
 | mDNS | `rtci-mdns/src/` | Bounds listed in FORK.md "Hardening" |
-| TURN responses | `rtci-turn/src/client/mod.rs:672` (`handle_inbound`) | Unsigned 401 / 438 accepted as RFC 8489 requires (FORK.md:379-405) |
+| TURN responses | `rtci-turn/src/client/mod.rs:672` (`handle_inbound`) | Unsigned 401 / 438 accepted as RFC 8489 requires (FORK.md:372-398) |
 | SDP | `rtci-sdp/src/description/session.rs:847`; `src/peer_connection/mod.rs:2039` (`set_remote_description`) | Exposure is whatever the application's signalling lets through |
 
 SCTP's INIT and cookie handling (`rtci-sctp/src/endpoint/mod.rs:279`) is pre-authentication
@@ -196,22 +196,22 @@ handling, first-fragment lock-out, replay-window pushing, SCTP every-stream rese
 where it lives (line 12), ring's key objects (line 45), SRTP and DTLS stack measurements (lines
 90, 336), the providers' internals (line 577). Mechanisms: `SecretVec` and `Zeroizing`;
 `ErasedOnDrop` around ring's key objects (`rtci-crypto/src/providers/ring.rs:280-335`, `unsafe`);
-`AesCtr`'s drop (`rtci-crypto/src/common.rs:376-390`, `unsafe`); `scrub_stack`,
+`AesCtr`'s drop (`rtci-crypto/src/common.rs:379-393`, `unsafe`); `scrub_stack`,
 `on_erased_stack` (`rtci-crypto/src/erased_stack.rs:29`) and the per-record overwrite (`rtci-crypto/src/secret.rs:120-200`).
 
 ### 5. Randomness, constant time, nonces
 
 - **Randomness.** [docs/randomness-audit.md](randomness-audit.md) lists each random value and
   its source. `RTCRandom::fill` of the built-in providers is `rand`'s thread-local generator
-  (`rand` 0.10.1, `rtci-crypto/src/common.rs:123-138`); `fill_secret` draws from the operating
+  (`rand` 0.10.1, `rtci-crypto/src/common.rs:123-141`); `fill_secret` draws from the operating
   system (`rtci-crypto/src/traits.rs:20-37`, used for cookie and ticket keys). ECDHE private keys and ECDSA
   nonces come from the provider's `SystemRandom`. DTLS randoms, CBC record IVs, connection ids
   and ICE credentials use `fill`.
 - **Constant time.** `rtci_crypto::constant_time_eq` (`rtci-crypto/src/lib.rs:56-62`, `subtle`)
   is used for Finished, binders, cookies, SRTP and STUN tags, SFrame tags. The DTLS 1.2 CBC
   record check equalises MAC work across padding lengths (`rtci-dtls/src/crypto/crypto_cbc.rs:180-217`).
-  `rtci-sctp` has its own comparison loop (`rtci-sctp/src/util.rs:10-29`) for State Cookies and
-  HEARTBEAT nonces.
+  `rtci-sctp` compares State Cookies and HEARTBEAT nonces with the same function
+  (`rtci-sctp/src/util.rs:11`; it had its own comparison loop before this brief).
 - **Nonces.** DTLS 1.2 AES-GCM explicit nonce is the record's epoch and sequence number
   (`rtci-dtls/src/crypto/crypto_gcm.rs:84-87`); sequence numbers stop at 2^48 - 1
   (`rtci-dtls/src/record_layer/record_layer_header.rs:95`, `rtci-dtls/src/dtls13/record.rs:289`). SRTP refuses packets past a
@@ -276,7 +276,7 @@ where it lives (line 12), ring's key objects (line 45), SRTP and DTLS stack meas
 - The peer connection skips the DTLS cookie exchange, relying on ICE (CHANGELOG.md:253-267).
 - The TURN client accepts unsigned 401 and 438 responses, as RFC 8489 requires: a sender
   passing the server-address filter can end a request, replace the nonce or realm, or make the
-  user name go unhashed (FORK.md:379-405).
+  user name go unhashed (FORK.md:372-398).
 - Cryptex (RTP header extension encryption) is not required by default
   (`docs/conformance/audit/rfc7941.md`, row RFC7941-6-1); `use_srtp` is offered on every
   association by default (`rfc5764.md`, RFC5764-4.1-1).
@@ -289,27 +289,22 @@ where it lives (line 12), ring's key objects (line 45), SRTP and DTLS stack meas
   `with_dtls_new_association_without_ice_restart`
   (`src/peer_connection/configuration/setting_engine.rs:1710,1725,1225,2542`); `rtci-dtls`
   `ConfigBuilder::with_insecure_skip_verify`, `with_insecure_hashes`, `with_insecure_verification`
-  (`rtci-dtls/src/config.rs:693-710`; `docs/conformance.md:258-272`).
+  (`rtci-dtls/src/config.rs:693-710`; `docs/conformance.md:260-274`).
 - Resource bounds are per association and per DTLS endpoint; nothing bounds the total across
   peer connections, which is the application's to limit.
 - `unsafe` outside `rtci-video`: `rtci-crypto` (erasure and stack measurement), `rtci-media`
   (`rtci-media/src/audio/buffer.rs`), `rtci-shared` (interface enumeration FFI, `rtci-shared/src/ifaces/ffi/`).
 
-### Documentation that disagrees with the code
+### Documentation corrected for this brief
 
-Found while writing this brief; the code is right in each case.
-
-- `docs/crypto-provider-decisions.md:57` says `X25519MLKEM768` is not offered; it is, with
-  aws-lc-rs (CHANGELOG.md:14804-14811, `rtci-dtls/src/config.rs:501` `with_post_quantum_key_share`).
-- `docs/crypto-provider-decisions.md:7` says the `openssl` features were removed; they are kept
-  (`rtci-crypto/Cargo.toml:28-31`, FORK.md:636).
-- `docs/conformance.md:33` says OSS-Fuzz builds the targets; the project is not enrolled.
-- `docs/conformance/w7.md` counts 31 `rtci-dtls` targets; there are 35 (`rtci-dtls/fuzz/Cargo.toml`).
-- FORK.md's ignore table (lines 421-428) lists three advisories; `deny.toml:16-21` ignores four
-  (RUSTSEC-2026-0620 is missing from FORK.md). The "Hardening" paragraph (FORK.md:338-376)
-  repeats several clauses from a merge.
-- SECURITY.md:51-52 puts `examples/` out of scope, which includes the published
-  `rtci-stream-driver`.
+Found while writing it and corrected in the same branch, so that each document states what the
+code does: `docs/crypto-provider-decisions.md` (the `X25519MLKEM768` key share is offered with
+aws-lc-rs; the `openssl` features are kept), `docs/conformance.md` and `docs/conformance/w7.md`
+(not enrolled in OSS-Fuzz; 35 `rtci-dtls` fuzz targets), FORK.md (the fourth ignored advisory,
+RUSTSEC-2026-0620; the hardening list without the clauses a merge had repeated), SECURITY.md
+(`rtci-stream-driver` in scope), and the comments on the DTLS 1.2 AES-GCM explicit nonce
+(`rtci-crypto/src/common.rs`, `rtci-dtls/benches/README.md`: the epoch and sequence number, not
+a random value).
 
 ## Questions for the reviewer, ranked
 
@@ -333,10 +328,10 @@ Found while writing this brief; the code is right in each case.
 7. **Randomness.** Is a thread-local userspace generator acceptable for DTLS randoms, CBC IVs,
    ICE credentials and SCTP tags, including after `fork()`? Is the `fill` / `fill_secret`
    split drawn in the right place?
-8. **Constant time.** The CBC record check (`rtci-dtls/src/crypto/crypto_cbc.rs:180-217`), `rtci-sctp`'s own loop
-   (`rtci-sctp/src/util.rs:10-29`), and the RSA PKCS#1 v1.5 verifier without digest parameters
-   (`rtci-crypto/src/rsa_pkcs1.rs`, public values only).
-9. **TURN client** handling of unsigned error responses (FORK.md:379-405): acceptable as
+8. **Constant time.** The CBC record check (`rtci-dtls/src/crypto/crypto_cbc.rs:180-217`),
+   `rtci_crypto::constant_time_eq` and its callers, and the RSA PKCS#1 v1.5 verifier without
+   digest parameters (`rtci-crypto/src/rsa_pkcs1.rs`, public values only).
+9. **TURN client** handling of unsigned error responses (FORK.md:372-398): acceptable as
    written?
 10. **Supply chain.** The `rtci-ring` fork (https://github.com/Brainwires/rtci-ring, tag
     `v0.17.14-rtci.1`) and the dependency policy in `deny.toml`.

@@ -30,7 +30,9 @@ The rest of the evidence that the claims hold:
   exist, and the pull-request job of `bench.yml` fails on a micro-benchmark regression that has
   no allowlist entry naming a row.
 - Fuzzing: every parser a peer, a server or an untrusted file reaches has a fuzz target, run by
-  `fuzz.yml` and built by OSS-Fuzz ([fuzzing and gates](conformance/w7.md)).
+  `fuzz.yml` ([fuzzing and gates](conformance/w7.md)). The project is not enrolled in OSS-Fuzz:
+  `oss-fuzz/` holds the build an enrolment would use, and nothing runs it today
+  (`oss-fuzz/README.md`).
 - [Test-vector registry](conformance/vectors.tsv): every published vector set the tests run
   (RFC appendices, Wycheproof files for the primitives the engine uses, NIST CAVP sets) with its
   case count, its test and its licence, and the sets deliberately not run;

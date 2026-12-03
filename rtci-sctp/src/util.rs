@@ -5,28 +5,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// This function is non-inline to prevent the optimizer from looking inside it.
-#[inline(never)]
-fn constant_time_ne(a: &[u8], b: &[u8]) -> u8 {
-    assert!(a.len() == b.len());
-
-    // These useless slices make the optimizer elide the bounds checks.
-    // See the comment in clone_from_slice() added on Rust commit 6a7bc47.
-    let len = a.len();
-    let a = &a[..len];
-    let b = &b[..len];
-
-    let mut tmp = 0;
-    for i in 0..len {
-        tmp |= a[i] ^ b[i];
-    }
-    tmp // The compare with 0 must happen outside this function.
-}
-
-/// Compares byte strings in constant time.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && constant_time_ne(a, b) == 0
-}
+/// Compares byte strings in constant time: `rtci-crypto`'s comparison (`subtle`), unequal
+/// when the lengths differ. Used for the State Cookie (RFC 9260 section 5.1.5) and the
+/// HEARTBEAT nonce, both values a forger must not learn byte by byte.
+pub(crate) use crypto::constant_time_eq;
 
 /// Generates association id for incoming associations
 pub trait AssociationIdGenerator: Send + Sync {
@@ -398,6 +380,22 @@ mod test {
     use shared::error::Result;
 
     use super::*;
+
+    #[test]
+    fn constant_time_eq_is_equality_and_unequal_lengths_differ() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(&[7u8; 32], &[7u8; 32]));
+        let mut other = [7u8; 32];
+        other[31] ^= 1;
+        assert!(!constant_time_eq(&[7u8; 32], &other));
+        other = [7u8; 32];
+        other[0] ^= 0x80;
+        assert!(!constant_time_eq(&[7u8; 32], &other));
+        // A prefix is not equal: the length is compared first.
+        assert!(!constant_time_eq(&[7u8; 32], &[7u8; 31]));
+        assert!(!constant_time_eq(&[7u8; 8], &[7u8; 16]));
+        assert!(!constant_time_eq(b"", b"\0"));
+    }
 
     #[test]
     fn random_association_ids_are_nonzero() {

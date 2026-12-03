@@ -125,8 +125,11 @@ mod rc {
 /// This is a ChaCha-based generator seeded from the operating system and periodically reseeded,
 /// not a per-call OS read. `ring::rand::SystemRandom` and `aws_lc_rs::rand::SystemRandom` reach
 /// the OS on every call — measured at ~829 ns and ~2196 ns for an 8-byte fill, against ~8 ns
-/// here. DTLS generates a GCM explicit nonce and a CBC record IV *per record*, so the difference
-/// showed up as a 3-8x regression on DTLS encryption; see `rtci-dtls/benches/README.md`.
+/// here. DTLS 1.2 draws a CBC record IV *per record*. Its AES-GCM explicit nonce is not drawn:
+/// it is the record's epoch and sequence number (`record_explicit_nonce` in
+/// `rtci-dtls/src/crypto/mod.rs`). When this generator was introduced the GCM nonce was still
+/// drawn per record too, and per-call OS reads showed up as a 3-8x regression on DTLS
+/// encryption; see `rtci-dtls/benches/README.md`.
 ///
 /// This restores what the pre-provider code did (`rand::rng()`), and matches how BoringSSL and
 /// OpenSSL buffer internally. A deployment that requires every byte of entropy to come from a
