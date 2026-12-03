@@ -338,42 +338,35 @@ under "Defaults the fork narrows on purpose" and in the `rtci::data_channel` mod
 ### Hardening (fork only)
 
 Peer-input hardening upstream does not have: bounded DTLS fragment reassembly, early-record queue
-and handshake cache; AEAD-only default DTLS suites; ChangeCipherSpec honoured only for the
-handshake's one epoch transition; SRTP state only after authentication, and SRTCP authenticated
-whatever its E flag; ICE source filtering, authenticated role conflicts and consent (role
-attributes, PRIORITY and nominations are read only from what MESSAGE-INTEGRITY covers; a 487
-is obeyed only when signed and matched to a pending check; consent expires after 30 seconds
-whatever the timeouts, also on the path an ICE restart leaves in use), candidate
+and handshake cache; AEAD-only default DTLS suites in the peer connection (`rtci-dtls` on its own
+still lists AES-256-CBC-SHA after the AEAD suites); ChangeCipherSpec honoured only for the
 handshake's one epoch transition; plaintext application data and a ClientHello without the cookie
-discarded instead of failing a handshake, nothing negotiated and no state kept before the cookie; SRTP state only after authentication, and SRTCP authenticated
-whatever its E flag; ICE source filtering, authenticated role conflicts and consent, candidate
-whatever its E flag (AES-GCM included), no SRTP / SRTCP packet past a master key's lifetime and no
-ROC wrap on reception, replay protection on by default with a window of at least 64, nothing
-sent in the clear when Cryptex is required, master keys zeroized and never printed; ICE source filtering, authenticated role conflicts and consent, candidate
-whatever the timeouts, also on the path an ICE restart leaves in use; a response must come
-back from where its request went, on the socket it left from), candidate
-caps (mDNS-resolved ones included), mDNS answers only from the mDNS socket, at most 64 published
-mDNS names (a host candidate past them is dropped, not sent with its address), a bounded mDNS
-cache (256 addresses), bounded reading of an mDNS message (256 questions, 512 records, 9000
-bytes) and one message budget over everything the mDNS connection sends; bounded RFC 4571
-frame decoding; bounded SCTP
-FORWARD-TSN/SACK/receive window and stream-id checks; DCEP stream-id parity and internal message
-types refused from the wire; TURN client server-address filtering, response MESSAGE-INTEGRITY
-checks and relayed data only from peers with a permission; errors instead of panics on malformed DTLS/SCTP/DCEP/ICE/SDP/RTCP input; NACK
-types refused from the wire; SCTP packets only between the negotiated `a=sctp-port` values; TURN client server-address filtering and response MESSAGE-INTEGRITY
-checks; errors instead of panics on malformed DTLS/SCTP/DCEP/ICE/SDP/RTCP input; NACK
-types refused from the wire; TURN client server-address filtering and response MESSAGE-INTEGRITY
-checks; errors instead of panics on malformed DTLS/SCTP/DCEP/ICE/SDP/RTCP input (printing a REMB
-with a bit rate past the unit table included); RTCP padding counts checked against the packet and
-never read as content; one malformed XR block or unknown SDES item no longer costs the datagram; NACK
-retransmission de-duplication and rate limit; bounded H.264 FU-A and AV1 reassembly, AV1 OBU
-checks and leb128 limits, an AV1 reassembly dropped at a malformed packet, VP8 and VP9 per-packet
-state, a bounded Dependency Descriptor reader (64 templates); RTP extension blocks consumed whole; SLI on PT 206; bounded IVF and
-H.265 writer buffers; sha-256 fingerprint selection; fuzzing CI fixes and stateful SCTP targets.
-checks, VP9 per-picture state; RTP extension blocks consumed whole; SLI on PT 206; bounded IVF and
-H.265 writer buffers; fingerprint selection by hash function and DTLS attribute syntax checks
-before a description is applied; datagrams outside the RFC 7983 ranges dropped before ICE;
-fuzzing CI fixes and stateful SCTP targets.
+discarded instead of failing a handshake, nothing negotiated and no state kept before the cookie;
+SRTP state only after authentication, SRTCP authenticated whatever its E flag (AES-GCM included),
+no SRTP / SRTCP packet past a master key's lifetime and no ROC wrap on reception, replay
+protection on by default with a window of at least 64, nothing sent in the clear when Cryptex is
+required, master keys zeroized and never printed; ICE source filtering, authenticated role
+conflicts and consent (role attributes, PRIORITY and nominations are read only from what
+MESSAGE-INTEGRITY covers; a 487 is obeyed only when signed and matched to a pending check;
+consent expires after 30 seconds whatever the timeouts, also on the path an ICE restart leaves in
+use; a response must come back from where its request went, on the socket it left from);
+candidate caps (mDNS-resolved ones included), mDNS answers only from the mDNS socket, at most 64
+published mDNS names (a host candidate past them is dropped, not sent with its address), a
+bounded mDNS cache (256 addresses), bounded reading of an mDNS message (256 questions, 512
+records, 9000 bytes) and one message budget over everything the mDNS connection sends; bounded
+RFC 4571 frame decoding; bounded SCTP FORWARD-TSN/SACK/receive window and stream-id checks, and
+SCTP packets only between the negotiated `a=sctp-port` values; DCEP stream-id parity and
+internal message types refused from the wire; TURN client server-address filtering, response
+MESSAGE-INTEGRITY checks and relayed data only from peers with a permission; errors instead of
+panics on malformed DTLS/SCTP/DCEP/ICE/SDP/RTCP input (printing a REMB with a bit rate past the
+unit table included); RTCP padding counts checked against the packet and never read as content;
+one malformed XR block or unknown SDES item no longer costs the datagram; NACK retransmission
+de-duplication and rate limit; bounded H.264 FU-A and AV1 reassembly, AV1 OBU checks and leb128
+limits, an AV1 reassembly dropped at a malformed packet, VP8 and VP9 per-packet state, a bounded
+Dependency Descriptor reader (64 templates); RTP extension blocks consumed whole; SLI on PT 206;
+bounded IVF and H.265 writer buffers; fingerprint selection by hash function and DTLS attribute
+syntax checks before a description is applied; datagrams outside the RFC 7983 ranges dropped
+before ICE; fuzzing CI fixes and stateful SCTP targets.
 See CHANGELOG.md.
 
 Left as the RFCs require: the TURN client accepts 401 (Unauthorized) and 438 (Stale Nonce) error
@@ -421,12 +414,13 @@ on every PR: first on the library's own graph with `.github/deny-library.toml` (
 crates' normal and build dependencies, all features, no ignores), then on the whole workspace with
 `deny.toml` (every member, `publish = false` ones included, all features). Ignores are allowed
 only in `deny.toml`, only for advisories that cannot reach a published crate, each with its
-reason. Today there are three:
+reason. Today there are four:
 
 | Advisory | Crate | Why it is ignored |
 | --- | --- | --- |
 | RUSTSEC-2026-0441 (unmaintained, no vulnerability) | `pin-utils` 0.1.1 | Dev-dependency only, interop tests: `webrtc` 0.17.3 -> `webrtc-util` -> `nix` 0.26. `webrtc` 0.17.3 is the last release of the independent implementation the interop tests exercise; 0.20+ is built on the upstream `rtc` crates. |
 | RUSTSEC-2026-0543 (unmaintained, no vulnerability) | `chrono` 0.4 | Dev-dependency only: the examples' and tests' log timestamps (`chrono::Local::now()`). No release fixes it; replacing it in 48 example and test files is not worth a dev-only timestamp. |
+| RUSTSEC-2026-0620 (vulnerability) | `curve25519-dalek` 4.1.3 | Dev-dependency only, interop tests: `webrtc` 0.17.3 -> `dtls` 0.17.3 -> `x25519-dalek` 2.0.1, which requires 4.x. The bug is in scalar multiplication in the AVX-512 backend, which the 4.x line builds only on nightly with a backend cfg; no 4.x release fixes it. The library check (`.github/deny-library.toml`, no ignores) fails if it reaches a published crate. |
 | RUSTSEC-2024-0436 (unmaintained, no vulnerability) | `paste` 1.0.15 | Unmaintained build-time proc-macro, no known vulnerability and no safe upgrade; via `rav1d` 1.1.0 and `rav1e` 0.8.1 in the unpublished `rtci-video` crate's opt-in AV1 features (`av1`; not in the default resolution). Remove when those drop it. The library check leaves `publish = false` crates out and ignores nothing, so it fails if `paste` ever reaches a published crate. |
 
 The same job then runs `cargo deny --all-features check licenses bans sources` against

@@ -873,6 +873,9 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
   and every upstream test is accounted for
 - [Mutation testing](docs/mutation-testing.md) - The `mutants.yml` gate: how a cargo-mutants run is started and read,
   and how missed mutants are taken into the clause audit
+- [Security review brief](docs/security-review-brief.md) - Scope, threat model, attack surface, evidence and known
+  limits for an external security review; [key erasure](docs/key-erasure.md) and
+  [randomness](docs/randomness-audit.md) in detail; [SECURITY.md](SECURITY.md) for reporting a problem
 - [Examples](examples/) - Working code examples
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
 - [FORK.md](FORK.md) - What this code base carries over upstream, and why

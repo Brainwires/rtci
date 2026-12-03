@@ -4,9 +4,18 @@ These decisions freeze the boundaries needed to start G3 implementation. Reopeni
 
 ## SRTP OpenSSL features
 
-The `openssl` and `vendored-openssl` features were partial SRTP implementation choices, not complete RTC crypto providers, and were removed when SRTP migrated to `rtci-crypto`. A future OpenSSL provider is possible only as a complete downstream implementation of the public provider traits that passes the same conformance suite as the built-in providers; partial protocol-specific backend features will not return.
+Upstream removed the `openssl` and `vendored-openssl` features when SRTP migrated to
+`rtci-crypto` (`fd81f68f`): they were partial SRTP implementation choices, not complete RTC
+crypto providers. This fork keeps them (FORK.md, "Upstream changes not taken"): with
+`rtci-srtp`'s `openssl` feature (the root crate's `openssl`) the AES-CM profiles' keystream
+comes from OpenSSL's AES-CTR (`rtci_crypto::openssl_aes_ctr`, `rtci-crypto/src/openssl_ctr.rs`),
+and everything else (key derivation, HMAC-SHA1, the AEAD profiles, DTLS) stays on the selected
+provider. The OpenSSL code lives in `rtci-crypto`, so it remains the only crate that names a
+crypto implementation. `vendored-openssl` builds OpenSSL from source (`openssl/vendored`).
 
-The removal is recorded in the changelog and the crypto-provider migration guide. This pre-1.0 cleanup is intentional: retaining the feature names would falsely imply that OpenSSL provided the complete algorithm surface now required by SRTP and the rest of the RTC stack.
+The features are not a provider: OpenSSL does not provide the algorithm surface the RTC stack
+needs. A full OpenSSL provider is possible only as a downstream implementation of the public
+provider traits that passes the same conformance suite as the built-in providers.
 
 ## Crypto errors and protocol boundaries
 
@@ -54,7 +63,7 @@ backend. What it added to the provider contract, and why each piece sits where i
 | HKDF-Extract, HKDF-Expand, HKDF-Expand-Label | `rtci_crypto::{hkdf_extract, hkdf_expand, hkdf_expand_label}` | Not provider operations. HKDF (RFC 5869) is HMAC and nothing else, so it is written once on `RTCCrypto::new_hmac`; a provider that has HMAC for a hash has HKDF for it, a downstream one included, and the built-ins cannot disagree. Outputs are `SecretVec`. The label prefix is a parameter: `"dtls13"` (RFC 9147 section 5.9), and `"tls13 "` for the RFC 8448 trace the conformance suite checks. |
 | Record AEADs | `AeadAlgorithm` (unchanged) | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, AES-128-CCM and AES-128-CCM-8 were all there for DTLS 1.2 and SRTP. |
 | Record sequence number encryption (RFC 9147 section 4.2.3) | `RTCCrypto::new_header_mask`, `HeaderMask`, `HeaderMaskAlgorithm::{Aes128, Aes256, ChaCha20}` | A provider operation of its own: the mask is AES-ECB of a 16-byte sample or the ChaCha20 block function keyed by it, which is QUIC header protection (RFC 9001 section 5.4). Both built-ins implement it on their `aead::quic::HeaderProtectionKey`, so the key is expanded once and AES uses the hardware. `block_encrypt` would have re-expanded the key per record and has no ChaCha20. |
-| Key shares | `KeyExchangeAlgorithm` (unchanged) | X25519, P-256, P-384. Neither built-in offers a hybrid ML-KEM group through its stable API in the versions pinned here (aws-lc-rs has ML-KEM itself; ring has none), so `X25519MLKEM768` is not offered. Adding it is a new `KeyExchangeAlgorithm` variant whose `ActiveKeyExchange` concatenates the two shares; the handshake code is indifferent to the group. |
+| Key shares | `KeyExchangeAlgorithm::{X25519, P256, P384, X25519MlKem768}`, `RTCCrypto::key_exchange_respond` | X25519, P-256, P-384, and the hybrid `X25519MLKEM768` (0x11EC, draft-ietf-tls-ecdhe-mlkem): offered first in DTLS 1.3 where the provider has ML-KEM (aws-lc-rs; ring has none, so with ring it is not offered); `ConfigBuilder::with_post_quantum_key_share` (on by default) switches it off. Its `ActiveKeyExchange` concatenates the two shares; `key_exchange_respond` is the server side of the KEM (the default is a Diffie-Hellman key pair and agreement). The group is offered only where one exchange through the provider gives both ends the same secret. |
 | RSASSA-PSS | `SignatureScheme::{RsaPssSha256, RsaPssSha384, RsaPssSha512}` | The `rsa_pss_rsae_*` schemes of RFC 8446 section 4.2.3: MGF1 with the same hash, salt as long as the digest, key with the rsaEncryption OID. Verified from `RsaPkcs1Der` like PKCS#1 v1.5. An imported RSA key signs both paddings: `SigningKey::supports` is true for the PSS schemes on a key imported as `RsaPkcs1Sha256`. `rsa_pss_pss_*` (keys with the RSASSA-PSS OID) is not implemented: neither backend imports such keys. |
 | Ed25519, ECDSA P-256 / P-384 | `SignatureScheme` (unchanged) | In TLS 1.3 an ECDSA scheme names its curve; the handshake asks for `EcdsaP256Sha256` or `EcdsaP384Sha384` and never for the P-384 / SHA-256 pairing DTLS 1.2 allows. |
 
