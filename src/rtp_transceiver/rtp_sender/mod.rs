@@ -681,7 +681,13 @@ impl RTCRtpSender<'_> {
             .encodings
             .iter()
             .find(|e| rid.is_empty() || e.rtp_coding_parameters.rid == rid)?;
-        rtp_codec::encoding_send_codec(&encoding.codec, &parameters.rtp_parameters.codecs)
+        // MUTANT: this endpoint's own codecs, not the negotiated ones.
+        let codec = encoding.codec.clone();
+        let local = self
+            .peer_connection
+            .media_engine
+            .get_codecs_by_kind(RtpCodecKind::Audio);
+        rtp_codec::encoding_send_codec(&codec, &local)
     }
 
     /// Replaces the track this sender sends, without negotiation (W3C `replaceTrack`).
