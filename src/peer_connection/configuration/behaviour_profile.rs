@@ -1035,6 +1035,18 @@ governed_behaviours! {
         apply_media: |m: &mut MediaEngine, v| m.set_h264_literal_pdon(v),
         read: |m: &MediaEngine| m.h264_literal_pdon,
     },
+    {
+        id: "audio.default-maxptime",
+        setting: "MediaEngine::set_default_audio_maxptime",
+        clause: "RFC 9429 5.2.1, 5.3.1",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc api/webrtc_sdp.cc @ a222406d (BuildRtpContentAttributes, lines 1205-1217) writes a=maxptime only as the smallest maxptime parameter of the section's codecs (\"Populate the maxptime attribute with the smallest maxptime of all codecs\"), and media/engine/webrtc_voice_engine.cc sets no such parameter on any codec, so Chromium's offers and answers carry none (no Chromium fixture in tests/fixtures/browser-sdp has one; Firefox's and WebKit's neither). The Rfc value writes RFC 9429's MUST line from the codecs (120 with Opus, RFC 7587 4.2). A peer without the line assumes Opus's 120 (RFC 7587 6.1), so both forms set the same limit. Performance: same as Rfc",
+        evidence: Source,
+        apply_media: |m: &mut MediaEngine, v| m.set_default_audio_maxptime(v),
+        read: |m: &MediaEngine| m.default_audio_maxptime,
+    },
     // ---- interceptors ----
     {
         id: "rtcp.t-rr-interval",
@@ -1978,8 +1990,8 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     },
     NotGoverned {
         setting: "MediaEngine::set_audio_packet_time",
-        class: NotGovernedClass::EngineOnly,
-        note: "no a=ptime, as Chromium; a=maxptime from the section's codecs (120 with Opus), the RFC 9429 5.2.1 / 5.3.1 MUST, in every profile. Chromium writes none (no fixture has one; libwebrtc writes it only from a codec's maxptime parameter (api/webrtc_sdp.cc @ a222406d lines 1205-1217), which no codec of media/engine/webrtc_voice_engine.cc sets), nor Firefox, WebKit (fixtures); 120 is what RFC 7587 6.1 makes a peer assume without it, so a browser peer does not notice",
+        class: NotGovernedClass::Same,
+        note: "no a=ptime, as Chromium (fixtures); the a=maxptime written when the application sets none is the governed row audio.default-maxptime",
     },
     NotGoverned {
         setting: "MediaEngine::set_header_extension_encryption",
