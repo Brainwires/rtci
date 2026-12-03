@@ -7,18 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-03
+
+A patch release of the 0.6 line: hardening of DTLS handshake reassembly and SCTP stream resets,
+a faster connection start, and no API break (additions only). Security: what DTLS handshake
+reassembly holds is bounded per association and over a server endpoint's associations together,
+DTLS 1.2 and 1.3 alike (rtci 0.6.1 and earlier let anyone sending from a peer's address make each
+association hold about 2 MB, without limit over associations); a forged unprotected DTLS 1.3
+fragment or repeated hello no longer stalls a handshake with a HelloRetryRequest; an SCTP peer's
+resets of every stream no longer cost work per stream; SCTP compares cookies and nonces in
+constant time. Faster start: a peer connection's DTLS server answers the first ClientHello (no
+cookie exchange over ICE, one round trip less), data goes on the first valid ICE pair before the
+nomination by default (W3C's selected pair), and the DTLS server picks its own preferred SRTP
+profile (AES-GCM for a browser client, under a third of the per-packet cost). Before the
+nomination, backup pairs keep their consent and data leaves a silent pair at once. Also: a lite
+agent frees unselected candidates, host candidates take RFC 8421's IPv6-first order, offers state
+`a=maxptime`, RTCP bandwidth counts the SRTP tag; fixed: a lost address leaves no TURN allocation,
+keepalive or listener behind and no candidate in a restart's answer, the first mDNS datagram of a
+`PeerDriver` connection is no longer lost, the controlling agent waits for better pairs still
+being checked, ICE-TCP simultaneous-open converges on one connection. Audit: 0 MUST and 0 SHOULD
+rows open.
+
 ### Security
 
-- **`rtci-sctp` compares State Cookies and HEARTBEAT nonces with `rtci-crypto`'s
-  constant-time comparison** (`fix/s6-review-brief`). The crate had its own byte loop
-  (`util.rs`) with no optimisation barrier beyond `#[inline(never)]`; it now uses
-  `rtci_crypto::constant_time_eq` (`subtle`), as DTLS, SRTP and STUN do. Same results: equal
-  bytes are equal, any differing byte or a different length is not. Low: in a peer connection
-  SCTP runs inside an authenticated DTLS association. Test:
-  `rtci-sctp/src/util.rs::constant_time_eq_is_equality_and_unequal_lengths_differ`.
 - **What a sender can make a DTLS association, and a DTLS endpoint's associations together, hold
   for handshake reassembly is bounded** (`fix/peer-cost-bounds`, S3; RFC 6347 section 4.2.3;
-  medium for a server endpoint, low per association). rtci 0.6.0 and earlier are affected. Per
+  medium for a server endpoint, low per association). rtci 0.6.1 and earlier are affected. Per
   association: anyone who can send epoch-0 records from the peer's address before the handshake
   completes could fill the fragment buffer with incomplete messages under the 16 message
   sequence numbers of the window (and under numbers already handed out), up to 128 KiB each,
@@ -44,7 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Performance: dtls-reassembly-bounds
 - **What a DTLS 1.3 association holds for handshake reassembly counts toward the endpoint's
   bound, and is bounded and evicted as in DTLS 1.2** (`fix/dtls13-bound-and-counter-tests`, S3b;
-  RFC 9147 sections 5.2 and 5.5; medium for a server endpoint, low per association). rtci 0.6.0
+  RFC 9147 sections 5.2 and 5.5; medium for a server endpoint, low per association). rtci 0.6.1
   and earlier are affected. The DTLS 1.3 reassembly (`dtls13/conn.rs`) kept its own 512 KiB per
   association outside the endpoint total that S3 added, so a client (or anyone sending from
   addresses that each echo a cookie, one association per address and port) made the endpoint
@@ -68,15 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dtls12_and_dtls13_associations_together_hold_at_most_the_endpoint_bound}`.
 - **The endpoint's reassembly bound is no longer stopped by a DTLS 1.2 message of length 0**
   (`fix/dtls-hardening-2`, S13 a; RFC 6347 section 4.2.3; medium for a server endpoint, as S3).
-  rtci 0.6.0 and earlier with S3 are affected. A DTLS 1.2 association that shed its least wanted
-  message, an empty one, reported 0 bytes freed, and the endpoint took 0 for "nothing held" and
-  stopped trimming: one empty message under the furthest message sequence number of the
+  No release is affected: the endpoint bound is S3's, above. A DTLS 1.2 association that shed
+  its least wanted message, an empty one, reported 0 bytes freed, and the endpoint took 0 for
+  "nothing held" and stopped trimming: one empty message under the furthest message sequence number of the
   association holding the most kept the endpoint past `MAX_ENDPOINT_REASSEMBLY_BYTES` for every
   later datagram. Shedding now goes on past the empty messages to bytes, as the DTLS 1.3
   reassembly already did. Test:
   `rtci-dtls/src/fragment_buffer/fragment_buffer_robustness_test.rs::shedding_goes_past_empty_messages_to_bytes`.
 - **DTLS 1.3 handshake fragments cost reassembly work in proportion to their number**
-  (`fix/dtls-hardening-2`, S13 b; RFC 9147 section 5.5; low). rtci 0.6.0 and earlier are
+  (`fix/dtls-hardening-2`, S13 b; RFC 9147 section 5.5; low). rtci 0.6.1 and earlier are
   affected. The ranges of a message that had arrived were re-sorted and rebuilt, and every one
   of them compared with the new fragment, on every fragment: one-byte fragments with gaps between
   them cost work quadratic in their number, about 8,000 ranges for a 16 KiB unprotected message
@@ -88,7 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fragments that fill the gaps).
 - **A forged unprotected fragment of the next DTLS 1.3 handshake message no longer locks the
   genuine one out** (`fix/dtls-hardening-2`, S13 c; RFC 9147 section 5.5; medium: one spoofed
-  datagram, in handshakes with a HelloRetryRequest). rtci 0.6.0 and earlier are affected. The
+  datagram, in handshakes with a HelloRetryRequest). rtci 0.6.1 and earlier are affected. The
   first fragment of a message fixed its type and length, and the bytes it carried: a later
   unprotected fragment that disagreed was dropped. After a HelloRetryRequest the client's DTLS 1.3
   association reads the ServerHello from unprotected records (as a server's association does the
@@ -104,10 +118,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   protected fragment that disagrees is still an illegal_parameter (RFC 9147 section 5.5 SHOULD;
   BoringSSL `dtls1_get_incoming_message`). Test:
   `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out`.
+- **DTLS 1.3 records are acknowledged once what they carry has been processed, so data the
+  reassembly bounds shed is sent again** (`fix/dtls-hardening-2`, S13 d; RFC 9147 section 7;
+  low: only past the reassembly bounds). No release is affected: the bounds are S3's and S3b's,
+  above. A record whose fragments were buffered was acknowledged at once; when the
+  per-association or endpoint bound then shed the message (junk on other associations can make a genuine handshake the one
+  that gives up bytes), the peer, which never sends an acknowledged record again (section 7.2:
+  a record "MUST" be treated as acknowledged "if it appears in any ACK"), retransmitted only
+  the rest, and the handshake waited until it timed out. Section 7 forbids acknowledging
+  fragments that were not processed or buffered ("Otherwise, deadlock can ensue"); a buffered
+  message here can still go, and an ACK cannot be taken back, so a record is now acknowledged
+  once every message it holds a fragment of has been processed. BoringSSL acknowledges on
+  buffering (`dtls1_process_handshake_fragments`) but never drops a buffered message. Behaviour
+  change: an ACK sent on a sign of disruption (section 7.1) names the records processed so far,
+  not those buffered behind a gap, so the peer sends those again with what was lost (section 7.3:
+  such ACKs are an optimisation; the flight is retransmitted in any case). Test:
+  `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::records_trimmed_from_reassembly_are_sent_again`;
+  `rfc8446_conformance_test.rs::a_discarded_handshake_message_is_not_acknowledged` now checks
+  that a buffered message is not acknowledged either.
 - **A forged repeat of a DTLS 1.3 hello no longer pushes the genuine handshake out of the replay
   window** (`fix/dtls-hardening-3`, S14; RFC 9147 section 4.5.1; medium: one spoofed datagram, by
   anyone who can send from the peer's address, off-path included, in handshakes with a
-  HelloRetryRequest). rtci 0.6.0 and earlier are affected. An unprotected handshake record that
+  HelloRetryRequest). rtci 0.6.1 and earlier are affected. An unprotected handshake record that
   repeated a message already taken moved the replay window of unprotected (epoch 0) records, and
   a repeat needs nothing but an old message_seq: one forged copy of the first ClientHello with a
   record number more than the window (64) ahead, arriving after the HelloRetryRequest, made the
@@ -122,27 +154,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ground here. Tests:
   `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::{a_forged_repeat_of_the_first_client_hello_does_not_keep_the_second_out,
   a_forged_repeat_of_the_hello_retry_request_does_not_keep_the_server_hello_out}`.
-- **DTLS 1.3 records are acknowledged once what they carry has been processed, so data the
-  reassembly bounds shed is sent again** (`fix/dtls-hardening-2`, S13 d; RFC 9147 section 7;
-  low: only past the reassembly bounds). rtci 0.6.0 and earlier with S3b are affected. A record
-  whose fragments were buffered was acknowledged at once; when the per-association or endpoint
-  bound then shed the message (junk on other associations can make a genuine handshake the one
-  that gives up bytes), the peer, which never sends an acknowledged record again (section 7.2:
-  a record "MUST" be treated as acknowledged "if it appears in any ACK"), retransmitted only
-  the rest, and the handshake waited until it timed out. Section 7 forbids acknowledging
-  fragments that were not processed or buffered ("Otherwise, deadlock can ensue"); a buffered
-  message here can still go, and an ACK cannot be taken back, so a record is now acknowledged
-  once every message it holds a fragment of has been processed. BoringSSL acknowledges on
-  buffering (`dtls1_process_handshake_fragments`) but never drops a buffered message. Behaviour
-  change: an ACK sent on a sign of disruption (section 7.1) names the records processed so far,
-  not those buffered behind a gap, so the peer sends those again with what was lost (section 7.3:
-  such ACKs are an optimisation; the flight is retransmitted in any case). Test:
-  `rtci-dtls/src/dtls13/reassembly_robustness_test.rs::records_trimmed_from_reassembly_are_sent_again`;
-  `rfc8446_conformance_test.rs::a_discarded_handshake_message_is_not_acknowledged` now checks
-  that a buffered message is not acknowledged either.
 - **An SCTP peer's requests to reset every stream no longer copy the streams still to drain,
   once per request** (`fix/peer-cost-bounds`, S4 a; RFC 6525 section 5.2.2; low: a connected
-  SCTP peer, so a data channel peer). rtci 0.6.0 and earlier are affected. An Outgoing SSN Reset
+  SCTP peer, so a data channel peer). rtci 0.6.1 and earlier are affected. An Outgoing SSN Reset
   Request naming no stream (every stream) that finds streams holding messages the application
   has not read is kept for them, and it copied them into its list: up to 65,535 streams for each
   request of a few bytes, and a peer may keep 64 (`MAX_PENDING_RECONFIG_REQUESTS`), about 4
@@ -156,7 +170,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SCTP/reconfig-every-stream-kept/*`.
   Performance: sctp-reset-every-stream
 - **An answer to this side's reset of every SCTP stream no longer visits every stream**
-  (`fix/peer-cost-bounds`, S4 b; RFC 6525 section 5.2.7; low: a connected SCTP peer). rtci 0.6.0
+  (`fix/peer-cost-bounds`, S4 b; RFC 6525 section 5.2.7; low: a connected SCTP peer). rtci 0.6.1
   and earlier are affected. A peer asks for the reset of every stream of this side's (an
   Incoming SSN Reset Request naming none), this side asks the peer to perform it, and the
   peer's response cleared the reset of each stream, restarted its numbers and queued its held
@@ -172,20 +186,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (200 answers over 4,000 streams: 800,000 visits before, bound 1,600); bench
   `SCTP/reconfig-every-stream-answers/*`.
   Performance: sctp-reset-every-stream
+- **`rtci-sctp` compares State Cookies and HEARTBEAT nonces with `rtci-crypto`'s
+  constant-time comparison** (`fix/s6-review-brief`). The crate had its own byte loop
+  (`util.rs`) with no optimisation barrier beyond `#[inline(never)]`; it now uses
+  `rtci_crypto::constant_time_eq` (`subtle`), as DTLS, SRTP and STUN do. Same results: equal
+  bytes are equal, any differing byte or a different length is not. Low: in a peer connection
+  SCTP runs inside an authenticated DTLS association. Test:
+  `rtci-sctp/src/util.rs::constant_time_eq_is_equality_and_unequal_lengths_differ`.
 
 ### Behaviour changes
 
-- **Every audio section of an offer or answer states `a=maxptime`, from its codecs**
-  (`fix/app-duty-engine`; RFC 9429 sections 5.2.1 and 5.3.1, MUST: "an "a=maxptime" line ...
-  set to the smallest of the maximum duration values across all the codecs included in the
-  "m=" section"; audit rows RFC9429-5.2.1-29, was `n/a`, and RFC9429-5.3.1-23). A section with
-  Opus states `a=maxptime:120` (RFC 7587 section 4.2), one whose codecs set no maximum (G.711
-  alone) none. Before, none was written unless the application set one with
-  `MediaEngine::set_audio_packet_time`; a value set there still takes its place, written once,
-  and `RTCPacketTime { maxptime: Some(0), .. }` now states none. Browsers write no
-  `a=maxptime` (libwebrtc only from a codec's `maxptime` parameter); 120 is the value RFC 7587
-  section 6.1 makes a peer assume without it, so nothing a peer sends changes. Found by
-  ParolNet's audit of application duties.
+- **A peer connection's DTLS server answers the first ClientHello: no cookie exchange over
+  ICE, one round trip less per handshake** (`feat/fast-setup-1`; RFC 9147 section 5.1, RFC 6347
+  section 4.2.1; audit rows RFC9147-5.1-7, RFC6347-4.2.1-15). The peer connection's DTLS server
+  (the offerer, as a rule: an answer to `actpass` takes `active`) answered every first
+  ClientHello with a HelloRetryRequest carrying a cookie (DTLS 1.3) or a HelloVerifyRequest
+  (DTLS 1.2), and the client sent its ClientHello again. RFC 9147 section 5.1: "If the server is
+  being operated in an environment where amplification is not a problem, e.g., where ICE
+  [RFC8445] has been used to establish bidirectional connectivity, the server MAY be configured
+  not to perform a cookie exchange." The connection's DTLS server takes datagrams only from the
+  remote candidate of a valid pair, an address an ICE check was answered from with the peer's
+  password (RFC 8445 section 12.2), which is what the cookie proves. libwebrtc's server never
+  runs the exchange (BoringSSL `ssl/tls13_server.cc` `do_send_hello_retry_request`: "Although a
+  server could HelloRetryRequest with PAKEs to request a cookie, we never do so"; no
+  HelloVerifyRequest is built anywhere in `ssl/`; BoringSSL `main` at `18d1ab4f`, 2026-12-02).
+  Now the ClientHello (about 1.4 KB with the post-quantum key share) is sent once and the
+  connection is up at least one round trip sooner, to DTLS `connected` and to an open data
+  channel. `SettingEngineBuilder::with_dtls_cookie_exchange(true)` and the `StrictRfc` profile
+  keep the exchange; `rtci-dtls` used on its own keeps it on by default
+  (`ConfigBuilder::with_cookie_exchange`), as RFC 9147 section 5.1's "The default SHOULD be that
+  the exchange is performed" asks of a server that knows nothing of its transport. A client is
+  prepared for the exchange either way. New: `SettingEngineBuilder::with_dtls_cookie_exchange`,
+  behaviour-profile row `dtls.cookie-exchange`. Tests: `tests/dtls_cookie_exchange_rtc2rtc.rs`.
+  Performance: dtls-cookie-over-ice
+
+- **A DTLS server no longer asks for a second SRTP re-keying right after the peer's**
+  (`feat/fast-setup-1`; RFC 5764 section 4.3, the re-keying rule of
+  `SettingEngineBuilder::with_srtp_rekeying_dtls_client_first`). A key-lifetime warning about
+  the keys a new association was about to replace (raised while the client's re-keying
+  handshake ran, and taken after it completed) set the transport's re-keying wish again, and
+  the server offered one more new association about 40 ms after the client's had given it new
+  keys. The connection's one-round-trip-shorter DTLS start (above) moved the warnings into that
+  window (`tests/srtp_rekeying_glare_rtc2rtc.rs::packets_under_the_new_keys_before_the_handshake_completes_are_held_not_dropped`:
+  4 associations instead of 3). Now the wish is dropped when a handshake gives new keys, and a
+  warning raised before the keys in use were installed asks for nothing.
+
+- **Data goes on the first valid ICE pair, before the nomination, by default; that pair is
+  the selected candidate pair, `connected` comes with it, and the DTLS handshake starts on it**
+  (`feat/fast-setup-3`; RFC 8445 section 12.1, W3C webrtc-pc 5.6; audit rows RFC8445-12.1-1,
+  RFC8842-6-1, WEBRTC-5.6.4-7, WEBRTC-5.6-14, WEBRTC-5.6-24). RFC 8445 section 12.1: "An ICE
+  agent MAY send data on any valid pair before selected pairs have been produced for the data
+  stream." `SettingEngineBuilder::with_ice_data_before_nomination` is now on by default (it was
+  on only in the `Chrome` profile; `StrictRfc` keeps it off), and the pair data goes on before
+  the nomination is the transport's selected candidate pair, as W3C webrtc-pc has it
+  (`getSelectedCandidatePair`: "the selected candidate pair on which packets are sent";
+  `connected`: "has found a usable connection") and as libwebrtc does (its selected connection
+  is the best writable one, nominated or not: `p2p/base/basic_ice_controller.cc`
+  `ShouldSwitchConnection` / `ReadyToSend`; `p2p_transport_channel.cc`
+  `ComputeIceTransportState`). So `OnSelectedCandidatePairChange` comes for it, the ICE
+  transport is `connected`, and the DTLS client sends its ClientHello on it without waiting for
+  the controlling agent's nomination; behind NATs, where the nomination of a server-reflexive
+  pair waits 500 ms, the data channel is open before the nomination comes
+  (`tests/ice_data_before_selection_rtc2rtc.rs`). The nomination then confirms the pair (no
+  second event; `rtci_ice::Event::SelectedCandidatePairNominated`, new, and the pair's
+  statistics say `nominated`) or moves to the pair it selects (one more
+  `OnSelectedCandidatePairChange`). Consent on the pair is kept while data goes on it (RFC
+  7675), relayed pairs are excepted (they wait for their channel, `feat/fast-setup-2`), and it
+  happens only before a pair was selected in the ICE session, not during an ICE restart that
+  keeps its previous path, and not with candidate-pair proposals (webrtc-extensions 7: the
+  application picks the pair). When the pair goes and no other is valid, the transport is
+  `checking` again. What keeps RFC 8445's selection (now `rtci_ice::Agent::
+  get_nominated_candidate_pair`, new): the `a=remote-candidates` and default-destination
+  lines of later descriptions (RFC 8839), the end of server-reflexive keepalives and of unused
+  TURN connections once ICE completes. `with_ice_data_before_nomination(false)` restores the
+  previous form: nothing is sent, selected or `connected` before the nomination. perf-2's first
+  form of this (reporting `connected` without a selected pair) broke 40 tests that read
+  `connected` as "a pair is selected", which W3C says it is.
+  Performance: ice-data-before-selection
+
+- **Data before the ICE selection goes only on pairs whose local candidate is not relayed**
+  (`feat/fast-setup-2`; RFC 8445 sections 12.1 and 7.2.1, RFC 8656 section 3.7; audit rows
+  RFC8445-12.1-1, RFC8445-7.2.1-3, RFC8656-3.7-1). With
+  `SettingEngineBuilder::with_ice_data_before_nomination(true)` (then on only in the `Chrome` profile; on by default since `feat/fast-setup-3`,
+  above)
+  data went on the best valid pair, a relayed one included, before a pair was selected; the
+  engine binds a relayed pair's TURN channel only once the pair is selected (7.2.1: "it is
+  RECOMMENDED that the agent defer creation of a TURN channel until ICE completes"), so that
+  data went as Send indications, and a 1200-byte DTLS record as an IPv6 Send indication
+  exceeds the 1280-byte path MTU a TURN client MUST assume (RFC 8656 section 3.7). Now the
+  best valid pair whose local candidate is not relayed carries it (a peer-reflexive one counts
+  as its base's type); a connection with only relayed valid pairs sends at the selection, as
+  with the setting off. Data from a relayed pair's remote candidate is still taken (section
+  12.2). `rtci-ice`: `Agent::media_path`. Test:
+  `agent_relay_policy_restart_test.rs::test_a_relayed_pair_carries_no_data_before_the_selection`.
 
 - **As the DTLS server the engine answers `use_srtp` with its own most preferred SRTP profile
   the client offered** (`feat/may-speedups`; RFC 5764 section 4.1.1: the server answers with "a
@@ -235,89 +328,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IPv4 candidate of a batch that listed it first got the IPv4-only form; now the batch's
   addresses decide that the host is dual stack.
 
+- **Every audio section of an offer or answer states `a=maxptime`, from its codecs**
+  (`fix/app-duty-engine`; RFC 9429 sections 5.2.1 and 5.3.1, MUST: "an "a=maxptime" line ...
+  set to the smallest of the maximum duration values across all the codecs included in the
+  "m=" section"; audit rows RFC9429-5.2.1-29, was `n/a`, and RFC9429-5.3.1-23). A section with
+  Opus states `a=maxptime:120` (RFC 7587 section 4.2), one whose codecs set no maximum (G.711
+  alone) none. Before, none was written unless the application set one with
+  `MediaEngine::set_audio_packet_time`; a value set there still takes its place, written once,
+  and `RTCPacketTime { maxptime: Some(0), .. }` now states none. Browsers write no
+  `a=maxptime` (libwebrtc only from a codec's `maxptime` parameter); 120 is the value RFC 7587
+  section 6.1 makes a peer assume without it, so nothing a peer sends changes. Found by
+  ParolNet's audit of application duties.
 
-- **Data goes on the first valid ICE pair, before the nomination, by default; that pair is
-  the selected candidate pair, `connected` comes with it, and the DTLS handshake starts on it**
-  (`feat/fast-setup-3`; RFC 8445 section 12.1, W3C webrtc-pc 5.6; audit rows RFC8445-12.1-1,
-  RFC8842-6-1, WEBRTC-5.6.4-7, WEBRTC-5.6-14, WEBRTC-5.6-24). RFC 8445 section 12.1: "An ICE
-  agent MAY send data on any valid pair before selected pairs have been produced for the data
-  stream." `SettingEngineBuilder::with_ice_data_before_nomination` is now on by default (it was
-  on only in the `Chrome` profile; `StrictRfc` keeps it off), and the pair data goes on before
-  the nomination is the transport's selected candidate pair, as W3C webrtc-pc has it
-  (`getSelectedCandidatePair`: "the selected candidate pair on which packets are sent";
-  `connected`: "has found a usable connection") and as libwebrtc does (its selected connection
-  is the best writable one, nominated or not: `p2p/base/basic_ice_controller.cc`
-  `ShouldSwitchConnection` / `ReadyToSend`; `p2p_transport_channel.cc`
-  `ComputeIceTransportState`). So `OnSelectedCandidatePairChange` comes for it, the ICE
-  transport is `connected`, and the DTLS client sends its ClientHello on it without waiting for
-  the controlling agent's nomination; behind NATs, where the nomination of a server-reflexive
-  pair waits 500 ms, the data channel is open before the nomination comes
-  (`tests/ice_data_before_selection_rtc2rtc.rs`). The nomination then confirms the pair (no
-  second event; `rtci_ice::Event::SelectedCandidatePairNominated`, new, and the pair's
-  statistics say `nominated`) or moves to the pair it selects (one more
-  `OnSelectedCandidatePairChange`). Consent on the pair is kept while data goes on it (RFC
-  7675), relayed pairs are excepted (they wait for their channel, `feat/fast-setup-2`), and it
-  happens only before a pair was selected in the ICE session, not during an ICE restart that
-  keeps its previous path, and not with candidate-pair proposals (webrtc-extensions 7: the
-  application picks the pair). When the pair goes and no other is valid, the transport is
-  `checking` again. What keeps RFC 8445's selection (now `rtci_ice::Agent::
-  get_nominated_candidate_pair`, new): the `a=remote-candidates` and default-destination
-  lines of later descriptions (RFC 8839), the end of server-reflexive keepalives and of unused
-  TURN connections once ICE completes. `with_ice_data_before_nomination(false)` restores the
-  previous form: nothing is sent, selected or `connected` before the nomination. perf-2's first
-  form of this (reporting `connected` without a selected pair) broke 40 tests that read
-  `connected` as "a pair is selected", which W3C says it is.
-  Performance: ice-data-before-selection
-
-- **A peer connection's DTLS server answers the first ClientHello: no cookie exchange over
-  ICE, one round trip less per handshake** (`feat/fast-setup-1`; RFC 9147 section 5.1, RFC 6347
-  section 4.2.1; audit rows RFC9147-5.1-7, RFC6347-4.2.1-15). The peer connection's DTLS server
-  (the offerer, as a rule: an answer to `actpass` takes `active`) answered every first
-  ClientHello with a HelloRetryRequest carrying a cookie (DTLS 1.3) or a HelloVerifyRequest
-  (DTLS 1.2), and the client sent its ClientHello again. RFC 9147 section 5.1: "If the server is
-  being operated in an environment where amplification is not a problem, e.g., where ICE
-  [RFC8445] has been used to establish bidirectional connectivity, the server MAY be configured
-  not to perform a cookie exchange." The connection's DTLS server takes datagrams only from the
-  remote candidate of a valid pair, an address an ICE check was answered from with the peer's
-  password (RFC 8445 section 12.2), which is what the cookie proves. libwebrtc's server never
-  runs the exchange (BoringSSL `ssl/tls13_server.cc` `do_send_hello_retry_request`: "Although a
-  server could HelloRetryRequest with PAKEs to request a cookie, we never do so"; no
-  HelloVerifyRequest is built anywhere in `ssl/`; BoringSSL `main` at `18d1ab4f`, 2026-12-02).
-  Now the ClientHello (about 1.4 KB with the post-quantum key share) is sent once and the
-  connection is up at least one round trip sooner, to DTLS `connected` and to an open data
-  channel. `SettingEngineBuilder::with_dtls_cookie_exchange(true)` and the `StrictRfc` profile
-  keep the exchange; `rtci-dtls` used on its own keeps it on by default
-  (`ConfigBuilder::with_cookie_exchange`), as RFC 9147 section 5.1's "The default SHOULD be that
-  the exchange is performed" asks of a server that knows nothing of its transport. A client is
-  prepared for the exchange either way. New: `SettingEngineBuilder::with_dtls_cookie_exchange`,
-  behaviour-profile row `dtls.cookie-exchange`. Tests: `tests/dtls_cookie_exchange_rtc2rtc.rs`.
-  Performance: dtls-cookie-over-ice
-
-- **Data before the ICE selection goes only on pairs whose local candidate is not relayed**
-  (`feat/fast-setup-2`; RFC 8445 sections 12.1 and 7.2.1, RFC 8656 section 3.7; audit rows
-  RFC8445-12.1-1, RFC8445-7.2.1-3, RFC8656-3.7-1). With
-  `SettingEngineBuilder::with_ice_data_before_nomination(true)` (on in the `Chrome` profile)
-  data went on the best valid pair, a relayed one included, before a pair was selected; the
-  engine binds a relayed pair's TURN channel only once the pair is selected (7.2.1: "it is
-  RECOMMENDED that the agent defer creation of a TURN channel until ICE completes"), so that
-  data went as Send indications, and a 1200-byte DTLS record as an IPv6 Send indication
-  exceeds the 1280-byte path MTU a TURN client MUST assume (RFC 8656 section 3.7). Now the
-  best valid pair whose local candidate is not relayed carries it (a peer-reflexive one counts
-  as its base's type); a connection with only relayed valid pairs sends at the selection, as
-  with the setting off. Data from a relayed pair's remote candidate is still taken (section
-  12.2). `rtci-ice`: `Agent::media_path`. Test:
-  `agent_relay_policy_restart_test.rs::test_a_relayed_pair_carries_no_data_before_the_selection`.
-
-- **A DTLS server no longer asks for a second SRTP re-keying right after the peer's**
-  (`feat/fast-setup-1`; RFC 5764 section 4.3, the re-keying rule of
-  `SettingEngineBuilder::with_srtp_rekeying_dtls_client_first`). A key-lifetime warning about
-  the keys a new association was about to replace (raised while the client's re-keying
-  handshake ran, and taken after it completed) set the transport's re-keying wish again, and
-  the server offered one more new association about 40 ms after the client's had given it new
-  keys. The connection's one-round-trip-shorter DTLS start (above) moved the warnings into that
-  window (`tests/srtp_rekeying_glare_rtc2rtc.rs::packets_under_the_new_keys_before_the_handshake_completes_are_held_not_dropped`:
-  4 associations instead of 3). Now the wish is dropped when a handshake gives new keys, and a
-  warning raised before the keys in use were installed asks for nothing.
 - **The measured session bandwidth counts the SRTP authentication tag and MKI**
   (`fix/rtcp-share-low-rate`; RFC 3550 6.2: "Bandwidth calculations for control and data
   traffic include lower-layer transport and network protocols"; RFC 3711 3.1: the tag, and the
@@ -368,7 +390,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   put in one `a=group:LS` group, which asks the peer to play them out in sync, and that the
   application plays the receivers of the remote description's groups
   (`remote_lip_sync_groups`) out in sync.
-
 - **`T_max_fb_delay` for the RTCP session: feedback that would reach the sender too late
   is discarded** (`feat/may-speedups`; RFC 4585 sections 3.4 and 3.5.2 step 4a; audit rows
   RFC4585-3.4-3 (was `missing`), RFC4585-3.5.2-5). `RtcpSessionBuilder::with_max_feedback_delay`
@@ -379,7 +400,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   members none is sent when the dither exceeds the bound. Other feedback, and feedback that
   joins an already scheduled packet, is kept.
   Performance: rtcp-max-feedback-delay
-
 - **`RTCPeerConnection::add_local_candidates(candidates)` and
   `rtci_ice::Agent::plan_local_candidate_addresses(addresses)`: a gathering's candidates ranked
   in RFC 8421 section 4's order although they come one at a time** (`fix/ice-ranking-and-lite`).
@@ -389,64 +409,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   addition.
 
 ### Fixed
-
-
-- **`rtci-stream-driver`: the first mDNS datagram of a connection is no longer lost**
-  (`fix/robustness-s19`; draft-ietf-mmusic-mdns-ice-candidates section 3.2.1 step 3, RFC 6762
-  section 5.2). rtci 0.6.1 and earlier are affected. A `PeerDriver` binds its mDNS sockets at
-  the connection's first mDNS datagram and sent it at once with `try_send`; a socket the
-  runtime's reactor has not reported writable yet (tokio: a new socket's readiness is empty
-  until the reactor's next turn) answers `Pending`, which the mDNS path took for a full send
-  buffer: the datagram was dropped and counted in `unsent_datagrams`. With the default
-  `QueryOnly` that datagram is the query for a peer's `.local` candidate (a browser's host
-  candidate), so the name resolved only at the resolver's retransmission, one second later,
-  and the host pair with it formed a second late. A route of an mDNS datagram whose socket is
-  not ready now waits for it (at most 64 per family, in order; `step` sends it when the socket
-  is ready, `shutdown` lingers for it), as the connection's own datagrams have since
-  `fix/driver-first-send`; it is unsent only when its socket closes first. The engine side was
-  already right and is unchanged: a `.local` candidate is paired only once its name resolves
-  (`Agent::add_remote_candidate` holds it as a pending query; libwebrtc
-  `P2PTransportChannel::AddRemoteCandidate` / `FinishAddingRemoteCandidate` likewise creates
-  connections only after resolution), so nothing is addressed to an unresolved candidate.
-  Test: `mdns_virtual_time.rs::a_first_mdns_query_its_socket_is_not_ready_for_waits_for_it_and_is_not_lost`.
-
-- **The answer to an ICE restart no longer lists the candidate of an address the answering
-  host lost** (`fix/answer-withdrawn-candidates`; RFC 8445 sections 5.1.1.4 and 9, RFC 9429
-  section 5.3.1). rtci 0.6.1 and earlier are affected. An answer to a restart lists the
-  candidates the restart keeps, written into it when it is created; a `PeerDriver` learns of the
-  restart only once the answer is set and its gathering begins, and then withdraws the candidate
-  of an address the host no longer has (`withdraw_local_candidates_of_base`). The answer read
-  back (`local_description`, what an application that does not trickle sends) still had the
-  withdrawn candidate's line, and its default destination (ParolNet PR #72: an answerer moved
-  from 127.0.0.1 and ::1 to ::1 answered with both). A description read back now leaves out the
-  lines of candidates withdrawn since it was created, its `m=` / `c=` follow the candidates still
-  signalled, and an offer or answer created after a withdrawal does not list the withdrawn
-  candidate. Tests: `src/peer_connection/mod.rs::a_restart_answer_read_back_leaves_out_a_candidate_withdrawn_after_it`,
-  `examples/stream-driver/tests/engine_gathering.rs::a_restart_answer_lists_only_the_addresses_the_host_has_now`.
-- **`rtci-sctp`: the SACK benches are back at 0.6.0's figures** (`fix/sctp-sack-cost-061`).
-  The counter `AssociationStats::get_num_closed_window_gap_fills` (above) was a fourteenth u64
-  in the stats `Association` holds inline; the bench gate measured
-  `SCTP/sack-duplicate-tsns/{1000,4000}-x300` x1.34 against 0.6.0 (run 46889174082), though the
-  SACK path's instructions were 0.6.0's except for field offsets and its work the same. The
-  renege count and the new count now share 8 bytes (u32 each, saturating; the getters still
-  return u64), so `Association` and its stats keep 0.6.0's size and layout, and the SACK path
-  is 0.6.0's code. A DATA chunk looks up the largest TSN received for the count only while the
-  window last advertised is 0, once, and the zero window renege uses that answer instead of a
-  second lookup. Tests: `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
-  (counted: 1,303 steps for the bench's first SACK, 303 for it again) and
-  `::the_association_stats_keep_0_6_0_size` (with its mutation; the stats alone: a test build's
-  `Association` carries test-only fields, so its size is not the release layout).
-- **A timer no longer builds the local description** (`fix/capacity-slowdown`; a regression of
-  the ICE candidate pool before this release). `start_turn_links`, which every `handle_timeout`
-  runs (`turn_handle_timeout`), asked `local_description()` whether there was one, and with the
-  pool it asked twice: each call parses the stored SDP, adds the local candidates and marshals
-  it again (`populate_local_candidates`). The capacity instrument
-  (`tests/capacity_instrument.rs`), whose virtual-time loop fires both peers' timers at every
-  step, no longer finished in the capacity-compare job's 150 minutes (its gate cells took 110
-  minutes against 32 to 50 on 0.6.0). It now reads whether there is one from the stored
-  descriptions (`has_local_description`), so a timer of a connected call builds none (0.6.0
-  built one per timer, too). Test `timer_cost_test` counts the descriptions built in 4000 timer
-  wake-ups of a connected audio and video call: none.
 
 - **The pair data goes on before the nomination loses consent as a nominated pair does**
   (`fix/early-pair-consent`; RFC 7675 section 5.1, W3C webrtc-pc 5.6.4; audit rows
@@ -512,15 +474,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responses) a minute, and only while data goes on a pair before the nomination.
   Performance: backup-pair-consent
 
-- **ICE-TCP: two connections of one simultaneous-open 5-tuple converge on one** (`feat/may-speedups`;
-  RFC 6544 section 7.1, "if none yet exists, for the 5-tuple", sections 8 and 9.2; audit rows
-  RFC6544-8-2, RFC6544-9.2-3, RFC6544-9.2-2 (`missing` to `partial`)). When both ends'
-  simultaneous-open checks cross, each end opens a connection and accepts the other's. Each
-  end used, and at completion kept, the first established one in its own table, normally its
-  own, so the other end closed it: both connections were closed and one reopened (section
-  11.1). Both ends now use and keep the one the controlling agent opened, and close the other.
-  Performance: so-twin-converge
-
 - **The controlling ICE agent no longer nominates a lower-priority pair while a better one is
   still being checked, just because both end-of-candidates indications are in**
   (`fix/lost-address-and-loss`; RFC 8445 section 8.1.1, RFC 8838 section 14; audit rows
@@ -554,6 +507,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the host's again). `PeerDriver` sends what the engine let go before it closes the socket of a
   lost address, and does not take a retired socket of an address it no longer selects back into
   service at a rollback.
+
+- **The answer to an ICE restart no longer lists the candidate of an address the answering
+  host lost** (`fix/answer-withdrawn-candidates`; RFC 8445 sections 5.1.1.4 and 9, RFC 9429
+  section 5.3.1). rtci 0.6.1 and earlier are affected. An answer to a restart lists the
+  candidates the restart keeps, written into it when it is created; a `PeerDriver` learns of the
+  restart only once the answer is set and its gathering begins, and then withdraws the candidate
+  of an address the host no longer has (`withdraw_local_candidates_of_base`). The answer read
+  back (`local_description`, what an application that does not trickle sends) still had the
+  withdrawn candidate's line, and its default destination (ParolNet PR #72: an answerer moved
+  from 127.0.0.1 and ::1 to ::1 answered with both). A description read back now leaves out the
+  lines of candidates withdrawn since it was created, its `m=` / `c=` follow the candidates still
+  signalled, and an offer or answer created after a withdrawal does not list the withdrawn
+  candidate. Tests: `src/peer_connection/mod.rs::a_restart_answer_read_back_leaves_out_a_candidate_withdrawn_after_it`,
+  `examples/stream-driver/tests/engine_gathering.rs::a_restart_answer_lists_only_the_addresses_the_host_has_now`.
+
+- **`rtci-stream-driver`: the first mDNS datagram of a connection is no longer lost**
+  (`fix/robustness-s19`; draft-ietf-mmusic-mdns-ice-candidates section 3.2.1 step 3, RFC 6762
+  section 5.2). rtci 0.6.1 and earlier are affected. A `PeerDriver` binds its mDNS sockets at
+  the connection's first mDNS datagram and sent it at once with `try_send`; a socket the
+  runtime's reactor has not reported writable yet (tokio: a new socket's readiness is empty
+  until the reactor's next turn) answers `Pending`, which the mDNS path took for a full send
+  buffer: the datagram was dropped and counted in `unsent_datagrams`. With the default
+  `QueryOnly` that datagram is the query for a peer's `.local` candidate (a browser's host
+  candidate), so the name resolved only at the resolver's retransmission, one second later,
+  and the host pair with it formed a second late. A route of an mDNS datagram whose socket is
+  not ready now waits for it (at most 64 per family, in order; `step` sends it when the socket
+  is ready, `shutdown` lingers for it), as the connection's own datagrams have since
+  `fix/driver-first-send`; it is unsent only when its socket closes first. The engine side was
+  already right and is unchanged: a `.local` candidate is paired only once its name resolves
+  (`Agent::add_remote_candidate` holds it as a pending query; libwebrtc
+  `P2PTransportChannel::AddRemoteCandidate` / `FinishAddingRemoteCandidate` likewise creates
+  connections only after resolution), so nothing is addressed to an unresolved candidate.
+  Test: `mdns_virtual_time.rs::a_first_mdns_query_its_socket_is_not_ready_for_waits_for_it_and_is_not_lost`.
+
+- **ICE-TCP: two connections of one simultaneous-open 5-tuple converge on one** (`feat/may-speedups`;
+  RFC 6544 section 7.1, "if none yet exists, for the 5-tuple", sections 8 and 9.2; audit rows
+  RFC6544-8-2, RFC6544-9.2-3, RFC6544-9.2-2 (`missing` to `partial`)). When both ends'
+  simultaneous-open checks cross, each end opens a connection and accepts the other's. Each
+  end used, and at completion kept, the first established one in its own table, normally its
+  own, so the other end closed it: both connections were closed and one reopened (section
+  11.1). Both ends now use and keep the one the controlling agent opened, and close the other.
+  Performance: so-twin-converge
 
 - **Congestion control feedback received counts against the RTCP bandwidth with its UDP and IP
   headers** (`fix/rtcp-share-low-rate`; RFC 3550 6.2: "Bandwidth calculations for control and
@@ -600,7 +595,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the SACK path's instructions (only field offsets differ) and its work (1,303 steps for the
   first such SACK, 303 for it again) were 0.6.0's. They are now one boxed `EveryStreamIndex`,
   with `all_streams_pending` moved in beside them; with the stats of `fix/sctp-sack-cost-061`
-  (Fixed) `Association` has 0.6.0's 4,416 bytes and field offsets again, and the SACK path's
+  (0.6.1, Fixed) `Association` has 0.6.0's 4,416 bytes and field offsets again, and the SACK path's
   x86_64 code is 0.6.0's but for a hash map stride (`Stream` is 16 bytes smaller). Test:
   `sack_gap_cost_test::the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else`
   (counted); the size bound on the whole `Association` this entry first added is gone (it
