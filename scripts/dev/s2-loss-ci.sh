@@ -47,7 +47,8 @@ stress() {
     local ca=$out/ca.crt
     : >"$ca"
 
-    local fails=0 blips=0 i
+    echo "binary: $bin"
+    local fails=0 blips=0 quick=0 i
     for i in $(seq 1 "$n"); do
         local log=$out/run-$i.log start=$SECONDS rc=0
         sudo env RTC_TESTENV=1 RTC_TESTENV_TURN_UDP=203.0.113.10:3478 RTC_TESTENV_TURN_TCP=203.0.113.10:3478 \
@@ -69,7 +70,18 @@ stress() {
         if [ "$verdict" = fail ]; then
             # What left `connected`, and why: the state changes, warnings and the panic.
             grep -E 'connection state|consent|dtls|alert|WARN|panicked|sender never|left:|right:' "$log" | tail -80
+            # Whatever else it printed (an exec or set-up error matches none of the above).
+            echo "--- last 40 lines of run $i (exit $rc) ---"
+            tail -40 "$log"
+            # Three runs in a row that end within a second never ran the call: a set-up error,
+            # not a measurement.
+            if [ $((SECONDS - start)) -le 1 ]; then quick=$((quick + 1)); else quick=0; fi
+            if [ "$quick" -ge 3 ]; then
+                echo "S2-SETUP-ERROR three runs in a row ended within a second; stopping"
+                exit 2
+            fi
         else
+            quick=0
             rm -f "$log"
         fi
     done
