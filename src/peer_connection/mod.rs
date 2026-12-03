@@ -5235,6 +5235,25 @@ impl RTCPeerConnection {
     /// one, a new sendrecv transceiver is created. The sender's associated stream is the
     /// track's own stream id.
     ///
+    /// # Lip synchronization
+    ///
+    /// Tracks that share a stream id are put in one lip synchronization group of the offer
+    /// and answer, `a=group:LS` (RFC 9429 section 4.1.2: "Adding tracks to the same "LS" group
+    /// indicates that the playback of these tracks should be synchronized for proper lip
+    /// sync"). A shared stream id is a request, not a label: RFC 5888 section 7 says an
+    /// application that receives a description with an LS group "MUST synchronize the
+    /// playout of the corresponding media streams", so the peer is asked to play these
+    /// tracks in sync. Tracks whose playout need not be synchronized get different stream ids
+    /// (or no stream, [`RTCRtpSender::set_streams`]).
+    ///
+    /// The same rule binds this application, since the engine plays nothing out: when the
+    /// remote description has groups, the receivers of each group of
+    /// [`remote_lip_sync_groups`](Self::remote_lip_sync_groups) are played out in sync, from
+    /// their RTCP sender reports' NTP and RTP timestamp pairs (RFC 3550 section 6.4.1). An
+    /// answer keeps an offered group for the sections that share one stream here or have none.
+    ///
+    /// [`RTCRtpSender::set_streams`]: crate::rtp_transceiver::rtp_sender::RTCRtpSender::set_streams
+    ///
     /// # Returns
     ///
     /// Returns the ID of the `RTCRtpSender` that will send this track.
@@ -5425,6 +5444,7 @@ impl RTCPeerConnection {
     ///
     /// * `track` - The media stream track the transceiver's sender gets.
     /// * `init` - Optional direction (any; sendrecv by default), streams and send encodings.
+    ///   Senders that share a stream are lip-synchronized: see [`add_track`](Self::add_track).
     ///
     /// # Returns
     ///

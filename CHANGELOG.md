@@ -168,6 +168,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour changes
 
+- **Every audio section of an offer or answer states `a=maxptime`, from its codecs**
+  (`fix/app-duty-engine`; RFC 9429 sections 5.2.1 and 5.3.1, MUST: "an "a=maxptime" line ...
+  set to the smallest of the maximum duration values across all the codecs included in the
+  "m=" section"; audit rows RFC9429-5.2.1-29, was `n/a`, and RFC9429-5.3.1-23). A section with
+  Opus states `a=maxptime:120` (RFC 7587 section 4.2), one whose codecs set no maximum (G.711
+  alone) none. Before, none was written unless the application set one with
+  `MediaEngine::set_audio_packet_time`; a value set there still takes its place, written once,
+  and `RTCPacketTime { maxptime: Some(0), .. }` now states none. Browsers write no
+  `a=maxptime` (libwebrtc only from a codec's `maxptime` parameter); 120 is the value RFC 7587
+  section 6.1 makes a peer assume without it, so nothing a peer sends changes. Found by
+  ParolNet's audit of application duties.
+
 - **As the DTLS server the engine answers `use_srtp` with its own most preferred SRTP profile
   the client offered** (`feat/may-speedups`; RFC 5764 section 4.1.1: the server answers with "a
   single SRTPProtectionProfile value that the server has chosen"; audit rows RFC5764-4.1.1-4,
@@ -317,6 +329,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Performance: rtcp-share-low-rate
 
 ### Added
+
+- **An optional minimum interval between the key-frame requests delivered for a stream**
+  (`fix/app-duty-engine`; RFC 4585 section 6.3.1.1, RFC 5104 section 4.3.1.2; audit rows
+  RFC4585-6.3.1.1-2, RFC5104-4.3.1.2-4, RFC5104-5-1). `KeyFrameRequestInterceptor::with_min_interval`
+  and `DefaultInterceptorOptions::key_frame_request_min_interval` deliver at most one PLI or
+  FIR command per media SSRC within the interval and drop the rest; requests the engine makes
+  itself always pass. `None` by default, the RFCs leaving the reaction to the encoder: every
+  request is delivered as before. The `Chrome` profile sets 300 ms, libwebrtc's
+  `EncoderRtcpFeedback` interval (`video/encoder_rtcp_feedback.cc`; governed row
+  `keyframe.min-request-interval`).
+- **`RTCRtpSender::send_codec(rid)`: the codec an encoding is sent with, with the remote
+  description's payload type and `a=fmtp`** (`fix/app-duty-engine`; W3C webrtc-pc 5.2.9; audit
+  row WEBRTC-5.2.9-2), such as the Opus `maxaveragebitrate` and `maxplaybackrate` of the peer
+  (RFC 7587 section 7.1), so an application reads them without parsing the SDP.
+- **Documentation: a shared stream id is a lip synchronization commitment**
+  (`fix/app-duty-engine`; RFC 5888 section 7, RFC 9429 section 4.1.2; audit row RFC5888-7-1).
+  `RTCPeerConnection::add_track` ("Lip synchronization"), `add_transceiver_from_track`,
+  `RTCRtpSender::set_streams` and `MediaStreamTrack::new` say that senders sharing a stream are
+  put in one `a=group:LS` group, which asks the peer to play them out in sync, and that the
+  application plays the receivers of the remote description's groups
+  (`remote_lip_sync_groups`) out in sync.
 
 - **`T_max_fb_delay` for the RTCP session: feedback that would reach the sender too late
   is discarded** (`feat/may-speedups`; RFC 4585 sections 3.4 and 3.5.2 step 4a; audit rows

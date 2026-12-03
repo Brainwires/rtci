@@ -663,6 +663,15 @@ pub struct DefaultInterceptorOptions {
     /// `Chrome` profile give. See
     /// [`NackResponderBuilder::with_repair_backlog_bound`](interceptor::NackResponderBuilder::with_repair_backlog_bound).
     pub nack_repair_backlog_bound: Option<Duration>,
+    /// The shortest time between two key-frame requests (PLI, FIR) for one media SSRC that
+    /// reach the application (`RTCMessage::RtcpPacket`, `OnKeyFrameRequest`): one that comes
+    /// sooner after the last delivered one is dropped. `None` by default: every request is
+    /// delivered, since RFC 4585 section 6.3.1.1 and RFC 5104 section 4.3.1.2 leave the
+    /// reaction to the encoder, the application's; the `Chrome` profile sets 300 ms, as
+    /// libwebrtc's encoder takes one request per 300 ms. Requests the engine makes itself
+    /// always reach the application. See
+    /// [`KeyFrameRequestInterceptor::with_min_interval`](interceptor::KeyFrameRequestInterceptor::with_min_interval).
+    pub key_frame_request_min_interval: Option<Duration>,
     /// The wall-clock anchor the NTP times of the interceptors derive from (the RTCP sessions'
     /// sender reports and receiver reference times, the RFC 8888 report timestamps, the RFC
     /// 6051 NTP timestamp header extension): the process-wide
@@ -772,6 +781,10 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
             .field("nack_max_repair_age", &self.nack_max_repair_age)
             .field("nack_repair_backlog_bound", &self.nack_repair_backlog_bound)
             .field(
+                "key_frame_request_min_interval",
+                &self.key_frame_request_min_interval,
+            )
+            .field(
                 "rtcp_random",
                 &self.rtcp_random.as_ref().map(|provider| provider.name()),
             )
@@ -831,6 +844,7 @@ impl DefaultInterceptorOptions {
             nack_retransmission_rate_limit: interceptor::RetransmissionRateLimit::default(),
             nack_max_repair_age: Some(interceptor::NACK_MAX_REPAIR_AGE),
             nack_repair_backlog_bound: Some(interceptor::NACK_REPAIR_BACKLOG_BOUND),
+            key_frame_request_min_interval: None,
             wall_clock: None,
         }
     }
@@ -1107,7 +1121,11 @@ pub fn register_default_interceptors_with_options(
     let registry = configure_tradeoff_notifications(registry);
     configure_receiver_reference_time(media_engine);
 
-    let registry = configure_key_frame_requests(registry);
+    let registry = registry.with(
+        Slot::KeyFrameRequests,
+        KeyFrameRequestInterceptor::new()
+            .with_min_interval(options.key_frame_request_min_interval.unwrap_or_default()),
+    );
     let registry = configure_remb(registry);
 
     // Last, so the ids of the extensions registered above stay what they were.
@@ -1182,7 +1200,11 @@ pub fn register_default_interceptors_without_congestion_control(
     let registry = configure_tradeoff_notifications(registry);
     configure_receiver_reference_time(media_engine);
 
-    let registry = configure_key_frame_requests(registry);
+    let registry = registry.with(
+        Slot::KeyFrameRequests,
+        KeyFrameRequestInterceptor::new()
+            .with_min_interval(options.key_frame_request_min_interval.unwrap_or_default()),
+    );
 
     // Last, so the ids of the extensions registered above stay what they were.
     configure_default_header_extensions(media_engine)?;

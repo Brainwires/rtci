@@ -660,6 +660,30 @@ impl RTCRtpSender<'_> {
         )
     }
 
+    /// The negotiated codec the encoding `rid` (`""`: the first encoding) is sent with, with
+    /// the remote description's payload type and format parameters: its `sdp_fmtp_line` is
+    /// the peer's `a=fmtp` for that format (W3C webrtc-pc 5.2.9: a sender's codecs take
+    /// their `sdpFmtpLine` from the remote description), such as the Opus
+    /// `maxaveragebitrate` and `maxplaybackrate` an encoder keeps within (RFC 7587 section
+    /// 7.1). It is the encoding's `codec` when it names one, else the first media codec of
+    /// [`get_parameters`](Self::get_parameters)`().rtp_parameters.codecs` (repair formats such
+    /// as RTX, RED and FEC are never it), as [`write_rtp`](Self::write_rtp) sends it. A
+    /// remote description changes it: read it again after each one is applied.
+    ///
+    /// `None` when the sender has no such encoding, the encoding names a codec that was not
+    /// negotiated, or no media codec is negotiated for sending (also when the negotiated
+    /// direction does not send).
+    ///
+    /// Not a W3C method: a fork addition.
+    pub fn send_codec(&mut self, rid: &str) -> Option<RTCRtpCodecParameters> {
+        let parameters = self.get_parameters();
+        let encoding = parameters
+            .encodings
+            .iter()
+            .find(|e| rid.is_empty() || e.rtp_coding_parameters.rid == rid)?;
+        rtp_codec::encoding_send_codec(&encoding.codec, &parameters.rtp_parameters.codecs)
+    }
+
     /// Replaces the track this sender sends, without negotiation (W3C `replaceTrack`).
     ///
     /// `Some(track)`: the sender sends `track` from now on. Its encodings and their SSRCs,
@@ -692,6 +716,12 @@ impl RTCRtpSender<'_> {
     /// Sets the ids of the MediaStreams this sender's track is signalled in, to exactly
     /// `streams` without duplicates; an empty list is no stream (`a=msid:-`). The
     /// negotiation-needed flag is updated: a description has to carry the change.
+    ///
+    /// Senders that share a stream are put in one `a=group:LS` group (RFC 9429 section 4.1.2),
+    /// which asks the peer to play them out in sync, and commits this application to the same
+    /// for the receivers of the groups the peer states (RFC 5888 section 7: such an
+    /// application "MUST synchronize the playout"); see
+    /// [`RTCPeerConnection::add_track`](crate::peer_connection::RTCPeerConnection::add_track).
     ///
     /// # Errors
     ///

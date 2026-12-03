@@ -1272,6 +1272,67 @@ fn the_description_slots_are_set_before_the_first_event() -> TestResult {
     Ok(())
 }
 
+/// `RTCRtpSender::send_codec`: the codec the sender's encoding goes out with, its payload
+/// type and `a=fmtp` the remote description's (W3C 5.2.9), so an application reads the peer's
+/// Opus limits (RFC 7587 section 7.1: `maxaveragebitrate`, `maxplaybackrate`) without
+/// parsing the SDP. The answer adds both parameters to its Opus `a=fmtp`.
+#[test]
+fn the_send_codec_has_the_remote_descriptions_payload_type_and_parameters() -> TestResult {
+    let mut offerer = default_peer()?;
+    let mut answerer = default_peer()?;
+    let id = offerer.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    let now = Instant::now();
+    let offer = offerer.create_offer(None)?;
+    offerer.set_local_description(now, offer.clone())?;
+    answerer.set_remote_description(now, offer)?;
+    let answered = answerer.get_transceivers().next().expect("a transceiver");
+    answerer
+        .rtp_transceiver(answered)
+        .expect("transceiver")
+        .set_direction(RTCRtpTransceiverDirection::Sendrecv)?;
+    let answer = answerer.create_answer(None)?;
+    answerer.set_local_description(now, answer.clone())?;
+    let opus_pt = answer
+        .sdp
+        .lines()
+        .find_map(|l| l.strip_prefix("a=rtpmap:")?.strip_suffix(" opus/48000/2"))
+        .expect("Opus in the answer")
+        .to_owned();
+    let opus_fmtp = answer
+        .sdp
+        .lines()
+        .find(|l| l.starts_with(&format!("a=fmtp:{opus_pt} ")))
+        .expect("an Opus fmtp line")
+        .to_owned();
+    let parameters = format!(
+        "{};maxaveragebitrate=20000;maxplaybackrate=16000",
+        opus_fmtp.split_once(' ').expect("parameters").1
+    );
+    let munged = answer
+        .sdp
+        .replace(&opus_fmtp, &format!("a=fmtp:{opus_pt} {parameters}"));
+    offerer.set_remote_description(now, RTCSessionDescription::answer(munged)?)?;
+
+    let mut sender = offerer.rtp_sender(id.into()).expect("sender");
+    let codec = sender.send_codec("").expect("a send codec");
+    assert!(
+        codec.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus"),
+        "{codec:?}"
+    );
+    assert_eq!(
+        opus_pt,
+        codec.payload_type.to_string(),
+        "the answer's number"
+    );
+    let fmtp = &codec.rtp_codec.sdp_fmtp_line;
+    assert!(
+        fmtp.contains("maxaveragebitrate=20000") && fmtp.contains("maxplaybackrate=16000"),
+        "the answer's a=fmtp ({parameters}): {fmtp}"
+    );
+    assert_eq!(None, sender.send_codec("no-such-rid"));
+    Ok(())
+}
+
 /// W3C 5.2.9: a sender's codec `sdpFmtpLine` is the one of the current remote description,
 /// a receiver's the one of the local description. The answer adds `stereo=1` to Opus.
 #[test]

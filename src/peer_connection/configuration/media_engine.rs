@@ -820,7 +820,9 @@ impl MediaEngine {
 pub struct RTCPacketTime {
     /// `a=ptime`; `None` when not stated.
     pub ptime: Option<u32>,
-    /// `a=maxptime`; `None` when not stated.
+    /// `a=maxptime`; `None` when not stated. Given to
+    /// [`MediaEngine::set_audio_packet_time`], `None` leaves the engine's value, from the
+    /// section's codecs (RFC 9429 section 5.2.1), and `Some(0)` states none.
     pub maxptime: Option<u32>,
 }
 
@@ -1675,8 +1677,14 @@ impl MediaEngine {
     /// The packet times this endpoint states in each audio section it offers or answers, as
     /// `a=ptime` and `a=maxptime` (RFC 8866 sections 6.4, 6.5; RFC 7587 section 7 maps Opus's
     /// `ptime` and `maxptime` to them, and section 7.1 handles `maxptime` "in the same way as
-    /// ptime": each side states what it wants to receive, RFC 3264 section 5). Neither is
-    /// stated by default. What the remote side states is
+    /// ptime": each side states what it wants to receive, RFC 3264 section 5).
+    ///
+    /// By default no `a=ptime` is stated, and `a=maxptime` is the one RFC 9429 sections 5.2.1
+    /// and 5.3.1 require of every audio section: "the smallest of the maximum duration values
+    /// across all the codecs included in the "m=" section", 120 for a section with Opus (RFC
+    /// 7587 section 4.2), none for a section whose codecs set no maximum. A `maxptime` set
+    /// here is written in its place (one line, never both), and `Some(0)` states none. What
+    /// the remote side states is
     /// [`RTCRtpTransceiver::remote_packet_time`](crate::rtp_transceiver::RTCRtpTransceiver::remote_packet_time),
     /// which an application that packetizes audio follows. A value of zero is not stated
     /// (RFC 3264 section 5.1: a ptime "MUST be greater than zero").
