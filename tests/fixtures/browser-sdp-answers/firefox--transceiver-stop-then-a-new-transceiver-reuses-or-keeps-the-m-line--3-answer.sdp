@@ -28,6 +28,7 @@ a=rtpmap:8 PCMA/8000
 a=rtcp-fb:8 transport-cc
 a=rtpmap:101 telephone-event/8000
 a=fmtp:101 0-15
+a=maxptime:120
 a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level
 a=extmap:3 urn:ietf:params:rtp-hdrext:sdes:mid
 a=extmap:7 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01

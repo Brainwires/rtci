@@ -1907,11 +1907,14 @@ impl RTCPeerConnection {
             // RFC 9429 sections 5.2.1 and 5.3.1: every audio section of an offer or answer
             // has an `a=maxptime` line, "set to the smallest of the maximum duration values
             // across all the codecs included in the "m=" section". The application's value
-            // takes its place when it set one; zero states none.
+            // takes its place when it set one; zero states none. The `Chrome` profile writes
+            // none of its own, as libwebrtc (`MediaEngine::set_default_audio_maxptime`).
             let maxptime = match packet_time.maxptime {
                 Some(maxptime) => Some(maxptime).filter(|maxptime| *maxptime > 0),
                 // MUTANT: no a=maxptime unless the application sets one.
-                None => None.filter(|_| !codecs_max_packet_time(&codecs).is_some()),
+                None => None.filter(|_| {
+                    media_engine.default_audio_maxptime && codecs_max_packet_time(&codecs).is_none()
+                }),
             };
             if let Some(maxptime) = maxptime {
                 media =
