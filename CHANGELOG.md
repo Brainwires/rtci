@@ -318,6 +318,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A brief for an external security review** (`fix/s6-review-brief`):
+  `docs/security-review-brief.md` gives the scope (crates, providers, features, what the
+  application owns), the threat model, the attack surface ranked by exposure with its entry
+  points and resource bounds, the checks already done with their files and CI jobs, the known
+  limitations and residual risks, ranked questions for the reviewer and how to build and run
+  everything. Linked from the README and SECURITY.md. Documentation only.
 - **`T_max_fb_delay` for the RTCP session: feedback that would reach the sender too late
   is discarded** (`feat/may-speedups`; RFC 4585 sections 3.4 and 3.5.2 step 4a; audit rows
   RFC4585-3.4-3 (was `missing`), RFC4585-3.5.2-5). `RtcpSessionBuilder::with_max_feedback_delay`
