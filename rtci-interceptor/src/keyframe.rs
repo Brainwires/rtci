@@ -259,7 +259,8 @@ impl KeyFrameRequestInterceptor {
         packets: &mut Vec<Box<dyn rtcp::Packet>>,
         now: Instant,
     ) {
-        if self.min_interval.is_zero()
+        // MUTANT: the minimum interval is never applied.
+        if self.min_interval >= Duration::ZERO
             || !packets.iter().any(|packet| {
                 packet.as_any().is::<PictureLossIndication>()
                     || packet.as_any().is::<FullIntraRequest>()

@@ -1910,7 +1910,8 @@ impl RTCPeerConnection {
             // takes its place when it set one; zero states none.
             let maxptime = match packet_time.maxptime {
                 Some(maxptime) => Some(maxptime).filter(|maxptime| *maxptime > 0),
-                None => codecs_max_packet_time(&codecs),
+                // MUTANT: no a=maxptime unless the application sets one.
+                None => None.filter(|_| !codecs_max_packet_time(&codecs).is_some()),
             };
             if let Some(maxptime) = maxptime {
                 media =
