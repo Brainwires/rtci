@@ -1430,6 +1430,18 @@ governed_behaviours! {
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.nack_repair_backlog_bound = v,
         read: |o: &DefaultInterceptorOptions| o.nack_repair_backlog_bound,
     },
+    {
+        id: "keyframe.min-request-interval",
+        setting: "DefaultInterceptorOptions::key_frame_request_min_interval",
+        clause: "RFC 4585 6.3.1.1, RFC 5104 4.3.1.2",
+        rfc: None => "None",
+        chrome: Some(Duration::from_millis(300)) => "Some(300ms)",
+        strict_rfc: None => "None",
+        chrome_source: "libwebrtc video/encoder_rtcp_feedback.cc @ a222406d: kMinKeyframeSendIntervalMs = 300 (line 32, the default of the WebRTC-KeyframeInterval field trial, lines 45-48); EncoderRtcpFeedback::OnReceivedIntraFrameRequest (lines 54-84), which RTCPReceiver calls for a PLI and for a new FIR command alike, returns without asking the encoder when the last request it passed on for that stream (per SSRC with per-layer key frames, else per sender) is less than the interval old (lines 66-70). The RFCs leave the reaction to the encoder (RFC 4585 6.3.1.1: congestion control \"MAY restrict its ability to send an intra frame\"; RFC 5104 4.3.1.2: a FIR is answered \"as soon as possible\"), so Rfc delivers every request. Performance: same as Rfc",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.key_frame_request_min_interval = v,
+        read: |o: &DefaultInterceptorOptions| o.key_frame_request_min_interval,
+    },
 }
 
 /// Why a setting is not governed by the profiles.
@@ -1966,8 +1978,8 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     },
     NotGoverned {
         setting: "MediaEngine::set_audio_packet_time",
-        class: NotGovernedClass::Same,
-        note: "no a=ptime / a=maxptime, as Chromium (fixtures)",
+        class: NotGovernedClass::EngineOnly,
+        note: "no a=ptime, as Chromium; a=maxptime from the section's codecs (120 with Opus), the RFC 9429 5.2.1 / 5.3.1 MUST, in every profile. Chromium writes none (no fixture has one; libwebrtc writes it only from a codec's maxptime parameter (api/webrtc_sdp.cc @ a222406d lines 1205-1217), which no codec of media/engine/webrtc_voice_engine.cc sets), nor Firefox, WebKit (fixtures); 120 is what RFC 7587 6.1 makes a peer assume without it, so a browser peer does not notice",
     },
     NotGoverned {
         setting: "MediaEngine::set_header_extension_encryption",

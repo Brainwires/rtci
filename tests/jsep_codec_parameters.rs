@@ -303,15 +303,13 @@ fn an_h264_format_with_a_packetization_mode_above_2_is_not_answered() -> TestRes
 /// RFC 7587 section 7: Opus's `ptime` and `maxptime` are `a=ptime` and `a=maxptime`, and
 /// section 7.1 handles `maxptime` like `ptime` (RFC 3264 section 5: what the side that
 /// states it wants to receive). This endpoint's are written in its audio sections when set,
-/// and the remote side's are read for each transceiver (RFC 8866 sections 6.4, 6.5).
+/// and the remote side's are read for each transceiver (RFC 8866 sections 6.4, 6.5). Unset,
+/// `a=maxptime` is the codecs' (`every_audio_section_states_the_codecs_maxptime`).
 #[test]
 fn packet_times_are_written_when_set_and_the_remote_ones_are_read() -> TestResult {
     let mut pc = default_peer()?;
     let sdp = offer_with_audio(&mut pc)?;
-    assert!(
-        !sdp.contains("a=ptime") && !sdp.contains("a=maxptime"),
-        "{sdp}"
-    );
+    assert!(!sdp.contains("a=ptime"), "{sdp}");
 
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs()?;
@@ -324,6 +322,7 @@ fn packet_times_are_written_when_set_and_the_remote_ones_are_read() -> TestResul
         .build(Instant::now())?;
     let sdp = offer_with_audio(&mut pc)?;
     assert!(sdp.contains("a=ptime:20\r\n"), "{sdp}");
+    assert_eq!(1, sdp.matches("a=maxptime:").count(), "{sdp}");
     assert!(sdp.contains("a=maxptime:120\r\n"), "{sdp}");
 
     // RFC 3264 section 5.1: a ptime "MUST be greater than zero": zero is not stated.
@@ -439,6 +438,65 @@ fn framerate_and_content_of_a_remote_section_are_read() -> TestResult {
         read(&mut pc),
         "a section without them clears them"
     );
+    Ok(())
+}
+
+/// RFC 9429 section 5.2.1: each audio section of an offer has "an "a=maxptime" line,
+/// indicating the maximum amount of media, specified in milliseconds, that can be
+/// encapsulated in each packet ... set to the smallest of the maximum duration values across
+/// all the codecs included in the "m=" section"; section 5.3.1 asks the same of an answer.
+/// Opus goes up to 120 ms (RFC 7587 section 4.2), the other default formats set no maximum:
+/// a section with Opus states 120 (the value of RFC 9429's own examples, section 7), one with
+/// only G.711 states none. A value the application sets is written instead, once, and zero
+/// states none; video sections have none.
+#[test]
+fn every_audio_section_states_the_codecs_maxptime() -> TestResult {
+    let maxptimes = |sdp: &str| -> Vec<String> {
+        sdp.lines()
+            .filter_map(|l| l.strip_prefix("a=maxptime:"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // An offer: one line in the audio section, none in the video one.
+    let mut pc = default_peer()?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Video, None)?;
+    let sdp = offer_with_audio(&mut pc)?;
+    assert_eq!(vec!["120".to_owned()], maxptimes(&sdp), "{sdp}");
+    let audio = &sdp[sdp.find("m=audio").expect("an audio section")..];
+    assert!(audio.contains("a=maxptime:120\r\n"), "{sdp}");
+
+    // Answers: from the codecs of the answer's section.
+    let answer = answer_to(
+        "audio",
+        "111 0",
+        "a=rtpmap:111 opus/48000/2\na=rtpmap:0 PCMU/8000\n",
+    )?;
+    assert_eq!(vec!["120".to_owned()], maxptimes(&answer), "{answer}");
+    let answer = answer_to("audio", "0", "a=rtpmap:0 PCMU/8000\n")?;
+    assert!(
+        !answer.contains("opus/"),
+        "the offered formats only: {answer}"
+    );
+    assert!(
+        maxptimes(&answer).is_empty(),
+        "G.711 sets no maximum: {answer}"
+    );
+
+    // The application's value takes the codecs' place: one line, never two.
+    for (set, written) in [(Some(60), vec!["60".to_owned()]), (Some(0), vec![])] {
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs()?;
+        media_engine.set_audio_packet_time(RTCPacketTime {
+            ptime: None,
+            maxptime: set,
+        });
+        let mut pc = RTCPeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .build(Instant::now())?;
+        let sdp = offer_with_audio(&mut pc)?;
+        assert_eq!(written, maxptimes(&sdp), "{set:?}: {sdp}");
+    }
     Ok(())
 }
 

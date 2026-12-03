@@ -479,11 +479,37 @@ pub(crate) fn media_packet_time(media: &MediaDescription) -> RTCPacketTime {
     }
 }
 
+/// The longest packet Opus carries, in milliseconds (RFC 7587 section 4.2: frames "can be
+/// combined into a packet, up to a maximum packet duration representing 120 ms"; section
+/// 6.1: `maxptime` goes "up to a maximum value of 120", and 120 is its default).
+pub(crate) const OPUS_MAX_PACKET_TIME: u32 = 120;
+
+/// The `a=maxptime` of an audio section with `codecs` (RFC 9429 sections 5.2.1, 5.3.1): "the
+/// smallest of the maximum duration values across all the codecs included in the "m="
+/// section". Of the formats the engine knows, Opus sets a maximum ([`OPUS_MAX_PACKET_TIME`]);
+/// the others set none (G.711 and G.722, RFC 3551 section 4.5; comfort noise; telephone
+/// events; RED, which carries another format's data) and do not bound it. `None` when no
+/// codec of the section sets one.
+pub(crate) fn codecs_max_packet_time(codecs: &[RTCRtpCodecParameters]) -> Option<u32> {
+    use crate::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
+    codecs
+        .iter()
+        .any(|codec| {
+            codec
+                .rtp_codec
+                .mime_type
+                .eq_ignore_ascii_case(MIME_TYPE_OPUS)
+        })
+        .then_some(OPUS_MAX_PACKET_TIME)
+}
+
 /// RFC 8859 section 4.7: `a=ptime` and `a=maxptime` are IDENTICAL-PER-PT, they "MUST have
 /// identical values across all the media descriptions for a given RTP payload type when
 /// repeated": two sections of one BUNDLE group that both state one and share a payload type
 /// must state the same value. This endpoint writes one packet time for all its audio
-/// sections, so its own descriptions hold it; a remote description that breaks it is refused.
+/// sections (the application's, or the codecs' `a=maxptime`, which is 120 wherever Opus is
+/// and absent elsewhere), so its own descriptions hold it; a remote description that breaks
+/// it is refused.
 pub(crate) fn check_bundled_packet_times(desc: &SessionDescription) -> Result<()> {
     for group in bundle_groups(desc) {
         let sections: Vec<&MediaDescription> = desc
@@ -1878,7 +1904,15 @@ impl RTCPeerConnection {
             if let Some(ptime) = packet_time.ptime.filter(|ptime| *ptime > 0) {
                 media = media.with_value_attribute(ATTR_KEY_PTIME.to_owned(), ptime.to_string());
             }
-            if let Some(maxptime) = packet_time.maxptime.filter(|maxptime| *maxptime > 0) {
+            // RFC 9429 sections 5.2.1 and 5.3.1: every audio section of an offer or answer
+            // has an `a=maxptime` line, "set to the smallest of the maximum duration values
+            // across all the codecs included in the "m=" section". The application's value
+            // takes its place when it set one; zero states none.
+            let maxptime = match packet_time.maxptime {
+                Some(maxptime) => Some(maxptime).filter(|maxptime| *maxptime > 0),
+                None => codecs_max_packet_time(&codecs),
+            };
+            if let Some(maxptime) = maxptime {
                 media =
                     media.with_value_attribute(ATTR_KEY_MAXPTIME.to_owned(), maxptime.to_string());
             }
