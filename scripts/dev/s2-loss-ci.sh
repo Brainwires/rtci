@@ -37,9 +37,13 @@ stress() {
 
     cargo test -p rtci --test testenv_impairment --no-run >"$out/build.log" 2>&1 || { tail -40 "$out/build.log"; exit 2; }
     local bin
-    bin=$(grep -oE '\(([^()]*/deps/testenv_impairment-[0-9a-f]+)\)' "$out/build.log" | tail -1 | tr -d '()')
+    # cargo prints `Executable tests/testenv_impairment.rs (<path>)`; this workspace's test
+    # binaries live under target/<profile>/build/rtci/<hash>/out/, not deps/ (run 47122232775
+    # found no path, and `-x` let the bare directory through).
+    bin=$(grep -oE '\(([^()]*/testenv_impairment-[0-9a-f]+)\)' "$out/build.log" | tail -1 | tr -d '()')
+    [ -n "$bin" ] || { echo "test binary not named in build.log"; tail -5 "$out/build.log"; exit 2; }
     case "$bin" in /*) ;; *) bin=$root/$bin ;; esac
-    [ -x "$bin" ] || { echo "test binary not found in build.log"; tail -5 "$out/build.log"; exit 2; }
+    [ -f "$bin" ] && [ -x "$bin" ] || { echo "test binary $bin is not an executable file"; exit 2; }
 
     sudo bash "$env_dir/topology.sh" down >/dev/null 2>&1 || true
     sudo bash "$env_dir/topology.sh" up >"$out/topology.log" 2>&1 || { tail -30 "$out/topology.log"; exit 2; }
