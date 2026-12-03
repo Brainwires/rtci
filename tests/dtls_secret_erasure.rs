@@ -1572,27 +1572,65 @@ mod process_memory_tests {
             .collect()
     }
 
+    /// The stack of the calling thread as the C library reports it (`pthread_getattr_np`):
+    /// the whole block, guard included.
+    fn own_thread_stack() -> std::ops::Range<usize> {
+        // SAFETY: the attribute object is filled by `pthread_getattr_np` for the calling
+        // thread and destroyed after its two fields are read.
+        unsafe {
+            let mut attributes = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+            assert_eq!(
+                0,
+                libc::pthread_getattr_np(libc::pthread_self(), attributes.as_mut_ptr()),
+                "pthread_getattr_np"
+            );
+            let mut address = std::ptr::null_mut();
+            let mut size = 0;
+            assert_eq!(
+                0,
+                libc::pthread_attr_getstack(attributes.as_ptr(), &mut address, &mut size)
+            );
+            libc::pthread_attr_destroy(attributes.as_mut_ptr());
+            address as usize..address as usize + size
+        }
+    }
+
     /// Where each needle is found in the process: one region name per hit. The searching
-    /// thread's stack (`test_stack` is an address on it) and the scan buffer are left out;
-    /// the region holding `worker_stack` is named as the worker's stack.
-    fn search(needles: &[Needle], test_stack: usize, worker_stack: usize) -> Vec<String> {
+    /// thread's own stack and the scan buffer are left out, and hits inside `worker_stack` are
+    /// named as the worker's stack, both by exact address range and never by whole mapping:
+    /// `/proc/self/maps` shows neighbouring mappings with the same permissions as one (qemu's
+    /// emulated maps joined a thread stack to the start of a malloc arena's heap, run
+    /// 46921082127), so "the mapping holding the stack" can hold heap too. A chunk that cannot
+    /// be read is read again page by page, and the pages that still cannot are reported.
+    fn search(needles: &[Needle], worker_stack: &std::ops::Range<usize>) -> Vec<String> {
         const CHUNK: usize = 1 << 20;
+        const PAGE: usize = 4096;
         let longest = needles.iter().map(|n| n.inverted.len()).max().unwrap_or(0);
         let prefixes = Prefixes::of(needles);
         let mem = File::open("/proc/self/mem").expect("/proc/self/mem");
         let mut buffer = vec![0u8; CHUNK + longest];
         let buffer_range = buffer.as_ptr() as usize..buffer.as_ptr() as usize + buffer.len();
-        let holes = [(buffer_range.start, buffer_range.end)];
+        let test_stack = own_thread_stack();
+        let mut holes = [
+            (buffer_range.start, buffer_range.end),
+            (test_stack.start, test_stack.end),
+        ];
+        holes.sort();
         let mut found = Vec::new();
+        let mut unreadable = 0usize;
         for region in writable_regions() {
-            if (region.start..region.end).contains(&test_stack) {
-                continue;
+            for (what, stack) in [("searching", &test_stack), ("worker", worker_stack)] {
+                if region.start < stack.end
+                    && stack.start < region.end
+                    && (region.start < stack.start || stack.end < region.end)
+                {
+                    println!(
+                        "MERGED the mapping {:#x}-{:#x} holding the {what} thread's stack \
+                         {:#x}-{:#x} holds more than that stack",
+                        region.start, region.end, stack.start, stack.end
+                    );
+                }
             }
-            let name = if (region.start..region.end).contains(&worker_stack) {
-                WORKER_STACK.to_owned()
-            } else {
-                region.name.clone()
-            };
             let mut segments = Vec::new();
             let mut at = region.start;
             for &(start, end) in &holes {
@@ -1607,11 +1645,42 @@ mod process_memory_tests {
             if at < region.end {
                 segments.push((at, region.end));
             }
+            // Split each segment at the worker stack's bounds, so only that range is named as
+            // the worker's stack.
+            let segments = segments.into_iter().flat_map(|(start, end)| {
+                let cuts = [start, worker_stack.start, worker_stack.end, end];
+                let mut points: Vec<usize> = cuts
+                    .into_iter()
+                    .filter(|&p| p >= start && p <= end)
+                    .collect();
+                points.sort();
+                points.dedup();
+                points.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()
+            });
             for (start, end) in segments {
+                let name = if worker_stack.start <= start && end <= worker_stack.end {
+                    WORKER_STACK.to_owned()
+                } else {
+                    region.name.clone()
+                };
                 let mut at = start;
                 while at < end {
                     let len = (end - at).min(CHUNK + longest);
-                    if mem.read_exact_at(&mut buffer[..len], at as u64).is_ok() {
+                    if mem.read_exact_at(&mut buffer[..len], at as u64).is_err() {
+                        // Keep what can be read; an unreadable page reads as zeros, which no
+                        // needle (at least SHORTEST bytes of key material) matches.
+                        for page in (0..len).step_by(PAGE) {
+                            let page_len = (len - page).min(PAGE);
+                            let slot = &mut buffer[page..page + page_len];
+                            if mem.read_exact_at(slot, (at + page) as u64).is_err() {
+                                slot.fill(0);
+                                if page < CHUNK {
+                                    unreadable += 1;
+                                }
+                            }
+                        }
+                    }
+                    {
                         for needle in prefixes.found_in(needles, &buffer[..len]) {
                             found.push(format!("{} in {name}", needle.describe()));
                             if std::env::var_os("RTCI_ERASURE_DUMP").is_some() {
@@ -1639,6 +1708,9 @@ mod process_memory_tests {
             }
         }
         buffer.fill(0);
+        if unreadable > 0 {
+            println!("UNREADABLE {unreadable} pages could not be read and were not searched");
+        }
         found.sort();
         found.dedup();
         found
@@ -1654,7 +1726,7 @@ mod process_memory_tests {
     ) -> (Derived, Vec<String>, Vec<String>) {
         RECORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let certificate = certificate(inner);
-        let (ready_tx, ready_rx) = mpsc::channel::<(Vec<u8>, usize)>();
+        let (ready_tx, ready_rx) = mpsc::channel::<(Vec<u8>, std::ops::Range<usize>)>();
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let worker_inner = inner.clone();
         let worker = std::thread::spawn(move || {
@@ -1674,9 +1746,8 @@ mod process_memory_tests {
             let material = state
                 .export_keying_material(LABEL_EXTRACTOR_DTLS_SRTP, &[], 60)
                 .expect("keying material");
-            let marker = 0u8;
             ready_tx
-                .send((invert(material.as_ref()), &marker as *const u8 as usize))
+                .send((invert(material.as_ref()), own_thread_stack()))
                 .expect("the test thread waits");
             go_rx.recv().expect("the test thread says when");
             drop(material);
@@ -1690,11 +1761,10 @@ mod process_memory_tests {
             inner.as_ref(),
             &[Needle::new("the exported keying material", &exported)],
         );
-        let test_stack = &derived as *const _ as usize;
-        let before = search(&derived.needles, test_stack, worker_stack);
+        let before = search(&derived.needles, &worker_stack);
         go_tx.send(()).expect("the worker waits");
         worker.join().expect("the worker ends");
-        let after = search(&derived.needles, test_stack, worker_stack);
+        let after = search(&derived.needles, &worker_stack);
         (derived, before, after)
     }
 
