@@ -29,6 +29,7 @@ a=fmtp:110 0-15
 a=rtpmap:127 telephone-event/8000
 a=fmtp:127 0-15
 a=rtcp-xr:
+a=maxptime:120
 a=extmap:4 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
 a=extmap:9 urn:ietf:params:rtp-hdrext:sdes:mid
 a=extmap:14 urn:ietf:params:rtp-hdrext:ssrc-audio-level
