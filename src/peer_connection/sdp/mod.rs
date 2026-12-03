@@ -1911,8 +1911,8 @@ impl RTCPeerConnection {
             // none of its own, as libwebrtc (`MediaEngine::set_default_audio_maxptime`).
             let maxptime = match packet_time.maxptime {
                 Some(maxptime) => Some(maxptime).filter(|maxptime| *maxptime > 0),
-                None if media_engine.default_audio_maxptime => codecs_max_packet_time(&codecs),
-                None => None,
+                // MUTANT: the Chrome profile's setting is ignored.
+                None => codecs_max_packet_time(&codecs),
             };
             if let Some(maxptime) = maxptime {
                 media =
