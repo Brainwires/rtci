@@ -19,6 +19,7 @@ a=fmtp:111 minptime=10;useinbandfec=1
 a=rtpmap:9 G722/8000
 a=rtpmap:0 PCMU/8000
 a=rtpmap:8 PCMA/8000
+a=maxptime:120
 a=extmap:1 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
 a=recvonly
 a=fingerprint:sha-256 <certificate>

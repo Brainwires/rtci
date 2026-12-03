@@ -184,8 +184,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MediaEngine::set_audio_packet_time`; a value set there still takes its place, written once,
   and `RTCPacketTime { maxptime: Some(0), .. }` now states none. Browsers write no
   `a=maxptime` (libwebrtc only from a codec's `maxptime` parameter); 120 is the value RFC 7587
-  section 6.1 makes a peer assume without it, so nothing a peer sends changes. Found by
-  ParolNet's audit of application duties.
+  section 6.1 makes a peer assume without it, so nothing a peer sends changes. The `Chrome`
+  behaviour profile writes none of its own, as Chromium (`MediaEngine::set_default_audio_maxptime`,
+  new, `true` by default; governed row `audio.default-maxptime`); a value the application sets
+  is written in every profile. Found by ParolNet's audit of application duties.
 
 - **As the DTLS server the engine answers `use_srtp` with its own most preferred SRTP profile
   the client offered** (`feat/may-speedups`; RFC 5764 section 4.1.1: the server answers with "a
