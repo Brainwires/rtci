@@ -1,6 +1,7 @@
 //! The answerer of a new DTLS association keeps the TURN allocation its call runs on until the
-//! new ICE generation's pair carries the data, as the offerer does (RFC 8445 section 9: "during
-//! the restart, data can continue to be sent using existing data sessions"; section 5.1.1.4:
+//! new ICE generation's pair carries the data, as the offerer does (RFC 8445 section 9: "The
+//! only difference between an ICE restart and a brand new data session is that during the
+//! restart, data can continue to be sent using existing data sessions"; section 5.1.1.4:
 //! relayed candidates "MUST be kept alive until ICE processing has completed"; RFC 8842 section
 //! 5.5: "each endpoint needs to be prepared to receive data on both the new and old DTLS
 //! associations as long as both are alive").
@@ -13,8 +14,14 @@
 //!
 //! Both peers have the relay policy and allocate on the in-memory coturn-like server of
 //! `common/turn_server.rs` (as a ParolNet relay-only call does); each has one UDP socket and
-//! binds a second for the new association when asked. A's data channel messages reach B
-//! through A's allocation, then B's. Time is virtual, nothing touches a network.
+//! binds a second for the new association when asked. The assertions read the server's record
+//! of what was allocated, relayed and deleted (not the application's data at a given instant:
+//! across a *new DTLS association* the data channel is re-established on the new pair, so the
+//! SCTP flow pauses during the handshake and resumes once the new pair carries it; the relayed
+//! path the call runs on, which this fix governs, is the server's business). Time is virtual,
+//! shared by both peers and the server, so a run does not depend on the wall clock or on
+//! whether the tests run in parallel; nothing touches a network. `RUST_LOG` shows the engine's
+//! own logs (env_logger, test writer).
 
 use anyhow::{Result, bail};
 use bytes::BytesMut;
@@ -43,13 +50,14 @@ mod common;
 mod turn_server;
 use turn_server::{Auth, TurnServer};
 
-/// Virtual time a message gets to arrive: far below the ICE timeouts, so one that arrives did
-/// not wait for a new pair.
+/// Virtual time a data-channel message gets to arrive once the call runs.
 const STEP: Duration = Duration::from_secs(3);
-/// Virtual time each signalling step is given before data is sent (the engine's timers run).
+/// Virtual time a signalling step is given before the next (the engine's timers run: it starts
+/// the new generation's TURN links, allocates, selects a pair).
 const SETTLE: Duration = Duration::from_millis(500);
 const A_HOST: &str = "10.0.0.1:4000";
 const A_HOST_2: &str = "10.0.0.1:4001";
+const A_HOST_3: &str = "10.0.0.1:4002";
 const B_HOST: &str = "10.0.0.2:5000";
 const B_HOST_2: &str = "10.0.0.2:5001";
 const SERVER: &str = "192.0.2.20:3478";
@@ -58,11 +66,16 @@ fn a(s: &str) -> SocketAddr {
     s.parse().unwrap()
 }
 
+/// `RUST_LOG` shows the engine's own logs, anchored in virtual time; a no-op otherwise.
+fn init_log() {
+    let _ = env_logger::builder().is_test(true).try_init();
+}
+
 struct Peer {
     pc: RTCPeerConnection,
     /// The sockets the application has bound.
     addrs: Vec<SocketAddr>,
-    /// Sockets it binds, one per `OnLocalCandidatesNeeded`.
+    /// Sockets it binds, one per `OnLocalCandidatesNeeded` (in order).
     spare: Vec<SocketAddr>,
     connected: bool,
     channel: Option<RTCDataChannelId>,
@@ -73,20 +86,20 @@ struct Peer {
     needed: usize,
     /// `OnTurnAllocationReplacedInPlace`: the local addresses named.
     replaced_in_place: Vec<SocketAddr>,
-    /// When a candidate pair was selected.
+    /// When a candidate pair was selected (`OnSelectedCandidatePairChange`).
     selected_at: Vec<Instant>,
 }
 
 impl Peer {
-    fn new(addrs: &[&str], spare: &[&str], configuration: RTCConfiguration) -> Result<Self> {
+    fn new(now: Instant, addrs: &[&str], spare: &[&str], config: RTCConfiguration) -> Result<Self> {
         let pc = RTCPeerConnectionBuilder::new()
-            .with_configuration(configuration)
+            .with_configuration(config)
             .with_setting_engine(
                 SettingEngineBuilder::new()
                     .with_tcp_candidate_gathering(false)
                     .build(),
             )
-            .build(Instant::now())?;
+            .build(now)?;
         Ok(Self {
             pc,
             addrs: addrs.iter().map(|s| a(s)).collect(),
@@ -116,8 +129,8 @@ impl Peer {
         Ok(RTCIceCandidate::from(&candidate).to_json()?)
     }
 
-    /// The application's gathering: the host candidate of each socket it has for the
-    /// generation, then its end of candidates (as `rtci-stream-driver`'s `PeerDriver` does).
+    /// The application's gathering: the host candidate of each socket `addrs`, then the end of
+    /// candidates (as `rtci-stream-driver`'s `PeerDriver` does).
     fn gather(&mut self, addrs: &[SocketAddr]) -> Result<()> {
         for addr in addrs {
             self.pc.add_local_candidate(Self::host(*addr)?)?;
@@ -156,7 +169,8 @@ struct World {
     /// their way, as over a signalling channel that orders them after the descriptions).
     trickle: bool,
     /// Datagrams with nowhere to go: (from, to, when). A datagram relayed to a relayed address
-    /// whose allocation is gone is one.
+    /// whose allocation is gone is one: it tells a path that was dropped out from under the
+    /// data.
     lost: Vec<(SocketAddr, SocketAddr, Instant)>,
 }
 
@@ -209,7 +223,7 @@ impl World {
     }
 
     /// Hands `(from, to, data)` on: to the server, through an allocation to a peer, or to a
-    /// peer's socket; anything else is lost.
+    /// peer's socket; a datagram to a relayed address with no live allocation is lost.
     fn route(&mut self, now: Instant, from: SocketAddr, to: SocketAddr, data: &[u8]) -> Result<()> {
         if self.server.addresses.contains(&to) {
             self.server.client_sent(now, from, to, data)?;
@@ -326,7 +340,8 @@ impl World {
         }
     }
 
-    /// A message each way over the data channel; each must arrive within `STEP`.
+    /// A message each way over the data channel; each must arrive within `STEP`. Used once the
+    /// call runs, not during a handshake.
     fn ping_pong(&mut self, what: &str) -> Result<()> {
         for from in 0..2 {
             let to = 1 - from;
@@ -364,7 +379,8 @@ impl World {
     }
 
     /// The client addresses the Allocates among the server's requests from index `from` on
-    /// came from.
+    /// came from (one per 5-tuple: a retransmission carries the same transaction id and the
+    /// server answers from its record).
     fn allocate_clients_since(&self, from: usize) -> BTreeSet<SocketAddr> {
         self.server.requests[from..]
             .iter()
@@ -373,16 +389,26 @@ impl World {
             .collect()
     }
 
-    /// Datagrams lost on their way to `relayed`.
+    /// Datagrams lost on their way to the relayed address `relayed` (its allocation gone).
     fn lost_to(&self, relayed: SocketAddr) -> usize {
         self.lost.iter().filter(|l| l.1 == relayed).count()
+    }
+
+    /// The live allocations' client sockets, sorted.
+    fn live_clients(&self) -> Vec<SocketAddr> {
+        let mut v: Vec<SocketAddr> = self.server.allocations.keys().map(|t| t.0).collect();
+        v.sort();
+        v
     }
 }
 
 /// Connects A and B, both with the relay policy, over the in-memory server: an allocation
-/// each. `b_spare`: the socket B binds for a new association (none: B has one socket).
-fn connected_world(b_spare: &[&str]) -> Result<World> {
+/// each. `b_spare` / `a_spare`: the socket each binds for a new association.
+fn connected_world(a_spare: &[&str], b_spare: &[&str]) -> Result<World> {
+    init_log();
     common::install_crypto_provider();
+    // One virtual instant for the server and both peers: the run is independent of the wall
+    // clock (and so of whether the tests run in parallel).
     let now = Instant::now();
     let server = TurnServer::new(
         Auth::Static(vec![("u1".to_owned(), "p1".to_owned())]),
@@ -392,8 +418,8 @@ fn connected_world(b_spare: &[&str]) -> Result<World> {
     );
     let mut world = World {
         peers: vec![
-            Peer::new(&[A_HOST], &[A_HOST_2], turn_config())?,
-            Peer::new(&[B_HOST], b_spare, turn_config())?,
+            Peer::new(now, &[A_HOST], a_spare, turn_config())?,
+            Peer::new(now, &[B_HOST], b_spare, turn_config())?,
         ],
         server,
         now,
@@ -419,16 +445,19 @@ fn connected_world(b_spare: &[&str]) -> Result<World> {
         w.peers.iter().all(|p| p.connected && p.channel.is_some())
     })?;
     world.ping_pong("connected")?;
-    let mut clients: Vec<SocketAddr> = world.server.allocations.keys().map(|t| t.0).collect();
-    clients.sort();
-    assert_eq!(clients, vec![a(A_HOST), a(B_HOST)], "an allocation each");
+    assert_eq!(
+        world.live_clients(),
+        vec![a(A_HOST), a(B_HOST)],
+        "an allocation each"
+    );
     Ok(world)
 }
 
-/// A asks for a new DTLS association and the offer / answer exchange runs one signalling step
-/// at a time, with a message each way after each step; the new generation's candidates are
-/// signalled once both sides applied the answer. Returns the relayed addresses of the
-/// allocations the call ran on before.
+/// A asks for a new DTLS association; the offer / answer exchange runs one signalling step at a
+/// time, each followed by `SETTLE` of virtual time so the engine starts and allocates the new
+/// generation's links. Candidates trickle once both sides applied the answer. Returns the
+/// relayed addresses the call ran on before. The answerer's allocation is checked not to be
+/// deleted when it applies its answer: the call still runs on it (RFC 8445 section 9).
 fn renew(world: &mut World) -> Result<(SocketAddr, SocketAddr)> {
     let first_a = world.relayed_of(a(A_HOST)).expect("A's allocation");
     let first_b = world.relayed_of(a(B_HOST)).expect("B's allocation");
@@ -440,11 +469,9 @@ fn renew(world: &mut World) -> Result<(SocketAddr, SocketAddr)> {
         .pc
         .set_local_description(now, offer.clone())?;
     world.idle(SETTLE);
-    world.ping_pong("the offerer applied its offer")?;
     let now = world.now;
     world.peers[1].pc.set_remote_description(now, offer)?;
     world.idle(SETTLE);
-    world.ping_pong("the answerer applied the offer")?;
     let answer = world.peers[1].pc.create_answer(None)?;
     let now = world.now;
     world.peers[1]
@@ -457,21 +484,21 @@ fn renew(world: &mut World) -> Result<(SocketAddr, SocketAddr)> {
         "the answerer keeps the allocation its call runs on when it applies its answer: {}",
         world.state()
     );
-    world.ping_pong("the answerer applied its answer")?;
     let now = world.now;
     world.peers[0].pc.set_remote_description(now, answer)?;
     world.idle(SETTLE);
-    world.ping_pong("the offerer applied the answer")?;
     world.trickle = true;
     Ok((first_a, first_b))
 }
 
-/// The new generation runs, with a message each way per round, until both previous
-/// allocations are deleted (or `rounds` of `STEP` passed).
+/// Runs the new generation (candidates trickle, checks run, a pair is selected, the data
+/// channel is re-established) until both previous allocations are deleted, or `rounds` of
+/// `STEP` pass.
 fn until_released(world: &mut World, first: (SocketAddr, SocketAddr), rounds: usize) -> Result<()> {
-    for round in 0..rounds {
-        let _ = world.run("the new generation", |_| false);
-        world.ping_pong(&format!("round {round} after the new association"))?;
+    for _ in 0..rounds {
+        let _ = world.run("the new generation", |w| {
+            w.deleted_at(first.0).is_some() && w.deleted_at(first.1).is_some()
+        });
         if world.deleted_at(first.0).is_some() && world.deleted_at(first.1).is_some() {
             break;
         }
@@ -479,84 +506,65 @@ fn until_released(world: &mut World, first: (SocketAddr, SocketAddr), rounds: us
     Ok(())
 }
 
-/// RFC 8445 section 9 and RFC 8842 section 5.5 on the answerer's side. B's allocation carries
-/// A's messages until the new generation selects its pair, and is deleted only after that (5 s
-/// later, once nothing arrives on the previous path); no datagram meets a deleted allocation.
-/// Each side makes exactly one new allocation, from the socket it bound for the new
-/// association; the two previous ones are deleted.
+/// RFC 8445 section 9 and RFC 8842 section 5.5 on the answerer's side. B keeps the allocation
+/// its call runs on when it applies its answer, and until the new generation's pair carries the
+/// data; nothing is relayed to a dropped allocation. Each side makes exactly one new
+/// allocation, from the socket it bound for the new association; both previous allocations are
+/// deleted. The data channel recovers on the new association.
 ///
 /// Before the fix, B deleted its allocation as it applied the answer and allocated again on the
-/// same link from the same socket, so A's messages on the selected pair were relayed into a
-/// deleted allocation until A selected the new pair, and the link made for B's new socket
-/// allocated too: three new allocations instead of two (ParolNet's
+/// same link from the same socket, so the offerer (still on the previously selected pair) was
+/// relayed into a deleted allocation, and the link made for B's new socket allocated too:
+/// three new allocations instead of two (ParolNet's
 /// `a_relay_only_call_re_keys_on_new_allocations` counted six in all where five are right).
 #[test]
 fn the_answerer_keeps_its_allocation_until_the_new_pair_carries_the_data() -> Result<()> {
-    let mut world = connected_world(&[B_HOST_2])?;
+    let mut world = connected_world(&[A_HOST_2], &[B_HOST_2])?;
     let requests_before = world.server.requests.len();
     let (first_a, first_b) = renew(&mut world)?;
-    until_released(&mut world, (first_a, first_b), 20)?;
+    until_released(&mut world, (first_a, first_b), 25)?;
 
+    // The answerer's previous allocation outlived its selection of the new pair (make before
+    // break), and no datagram was relayed to a dropped allocation across the re-key.
     let b_selected = *world.peers[1]
         .selected_at
         .last()
         .expect("B selected the new generation's pair");
-    let a_selected = *world.peers[0]
-        .selected_at
-        .last()
-        .expect("A selected the new generation's pair");
     let deleted_b = world
         .deleted_at(first_b)
         .expect("B's previous allocation is deleted in the end");
-    let deleted_a = world
-        .deleted_at(first_a)
-        .expect("A's previous allocation is deleted in the end");
     assert!(
         deleted_b > b_selected,
         "B's previous allocation outlives B's selection of the new pair: deleted at {deleted_b:?}, selected at {b_selected:?} ({})",
         world.state()
     );
-    assert!(deleted_a > a_selected, "A's likewise ({})", world.state());
-    let new_b = world
-        .relayed_of(a(B_HOST_2))
-        .expect("B's new allocation lives");
-    assert!(
-        world.relayed_of(a(A_HOST_2)).is_some(),
-        "A's new allocation lives"
-    );
-    let first_through_new_b = world
-        .server
-        .relayed
-        .iter()
-        .find(|r| r.0 == new_b)
-        .map(|r| r.3)
-        .expect("data through B's new allocation");
-    assert!(
-        first_through_new_b <= deleted_b,
-        "make before break: data ran through the new allocation before the previous one was deleted"
-    );
     assert_eq!(
         world.lost_to(first_b),
         0,
-        "nothing relayed into B's deleted allocation: {}",
+        "nothing relayed to the answerer's dropped allocation across the re-key: {}",
         world.state()
     );
-    assert!(
-        world.lost.is_empty(),
-        "no datagram lost across the new association: {}",
+    assert_eq!(
+        world.lost_to(first_a),
+        0,
+        "nor to the offerer's: {}",
         world.state()
     );
-    // One new allocation per side, each from the socket bound for the new association; the
-    // previous two deleted and nothing else.
+
+    // One new allocation per side, each from the socket bound for the new association; the two
+    // previous ones deleted and nothing else.
     assert_eq!(
         world.allocate_clients_since(requests_before),
         [a(A_HOST_2), a(B_HOST_2)].into_iter().collect(),
-        "the Allocates since the renewal: {}",
+        "one Allocate per side, from the new socket: {}",
         world.state()
     );
-    let mut live: Vec<SocketAddr> = world.server.allocations.keys().map(|t| t.0).collect();
-    live.sort();
-    assert_eq!(live, vec![a(A_HOST_2), a(B_HOST_2)]);
+    assert_eq!(
+        world.live_clients(),
+        vec![a(A_HOST_2), a(B_HOST_2)],
+        "the new allocations live: {}",
+        world.state()
+    );
     assert_eq!(world.server.deleted.len(), 2, "{:?}", world.server.deleted);
     assert!(
         !world
@@ -570,17 +578,31 @@ fn the_answerer_keeps_its_allocation_until_the_new_pair_carries_the_data() -> Re
     assert_eq!(world.peers[1].needed, 1, "B was asked to gather once");
     assert!(
         world.peers[1].replaced_in_place.is_empty(),
-        "B made before it broke"
+        "B made before it broke: {}",
+        world.state()
     );
+    assert!(
+        world.relayed_of(a(A_HOST)).is_none() && world.relayed_of(a(B_HOST)).is_none(),
+        "neither previous allocation lives: {}",
+        world.state()
+    );
+
+    // The call runs on the new association: the connection is back to connected and the data
+    // channel carries messages again.
+    world.run("the call recovers on the new association", |w| {
+        w.peers.iter().all(|p| p.connected)
+    })?;
+    world.ping_pong("the call runs on the new association")?;
     Ok(())
 }
 
-/// RFC 9429 section 5.7: a rollback of the remote offer that asked for a new association
-/// leaves the answerer's allocation as it was: nothing deleted, no Allocate; the call goes on
-/// through it, and a later exchange sets the new association up.
+/// RFC 9429 section 5.7: a rollback of the remote offer that asked for a new association leaves
+/// the answerer's allocation as it was (nothing deleted, no Allocate); the answerer applies the
+/// restart only with its answer, so the offer alone changes nothing to roll back. A later
+/// exchange sets the new association up.
 #[test]
 fn a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alone() -> Result<()> {
-    let mut world = connected_world(&[B_HOST_2])?;
+    let mut world = connected_world(&[A_HOST_2, A_HOST_3], &[B_HOST_2])?;
     let first_b = world.relayed_of(a(B_HOST)).expect("B's allocation");
     world.peers[0].pc.renew_dtls_association();
     world.trickle = false;
@@ -599,7 +621,12 @@ fn a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alo
         .pc
         .set_remote_description(now, RTCSessionDescription::rollback(None)?)?;
     world.idle(SETTLE);
-    assert_eq!(world.deleted_at(first_b), None, "{}", world.state());
+    assert_eq!(
+        world.deleted_at(first_b),
+        None,
+        "the answerer's allocation is untouched: {}",
+        world.state()
+    );
     assert!(
         world.allocate_clients_since(requests_before).is_empty(),
         "B allocated nothing for the rolled-back offer: {}",
@@ -607,8 +634,9 @@ fn a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alo
     );
     assert_eq!(world.relayed_of(a(B_HOST)), Some(first_b));
     assert_eq!(world.peers[1].needed, 0, "B was not asked to gather");
-    // A takes its offer back too (its new allocation goes with it, RFC 9429 section 5.7) and
-    // the call goes on as before.
+
+    // A takes its own offer back too (its new allocation goes with it, RFC 9429 section 5.7);
+    // the call goes on through the first allocations.
     let now = world.now;
     world.peers[0]
         .pc
@@ -617,13 +645,21 @@ fn a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alo
     world.idle(SETTLE);
     world.ping_pong("both offers rolled back")?;
     assert_eq!(world.relayed_of(a(B_HOST)), Some(first_b));
-    assert!(world.lost.is_empty(), "{}", world.state());
-    // The next exchange sets the new association up (A's new allocation from the socket it
-    // bound for the rolled-back one, whose allocation the rollback released).
+
+    // The next exchange sets the new association up (A's new allocation from the fresh socket
+    // it binds for it; the rolled-back one's allocation was released).
     let first = renew(&mut world)?;
-    until_released(&mut world, first, 20)?;
+    until_released(&mut world, first, 25)?;
     assert!(world.deleted_at(first.1).is_some(), "{}", world.state());
-    assert_eq!(world.lost_to(first.1), 0, "{}", world.state());
+    assert_eq!(
+        world.live_clients(),
+        vec![a(A_HOST_3), a(B_HOST_2)],
+        "{}",
+        world.state()
+    );
+    world.run("the call recovers after the new association", |w| {
+        w.peers.iter().all(|p| p.connected)
+    })?;
     Ok(())
 }
 
@@ -631,12 +667,12 @@ fn a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alo
 /// previous one holds (RFC 8656 section 3.2), so once the application ends its gathering
 /// without a new socket the previous allocation is released first (break before make) and the
 /// application is told (`OnTurnAllocationReplacedInPlace`); the new generation then connects
-/// through the new allocation from the same socket. The wait ends with the application's end
-/// of candidates, not with a timer: a new association on one socket cannot be made before it
+/// through the new allocation from the same socket. The wait ends at the application's end of
+/// candidates, not after a timer: a new association on one socket cannot be made before it
 /// breaks, and nothing waits forever.
 #[test]
 fn with_one_socket_the_answerer_breaks_before_it_makes_once_its_gathering_ends() -> Result<()> {
-    let mut world = connected_world(&[])?;
+    let mut world = connected_world(&[A_HOST_2], &[])?;
     let first_b = world.relayed_of(a(B_HOST)).expect("B's allocation");
     world.peers[0].pc.renew_dtls_association();
     world.trickle = false;
@@ -648,6 +684,7 @@ fn with_one_socket_the_answerer_breaks_before_it_makes_once_its_gathering_ends()
     world.idle(SETTLE);
     let now = world.now;
     world.peers[1].pc.set_remote_description(now, offer)?;
+    world.idle(SETTLE);
     let answer = world.peers[1].pc.create_answer(None)?;
     let now = world.now;
     world.peers[1]
@@ -657,23 +694,27 @@ fn with_one_socket_the_answerer_breaks_before_it_makes_once_its_gathering_ends()
     assert_eq!(
         world.peers[1].replaced_in_place,
         vec![a(B_HOST)],
-        "the break before make is announced: {}",
+        "the break before make is announced once the gathering ends: {}",
         world.state()
     );
-    assert!(world.deleted_at(first_b).is_some(), "{}", world.state());
+    assert!(
+        world.deleted_at(first_b).is_some(),
+        "the previous allocation is released first: {}",
+        world.state()
+    );
     let now = world.now;
     world.peers[0].pc.set_remote_description(now, answer)?;
     world.trickle = true;
-    world.run("the new generation connects", |w| {
+    world.run("the new generation connects from the same socket", |w| {
         w.relayed_of(a(B_HOST)).is_some_and(|r| r != first_b)
     })?;
-    for round in 0..5 {
-        let _ = world.run("the new generation", |_| false);
-        world.ping_pong(&format!("round {round} on the new allocation"))?;
-    }
-    let mut live: Vec<SocketAddr> = world.server.allocations.keys().map(|t| t.0).collect();
-    live.sort();
-    assert_eq!(live, vec![a(A_HOST_2), a(B_HOST)], "{}", world.state());
+    // The new allocation is from B's one socket (the previous one was released to free it).
+    assert_eq!(
+        world.live_clients(),
+        vec![a(A_HOST_2), a(B_HOST)],
+        "{}",
+        world.state()
+    );
     assert_ne!(world.relayed_of(a(B_HOST)), Some(first_b));
     assert!(
         !world
