@@ -36,6 +36,7 @@ use super::streams::{TURN, tcp_context};
 use super::turn_tls::{TlsLayer, TurnTlsConfig};
 use crate::peer_connection::handler::transport_set::TransportId;
 use crate::peer_connection::servers_in_force::{ServersInForce, same_url};
+use crate::peer_connection::state::RTCIceGatheringState;
 use crate::peer_connection::transport::ice::candidate::RTCIceServerTransportProtocol;
 use bytes::BytesMut;
 use ice::url::{ProtoType, SchemeType, Url};
@@ -270,6 +271,14 @@ pub(crate) struct TurnLink {
     /// The ICE generation a link was made for when it replaced a link kept retiring (a new
     /// DTLS association): a rollback of that generation's local offer drops it.
     created_for: Option<String>,
+    /// Retired by the answer that set up a new DTLS association (`apply_ice_restart`: the
+    /// restart is committed as it is applied, "once the answerer has performed
+    /// setLocalDescription with its answer, this cannot be rolled back", RFC 9429 section
+    /// 5.7). Its 5-tuple is held while its relayed candidate carries the data and the
+    /// application's gathering for the new generation may still give a base for the new
+    /// association ([`RTCPeerConnection::five_tuple_kept_for_data`]), as the offerer's is
+    /// held for a possible rollback while its offer is unanswered.
+    retired_at_answer: bool,
 }
 
 impl TurnLink {
@@ -305,6 +314,7 @@ impl TurnLink {
             retiring: false,
             retired_for: None,
             created_for: None,
+            retired_at_answer: false,
         }
     }
 
@@ -2421,88 +2431,60 @@ impl RTCPeerConnection {
     }
 
     /// A new DTLS association needs a new 3-tuple (RFC 8842 section 5.1), the relayed one
-    /// included: each link of the active transport that holds an allocation deletes it (over
-    /// UDP a Refresh of LIFETIME 0, RFC 8656 section 8; over TCP, TLS and DTLS its connection
-    /// closes) and starts over, so that the new ICE generation announces the relayed
-    /// candidate of a new allocation.
-    pub(crate) fn reallocate_turn_links_of_active_transport(&mut self, now: Instant) {
+    /// included: each link of the active transport that holds an allocation is kept retiring
+    /// and a fresh link allocates for the new ICE generation, which announces the relayed
+    /// candidate of the new allocation (make before break, from a base the new association
+    /// needs). The retiring link's allocation still carries the data of the path the restart
+    /// replaces (RFC 8445 section 9: "during the restart, data can continue to be sent using
+    /// existing data sessions"; RFC 8842 section 5.5: "each endpoint needs to be prepared to
+    /// receive data on both the new and old DTLS associations as long as both are alive") and
+    /// is refreshed (RFC 8445 section 5.1.1.4) until the new generation's pair has taken the
+    /// data over, then released (`release_retired_turn_links`: over UDP a Refresh of LIFETIME
+    /// 0, RFC 8656 section 8.2; over TCP, TLS and DTLS its connection closes).
+    ///
+    /// On the offerer the restart is a local offer's, not answered yet: a rollback would take
+    /// it back, and "Any resources or candidates that were allocated by the abandoned local
+    /// description are discarded" (RFC 9429 section 5.7) while the session before it goes on,
+    /// so the retiring allocations are also held for that (`restart_uncommitted`); the answer
+    /// commits the restart, and a rollback drops the fresh links and brings the retiring ones
+    /// back (`revert_turn_generation`). On the answerer the restart is the answer's, committed
+    /// as it is applied (RFC 9429 section 5.7: "once the answerer has performed
+    /// setLocalDescription with its answer, this cannot be rolled back"): the retiring link is
+    /// marked `retired_at_answer`, and its 5-tuple is held for the data it carries while the
+    /// application may still gather a base for the new association
+    /// (`five_tuple_kept_for_data`). Before, the answerer deleted its allocation here and
+    /// allocated again on the same link, dropping the relayed path the data still ran on
+    /// before the new generation had a pair (break before make), and a link made for the base
+    /// the application then gathered allocated too: two new allocations on that side.
+    pub(crate) fn reallocate_turn_links_of_active_transport(&mut self) {
         let transport = self.pipeline_context.transports.active_id();
-        // A local offer not answered yet may be rolled back, and "Any resources or candidates
-        // that were allocated by the abandoned local description are discarded" (RFC 9429
-        // section 5.7) while the session before it goes on: its allocations are kept,
-        // retiring, and new links allocate for the new generation (make before break, from
-        // the new bases the new association needs). The answer commits the restart and the
-        // retiring links are released once the data has left them
-        // (`release_retired_turn_links`); a rollback drops the new links and brings the old
-        // ones back (`revert_turn_generation`).
-        if self.restart_uncommitted(transport) {
-            let ufrag = self
-                .ice_transport_of(transport)
-                .agent
-                .get_local_credentials()
-                .ufrag
-                .clone();
-            let mut fresh = vec![];
-            for l in self
-                .streams
-                .turn
-                .links
-                .iter_mut()
-                .filter(|l| l.transport == transport && l.relay.is_some() && !l.retiring)
-            {
-                debug!(
-                    "{}: a new DTLS association: kept retiring, allocating anew",
-                    l.url
-                );
-                l.retiring = true;
-                l.retired_for = Some(ufrag.clone());
-                let mut link = TurnLink::pending(transport, l.url.clone(), l.carrier, l.relay_tcp);
-                link.created_for = Some(ufrag.clone());
-                fresh.push(link);
-            }
-            self.streams.turn.links.extend(fresh);
-            return;
-        }
-        let mut ended = vec![];
-        let out = &mut self.pipeline_context.write_outs;
-        let releases = &mut self.streams.turn.releases;
+        let retired_at_answer = !self.restart_uncommitted(transport);
+        let ufrag = self
+            .ice_transport_of(transport)
+            .agent
+            .get_local_credentials()
+            .ufrag
+            .clone();
+        let mut fresh = vec![];
         for l in self
             .streams
             .turn
             .links
             .iter_mut()
-            .filter(|l| l.transport == transport && l.relay.is_some())
+            .filter(|l| l.transport == transport && l.relay.is_some() && !l.retiring)
         {
-            ended.extend(
-                std::mem::take(&mut l.data)
-                    .iter()
-                    .filter_map(|c| c.stream()),
+            debug!(
+                "{}: a new DTLS association: kept retiring, allocating anew",
+                l.url
             );
-            if let Some(a) = l.dtls.as_mut() {
-                let _ = a.endpoint.close(now);
-                a.flush(out);
-            }
-            release_udp_allocation(l, now, out, releases);
-            if let LinkState::Open(id) = l.state {
-                ended.push(id);
-            }
-            debug!("{}: a new DTLS association: allocating again", l.url);
-            l.client = None;
-            l.relay = None;
-            l.relay_more.clear();
-            l.dtls = None;
-            l.udp_attempts.clear();
-            l.permitted.clear();
-            l.attempts.clear();
-            l.state = LinkState::Pending;
-            l.race = None;
-            l.query = None;
-            l.discovery = None;
-            l.announced_ufrag = None;
+            l.retiring = true;
+            l.retired_for = Some(ufrag.clone());
+            l.retired_at_answer = retired_at_answer;
+            let mut link = TurnLink::pending(transport, l.url.clone(), l.carrier, l.relay_tcp);
+            link.created_for = Some(ufrag.clone());
+            fresh.push(link);
         }
-        for id in ended {
-            self.streams.table.close(id);
-        }
+        self.streams.turn.links.extend(fresh);
     }
 
     /// Closes links taken out of the engine (their server left the list a new generation
@@ -3053,7 +3035,11 @@ impl RTCPeerConnection {
     /// is preferred. While the local offer that restarted ICE is not answered, nothing is
     /// released (a rollback brings those allocations back, RFC 9429 section 5.7): with
     /// `wait`, a UDP Allocate from that base waits for the link to be let go
-    /// ([`EngineTurn::five_tuple_held`], `release_retired_turn_links` at the answer).
+    /// ([`EngineTurn::five_tuple_held`], `release_retired_turn_links` at the answer). Nor is
+    /// the allocation the answer to a new DTLS association retired released while it carries
+    /// the data and the application may still gather a base for the new association
+    /// ([`Self::five_tuple_kept_for_data`]): with `wait`, the Allocate waits for that base
+    /// (`start_waiting_udp_attempts` moves it there), make before break.
     fn turn_free_udp_base(
         &mut self,
         transport: TransportId,
@@ -3088,8 +3074,52 @@ impl RTCPeerConnection {
             );
             return Some(base);
         }
+        if wait && self.five_tuple_kept_for_data(transport, base, server) {
+            debug!(
+                "TURN to {server}: the 5-tuple from {base} carries the data of the path the new DTLS association replaces; the Allocate waits for a base of the new one"
+            );
+            return Some(base);
+        }
         self.release_retiring_holder(base, server);
         Some(base)
+    }
+
+    /// Whether the retiring link holding the 5-tuple (`base`, `server`) is kept for the data it
+    /// carries: the answer to a new DTLS association retired it (`TurnLink::retired_at_answer`),
+    /// its relayed candidate is the path the agent still sends on, or took data on until a
+    /// moment ago (RFC 8445 section 9: "during the restart, data can continue to be sent using
+    /// existing data sessions"; `turn_relay_carries_data`), and the application's gathering for
+    /// the new generation is not over, so a base of the new association may yet come
+    /// (`OnLocalCandidatesNeeded` asked for one). A new Allocate then waits for that base
+    /// rather than delete the allocation the data runs on (make before break). Once the
+    /// application has given its end of candidates (held back for the engine's links,
+    /// `end_of_gathering_deferred`, or the generation's gathering complete) without one, the
+    /// held 5-tuple is the only one: the holder is released first (break before make,
+    /// `OnTurnAllocationReplacedInPlace`), as with one socket. The offerer's retiring links
+    /// are held for a possible rollback instead (`restart_uncommitted`), until the answer.
+    fn five_tuple_kept_for_data(
+        &self,
+        transport: TransportId,
+        base: SocketAddr,
+        server: SocketAddr,
+    ) -> bool {
+        self.streams.turn.links.iter().any(|l| {
+            l.retiring
+                && l.retired_at_answer
+                && l.client.is_some()
+                && l.carrier == Carrier::Udp
+                && l.link_local == Some(base)
+                && l.server == Some(server)
+                && self.turn_relay_carries_data(l)
+        }) && !self.application_gathering_ended(transport)
+    }
+
+    /// Whether the application has given the end of its candidates for the current ICE
+    /// generation of `transport`: the gathering is complete, or its end waits for the engine's
+    /// links (`defer_end_of_gathering`).
+    fn application_gathering_ended(&self, transport: TransportId) -> bool {
+        self.streams.end_of_gathering_deferred.contains(&transport)
+            || self.ice_transport_of(transport).gathering_state() == RTCIceGatheringState::Complete
     }
 
     /// A UDP base of `transport` from which no link holds an allocation, or tries one, to
@@ -3814,11 +3844,15 @@ impl RTCPeerConnection {
             while i < self.streams.turn.links[index].udp_attempts.len() {
                 let a = &self.streams.turn.links[index].udp_attempts[i];
                 let (base, remote, sent) = (a.base, a.remote, a.sent);
-                // Held for a rollback while the restart was not answered: once it is, the
-                // holder is let go as `turn_free_udp_base` would have done.
+                // Held for a rollback while the restart was not answered, or for the data the
+                // holder's relayed candidate carries while the application may still gather a
+                // base for the new DTLS association (`five_tuple_kept_for_data`): once neither
+                // holds, the holder is let go as `turn_free_udp_base` would have done.
                 let transport = self.streams.turn.links[index].transport;
                 if !sent && self.streams.turn.five_tuple_held(base, remote) {
-                    if !self.restart_uncommitted(transport) {
+                    let held = self.restart_uncommitted(transport)
+                        || self.five_tuple_kept_for_data(transport, base, remote);
+                    if !held {
                         self.release_retiring_holder(base, remote);
                     } else if self.turn_unused_udp_base(transport, remote).is_some() {
                         // A socket the application bound since (for the restart, say) is free:

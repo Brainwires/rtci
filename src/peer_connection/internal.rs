@@ -4384,7 +4384,7 @@ impl RTCPeerConnection {
         // After the restart, so that the links the new generation needs are made for it; the
         // restart is not answered yet, so the old allocations are kept (RFC 9429 section 5.7).
         if new_association {
-            self.reallocate_turn_links_of_active_transport(now);
+            self.reallocate_turn_links_of_active_transport();
         }
         applied
     }
@@ -4535,7 +4535,7 @@ impl RTCPeerConnection {
             self.candidates_needed_reason(new_association, keep_local_candidates);
         if new_association {
             self.forget_srflx_of_refused_bases();
-            self.reallocate_turn_links_of_active_transport(now);
+            self.reallocate_turn_links_of_active_transport();
         }
         self.ice_transport_mut()
             .apply_restart(now, keep_local_candidates)

@@ -263,10 +263,9 @@ impl RTCPeerConnection {
             let closed = self.pipeline_context.transports.renew(id, ice, dtls, srtp);
             self.pipeline_context.sync_transport_stats();
             if on_new_addresses {
-                let now = self.pipeline_context.now;
                 self.with_transport(id, |pc| {
                     pc.forget_srflx_of_refused_bases();
-                    pc.reallocate_turn_links_of_active_transport(now)
+                    pc.reallocate_turn_links_of_active_transport()
                 });
             }
             closed

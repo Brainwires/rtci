@@ -147,7 +147,7 @@ pub(crate) struct EngineStreams {
     pub(crate) lite_updates: HashSet<TransportId>,
     /// The transports whose end of gathering was signalled while their listeners or TURN
     /// allocations were still being made.
-    end_of_gathering_deferred: HashSet<TransportId>,
+    pub(crate) end_of_gathering_deferred: HashSet<TransportId>,
     /// Writes for an engine candidate that no connection could take.
     pub(crate) unroutable: u64,
     /// The TURN-over-stream links.
@@ -888,6 +888,11 @@ impl RTCPeerConnection {
         let wait = self.streams.end_of_gathering_waits(on);
         if wait {
             self.streams.end_of_gathering_deferred.insert(on);
+            // An Allocate that waited for a base of a new DTLS association while the
+            // application could still give one (`five_tuple_kept_for_data`) has its answer:
+            // none is coming, and it goes on from the held 5-tuple now, not at the next timer.
+            let now = self.pipeline_context.now;
+            self.start_waiting_udp_attempts(now);
         }
         wait
     }
