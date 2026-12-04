@@ -6,15 +6,17 @@ use crate::{
     PublicKeyEncoding, RTCCrypto, RTCCryptoProvider, RTCRandom, SecretVec, SignatureScheme,
     SigningKey, StreamCipher, StreamCipherAlgorithm, constant_time_eq,
 };
+use ml_kem::{Decapsulate, KeyExport, MlKem768};
 use ring::aead;
 use ring::agreement;
 use ring::digest;
 use ring::hmac;
-use ring::rand::SystemRandom;
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{self, KeyPair};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
+use zeroize::{Zeroize, Zeroizing};
 
 /// The built-in Ring provider bundle.
 #[derive(Default)]
@@ -49,7 +51,8 @@ impl RTCCryptoProvider for RingProvider {
 }
 
 /// Ring-backed cryptographic operations, with documented RustCrypto fallbacks for primitives Ring
-/// does not expose (MD5, AES block/CTR/CBC, and AES-CCM).
+/// does not expose (MD5, AES block/CTR/CBC, AES-CCM, and the ML-KEM-768 half of the
+/// X25519MLKEM768 key exchange, which is RustCrypto's `ml-kem`).
 #[derive(Default)]
 pub struct RingCrypto;
 
@@ -108,7 +111,8 @@ impl RTCCrypto for RingCrypto {
                 | CryptoAlgorithm::KeyExchange(
                     KeyExchangeAlgorithm::P256
                         | KeyExchangeAlgorithm::P384
-                        | KeyExchangeAlgorithm::X25519,
+                        | KeyExchangeAlgorithm::X25519
+                        | KeyExchangeAlgorithm::X25519MlKem768,
                 )
                 | CryptoAlgorithm::Signature(
                     SignatureScheme::Ed25519
@@ -224,6 +228,20 @@ impl RTCCrypto for RingCrypto {
         algorithm: KeyExchangeAlgorithm,
     ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         RingKeyExchange::start(algorithm)
+    }
+
+    fn key_exchange_respond(
+        &self,
+        algorithm: KeyExchangeAlgorithm,
+        peer_share: &[u8],
+    ) -> Result<(Vec<u8>, SecretVec), CryptoError> {
+        if algorithm == KeyExchangeAlgorithm::X25519MlKem768 {
+            return RingHybridKeyExchange::respond_with(peer_share, &SystemRandom::new());
+        }
+        let exchange = self.start_key_exchange(algorithm)?;
+        let share = exchange.public_key().to_vec();
+        let secret = exchange.complete(peer_share)?;
+        Ok((share, secret))
     }
 
     fn generate_signing_key(
@@ -543,9 +561,15 @@ impl RingKeyExchange {
 
     fn start_with(
         algorithm: KeyExchangeAlgorithm,
-        rng: &dyn ring::rand::SecureRandom,
+        rng: &dyn SecureRandom,
     ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        let backend_algorithm = agreement_algorithm(algorithm)?;
+        let backend_algorithm = match algorithm {
+            KeyExchangeAlgorithm::P256 => &agreement::ECDH_P256,
+            KeyExchangeAlgorithm::P384 => &agreement::ECDH_P384,
+            KeyExchangeAlgorithm::X25519 => &agreement::X25519,
+            // Not a Diffie-Hellman exchange: its own type.
+            KeyExchangeAlgorithm::X25519MlKem768 => return RingHybridKeyExchange::start_with(rng),
+        };
         let private_key = agreement::EphemeralPrivateKey::generate(backend_algorithm, rng)
             .map_err(|_| CryptoError::RandomnessFailed)?;
         let public_key = private_key
@@ -578,6 +602,147 @@ impl ActiveKeyExchange for RingKeyExchange {
             SecretVec::new(secret.to_vec())
         })
         .map_err(|_| CryptoError::InvalidPublicKey)
+    }
+}
+
+/// The lengths of X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem section 4.2; FIPS 203 table 3).
+const ML_KEM_768_ENCAPSULATION_KEY_LEN: usize = 1184;
+const ML_KEM_768_CIPHERTEXT_LEN: usize = 1088;
+/// The seed of an ML-KEM key pair, `d || z` (FIPS 203 algorithm 19).
+const ML_KEM_768_SEED_LEN: usize = 64;
+/// The randomness `m` of one encapsulation (FIPS 203 algorithm 20).
+const ML_KEM_768_ENCAPSULATION_RANDOMNESS_LEN: usize = 32;
+const X25519_LEN: usize = 32;
+
+/// The initiator's half of X25519MLKEM768 on ring and RustCrypto's `ml-kem` (ring has no
+/// ML-KEM): an ML-KEM-768 decapsulation key and an X25519 private key. The share is the
+/// encapsulation key followed by the X25519 public key (1216 bytes), the peer's the ML-KEM
+/// ciphertext followed by an X25519 public key (1120), the secret the ML-KEM shared secret
+/// followed by the X25519 one (64): the layout of draft-ietf-tls-ecdhe-mlkem section 3.1.
+///
+/// Randomness: everything is drawn from ring's `SystemRandom`, the provider's one source
+/// (`RTCRandom::fill_secret`): the 64-byte seed `d || z` the key pair is expanded from (FIPS 203
+/// algorithm 19, `ML-KEM.KeyGen`) and the 32 bytes `m` of each encapsulation (algorithm 20,
+/// `ML-KEM.Encaps`: `m` random, then `ML-KEM.Encaps_internal(ek, m)`, which is
+/// `encapsulate_deterministic`). The test-support seams feed the same calls from a fixed
+/// slice, so a test knows the key and the randomness (`ring_key_exchange_with_seed`,
+/// `ring_key_exchange_respond_with_seed`: the known-answer test of
+/// `tests/ring_hybrid_kat.rs`, the erasure test of `tests/ring_key_object_erasure.rs`).
+///
+/// Erasure: `ml-kem` (feature `zeroize`) keeps the decapsulation key's secret parts (`dk_PKE`,
+/// `d`, `z`) in heap allocations of its own and overwrites them when the key is dropped
+/// (`ml-kem-0.3.4/src/decapsulation_key.rs` `impl<P> Drop for DecapsulationKey<P>`;
+/// `module-lattice-0.2.4/src/algebra.rs` `impl Zeroize for Vector`); the shared secret and the
+/// seed and `m` buffers of this type are `Zeroizing`; the X25519 key is in an `ErasedOnDrop`
+/// as for the plain exchange. Copies the two libraries leave in their own stack frames are the
+/// caller's to scrub, as for every key the provider builds (docs/key-erasure.md).
+struct RingHybridKeyExchange {
+    decapsulation_key: ml_kem::DecapsulationKey<MlKem768>,
+    /// ring's ephemeral private key keeps the scalar inline and does not erase it; it is
+    /// consumed by value by `agree_ephemeral`, so it leaves its slot through `into_inner`.
+    x25519: ErasedOnDrop<agreement::EphemeralPrivateKey>,
+    share: Vec<u8>,
+}
+
+impl RingHybridKeyExchange {
+    fn start_with(rng: &dyn SecureRandom) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        let mut seed = Zeroizing::new(ml_kem::Seed::default());
+        debug_assert_eq!(seed.len(), ML_KEM_768_SEED_LEN);
+        rng.fill(seed.as_mut_slice())
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        // `from_seed` takes the seed by value (a copy of the `Zeroizing` buffer, in the frames
+        // the caller scrubs); the key keeps `d` and `z` in boxes it erases on drop.
+        let decapsulation_key = ml_kem::DecapsulationKey::<MlKem768>::from_seed(*seed);
+        let encapsulation_key = decapsulation_key.encapsulation_key().to_bytes();
+        let x25519 = agreement::EphemeralPrivateKey::generate(&agreement::X25519, rng)
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        let x25519_public = x25519.compute_public_key().map_err(|_| {
+            CryptoError::Provider("key exchange public-key generation failed".into())
+        })?;
+        let mut share = Vec::with_capacity(ML_KEM_768_ENCAPSULATION_KEY_LEN + X25519_LEN);
+        share.extend_from_slice(encapsulation_key.as_slice());
+        share.extend_from_slice(x25519_public.as_ref());
+        Ok(Box::new(Self {
+            decapsulation_key,
+            x25519: ErasedOnDrop::new(x25519),
+            share,
+        }))
+    }
+
+    /// The responder's half: encapsulates to the initiator's ML-KEM key with 32 random bytes
+    /// `m` and agrees with its X25519 key. The share is the ciphertext followed by an X25519
+    /// public key, the secret the ML-KEM shared secret followed by the X25519 one.
+    fn respond_with(
+        peer_share: &[u8],
+        rng: &dyn SecureRandom,
+    ) -> Result<(Vec<u8>, SecretVec), CryptoError> {
+        if peer_share.len() != ML_KEM_768_ENCAPSULATION_KEY_LEN + X25519_LEN {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let (encapsulation_key, peer_x25519) =
+            peer_share.split_at(ML_KEM_768_ENCAPSULATION_KEY_LEN);
+        // `EncapsulationKey::new` checks the encoding (FIPS 203 section 7.2, the modulus check
+        // of each coefficient).
+        let encapsulation_key: &ml_kem::Key<ml_kem::EncapsulationKey<MlKem768>> = encapsulation_key
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let encapsulation_key = ml_kem::EncapsulationKey::<MlKem768>::new(encapsulation_key)
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let mut m = Zeroizing::new(ml_kem::B32::default());
+        debug_assert_eq!(m.len(), ML_KEM_768_ENCAPSULATION_RANDOMNESS_LEN);
+        rng.fill(m.as_mut_slice())
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        let (ciphertext, mut kem_secret) = encapsulation_key.encapsulate_deterministic(&m);
+        let mut secret = Zeroizing::new(Vec::with_capacity(kem_secret.len() + X25519_LEN));
+        secret.extend_from_slice(kem_secret.as_slice());
+        kem_secret.as_mut_slice().zeroize();
+        let x25519 = agreement::EphemeralPrivateKey::generate(&agreement::X25519, rng)
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        let x25519_public = x25519.compute_public_key().map_err(|_| {
+            CryptoError::Provider("key exchange public-key generation failed".into())
+        })?;
+        let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519);
+        agreement::agree_ephemeral(x25519, &peer, |x25519_secret| {
+            secret.extend_from_slice(x25519_secret);
+        })
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let mut share = Vec::with_capacity(ML_KEM_768_CIPHERTEXT_LEN + X25519_LEN);
+        share.extend_from_slice(ciphertext.as_slice());
+        share.extend_from_slice(x25519_public.as_ref());
+        Ok((share, SecretVec::new(std::mem::take(&mut *secret))))
+    }
+}
+
+impl ActiveKeyExchange for RingHybridKeyExchange {
+    fn algorithm(&self) -> KeyExchangeAlgorithm {
+        KeyExchangeAlgorithm::X25519MlKem768
+    }
+
+    fn public_key(&self) -> &[u8] {
+        &self.share
+    }
+
+    fn complete(self: Box<Self>, peer_share: &[u8]) -> Result<SecretVec, CryptoError> {
+        if peer_share.len() != ML_KEM_768_CIPHERTEXT_LEN + X25519_LEN {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let this = *self;
+        let (ciphertext, peer_x25519) = peer_share.split_at(ML_KEM_768_CIPHERTEXT_LEN);
+        let ciphertext: &ml_kem::Ciphertext<MlKem768> = ciphertext
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        // Implicit rejection (FIPS 203 algorithm 18): a ciphertext that was not made for this
+        // key gives another secret, never an error.
+        let mut kem_secret = this.decapsulation_key.decapsulate(ciphertext);
+        let mut secret = Zeroizing::new(Vec::with_capacity(kem_secret.len() + X25519_LEN));
+        secret.extend_from_slice(kem_secret.as_slice());
+        kem_secret.as_mut_slice().zeroize();
+        let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519);
+        agreement::agree_ephemeral(this.x25519.into_inner(), &peer, |x25519_secret| {
+            secret.extend_from_slice(x25519_secret);
+        })
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+        Ok(SecretVec::new(std::mem::take(&mut *secret)))
     }
 }
 
@@ -725,20 +890,6 @@ impl SigningKey for RingSigningKey {
     }
 }
 
-fn agreement_algorithm(
-    algorithm: KeyExchangeAlgorithm,
-) -> Result<&'static agreement::Algorithm, CryptoError> {
-    match algorithm {
-        KeyExchangeAlgorithm::P256 => Ok(&agreement::ECDH_P256),
-        KeyExchangeAlgorithm::P384 => Ok(&agreement::ECDH_P384),
-        KeyExchangeAlgorithm::X25519 => Ok(&agreement::X25519),
-        // ring has no ML-KEM.
-        KeyExchangeAlgorithm::X25519MlKem768 => Err(CryptoError::UnsupportedAlgorithm(
-            CryptoAlgorithm::KeyExchange(algorithm),
-        )),
-    }
-}
-
 fn verification_algorithm(
     scheme: SignatureScheme,
 ) -> &'static dyn signature::VerificationAlgorithm {
@@ -793,17 +944,64 @@ fn verify_public_key_encoding(
 }
 
 /// Test support: the ring provider's key exchange with its private key drawn from `seed`
-/// (exactly the seed length of the curve), so that a test knows the private scalar. Not part
-/// of the supported API.
+/// (exactly the seed length of the curve; for X25519MLKEM768 the 64-byte ML-KEM seed
+/// `d || z` followed by the 32-byte X25519 seed), so that a test knows the private key. Not
+/// part of the supported API.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
-#[allow(deprecated)]
 pub fn ring_key_exchange_with_seed(
     algorithm: KeyExchangeAlgorithm,
     seed: &[u8],
 ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-    RingKeyExchange::start_with(
-        algorithm,
-        &ring::test::rand::FixedSliceRandom { bytes: seed },
-    )
+    if algorithm == KeyExchangeAlgorithm::X25519MlKem768 {
+        if seed.len() != ML_KEM_768_SEED_LEN + X25519_LEN {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        let (ml_kem, x25519) = seed.split_at(ML_KEM_768_SEED_LEN);
+        return RingHybridKeyExchange::start_with(&fixed_sequence(&[ml_kem, x25519]));
+    }
+    RingKeyExchange::start_with(algorithm, &fixed_slice(seed))
+}
+
+/// Test support: the ring provider's answer to a key exchange with its randomness drawn from
+/// `seed` (the seed length of the curve; for X25519MLKEM768 the 32 bytes `m` of the
+/// encapsulation followed by the 32-byte X25519 seed), so that a test knows the share and the
+/// secret it will give (a known-answer test). Not part of the supported API.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn ring_key_exchange_respond_with_seed(
+    algorithm: KeyExchangeAlgorithm,
+    peer_share: &[u8],
+    seed: &[u8],
+) -> Result<(Vec<u8>, SecretVec), CryptoError> {
+    if algorithm == KeyExchangeAlgorithm::X25519MlKem768 {
+        if seed.len() != ML_KEM_768_ENCAPSULATION_RANDOMNESS_LEN + X25519_LEN {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        let (m, x25519) = seed.split_at(ML_KEM_768_ENCAPSULATION_RANDOMNESS_LEN);
+        return RingHybridKeyExchange::respond_with(peer_share, &fixed_sequence(&[m, x25519]));
+    }
+    let exchange = RingKeyExchange::start_with(algorithm, &fixed_slice(seed))?;
+    let share = exchange.public_key().to_vec();
+    let secret = exchange.complete(peer_share)?;
+    Ok((share, secret))
+}
+
+/// A random source that answers every request with `bytes` (ring's test helper; a request of
+/// another length panics).
+#[cfg(feature = "test-support")]
+#[allow(deprecated)]
+fn fixed_slice(bytes: &[u8]) -> ring::test::rand::FixedSliceRandom<'_> {
+    ring::test::rand::FixedSliceRandom { bytes }
+}
+
+/// A random source that answers successive requests with `slices`, each of exactly the
+/// requested length, and checks on drop that every one was used (ring's test helper).
+#[cfg(feature = "test-support")]
+#[allow(deprecated)]
+fn fixed_sequence<'a>(slices: &'a [&'a [u8]]) -> ring::test::rand::FixedSliceSequenceRandom<'a> {
+    ring::test::rand::FixedSliceSequenceRandom {
+        bytes: slices,
+        current: core::cell::UnsafeCell::new(0),
+    }
 }

@@ -214,6 +214,14 @@ fn test_certificate_verify() -> Result<()> {
         vec!["localhost".to_owned()],
         crypto::default_provider().map_err(crypto_error)?.crypto(),
     )?;
+    // P-256 whatever rcgen's default is (rcgen 0.14.11 moved it to P-384, which the import
+    // refused): the certificate WebRTC needs every endpoint to accept (RFC 8827 section 6.5).
+    assert!(
+        certificate_ecdsa256
+            .private_key
+            .signing_key
+            .supports(crypto::SignatureScheme::EcdsaP256Sha256)
+    );
     let ecdsa_algorithm = SignatureHashAlgorithm {
         hash: HashAlgorithm::Sha256,
         signature: SignatureAlgorithm::Ecdsa,

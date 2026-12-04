@@ -44,6 +44,75 @@ fn first_message(datagram: &[u8]) -> (u8, u16, Vec<u8>, u64) {
     )
 }
 
+/// The first handshake message of `datagrams`, put together from its fragments: one or more
+/// plaintext handshake records (one per datagram, as the engine sends a ClientHello too long
+/// for one datagram, such as a default client's with the 1216-byte X25519MLKEM768 key share,
+/// RFC 9147 section 5.5), each a fragment of the message with the first record's handshake
+/// type and message_seq. Returns (handshake type, message_seq, body, record sequence number
+/// of the first fragment). Where the first record holds the whole message this is
+/// [`first_message`] of the first datagram.
+fn whole_message(datagrams: &[BytesMut]) -> (u8, u16, Vec<u8>, u64) {
+    let mut sequence = [0u8; 8];
+    sequence[2..].copy_from_slice(&datagrams[0][5..11]);
+    let mut handshake_type = None;
+    let mut message_seq = None;
+    let mut body: Vec<u8> = vec![];
+    let mut covered: Vec<bool> = vec![];
+    for datagram in datagrams {
+        let mut at = 0;
+        while at < datagram.len() {
+            assert_eq!(
+                datagram[at], CONTENT_TYPE_HANDSHAKE,
+                "a plaintext handshake record"
+            );
+            let record_len =
+                usize::from(u16::from_be_bytes([datagram[at + 11], datagram[at + 12]]));
+            let fragment = &datagram[at + 13..at + 13 + record_len];
+            at += 13 + record_len;
+            let length = usize::from(fragment[1]) << 16
+                | usize::from(fragment[2]) << 8
+                | usize::from(fragment[3]);
+            let seq = u16::from_be_bytes([fragment[4], fragment[5]]);
+            let offset = usize::from(fragment[6]) << 16
+                | usize::from(fragment[7]) << 8
+                | usize::from(fragment[8]);
+            let fragment_len = usize::from(fragment[9]) << 16
+                | usize::from(fragment[10]) << 8
+                | usize::from(fragment[11]);
+            match (handshake_type, message_seq) {
+                (None, None) => {
+                    handshake_type = Some(fragment[0]);
+                    message_seq = Some(seq);
+                    body = vec![0; length];
+                    covered = vec![false; length];
+                }
+                (Some(kind), Some(first_seq)) => {
+                    if kind != fragment[0] || first_seq != seq {
+                        // Another message follows: the first one must be whole by now.
+                        break;
+                    }
+                    assert_eq!(body.len(), length, "the fragments agree on the length");
+                }
+                _ => unreachable!(),
+            }
+            body[offset..offset + fragment_len].copy_from_slice(&fragment[12..12 + fragment_len]);
+            for done in &mut covered[offset..offset + fragment_len] {
+                *done = true;
+            }
+        }
+    }
+    assert!(
+        covered.iter().all(|done| *done),
+        "the fragments cover the whole message"
+    );
+    (
+        handshake_type.expect("a record"),
+        message_seq.expect("a record"),
+        body,
+        u64::from_be_bytes(sequence),
+    )
+}
+
 /// A datagram of one plaintext record holding the whole message `body`.
 fn handshake_datagram(
     handshake_type: u8,
@@ -342,9 +411,10 @@ fn obsolete_group(group: u16) -> bool {
 /// RFC 8446 appendix B.3.1.4: "Values within "obsolete_RESERVED" ranges are used in
 /// previous versions of TLS and MUST NOT be offered or negotiated by TLS 1.3
 /// implementations." A default client (DTLS 1.3 and 1.2 in one ClientHello, with the hybrid
-/// group where the provider has it) lists none in supported_groups and sends no key share of
-/// one; a ClientHello offering only an obsolete group (secp192r1, 0x0013) gets
-/// handshake_failure, not a ServerHello.
+/// group where the provider has it, which both built-in providers have: its 1216-byte key
+/// share makes that ClientHello two fragments, put together here) lists none in
+/// supported_groups and sends no key share of one; a ClientHello offering only an obsolete
+/// group (secp192r1, 0x0013) gets handshake_failure, not a ServerHello.
 #[test]
 fn obsolete_groups_are_neither_offered_nor_negotiated() -> Result<()> {
     for post_quantum in [false, true] {
@@ -353,7 +423,9 @@ fn obsolete_groups_are_neither_offered_nor_negotiated() -> Result<()> {
             no_cookies(),
         )?;
         let up = take(&mut pair.client);
-        let (_, _, body, _) = first_message(&up[0]);
+        assert_eq!(up.len(), if post_quantum { 2 } else { 1 }, "datagrams");
+        let (handshake_type, _, body, _) = whole_message(&up);
+        assert_eq!(handshake_type, messages::CLIENT_HELLO);
         let hello = Hello::parse(&body);
         let groups = u16s(&hello.get(messages::EXT_SUPPORTED_GROUPS).unwrap()[2..]);
         assert!(!groups.is_empty());

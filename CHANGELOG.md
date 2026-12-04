@@ -7,6 +7,128 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-04
+
+A patch release of the 0.6 line: post-quantum key exchange on the default build, and no API break.
+The ring provider gains the hybrid X25519MLKEM768 (RFC 10024; ML-KEM-768 from the pure-Rust
+RustCrypto `ml-kem`, X25519 from ring), so DTLS 1.3 and TURN over TLS now offer it first on both
+crypto backends: a handshake recorded today cannot be decrypted later by a quantum computer, and its
+security never falls below X25519's. Its known-answer tests are NIST's ACVP vectors for FIPS 203,
+and it interoperates with the AWS-LC side. Also: the legacy `SenderReportInterceptor` answers the
+latest receiver reference time in every report as the default session does since 0.6.4; the last
+four performance-ledger rows of 0.6.2 carry their measured figures; RFC 8656 section references
+corrected. Audit: 0 MUST and 0 SHOULD rows open.
+
+### Security
+
+- **The ring provider has the hybrid post-quantum key exchange X25519MLKEM768, so DTLS 1.3 and
+  TURN over TLS on the default build offer post-quantum key exchange** (`fix/turn-tls-pq`;
+  draft-ietf-tls-ecdhe-mlkem, code point 0x11EC; FIPS 203; RFC 8446 section 4.2.8). This
+  resolves the known limit of 0.6.2 (`fix/rustls-ring-deprecation`): TURN over TLS on the ring
+  backend offered X25519 and the NIST curves only, and DTLS 1.3 on ring offered the hybrid only
+  with aws-lc-rs, so a recording of either handshake on the default build could be decrypted
+  once a quantum computer breaks X25519 (store now, decrypt later). ring has no ML-KEM; the ring
+  provider now does its ML-KEM-768 half with RustCrypto's `ml-kem` 0.3.4 (pure Rust, FIPS 203,
+  Apache-2.0 OR MIT; no advisory, both `cargo deny` configurations) beside ring's X25519, with
+  the share layout and secret order of the draft and of rustls's aws-lc-rs group: client share
+  `encapsulation key (1184) || X25519 (32)`, server share `ciphertext (1088) || X25519 (32)`,
+  secret `ML-KEM (32) || X25519 (32)`. Design (`docs/crypto-provider-decisions.md`, "Key
+  shares"): the hybrid's security is never below X25519's (draft-ietf-tls-hybrid-design: the
+  combiner is secure if either component is), so a younger pure-Rust ML-KEM inside it does not
+  weaken the classical guarantee the default build had, and adds confidentiality against a
+  quantum adversary. `KeyExchangeAlgorithm::X25519MlKem768` is supported by both built-in
+  providers; `rtci-dtls` offers it first in DTLS 1.3 with either (`hybrid_key_share_works`),
+  so a ClientHello on ring is now two datagrams too; and TURN over TLS offers the hybrid
+  first on both backends, with the key exchange groups set by the engine in one order,
+  `[X25519MLKEM768, X25519, secp256r1, secp384r1]` (`turn_tls::rustls_provider`): on ring the
+  engine's own rustls provider (`rtci_dtls::rustls_provider::ring_crypto_provider`: ring's
+  suites, signature algorithms, random source and key loader from what rustls exports, the
+  hybrid as a rustls `SupportedKxGroup` over the ring provider), which also serves the WebPKI
+  verifiers of `rtci-dtls` and the interop tests' process default, so rustls's own ring
+  provider (deprecated in 0.23.48) is no longer called anywhere; on aws-lc-rs rustls's
+  aws-lc-rs provider with those groups set explicitly (not rustls's default order, and not a
+  rustls feature, which would change every rustls user of the process). Key erasure: `ml-kem`'s decapsulation
+  key (seed and expanded form) is in boxes it overwrites on drop (its `zeroize` feature); the
+  shared secret, the seed and the encapsulation randomness are `Zeroizing`
+  (`docs/key-erasure.md`, "Inside the providers"; `scripts/check-provider-versions.py` pins
+  `ml-kem` 0.3.4). An addition: no API changes; `rtci-dtls` gains the public module
+  `rustls_provider` and depends on `rustls-webpki` (the crate rustls uses) for ring's
+  signature algorithms. Tests:
+  `rtci-crypto/tests/ring_hybrid_kat.rs::the_ring_hybrid_key_exchange_matches_the_fips_203_and_rfc_7748_vectors`
+  (NIST's ACVP vectors for FIPS 203, `ML-KEM-keyGen-FIPS203` and `ML-KEM-encapDecap-FIPS203`,
+  taken byte for byte: `d || z` to the whole `ek`, `m` to the whole `c` and `K`, an invalid `ek`
+  refused; RFC 7748 section 6.1 for the X25519 half),
+  `the_ring_hybrid_responder_refuses_an_encapsulation_key_that_fails_the_modulus_check` (FIPS
+  203 section 7.2), `tests/conformance.rs::ring_provider_conforms` (the hybrid branch of
+  `assert_key_exchange_respond` now runs on ring),
+  `tests/cross_provider.rs::the_hybrid_key_exchange_is_interoperable` (ring's `ml-kem` against
+  AWS-LC's ML-KEM both ways, whole shares),
+  `tests/ring_key_object_erasure.rs::ring_hybrid_decapsulation_key_and_shared_secret_are_erased`,
+  `rtci-dtls/src/dtls13/handshake_test.rs::the_hybrid_post_quantum_group_is_negotiated_where_the_provider_has_it`
+  (now every built-in provider), `the_hybrid_group_is_negotiated_across_the_providers` (a ring
+  client against an aws-lc-rs server and the reverse), `hello_loss_test.rs` (the ring hybrid
+  setup), `rtci-dtls/src/rustls_provider/rustls_provider_test.rs`,
+  `src/peer_connection/turn_tls/turn_tls_test.rs::the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first`,
+  `turn_over_tls_negotiates_the_hybrid_post_quantum_group`,
+  `turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid` (each on every
+  backend of the build; the fallback through a HelloRetryRequest on ring, and at once on
+  aws-lc-rs, whose rustls hybrid sends its X25519 half as a share of its own).
+  Mutation (the hybrid removed from the offered groups of DTLS and TURN over TLS):
+  `fix/turn-tls-pq-mutant-v2` fails the seven DTLS and TURN-TLS negotiation tests, the fix passes
+  them (run 47361200929); the NIST ACVP FIPS 203 known-answer, interop, conformance and erasure
+  tests pass on the fix (run 47363217991).
+
+### Fixed
+
+- **A self-signed certificate is ECDSA P-256 by name, not by rcgen's default** (`rtci-dtls`
+  `Certificate::generate_self_signed`, `gen_self_signed_root_cert`): rcgen 0.14.11 (2026-12-04)
+  changed `KeyPair::generate` and `generate_simple_self_signed` from P-256 to P-384, and the
+  certificate path imports only Ed25519, P-256 and RSA keys, so every earlier rtci release built
+  against rcgen 0.14.11 fails to make a DTLS certificate ("Unsupported key_pair"). P-256 is the
+  key every WebRTC endpoint must accept (RFC 8827 section 6.5). Found by the macOS key-residue job,
+  the first to resolve the new rcgen. Users of 0.6.4 or earlier: pin `rcgen = "=0.14.10"` or
+  move to 0.6.5.
+
+- **The legacy `SenderReportInterceptor` answers the latest receiver reference time in every
+  sender report** (`fix/ledger-and-refs`; RFC 3611 section 4.5, as 0.6.4 did for the default
+  RTCP session). It answered each RTCP XR RRTR once, in the next sender report, and dropped it,
+  so with the peer's reference times arriving on its own timer about every other SR carried no
+  DLRR block. Now it keeps each participant's latest reference time until the participant's
+  RTCP BYE (it tracks no member time-out) and answers it in every sender report, the delay
+  counted to that report. Test:
+  `rtci-interceptor/tests/sender_report_reference_times.rs::every_sender_report_answers_the_latest_reference_time_until_the_participant_leaves`.
+  No mutation branch: the test's second report asserts the DLRR block that answering once left
+  out. Audit rows RFC3611-4.5-3, -4.5-4, -4.5-5, -4.5-6, -5-1, -5.2-3 cite functions instead of
+  line numbers of `report/sender.rs`, and name the RTCP session's code for the default path.
+- **RFC 8656 section references**: the 5-tuple rule is section 3.2 (cited as 2.2), and a
+  client's Refresh of LIFETIME 0 is section 8.1 (cited as 7 or 8) in comments, tests and docs.
+
+### Testing
+
+- **Two tests that the ring provider's hybrid key share moved** (`fix/pq-clienthello-fragments`;
+  release run 47365396377). Engine behaviour is as intended in both; the tests changed.
+  `rtci-dtls/src/dtls13/rfc8446_conformance_test.rs::obsolete_groups_are_neither_offered_nor_negotiated`
+  read a default client's ClientHello from its first datagram with a helper that takes one
+  whole message; with the 1216-byte X25519MLKEM768 share that ClientHello is two fragments on
+  ring too (as on aws-lc-rs), so the test now puts the message together from its fragments
+  (`whole_message`, RFC 9147 section 5.5) and checks it is two datagrams. The other tests of
+  that file build their client with the share off (`handshake_test::client_builder`) and read
+  one datagram. `tests/capacity_cap_video_rtc2rtc.rs::feedback_inside_the_rtcp_bandwidth_halves_an_estimate_while_only_audio_is_sent`
+  (the second measurement behind RFC4585-3.5.2-5's default; the setting is unchanged) required
+  the estimate to fall under half the start rate in the window on one of seeds 1 to 3; the
+  halvings come from the sender's missing-feedback timeout (`Gcc::with_feedback_timeout`,
+  RFC 8836 requirement 10), and when the randomised RTCP intervals (RFC 3550 6.3.1) put a gap
+  past it depends on their alignment with the media, which moves with the instant the DTLS
+  handshake completes (a few milliseconds later with the hybrid share's two-fragment
+  ClientHello). On 0.6.4's alignment seeds halved at 3.1 s and 4.3 s down to the floor; on
+  0.6.5's, seeds 1 and 3 halve once each after the camera is on (2.30 to 1.15 Mbit/s at
+  6.31 s, 1.01 to 0.51 Mbit/s at 6.41 s) and seed 2 does not. The test now asserts the harm
+  itself, which the default is held not to show (`assert_the_estimate_is_held`): on at least
+  one of the three seeds the estimate steps down on a link that loses and queues nothing,
+  and every step down is a halving; how far the chain gets in the window is printed. The
+  measurement behind the setting row stands: feedback inside the RTCP bandwidth cuts a
+  sender's estimate in half with no congestion.
+
 ## [0.6.4] - 2026-12-04
 
 A patch release of the 0.6 line with one RTCP fix and no API change. A sender answered each

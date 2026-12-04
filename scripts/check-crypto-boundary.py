@@ -48,11 +48,14 @@ CRYPTO_IMPLEMENTATIONS = {
     "ed25519-dalek",
     "rsa",
     "openssl",
+    "ml-kem",
 }
 
 # Certificate format and trust policy are deliberately outside the provider (design section 5.2),
 # so these stay in the crates that own X.509 handling.
-CERTIFICATE_FORMAT_ALLOWED = {"rcgen", "rustls", "x509-parser", "der-parser", "pem"}
+# `webpki` is `rustls-webpki`, the verification crate rustls itself uses: rtci-dtls names the
+# signature verification algorithms of its rustls provider on ring from it (public keys only).
+CERTIFICATE_FORMAT_ALLOWED = {"rcgen", "rustls", "webpki", "x509-parser", "der-parser", "pem"}
 
 # (crate, dependency) pairs allowed in a `[dev-dependencies]` section only (or a
 # `[target.*.dev-dependencies]` one): see the module docstring.

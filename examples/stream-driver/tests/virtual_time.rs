@@ -243,6 +243,13 @@ fn is_client_hello(data: &[u8]) -> bool {
     data.len() > 13 && data[0] == 22 && data[1] == 0xfe && data[13] == 1
 }
 
+/// The first fragment of a ClientHello: its fragment_offset (handshake header bytes 6 to 8,
+/// after the 13-byte record header) is 0. With the X25519MLKEM768 key share the ClientHello
+/// is two fragments in two datagrams, sent at the same instant; a flight is counted once.
+fn is_client_hello_start(data: &[u8]) -> bool {
+    is_client_hello(data) && data.len() > 21 && data[19..22] == [0, 0, 0]
+}
+
 /// RFC 6347 section 4.2.4 (RFC 9147 section 5.8): a flight that gets no answer is sent again
 /// when its timer fires. The network drops the first ClientHello; the client sends it again
 /// when its first timer runs out on virtual time, and the peers connect. The engine's first
@@ -260,9 +267,11 @@ fn a_lost_client_hello_is_retransmitted_on_virtual_time_and_the_peers_connect() 
                 return true;
             }
             let mut seen = seen.lock().unwrap();
-            seen.push(d.at);
-            // The first one is lost.
-            seen.len() > 1
+            if is_client_hello_start(d.data) {
+                seen.push(d.at);
+            }
+            // Every fragment of the first flight is lost.
+            seen.len() > 1 && seen.last() != seen.first()
         }));
     let (mut a, mut b) = peers(&runtime)?;
     runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
@@ -276,13 +285,19 @@ fn a_lost_client_hello_is_retransmitted_on_virtual_time_and_the_peers_connect() 
         gap >= Duration::from_millis(100) && gap <= Duration::from_millis(400),
         "retransmitted after its timer: {gap:?}"
     );
-    let filtered = runtime
+    // Only the first flight was lost: one datagram per ClientHello fragment, all sent at the
+    // first flight's instant (two with the hybrid key share, one without).
+    let lost: Vec<Instant> = runtime
         .net()
         .log()
         .iter()
         .filter(|d| d.fate == Fate::Filtered)
-        .count();
-    assert_eq!(filtered, 1, "exactly one datagram was lost");
+        .map(|d| d.at)
+        .collect();
+    assert!(
+        !lost.is_empty() && lost.len() <= 2 && lost.iter().all(|at| *at == hellos[0]),
+        "only the first ClientHello flight was lost: {lost:?}, flights at {hellos:?}"
+    );
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Re-allocating on the same socket after a release (RFC 8656).
 //!
-//! An allocation is its 5-tuple's (section 2.2): an Allocate on a 5-tuple that still has one is
+//! An allocation is its 5-tuple's (section 3.2): an Allocate on a 5-tuple that still has one is
 //! refused with 437 (section 7.2, step 2). On a 437 the client "SHOULD pick another client
 //! transport address and retry", "SHOULD try three different client transport addresses
 //! before giving up on this server", and "Once the client gives up on the server, it SHOULD NOT

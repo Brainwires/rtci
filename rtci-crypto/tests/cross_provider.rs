@@ -97,6 +97,58 @@ fn key_exchange_is_interoperable() {
     }
 }
 
+/// X25519MLKEM768 across the providers, both ways: ring's ML-KEM-768 is RustCrypto's `ml-kem`,
+/// aws-lc-rs's is AWS-LC's, so a share made by one and answered by the other (the whole
+/// encapsulation key read and encapsulated to, the whole ciphertext decapsulated) agreeing on
+/// the 64-byte secret checks each against an independent implementation of FIPS 203, and the
+/// share layout of draft-ietf-tls-ecdhe-mlkem between them.
+#[test]
+fn the_hybrid_key_exchange_is_interoperable() {
+    let (ring, aws) = providers();
+    let hybrid = KeyExchangeAlgorithm::X25519MlKem768;
+    for (name, initiator, responder) in [
+        (
+            "ring initiates, aws-lc-rs answers",
+            ring.crypto(),
+            aws.crypto(),
+        ),
+        (
+            "aws-lc-rs initiates, ring answers",
+            aws.crypto(),
+            ring.crypto(),
+        ),
+    ] {
+        for _ in 0..4 {
+            let exchange = initiator.start_key_exchange(hybrid).unwrap();
+            assert_eq!(exchange.public_key().len(), 1216, "{name}");
+            let (share, responder_secret) = responder
+                .key_exchange_respond(hybrid, exchange.public_key())
+                .unwrap();
+            assert_eq!(share.len(), 1120, "{name}");
+            let initiator_secret = exchange.complete(&share).unwrap();
+            assert_eq!(initiator_secret.len(), 64, "{name}");
+            assert_eq!(
+                initiator_secret.as_ref(),
+                responder_secret.as_ref(),
+                "{name}"
+            );
+        }
+        // An altered ciphertext is rejected implicitly by both (FIPS 203 algorithm 18): the
+        // ends disagree, with no error.
+        let exchange = initiator.start_key_exchange(hybrid).unwrap();
+        let (mut share, responder_secret) = responder
+            .key_exchange_respond(hybrid, exchange.public_key())
+            .unwrap();
+        share[100] ^= 0x80;
+        let initiator_secret = exchange.complete(&share).unwrap();
+        assert_ne!(
+            initiator_secret.as_ref(),
+            responder_secret.as_ref(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn generated_and_imported_signatures_are_interoperable() {
     let (ring, aws) = providers();

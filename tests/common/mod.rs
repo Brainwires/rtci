@@ -10,17 +10,24 @@
 ///
 /// Naming a provider here resolves it for that crate. `rtci` itself no longer consults this
 /// default — it passes its provider explicitly (see `rtci_dtls::config`) — so which one we install
-/// only has to satisfy the old code. `ring` is always available in a test build: either `rtci`
-/// selected it, or `dtls 0.13` pulled it in.
+/// only has to satisfy the old code: the engine's own rustls provider on ring
+/// (`rtci::dtls::rustls_provider`), rustls's aws-lc-rs one in an aws-lc-rs-only build, and
+/// rustls's ring one (which `dtls 0.13` pulls in) when `rtci` has no built-in provider.
 ///
 /// Idempotent, and safe to call from every test: `install_default` returns `Err` once a provider
 /// is set, which is ignored here, so the first caller wins and an application that installed its
 /// own is unaffected.
 pub fn install_crypto_provider() {
-    // Deprecated in rustls 0.23.48 (no post-quantum key exchange); the old code it serves here
-    // needs a process default, not a particular key exchange.
+    #[cfg(feature = "crypto-ring")]
+    let provider = rtci::dtls::rustls_provider::ring_crypto_provider();
+    #[cfg(all(not(feature = "crypto-ring"), feature = "crypto-aws-lc-rs"))]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Deprecated in rustls 0.23.48 (no post-quantum key exchange); this build has no provider
+    // of the engine's to offer one, and the old code needs a process default.
+    #[cfg(not(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
     #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
 }
 
 /// The `webrtc` crate's `SettingEngine` for an upstream peer that talks to an `rtci` peer whose

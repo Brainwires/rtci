@@ -103,7 +103,7 @@ fn test_a_437_to_a_refresh_ends_the_allocation() -> Result<()> {
     client.close()
 }
 
-/// RFC 8656 §8: a release (Refresh with LIFETIME 0) that is never answered must not be undone
+/// RFC 8656 §8.1: a release (Refresh with LIFETIME 0) that is never answered must not be undone
 /// by the periodic refresh asking for the old lifetime again.
 #[test]
 fn test_a_lost_release_does_not_revive_the_allocation() -> Result<()> {

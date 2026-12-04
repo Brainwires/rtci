@@ -6,9 +6,9 @@
 //! script wants this to happen immediately, it should do an ICE restart" (W3C "set the
 //! configuration", RFC 9429 section 4.1.18); new credentials are a new allocation (RFC 8656
 //! section 5: a request carries the allocation's own username, 441 otherwise); a second
-//! allocation needs another 5-tuple (section 2.2); during the restart data continues on the
+//! allocation needs another 5-tuple (section 3.2); during the restart data continues on the
 //! previous path (RFC 8445 section 9), and the allocation that is no longer wanted is deleted
-//! (RFC 8656 section 8).
+//! (RFC 8656 section 8.1).
 //!
 //! Peer A (a host daemon: relay policy, one UDP socket at first) talks to peer B over the
 //! relay. Time is virtual, nothing touches a network.

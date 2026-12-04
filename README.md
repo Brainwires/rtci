@@ -153,7 +153,7 @@ the application may then close. With one socket the old allocation is released f
 (a candidate kept across the restart is not announced again).
 
 **Re-allocating on the same socket after a release.** A TURN allocation is its 5-tuple's (RFC
-8656 section 2.2), and an Allocate on a 5-tuple that still has one is refused with 437 (section
+8656 section 3.2), and an Allocate on a 5-tuple that still has one is refused with 437 (section
 7.2). On a 437 the client "SHOULD pick another client transport address", tries three, and then
 "SHOULD NOT try to create another allocation on the server for 2 minutes" (section 7.4), so no
 client retries on the refused 5-tuple. RFC 8656 section 8.2 has the server delete an allocation
@@ -569,7 +569,7 @@ that ported code trips over first:
 - **Interceptors** - Composable RTP/RTCP pipeline: the RTCP session (reports, CNAME, BYE, RFC 3550 / RFC 4585 timing, compound packets), NACK, TWCC and RFC 8888 feedback,
   bandwidth estimation (GCC) with a pacer, the RTP circuit breaker and key-frame requests by default; the jitter buffer, FlexFEC and ULPFEC are opt-in.
   The encoder's target: `register_default_interceptors_with_handles` (`DefaultInterceptorHandles::congestion_control`) or `RTCRtpSender::target_bitrates`
-- **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider
+- **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider; both built-ins offer the hybrid post-quantum key exchange X25519MLKEM768 in DTLS 1.3 and TURN over TLS
 
 Each claim above, with its specification section, where it is implemented and the test that proves it, is in
 [docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption
@@ -710,7 +710,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.6.4 release); the fuzz crates, the benchmark and the test environment's peers.
+the 0.6.5 release); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 

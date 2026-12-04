@@ -1877,13 +1877,23 @@ fn the_received_rate_bound_as_a_clamp_pulls_an_audio_only_estimate_down() -> Res
 /// feedback leaves as it is built) keeps the start rate. The second measurement behind the
 /// default; the first is `rfc_4585_timing_of_congestion_feedback_measured_against_immediate`.
 ///
-/// Whether a given draw halves depends on where the randomised RTCP intervals (RFC 3550
-/// 6.3.1) put the feedback gaps, and those come from the peers' seeded random source, which
-/// ICE and DTLS draw from too (`capacity_common::Perturbation::Draws`): seed 1 halved twice
-/// (3.1 s, 4.3 s) until the pair data goes on before the nomination got its consent requests
-/// (feat/fast-setup-3), whose randoms re-drew every later interval; the traces of both runs
-/// are the same up to 3.1 s (runs 46863158205 and 46863177379). So the harm is shown over
-/// three seeds; the default is held to as in
+/// Whether a given draw halves, and when, depends on where the randomised RTCP intervals
+/// (RFC 3550 6.3.1) put the feedback gaps against the sender's clock: the intervals come from
+/// the RTCP session's seeded source, and their alignment with the media from the instant the
+/// connection completes, which every change to ICE or the DTLS handshake moves
+/// (`capacity_common::Perturbation::Draws`). Seed 1 halved twice while only audio was sent
+/// (3.1 s, 4.3 s, down to the floor) until the pair data goes on before the nomination got
+/// its consent requests (feat/fast-setup-3), whose randoms re-drew every later interval; the
+/// traces of both runs are the same up to 3.1 s (runs 46863158205 and 46863177379). With the
+/// ring provider's X25519MLKEM768 key share (0.6.5: a two-fragment ClientHello and a bigger
+/// ServerHello, so the connection completes a few milliseconds later), seeds 1 and 3 halve once
+/// each after the camera is on (2.30 to 1.15 Mbit/s at 6.31 s; 1.01 to 0.51 Mbit/s at
+/// 6.41 s, run 47365396377) and seed 2 not at all, and no seed falls under the start rate in
+/// the window. So the harm the measurement shows is the halving itself: the estimate cut in
+/// half on a link that lost and queued nothing, which is exactly what the default is held
+/// not to do (`assert_the_estimate_is_held`: no step down, nothing under the start rate);
+/// how far the chain of halvings gets in the window is the seeds' to say and is printed, not
+/// asserted. Over three seeds at least one halves; the default is held to as in
 /// `an_estimate_is_held_while_only_audio_is_sent_in_the_default_chain`.
 #[test]
 fn feedback_inside_the_rtcp_bandwidth_halves_an_estimate_while_only_audio_is_sent() -> Result<()> {
@@ -1913,12 +1923,16 @@ fn feedback_inside_the_rtcp_bandwidth_halves_an_estimate_while_only_audio_is_sen
             "seed {seed}: inside the RTCP bandwidth lowest {:?}, step down {:?}, at off {:?}",
             in_budget.lowest, in_budget.step_down, in_budget.at_off
         );
-        if in_budget
-            .lowest
-            .iter()
-            .any(|lowest| lowest.is_some_and(|lowest| lowest <= 150_000))
-            && in_budget.step_down.iter().any(Option::is_some)
-        {
+        // A step down on this link is a cut for missing feedback (`Gcc::with_feedback_timeout`:
+        // the target halved), nothing else lowers the estimate here; it is checked to be one.
+        for step in in_budget.step_down.iter().flatten() {
+            let (at, from, to) = *step;
+            assert!(
+                to <= from / 2 + 1,
+                "seed {seed}: the step down at {at:?} is not a halving: {from} -> {to}"
+            );
+        }
+        if in_budget.step_down.iter().any(Option::is_some) {
             halved.push(seed);
         }
     }

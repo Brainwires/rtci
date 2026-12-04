@@ -266,8 +266,7 @@ fn benchmark_handshake(group: &mut BenchmarkGroup<WallTime>) {
     let client_addr: SocketAddr = "127.0.0.1:44001".parse().unwrap();
     let server_addr: SocketAddr = "127.0.0.1:44002".parse().unwrap();
     for (name, provider) in providers() {
-        let certificate =
-            Certificate::generate_self_signed(vec!["localhost".into()], provider.crypto()).unwrap();
+        let certificate = p256_certificate(&provider);
         let configuration = ConfigBuilder::default()
             .with_crypto_provider(Arc::clone(&provider))
             .with_certificates(vec![certificate])
@@ -318,9 +317,7 @@ fn benchmark_dtls13_record(group: &mut BenchmarkGroup<WallTime>) {
         ),
     ] {
         for (name, provider) in providers() {
-            let certificate =
-                Certificate::generate_self_signed(vec!["localhost".into()], provider.crypto())
-                    .unwrap();
+            let certificate = p256_certificate(&provider);
             let configuration = ConfigBuilder::default()
                 .with_crypto_provider(Arc::clone(&provider))
                 .with_insecure_skip_verify(true)
@@ -395,3 +392,14 @@ fn benches() {
 }
 
 criterion_main!(benches);
+
+/// A P-256 certificate, named rather than taken from rcgen's default (rcgen 0.14.11 moved it to
+/// P-384), so the comparison job's base, built with this file, makes the same certificate.
+fn p256_certificate(provider: &Arc<dyn RTCCryptoProvider>) -> Certificate {
+    Certificate::generate_self_signed_with_alg(
+        vec!["localhost".into()],
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+        provider.crypto(),
+    )
+    .expect("a P-256 certificate")
+}

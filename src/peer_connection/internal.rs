@@ -1761,7 +1761,7 @@ impl RTCPeerConnection {
             }
             // The TURN links the restart kept retiring while the offer could be rolled back
             // are the previous session's no more: the ones whose relayed candidate carries no
-            // data are released now, not at the next timer (RFC 8656 section 7: a Refresh of
+            // data are released now, not at the next timer (RFC 8656 section 8.1: a Refresh of
             // LIFETIME 0); the others once the data has left them.
             self.release_retired_turn_links();
         }

@@ -3,7 +3,15 @@ use shared::stream::{Framing, StreamCommand, StreamConfig, StreamEvent, StreamId
 
 /// A server certificate for `name`, self-signed, and the client roots that trust it.
 fn server(name: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::RootCertStore>) {
-    let key = rcgen::KeyPair::generate().unwrap();
+    server_on(name, rustls_provider().unwrap())
+}
+
+/// The same on a given rustls provider.
+fn server_on(
+    name: &str,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> (Arc<rustls::ServerConfig>, Arc<rustls::RootCertStore>) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec![name.to_owned()])
         .unwrap()
         .self_signed(&key)
@@ -11,7 +19,7 @@ fn server(name: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::RootCertStore>)
     let der = cert.der().clone();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(der.clone()).unwrap();
-    let mut config = rustls::ServerConfig::builder_with_provider(rustls_provider().unwrap())
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .unwrap()
         .with_no_client_auth()
@@ -356,5 +364,196 @@ fn the_turn_tls_client_hello_carries_no_use_srtp() {
             hello.extensions.iter().all(|(kind, _)| *kind != 14),
             "use_srtp in a TLS ClientHello"
         );
+    }
+}
+
+/// The key_share entries of a ClientHello (RFC 8446 section 4.2.8): (group, share length).
+fn key_shares(hello: &Hello) -> Vec<(u16, usize)> {
+    let body = &hello
+        .extensions
+        .iter()
+        .find(|(k, _)| *k == 51)
+        .expect("key_share")
+        .1;
+    let mut at = 2;
+    let mut shares = vec![];
+    while at < body.len() {
+        let group = u16::from_be_bytes([body[at], body[at + 1]]);
+        let len = u16::from_be_bytes([body[at + 2], body[at + 3]]) as usize;
+        shares.push((group, len));
+        at += 4 + len;
+    }
+    shares
+}
+
+/// The engine's rustls providers of this build, by backend, and whether rustls sends the
+/// hybrid's X25519 half as a key share of its own beside the hybrid (rustls's aws-lc-rs group
+/// implements `hybrid_component`; the ring one over `rtci-crypto` does not).
+#[allow(clippy::vec_init_then_push)]
+fn backends() -> Vec<(&'static str, Arc<rustls::crypto::CryptoProvider>, bool)> {
+    let mut backends: Vec<(&'static str, Arc<rustls::crypto::CryptoProvider>, bool)> = vec![];
+    #[cfg(feature = "crypto-ring")]
+    backends.push(("ring", ring_rustls_provider(), false));
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    backends.push(("aws-lc-rs", aws_lc_rs_rustls_provider(), true));
+    assert!(!backends.is_empty());
+    backends
+}
+
+/// `provider` without its hybrid group: a server that has only the curves.
+fn without_hybrid(
+    provider: &rustls::crypto::CryptoProvider,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: provider
+            .kx_groups
+            .iter()
+            .copied()
+            .filter(|group| group.name() != rustls::NamedGroup::X25519MLKEM768)
+            .collect(),
+        ..provider.clone()
+    })
+}
+
+/// TURN over TLS runs on the engine's own rustls provider on either backend (ring:
+/// `rtci_dtls::rustls_provider`, the hybrid from `rtci-crypto`'s ring provider, ML-KEM-768 from
+/// RustCrypto's `ml-kem` beside ring's X25519; aws-lc-rs: rustls's provider with the groups set
+/// here), which offers X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem, 0x11EC) first, then X25519 and
+/// the NIST curves, and the ClientHello carries the hybrid's 1216-byte share first (on aws-lc-rs
+/// with the X25519 half as a share of its own after it). rustls's own ring provider, deprecated
+/// in 0.23.48 for lacking a post-quantum key exchange, is not used.
+#[test]
+fn the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first() {
+    for (name, provider, hybrid_component) in backends() {
+        let groups: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            vec![
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1,
+                rustls::NamedGroup::secp384r1,
+            ],
+            "{name}"
+        );
+        let (_, roots) = server_on("turn.rtc.test", provider.clone());
+        for disable_tls12 in [false, true] {
+            let config = TurnTlsConfig {
+                roots: Some(roots.clone()),
+                disable_tls12,
+                ..Default::default()
+            }
+            .client_config_on(provider.clone())
+            .unwrap()
+            .unwrap();
+            let hello = client_hello(config, "turn.rtc.test");
+            let groups = hello
+                .extensions
+                .iter()
+                .find(|(k, _)| *k == 10)
+                .map(|(_, b)| {
+                    b[2..]
+                        .chunks(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect::<Vec<_>>()
+                })
+                .expect("supported_groups");
+            assert_eq!(groups, vec![0x11ec, 0x001d, 0x0017, 0x0018], "{name}");
+            let expected = if hybrid_component {
+                vec![(0x11ec, 1216), (0x001d, 32)]
+            } else {
+                vec![(0x11ec, 1216)]
+            };
+            assert_eq!(
+                key_shares(&hello),
+                expected,
+                "{name}: the presumptive key share is the hybrid's"
+            );
+        }
+    }
+}
+
+/// A TURN-over-TLS connection to a server with the same provider negotiates X25519MLKEM768 in
+/// TLS 1.3 with no HelloRetryRequest, on either backend, and TURN messages cross the connection.
+#[test]
+fn turn_over_tls_negotiates_the_hybrid_post_quantum_group() {
+    for (name, provider, _) in backends() {
+        let (server_config, roots) = server_on("turn.rtc.test", provider.clone());
+        let client = TurnTlsConfig {
+            roots: Some(roots),
+            ..Default::default()
+        }
+        .client_config_on(provider)
+        .unwrap()
+        .unwrap();
+        let mut pipe = Pipe::new(client, server_config);
+        let allocate = stun(24, 5);
+        pipe.table.send(pipe.id, &allocate).unwrap();
+        let (_, server_got) = pipe.pump().unwrap();
+        assert_eq!(server_got, allocate, "{name}");
+        assert_eq!(
+            pipe.server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "{name}"
+        );
+        assert_eq!(
+            pipe.server
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "{name}"
+        );
+        assert_eq!(
+            pipe.server.handshake_kind(),
+            Some(rustls::HandshakeKind::Full),
+            "{name}"
+        );
+        pipe.server.writer().write_all(&stun(4, 6)).unwrap();
+        let (client_got, _) = pipe.pump().unwrap();
+        assert_eq!(client_got, vec![stun(4, 6)], "{name}");
+    }
+}
+
+/// A server without the hybrid (the same provider's curves alone: X25519 and the NIST curves)
+/// gets a handshake on X25519 (RFC 8446 section 4.1.4): on ring, whose ClientHello carries the
+/// hybrid share alone, through a HelloRetryRequest for X25519; on aws-lc-rs, whose ClientHello
+/// carries the X25519 half as a share of its own, at once. TURN messages cross the connection.
+#[test]
+fn turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid() {
+    for (name, provider, hybrid_component) in backends() {
+        let (server_config, roots) = server_on("turn.rtc.test", without_hybrid(&provider));
+        let client = TurnTlsConfig {
+            roots: Some(roots),
+            ..Default::default()
+        }
+        .client_config_on(provider)
+        .unwrap()
+        .unwrap();
+        let mut pipe = Pipe::new(client, server_config);
+        let allocate = stun(24, 9);
+        pipe.table.send(pipe.id, &allocate).unwrap();
+        let (_, server_got) = pipe.pump().unwrap();
+        assert_eq!(server_got, allocate, "{name}");
+        assert_eq!(
+            pipe.server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "{name}"
+        );
+        assert_eq!(
+            pipe.server
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519),
+            "{name}"
+        );
+        let expected = if hybrid_component {
+            rustls::HandshakeKind::Full
+        } else {
+            rustls::HandshakeKind::FullWithHelloRetryRequest
+        };
+        assert_eq!(pipe.server.handshake_kind(), Some(expected), "{name}");
+        pipe.server.writer().write_all(&stun(0, 1)).unwrap();
+        let (client_got, _) = pipe.pump().unwrap();
+        assert_eq!(client_got, vec![stun(0, 1)], "{name}");
     }
 }
