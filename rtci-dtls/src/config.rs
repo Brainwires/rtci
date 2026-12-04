@@ -1605,19 +1605,7 @@ impl HandshakeConfig {
 /// and passes `supports` through while leaving `key_exchange_respond` at its Diffie-Hellman
 /// default says yes and cannot answer a hybrid share; such a provider is not offered the
 /// group, rather than failing every handshake that picks it.
-fn hybrid_key_share_works(crypto: &dyn crypto::RTCCrypto) -> bool {
-    let algorithm = crypto::KeyExchangeAlgorithm::X25519MlKem768;
-    if !crypto.supports(crypto::CryptoAlgorithm::KeyExchange(algorithm)) {
-        return false;
-    }
-    let Ok(client) = crypto.start_key_exchange(algorithm) else {
-        return false;
-    };
-    let Ok((share, server_secret)) = crypto.key_exchange_respond(algorithm, client.public_key())
-    else {
-        return false;
-    };
-    client
-        .complete(&share)
-        .is_ok_and(|client_secret| client_secret.as_ref() == server_secret.as_ref())
+fn hybrid_key_share_works(_crypto: &dyn crypto::RTCCrypto) -> bool {
+    // MUTANT (fix/turn-tls-pq-mutant): the hybrid is never offered in DTLS 1.3.
+    false
 }
