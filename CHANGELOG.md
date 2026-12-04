@@ -94,6 +94,32 @@ corrected. Audit: 0 MUST and 0 SHOULD rows open.
 - **RFC 8656 section references**: the 5-tuple rule is section 3.2 (cited as 2.2), and a
   client's Refresh of LIFETIME 0 is section 8.1 (cited as 7 or 8) in comments, tests and docs.
 
+### Testing
+
+- **Two tests that the ring provider's hybrid key share moved** (`fix/pq-clienthello-fragments`;
+  release run 47365396377). Engine behaviour is as intended in both; the tests changed.
+  `rtci-dtls/src/dtls13/rfc8446_conformance_test.rs::obsolete_groups_are_neither_offered_nor_negotiated`
+  read a default client's ClientHello from its first datagram with a helper that takes one
+  whole message; with the 1216-byte X25519MLKEM768 share that ClientHello is two fragments on
+  ring too (as on aws-lc-rs), so the test now puts the message together from its fragments
+  (`whole_message`, RFC 9147 section 5.5) and checks it is two datagrams. The other tests of
+  that file build their client with the share off (`handshake_test::client_builder`) and read
+  one datagram. `tests/capacity_cap_video_rtc2rtc.rs::feedback_inside_the_rtcp_bandwidth_halves_an_estimate_while_only_audio_is_sent`
+  (the second measurement behind RFC4585-3.5.2-5's default; the setting is unchanged) required
+  the estimate to fall under half the start rate in the window on one of seeds 1 to 3; the
+  halvings come from the sender's missing-feedback timeout (`Gcc::with_feedback_timeout`,
+  RFC 8836 requirement 10), and when the randomised RTCP intervals (RFC 3550 6.3.1) put a gap
+  past it depends on their alignment with the media, which moves with the instant the DTLS
+  handshake completes (a few milliseconds later with the hybrid share's two-fragment
+  ClientHello). On 0.6.4's alignment seeds halved at 3.1 s and 4.3 s down to the floor; on
+  0.6.5's, seeds 1 and 3 halve once each after the camera is on (2.30 to 1.15 Mbit/s at
+  6.31 s, 1.01 to 0.51 Mbit/s at 6.41 s) and seed 2 does not. The test now asserts the harm
+  itself, which the default is held not to show (`assert_the_estimate_is_held`): on at least
+  one of the three seeds the estimate steps down on a link that loses and queues nothing,
+  and every step down is a halving; how far the chain gets in the window is printed. The
+  measurement behind the setting row stands: feedback inside the RTCP bandwidth cuts a
+  sender's estimate in half with no congestion.
+
 ## [0.6.4] - 2026-12-04
 
 A patch release of the 0.6 line with one RTCP fix and no API change. A sender answered each
