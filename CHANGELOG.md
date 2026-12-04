@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-04
+
+A patch release of the 0.6 line with one engine fix and no API change. When an SRTP key nears the
+end of its lifetime the engine renews the DTLS association on a new 3-tuple (RFC 8842 section
+5.1), which over TURN means a new allocation on each side. In 0.6.2 the answerer of that exchange
+deleted the allocation its call was running on as it applied its answer, and then allocated twice:
+the offerer, still on the previously selected pair, was relayed into a deleted allocation until
+the new pair was selected. Now the answerer keeps the allocation until the new pair carries the
+data and makes one new allocation, as the offerer does (RFC 8445 sections 9 and 5.1.1.4). Found by
+ParolNet's relay-only re-keying test on 0.6.2. Audit: 0 MUST and 0 SHOULD rows open.
+
 ### Fixed
 
 - **The answerer of a new DTLS association keeps the TURN allocation its call runs on until

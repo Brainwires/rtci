@@ -231,6 +231,11 @@ runs against 0.6.1 on the release pull request. The capacity baseline is 0.6.1's
 on the cut against v0.6.1). The cut commit changes the workspace version, the CHANGELOG section,
 FORK.md, the README's release note, the nested lock files, `docs/performance.md`'s rows of this
 release and this note (README install snippets stay `0.6`).
+0.6.3: `rtci-ice 0.6.3` is as long as `rtci-ice 0.6.2` (14 bytes). A patch with one engine fix (the
+answerer of a new DTLS association keeps its TURN allocation until the new pair carries the call)
+and no API change (one crate-private signature). The capacity baseline is 0.6.2's. The cut commit
+changes the workspace version, the CHANGELOG section, FORK.md, the README's release note, the
+nested lock files and this note (README install snippets stay `0.6`; no ledger row changes).
 
 ## Publish
 
