@@ -1680,7 +1680,7 @@ impl Client {
     }
 
     /// Deletes the allocation the server holds for this client's 5-tuple, with a Refresh of
-    /// LIFETIME 0 (RFC 8656 §8), when the client keeps no copy of it. Nothing is reported.
+    /// LIFETIME 0 (RFC 8656 §8.1), when the client keeps no copy of it. Nothing is reported.
     pub(crate) fn release_orphan(
         &mut self,
         now: Instant,

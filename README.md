@@ -153,7 +153,7 @@ the application may then close. With one socket the old allocation is released f
 (a candidate kept across the restart is not announced again).
 
 **Re-allocating on the same socket after a release.** A TURN allocation is its 5-tuple's (RFC
-8656 section 2.2), and an Allocate on a 5-tuple that still has one is refused with 437 (section
+8656 section 3.2), and an Allocate on a 5-tuple that still has one is refused with 437 (section
 7.2). On a 437 the client "SHOULD pick another client transport address", tries three, and then
 "SHOULD NOT try to create another allocation on the server for 2 minutes" (section 7.4), so no
 client retries on the refused 5-tuple. RFC 8656 section 8.2 has the server delete an allocation

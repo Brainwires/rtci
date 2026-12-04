@@ -1,6 +1,6 @@
 //! A local address the host no longer has leaves nothing running behind it
 //! (`RTCPeerConnection::withdraw_local_candidates_of_base`, which a driver calls when an
-//! interface goes): the engine's TURN allocation made through it is let go (RFC 8656 section 8,
+//! interface goes): the engine's TURN allocation made through it is let go (RFC 8656 section 8.1,
 //! a Refresh of LIFETIME 0, sent once: no answer can come back to an address the host no
 //! longer has, and libwebrtc's `TurnPort` sends it once as its port goes), its server-reflexive
 //! keepalives stop (RFC 8445 section 5.1.1.4), the engine's ICE-TCP listeners on it stop, and a
@@ -244,7 +244,7 @@ fn binding_success(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
     Some(response.raw)
 }
 
-/// Whether `datagram` is a TURN Refresh request of LIFETIME 0 (a release, RFC 8656 section 8).
+/// Whether `datagram` is a TURN Refresh request of LIFETIME 0 (a release, RFC 8656 section 8.1).
 fn is_release(datagram: &[u8]) -> bool {
     let mut m = Message::new();
     if m.unmarshal_binary(datagram).is_err() || m.typ.method != METHOD_REFRESH {

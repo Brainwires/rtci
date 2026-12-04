@@ -39,7 +39,7 @@ pub(crate) const MAX_PEERS_PER_CREATE_PERMISSION: usize = 16;
 /// The timer advances by a fixed cadence from its own previous value, which keeps the refresh
 /// schedule drift-free. That only works while the step is positive. `lifetime` is assigned
 /// straight from the server's LIFETIME attribute, and a refresh carrying `LIFETIME=0` — how
-/// RFC 8656 §8 deallocates, and what [`Relay::close`] sends — makes `lifetime / 2` zero. The timer
+/// RFC 8656 §8.1 deallocates, and what [`Relay::close`] sends — makes `lifetime / 2` zero. The timer
 /// then freezes on an already-expired instant and `poll_timeout` reports that same instant
 /// forever. A caller that treats an expired deadline as "handle it and go round again" spins
 /// on it without ever reaching its socket reads, which is
@@ -1011,7 +1011,7 @@ impl Relay<'_> {
 
     // Close closes the connection.
     // Any blocked ReadFrom or write_to operations will be unblocked and return errors.
-    /// Releases the allocation by refreshing it with a zero lifetime (RFC 8656 §8).
+    /// Releases the allocation by refreshing it with a zero lifetime (RFC 8656 §8.1).
     ///
     /// From here on the allocation is not refreshed and nothing can be sent through it,
     /// whatever becomes of the request. [`Event::AllocationReleased`] follows when the server
@@ -1020,7 +1020,7 @@ impl Relay<'_> {
     ///
     /// # Re-allocating on the same socket after a release
     ///
-    /// An allocation is its 5-tuple's (RFC 8656 §2.2): an [`allocate`](Client::allocate) from
+    /// An allocation is its 5-tuple's (RFC 8656 §3.2): an [`allocate`](Client::allocate) from
     /// the same local address to the same server before [`Event::AllocationReleased`] can be
     /// refused with 437 (Allocation Mismatch, §7.2). On a 437 the client "SHOULD pick another
     /// client transport address and retry", tries three, and then "SHOULD NOT try to create

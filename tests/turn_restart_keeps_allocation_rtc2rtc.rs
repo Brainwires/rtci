@@ -376,7 +376,7 @@ fn connected_world_with(hosts: &[&str]) -> Result<World> {
     Ok(world)
 }
 
-/// RFC 8445 section 9 with RFC 8656 sections 2.2 and 5: `set_configuration` with new
+/// RFC 8445 section 9 with RFC 8656 sections 3.2 and 5: `set_configuration` with new
 /// credentials and an ICE restart, one signalling step at a time. Data keeps flowing through
 /// the first allocation at every step until the restart has selected its pair; the new
 /// allocation is made from the second UDP base (another 5-tuple: no 437) before the first is
@@ -518,7 +518,7 @@ fn restart_with_new_credentials(second_socket_while_staged: bool) -> Result<()> 
     assert_eq!(
         new_allocation,
         (other, "u2".to_owned()),
-        "from the other base: another 5-tuple (RFC 8656 section 2.2)"
+        "from the other base: another 5-tuple (RFC 8656 section 3.2)"
     );
     assert!(
         !world

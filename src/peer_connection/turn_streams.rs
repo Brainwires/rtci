@@ -171,8 +171,8 @@ pub enum RelayGathering {
 }
 
 /// An allocation over UDP the engine is letting go, or an Allocate still under way when it
-/// stopped needing it: its client runs on until the transaction is done (RFC 8656 section 8
-/// with RFC 8489 section 6.2.1: the Refresh of LIFETIME 0 is retransmitted, a 438 answered with
+/// stopped needing it: its client runs on until the transaction is done (RFC 8656 sections 8.1
+/// and 8.3 with RFC 8489 section 6.2.1: the Refresh of LIFETIME 0 is retransmitted, a 438 answered with
 /// the new nonce), after `close()` too.
 pub(crate) struct UdpRelease {
     url: String,
@@ -683,7 +683,7 @@ impl EngineTurn {
                 continue;
             }
             // Over TCP and TLS also a TCP allocation, on a control connection of its own (an
-            // allocation is its 5-tuple's, RFC 8656 section 2.2), for relayed TCP candidates.
+            // allocation is its 5-tuple's, RFC 8656 section 3.2), for relayed TCP candidates.
             let kinds: &[bool] = if self.tcp_relay && matches!(carrier, Carrier::Tcp | Carrier::Tls)
             {
                 &[false, true]
@@ -846,7 +846,7 @@ impl EngineTurn {
 }
 
 /// Lets go of what a UDP link holds: its allocation is deleted with a Refresh of LIFETIME 0
-/// (RFC 8656 section 8), run as a transaction of its own (`UdpRelease`), and an Allocate still
+/// (RFC 8656 section 8.1), run as a transaction of its own (`UdpRelease`), and an Allocate still
 /// under way (one racing, or the request with the credential) is followed to its answer, a
 /// success deleted. The link keeps no client.
 fn release_udp_allocation(
@@ -2510,7 +2510,7 @@ impl RTCPeerConnection {
     }
 
     /// Takes the links of `transport` out of the engine and closes them (allocations over UDP
-    /// deleted with a Refresh of LIFETIME 0, RFC 8656 section 8), and forgets the servers its
+    /// deleted with a Refresh of LIFETIME 0, RFC 8656 section 8.1), and forgets the servers its
     /// generation took when `regather`, so that its links are made again from the
     /// configuration's list (otherwise none is made again for the generation): a discarded
     /// candidate pool (`candidate_pool`). Returns the relayed addresses the links had, and
@@ -2547,7 +2547,7 @@ impl RTCPeerConnection {
         relays
     }
 
-    /// Releases every link of `on` (a Refresh of LIFETIME 0 over UDP, RFC 8656 section 7;
+    /// Releases every link of `on` (a Refresh of LIFETIME 0 over UDP, RFC 8656 section 8.1;
     /// the connection's end otherwise) and forgets the servers its generation took: the
     /// gathering of a rolled-back first local offer is discarded (RFC 9429 section 5.7), and
     /// the next local description makes its links anew.
@@ -2771,7 +2771,7 @@ impl RTCPeerConnection {
     /// `transport` was rolled back and `restored` is its generation again. Its servers are the
     /// ones `restored` took; the links that generation retired gather again for it as before;
     /// the allocations made for the abandoned generation are released (a Refresh of LIFETIME
-    /// 0 over UDP, RFC 8656 section 7; the connection's end over TCP / TLS; close_notify over
+    /// 0 over UDP, RFC 8656 section 8.1; the connection's end over TCP / TLS; close_notify over
     /// DTLS): the links made for it, the links of a server the restored list does not take,
     /// and a link that allocated again for it (one released once ICE had completed). Their
     /// relayed candidates are not announced for the restored generation.
@@ -3027,7 +3027,7 @@ impl RTCPeerConnection {
 
     /// The UDP base of `transport` a new link to `server` starts from: one no other link holds
     /// an allocation or a DTLS association from to that address, since an allocation is its
-    /// 5-tuple's (RFC 8656 section 2.2: a second allocation "must" use "a different 5-tuple";
+    /// 5-tuple's (RFC 8656 section 3.2: a second allocation "must" use "a different 5-tuple";
     /// an Allocate on one in use is answered 437, section 7.2). When every base is taken by a
     /// retiring link (one socket, the same server), that link is released first and its base
     /// is used: break before make. With several sockets (an allocation per base, RFC 8828
@@ -3179,7 +3179,7 @@ impl RTCPeerConnection {
     /// The local addresses (UDP host candidates' bases) the engine's own TURN client still
     /// sends from or waits on: allocations over UDP or DTLS in use or retiring, Allocates and
     /// DTLS handshakes under way, Allocates that lost a race and wait for their answer, and
-    /// releases (Refresh of LIFETIME 0, RFC 8656 section 8) not yet answered or timed out. A
+    /// releases (Refresh of LIFETIME 0, RFC 8656 section 8.1) not yet answered or timed out. A
     /// driver keeps the socket of such an address open, even once ICE no longer uses it, so
     /// that what the engine sends from it leaves and its answers arrive; once an address is no
     /// longer listed (`OnTurnAllocationReleased` tells when a release ended) the engine sends
@@ -3573,7 +3573,7 @@ impl RTCPeerConnection {
     }
 
     /// `close()`: every DTLS association says close_notify, every allocation over UDP is
-    /// deleted (a Refresh of LIFETIME 0, RFC 8656 section 8).
+    /// deleted (a Refresh of LIFETIME 0, RFC 8656 section 8.1).
     pub(crate) fn close_turn_dtls(&mut self) {
         let now = self.pipeline_context.now;
         for link in self.streams.turn.links.iter_mut() {
