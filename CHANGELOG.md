@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-04
+
+A patch release of the 0.6 line with one RTCP fix and no API change. A sender answered each
+receiver reference time (RTCP XR RRTR) its peer sent in one sender report only, so with both ends
+reporting on their own randomised timers about every other SR carried no DLRR block, and the
+peer's `remote-outbound-rtp` `roundTripTime` (which W3C webrtc-stats defines from the latest SR
+with a DLRR block, and which "MUST NOT exist" without one) came and went between reads. Now every
+regular sender report answers the latest reference time of each participant, as RFC 3611 section
+4.5 describes, so the value stays once the first exchange is done. Found by Denext's run of the
+WPT test `webrtc-stats/supported-stats.https.html`, which reads the statistics once. Audit: 0 MUST
+and 0 SHOULD rows open.
+
 ### Fixed
 
 - **remote-outbound-rtp `roundTripTime` stays while sender reports flow: every regular report
