@@ -57,7 +57,6 @@ const STEP: Duration = Duration::from_secs(3);
 const SETTLE: Duration = Duration::from_millis(500);
 const A_HOST: &str = "10.0.0.1:4000";
 const A_HOST_2: &str = "10.0.0.1:4001";
-const A_HOST_3: &str = "10.0.0.1:4002";
 const B_HOST: &str = "10.0.0.2:5000";
 const B_HOST_2: &str = "10.0.0.2:5001";
 const SERVER: &str = "192.0.2.20:3478";
@@ -602,7 +601,7 @@ fn the_answerer_keeps_its_allocation_until_the_new_pair_carries_the_data() -> Re
 /// exchange sets the new association up.
 #[test]
 fn a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alone() -> Result<()> {
-    let mut world = connected_world(&[A_HOST_2, A_HOST_3], &[B_HOST_2])?;
+    let mut world = connected_world(&[A_HOST_2], &[B_HOST_2])?;
     let first_b = world.relayed_of(a(B_HOST)).expect("B's allocation");
     world.peers[0].pc.renew_dtls_association();
     world.trickle = false;
@@ -646,14 +645,21 @@ fn a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alo
     world.ping_pong("both offers rolled back")?;
     assert_eq!(world.relayed_of(a(B_HOST)), Some(first_b));
 
-    // The next exchange sets the new association up (A's new allocation from the fresh socket
-    // it binds for it; the rolled-back one's allocation was released).
+    // The next exchange sets the new association up. A's fresh link allocates at once from the
+    // socket it bound for the rolled-back offer, whose allocation the rollback released (a
+    // known base, free again: `turn_unused_udp_base`); the application has no further socket to
+    // bind and ends its gathering. Both previous allocations are released once the new pair
+    // carries the data.
     let first = renew(&mut world)?;
     until_released(&mut world, first, 25)?;
-    assert!(world.deleted_at(first.1).is_some(), "{}", world.state());
+    assert!(
+        world.deleted_at(first.0).is_some() && world.deleted_at(first.1).is_some(),
+        "both previous allocations are released: {}",
+        world.state()
+    );
     assert_eq!(
         world.live_clients(),
-        vec![a(A_HOST_3), a(B_HOST_2)],
+        vec![a(A_HOST_2), a(B_HOST_2)],
         "{}",
         world.state()
     );
@@ -673,6 +679,7 @@ fn a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alo
 #[test]
 fn with_one_socket_the_answerer_breaks_before_it_makes_once_its_gathering_ends() -> Result<()> {
     let mut world = connected_world(&[A_HOST_2], &[])?;
+    let first_a = world.relayed_of(a(A_HOST)).expect("A's allocation");
     let first_b = world.relayed_of(a(B_HOST)).expect("B's allocation");
     world.peers[0].pc.renew_dtls_association();
     world.trickle = false;
@@ -709,13 +716,21 @@ fn with_one_socket_the_answerer_breaks_before_it_makes_once_its_gathering_ends()
         w.relayed_of(a(B_HOST)).is_some_and(|r| r != first_b)
     })?;
     // The new allocation is from B's one socket (the previous one was released to free it).
+    assert_ne!(world.relayed_of(a(B_HOST)), Some(first_b));
+    // The offerer's previous allocation goes the usual way: kept while the new generation
+    // selects its pair and for `RETIRED_MEDIA_PATH_GRACE` after, then released (bounded wait).
+    until_released(&mut world, (first_a, first_b), 25)?;
+    assert!(
+        world.deleted_at(first_a).is_some(),
+        "the offerer's previous allocation is released once the new pair carries the data: {}",
+        world.state()
+    );
     assert_eq!(
         world.live_clients(),
         vec![a(A_HOST_2), a(B_HOST)],
         "{}",
         world.state()
     );
-    assert_ne!(world.relayed_of(a(B_HOST)), Some(first_b));
     assert!(
         !world
             .server
