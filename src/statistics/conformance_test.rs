@@ -453,6 +453,78 @@ fn remote_outbound_round_trip_time_is_the_latest_sender_reports() {
     assert_eq!(count, 3);
 }
 
+/// The same rule when the sender report and the DLRR block reach the accumulator in separate
+/// calls (separate datagrams, or the same burst read at different instants). A block after the
+/// latest sender report measures; a block at the very instant of the report is that report's,
+/// whichever came first; a sender report after the block, later, is a report without one
+/// (webrtc-stats: `roundTripTime` "MUST NOT exist if the latest SR does not contain the DLRR
+/// report block"), the total and the count staying.
+#[test]
+fn remote_outbound_round_trip_time_with_the_report_and_the_block_apart() {
+    let t0 = Instant::now();
+    let mut stats = RTCStatsAccumulator::new();
+    let stream =
+        stats.get_or_create_inbound_rtp_streams(20, RtpCodecKind::Video, "t", "0", None, None, 0);
+    stream.receiver_ssrc = Some(99);
+    stream.on_reference_time_sent(0x1234_0000, t0);
+
+    let sr = || -> Box<dyn rtcp::Packet> {
+        Box::new(SenderReport {
+            ssrc: 20,
+            ntp_time: 0xE5C2_3A10_8000_0000,
+            ..Default::default()
+        })
+    };
+    let dlrr = |delay: u32| -> Box<dyn rtcp::Packet> {
+        Box::new(ExtendedReport {
+            sender_ssrc: 20,
+            reports: vec![Box::new(DLRRReportBlock {
+                reports: vec![DLRRReport {
+                    ssrc: 99,
+                    last_rr: 0x1234_0000,
+                    dlrr: delay,
+                }],
+            })],
+        })
+    };
+    let rtt = |stats: &RTCStatsAccumulator| {
+        let remote = remote_outbound(&stats.snapshot(t0));
+        (
+            remote.get("roundTripTime").and_then(Value::as_f64),
+            remote["roundTripTimeMeasurements"].as_u64().unwrap(),
+        )
+    };
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let ten_ms = (0.010 * 65536.0) as u32;
+
+    // The report, then its block 5 ms later: 65 - 10 = 55 ms.
+    stats.on_rtcp_received(&[sr()], ms(60));
+    assert_eq!(rtt(&stats), (None, 0));
+    stats.on_rtcp_received(&[dlrr(ten_ms)], ms(65));
+    let (measured, count) = rtt(&stats);
+    assert!((measured.expect("measured") - 0.055).abs() < 0.0001);
+    assert_eq!(count, 1);
+
+    // The block, then the report at the same instant: 1060 - 10 ms.
+    stats.on_rtcp_received(&[dlrr(ten_ms)], ms(1060));
+    stats.on_rtcp_received(&[sr()], ms(1060));
+    let (measured, count) = rtt(&stats);
+    assert!((measured.expect("measured") - 1.050).abs() < 0.0001);
+    assert_eq!(count, 2);
+
+    // The block, then a report 5 ms later that came without one.
+    stats.on_rtcp_received(&[dlrr(ten_ms)], ms(2060));
+    stats.on_rtcp_received(&[sr()], ms(2065));
+    assert_eq!(rtt(&stats), (None, 3));
+
+    // The next report with its block measures again.
+    stats.on_rtcp_received(&[sr()], ms(3060));
+    stats.on_rtcp_received(&[dlrr(ten_ms)], ms(3061));
+    let (measured, count) = rtt(&stats);
+    assert!((measured.expect("measured") - 3.051).abs() < 0.0001);
+    assert_eq!(count, 4);
+}
+
 /// webrtc-stats 8.11: a media source "exists from the time a track is attached to a sender
 /// until it is attached to none"; an outbound stream names its sender's.
 #[test]
