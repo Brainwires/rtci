@@ -215,7 +215,7 @@ fn the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else() -> Result<()>
 /// The same SACK: of its 300 blocks, each over every TSN in flight, only the first writes the
 /// map of ranges walked (one insert); the 299 inside that range are answered from one lookup.
 /// Each of them removed the range and inserted it again (599 writes per SACK, each with a
-/// vector allocated), which is most of what `SCTP/sack-overlapping-blocks/*` measured
+/// vector allocated), which is most of what `SCTP/sack-overlapping-blocks/{1000,4000}-x300` measured
 /// (`scripts/dev/sack-instr-count.sh`, run 47233808055).
 #[test]
 fn a_repeated_block_does_not_write_the_walked_ranges() -> Result<()> {
