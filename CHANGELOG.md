@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-04
+
+A patch release of the 0.6 line with one engine fix and no API change. When an SRTP key nears the
+end of its lifetime the engine renews the DTLS association on a new 3-tuple (RFC 8842 section
+5.1), which over TURN means a new allocation on each side. In 0.6.2 the answerer of that exchange
+deleted the allocation its call was running on as it applied its answer, and then allocated twice:
+the offerer, still on the previously selected pair, was relayed into a deleted allocation until
+the new pair was selected. Now the answerer keeps the allocation until the new pair carries the
+data and makes one new allocation, as the offerer does (RFC 8445 sections 9 and 5.1.1.4). Found by
+ParolNet's relay-only re-keying test on 0.6.2. Audit: 0 MUST and 0 SHOULD rows open.
+
+### Fixed
+
+- **The answerer of a new DTLS association keeps the TURN allocation its call runs on until
+  the new pair carries the data, and makes one new allocation, as the offerer does**
+  (`fix/answerer-rekey-turn`; RFC 8445 section 9: "The only difference between an ICE restart
+  and a brand new data session is that during the restart, data can continue to be sent using
+  existing data sessions"; section 5.1.1.4: relayed candidates "MUST be kept alive until ICE
+  processing has completed"; RFC 8842 section 5.1: "a new 3-tuple ... MUST be allocated by at
+  least one of the endpoints", section 5.5: "each endpoint needs to be prepared to receive data
+  on both the new and old DTLS associations as long as both are alive"; RFC 8656 section 3.2: a
+  second allocation needs "a different 5-tuple", section 8.2: a Refresh whose lifetime is zero
+  deletes the allocation). rtci 0.6.2 and earlier are affected. A new DTLS association (an SRTP
+  key near its lifetime, `renew_dtls_association`) restarts ICE on a new 3-tuple, the relayed
+  one included. The offerer's engine-run TURN links already made before they broke: the link
+  carrying the call was kept retiring and a fresh link allocated for the new generation, since
+  its unanswered offer could be rolled back (`restart_uncommitted`). The answerer applies the
+  restart with its answer, which cannot be rolled back (RFC 9429 section 5.7), so
+  `reallocate_turn_links_of_active_transport` took the other branch: it deleted the allocation
+  at once (a Refresh of LIFETIME 0), closed the link and set it back to pending. The offerer,
+  on the previously selected pair until its own selection, was relayed into a deleted
+  allocation (ParolNet's relay-only re-keying test: the offerer's writes to the answerer's
+  relayed address went on for 40 ms after "allocation released; relay ... dropped"), and the
+  answerer made two allocations: the reset link allocated again from the old socket as soon as
+  the deletion was answered, and the link made for the socket the application then bound for
+  the new association (RFC 8828 section 5.2, one allocation per base) allocated too, since the
+  old socket's 5-tuple was free again; three Allocates for one re-keying where two are right
+  (ParolNet `a_relay_only_call_re_keys_on_new_allocations` counted six allocations in all
+  instead of five). Now both sides take the same path: the link carrying the call is kept
+  retiring (refreshed, relaying) and a fresh link allocates for the new generation from the
+  socket the application binds for it; the retiring link is released once the new pair has
+  taken the data over (`release_retired_turn_links`: the restart's pair selected plus the 5 s
+  the previous path is still read, `RETIRED_MEDIA_PATH_GRACE`), and the link for the new
+  socket finds no free 5-tuple and makes none. The answerer's retiring link is marked
+  `retired_at_answer`: while its relayed candidate carries the data and the application may
+  still gather a socket for the new association, a new Allocate that would need its 5-tuple
+  waits (`five_tuple_kept_for_data`, as the offerer's waits for a possible rollback) and moves
+  to the new socket when it comes (`start_waiting_udp_attempts`). An answerer with one socket
+  that ends its gathering without a new one cannot make before it breaks (RFC 8656 section 3.2):
+  its previous allocation is then released first and `OnTurnAllocationReplacedInPlace` says so,
+  at the application's end of candidates, not after a timer. A rollback of the remote offer
+  touches no allocation (the restart is applied with the answer). The offerer's behaviour is
+  unchanged. Tests: `tests/turn_new_association_answerer_rtc2rtc.rs::the_answerer_keeps_its_allocation_until_the_new_pair_carries_the_data`
+  (both peers relay-only through the in-memory TURN server: the previous allocation outlives the
+  new pair's selection, data runs through the new one before the old is deleted, no datagram is
+  relayed into a deleted allocation, exactly one Allocate per side from the new socket, both
+  previous allocations deleted),
+  `a_rolled_back_offer_for_a_new_association_leaves_the_answerers_allocation_alone`,
+  `with_one_socket_the_answerer_breaks_before_it_makes_once_its_gathering_ends`. Mutation
+  (the answerer's immediate release restored): `fix/answerer-rekey-turn-mutant-v3` fails all
+  three, the fix passes them with the offerer-side TURN tests (run 47262933664). Audit rows RFC8445-9-3, RFC8445-5.1.1.4-1, RFC8842-5.1-3.
+
 ## [0.6.2] - 2026-12-03
 
 A patch release of the 0.6 line: hardening of DTLS handshake reassembly and SCTP stream resets,
