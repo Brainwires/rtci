@@ -412,6 +412,16 @@ rows open.
 
 ### Fixed
 
+- **Builds with rustls 0.23.48, which deprecates its ring provider** (`fix/rustls-ring-deprecation`).
+  rustls 0.23.48 marks `rustls::crypto::ring::default_provider` deprecated ("no support for
+  post-quantum algorithms"), and with warnings denied `rtci-dtls` no longer compiled against it.
+  The engine keeps it where it is used: the WebPKI certificate verifiers of `rtci-dtls` (they use
+  only its signature verification algorithms) and TURN over TLS on the ring backend. Known limit:
+  TURN over TLS on the ring backend offers X25519 and the NIST curves, no ML-KEM hybrid, as before
+  (the AWS-LC backend offers X25519MLKEM768); DTLS's post-quantum key share is the engine's own and
+  is unaffected.
+
+
 - **The pair data goes on before the nomination loses consent as a nominated pair does**
   (`fix/early-pair-consent`; RFC 7675 section 5.1, W3C webrtc-pc 5.6.4; audit rows
   RFC7675-5.1-2, RFC7675-5.1-9, RFC7675-5.1-15, WEBRTC-5.6.4-2, WEBRTC-5.6.4-3,

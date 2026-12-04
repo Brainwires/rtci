@@ -17,6 +17,9 @@
 /// is set, which is ignored here, so the first caller wins and an application that installed its
 /// own is unaffected.
 pub fn install_crypto_provider() {
+    // Deprecated in rustls 0.23.48 (no post-quantum key exchange); the old code it serves here
+    // needs a process default, not a particular key exchange.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

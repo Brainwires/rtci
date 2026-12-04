@@ -49,7 +49,12 @@ impl std::fmt::Debug for TurnTlsConfig {
 pub(crate) fn rustls_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
     #[cfg(feature = "crypto-ring")]
     {
-        Some(Arc::new(rustls::crypto::ring::default_provider()))
+        // rustls 0.23.48 deprecates its ring provider for having no post-quantum key exchange:
+        // TURN over TLS on the ring backend offers X25519 and the NIST curves, no ML-KEM hybrid
+        // (as before 0.23.48; the AWS-LC backend offers X25519MLKEM768). CHANGELOG, known limits.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        Some(Arc::new(provider))
     }
     #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring")))]
     {

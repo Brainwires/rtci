@@ -64,7 +64,11 @@ impl RustlsVerifierAdapter {
     #[cfg(feature = "crypto-ring")]
     #[must_use]
     pub fn ring() -> Self {
-        Self::new(Arc::new(rustls::crypto::ring::default_provider()))
+        // rustls 0.23.48 deprecates its ring provider for having no post-quantum key exchange.
+        // A verifier uses only its signature verification algorithms, so nothing is lost here.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        Self::new(Arc::new(provider))
     }
 
     /// Uses rustls's AWS-LC-RS verification backend.
