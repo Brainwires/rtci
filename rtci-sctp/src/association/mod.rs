@@ -8081,11 +8081,6 @@ fn not_yet_walked(walked: &mut BTreeMap<u16, u16>, start: u16, end: u16) -> Vec<
     if start > end {
         return vec![];
     }
-    if let Some((_, &e)) = walked.range(..=start).next_back()
-        && e >= end
-    {
-        return vec![];
-    }
     let mut pieces = vec![];
     let mut cursor = u32::from(start);
     let (mut lo, mut hi) = (start, end);
