@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-04
+
+A patch release of the 0.6 line: post-quantum key exchange on the default build, and no API break.
+The ring provider gains the hybrid X25519MLKEM768 (RFC 10024; ML-KEM-768 from the pure-Rust
+RustCrypto `ml-kem`, X25519 from ring), so DTLS 1.3 and TURN over TLS now offer it first on both
+crypto backends: a handshake recorded today cannot be decrypted later by a quantum computer, and its
+security never falls below X25519's. Its known-answer tests are NIST's ACVP vectors for FIPS 203,
+and it interoperates with the AWS-LC side. Also: the legacy `SenderReportInterceptor` answers the
+latest receiver reference time in every report as the default session does since 0.6.4; the last
+four performance-ledger rows of 0.6.2 carry their measured figures; RFC 8656 section references
+corrected. Audit: 0 MUST and 0 SHOULD rows open.
+
 ### Security
 
 - **The ring provider has the hybrid post-quantum key exchange X25519MLKEM768, so DTLS 1.3 and

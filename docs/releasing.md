@@ -241,6 +241,11 @@ regular sender report answers the latest receiver reference time, RFC 3611 secti
 change. Each SR compound now carries a DLRR block once the peer has sent an RRTR (a few dozen
 bytes per report). The capacity baseline is 0.6.3's. The cut commit changes the same files as
 0.6.3's.
+0.6.5: `rtci-ice 0.6.5` is as long as `rtci-ice 0.6.4` (14 bytes). A patch: the ring provider gains
+X25519MLKEM768 (new dependency `ml-kem` 0.3.4, pure Rust), so DTLS 1.3 and TURN over TLS offer the
+post-quantum hybrid first on both backends; no API change beyond additions. A DTLS 1.3 ClientHello
+from the ring build now carries the 1216-byte hybrid share. The capacity baseline is 0.6.4's
+(capacity-compare on the cut). The cut commit changes the same files as 0.6.4's.
 
 ## Publish
 
