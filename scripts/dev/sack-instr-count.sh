@@ -117,7 +117,9 @@ for line in sys.stdin:
                 [ "$mode" = inclusive ] && inclusive=yes
                 callgrind_annotate --show=Ir --sort=Ir --threshold=100 --inclusive=$inclusive \
                     "$work/cg-$sha-$kind-$n-$high" 2>/dev/null |
-                    awk '$1 ~ /^[0-9,]+$/ && !/PROGRAM TOTALS/' | head -n "${SACK_INSTR_TOP:-25}" |
+                    # awk keeps reading to the end: `head` would close the pipe early and
+                    # pipefail would end the script with callgrind_annotate's SIGPIPE (141).
+                    awk -v top="${SACK_INSTR_TOP:-25}" '$1 ~ /^[0-9,]+$/ && !/PROGRAM TOTALS/ && k++ < top' |
                     sed "s|^|ANNOTATE $sha $mode |"
             done
         fi
