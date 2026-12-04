@@ -225,6 +225,12 @@ the README's install snippets, FORK.md, the nested lock files and this note.
 API only (SemVer Check green against 0.6.0 without a bump). The capacity baseline is 0.6.0's
 (capacity-compare on the cut against v0.6.0). The cut commit changes the workspace version, the
 CHANGELOG section, FORK.md, the nested lock files and this note (README install snippets stay `0.6`).
+0.6.2: `rtci-ice 0.6.2` is as long as `rtci-ice 0.6.1` (14 bytes). A patch: train 40 after 0.6.1
+adds to the API only (new methods, and variants of `#[non_exhaustive]` enums); the SemVer Check
+runs against 0.6.1 on the release pull request. The capacity baseline is 0.6.1's (capacity-compare
+on the cut against v0.6.1). The cut commit changes the workspace version, the CHANGELOG section,
+FORK.md, the README's release note, the nested lock files, `docs/performance.md`'s rows of this
+release and this note (README install snippets stay `0.6`).
 
 ## Publish
 
