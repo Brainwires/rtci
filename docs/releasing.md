@@ -236,6 +236,11 @@ answerer of a new DTLS association keeps its TURN allocation until the new pair 
 and no API change (one crate-private signature). The capacity baseline is 0.6.2's. The cut commit
 changes the workspace version, the CHANGELOG section, FORK.md, the README's release note, the
 nested lock files and this note (README install snippets stay `0.6`; no ledger row changes).
+0.6.4: `rtci-ice 0.6.4` is as long as `rtci-ice 0.6.3` (14 bytes). A patch with one RTCP fix (every
+regular sender report answers the latest receiver reference time, RFC 3611 section 4.5) and no API
+change. Each SR compound now carries a DLRR block once the peer has sent an RRTR (a few dozen
+bytes per report). The capacity baseline is 0.6.3's. The cut commit changes the same files as
+0.6.3's.
 
 ## Publish
 

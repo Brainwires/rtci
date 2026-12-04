@@ -776,6 +776,7 @@ impl RtcpSessionBuilder {
             compound_sent: false,
             identifier_reports: HashMap::new(),
             reference_times: HashMap::new(),
+            dlrr_turns: 0,
             dlrr_limits: HashMap::new(),
             wall_clock: self.wall_clock,
             reduced_size_failed: false,
@@ -879,6 +880,20 @@ struct Remote {
     ecn: Option<Box<ecn::EcnTally>>,
     /// The source said BYE or timed out: it is not reported on until it is heard again.
     gone: bool,
+}
+
+/// The latest receiver reference time (RFC 3611 section 4.4) received from a participant,
+/// which every DLRR block this endpoint sends answers (section 4.5).
+#[derive(Debug, Clone, Copy)]
+struct ReferenceTime {
+    /// The middle 32 bits of its NTP timestamp: the LRR field of the answer.
+    last_rr: u32,
+    /// When it arrived: the DLRR field is the time from then to the answer.
+    arrived: Instant,
+    /// The turn the participant was last answered in (`RtcpSession::dlrr_turns`), `None`
+    /// before its first answer: the round robin of RFC 3611 section 5.1 when the signalled
+    /// size does not take every participant at once.
+    answered: Option<u64>,
 }
 
 /// A source in the member table (RFC 3550 6.2.1).
@@ -1084,8 +1099,11 @@ pub struct RtcpSessionInterceptor {
     /// For each local SSRC with stream identifiers, the regular (full) compound packets
     /// sent since they were given (`sdes_identifiers_due`).
     identifier_reports: HashMap<u32, u64>,
-    /// The receiver reference times received and not yet answered, by sender SSRC.
-    reference_times: HashMap<u32, (u32, Instant)>,
+    /// The latest receiver reference time received from each participant, by sender SSRC,
+    /// kept until the participant leaves: every regular report from a sender answers it.
+    reference_times: HashMap<u32, ReferenceTime>,
+    /// The DLRR sub-blocks sent so far, which orders the participants' turns.
+    dlrr_turns: u64,
     /// The largest DLRR block each bound stream's `rcvr-rtt=<mode>:<max>` allows, in octets
     /// (RFC 3611 section 5.1), by SSRC.
     dlrr_limits: HashMap<u32, usize>,
@@ -2114,8 +2132,20 @@ impl RtcpSessionInterceptor {
                         && (self.reference_times.len() < MAX_REFERENCE_TIMES
                             || self.reference_times.contains_key(&xr.sender_ssrc))
                     {
-                        self.reference_times
-                            .insert(xr.sender_ssrc, ((rrtr.ntp_timestamp >> 16) as u32, now));
+                        // A newer reference time replaces the participant's last one; its
+                        // place in the round robin stays.
+                        let answered = self
+                            .reference_times
+                            .get(&xr.sender_ssrc)
+                            .and_then(|time| time.answered);
+                        self.reference_times.insert(
+                            xr.sender_ssrc,
+                            ReferenceTime {
+                                last_rr: (rrtr.ntp_timestamp >> 16) as u32,
+                                arrived: now,
+                                answered,
+                            },
+                        );
                     }
                 }
             }
@@ -2627,10 +2657,22 @@ impl RtcpSessionInterceptor {
             }
         }
         // RFC 3611 section 5.1: "non RTP senders SHALL NOT send DLRR blocks" under
-        // `rcvr-rtt=sender`; under `all` they MAY, and this endpoint does not. A DLRR block is
-        // no larger than the signalled maximum: the reference times that do not fit wait for
-        // the next report, oldest first ("in a round robin fashion across several report
-        // intervals").
+        // `rcvr-rtt=sender`; under `all` they MAY, and this endpoint does not.
+        //
+        // Section 4.5: LRR is the reference time "received as part of a Receiver Reference
+        // Time Report Block from participant SSRC_n" and DLRR "the delay ... between receiving
+        // the last Receiver Reference Time Report Block from participant SSRC_n and sending
+        // this DLRR Report Block", as DLSR answers the last sender report in every reception
+        // report (RFC 3550 6.4.1): every regular report answers each participant's latest
+        // reference time, a new one or not, and A - LRR - DLRR is its round trip each time.
+        // webrtc-stats has remote-outbound `roundTripTime` "MUST NOT exist if the latest SR
+        // does not contain the DLRR report block": a block answered once and then left out
+        // took it away again with every sender report that came before the next reference
+        // time.
+        //
+        // A DLRR block is no larger than the signalled maximum: the participants that do not
+        // fit are answered in the next report, those whose turn is oldest first ("in a round
+        // robin fashion across several report intervals").
         if any_sender && !self.reference_times.is_empty() {
             let fit = self
                 .dlrr_limits
@@ -2638,22 +2680,22 @@ impl RtcpSessionInterceptor {
                 .min()
                 .map_or(usize::MAX, |octets| octets.saturating_sub(4) / 12)
                 .max(1);
-            let mut waiting: Vec<(u32, (u32, Instant))> =
+            let mut waiting: Vec<(u32, ReferenceTime)> =
                 self.reference_times.iter().map(|(k, v)| (*k, *v)).collect();
-            waiting.sort_by_key(|(ssrc, (_, arrived))| (*arrived, *ssrc));
-            let reports = waiting
-                .into_iter()
-                .take(fit)
-                .map(|(ssrc, (last_rr, arrived))| {
-                    self.reference_times.remove(&ssrc);
-                    DLRRReport {
-                        ssrc,
-                        last_rr,
-                        dlrr: (now.saturating_duration_since(arrived).as_secs_f64() * 65536.0)
-                            as u64 as u32,
-                    }
-                })
-                .collect();
+            waiting.sort_by_key(|(ssrc, time)| (time.answered, time.arrived, *ssrc));
+            let mut reports = Vec::with_capacity(waiting.len().min(fit));
+            for (ssrc, time) in waiting.into_iter().take(fit) {
+                self.dlrr_turns += 1;
+                if let Some(kept) = self.reference_times.get_mut(&ssrc) {
+                    kept.answered = Some(self.dlrr_turns);
+                }
+                reports.push(DLRRReport {
+                    ssrc,
+                    last_rr: time.last_rr,
+                    dlrr: (now.saturating_duration_since(time.arrived).as_secs_f64() * 65536.0)
+                        as u64 as u32,
+                });
+            }
             blocks.push(Box::new(DLRRReportBlock { reports }));
         }
         // RFC 6679 7.3.2: "Every time a regular compound RTCP packet is to be transmitted, an

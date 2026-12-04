@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-04
+
+A patch release of the 0.6 line with one RTCP fix and no API change. A sender answered each
+receiver reference time (RTCP XR RRTR) its peer sent in one sender report only, so with both ends
+reporting on their own randomised timers about every other SR carried no DLRR block, and the
+peer's `remote-outbound-rtp` `roundTripTime` (which W3C webrtc-stats defines from the latest SR
+with a DLRR block, and which "MUST NOT exist" without one) came and went between reads. Now every
+regular sender report answers the latest reference time of each participant, as RFC 3611 section
+4.5 describes, so the value stays once the first exchange is done. Found by Denext's run of the
+WPT test `webrtc-stats/supported-stats.https.html`, which reads the statistics once. Audit: 0 MUST
+and 0 SHOULD rows open.
+
+### Fixed
+
+- **remote-outbound-rtp `roundTripTime` stays while sender reports flow: every regular report
+  from a sender answers the latest receiver reference time** (`fix/remote-outbound-rtt`; found
+  by Denext's WPT run, `webrtc-stats/supported-stats.https.html` "remote-outbound-rtp's
+  roundTripTime", which passed on rtci 0.5.0 and failed on 0.6.1; W3C webrtc-stats
+  `RTCRemoteOutboundRtpStreamStats.roundTripTime`: "based on the latest RTCP Sender Report
+  (SR) that contains a DLRR report block ... MUST NOT exist if the latest SR does not contain
+  the DLRR report block"; RFC 3611 section 4.5: LRR is the reference time "received as part of
+  a Receiver Reference Time Report Block from participant SSRC_n", DLRR "the delay ... between
+  receiving the last Receiver Reference Time Report Block from participant SSRC_n and sending
+  this DLRR Report Block", the mechanism working "in much the same way as" DLSR, which RFC 3550
+  section 6.4.1 repeats in every reception report). rtci 0.6.3 and earlier are affected. The
+  RTCP session answered each reference time once, in the next regular report, and dropped it.
+  The two ends report on their own randomised timers (RFC 3550 section 6.3.1, RTP/AVPF with no
+  minimum interval), so a sender report carried a DLRR block only when a reference time had
+  arrived since the previous one, about every other report when both ends send; the receiver's
+  statistics, which clear `roundTripTime` on a sender report without a block as webrtc-stats
+  and libwebrtc do (`modules/rtp_rtcp/source/rtcp_receiver.cc`,
+  `RTCPReceiver::ParseCompoundPacket`: a compound with an SR and no DLRR calls
+  `NonSenderRttStats::Invalidate`), then showed it at one read and not at the next. The WPT
+  test reads the stats once, so it passed or failed by the schedule: nothing in the RTCP
+  session, the statistics or the path between them changed from 0.5.0 to 0.6.1, and the
+  sender report and its DLRR block always travel in one compound packet and one call. Now a
+  sender keeps each participant's latest reference time until the participant leaves (BYE or
+  time-out) and answers it in every regular report, the delay counted to that report, so once a
+  round trip is measured every later sender report measures it again; under a signalled
+  `rcvr-rtt` maximum the participants take turns (RFC 3611 section 5.1, "round robin"). libwebrtc
+  answers each reference time once (`RTCPReceiver::ConsumeReceivedXrReferenceTimeInfo`); a
+  libwebrtc receiver takes a repeated answer as another measurement, as it does a repeated
+  DLSR. The statistics keep the webrtc-stats rule. Tests:
+  `rtci-interceptor/tests/rtcp_session_reports.rs::every_sender_report_answers_the_latest_reference_time`,
+  `a_dlrr_block_keeps_to_the_signalled_size_and_the_rest_waits` (now the round robin),
+  `tests/empty_codec_sender_rtc2rtc.rs::the_remote_outbound_round_trip_time_stays_while_sender_reports_answer`
+  (two engines in virtual time: after the first round trip, `roundTripTime` is present and
+  plausible at a read after every packet for ten seconds and the measurements keep counting),
+  and `src/statistics/conformance_test.rs::remote_outbound_round_trip_time_with_the_report_and_the_block_apart`
+  (the sender report and the DLRR block in separate calls, at the same instant and apart).
+  Mutation (answer once restored): `fix/remote-outbound-rtt-mutant` fails the first three (run
+  47276357047, where the fix passes them); the fourth holds either way. Audit rows STATS-8.10-roundTripTime, RFC3611-4.5-5, RFC3611-5.1-5.
+
 ## [0.6.3] - 2026-12-04
 
 A patch release of the 0.6 line with one engine fix and no API change. When an SRTP key nears the
