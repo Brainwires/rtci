@@ -2685,10 +2685,9 @@ impl RtcpSessionInterceptor {
             waiting.sort_by_key(|(ssrc, time)| (time.answered, time.arrived, *ssrc));
             let mut reports = Vec::with_capacity(waiting.len().min(fit));
             for (ssrc, time) in waiting.into_iter().take(fit) {
+                // MUTANT: each reference time answered once, as before the fix.
                 self.dlrr_turns += 1;
-                if let Some(kept) = self.reference_times.get_mut(&ssrc) {
-                    kept.answered = Some(self.dlrr_turns);
-                }
+                self.reference_times.remove(&ssrc);
                 reports.push(DLRRReport {
                     ssrc,
                     last_rr: time.last_rr,
