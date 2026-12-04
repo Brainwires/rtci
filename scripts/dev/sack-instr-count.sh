@@ -22,7 +22,7 @@
 # rtci-sctp manifests, the resolved dependencies of rtci-sctp (`DEP <sha> <name> <version>`), and
 # for overlapping-blocks/1000 the top $SACK_INSTR_TOP (25) functions of the 150-SACK run by
 # self and by inclusive instructions (`ANNOTATE <sha> self|inclusive <line of callgrind_annotate>`),
-# so that base and head can be compared function by function.
+# so that base and head can be compared function by function (for the first bench of the list).
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -51,7 +51,16 @@ trap cleanup EXIT
 target=${CARGO_TARGET_DIR:-$root/target}
 unset CARGO_TARGET_DIR
 
-benches="overlapping-blocks:1000 overlapping-blocks:4000 duplicate-tsns:1000 duplicate-tsns:4000"
+# SACK_INSTR_BENCHES picks others, e.g. "part-messages-idata:16384" (one whole bench call per
+# iteration; low and high then 1 and 3 are enough).
+benches=${SACK_INSTR_BENCHES:-"overlapping-blocks:1000 overlapping-blocks:4000 duplicate-tsns:1000 duplicate-tsns:4000"}
+# The bench's name for a driver case.
+bench_name() { # <kind> <n>
+    case $1 in
+        part-messages-*) echo "SCTP/part-candidate-messages/${1#part-messages-}-$2" ;;
+        *) echo "SCTP/sack-$1/$2-x300" ;;
+    esac
+}
 results=$work/results
 : >"$results"
 
@@ -99,7 +108,7 @@ for line in sys.stdin:
     cp "$bin" "$work/bin-$sha"
     for spec in $benches; do
         kind=${spec%%:*} n=${spec#*:}
-        name="SCTP/sack-$kind/$n-x300"
+        name=$(bench_name "$kind" "$n")
         for iters in "$low" "$high"; do
             valgrind --tool=callgrind --cache-sim=yes --callgrind-out-file="$work/cg-$sha-$kind-$n-$iters" \
                 "$work/bin-$sha" "$kind" "$n" "$iters" 2>"$work/vg-$sha-$kind-$n-$iters.log" ||
@@ -111,7 +120,7 @@ for line in sys.stdin:
         echo "INSTR $sha $name $ir"
         echo "CACHE $sha $name $(per I1mr) $(per D1mr) $(per D1mw) $(per ILmr) $(per DLmr) $(per DLmw)"
         echo "$sha $name $ir" >>"$results"
-        if [ "${SACK_INSTR_ANNOTATE:-0}" = 1 ] && [ "$kind:$n" = overlapping-blocks:1000 ]; then
+        if [ "${SACK_INSTR_ANNOTATE:-0}" = 1 ] && [ "$spec" = "${benches%% *}" ]; then
             for mode in self inclusive; do
                 inclusive=no
                 [ "$mode" = inclusive ] && inclusive=yes
@@ -129,7 +138,7 @@ done
 base=${shas[0]}
 for sha in "${shas[@]:1}"; do
     for spec in $benches; do
-        name="SCTP/sack-${spec%%:*}/${spec#*:}-x300"
+        name=$(bench_name "${spec%%:*}" "${spec#*:}")
         b=$(awk -v s="$base" -v n="$name" '$1 == s && $2 == n { print $3 }' "$results")
         h=$(awk -v s="$sha" -v n="$name" '$1 == s && $2 == n { print $3 }' "$results")
         echo "RATIO $name ${sha:0:12}/${base:0:12} $(awk -v h="$h" -v b="$b" 'BEGIN { printf "%.4f", (b > 0 ? h / b : 0) }')"
