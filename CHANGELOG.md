@@ -392,6 +392,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Builds with rustls 0.23.48, which deprecates its ring provider** (`fix/rustls-ring-deprecation`).
+  rustls 0.23.48 marks `rustls::crypto::ring::default_provider` deprecated ("no support for
+  post-quantum algorithms"), and with warnings denied `rtci-dtls` no longer compiled against it.
+  The engine keeps it where it is used: the WebPKI certificate verifiers of `rtci-dtls` (they use
+  only its signature verification algorithms) and TURN over TLS on the ring backend. Known limit:
+  TURN over TLS on the ring backend offers X25519 and the NIST curves, no ML-KEM hybrid, as before
+  (the AWS-LC backend offers X25519MLKEM768); DTLS's post-quantum key share is the engine's own and
+  is unaffected.
+
 
 - **`rtci-stream-driver`: the first mDNS datagram of a connection is no longer lost**
   (`fix/robustness-s19`; draft-ietf-mmusic-mdns-ice-candidates section 3.2.1 step 3, RFC 6762
