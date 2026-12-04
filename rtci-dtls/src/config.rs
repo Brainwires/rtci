@@ -60,15 +60,13 @@ impl RustlsVerifierAdapter {
         Self { provider }
     }
 
-    /// Uses rustls's ring verification backend.
+    /// Uses rustls's ring verification backend: the engine's rustls provider on ring
+    /// ([`crate::rustls_provider::ring_crypto_provider`]; a verifier uses only its signature
+    /// verification algorithms).
     #[cfg(feature = "crypto-ring")]
     #[must_use]
     pub fn ring() -> Self {
-        // rustls 0.23.48 deprecates its ring provider for having no post-quantum key exchange.
-        // A verifier uses only its signature verification algorithms, so nothing is lost here.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        Self::new(Arc::new(provider))
+        Self::new(Arc::new(crate::rustls_provider::ring_crypto_provider()))
     }
 
     /// Uses rustls's AWS-LC-RS verification backend.
@@ -499,9 +497,10 @@ impl ConfigBuilder {
 
     /// Whether DTLS 1.3 offers and accepts the hybrid post-quantum group X25519MLKEM768
     /// (draft-ietf-tls-ecdhe-mlkem, code point 0x11EC), preferred over the curves. On by
-    /// default; it takes effect only with a crypto provider that has ML-KEM (the built-in
-    /// aws-lc-rs one; ring has none). Its key share is 1216 bytes, so a ClientHello that
-    /// carries it does not fit one datagram and is sent as two fragments.
+    /// default; it takes effect only with a crypto provider that has ML-KEM (both built-in
+    /// providers: aws-lc-rs through AWS-LC, ring through RustCrypto's `ml-kem`). Its key share
+    /// is 1216 bytes, so a ClientHello that carries it does not fit one datagram and is sent as
+    /// two fragments.
     pub fn with_post_quantum_key_share(mut self, post_quantum_key_share: bool) -> Self {
         self.post_quantum_key_share = post_quantum_key_share;
         self

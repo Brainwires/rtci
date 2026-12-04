@@ -13,7 +13,9 @@
 //! are used in place: an AES-CTR keystream runs over a reference to the boxed schedule, an
 //! HMAC-SHA1 is computed in the boxed keyed object. ring's own key objects (AEAD,
 //! header-protection and HMAC keys) do not erase themselves, so the ring provider keeps each in
-//! an allocation of its own and overwrites it after the drop (`docs/key-erasure.md`).
+//! an allocation of its own and overwrites it after the drop (`docs/key-erasure.md`). The ring
+//! provider's ML-KEM-768 (the X25519MLKEM768 hybrid key exchange; ring has no ML-KEM) is
+//! RustCrypto's `ml-kem`, whose decapsulation key erases itself when dropped.
 
 mod algorithm;
 mod erased_stack;

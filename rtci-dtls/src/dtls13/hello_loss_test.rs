@@ -172,6 +172,8 @@ fn fragmenting_pairs() -> Vec<(&'static str, Pair, Vec<BytesMut>)> {
     #[cfg(feature = "crypto-ring")]
     {
         let ring: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
+        let (client, server) = builders(ring.clone(), true, None);
+        setups.push(("ring, hybrid key share", client, server));
         let (client, server) = builders(ring, false, Some(200));
         setups.push(("ring, small MTU", client, server));
     }

@@ -105,6 +105,11 @@ md-5 = "0.10.6"
 # each MAC is finished on, are overwritten when dropped.
 sha1 = { version = "0.11.0", features = ["zeroize"] }
 sha2 = "0.10.9"
+# rtci-crypto's ring provider: RustCrypto's ML-KEM (FIPS 203) for the X25519MLKEM768 hybrid key
+# share, ring having no ML-KEM. `zeroize`: the decapsulation key (its seed and expanded form)
+# is overwritten when dropped (docs/key-erasure.md). `hazmat`: `encapsulate_deterministic`,
+# which the provider feeds with 32 bytes from ring's `SystemRandom` (FIPS 203 algorithm 20).
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize", "hazmat"] }
 # rtci-crypto's `ecdsa-rfc6979` feature (off by default): RFC 6979 deterministic ECDSA for the
 # certificate key (RFC 8446 appendix C.3). Default features off: no PEM, no precomputed tables,
 # no std; `pkcs8` reads the provider key's PKCS#8 form.
@@ -115,6 +120,9 @@ num-bigint = "0.4.6"
 x509-parser = "0.16.0"
 der-parser = "9.0.0"
 rustls = { version = "0.23.27", default-features = false, features = ["std"] }
+# rustls's certificate verification crate, at the version rustls 0.23.48 requires (rtci-dtls's
+# `rustls_provider` names its ring signature algorithms).
+webpki = { package = "rustls-webpki", version = "0.103.14", default-features = false, features = ["alloc"] }
 rkyv = "0.8.17"
 bytecheck = "0.8"
 url = "2.5.0"

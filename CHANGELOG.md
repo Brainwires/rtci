@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The ring provider has the hybrid post-quantum key exchange X25519MLKEM768, so DTLS 1.3 and
+  TURN over TLS on the default build offer post-quantum key exchange** (`fix/turn-tls-pq`;
+  draft-ietf-tls-ecdhe-mlkem, code point 0x11EC; FIPS 203; RFC 8446 section 4.2.8). This
+  resolves the known limit of 0.6.2 (`fix/rustls-ring-deprecation`): TURN over TLS on the ring
+  backend offered X25519 and the NIST curves only, and DTLS 1.3 on ring offered the hybrid only
+  with aws-lc-rs, so a recording of either handshake on the default build could be decrypted
+  once a quantum computer breaks X25519 (store now, decrypt later). ring has no ML-KEM; the ring
+  provider now does its ML-KEM-768 half with RustCrypto's `ml-kem` 0.3.4 (pure Rust, FIPS 203,
+  Apache-2.0 OR MIT; no advisory, both `cargo deny` configurations) beside ring's X25519, with
+  the share layout and secret order of the draft and of rustls's aws-lc-rs group: client share
+  `encapsulation key (1184) || X25519 (32)`, server share `ciphertext (1088) || X25519 (32)`,
+  secret `ML-KEM (32) || X25519 (32)`. Design (`docs/crypto-provider-decisions.md`, "Key
+  shares"): the hybrid's security is never below X25519's (draft-ietf-tls-hybrid-design: the
+  combiner is secure if either component is), so a younger pure-Rust ML-KEM inside it does not
+  weaken the classical guarantee the default build had, and adds confidentiality against a
+  quantum adversary. `KeyExchangeAlgorithm::X25519MlKem768` is supported by both built-in
+  providers; `rtci-dtls` offers it first in DTLS 1.3 with either (`hybrid_key_share_works`),
+  so a ClientHello on ring is now two datagrams too; and TURN over TLS offers the hybrid
+  first on both backends, with the key exchange groups set by the engine in one order,
+  `[X25519MLKEM768, X25519, secp256r1, secp384r1]` (`turn_tls::rustls_provider`): on ring the
+  engine's own rustls provider (`rtci_dtls::rustls_provider::ring_crypto_provider`: ring's
+  suites, signature algorithms, random source and key loader from what rustls exports, the
+  hybrid as a rustls `SupportedKxGroup` over the ring provider), which also serves the WebPKI
+  verifiers of `rtci-dtls` and the interop tests' process default, so rustls's own ring
+  provider (deprecated in 0.23.48) is no longer called anywhere; on aws-lc-rs rustls's
+  aws-lc-rs provider with those groups set explicitly (not rustls's default order, and not a
+  rustls feature, which would change every rustls user of the process). Key erasure: `ml-kem`'s decapsulation
+  key (seed and expanded form) is in boxes it overwrites on drop (its `zeroize` feature); the
+  shared secret, the seed and the encapsulation randomness are `Zeroizing`
+  (`docs/key-erasure.md`, "Inside the providers"; `scripts/check-provider-versions.py` pins
+  `ml-kem` 0.3.4). An addition: no API changes; `rtci-dtls` gains the public module
+  `rustls_provider` and depends on `rustls-webpki` (the crate rustls uses) for ring's
+  signature algorithms. Tests:
+  `rtci-crypto/tests/ring_hybrid_kat.rs::the_ring_hybrid_key_exchange_matches_the_fips_203_and_rfc_7748_vectors`
+  (NIST's ACVP vectors for FIPS 203, `ML-KEM-keyGen-FIPS203` and `ML-KEM-encapDecap-FIPS203`,
+  taken byte for byte: `d || z` to the whole `ek`, `m` to the whole `c` and `K`, an invalid `ek`
+  refused; RFC 7748 section 6.1 for the X25519 half),
+  `the_ring_hybrid_responder_refuses_an_encapsulation_key_that_fails_the_modulus_check` (FIPS
+  203 section 7.2), `tests/conformance.rs::ring_provider_conforms` (the hybrid branch of
+  `assert_key_exchange_respond` now runs on ring),
+  `tests/cross_provider.rs::the_hybrid_key_exchange_is_interoperable` (ring's `ml-kem` against
+  AWS-LC's ML-KEM both ways, whole shares),
+  `tests/ring_key_object_erasure.rs::ring_hybrid_decapsulation_key_and_shared_secret_are_erased`,
+  `rtci-dtls/src/dtls13/handshake_test.rs::the_hybrid_post_quantum_group_is_negotiated_where_the_provider_has_it`
+  (now every built-in provider), `the_hybrid_group_is_negotiated_across_the_providers` (a ring
+  client against an aws-lc-rs server and the reverse), `hello_loss_test.rs` (the ring hybrid
+  setup), `rtci-dtls/src/rustls_provider/rustls_provider_test.rs`,
+  `src/peer_connection/turn_tls/turn_tls_test.rs::the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first`,
+  `turn_over_tls_negotiates_the_hybrid_post_quantum_group`,
+  `turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid` (each on every
+  backend of the build; the fallback through a HelloRetryRequest on ring, and at once on
+  aws-lc-rs, whose rustls hybrid sends its X25519 half as a share of its own).
+  Mutation (the hybrid removed from the offered groups of DTLS and TURN over TLS):
+  `fix/turn-tls-pq-mutant` fails the DTLS and TURN-TLS negotiation tests, the fix passes them.
+
 ## [0.6.4] - 2026-12-04
 
 A patch release of the 0.6 line with one RTCP fix and no API change. A sender answered each
