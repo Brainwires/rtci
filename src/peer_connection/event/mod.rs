@@ -863,7 +863,7 @@ pub enum RTCPeerConnectionEvent {
         failure: interceptor::EcnFailure,
     },
     /// One of the engine's TURN allocations over UDP has been let go: a Refresh of LIFETIME 0
-    /// (RFC 8656 section 8) was answered, or answered 437 (the server no longer held it), or
+    /// (RFC 8656 section 8.1) was answered, or answered 437 (the server no longer held it, 8.3), or
     /// its STUN transaction timed out (RFC 8489 section 6.2.1; the server then drops it when
     /// its lifetime runs out); or an Allocate still under way when the engine stopped needing
     /// it was answered, its allocation deleted, or timed out. The engine sends nothing more
@@ -881,7 +881,7 @@ pub enum RTCPeerConnectionEvent {
     },
     /// A new ICE generation needed an allocation on a server from the only UDP base the
     /// transport has, which the allocation the previous generation uses holds (an allocation is
-    /// its 5-tuple's, RFC 8656 section 2.2): that one was released first, so the relayed path
+    /// its 5-tuple's, RFC 8656 section 3.2): that one was released first, so the relayed path
     /// is broken until the new generation selects a pair (break before make). An application
     /// that adds a host candidate on a second local address while the restart is staged
     /// (before `set_local_description` of the restart offer, or of the answer to one) gets the

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The legacy `SenderReportInterceptor` answers the latest receiver reference time in every
+  sender report** (`fix/ledger-and-refs`; RFC 3611 section 4.5, as 0.6.4 did for the default
+  RTCP session). It answered each RTCP XR RRTR once, in the next sender report, and dropped it,
+  so with the peer's reference times arriving on its own timer about every other SR carried no
+  DLRR block. Now it keeps each participant's latest reference time until the participant's
+  RTCP BYE (it tracks no member time-out) and answers it in every sender report, the delay
+  counted to that report. Test:
+  `rtci-interceptor/tests/sender_report_reference_times.rs::every_sender_report_answers_the_latest_reference_time_until_the_participant_leaves`.
+  No mutation branch: the test's second report asserts the DLRR block that answering once left
+  out. Audit rows RFC3611-4.5-3, -4.5-4, -4.5-5, -4.5-6, -5-1, -5.2-3 cite functions instead of
+  line numbers of `report/sender.rs`, and name the RTCP session's code for the default path.
+- **RFC 8656 section references**: the 5-tuple rule is section 3.2 (cited as 2.2), and a
+  client's Refresh of LIFETIME 0 is section 8.1 (cited as 7 or 8) in comments, tests and docs.
+
 ## [0.6.4] - 2026-12-04
 
 A patch release of the 0.6 line with one RTCP fix and no API change. A sender answered each

@@ -33,7 +33,7 @@
 //! socket of that base and hands back what arrives. A socket the engine's TURN client still
 //! uses (`RTCPeerConnection::turn_local_addresses_in_use`: an allocation, an Allocate, a
 //! release under way) is kept open after ICE is done with it, and
-//! [`PeerDriver::shutdown`] waits for the releases (RFC 8656 section 8).
+//! [`PeerDriver::shutdown`] waits for the releases (RFC 8656 section 8.1).
 //!
 //! With `SettingEngineBuilder::with_dtls_new_association_on_previous_addresses(true)` the
 //! engine keeps the candidates and fires no event: the driver keeps its sockets and gives their
@@ -2089,7 +2089,7 @@ impl PeerDriver {
             }
             // What the engine let go with them leaves before their sockets close, if the
             // system still takes it: the Refresh of LIFETIME 0 of a TURN allocation made
-            // through such an address (RFC 8656 section 8; sent once, the engine does not wait
+            // through such an address (RFC 8656 section 8.1; sent once, the engine does not wait
             // for an answer that cannot come back).
             while let Some(datagram) = self.pc.poll_write() {
                 self.send(datagram);

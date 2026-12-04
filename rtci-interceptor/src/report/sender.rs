@@ -180,10 +180,10 @@ pub struct SenderReportInterceptor {
     /// The latest instant handed in, for stamping the goodbye of a stream unbound without one.
     last_now: Option<Instant>,
 
-    /// The receiver reference times (RFC 3611 section 4.4) received since the last sender
-    /// reports went out, by the SSRC they came from: the compact NTP timestamp and when it
-    /// arrived. Answered with a DLRR block (section 4.5) in the next sender report's compound
-    /// packet, as libwebrtc does whether or not anything was negotiated.
+    /// The latest receiver reference time (RFC 3611 section 4.4) of each participant, by the
+    /// SSRC it came from: the compact NTP timestamp and when it arrived. Answered with a DLRR
+    /// block (section 4.5) in every sender report's compound packet, whether or not anything
+    /// was negotiated, until the participant leaves (an RTCP BYE for its SSRC).
     reference_times: HashMap<u32, (u32, Instant)>,
 
     /// Streams unbound since the chain was last polled, with the goodbye each says. A stream
@@ -249,6 +249,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SenderReportInterceptor {
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtcp(rtcp_packets) = &msg.message.packet {
             for packet in rtcp_packets {
+                // A participant that leaves takes its reference time with it.
+                if let Some(bye) = packet.as_any().downcast_ref::<rtcp::goodbye::Goodbye>() {
+                    for source in &bye.sources {
+                        self.reference_times.remove(source);
+                    }
+                    continue;
+                }
                 let Some(xr) = packet
                     .as_any()
                     .downcast_ref::<rtcp::extended_report::ExtendedReport>()
@@ -322,14 +329,20 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SenderReportInterceptor {
                 // issues a sender report; a silent one reports nothing from here.
                 if let Some(sr) = stream.generate_regular_report(now) {
                     let mut compound: Vec<Box<dyn rtcp::Packet>> = vec![Box::new(sr)];
-                    // The DLRR block answers every reference time received since the last
-                    // reports, once, from the first stream that reports (RFC 3611 section 4.5).
+                    // RFC 3611 section 4.5: LRR is the reference time "received as part of a
+                    // Receiver Reference Time Report Block from participant SSRC_n" and DLRR
+                    // "the delay ... between receiving the last Receiver Reference Time Report
+                    // Block from participant SSRC_n and sending this DLRR Report Block", as DLSR
+                    // answers the last sender report in every reception report (RFC 3550
+                    // 6.4.1): every sender report answers each participant's latest reference
+                    // time, a new one or not (webrtc-stats remote-outbound `roundTripTime`
+                    // "MUST NOT exist if the latest SR does not contain the DLRR report block").
                     if !self.reference_times.is_empty() {
                         let reports = self
                             .reference_times
-                            .drain()
+                            .iter()
                             .map(
-                                |(ssrc, (last_rr, arrived))| rtcp::extended_report::DLRRReport {
+                                |(&ssrc, &(last_rr, arrived))| rtcp::extended_report::DLRRReport {
                                     ssrc,
                                     last_rr,
                                     dlrr: (now.saturating_duration_since(arrived).as_secs_f64()

@@ -53,7 +53,7 @@ STUN and TURN over UDP are the engine's own (`ReflexiveGathering::Engine`,
 `RelayGathering::Engine`, the defaults): it sends from the driver's host sockets and the
 driver hands back the answers, so the application runs no STUN or TURN client.
 `PeerDriver::shutdown` keeps the closed connection running, within its `linger`, until the
-engine's TURN allocations are deleted (a Refresh of LIFETIME 0, RFC 8656 section 8), so a
+engine's TURN allocations are deleted (a Refresh of LIFETIME 0, RFC 8656 section 8.1), so a
 server holds nothing for a process that has gone; call it from a SIGTERM / SIGINT handler.
 
 With an address selection the driver also watches the interfaces (every 2 s by default): when

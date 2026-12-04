@@ -1631,7 +1631,7 @@ fn an_unsigned_allocate_success_gives_a_relayed_candidate_only_under_the_setting
 /// allocation is the session's until the offer is answered (RFC 9429 section 5.7: a rollback
 /// of the offer goes back to the previous descriptions, and "Any resources or candidates that
 /// were allocated by the abandoned local description are discarded", not the session's): it
-/// is deleted (RFC 8656 section 8: a Refresh with a LIFETIME of 0, from the base it was made
+/// is deleted (RFC 8656 section 8.1: a Refresh with a LIFETIME of 0, from the base it was made
 /// from) when the answer commits the new association.
 #[test]
 fn a_new_dtls_association_deletes_the_engine_allocation_and_allocates_again() -> Result<()> {

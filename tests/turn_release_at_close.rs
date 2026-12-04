@@ -1,4 +1,4 @@
-//! `close()` lets the engine's TURN allocations over UDP go reliably (RFC 8656 section 8: a
+//! `close()` lets the engine's TURN allocations over UDP go reliably (RFC 8656 sections 8 and 8.1: a
 //! client deletes an allocation it no longer needs with a Refresh of LIFETIME 0; over UDP that
 //! request is retransmitted like any STUN transaction, RFC 8489 section 6.2.1, and a 438 is
 //! answered with the new nonce, RFC 8489 section 9.2.5). A closed peer connection keeps serving
@@ -184,7 +184,7 @@ impl Run {
     }
 }
 
-/// RFC 8656 section 8 with RFC 8489 section 6.2.1: the first Refresh of LIFETIME 0 that
+/// RFC 8656 section 8.1 with RFC 8489 section 6.2.1: the first Refresh of LIFETIME 0 that
 /// `close()` sends is lost; the closed peer connection sends it again on its timer, the server
 /// deletes the allocation, the release is announced with the local address, and the
 /// connection has no timer left.

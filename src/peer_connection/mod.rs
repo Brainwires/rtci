@@ -4452,7 +4452,7 @@ impl RTCPeerConnection {
     ///
     /// - its TURN allocations made from `base` (over UDP or DTLS), or over a TCP or TLS
     ///   connection from the address that is gone, are let go: over UDP with one Refresh of
-    ///   LIFETIME 0 (RFC 8656 section 8; sent once and not retransmitted, as libwebrtc's
+    ///   LIFETIME 0 (RFC 8656 section 8.1; sent once and not retransmitted, as libwebrtc's
     ///   `TurnPort` does when its port goes, since no answer can come back to an address the
     ///   host no longer has: `turn_local_addresses_in_use` no longer lists it and
     ///   `OnTurnAllocationReleased` names it at once), over DTLS with close_notify, over TCP
