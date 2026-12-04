@@ -573,10 +573,9 @@ fn the_receiver_measures_a_round_trip_time_over_rtcp_xr() -> Result<()> {
         "the DLRR blocks gave round trip times: {rtt:?} {total} {measurements}; {seen:?}"
     );
     // `roundTripTime` exists only while the latest sender report came with a DLRR block
-    // (webrtc-stats). With the RTCP session's default timing (RFC 4585 section 4.2: no minimum
-    // interval between regular reports unless `trr-int` says so) the sender reports more
-    // often than the receiver sends reference times, so the latest report may have none: the
-    // measurements are then in the total.
+    // (webrtc-stats); every regular sender report answers the latest reference time (RFC 3611
+    // section 4.5), which
+    // `the_remote_outbound_round_trip_time_stays_while_sender_reports_answer` checks.
     let mean = total / measurements as f64;
     assert!(
         (0.0..1.0).contains(&mean),
@@ -586,6 +585,93 @@ fn the_receiver_measures_a_round_trip_time_over_rtcp_xr() -> Result<()> {
         assert!((0.0..1.0).contains(&rtt), "{rtt}");
         assert!(total >= rtt);
     }
+    Ok(())
+}
+
+/// Writes the sender's RTP packet number `n` past the first `PACKETS` (20 ms of media each),
+/// then moves virtual time on by 20 ms.
+fn send_one_more(world: &mut World, sender: RTCRtpSenderId, n: u16) -> Result<()> {
+    let (ssrc, _, pt) = world.sender_stream(sender);
+    let now = world.now;
+    world.peers[0]
+        .pc
+        .rtp_sender(sender)
+        .expect("sender")
+        .write_rtp(
+            now,
+            rtci::rtp::Packet {
+                header: rtci::rtp::header::Header {
+                    version: 2,
+                    payload_type: pt,
+                    sequence_number: FIRST_SEQ.wrapping_add(PACKETS).wrapping_add(n),
+                    timestamp: u32::from(PACKETS + n) * 1800,
+                    ssrc,
+                    marker: true,
+                    ..Default::default()
+                },
+                payload: Bytes::from(vec![0x10u8; 200]),
+            },
+        )?;
+    world.pump()?;
+    world.run_until(now + Duration::from_millis(20))
+}
+
+/// webrtc-stats remote-outbound `roundTripTime`: "Estimated round trip time for this SSRC based
+/// on the latest RTCP Sender Report (SR) that contains a DLRR report block", which "MUST NOT
+/// exist if the latest SR does not contain the DLRR report block". RFC 3611 section 4.5: the
+/// DLRR sub-block answers the last reference time received, with the delay to "sending this
+/// DLRR Report Block", so every regular sender report answers it. Once the first round trip
+/// is measured, the receiver's stats show one at every read for ten seconds of media (a
+/// read after each packet), each plausible on a network without delay, and the measurements
+/// keep counting. A sender that answered each reference time once left most of its sender
+/// reports without a block, and `roundTripTime` came and went with them (Denext's WPT run of
+/// webrtc-stats/supported-stats.https.html read it once and found none).
+#[test]
+fn the_remote_outbound_round_trip_time_stays_while_sender_reports_answer() -> Result<()> {
+    let (mut world, sender) = World::connected_with_rrtr(true)?;
+    let (ssrc, _, _) = world.sender_stream(sender);
+    world.send_media(sender, Duration::ZERO)?;
+
+    let mut n = 0u16;
+    let mut first = None;
+    while n < 1500 {
+        if let Some((Some(_), _, measurements)) = remote_outbound_rtt(&mut world, ssrc) {
+            first = Some(measurements);
+            break;
+        }
+        send_one_more(&mut world, sender, n)?;
+        n += 1;
+    }
+    let first = first.expect("a first round trip time within 1500 packets");
+
+    let mut absent = vec![];
+    let mut last = first;
+    for _ in 0..500 {
+        send_one_more(&mut world, sender, n)?;
+        n += 1;
+        let (rtt, total, measurements) =
+            remote_outbound_rtt(&mut world, ssrc).expect("remote-outbound stats");
+        match rtt {
+            Some(rtt) => {
+                assert!(
+                    (0.0..1.0).contains(&rtt),
+                    "a plausible round trip time: {rtt}"
+                );
+                assert!(total >= rtt, "{total} {rtt}");
+            }
+            None => absent.push(n),
+        }
+        assert!(measurements >= last, "{measurements} after {last}");
+        last = measurements;
+    }
+    assert!(
+        absent.is_empty(),
+        "roundTripTime missing after packets {absent:?} ({first} -> {last} measurements)"
+    );
+    assert!(
+        last >= first + 3,
+        "the sender reports kept measuring: {first} -> {last}"
+    );
     Ok(())
 }
 
