@@ -8074,7 +8074,7 @@ pub(crate) fn walked_map_writes() -> usize {
 /// A block inside one range walked already (a block repeated, as a peer may do as often as the
 /// chunk holds blocks) changes nothing and is answered without a write to the map or an
 /// allocation. Each such block cost a remove and an insert in the map and a vector: about 700
-/// instructions per block of `SCTP/sack-overlapping-blocks/*` (300 blocks, 208,518
+/// instructions per block of `SCTP/sack-overlapping-blocks/{1000,4000}-x300` (300 blocks, 208,518
 /// instructions per SACK at 0.6.1 and 215,335 at 0.6.2 with this same source, the difference
 /// codegen or allocator state; `scripts/dev/sack-instr-count.sh`, run 47233808055).
 fn not_yet_walked(walked: &mut BTreeMap<u16, u16>, start: u16, end: u16) -> Vec<(u16, u16)> {
