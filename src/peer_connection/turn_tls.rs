@@ -87,12 +87,8 @@ pub(crate) fn ring_rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub(crate) fn aws_lc_rs_rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs::kx_group;
     Arc::new(rustls::crypto::CryptoProvider {
-        kx_groups: vec![
-            kx_group::X25519MLKEM768,
-            kx_group::X25519,
-            kx_group::SECP256R1,
-            kx_group::SECP384R1,
-        ],
+        // MUTANT (fix/turn-tls-pq-mutant-v2): the hybrid is left out on aws-lc-rs too.
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
         ..rustls::crypto::aws_lc_rs::default_provider()
     })
 }

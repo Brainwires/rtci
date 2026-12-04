@@ -47,8 +47,8 @@ pub fn ring_crypto_provider() -> CryptoProvider {
 
 /// The key exchange groups the engine's rustls provider on ring offers, in order: the hybrid
 /// post-quantum group first, then rustls's ring groups.
+// MUTANT (fix/turn-tls-pq-mutant-v2): the hybrid is left out of the groups TURN over TLS offers.
 pub static RING_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    X25519MLKEM768,
     rustls::crypto::ring::kx_group::X25519,
     rustls::crypto::ring::kx_group::SECP256R1,
     rustls::crypto::ring::kx_group::SECP384R1,
