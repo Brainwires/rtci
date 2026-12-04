@@ -1180,9 +1180,11 @@ fn a_receive_only_endpoint_answers_no_reference_time() {
 }
 
 /// RFC 3611 section 5.1: "any DLRR Report Blocks that are sent SHALL NOT exceed the specified
-/// size"; what does not fit is reported on in a later interval. `rcvr-rtt=sender:28` holds
-/// two sub-blocks (4 octets of header, 12 each): of three reference times, the two oldest go
-/// first and the third in the next report.
+/// size"; what does not fit is reported on in a later interval, "in a round robin fashion".
+/// `rcvr-rtt=sender:28` holds two sub-blocks (4 octets of header, 12 each): of three
+/// reference times, the two oldest go first, the third in the next report, and from then on
+/// the participants take their turns (every report answers each one's latest reference time,
+/// section 4.5).
 #[test]
 fn a_dlrr_block_keeps_to_the_signalled_size_and_the_rest_waits() {
     let base = Instant::now();
@@ -1220,7 +1222,79 @@ fn a_dlrr_block_keeps_to_the_signalled_size_and_the_rest_waits() {
         .filter_map(|b| b.as_any().downcast_ref::<DLRRReportBlock>())
         .map(|dlrr| dlrr.reports.iter().map(|r| r.ssrc).collect())
         .collect();
-    assert_eq!(vec![vec![300, 301], vec![302]], answers);
+    assert!(answers.len() >= 3, "{answers:?}");
+    assert!(
+        answers.iter().all(|answer| answer.len() == 2),
+        "{answers:?}"
+    );
+    assert_eq!(vec![300, 301], answers[0]);
+    let turns: Vec<u32> = answers.iter().flatten().copied().collect();
+    let round_robin: Vec<u32> = [300, 301, 302]
+        .into_iter()
+        .cycle()
+        .take(turns.len())
+        .collect();
+    assert_eq!(round_robin, turns);
+}
+
+/// RFC 3611 section 4.5 (with webrtc-stats remote-outbound `roundTripTime`, which "MUST NOT
+/// exist if the latest SR does not contain the DLRR report block"): LRR is the last reference
+/// time received from the participant and DLRR the delay from its arrival to "sending this DLRR
+/// Report Block", so every regular report a sender makes answers it, not only the first after
+/// it arrived. One reference time, then reports for two seconds with no other: each carries a
+/// DLRR sub-block with the same LRR and a delay that grows with the time since the arrival.
+#[test]
+fn every_sender_report_answers_the_latest_reference_time() {
+    let base = Instant::now();
+    let mut chain = chain(builder().with_bandwidth(RtcpBandwidth {
+        session: Some(64_000),
+        ..Default::default()
+    }));
+    chain.bind_local_stream(&video(100));
+    control(&mut chain, base, RtcpSessionControl::Start);
+    chain.handle_write(rtp(base, 100, 1, 0)).unwrap();
+    let arrived = base + secs(0.05);
+    let mut sent = run(&mut chain, arrived);
+    chain.handle_read(reference_time(arrived, 300)).unwrap();
+    read(&mut chain);
+
+    for k in 2..40u16 {
+        let at = base + secs(0.05 * f64::from(k));
+        chain
+            .handle_write(rtp(at, 100, k + 1, u32::from(k) * 4_500))
+            .unwrap();
+        sent.extend(run(&mut chain, at));
+    }
+    let after: Vec<_> = sent
+        .iter()
+        .filter(|sent| sent.at > arrived && !sent.get::<SenderReport>().is_empty())
+        .collect();
+    assert!(after.len() >= 2, "{} sender reports", after.len());
+    let mut delays = vec![];
+    for sent in after {
+        let dlrr = sent
+            .get::<ExtendedReport>()
+            .into_iter()
+            .flat_map(|xr| xr.reports.iter())
+            .find_map(|block| block.as_any().downcast_ref::<DLRRReportBlock>())
+            .unwrap_or_else(|| {
+                panic!(
+                    "the report at {:?} answers no reference time",
+                    sent.at - base
+                )
+            });
+        assert_eq!(1, dlrr.reports.len());
+        assert_eq!(300, dlrr.reports[0].ssrc);
+        assert_eq!(300u32 << 16, dlrr.reports[0].last_rr);
+        let held = sent.at.duration_since(arrived).as_secs_f64() * 65536.0;
+        assert!(
+            (f64::from(dlrr.reports[0].dlrr) - held).abs() <= 1.0,
+            "{} for {held}",
+            dlrr.reports[0].dlrr
+        );
+        delays.push(dlrr.reports[0].dlrr);
+    }
+    assert!(delays.windows(2).all(|w| w[0] < w[1]), "{delays:?}");
 }
 
 /// RFC 3550 6.4.1: the round trip is the time since the sender report less the delay the
