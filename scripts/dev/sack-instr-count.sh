@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# The instructions one SCTP SACK costs in the SACK benches of rtci-sctp/benches/bench.rs
+# (`SCTP/sack-overlapping-blocks/{1000,4000}-x300`, `SCTP/sack-duplicate-tsns/{1000,4000}-x300`),
+# counted by callgrind (deterministic, unlike a timer), at each commit given. A bench the gate
+# measures slower with the same instructions per SACK moved with code or data layout, not work.
+#
+#   bash scripts/dev/sack-instr-count.sh <base-commit> <head-commit> [<commit> ...]
+#
+# Linux (valgrind; installed with apt when missing). Each commit is checked out in a worktree of
+# its own, scripts/dev/sack_instr.rs of THIS checkout is put in it as an example of rtci-sctp and
+# built in the bench profile with the feature `bench`, so every commit runs the same driver. Each
+# bench runs under callgrind twice, handling its SACK $SACK_INSTR_LOW (50) and $SACK_INSTR_HIGH
+# (150) times; the difference over the extra SACKs is the cost of one SACK repeated, the fixture
+# and the first SACK cancelling out. Prints, per commit and bench:
+#
+#   INSTR <sha> <bench> <instructions per SACK>
+#   CACHE <sha> <bench> <callgrind's simulated cache misses per SACK: I1mr D1mr D1mw ILmr DLmr DLmw>
+#
+# and for each commit after the first, per bench, `RATIO <bench> <sha>/<base sha> <ratio>`.
+set -euo pipefail
+
+if [ $# -lt 2 ]; then
+    sed -n '2,19p' "$0" >&2
+    exit 2
+fi
+root=$(git rev-parse --show-toplevel)
+low=${SACK_INSTR_LOW:-50}
+high=${SACK_INSTR_HIGH:-150}
+[ "$high" -gt "$low" ] || { echo "SACK_INSTR_HIGH must exceed SACK_INSTR_LOW" >&2; exit 2; }
+
+if ! command -v valgrind >/dev/null; then
+    sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null
+fi
+valgrind --version
+
+work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sack-instr.XXXXXX")
+cleanup() {
+    for tree in "$work"/tree-*; do
+        [ -d "$tree" ] && git -C "$root" worktree remove --force "$tree" >/dev/null 2>&1
+    done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+# One target directory for every tree: the dependencies are built once.
+target=${CARGO_TARGET_DIR:-$root/target}
+unset CARGO_TARGET_DIR
+
+benches="overlapping-blocks:1000 overlapping-blocks:4000 duplicate-tsns:1000 duplicate-tsns:4000"
+results=$work/results
+: >"$results"
+
+# Callgrind's totals of one run as "event=count" words.
+totals() { # <callgrind out file>
+    awk '/^events:/ { n = split($0, e, " ") } /^(totals|summary):/ { for (i = 2; i <= NF; i++) printf "%s=%s ", e[i], $i; exit }' "$1"
+}
+event() { # <name> <totals words>
+    local word
+    for word in $2; do
+        [ "${word%%=*}" = "$1" ] && { echo "${word#*=}"; return; }
+    done
+    echo 0
+}
+
+shas=()
+for commit in "$@"; do
+    git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null ||
+        git -C "$root" fetch --quiet --no-tags --depth=1 origin "$commit"
+    sha=$(git -C "$root" rev-parse --verify "$commit^{commit}" 2>/dev/null ||
+        git -C "$root" rev-parse FETCH_HEAD)
+    shas+=("$sha")
+    tree=$work/tree-${sha:0:12}
+    [ -d "$tree" ] || git -C "$root" worktree add --quiet --detach "$tree" "$sha"
+    cp "$root/scripts/dev/sack_instr.rs" "$tree/rtci-sctp/examples/sack_instr.rs"
+    echo "::group::build $sha"
+    bin=$(cd "$tree" && CARGO_TARGET_DIR=$target cargo build --profile bench -p rtci-sctp \
+        --features bench --example sack_instr --message-format=json-render-diagnostics |
+        python3 -c 'import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "sack_instr" and m.get("executable"):
+        print(m["executable"])')
+    echo "::endgroup::"
+    [ -n "$bin" ] || { echo "no sack_instr binary built at $sha" >&2; exit 1; }
+    # The next tree's build overwrites it in the shared target directory.
+    cp "$bin" "$work/bin-$sha"
+    for spec in $benches; do
+        kind=${spec%%:*} n=${spec#*:}
+        name="SCTP/sack-$kind/$n-x300"
+        for iters in "$low" "$high"; do
+            valgrind --tool=callgrind --cache-sim=yes --callgrind-out-file="$work/cg-$sha-$kind-$n-$iters" \
+                "$work/bin-$sha" "$kind" "$n" "$iters" 2>"$work/vg-$sha-$kind-$n-$iters.log" ||
+                { tail -n 30 "$work/vg-$sha-$kind-$n-$iters.log" >&2; exit 1; }
+        done
+        a=$(totals "$work/cg-$sha-$kind-$n-$low") b=$(totals "$work/cg-$sha-$kind-$n-$high")
+        per() { echo $((($(event "$1" "$b") - $(event "$1" "$a")) / (high - low))); }
+        ir=$(per Ir)
+        echo "INSTR $sha $name $ir"
+        echo "CACHE $sha $name $(per I1mr) $(per D1mr) $(per D1mw) $(per ILmr) $(per DLmr) $(per DLmw)"
+        echo "$sha $name $ir" >>"$results"
+    done
+done
+
+base=${shas[0]}
+for sha in "${shas[@]:1}"; do
+    for spec in $benches; do
+        name="SCTP/sack-${spec%%:*}/${spec#*:}-x300"
+        b=$(awk -v s="$base" -v n="$name" '$1 == s && $2 == n { print $3 }' "$results")
+        h=$(awk -v s="$sha" -v n="$name" '$1 == s && $2 == n { print $3 }' "$results")
+        echo "RATIO $name ${sha:0:12}/${base:0:12} $(awk -v h="$h" -v b="$b" 'BEGIN { printf "%.4f", (b > 0 ? h / b : 0) }')"
+    done
+done
