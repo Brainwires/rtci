@@ -18,7 +18,7 @@ features = ["crypto-ring", "crypto-aws-lc-rs", "test-support", "ecdsa-rfc6979"]
 
 [features]
 default = ["crypto-ring"]
-crypto-ring = ["dep:ring", "dep:aes", "dep:ctr", "dep:ccm", "dep:md-5", "dep:sha1", "dep:sha2"]
+crypto-ring = ["dep:ring", "dep:ml-kem", "dep:aes", "dep:ctr", "dep:ccm", "dep:md-5", "dep:sha1", "dep:sha2"]
 crypto-aws-lc-rs = ["dep:aws-lc-rs", "dep:aes", "dep:ctr", "dep:ccm", "dep:md-5", "dep:sha1"]
 test-support = []
 # RFC 6979 deterministic ECDSA (P-256 / SHA-256, P-384 / SHA-384) for a signing key that exports
@@ -40,6 +40,7 @@ num-bigint.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 ring = { workspace = true, optional = true }
+ml-kem = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 p256 = { workspace = true, optional = true }
 p384 = { workspace = true, optional = true }

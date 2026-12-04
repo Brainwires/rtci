@@ -1503,112 +1503,182 @@ fn the_server_sends_a_chain_signed_with_algorithms_the_client_lists() -> Result<
     Ok(())
 }
 
-/// X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem, 0x11EC) with a provider that has ML-KEM: it is
-/// offered first and negotiated, its 1216-byte share makes the ClientHello two fragments,
-/// and a peer without it still gets a handshake.
-#[cfg(feature = "crypto-aws-lc-rs")]
+/// The built-in providers, which both have ML-KEM (aws-lc-rs through AWS-LC, ring through
+/// RustCrypto's `ml-kem`).
+#[allow(clippy::vec_init_then_push)]
+fn built_in_providers() -> Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> {
+    let mut providers: Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> = Vec::new();
+    #[cfg(feature = "crypto-ring")]
+    providers.push(("ring", Arc::new(crypto::providers::RingProvider::new())));
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    providers.push((
+        "aws-lc-rs",
+        Arc::new(crypto::providers::AwsLcRsProvider::new()),
+    ));
+    providers
+}
+
+fn hybrid_client(provider: &Arc<dyn RTCCryptoProvider>) -> ConfigBuilder {
+    ConfigBuilder::default()
+        .with_crypto_provider(provider.clone())
+        .with_insecure_skip_verify(true)
+}
+
+fn hybrid_server(provider: &Arc<dyn RTCCryptoProvider>) -> ConfigBuilder {
+    ConfigBuilder::default()
+        .with_crypto_provider(provider.clone())
+        .with_insecure_skip_verify(true)
+        .with_certificates(vec![
+            Certificate::generate_self_signed(vec!["localhost".to_owned()], provider.crypto())
+                .expect("a certificate"),
+        ])
+}
+
+/// X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem, 0x11EC) with each built-in provider (both have
+/// ML-KEM: aws-lc-rs through AWS-LC, ring through RustCrypto's `ml-kem`): it is offered first
+/// and negotiated, its 1216-byte share makes the ClientHello two fragments, and a peer without
+/// it still gets a handshake.
 #[test]
 fn the_hybrid_post_quantum_group_is_negotiated_where_the_provider_has_it() -> Result<()> {
     use crate::curve::named_curve::NamedCurve;
 
-    let aws: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::AwsLcRsProvider::new());
-    let client = |provider: &Arc<dyn RTCCryptoProvider>| {
-        ConfigBuilder::default()
-            .with_crypto_provider(provider.clone())
-            .with_insecure_skip_verify(true)
-    };
-    let server = |provider: &Arc<dyn RTCCryptoProvider>| {
-        ConfigBuilder::default()
-            .with_crypto_provider(provider.clone())
-            .with_insecure_skip_verify(true)
-            .with_certificates(vec![
-                Certificate::generate_self_signed(vec!["localhost".to_owned()], provider.crypto())
-                    .expect("a certificate"),
-            ])
-    };
-    let config = client(&aws).build(true, None)?;
-    assert_eq!(config.local_tls13_groups[0], NamedCurve::X25519MlKem768);
-    assert_eq!(config.local_tls13_groups.len(), 4);
-    // Not a curve of DTLS 1.2.
-    assert!(
-        !config
-            .local_named_curves
-            .contains(&NamedCurve::X25519MlKem768)
-    );
-    let off = client(&aws)
-        .with_post_quantum_key_share(false)
-        .build(true, None)?;
-    assert!(!off.local_tls13_groups.contains(&NamedCurve::X25519MlKem768));
+    let providers = built_in_providers();
+    assert!(!providers.is_empty());
+    for (name, provider) in &providers {
+        let config = hybrid_client(provider).build(true, None)?;
+        assert_eq!(
+            config.local_tls13_groups[0],
+            NamedCurve::X25519MlKem768,
+            "{name}"
+        );
+        assert_eq!(config.local_tls13_groups.len(), 4, "{name}");
+        // Not a curve of DTLS 1.2.
+        assert!(
+            !config
+                .local_named_curves
+                .contains(&NamedCurve::X25519MlKem768)
+        );
+        let off = hybrid_client(provider)
+            .with_post_quantum_key_share(false)
+            .build(true, None)?;
+        assert!(!off.local_tls13_groups.contains(&NamedCurve::X25519MlKem768));
 
-    for cookie_exchange in [true, false] {
+        for cookie_exchange in [true, false] {
+            let mut pair = Pair::new(
+                hybrid_client(provider),
+                hybrid_server(provider).with_cookie_exchange(cookie_exchange),
+            )?;
+            let client_hello = take(&mut pair.client);
+            // Two fragments of one ClientHello (message_seq 0), each within the MTU.
+            assert_eq!(client_hello.len(), 2, "{name}, cookies: {cookie_exchange}");
+            for datagram in &client_hello {
+                assert!(datagram.len() <= 1200);
+                assert_eq!((datagram[13], &datagram[17..19]), (1, &[0u8, 0][..]));
+            }
+            assert!(client_hello[0].len() + client_hello[1].len() > 1216 + 65);
+            pair.deliver_to_server(client_hello);
+            let mut pair = pair.complete();
+            assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_3), "{name}");
+            // The ServerHello's key share was the hybrid's: an ML-KEM ciphertext and an X25519
+            // key. The secret both ends derived from it carries data.
+            assert_eq!(pair.client_sends(b"hybrid"), vec![b"hybrid".to_vec()]);
+            assert_eq!(pair.server_sends(b"back"), vec![b"back".to_vec()]);
+        }
+
+        // A server that does not have the group takes the client's other share (P-256), with
+        // no HelloRetryRequest for it.
         let mut pair = Pair::new(
-            client(&aws),
-            server(&aws).with_cookie_exchange(cookie_exchange),
+            hybrid_client(provider),
+            hybrid_server(provider)
+                .with_cookie_exchange(false)
+                .with_post_quantum_key_share(false),
         )?;
         let client_hello = take(&mut pair.client);
-        // Two fragments of one ClientHello (message_seq 0), each within the MTU.
-        assert_eq!(client_hello.len(), 2, "cookies: {cookie_exchange}");
-        for datagram in &client_hello {
-            assert!(datagram.len() <= 1200);
-            assert_eq!((datagram[13], &datagram[17..19]), (1, &[0u8, 0][..]));
-        }
-        assert!(client_hello[0].len() + client_hello[1].len() > 1216 + 65);
         pair.deliver_to_server(client_hello);
+        let flight = take(&mut pair.server);
+        assert_ne!(
+            &flight[0][27..59],
+            &super::messages::HELLO_RETRY_REQUEST_RANDOM
+        );
+        pair.deliver_to_client(flight);
         let mut pair = pair.complete();
-        assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_3));
-        // The ServerHello's key share was the hybrid's: an ML-KEM ciphertext and an X25519
-        // key. The secret both ends derived from it carries data.
-        assert_eq!(pair.client_sends(b"hybrid"), vec![b"hybrid".to_vec()]);
-        assert_eq!(pair.server_sends(b"back"), vec![b"back".to_vec()]);
+        assert_eq!(pair.client_sends(b"p256"), vec![b"p256".to_vec()]);
+
+        // A client that has only curves and a server that prefers the hybrid.
+        let mut pair = Pair::new(
+            hybrid_client(provider).with_post_quantum_key_share(false),
+            hybrid_server(provider),
+        )?
+        .complete();
+        assert_eq!(pair.client_sends(b"curve"), vec![b"curve".to_vec()]);
+
+        // DTLS 1.2 with the same ClientHello: the group is not one of its curves.
+        let mut pair = Pair::new(
+            hybrid_client(provider),
+            hybrid_server(provider)
+                .with_protocol_versions(DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_2),
+        )?
+        .complete();
+        assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_2), "{name}");
+        assert_eq!(pair.client_sends(b"1.2"), vec![b"1.2".to_vec()]);
     }
-
-    // A server that does not have the group takes the client's other share (P-256), with
-    // no HelloRetryRequest for it.
-    let mut pair = Pair::new(
-        client(&aws),
-        server(&aws)
-            .with_cookie_exchange(false)
-            .with_post_quantum_key_share(false),
-    )?;
-    let client_hello = take(&mut pair.client);
-    pair.deliver_to_server(client_hello);
-    let flight = take(&mut pair.server);
-    assert_ne!(
-        &flight[0][27..59],
-        &super::messages::HELLO_RETRY_REQUEST_RANDOM
-    );
-    pair.deliver_to_client(flight);
-    let mut pair = pair.complete();
-    assert_eq!(pair.client_sends(b"p256"), vec![b"p256".to_vec()]);
-
-    // A client that has only curves and a server that prefers the hybrid.
-    let mut pair = Pair::new(
-        client(&aws).with_post_quantum_key_share(false),
-        server(&aws),
-    )?
-    .complete();
-    assert_eq!(pair.client_sends(b"curve"), vec![b"curve".to_vec()]);
-
-    // DTLS 1.2 with the same ClientHello: the group is not one of its curves.
-    let mut pair = Pair::new(
-        client(&aws),
-        server(&aws).with_protocol_versions(DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_2),
-    )?
-    .complete();
-    assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_2));
-    assert_eq!(pair.client_sends(b"1.2"), vec![b"1.2".to_vec()]);
     Ok(())
 }
 
-/// The provider without ML-KEM does not offer the group, whatever the setting.
-#[cfg(feature = "crypto-ring")]
+/// The hybrid across the providers: a ring client (its ML-KEM-768 is RustCrypto's `ml-kem`)
+/// against an aws-lc-rs server (AWS-LC's) and the other way round negotiate X25519MLKEM768
+/// in DTLS 1.3 from the two-fragment ClientHello, with no HelloRetryRequest, and the secret
+/// both derived carries data both ways.
+#[cfg(all(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+#[test]
+fn the_hybrid_group_is_negotiated_across_the_providers() -> Result<()> {
+    let ring: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
+    let aws: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::AwsLcRsProvider::new());
+    for (name, client, server) in [
+        ("ring client, aws-lc-rs server", &ring, &aws),
+        ("aws-lc-rs client, ring server", &aws, &ring),
+    ] {
+        let mut pair = Pair::new(
+            hybrid_client(client),
+            hybrid_server(server).with_cookie_exchange(false),
+        )?;
+        let client_hello = take(&mut pair.client);
+        assert_eq!(client_hello.len(), 2, "{name}");
+        pair.deliver_to_server(client_hello);
+        let flight = take(&mut pair.server);
+        assert_ne!(
+            &flight[0][27..59],
+            &super::messages::HELLO_RETRY_REQUEST_RANDOM,
+            "{name}: the server took the hybrid share"
+        );
+        pair.deliver_to_client(flight);
+        let mut pair = pair.complete();
+        assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_3), "{name}");
+        assert_eq!(
+            pair.client_sends(b"hybrid"),
+            vec![b"hybrid".to_vec()],
+            "{name}"
+        );
+        assert_eq!(pair.server_sends(b"back"), vec![b"back".to_vec()], "{name}");
+    }
+    Ok(())
+}
+
+/// A provider without ML-KEM (one that answers `supports` with no for the hybrid; both
+/// built-ins have it now, so a wrapper stands in) is not offered the group, whatever the
+/// setting.
 #[test]
 fn the_hybrid_group_is_not_offered_without_a_provider_for_it() -> Result<()> {
     use crate::curve::named_curve::NamedCurve;
 
-    let ring: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
+    let without: Arc<dyn RTCCryptoProvider> = Arc::new(PassThrough {
+        inner: provider(),
+        header_mask: true,
+        respond: true,
+        hybrid: false,
+    });
     let config = ConfigBuilder::default()
-        .with_crypto_provider(ring)
+        .with_crypto_provider(without)
         .with_insecure_skip_verify(true)
         .with_post_quantum_key_share(true)
         .build(true, None)?;
@@ -1628,6 +1698,8 @@ struct PassThrough {
     inner: Arc<dyn RTCCryptoProvider>,
     header_mask: bool,
     respond: bool,
+    /// Whether `supports` says yes for X25519MLKEM768 (a provider without ML-KEM says no).
+    hybrid: bool,
 }
 
 impl RTCCryptoProvider for PassThrough {
@@ -1644,6 +1716,14 @@ impl RTCCryptoProvider for PassThrough {
 
 impl crypto::RTCCrypto for PassThrough {
     fn supports(&self, algorithm: crypto::CryptoAlgorithm) -> bool {
+        if !self.hybrid
+            && algorithm
+                == crypto::CryptoAlgorithm::KeyExchange(
+                    crypto::KeyExchangeAlgorithm::X25519MlKem768,
+                )
+        {
+            return false;
+        }
         self.inner.crypto().supports(algorithm)
     }
     fn hash(
@@ -1760,6 +1840,7 @@ fn a_provider_without_record_number_masks_falls_back_to_dtls_1_2() -> Result<()>
             inner: provider(),
             header_mask,
             respond: true,
+            hybrid: true,
         });
         let client = client_builder().with_crypto_provider(wrapped);
         assert_eq!(
@@ -1783,15 +1864,15 @@ fn a_provider_without_record_number_masks_falls_back_to_dtls_1_2() -> Result<()>
 
 /// Likewise a provider that says it has X25519MLKEM768 but answers a share with the
 /// Diffie-Hellman default of `key_exchange_respond` is not offered the group.
-#[cfg(feature = "crypto-aws-lc-rs")]
 #[test]
 fn a_provider_that_cannot_answer_a_hybrid_share_is_not_offered_the_group() -> Result<()> {
     use crate::curve::named_curve::NamedCurve;
     for respond in [false, true] {
         let wrapped: Arc<dyn RTCCryptoProvider> = Arc::new(PassThrough {
-            inner: Arc::new(crypto::providers::AwsLcRsProvider::new()),
+            inner: provider(),
             header_mask: true,
             respond,
+            hybrid: true,
         });
         let config = ConfigBuilder::default()
             .with_crypto_provider(wrapped)

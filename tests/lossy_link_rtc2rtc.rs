@@ -957,7 +957,9 @@ fn ice_does_not_fail_while_consent_is_fresh_over_thirty_percent_loss() -> Result
 /// a backed-off timer of 60 seconds is about when the next transmission comes, so fragments of
 /// different transmissions never added up, and the ones that came before the first fragment
 /// of a transmission were dropped. The association now lives on for two minutes after each
-/// datagram. Under ring the ClientHello is one datagram and these seeds take other courses.
+/// datagram. The ring provider offers the hybrid too since it got ML-KEM (RustCrypto's
+/// `ml-kem`), so its ClientHello is two datagrams as well; the seeds were chosen on aws-lc-rs
+/// and may take other courses under ring.
 #[test]
 fn a_fragmented_client_hello_is_put_together_over_thirty_percent_loss() -> Result<()> {
     for seed in [0x49, 0x5b, 0x81] {

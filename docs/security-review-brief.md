@@ -52,14 +52,18 @@ SECURITY.md's scope names it.
 The engine's cryptography goes through `rtci-crypto` (`RTCCryptoProvider`, `RTCCrypto`,
 `RTCRandom` in `rtci-crypto/src/traits.rs`); `scripts/check-crypto-boundary.py` fails CI when
 another crate names a crypto implementation. Its allowed exceptions are the certificate crates
-(`CERTIFICATE_FORMAT_ALLOWED`, line 55: `rcgen`, `rustls`, `x509-parser`, `der-parser`, `pem`):
-rustls does its own TLS for TURN over TLS and `stuns:` servers, on ring or aws-lc-rs per
-feature, and rcgen generates certificates (`docs/key-erasure.md:603-612`).
+(`CERTIFICATE_FORMAT_ALLOWED`: `rcgen`, `rustls`, `webpki` (`rustls-webpki`), `x509-parser`,
+`der-parser`, `pem`): rustls does its own TLS for TURN over TLS and `stuns:` servers, on ring or
+aws-lc-rs per feature (on ring through the engine's own rustls `CryptoProvider`,
+`rtci-dtls/src/rustls_provider.rs`: ring's suites and webpki's ring signature algorithms, with
+`X25519MLKEM768` from `rtci-crypto`'s ring provider as the first key exchange group), and rcgen
+generates certificates (`docs/key-erasure.md`, "Inside the providers", the paragraph after the
+table).
 
 | Feature | What it brings | Where |
 |---|---|---|
-| `crypto-ring` (default) | `rtci-ring` 0.17.14 from crates.io (rtci's fork of ring 0.17.14 that erases RSA key limbs; library name `ring`), plus RustCrypto `aes`, `ctr`, `ccm`, `sha1`, `sha2`, `md-5` | `Cargo.toml:87-90`, `rtci-crypto/Cargo.toml:19-31` |
-| `crypto-aws-lc-rs` | `aws-lc-rs` (AWS-LC, C); ML-KEM for the hybrid DTLS 1.3 key share (`X25519MLKEM768`), which ring lacks | same |
+| `crypto-ring` (default) | `rtci-ring` 0.17.14 from crates.io (rtci's fork of ring 0.17.14 that erases RSA key limbs; library name `ring`), plus RustCrypto `aes`, `ctr`, `ccm`, `sha1`, `sha2`, `md-5`, and `ml-kem` 0.3.4 (pure Rust, FIPS 203) for the ML-KEM-768 half of the hybrid key share `X25519MLKEM768`, which ring lacks (`docs/crypto-provider-decisions.md`, "Key shares", the design change) | `Cargo.toml:87-90`, `rtci-crypto/Cargo.toml:19-31` |
+| `crypto-aws-lc-rs` | `aws-lc-rs` (AWS-LC, C); AWS-LC's ML-KEM for `X25519MLKEM768` | same |
 | both | Additive: both compile, ring is not silently replaced | `docs/crypto-provider-decisions.md` ("Feature and provider selection invariants") |
 | neither + a custom provider | The application implements the traits | `rtci-crypto/tests/custom_provider.rs`, `tests/no_builtin_crypto_provider.rs`, CI job `rtci_crypto_custom_provider` |
 | `openssl`, `vendored-openssl` | SRTP AES-CM keystream from OpenSSL only | `rtci-crypto/src/openssl_ctr.rs`, FORK.md (removed upstream, kept here) |

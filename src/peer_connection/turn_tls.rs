@@ -46,15 +46,17 @@ impl std::fmt::Debug for TurnTlsConfig {
 
 /// The rustls provider of the engine's crypto backend (ring first when both are built, as
 /// elsewhere in the engine), else the process default.
+///
+/// On ring it is the engine's own (`rtci_dtls::rustls_provider`): ring's suites and signature
+/// algorithms with the key exchange groups `[X25519MLKEM768, X25519, secp256r1, secp384r1]`, the
+/// hybrid being `rtci-crypto`'s ring one (ML-KEM-768 from RustCrypto's `ml-kem` beside ring's
+/// X25519), so TURN over TLS 1.3 on the default build has post-quantum key exchange, as DTLS 1.3
+/// does (rustls's own ring provider, deprecated in 0.23.48 for lacking it, is no longer used).
+/// The AWS-LC backend takes rustls's aws-lc-rs provider, which has X25519MLKEM768 of its own.
 pub(crate) fn rustls_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
     #[cfg(feature = "crypto-ring")]
     {
-        // rustls 0.23.48 deprecates its ring provider for having no post-quantum key exchange:
-        // TURN over TLS on the ring backend offers X25519 and the NIST curves, no ML-KEM hybrid
-        // (as before 0.23.48; the AWS-LC backend offers X25519MLKEM768). CHANGELOG, known limits.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        Some(Arc::new(provider))
+        Some(Arc::new(dtls::rustls_provider::ring_crypto_provider()))
     }
     #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring")))]
     {
