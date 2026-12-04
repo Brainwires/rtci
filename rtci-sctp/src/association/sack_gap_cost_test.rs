@@ -212,6 +212,39 @@ fn the_overlapping_blocks_sack_costs_its_blocks_and_nothing_else() -> Result<()>
     Ok(())
 }
 
+/// The same SACK: of its 300 blocks, each over every TSN in flight, only the first writes the
+/// map of ranges walked (one insert); the 299 inside that range are answered from one lookup.
+/// Each of them removed the range and inserted it again (599 writes per SACK, each with a
+/// vector allocated), which is most of what `SCTP/sack-overlapping-blocks/*` measured
+/// (`scripts/dev/sack-instr-count.sh`, run 47233808055).
+#[test]
+fn a_repeated_block_does_not_write_the_walked_ranges() -> Result<()> {
+    let now = Instant::now();
+    let (mut a, first) = Association::bench_with_in_flight(IN_FLIGHT, now)?;
+    let every = GapAckBlock {
+        start: 1,
+        end: IN_FLIGHT as u16,
+    };
+    let d = sack(first, vec![every; BLOCKS]);
+    for round in ["the first SACK", "the same SACK again"] {
+        let before = walked_map_writes();
+        a.handle_sack(&d, now)?;
+        assert_eq!(1, walked_map_writes() - before, "{round}");
+    }
+    assert_eq!(IN_FLIGHT as usize, gap_acknowledged(&a, first));
+
+    // Blocks that overlap without one holding the other still merge, a write each.
+    let mut walked = BTreeMap::new();
+    let before = walked_map_writes();
+    assert_eq!(vec![(1, 10)], not_yet_walked(&mut walked, 1, 10));
+    assert!(not_yet_walked(&mut walked, 2, 10).is_empty());
+    assert!(not_yet_walked(&mut walked, 1, 1).is_empty());
+    assert_eq!(vec![(11, 12)], not_yet_walked(&mut walked, 5, 12));
+    assert_eq!(2 + 1, walked_map_writes() - before);
+    assert_eq!(Some(&12), walked.get(&1));
+    Ok(())
+}
+
 /// `AssociationStats` at rtci 0.6.0: thirteen u64 counters.
 const STATS_BYTES_0_6_0: usize = 13 * 8;
 
