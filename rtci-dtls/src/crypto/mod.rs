@@ -37,7 +37,7 @@ use crypto::{
     PublicKey, PublicKeyEncoding, RTCCrypto, SignatureScheme as CryptoSignatureScheme, SigningKey,
 };
 #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
+use rcgen::KeyPair;
 
 use crate::curve::named_curve::*;
 use crate::record_layer::record_layer_header::*;
@@ -71,17 +71,19 @@ pub struct Certificate {
 
 impl Certificate {
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-    /// Generates a self-signed certificate, importing its key into `provider`.
+    /// Generates a self-signed ECDSA P-256 certificate, importing its key into `provider`.
+    ///
+    /// The algorithm is named, not rcgen's default: P-256 is the one every WebRTC endpoint
+    /// supports (RFC 8827 section 6.5), and rcgen 0.14.11 changed its default to P-384.
     pub fn generate_self_signed(
         subject_alt_names: impl Into<Vec<String>>,
         crypto: &dyn RTCCrypto,
     ) -> Result<Self> {
-        let CertifiedKey { cert, signing_key } = generate_simple_self_signed(subject_alt_names)
-            .map_err(|error| Error::Other(error.to_string()))?;
-        Ok(Certificate {
-            certificate: vec![cert.der().to_owned()],
-            private_key: CryptoPrivateKey::from_key_pair(&signing_key, crypto)?,
-        })
+        Self::generate_self_signed_with_alg(
+            subject_alt_names,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            crypto,
+        )
     }
 
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]

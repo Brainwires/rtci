@@ -28,7 +28,7 @@ fn the_ring_provider_offers_the_hybrid_group_first() {
             .supported_schemes()
             .contains(&SignatureScheme::ED25519)
     );
-    let key = rcgen::KeyPair::generate().expect("a key");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
     provider
         .key_provider
         .load_private_key(PrivateKeyDer::Pkcs8(key.serialize_der().into()))

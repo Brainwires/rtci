@@ -80,6 +80,15 @@ corrected. Audit: 0 MUST and 0 SHOULD rows open.
 
 ### Fixed
 
+- **A self-signed certificate is ECDSA P-256 by name, not by rcgen's default** (`rtci-dtls`
+  `Certificate::generate_self_signed`, `gen_self_signed_root_cert`): rcgen 0.14.11 (2026-12-04)
+  changed `KeyPair::generate` and `generate_simple_self_signed` from P-256 to P-384, and the
+  certificate path imports only Ed25519, P-256 and RSA keys, so every earlier rtci release built
+  against rcgen 0.14.11 fails to make a DTLS certificate ("Unsupported key_pair"). P-256 is the
+  key every WebRTC endpoint must accept (RFC 8827 section 6.5). Found by the macOS key-residue job,
+  the first to resolve the new rcgen. Users of 0.6.4 or earlier: pin `rcgen = "=0.14.10"` or
+  move to 0.6.5.
+
 - **The legacy `SenderReportInterceptor` answers the latest receiver reference time in every
   sender report** (`fix/ledger-and-refs`; RFC 3611 section 4.5, as 0.6.4 did for the default
   RTCP session). It answered each RTCP XR RRTR once, in the next sender report, and dropped it,

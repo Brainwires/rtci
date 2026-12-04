@@ -11,7 +11,7 @@ fn server_on(
     name: &str,
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> (Arc<rustls::ServerConfig>, Arc<rustls::RootCertStore>) {
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec![name.to_owned()])
         .unwrap()
         .self_signed(&key)

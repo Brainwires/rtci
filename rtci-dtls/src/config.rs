@@ -1309,9 +1309,12 @@ pub fn gen_self_signed_root_cert() -> rustls::RootCertStore {
         let mut certs = rustls::RootCertStore::empty();
         certs
             .add(
-                rcgen::generate_simple_self_signed(vec![])
+                rcgen::CertificateParams::new(Vec::<String>::new())
                     .unwrap()
-                    .cert
+                    .self_signed(
+                        &rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+                    )
+                    .unwrap()
                     .der()
                     .to_owned(),
             )
