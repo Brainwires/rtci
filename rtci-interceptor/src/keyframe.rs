@@ -8,7 +8,7 @@ use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use sansio::Protocol;
 use shared::error::Error;
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Marks inbound RTCP that asks for a key frame — a Picture Loss Indication (RFC 4585 §6.3.1) or
 /// a Full Intra Request (RFC 5104 §4.3.1) — [`Attribute::DeliverToApplication`], so it passes the
@@ -33,6 +33,21 @@ use std::time::Instant;
 /// with no entry is taken out of the compound packet. A PLI has no sequence number and is
 /// always delivered.
 ///
+/// # A minimum interval (optional)
+///
+/// By default every PLI and every new FIR command is delivered. RFC 4585 section 6.3.1.1
+/// ("the sender MUST consider congestion control ..., which MAY restrict its ability to send
+/// an intra frame") and RFC 5104 section 4.3.1.2 put the reaction on the sender's encoder,
+/// which is the application's, and section 4.3.1.2 asks that encoder to answer a FIR "as soon
+/// as possible": neither asks the transport to thin the requests out, so the engine does not
+/// by default. [`with_min_interval`](Self::with_min_interval) does it for an application that
+/// wants it: a PLI or FIR command for a media SSRC that comes less than the interval after
+/// the last one delivered for that SSRC is taken out of the compound packet, as libwebrtc's
+/// `EncoderRtcpFeedback` drops a request within 300 ms of the last one it passed on
+/// (video/encoder_rtcp_feedback.cc @ a222406d, `kMinKeyframeSendIntervalMs`). The key frame
+/// sent for the delivered request answers the dropped ones. The requests the engine's own
+/// interceptors make ([`LocalKeyFrameRequest`]) are never held back.
+///
 /// # Where it goes
 ///
 /// [`Slot::KeyFrameRequests`](crate::Slot::KeyFrameRequests), application-ward of every default
@@ -54,6 +69,11 @@ use std::time::Instant;
 pub struct KeyFrameRequestInterceptor {
     /// The last FIR command sequence number seen, by (requester SSRC, target SSRC).
     fir_commands: HashMap<(u32, u32), u8>,
+    /// See [`Self::with_min_interval`]; zero: every request is delivered.
+    min_interval: Duration,
+    /// When a key-frame request for each media SSRC was last delivered, while
+    /// `min_interval` is set.
+    last_delivered: HashMap<u32, Instant>,
     reads: VecDeque<TaggedPacket>,
     writes: VecDeque<TaggedPacket>,
 }
@@ -61,10 +81,35 @@ pub struct KeyFrameRequestInterceptor {
 /// The most (requester, target) pairs whose last FIR command is remembered.
 const MAX_FIR_COMMANDS: usize = 1024;
 
+/// The most media SSRCs whose last delivered request is remembered.
+const MAX_LAST_DELIVERED: usize = 1024;
+
 impl KeyFrameRequestInterceptor {
     /// An interceptor that delivers inbound PLI and FIR.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Delivers at most one key-frame request (PLI or FIR command) per media SSRC within
+    /// `interval`: one that comes sooner after the last delivered one for that SSRC is taken
+    /// out of its compound packet (see "A minimum interval" above). `Duration::ZERO`, the
+    /// default, delivers every request. libwebrtc's encoder takes one per 300 ms.
+    ///
+    /// ```
+    /// use rtci_interceptor::{KeyFrameRequestInterceptor, Registry, Slot};
+    /// use std::time::Duration;
+    ///
+    /// let chain = Registry::new()
+    ///     .with(
+    ///         Slot::KeyFrameRequests,
+    ///         KeyFrameRequestInterceptor::new().with_min_interval(Duration::from_millis(300)),
+    ///     )
+    ///     .build();
+    /// # let _ = chain;
+    /// ```
+    pub fn with_min_interval(mut self, interval: Duration) -> Self {
+        self.min_interval = interval;
+        self
     }
 }
 
@@ -186,6 +231,76 @@ impl KeyFrameRequestInterceptor {
         }
         *packets = kept;
     }
+
+    /// Whether a request for `ssrc` at `now` is delivered under the minimum interval, and if
+    /// so records it.
+    fn admit(&mut self, ssrc: u32, now: Instant) -> bool {
+        if self
+            .last_delivered
+            .get(&ssrc)
+            .is_some_and(|last| now.saturating_duration_since(*last) < self.min_interval)
+        {
+            return false;
+        }
+        if self.last_delivered.len() >= MAX_LAST_DELIVERED
+            && !self.last_delivered.contains_key(&ssrc)
+        {
+            self.last_delivered.clear();
+        }
+        self.last_delivered.insert(ssrc, now);
+        true
+    }
+
+    /// Takes out of a compound packet the PLIs and FIR commands that come within the minimum
+    /// interval of the last request delivered for their media SSRC
+    /// ([`Self::with_min_interval`]).
+    fn drop_requests_within_interval(
+        &mut self,
+        packets: &mut Vec<Box<dyn rtcp::Packet>>,
+        now: Instant,
+    ) {
+        if self.min_interval.is_zero()
+            || !packets.iter().any(|packet| {
+                packet.as_any().is::<PictureLossIndication>()
+                    || packet.as_any().is::<FullIntraRequest>()
+            })
+        {
+            return;
+        }
+        let mut kept: Vec<Box<dyn rtcp::Packet>> = Vec::with_capacity(packets.len());
+        for packet in packets.drain(..) {
+            if let Some(pli) = packet.as_any().downcast_ref::<PictureLossIndication>() {
+                if self.admit(pli.media_ssrc, now) {
+                    kept.push(packet);
+                }
+                continue;
+            }
+            let Some(fir) = packet.as_any().downcast_ref::<FullIntraRequest>() else {
+                kept.push(packet);
+                continue;
+            };
+            if fir.fir.is_empty() {
+                kept.push(packet);
+                continue;
+            }
+            let admitted: Vec<FirEntry> = fir
+                .fir
+                .iter()
+                .filter(|entry| self.admit(entry.ssrc, now))
+                .cloned()
+                .collect();
+            if admitted.len() == fir.fir.len() {
+                kept.push(packet);
+            } else if !admitted.is_empty() {
+                kept.push(Box::new(FullIntraRequest {
+                    sender_ssrc: fir.sender_ssrc,
+                    media_ssrc: fir.media_ssrc,
+                    fir: admitted,
+                }));
+            }
+        }
+        *packets = kept;
+    }
 }
 
 /// The FIR commands an endpoint sends (RFC 5104 section 4.3.1): each new command for a media
@@ -260,12 +375,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyFrameRequestInterceptor {
     type Time = Instant;
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+        let local = msg.message.custom::<LocalKeyFrameRequest>().is_some();
         if let Packet::Rtcp(packets) = &mut msg.message.packet
             && !packets.is_empty()
         {
             self.drop_repeated_firs(packets);
+            if !local {
+                self.drop_requests_within_interval(packets, msg.now);
+            }
             if packets.is_empty() && msg.message.attributes.is_empty() {
-                // The compound packet was a repeated FIR and nothing else.
+                // The compound packet was repeated or too early requests and nothing else.
                 return Ok(());
             }
         }
@@ -565,6 +684,117 @@ mod tests {
         }
         // Another stream has its own count.
         assert_eq!(0, commands.request(1, 3).fir[0].sequence_number);
+    }
+
+    fn pli_for(media_ssrc: u32) -> Box<dyn rtcp::Packet> {
+        Box::new(PictureLossIndication {
+            sender_ssrc: 1,
+            media_ssrc,
+        })
+    }
+
+    /// A compound packet arriving this many milliseconds after the start, and whether it is
+    /// a request of the engine's own.
+    type Arrival = (u64, Vec<Box<dyn rtcp::Packet>>, bool);
+
+    /// The number of key-frame requests (PLIs and FIR commands) the application gets from a
+    /// chain with `interceptor` as each compound packet arrives `at` its offset, marked as a
+    /// request of the engine's own when `local`.
+    fn requests_delivered_at(
+        interceptor: KeyFrameRequestInterceptor,
+        arrivals: Vec<Arrival>,
+    ) -> Vec<usize> {
+        let start = Instant::now();
+        let mut chain = Registry::new()
+            .with(Slot::KeyFrameRequests, interceptor)
+            .build();
+        let mut out = vec![];
+        for (at, packets, local) in arrivals {
+            let mut tagged = rtcp(packets);
+            tagged.now = start + Duration::from_millis(at);
+            if local {
+                tagged.message = tagged.message.with(Attribute::Custom(std::sync::Arc::new(
+                    LocalKeyFrameRequest::PacerDiscard,
+                )));
+            }
+            chain.handle_read(tagged).unwrap();
+            let mut requests = 0;
+            while let Some(read) = chain.poll_read() {
+                if let Packet::Rtcp(packets) = read.message.packet {
+                    for packet in packets {
+                        if packet.as_any().is::<PictureLossIndication>() {
+                            requests += 1;
+                        } else if let Some(fir) = packet.as_any().downcast_ref::<FullIntraRequest>()
+                        {
+                            requests += fir.fir.len();
+                        }
+                    }
+                }
+            }
+            out.push(requests);
+        }
+        out
+    }
+
+    /// RFC 4585 6.3.1.1 and RFC 5104 4.3.1.2 leave the reaction to the encoder: by default
+    /// every PLI is delivered, however close together.
+    #[test]
+    fn every_request_is_delivered_by_default() {
+        let out = requests_delivered_at(
+            KeyFrameRequestInterceptor::new(),
+            vec![
+                (0, vec![pli_for(2)], false),
+                (10, vec![pli_for(2)], false),
+                (20, vec![pli_for(2), fir_command(1, 2, 0)], false),
+            ],
+        );
+        assert_eq!(vec![1, 1, 2], out);
+    }
+
+    /// `with_min_interval`: at most one request per media SSRC within the interval, PLI and
+    /// FIR alike (libwebrtc's `EncoderRtcpFeedback`, 300 ms); another SSRC has its own; what
+    /// stands beside a dropped request stays; the engine's own requests always pass.
+    #[test]
+    fn a_minimum_interval_delivers_one_request_per_ssrc_within_it() {
+        let out = requests_delivered_at(
+            KeyFrameRequestInterceptor::new().with_min_interval(Duration::from_millis(300)),
+            vec![
+                (0, vec![pli_for(2)], false),
+                // Within 300 ms of it: neither a PLI nor a new FIR command for SSRC 2.
+                (100, vec![pli_for(2)], false),
+                (150, vec![fir_command(1, 2, 0)], false),
+                // SSRC 3 is another stream.
+                (150, vec![pli_for(3)], false),
+                // Two requests for SSRC 2 in one compound packet, once the interval is over:
+                // one is delivered.
+                (300, vec![pli_for(2), pli_for(2)], false),
+                // A request of the engine's own within the interval.
+                (310, vec![pli_for(2)], true),
+                (650, vec![fir_command(1, 2, 1)], false),
+            ],
+        );
+        assert_eq!(vec![1, 0, 0, 1, 1, 1, 1], out);
+
+        // A report beside a dropped request still goes on, no longer marked for delivery.
+        let mut interceptor =
+            KeyFrameRequestInterceptor::new().with_min_interval(Duration::from_millis(300));
+        let now = Instant::now();
+        let mut first = rtcp(vec![pli_for(2)]);
+        first.now = now;
+        interceptor.handle_read(first).unwrap();
+        assert!(interceptor.poll_read().is_some());
+        let mut second = rtcp(vec![rr(), pli_for(2)]);
+        second.now = now + Duration::from_millis(10);
+        interceptor.handle_read(second).unwrap();
+        let read = interceptor.poll_read().expect("the report stays");
+        match &read.message.packet {
+            Packet::Rtcp(packets) => {
+                assert_eq!(1, packets.len());
+                assert!(packets[0].as_any().is::<ReceiverReport>());
+            }
+            Packet::Rtp(_) => panic!("RTCP expected"),
+        }
+        assert!(!read.message.has(&Attribute::DeliverToApplication));
     }
 
     #[test]

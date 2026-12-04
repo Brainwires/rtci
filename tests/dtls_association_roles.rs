@@ -90,9 +90,9 @@ fn roles_are_kept(
          {answerer_role})"
     );
     // Neither peer gave its association up when it applied the other's description.
-    for i in 0..2 {
+    for (i, peer) in world.peers.iter_mut().enumerate() {
         assert_eq!(
-            world.peers[i].dtls_state(now),
+            peer.dtls_state(now),
             RTCDtlsTransportState::Connected,
             "{what}: peer {i}'s DTLS transport after the exchange"
         );

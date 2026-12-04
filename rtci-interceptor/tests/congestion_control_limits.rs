@@ -34,10 +34,16 @@ const REMOTE: u32 = 0x5E5E_5E5E;
 /// Each `FlowCodepoints` an estimator was told, in order.
 type CodepointsTold = Arc<Mutex<Vec<Vec<(u32, u8)>>>>;
 
+/// One pair of external bounds an estimator was told: (min, max).
+type Bounds = (Option<f64>, Option<f64>);
+
+/// One TMMBN packet: its sender SSRC and the (owner, bit rate, overhead) tuples it carries.
+type Tmmbn = (u32, Vec<(u32, u64, u16)>);
+
 /// What an estimator was told from outside.
 #[derive(Clone, Default)]
 struct Told {
-    bounds: Arc<Mutex<Vec<(Option<f64>, Option<f64>)>>>,
+    bounds: Arc<Mutex<Vec<Bounds>>>,
     round_trips: Arc<Mutex<Vec<Duration>>>,
     receiver_reports: Arc<Mutex<Vec<f64>>>,
     path_changes: Arc<Mutex<u32>>,
@@ -232,7 +238,7 @@ impl Harness {
 
     /// The TMMBN packets sent so far: the sender SSRC and the (owner, bit rate, overhead)
     /// tuples of each.
-    fn tmmbns(&self) -> Vec<(u32, Vec<(u32, u64, u16)>)> {
+    fn tmmbns(&self) -> Vec<Tmmbn> {
         self.sent_rtcp
             .iter()
             .filter_map(|packet| {

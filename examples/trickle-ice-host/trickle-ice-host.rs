@@ -61,7 +61,7 @@ static INDEX: &str = "examples/trickle-ice/index.html";
 // Messages from WebSocket handler
 #[derive(Debug)]
 enum WsMessage {
-    Offer(RTCSessionDescription),
+    Offer(Box<RTCSessionDescription>),
     IceCandidate(RTCIceCandidateInit),
 }
 
@@ -377,7 +377,7 @@ async fn run_main_loop() -> Result<()> {
 
                                         // Set remote description
                                         println!("Setting remote description {}", offer);
-                                        pc.set_remote_description(Instant::now(), offer)?;
+                                        pc.set_remote_description(Instant::now(), *offer)?;
 
                                         // Create answer
                                         let answer = pc.create_answer(None)?;
@@ -471,7 +471,7 @@ fn parse_ws_message(text: &str) -> Option<WsMessage> {
     if let Ok(offer) = serde_json::from_str::<RTCSessionDescription>(text)
         && !offer.sdp.is_empty()
     {
-        return Some(WsMessage::Offer(offer));
+        return Some(WsMessage::Offer(Box::new(offer)));
     }
 
     // Try to parse as ICE candidate

@@ -16,9 +16,23 @@ and decides, per benchmark:
   (relative) and ``separation_floor_ns`` (the integer resolution of criterion's bencher lines).
   This one does not depend on how fast the runner is: the noise band is the base's own spread in
   the same job. With two rounds a separation is only a suspect (``--suspects`` lists them, and
-  `scripts/bench-compare.sh` runs those benches for more rounds before the verdict);
+  `scripts/bench-compare.sh` runs those benches for more rounds before the verdict), and so is a
+  bench slower by the threshold rule in two rounds of one pair of binaries: the more rounds are
+  run with the functions laid out otherwise, and every round counts for both rules;
 * ``faster`` symmetrically; ``same`` otherwise; ``new`` when only the head has it and ``gone``
   when only the base does.
+
+A benchmark the base does not have is not compared with the base, so it is not guarded until a
+base has it: every branch of a release cycle may measure it as new against a base from before
+it was added (the SCTP benches of perf-1 went from 398 µs to 3.14 ms and then 3.75 ms over three
+runs, each "new"; `handoff/sctp-reassembly-regression.md`). `benches/recorded-figures.toml`
+records the figure such a benchmark had on a given kind of runner (operating system and
+machine), and a ``new`` benchmark with a figure recorded for this kind of runner is compared
+with it: ``slower`` (by ``recorded``) when the head's median exceeds the figure by more than
+``recorded_ratio`` (3x by default: hosted runners of one kind differ by up to 2x, and the
+figure was measured on another machine) and ``floor_ns``. An accepted-regression entry accepts
+it as it accepts any slower benchmark. New benchmarks without a recorded figure are listed in
+the summary as unguarded.
 
 Every benchmark name must be unique within a comparison: a name a round prints twice (two bench
 targets that name a benchmark alike) is bad input, exit status 2, since one of the two figures
@@ -28,7 +42,7 @@ the last was compared). `scripts/bench-compare.sh` writes a line ``bench-compare
 base tree's lines be renamed by `benches/renamed-benchmarks.toml` (a benchmark renamed by the
 head is compared with its old name in the base).
 
-A ``slower`` benchmark fails the job unless `benches/accepted-regressions.toml` has an entry for
+A ``slower`` benchmark (by any rule) fails the job unless `benches/accepted-regressions.toml` has an entry for
 it whose ``max_ratio`` covers the measured ratio and whose ``ledger`` id is a row of
 `docs/performance.md`: an accepted regression is a ledger decision, never a silent one. An entry
 that no longer matches a slower benchmark is reported as stale (remove it: the baseline moved).
@@ -38,7 +52,7 @@ measure"). Usage::
 
     python3 scripts/bench-compare.py --base base-1.txt base-2.txt --head head-1.txt head-2.txt \\
         [--allowlist benches/accepted-regressions.toml] [--ledger docs/performance.md] \\
-        [--renamed benches/renamed-benchmarks.toml] \\
+        [--renamed benches/renamed-benchmarks.toml] [--recorded benches/recorded-figures.toml] \\
         [--threshold 0.25] [--floor-ns 25] [--summary "$GITHUB_STEP_SUMMARY"]
 
 Exit status 1 when a benchmark is slower and not accepted, 2 on bad input (a benchmark name
@@ -49,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import platform
 import re
 import statistics
 import sys
@@ -69,6 +84,9 @@ DEFAULT_FLOOR_NS = 25.0
 DEFAULT_SEPARATION = 0.05
 DEFAULT_SEPARATION_FLOOR_NS = 3.0
 DEFAULT_SEPARATION_ROUNDS = 4
+# A new benchmark against its recorded figure (`benches/recorded-figures.toml`): measured on
+# another machine of the same kind, so beyond the 2x hosted runners of one kind differ by.
+DEFAULT_RECORDED_RATIO = 3.0
 
 
 def ratio_of(head: float, base: float) -> float:
@@ -199,6 +217,49 @@ def load_allowlist(text: str) -> list[Allowed]:
     return out
 
 
+@dataclass
+class Recorded:
+    """A figure a benchmark had on a kind of runner, for when the base does not have it."""
+
+    bench: str
+    ns: float
+    os: str
+    arch: str
+    sha: str
+    run: str
+    note: str = ""
+
+
+def runner_kind() -> tuple[str, str]:
+    """This machine's kind, as `benches/recorded-figures.toml` names it: (``linux``,
+    ``x86_64``), (``darwin``, ``arm64``), ..."""
+    return platform.system().lower(), platform.machine().lower()
+
+
+def load_recorded(text: str) -> list[Recorded]:
+    """Entries of `benches/recorded-figures.toml`: ``[[recorded]]`` tables with ``bench`` (an
+    exact name), ``ns``, ``os``, ``arch``, ``sha`` and ``run`` (where it was measured), and an
+    optional ``note``. A name recorded twice for one kind of runner is refused."""
+    data = tomllib.loads(text)
+    out = []
+    seen = set()
+    for index, entry in enumerate(data.get("recorded", [])):
+        missing = [key for key in ("bench", "ns", "os", "arch", "sha", "run") if key not in entry]
+        if missing:
+            raise ValueError(f"recorded entry {index + 1} lacks {', '.join(missing)}")
+        ns = float(entry["ns"])
+        if ns <= 0:
+            raise ValueError(f"recorded entry {index + 1} ({entry['bench']}): ns must be positive")
+        key = (str(entry["bench"]), str(entry["os"]).lower(), str(entry["arch"]).lower())
+        if key in seen:
+            raise ValueError(f"recorded entry {index + 1}: {key[0]} recorded twice for {key[1]} {key[2]}")
+        seen.add(key)
+        out.append(
+            Recorded(key[0], ns, key[1], key[2], str(entry["sha"]), str(entry["run"]), str(entry.get("note", "")))
+        )
+    return out
+
+
 LEDGER_ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 
@@ -233,8 +294,10 @@ class Result:
     rounds: list[float] = field(default_factory=list)
     # The trees are separated (see the module docstring), however many rounds there were.
     separated: str | None = None  # "slower" | "faster" | None
-    # Which rule decided a slower / faster verdict: "threshold" or "separation".
+    # Which rule decided a slower / faster verdict: "threshold" or "separation"; "recorded"
+    # for a new benchmark compared with its recorded figure (`base_ns` is that figure).
     by: str | None = None
+    recorded: Recorded | None = None
 
     @property
     def fails(self) -> bool:
@@ -255,18 +318,34 @@ def compare(
     separation: float = DEFAULT_SEPARATION,
     separation_floor_ns: float = DEFAULT_SEPARATION_FLOOR_NS,
     separation_rounds: int = DEFAULT_SEPARATION_ROUNDS,
+    recorded: list[Recorded] | None = None,
+    recorded_ratio: float = DEFAULT_RECORDED_RATIO,
+    kind: tuple[str, str] | None = None,
 ) -> list[Result]:
-    """One result per benchmark seen in either tree, slowest change first."""
+    """One result per benchmark seen in either tree, slowest change first. A benchmark only the
+    head has is compared with its figure in `recorded` for runners of `kind` (this machine's
+    by default), if it has one."""
     if not base_rounds or not head_rounds:
         raise ValueError("need at least one round of each tree")
     allowlist = allowlist or []
+    kind = kind or runner_kind()
+    figures = {r.bench: r for r in (recorded or []) if (r.os, r.arch) == kind}
     names = set().union(*base_rounds, *head_rounds)
     results = []
     for name in sorted(names):
         base = [r[name] for r in base_rounds if name in r]
         head = [r[name] for r in head_rounds if name in r]
         if not base:
-            results.append(Result(name, "new", head_ns=statistics.median(head)))
+            head_ns = statistics.median(head)
+            figure = figures.get(name)
+            result = Result(name, "new", head_ns=head_ns)
+            if figure is not None:
+                ratio = ratio_of(head_ns, figure.ns)
+                result = Result(name, "new", figure.ns, head_ns, ratio, by="recorded", recorded=figure)
+                if ratio > recorded_ratio and head_ns - figure.ns > floor_ns:
+                    result.verdict = "slower"
+                    accept(result, allowlist)
+            results.append(result)
             continue
         if not head:
             results.append(Result(name, "gone", base_ns=statistics.median(base)))
@@ -301,16 +380,22 @@ def compare(
             name, verdict, base_ns, head_ns, ratio, low, high, rounds=paired, separated=separated, by=by
         )
         if verdict == "slower":
-            for entry in allowlist:
-                if entry.matches(name):
-                    entry.used = True
-                    if ratio <= entry.max_ratio:
-                        result.accepted_by = entry
-                    break
+            accept(result, allowlist)
         results.append(result)
     order = {"slower": 0, "faster": 1, "same": 2, "new": 3, "gone": 4}
     results.sort(key=lambda r: (order[r.verdict], -(r.ratio or 0.0), r.name))
     return results
+
+
+def accept(result: Result, allowlist: list[Allowed]) -> None:
+    """The first allowlist entry naming a slower `result` is used, and accepts it up to its
+    ratio."""
+    for entry in allowlist:
+        if entry.matches(result.name):
+            entry.used = True
+            if result.ratio is not None and result.ratio <= entry.max_ratio:
+                result.accepted_by = entry
+            break
 
 
 def format_ns(value: float | None) -> str:
@@ -323,10 +408,22 @@ def format_ns(value: float | None) -> str:
     return f"{value:.0f} ns"
 
 
-def suspects(results: list[Result]) -> list[str]:
-    """Benchmarks whose trees are separated toward slower but that are not slower yet (too few
-    rounds): the ones to measure again."""
-    return [r.name for r in results if r.separated == "slower" and r.verdict != "slower"]
+def suspects(results: list[Result], separation_rounds: int = DEFAULT_SEPARATION_ROUNDS) -> list[str]:
+    """The benchmarks to measure again, with the code laid out otherwise, before the verdict:
+    those whose trees are separated toward slower but that are not slower yet (too few rounds),
+    and those slower by the threshold rule over fewer than `separation_rounds` rounds. Two rounds
+    of one pair of binaries repeat that pair's code layout: `SCTP/sack-duplicate-tsns` measured
+    x1.29 in both rounds of run 46895989309 and failed on the threshold rule there, while the
+    same SACK path (rtci 0.6.1's bde6acde, its release assembly 0.6.0's) went x1.16 / x1.22 in
+    two rounds and x1.00 / x0.93 in relinked ones (run 46895977788; row bench-6-layout). A cost
+    in the code stays beyond the threshold in every relinked round; a slowdown a new benchmark
+    shows against its recorded figure has no base to relink."""
+    return [
+        r.name
+        for r in results
+        if (r.separated == "slower" and r.verdict != "slower")
+        or (r.verdict == "slower" and r.by == "threshold" and len(r.rounds) < separation_rounds)
+    ]
 
 
 def report(
@@ -337,6 +434,7 @@ def report(
     separation: float = DEFAULT_SEPARATION,
     separation_floor_ns: float = DEFAULT_SEPARATION_FLOOR_NS,
     separation_rounds: int = DEFAULT_SEPARATION_ROUNDS,
+    recorded_ratio: float = DEFAULT_RECORDED_RATIO,
 ) -> tuple[str, list[str]]:
     """A markdown summary and the failure messages."""
     failures = []
@@ -363,10 +461,15 @@ def report(
         verdict = r.verdict
         if r.by == "separation":
             verdict += " (separated)"
+        elif r.by == "recorded" and r.verdict == "new":
+            verdict += f" (base: its recorded figure, run {r.recorded.run})"
         elif r.verdict == "same" and r.separated:
             verdict += f" (separated {r.separated}, too few rounds)"
         if r.verdict == "slower":
-            how = " (separated)" if r.by == "separation" else ""
+            how = {
+                "separation": " (separated)",
+                "recorded": f" than its recorded figure (run {r.recorded.run})" if r.recorded else "",
+            }.get(r.by or "", "")
             if r.accepted_by:
                 verdict = f"slower{how}, accepted ({r.accepted_by.ledger})"
             else:
@@ -377,11 +480,31 @@ def report(
     shown = len(lines) - 6
     same = sum(1 for r in results if r.verdict == "same")
     lines += ["", f"{len(results)} benchmarks: {shown} listed, the rest within {threshold * 50:.0f} % ({same} same in all)."]
+    unguarded = [r.name for r in results if r.verdict == "new" and r.recorded is None]
+    if unguarded:
+        lines += [
+            "",
+            f"New benchmarks without a figure recorded for this kind of runner ({len(unguarded)}): not "
+            "guarded until a base has them. Record their figures from this run in "
+            "`benches/recorded-figures.toml` (a later head beyond "
+            f"{recorded_ratio:.0f}x a figure fails):",
+        ]
+        lines += [f"- `{name}`" for name in unguarded]
 
     for r in results:
         if r.fails:
             entry = next((e for e in allowlist if e.matches(r.name)), None)
             beyond = f" (its allowlist entry accepts up to {entry.max_ratio:.2f}x)" if entry else ""
+            if r.by == "recorded" and r.recorded is not None:
+                failures.append(
+                    f"{r.name}: the base does not have it, and the head's median "
+                    f"{format_ns(r.head_ns)} is {r.ratio:.2f}x the figure recorded for it "
+                    f"({format_ns(r.recorded.ns)} at {r.recorded.sha[:12]}, run {r.recorded.run}; "
+                    f"beyond {recorded_ratio:.1f}x fails){beyond}; if accepted, add a ledger row "
+                    "(docs/performance.md) and an allowlist entry (benches/accepted-regressions.toml) "
+                    "naming it, and record the new figure"
+                )
+                continue
             how = ", every round of the head beyond every round of the base" if r.by == "separation" else ""
             failures.append(
                 f"{r.name}: slower by {(r.ratio - 1.0) * 100:.1f} % (ratio {r.ratio:.3f}, rounds "
@@ -429,9 +552,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--separation-floor-ns", type=float, default=DEFAULT_SEPARATION_FLOOR_NS)
     parser.add_argument("--separation-rounds", type=int, default=DEFAULT_SEPARATION_ROUNDS)
     parser.add_argument(
+        "--recorded",
+        type=Path,
+        default=ROOT / "benches" / "recorded-figures.toml",
+        help="figures of benchmarks by kind of runner, for those the base does not have",
+    )
+    parser.add_argument("--recorded-ratio", type=float, default=DEFAULT_RECORDED_RATIO)
+    parser.add_argument(
         "--suspects",
         action="store_true",
-        help="print only the benchmarks to measure again (separated, too few rounds), one per line",
+        help="print only the benchmarks to measure again (separated or slower, too few rounds), one per line",
     )
     parser.add_argument("--summary", type=Path, help="append the markdown summary here")
     parser.add_argument(
@@ -471,6 +601,7 @@ def main(argv: list[str] | None = None) -> int:
         head_rounds = [parse_bencher(p.read_text()) for p in args.head]
         allowlist = load_allowlist(args.allowlist.read_text()) if args.allowlist.exists() else []
         known = ledger_ids(args.ledger.read_text()) if args.ledger.exists() else set()
+        recorded = load_recorded(args.recorded.read_text()) if args.recorded.exists() else []
     except (OSError, ValueError, tomllib.TOMLDecodeError) as error:
         print(f"bench-compare: {error}", file=sys.stderr)
         return 2
@@ -485,12 +616,23 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     separation = (args.separation, args.separation_floor_ns, args.separation_rounds)
-    results = compare(base_rounds, head_rounds, args.threshold, args.floor_ns, allowlist, *separation)
+    results = compare(
+        base_rounds,
+        head_rounds,
+        args.threshold,
+        args.floor_ns,
+        allowlist,
+        *separation,
+        recorded=recorded,
+        recorded_ratio=args.recorded_ratio,
+    )
     if args.suspects:
-        for name in suspects(results):
+        for name in suspects(results, args.separation_rounds):
             print(name)
         return 0
-    summary, failures = report(results, allowlist, args.threshold, args.floor_ns, *separation)
+    summary, failures = report(
+        results, allowlist, args.threshold, args.floor_ns, *separation, recorded_ratio=args.recorded_ratio
+    )
     print("\n".join(machine_lines(results)))
     print(summary)
     if args.summary:

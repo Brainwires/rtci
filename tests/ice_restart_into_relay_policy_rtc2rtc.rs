@@ -188,8 +188,7 @@ impl World {
                     Self::deliver(&mut self.peers[j].pc, now, from, to, &data);
                 }
             }
-            for i in 0..2 {
-                let peer = &mut self.peers[i];
+            for (i, peer) in self.peers.iter_mut().enumerate() {
                 while let Some(event) = peer.pc.poll_event() {
                     moved = true;
                     match event {
@@ -311,9 +310,9 @@ fn connected_over_host() -> Result<World> {
         .pc
         .set_local_description(now, answer.clone())?;
     world.peers[0].pc.set_remote_description(now, answer)?;
-    for i in 0..2 {
-        for addr in world.peers[i].addrs.clone() {
-            world.peers[i].pc.add_local_candidate(Peer::host(addr)?)?;
+    for peer in world.peers.iter_mut() {
+        for addr in peer.addrs.clone() {
+            peer.pc.add_local_candidate(Peer::host(addr)?)?;
         }
     }
     world.run("the first connection", |w| {

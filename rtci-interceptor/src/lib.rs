@@ -13,7 +13,7 @@
 //! | [`RtcpSessionInterceptor`] | The endpoint's RTCP session: one CNAME and reporting identity, SR / RR / SDES / BYE, the timing of RFC 3550 6.3 and RFC 4585 3.5, every outbound RTCP packet in a compound packet (RFC 8108, RFC 5506) |
 //! | [`SenderReportInterceptor`] | Sender Reports (SR) for local streams on a fixed timer, for a chain built without the session |
 //! | [`ReceiverReportInterceptor`] | Receiver Reports (RR) on a fixed timer, for a chain built without the session |
-//! | [`KeyFrameRequestInterceptor`] | Delivers inbound PLI and FIR (each FIR command once) to the application |
+//! | [`KeyFrameRequestInterceptor`] | Delivers inbound PLI and FIR (each FIR command once; optionally at most one per media SSRC within a minimum interval) to the application |
 //!
 //! ## NACK (Negative Acknowledgement)
 //!

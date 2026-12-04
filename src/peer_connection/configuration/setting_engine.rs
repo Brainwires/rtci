@@ -564,6 +564,9 @@ pub struct SettingEngine {
     /// [`SettingEngineBuilder::with_ice_failed_without_end_of_candidates`]. `false` (the
     /// default) is W3C webrtc-pc 5.6.4's "failed".
     pub(crate) ice_failed_without_end_of_candidates: bool,
+    /// [`SettingEngineBuilder::with_ice_lite_keeps_unselected_candidates`]. `false` (the
+    /// default): a lite agent frees them (RFC 8445 section 8.3.2).
+    pub(crate) ice_lite_keeps_unselected_candidates: bool,
     /// A message over 16 KB is refused on an association without message interleaving
     /// (RFC 8831 section 6.6). `None` is the default, on.
     pub(crate) sctp_message_size_limit_without_interleaving: Option<bool>,
@@ -583,6 +586,9 @@ pub struct SettingEngine {
     pub(crate) dtls_connection_id_length: Option<usize>,
     /// [`SettingEngineBuilder::with_dtls_alpn`]: `true` when it is turned off.
     pub(crate) dtls_alpn_off: bool,
+    /// [`SettingEngineBuilder::with_dtls_srtp_server_preference`]: `true` when it is turned off
+    /// (the server follows the client's order).
+    pub(crate) dtls_srtp_client_preference: bool,
     /// [`SettingEngineBuilder::with_dtls_session_resumption`]: `true` when it is turned on.
     pub(crate) dtls_session_resumption: bool,
     /// [`SettingEngineBuilder::with_srtp_automatic_rekeying`]: `true` when it is turned off.
@@ -670,6 +676,8 @@ pub struct SettingEngine {
     /// How the DTLS client's retransmission timer starts
     /// ([`SettingEngineBuilder::with_dtls_flight_interval`]).
     pub(crate) dtls_flight_interval: DtlsFlightInterval,
+    /// [`SettingEngineBuilder::with_dtls_cookie_exchange`].
+    pub(crate) dtls_cookie_exchange: bool,
 }
 
 /// What an answer's `a=ice-options` line says of the `trickle` and `ice2` options
@@ -755,7 +763,12 @@ impl SettingEngine {
             turn_unauthenticated_allocations: false,
             gathering_before_local_description: false,
             candidates: Default::default(),
-            ice: Default::default(),
+            // RFC 8445 Section 12.1's MAY, taken: data before the selection
+            // (`SettingEngineBuilder::with_ice_data_before_nomination`).
+            ice: IceBehaviour {
+                send_data_before_nomination: true,
+                ..Default::default()
+            },
             multicast_dns: Default::default(),
             replay_protection: Default::default(),
             sdp_session_level_fingerprints: Default::default(),
@@ -799,6 +812,7 @@ impl SettingEngine {
             sctp_handshake_timers_back_off_rto: true,
             sctp_zero_window_renege: false,
             ice_failed_without_end_of_candidates: false,
+            ice_lite_keeps_unselected_candidates: false,
             sctp_message_size_limit_without_interleaving: Default::default(),
             data_channel_max_buffer_size: Default::default(),
             data_channel_send_before_ack: true,
@@ -833,6 +847,7 @@ impl SettingEngine {
             cryptex_required_on_every_bundled_section: Default::default(),
             dtls_connection_id_length: Default::default(),
             dtls_alpn_off: Default::default(),
+            dtls_srtp_client_preference: false,
             dtls_session_resumption: Default::default(),
             write_ssrc_attributes_for_simulcast: Default::default(),
             ecn: Default::default(),
@@ -847,6 +862,7 @@ impl SettingEngine {
             ice_options_in_media_sections: Default::default(),
             default_ice_pacing_omitted: Default::default(),
             dtls_flight_interval: Default::default(),
+            dtls_cookie_exchange: false,
             // Master's fields of the train-12 merge, at the value the derive gave them.
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
@@ -2186,6 +2202,32 @@ impl SettingEngineBuilder {
         self
     }
 
+    /// A lite agent ([`with_lite`](Self::with_lite)) keeps answering on its local candidates
+    /// that did not become the selected pair's (`true`).
+    ///
+    /// Off by default: three seconds after its selection (ICE Completed for a lite agent, RFC
+    /// 8445 section 8.2) a lite agent frees them, as section 8.3.2 allows ("A lite
+    /// implementation can free candidates that did not become selected candidates as soon as
+    /// ICE processing has reached the Completed state"): their pairs go, checks and data that
+    /// reach them are dropped unanswered, and no later description lists them; an ICE restart
+    /// takes them back. The three seconds are section 8.3.1's, for a peer whose selection may
+    /// still move. A full agent is not affected.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+    ///
+    /// let _setting_engine = SettingEngineBuilder::new()
+    ///     .with_lite(true)
+    ///     .with_ice_lite_keeps_unselected_candidates(true)
+    ///     .build();
+    /// ```
+    pub fn with_ice_lite_keeps_unselected_candidates(mut self, keep: bool) -> Self {
+        self.0.ice_lite_keeps_unselected_candidates = keep;
+        self
+    }
+
     /// Ta, the pacing of connectivity checks (RFC 8445 section 14.2), `None` for the default
     /// of 50 ms (never under 5 ms). A value other than the default is proposed to the peer as
     /// `a=ice-pacing` (RFC 8839 section 5.5) in every description, and both agents use the
@@ -2274,8 +2316,27 @@ impl SettingEngineBuilder {
 
     /// Lets data be sent on the best valid candidate pair before a pair is selected (RFC 8445
     /// section 12.1: "An ICE agent MAY send data on any valid pair before selected pairs have
-    /// been produced"). Off by default. With it a DTLS server answers a ClientHello that
-    /// arrives before the nomination does.
+    /// been produced"). On by default (off in the `StrictRfc` profile).
+    ///
+    /// The pair data goes on before the nomination is the transport's selected candidate pair
+    /// (W3C webrtc-pc: `getSelectedCandidatePair` is "the selected candidate pair on which
+    /// packets are sent", `connected` means it "has found a usable connection"): it is
+    /// announced with `OnSelectedCandidatePairChange`, the ICE transport is `connected`, and
+    /// the DTLS client starts its handshake on it, so the connection does not wait for the
+    /// nomination's round trip. The nomination (RFC 8445 section 8.1.1) then confirms the pair
+    /// (no second event) or moves to the pair it selects. libwebrtc does the same: its selected
+    /// connection is the best writable one, nominated or not
+    /// (`p2p/base/basic_ice_controller.cc` `ShouldSwitchConnection` / `ReadyToSend`), and its
+    /// transport state is `connected` once that connection is writable
+    /// (`p2p/base/p2p_transport_channel.cc` `ComputeIceTransportState`). `false` restores the
+    /// earlier form: nothing is sent and nothing announced before the nomination.
+    ///
+    /// Only a pair whose local candidate is not relayed carries data before the selection; a
+    /// relayed pair carries data once it is selected and its TURN channel is bound (RFC 8445
+    /// section 7.2.1 defers the channel until ICE completes, and a 1200-byte DTLS record as a
+    /// Send indication would exceed RFC 8656 section 3.7's 1280-byte path MTU). libwebrtc also
+    /// sends on a relayed connection before the nomination, as Send indications until its
+    /// channel is bound (`p2p/base/turn_port.cc` `TurnEntry::Send`).
     pub fn with_ice_data_before_nomination(mut self, enabled: bool) -> Self {
         self.0.ice.send_data_before_nomination = enabled;
         self
@@ -3032,6 +3093,37 @@ impl SettingEngineBuilder {
         self
     }
 
+    /// Whether the connection's DTLS server runs the cookie exchange before it answers a
+    /// ClientHello: a HelloVerifyRequest in DTLS 1.2 (RFC 6347 section 4.2.1), a
+    /// HelloRetryRequest with a cookie in DTLS 1.3 (RFC 9147 section 5.1). Off by default.
+    ///
+    /// The exchange proves that the client receives at the address it sends from, so that a
+    /// server answers no spoofed address with its large first flight. RFC 9147 section 5.1:
+    /// "If the server is being operated in an environment where amplification is not a
+    /// problem, e.g., where ICE [RFC8445] has been used to establish bidirectional
+    /// connectivity, the server MAY be configured not to perform a cookie exchange." A peer
+    /// connection's DTLS runs over ICE, and its DTLS server takes datagrams only from the
+    /// remote candidate of a valid pair (an address an ICE check of this agent was answered
+    /// from, by a holder of the peer's ICE password: RFC 8445 sections 7.2.5.3 and 12.2), so
+    /// the exchange proves nothing ICE has not, and costs a round trip on every handshake in
+    /// which this side is the server. libwebrtc's DTLS server never runs it: BoringSSL builds
+    /// no HelloVerifyRequest (`DTLS1_MT_HELLO_VERIFY_REQUEST` appears only in
+    /// `ssl/handshake_client.cc`), and `ssl/tls13_server.cc` `do_send_hello_retry_request`
+    /// says "Although a server could HelloRetryRequest with PAKEs to request a cookie, we
+    /// never do so" (BoringSSL `main` at `a003590712db258f80de823b660ee788589c98cf`, read
+    /// 2026-11-30).
+    ///
+    /// `true` (the `StrictRfc` behaviour profile) runs it on every new handshake, as RFC 9147
+    /// section 5.1's "The default SHOULD be that the exchange is performed" has a DTLS server
+    /// that knows nothing of its transport do; `rtci-dtls` used on its own does
+    /// (`dtls::config::ConfigBuilder::with_cookie_exchange`, on by default). A client is
+    /// prepared for the exchange either way (RFC 9147 section 5.1, "Clients MUST be prepared to
+    /// do a cookie exchange with every handshake").
+    pub fn with_dtls_cookie_exchange(mut self, cookie_exchange: bool) -> Self {
+        self.0.dtls_cookie_exchange = cookie_exchange;
+        self
+    }
+
     // SetICETCPMux enables ICE-TCP when set to a non-nil value. Make sure that
     // NetworkTypeTCP4 or NetworkTypeTCP6 is enabled as well.
     //pub fn SetICETCPMux(&mut self, tcpMux ice.TCPMux) {
@@ -3707,6 +3799,24 @@ impl SettingEngineBuilder {
     /// gives what was selected. `false` leaves the extension out.
     pub fn with_dtls_alpn(mut self, alpn: bool) -> Self {
         self.0.dtls_alpn_off = !alpn;
+        self
+    }
+
+    /// Whose order the engine follows as the DTLS server when the client's `use_srtp` offers
+    /// several SRTP protection profiles it supports. RFC 5764 section 4.1.1 leaves the choice
+    /// to the server ("a single SRTPProtectionProfile value that the server has chosen", one
+    /// the client offered). The default is `true`: the first of this engine's own profiles
+    /// ([`with_srtp_protection_profiles`](Self::with_srtp_protection_profiles), AES-GCM first
+    /// by default) that the client offered, as BoringSSL does and so Chrome as the server
+    /// (`ssl/extensions.cc::ext_srtp_parse_clienthello`). A browser client lists
+    /// AES_CM_128_HMAC_SHA1_80 first and AES-GCM after it (libwebrtc
+    /// `CryptoOptions::GetSupportedDtlsSrtpCryptoSuites`), so with this the association runs
+    /// AEAD_AES_256_GCM, whose per-packet protection costs about a third of AES-CM with
+    /// HMAC-SHA1 (docs/performance.md, row `srtp-server-preference`). `false` follows the
+    /// client's order, the rule of rtci 0.5 and earlier. As the DTLS client the server's
+    /// choice is taken whatever this says.
+    pub fn with_dtls_srtp_server_preference(mut self, server_preference: bool) -> Self {
+        self.0.dtls_srtp_client_preference = !server_preference;
         self
     }
 

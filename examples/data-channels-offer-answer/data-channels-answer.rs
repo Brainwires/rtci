@@ -45,7 +45,7 @@ struct Cli {
 // Commands from HTTP server to event loop
 enum Command {
     AddIceCandidate(RTCIceCandidateInit),
-    SetRemoteDescription(RTCSessionDescription),
+    SetRemoteDescription(Box<RTCSessionDescription>),
 }
 
 async fn signal_candidate(addr: &str, c: &RTCIceCandidateInit) -> Result<()> {
@@ -112,7 +112,9 @@ async fn remote_handler(
                 }
             };
 
-            let _ = cmd_tx.send(Command::SetRemoteDescription(sdp)).await;
+            let _ = cmd_tx
+                .send(Command::SetRemoteDescription(Box::new(sdp)))
+                .await;
 
             let mut response = Response::new(signal::http::empty());
             *response.status_mut() = StatusCode::OK;
@@ -298,7 +300,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     Command::SetRemoteDescription(sdp) => {
-                        if let Err(e) = peer_connection.set_remote_description(Instant::now(), sdp) {
+                        if let Err(e) = peer_connection.set_remote_description(Instant::now(), *sdp) {
                             eprintln!("Failed to set remote description: {}", e);
                         } else {
                             println!("Remote description (offer) set successfully");

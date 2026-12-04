@@ -51,7 +51,7 @@ const RTP_OUTBOUND_MTU: usize = 1200;
 
 enum PeerConnectionCommand {
     SetRemoteDescription(
-        RTCSessionDescription,
+        Box<RTCSessionDescription>,
         tokio::sync::oneshot::Sender<Result<RTCSessionDescription>>,
     ),
     AddTrack(SSRC, tokio::sync::oneshot::Sender<Result<RTCRtpSenderId>>),
@@ -133,7 +133,7 @@ async fn do_signaling(
     if let Err(err) = state
         .command_tx
         .send(PeerConnectionCommand::SetRemoteDescription(
-            offer,
+            Box::new(offer),
             response_tx,
         ))
         .await
@@ -597,7 +597,7 @@ async fn run(
                     Some(PeerConnectionCommand::SetRemoteDescription(offer, response_tx)) => {
                         // Set the remote SessionDescription
                         println!("Received Offer={}", offer);
-                        if let Err(err) = peer_connection.set_remote_description(Instant::now(), offer) {
+                        if let Err(err) = peer_connection.set_remote_description(Instant::now(), *offer) {
                             let _ = response_tx.send(Err(err.into()));
                             continue;
                         }

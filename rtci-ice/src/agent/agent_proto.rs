@@ -41,7 +41,11 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
     /// received on, not `0.0.0.0:port` / `[::]:port`. A datagram on an address that is no
     /// local candidate's is discarded with [`Error::ErrUnhandledStunpacket`].
     fn handle_read(&mut self, msg: TaggedBytesMut) -> Result<()> {
-        self.read_datagram(msg, None)
+        let now = msg.now;
+        let result = self.read_datagram(msg, None);
+        // A response that made a pair valid lets data go on it at once (Section 12.1).
+        self.update_preselection(self.clock.max(now));
+        result
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
@@ -96,6 +100,10 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
         if self.ice_deadline().is_some_and(|deadline| deadline <= now) {
             self.contact(now);
         }
+        if self.lite_free_at.is_some_and(|at| at <= now) {
+            self.lite_free_at = None;
+            self.free_unselected_local_candidates(now);
+        }
         Ok(())
     }
 
@@ -113,6 +121,7 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
             mdns_timeout,
             ice_timeout,
             self.previous_generation_deadline(),
+            self.lite_free_at,
         ]
         .into_iter()
         .flatten()
@@ -184,6 +193,20 @@ impl Agent {
             self.find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
         {
             self.handle_inbound_candidate_msg(local_index, msg)
+        } else if self.local_candidates.iter().any(|c| {
+            c.freed
+                && c.addr() == msg.transport.local_addr
+                && c.network_type().to_protocol() == msg.transport.transport_protocol
+        }) {
+            // RFC 8445 Section 8.3.2: the candidate was freed; what the peer still sends to it
+            // goes unanswered.
+            trace!(
+                "[{}]: dropped a datagram from {} to the freed candidate {}",
+                self.get_name(),
+                msg.transport.peer_addr,
+                msg.transport.local_addr
+            );
+            Ok(())
         } else {
             warn!(
                 "{}",

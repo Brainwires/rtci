@@ -33,10 +33,11 @@ Getting here took three fixes, each found by an initial measurement that showed 
 
 ## Fixed: per-record `SystemRandom`
 
-DTLS generates fresh randomness per record — the GCM explicit nonce (`crypto_gcm.rs`, RFC 5288
+DTLS generated fresh randomness per record — the GCM explicit nonce (`crypto_gcm.rs`, RFC 5288
 §3) and the CBC record IV (`crypto_cbc.rs`, RFC 5246 §6.2.3.2). Decryption does not, which is why
 only encryption had regressed, and why `aws-lc-rs` — faster everywhere else — was the worse of the
-two.
+two. (Since then the GCM explicit nonce is the record's epoch and sequence number,
+`record_explicit_nonce` in `src/crypto/mod.rs`; only the CBC IV is still drawn per record.)
 
 Before G3 that randomness came from `rand::rng()`, a thread-local ChaCha CSPRNG. After it, it went
 through `RTCRandom`, whose built-ins called the backend's `SystemRandom`, which reaches the

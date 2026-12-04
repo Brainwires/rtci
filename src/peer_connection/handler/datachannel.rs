@@ -2113,7 +2113,6 @@ mod tests {
                     "{role}: negotiated stream {stream_id} lost its data"
                 );
             }
-            drop(handler);
             assert_eq!(data_channels.len(), 3);
         }
     }
@@ -2219,7 +2218,6 @@ mod tests {
             while handler.poll_write().is_some() {}
             while handler.poll_event().is_some() {}
         }
-        drop(handler);
         assert_eq!(data_channels.len(), 0);
         assert_eq!(stats.peer_connection.data_channels_opened, 200);
         assert_eq!(stats.peer_connection.data_channels_closed, 200);

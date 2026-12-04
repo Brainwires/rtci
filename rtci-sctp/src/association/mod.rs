@@ -99,6 +99,27 @@ pub(crate) const MAX_PENDING_RECONFIG_REQUESTS: usize = 64;
 /// retransmission is answered again without being performed a second time.
 pub(crate) const MAX_COMPLETED_RECONFIG_REQUESTS: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    /// Streams visited by passes over every stream on this thread; see [`streams_walked`].
+    static STREAMS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a pass over `n` streams, every stream of the association: each such pass in the
+/// association's code calls it, so that the cost tests can bound how often a peer makes one
+/// happen (a pass per DATA chunk over 65,535 streams is 2^32 visits).
+fn walk_streams(n: usize) {
+    #[cfg(test)]
+    STREAMS_WALKED.with(|w| w.set(w.get() + n));
+    let _ = n;
+}
+
+/// Streams visited so far on this thread by passes over every stream ([`walk_streams`]).
+#[cfg(test)]
+pub(crate) fn streams_walked() -> usize {
+    STREAMS_WALKED.with(|w| w.get())
+}
+
 /// Re-configuration requests of this side's own that may wait for the one in flight to be
 /// answered (RFC 6525 5.1.1 has one in flight). Past it a peer's reset is still performed and
 /// answered, but this side's own direction is not reset in turn, and the application's
@@ -530,8 +551,6 @@ pub struct Association {
     all_streams_reset: Option<(u64, u64)>,
     /// Counts the changes of `StreamState::outgoing_reset_pending` and of `all_streams_reset`.
     reset_flag_clock: u64,
-    /// The streams whose outgoing reset `all_streams_reset` leaves pending.
-    all_streams_pending: usize,
     /// The streams that may have a Stream Sequence Number past 0 or an outgoing reset
     /// pending set on their own (a superset; see `Association::no_stream_touched`).
     maybe_touched: BTreeSet<StreamId>,
@@ -815,6 +834,8 @@ pub struct Association {
 
     pub(crate) stats: AssociationStats,
     ack_state: AckState,
+    /// What a reset of every stream visits, kept out of line (`reconfig::EveryStreamIndex`).
+    every_stream: Box<reconfig::EveryStreamIndex>,
 
     // for testing
     pub(crate) ack_mode: AckMode,
@@ -874,7 +895,6 @@ impl Default for Association {
             deferred_listing: FxHashMap::default(),
             all_streams_reset: None,
             reset_flag_clock: 0,
-            all_streams_pending: 0,
             maybe_touched: BTreeSet::new(),
             orphans_dropped: 0,
             last_orphan_tsn: None,
@@ -1015,6 +1035,7 @@ impl Default for Association {
 
             stats: AssociationStats::default(),
             ack_state: AckState::default(),
+            every_stream: Box::default(),
 
             // for testing
             ack_mode: AckMode::default(),
@@ -1366,6 +1387,7 @@ impl Association {
         self.mtu = mtu;
         self.pmdcs = mtu.saturating_sub(COMMON_HEADER_SIZE);
         self.max_payload_size = crate::config::max_payload_size_for_mtu(mtu);
+        walk_streams(self.streams.len());
         for s in self.streams.values_mut() {
             s.max_payload_size = self.max_payload_size;
         }
@@ -1850,6 +1872,7 @@ impl Association {
 
             self.close_all_timers();
 
+            walk_streams(self.streams.len());
             for si in self.streams.keys().cloned().collect::<Vec<u16>>() {
                 self.unregister_stream(si, reason.clone());
             }
@@ -1977,7 +2000,7 @@ impl Association {
             debug!("[{}] unregister_stream {}", self.side, stream_identifier);
             self.pending_queue.stream_closed(stream_identifier);
             if self.covered_by_all_streams_reset(&s) {
-                self.all_streams_pending -= 1;
+                self.every_stream.all_streams_pending -= 1;
             }
             self.closed_stream_bytes_dequeued
                 .insert(stream_identifier, s.bytes_dequeued);
@@ -5543,7 +5566,7 @@ impl Association {
         if let Some(old) = &replaced
             && self.covered_by_all_streams_reset(old)
         {
-            self.all_streams_pending -= 1;
+            self.every_stream.all_streams_pending -= 1;
         }
         let replaced_bytes = replaced.map_or(0, |old| old.get_num_bytes_in_reassembly_queue());
         self.pending_queue.stream_opened(stream_identifier);
@@ -7289,6 +7312,7 @@ impl Association {
         if s.generation == generation {
             self.maybe_touched.insert(id);
             self.numbering_dirty.insert(id);
+            self.every_stream.outgoing_numbered.insert(id);
             self.pending_queue.number_head(id, generation, |unordered| {
                 s.next_message_numbers(unordered)
             });
@@ -7919,6 +7943,82 @@ impl Association {
         }
         Ok(a.reconfig_requests.len())
     }
+
+    /// `streams` streams each holding a message the application has not read, then
+    /// `requests` requests of the peer for the reset of every stream, each kept for the streams
+    /// still to drain. Returns the requests kept.
+    pub(crate) fn bench_every_stream_requests_kept(
+        streams: u16,
+        requests: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        let base = a.peer_last_tsn;
+        for i in 0..streams {
+            a.handle_data(&Self::bench_message(base.wrapping_add(1 + u32::from(i)), i))?;
+        }
+        let cum = a.peer_last_tsn;
+        for k in 0..requests {
+            a.handle_reconfig(&Self::bench_reset_request(
+                cum.wrapping_add(1 + k),
+                cum,
+                vec![],
+            ))?;
+        }
+        Ok(a.reconfig_requests.len())
+    }
+
+    /// `streams` streams, then `rounds` rounds of: stream 0 sends a message, the peer asks for
+    /// the reset of every stream of this side's, this side asks the peer to perform it, and
+    /// the peer answers that it did. Returns the answers taken.
+    pub(crate) fn bench_every_stream_reset_answers(
+        streams: u16,
+        rounds: u32,
+        now: Instant,
+    ) -> Result<usize> {
+        let mut a = Self::bench_receiver(now)?;
+        a.peer_supports_reconfig = true;
+        a.cwnd = 1 << 20;
+        a.rwnd = 1 << 20;
+        let base = a.peer_last_tsn;
+        for i in 0..streams {
+            a.handle_data(&Self::bench_message(base.wrapping_add(1 + u32::from(i)), i))?;
+        }
+        let rsn = a.peer_last_tsn.wrapping_add(1);
+        let mut answers = 0;
+        for k in 0..rounds {
+            a.stream(0)?.write_sctp(
+                now,
+                &Bytes::from_static(b"x"),
+                PayloadProtocolIdentifier::Binary,
+            )?;
+            let _ = a.gather_outbound(now);
+            a.handle_reconfig(&ChunkReconfig {
+                param_a: Some(Box::new(
+                    crate::param::param_incoming_reset_request::ParamIncomingResetRequest {
+                        reconfig_request_sequence_number: rsn.wrapping_add(k),
+                        stream_identifiers: vec![],
+                    },
+                )),
+                param_b: None,
+            })?;
+            let _ = a.gather_outbound(now);
+            let _ = a.gather_outbound(now);
+            let Some(own) = a.reconfigs.keys().next().copied() else {
+                continue;
+            };
+            a.handle_reconfig(&ChunkReconfig {
+                param_a: Some(Box::new(ParamReconfigResponse {
+                    reconfig_response_sequence_number: own,
+                    result: ReconfigResult::SuccessPerformed,
+                    next_tsns: None,
+                })),
+                param_b: None,
+            })?;
+            answers += 1;
+        }
+        Ok(answers)
+    }
 }
 
 /// The Gap Ack Block offsets `blocks` cover, as sorted, disjoint, non-adjacent ranges. A block
@@ -7948,10 +8048,42 @@ fn gap_covers(coverage: &[(u16, u16)], offset: u32) -> bool {
         .is_some_and(|&(start, _)| u32::from(start) <= offset)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Writes (inserts and removes) to the map of walked ranges on this thread; see
+    /// [`walked_map_writes`].
+    static WALKED_MAP_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` writes to the map of ranges a SACK's Gap Ack Blocks walked ([`not_yet_walked`]).
+fn walked_map_write(n: usize) {
+    #[cfg(test)]
+    WALKED_MAP_WRITES.with(|w| w.set(w.get() + n));
+    let _ = n;
+}
+
+/// Writes to the map of walked ranges so far on this thread ([`walked_map_write`]).
+#[cfg(test)]
+pub(crate) fn walked_map_writes() -> usize {
+    WALKED_MAP_WRITES.with(|w| w.get())
+}
+
 /// The offsets of `start..=end` (none when Start is past End) that are not in `walked`, as
 /// ranges in ascending order; adds them to `walked`, which holds disjoint ranges by start.
+///
+/// A block inside one range walked already (a block repeated, as a peer may do as often as the
+/// chunk holds blocks) changes nothing and is answered without a write to the map or an
+/// allocation. Each such block cost a remove and an insert in the map and a vector: about 700
+/// instructions per block of `SCTP/sack-overlapping-blocks/{1000,4000}-x300` (300 blocks, 208,518
+/// instructions per SACK at 0.6.1 and 215,335 at 0.6.2 with this same source, the difference
+/// codegen or allocator state; `scripts/dev/sack-instr-count.sh`, run 47233808055).
 fn not_yet_walked(walked: &mut BTreeMap<u16, u16>, start: u16, end: u16) -> Vec<(u16, u16)> {
     if start > end {
+        return vec![];
+    }
+    if let Some((_, &e)) = walked.range(..=start).next_back()
+        && e >= end
+    {
         return vec![];
     }
     let mut pieces = vec![];
@@ -7978,6 +8110,7 @@ fn not_yet_walked(walked: &mut BTreeMap<u16, u16>, start: u16, end: u16) -> Vec<
         hi = hi.max(e);
         walked.remove(&s);
     }
+    walked_map_write(overlapping.len() + 1);
     if cursor <= u32::from(end) {
         pieces.push((cursor as u16, end));
     }

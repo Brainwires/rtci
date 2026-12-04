@@ -560,9 +560,11 @@ fn rtp_delivery(chain: Chain, count: u16) -> f64 {
     assert_eq!(
         sent,
         total,
-        "sender never connected: {:?} / {:?}",
+        "sender never connected: {:?} / {:?}; a: {:?}; b: {:?}",
         a.connection_state(),
-        b.connection_state()
+        b.connection_state(),
+        state_changes(&a),
+        state_changes(&b)
     );
     let seqs: HashSet<u16> = rtp_received(&b)
         .filter(|p| p.header.ssrc == ssrc)
@@ -590,6 +592,16 @@ fn rtp_delivery(chain: Chain, count: u16) -> f64 {
 #[test]
 #[ignore = "needs the real-network test environment (netem): scripts/test-env/run.sh"]
 fn nack_recovers_lost_rtp() {
+    // The engine's state changes and warnings, with wall-clock times: printed when the test
+    // fails (it went `failed` once in five runs, train 40 run 46832535889; its virtual-time twin
+    // `lossy_link_rtc2rtc.rs::a_call_over_five_percent_loss_stays_connected` does not). `RUST_LOG`
+    // overrides the filter.
+    let _ = env_logger::Builder::from_env(
+        env_logger::Env::default()
+            .default_filter_or("warn,rtci_ice::agent=info,rtci::peer_connection::internal=info"),
+    )
+    .is_test(true)
+    .try_init();
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _netem = Netem::set("delay 30ms 5ms loss 5%");
     let without = rtp_delivery(Chain::default(), 2000);

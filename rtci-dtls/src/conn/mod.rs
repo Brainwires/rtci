@@ -470,7 +470,7 @@ impl DTLSConn {
         self.replay_detector.clear();
         self.incoming_decrypted_packets.clear();
         self.incoming_encrypted_packets.clear();
-        self.fragment_buffer = FragmentBuffer::new();
+        self.fragment_buffer.clear();
         self.cache = HandshakeCache::new();
         self.closed = false;
         self.closed_by_peer = false;
@@ -675,7 +675,9 @@ impl DTLSConn {
                         retry_keys: self.retry_keys.take(),
                         now: self.state.clock,
                     };
-                    self.v13 = Some(Box::new(Conn13::server(cfg, body, start)));
+                    let mut v13 = Conn13::server(cfg, body, start);
+                    v13.share_reassembly_total(self.fragment_buffer.total());
+                    self.v13 = Some(Box::new(v13));
                     self.state.negotiated_version = Some(DtlsVersion::Dtls1_3);
                     self.current_retransmit_timer = None;
                     self.sync_dtls13();
@@ -742,6 +744,7 @@ impl DTLSConn {
                         client_hello_seq,
                         next_sequence.unwrap_or(0),
                     );
+                    v13.share_reassembly_total(self.fragment_buffer.total());
                     v13.set_next_receive_seq(message_seq);
                     v13.clock = self.state.clock;
                     v13.continue_retransmit_interval(self.current_retransmit_interval);
@@ -1093,6 +1096,37 @@ impl DTLSConn {
     /// on (a DTLS 1.3 ClientHello that answers a HelloRetryRequest has 1).
     pub(crate) fn start_reassembly_at(&mut self, message_sequence: u16) {
         self.fragment_buffer.start_at(message_sequence);
+    }
+
+    /// Counts the handshake fragment bytes this association holds in `total`, with those of the
+    /// other associations of its endpoint: those of DTLS 1.2 and, once DTLS 1.3 is in use (it
+    /// takes the same counter when it starts), those of DTLS 1.3.
+    pub(crate) fn share_reassembly_total(
+        &mut self,
+        total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        if let Some(v13) = &mut self.v13 {
+            v13.share_reassembly_total(total.clone());
+        }
+        self.fragment_buffer.share_total(total);
+    }
+
+    /// The handshake bytes this association holds for reassembly, of either version.
+    pub(crate) fn reassembly_bytes(&self) -> usize {
+        self.fragment_buffer.held() + self.v13.as_ref().map_or(0, |v13| v13.reassembly_bytes())
+    }
+
+    /// Drops the handshake message under reassembly that is least wanted, and returns the bytes
+    /// that freed (0 when nothing is held). DTLS 1.2 fragments go first: once DTLS 1.3 is in use
+    /// nothing reads them any more.
+    pub(crate) fn shed_reassembly(&mut self) -> usize {
+        match self.fragment_buffer.shed_least_wanted() {
+            0 => self
+                .v13
+                .as_mut()
+                .map_or(0, |v13| v13.shed_least_wanted_reassembly()),
+            freed => freed,
+        }
     }
 
     /// How often the handshake flight under way has been sent again: zero once the handshake

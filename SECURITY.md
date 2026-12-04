@@ -48,5 +48,10 @@ to report it to both.
 ## Scope
 
 In scope: every crate in this workspace, including how it handles untrusted network input from a
-remote peer, a TURN server, an mDNS responder or a signalling channel. Out of scope: the example
-programs (`examples/`) and test-only dependencies, which are not part of a released library.
+remote peer, a TURN server, an mDNS responder or a signalling channel, and the published
+`rtci-stream-driver` crate, whose source is in `examples/stream-driver/`. Out of scope: the other
+example programs in `examples/` and test-only dependencies, which are not part of a released
+library.
+
+For reviewers: [docs/security-review-brief.md](docs/security-review-brief.md) sets out the scope,
+the threat model, the attack surface and what has already been checked.

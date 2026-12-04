@@ -178,8 +178,8 @@ fn sdp_security_descriptions_are_not_used() -> Result<()> {
         peers.iter().all(|p| p.connected() && p.channel.is_some())
     })?;
     let now = world.now;
-    for i in 0..2 {
-        assert_eq!(world.peers[i].srtp_cipher(now), "SRTP_AEAD_AES_256_GCM");
+    for peer in world.peers.iter_mut() {
+        assert_eq!(peer.srtp_cipher(now), "SRTP_AEAD_AES_256_GCM");
     }
 
     let mut offerer = peer("10.0.0.1:5000")?;

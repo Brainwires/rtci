@@ -243,9 +243,9 @@ fn a_new_association_gets_new_tls_ids() -> Result<()> {
     // Applying the exchange reset both DTLS transports; a new handshake completes.
     let now = world.now;
     let written = [world.peers[0].written.len(), world.peers[1].written.len()];
-    for i in 0..2 {
+    for (i, peer) in world.peers.iter_mut().enumerate() {
         assert_eq!(
-            world.peers[i].dtls_state(now),
+            peer.dtls_state(now),
             RTCDtlsTransportState::Connecting,
             "peer {i}"
         );

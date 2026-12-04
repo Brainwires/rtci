@@ -678,3 +678,130 @@ fn the_answer_to_an_incoming_request_looks_each_generation_up_once() -> Result<(
     );
     Ok(())
 }
+
+/// 2,000 streams each holding a message the application has not read, then 60 Outgoing SSN
+/// Reset Requests of the peer for every stream, each performed and kept for the streams still
+/// to drain (S4 a). Each used to copy the 2,000 streams into its list (120,000 units for the
+/// 60, a few bytes of RE-CONFIG each); now each names them by when they began to drain, and
+/// costs what a request naming one stream does. Drained, the streams are reset by each
+/// request as before.
+#[test]
+fn an_every_stream_request_kept_for_streams_to_drain_copies_none_of_them() -> Result<()> {
+    const STREAMS: u16 = 2000;
+    const REQUESTS: u32 = 60;
+    let mut a = receiver();
+    let base = a.peer_last_tsn;
+    for i in 0..STREAMS {
+        a.handle_data(&message(base.wrapping_add(1 + u32::from(i)), i, 1))?;
+    }
+    let cum = a.peer_last_tsn;
+    let before = reset_work();
+    for k in 0..REQUESTS {
+        a.handle_reconfig(&outgoing(cum.wrapping_add(1 + k), cum, vec![]))?;
+    }
+    let work = reset_work() - before;
+    assert_eq!(
+        REQUESTS as usize,
+        a.reconfig_requests.len(),
+        "precondition: each kept"
+    );
+    assert_eq!(
+        REQUESTS as usize,
+        a.deferred_resets.len(),
+        "precondition: each kept for the streams to drain"
+    );
+    bound(
+        "60 every-stream requests kept for 2000 streams to drain",
+        work,
+        4 * REQUESTS as usize,
+        usize::from(STREAMS) * REQUESTS as usize,
+    );
+
+    for i in 0..STREAMS {
+        assert!(
+            a.stream(i)?.read_sctp()?.is_some(),
+            "precondition: stream {i} held its message"
+        );
+    }
+    assert!(
+        a.reconfig_requests.is_empty(),
+        "every request performed once its streams drained"
+    );
+    assert!(a.every_stream.drain_entered.is_empty() && a.deferred_listing.is_empty());
+    Ok(())
+}
+
+fn response(rsn: u32, result: ReconfigResult) -> ChunkReconfig {
+    chunk_of(ParamReconfigResponse {
+        reconfig_response_sequence_number: rsn,
+        result,
+        next_tsns: None,
+    })
+}
+
+/// 4,000 streams, one of which sends a message each round; each round the peer asks for the
+/// reset of every stream of this side's (an Incoming SSN Reset Request naming none), this
+/// side asks the peer to perform it (an Outgoing SSN Reset Request naming none), and the peer
+/// answers that it did (S4 b). Each answer used to visit the 4,000 streams; now it visits
+/// those it changes: the stream that sent.
+#[test]
+fn an_answer_to_the_reset_of_every_stream_visits_only_the_streams_it_changes() -> Result<()> {
+    const STREAMS: u16 = 4000;
+    const ROUNDS: u32 = 200;
+    let mut a = receiver();
+    a.peer_supports_reconfig = true;
+    let base = a.peer_last_tsn;
+    for i in 0..STREAMS {
+        a.handle_data(&message(base.wrapping_add(1 + u32::from(i)), i, 1))?;
+    }
+    let now = Instant::now();
+    let rsn = a.peer_last_tsn.wrapping_add(1);
+    let mut work = 0;
+    for k in 0..ROUNDS {
+        a.stream(0)?.write_sctp(
+            now,
+            &Bytes::from_static(b"x"),
+            PayloadProtocolIdentifier::Binary,
+        )?;
+        let _ = a.gather_outbound(now);
+        assert_eq!(
+            1, a.streams[&0].sequence_number,
+            "precondition: stream 0 sent"
+        );
+        a.handle_reconfig(&chunk_of(ParamIncomingResetRequest {
+            reconfig_request_sequence_number: rsn.wrapping_add(k),
+            stream_identifiers: vec![],
+        }))?;
+        let _ = a.gather_outbound(now);
+        let _ = a.gather_outbound(now);
+        assert!(
+            matches!(
+                &a.reconfig_in_flight,
+                Some(OwnRequest::OutgoingReset { streams, .. }) if streams.is_empty()
+            ),
+            "precondition: round {k}: the reset of every stream is in flight"
+        );
+        let own = *a.reconfigs.keys().next().expect("a request in flight");
+        let before = reset_work();
+        a.handle_reconfig(&response(own, ReconfigResult::SuccessPerformed))?;
+        work += reset_work() - before;
+        assert!(a.reconfigs.is_empty(), "round {k}: answered");
+        assert_eq!(
+            0, a.streams[&0].sequence_number,
+            "round {k}: the stream that sent starts over"
+        );
+        assert!(
+            a.streams
+                .values()
+                .all(|s| !s.reset_pending_under(a.all_streams_reset)),
+            "round {k}: no reset is pending"
+        );
+    }
+    bound(
+        "200 answers to the reset of every stream of 4000",
+        work,
+        8 * ROUNDS as usize,
+        usize::from(STREAMS) * ROUNDS as usize,
+    );
+    Ok(())
+}

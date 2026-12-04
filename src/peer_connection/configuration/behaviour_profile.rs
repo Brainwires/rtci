@@ -164,6 +164,9 @@ const BOTH_DEFAULT_PROFILE_FEATURES: () = ();
 
 #[cfg(all(feature = "chrome-defaults", feature = "performance-defaults"))]
 #[allow(clippy::let_unit_value)]
+// The deprecation warning is the point of this item (a plain build says so); a clippy run over
+// `--all-features` turns both features on on purpose and must not fail on it.
+#[cfg_attr(clippy, allow(deprecated))]
 const _: () = BOTH_DEFAULT_PROFILE_FEATURES;
 
 impl Default for BehaviourProfile {
@@ -473,10 +476,10 @@ governed_behaviours! {
         id: "ice.data-before-nomination",
         setting: "SettingEngineBuilder::with_ice_data_before_nomination",
         clause: "RFC 8445 12.1 (MAY)",
-        rfc: false => "false",
+        rfc: true => "true",
         chrome: true => "true",
         strict_rfc: false => "false",
-        chrome_source: "libwebrtc p2p/base/basic_ice_controller.cc::BasicIceController::ShouldSwitchConnection and ::ReadyToSend @ a222406d: the selected connection is the best one that is writable (or unreliable), nominated or not; p2p_transport_channel.cc::SwitchSelectedConnectionInternal then sends on it and nominates it",
+        chrome_source: "libwebrtc p2p/base/basic_ice_controller.cc::BasicIceController::ShouldSwitchConnection and ::ReadyToSend @ a222406d: the selected connection is the best one that is writable (or unreliable), nominated or not; p2p_transport_channel.cc::SwitchSelectedConnectionInternal then sends on it and nominates it, and ComputeIceTransportState is kConnected once it is writable. On in `Rfc` too (feat/fast-setup-3): RFC 8445 12.1 lets data go on a valid pair before the selection, and the pair it goes on is the W3C selected candidate pair, so the DTLS handshake starts without waiting for the nomination's round trip (tests/ice_data_before_selection_rtc2rtc.rs); relayed pairs excepted (RFC 8445 7.2.1, RFC 8656 3.7). `StrictRfc` waits for the nomination",
         evidence: Source,
         apply_setting: |b: SettingEngineBuilder, v| b.with_ice_data_before_nomination(v),
         read: |s: &SettingEngine| s.ice.send_data_before_nomination,
@@ -601,6 +604,18 @@ governed_behaviours! {
         evidence: Source,
         apply_setting: |b: SettingEngineBuilder, v| b.with_deterministic_ecdsa(v),
         read: |s: &SettingEngine| s.deterministic_ecdsa,
+    },
+    {
+        id: "dtls.cookie-exchange",
+        setting: "SettingEngineBuilder::with_dtls_cookie_exchange",
+        clause: "RFC 9147 5.1 (MAY under ICE; SHOULD by default), RFC 6347 4.2.1",
+        rfc: false => "false",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "BoringSSL ssl/tls13_server.cc::do_send_hello_retry_request @ a003590712db258f80de823b660ee788589c98cf (main, read 2026-11-30, re-read at 18d1ab4f10edab007a1d297deadef93d38e659b8 on 2026-12-02; \"Although a server could HelloRetryRequest with PAKEs to request a cookie, we never do so\"; a HelloRetryRequest only for a key share, need_hrr) and ssl/handshake_server.cc at the same revision (no HelloVerifyRequest: DTLS1_MT_HELLO_VERIFY_REQUEST appears only in ssl/handshake_client.cc, and a DTLS 1.3 ClientHello with a legacy cookie is refused with illegal_parameter); libwebrtc rtc_base/openssl_stream_adapter.cc @ cf19ca96a60c694cfc23bac3c08672bf904b9786 (main, 2026-11-30) installs no cookie callback (BoringSSL has none). Off in `Rfc` too: RFC 9147 5.1 names ICE as the environment where a server \"MAY be configured not to perform a cookie exchange\", and the peer connection's DTLS server takes datagrams only from the remote candidate of a valid pair (RFC 8445 12.2); one round trip less on each handshake this side serves (tests/dtls_cookie_exchange_rtc2rtc.rs). `StrictRfc` runs the exchange, RFC 9147 5.1's \"The default SHOULD be that the exchange is performed\"",
+        evidence: Source,
+        apply_setting: |b: SettingEngineBuilder, v| b.with_dtls_cookie_exchange(v),
+        read: |s: &SettingEngine| s.dtls_cookie_exchange,
     },
     // ---- JSEP / SDP ----
     {
@@ -1020,6 +1035,18 @@ governed_behaviours! {
         apply_media: |m: &mut MediaEngine, v| m.set_h264_literal_pdon(v),
         read: |m: &MediaEngine| m.h264_literal_pdon,
     },
+    {
+        id: "audio.default-maxptime",
+        setting: "MediaEngine::set_default_audio_maxptime",
+        clause: "RFC 9429 5.2.1, 5.3.1",
+        rfc: true => "true",
+        chrome: false => "false",
+        strict_rfc: true => "true",
+        chrome_source: "libwebrtc api/webrtc_sdp.cc @ a222406d (BuildRtpContentAttributes, lines 1205-1217) writes a=maxptime only as the smallest maxptime parameter of the section's codecs (\"Populate the maxptime attribute with the smallest maxptime of all codecs\"), and media/engine/webrtc_voice_engine.cc sets no such parameter on any codec, so Chromium's offers and answers carry none (no Chromium fixture in tests/fixtures/browser-sdp has one; Firefox's and WebKit's neither). The Rfc value writes RFC 9429's MUST line from the codecs (120 with Opus, RFC 7587 4.2). A peer without the line assumes Opus's 120 (RFC 7587 6.1), so both forms set the same limit. Performance: same as Rfc",
+        evidence: Source,
+        apply_media: |m: &mut MediaEngine, v| m.set_default_audio_maxptime(v),
+        read: |m: &MediaEngine| m.default_audio_maxptime,
+    },
     // ---- interceptors ----
     {
         id: "rtcp.t-rr-interval",
@@ -1067,7 +1094,7 @@ governed_behaviours! {
         chrome: false => "false",
         strict_rfc: false => "false",
         performance: true => "true",
-        performance_note: "RFC 3550 6.2: RTCP, feedback included, is 5% of the session bandwidth; the regular interval computed with what the congestion control feedback (sent and received, last 2 s) leaves is applied as a T_rr_interval (RFC 4585 3.5.3: suppression only), at most 5 s (RFC 4585 5). Measured with the next three rows, 30 s, a=rtcp-rsize: 24 kbit/s audio (38.5 kbit/s on the wire) RTCP 12.15% -> 4.49% of the media, without rsize 14.34% -> 6.06% (the minimal compound around each feedback packet is larger than the cadence counts); 100 kbit/s audio and video (203 kbit/s on the wire) 5.96% -> 2.75%. Cost: at 24 kbit/s one regular report every 5 s (report blocks 1.9/s -> 0.2/s, longest gap 657 ms -> 5.2 s); the circuit breaker's RTCP timeout (3 Td, Td at most 5 s) still holds. With RED on audio by default (RFC 2198, train 11) the 24 kbit/s call is 64.5 kbit/s on the wire: 7.46% -> 3.57%. The 5% is an average (RFC 3550 6.3.1 randomises each interval over [0.5, 1.5] and divides by e - 3/2 so that the long-run mean is the budget): over 10 s at 24 kbit/s (one to three regular reports) 200 seed pairs gave mean 4.74%, max 5.16%, 1% of draws above 5%; over 25 s mean 4.71%, max 4.89%; over 55 s max 4.83% (tests/rtcp_rate_trace_rtc2rtc.rs rtcp_share_over_seed_pairs, run 46064872094). Checked as the mean of 16 seeded draws on 10 s and of 4 on 25 s (the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average). Since rtp-12 (no MID after the first report: 4 octets fewer a packet) the 24 kbit/s call's RTCP sits at its floors (feedback every 500 ms, regular reports 5 s apart, about 222 octets/s) and the 25 s draws average 4.96%, one at 5.04% (run 46234749663)",
+        performance_note: "RFC 3550 6.2: RTCP, feedback included, is 5% of the session bandwidth; the regular interval computed with what the congestion control feedback (sent and received, last 2 s) leaves is applied as a T_rr_interval (RFC 4585 3.5.3: suppression only), at most 5 s (RFC 4585 5). Measured with the next three rows, 30 s, a=rtcp-rsize: 24 kbit/s audio (38.5 kbit/s on the wire) RTCP 12.15% -> 4.49% of the media, without rsize 14.34% -> 6.06% (the minimal compound around each feedback packet is larger than the cadence counts); 100 kbit/s audio and video (203 kbit/s on the wire) 5.96% -> 2.75%. Cost: at 24 kbit/s one regular report every 5 s (report blocks 1.9/s -> 0.2/s, longest gap 657 ms -> 5.2 s); the circuit breaker's RTCP timeout (3 Td, Td at most 5 s) still holds. With RED on audio by default (RFC 2198, train 11) the 24 kbit/s call is 64.5 kbit/s on the wire: 7.46% -> 3.57%. The 5% is an average (RFC 3550 6.3.1 randomises each interval over [0.5, 1.5] and divides by e - 3/2 so that the long-run mean is the budget): over 10 s at 24 kbit/s (one to three regular reports) 200 seed pairs gave mean 4.74%, max 5.16%, 1% of draws above 5%; over 25 s mean 4.71%, max 4.89%; over 55 s max 4.83% (tests/rtcp_rate_trace_rtc2rtc.rs rtcp_share_over_seed_pairs, run 46064872094). Checked as the mean of 16 seeded draws on 10 s and of 4 on 25 s (the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average). Since rtp-12 (no MID after the first report: 4 octets fewer a packet) the 24 kbit/s call's RTCP sits at its floors (feedback every 500 ms, regular reports 5 s apart, about 222 octets/s) and the 25 s draws average 4.96%, one at 5.04% (run 46234749663); the 60 s mean of 8 seeded calls was 0.05003 (run 46863158205). fix/rtcp-share-low-rate: the media sender counted the feedback it received 28 octets short (no UDP/IP) and sent regular reports every 2.5 s against its peer's 5 s, and the measured media left out the SRTP tag; with both counted (RFC 3550 6.2, RFC 3711 3.1) both sides report every 4 s and the RTCP is the 5% (rtci-interceptor rtcp_session::tests::congestion_feedback_received_counts_against_the_rtcp_budget_as_sent: 5.17% -> 5.00% computed, the realised mean a little under it, each report waiting for the next regular slot)",
         chrome_source: "libwebrtc modules/remote_bitrate_estimator/transport_sequence_number_feedback_generator.cc::OnSendBandwidthEstimateChanged @ a222406d: transport feedback is sized to 5% of the send estimate on its own, and rtcp_sender.cc::RTCPSender::ComputeTimeUntilNextReport spaces the reports by their fixed interval whatever the feedback takes",
         evidence: Source,
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.rtcp_congestion_feedback_in_budget = v,
@@ -1415,6 +1442,18 @@ governed_behaviours! {
         apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.nack_repair_backlog_bound = v,
         read: |o: &DefaultInterceptorOptions| o.nack_repair_backlog_bound,
     },
+    {
+        id: "keyframe.min-request-interval",
+        setting: "DefaultInterceptorOptions::key_frame_request_min_interval",
+        clause: "RFC 4585 6.3.1.1, RFC 5104 4.3.1.2",
+        rfc: None => "None",
+        chrome: Some(Duration::from_millis(300)) => "Some(300ms)",
+        strict_rfc: None => "None",
+        chrome_source: "libwebrtc video/encoder_rtcp_feedback.cc @ a222406d: kMinKeyframeSendIntervalMs = 300 (line 32, the default of the WebRTC-KeyframeInterval field trial, lines 45-48); EncoderRtcpFeedback::OnReceivedIntraFrameRequest (lines 54-84), which RTCPReceiver calls for a PLI and for a new FIR command alike, returns without asking the encoder when the last request it passed on for that stream (per SSRC with per-layer key frames, else per sender) is less than the interval old (lines 66-70). The RFCs leave the reaction to the encoder (RFC 4585 6.3.1.1: congestion control \"MAY restrict its ability to send an intra frame\"; RFC 5104 4.3.1.2: a FIR is answered \"as soon as possible\"), so Rfc delivers every request. Performance: same as Rfc",
+        evidence: Source,
+        apply_interceptors: |o: &mut DefaultInterceptorOptions, v| o.key_frame_request_min_interval = v,
+        read: |o: &DefaultInterceptorOptions| o.key_frame_request_min_interval,
+    },
 }
 
 /// Why a setting is not governed by the profiles.
@@ -1662,6 +1701,16 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "DTLS 1.2: ECDSA-AES128-GCM, RSA-AES128-GCM, ECDSA-CHACHA20. libwebrtc offers BoringSSL's \"DEFAULT:!NULL:!aNULL:!SHA256:!SHA384:!aECDH:!AESGCM+AES256:!aPSK:!3DES\" (rtc_base/openssl_stream_adapter.cc @ a222406d), the same AEAD suites in BoringSSL's order and the ECDHE CBC-SHA suites as well, which the engine leaves out (a hardening, kept in every profile); DTLS 1.3 (TLS_AES_128_GCM_SHA256 first) both offer",
     },
     NotGoverned {
+        setting: "DefaultInterceptorOptions::rtcp_max_feedback_delay",
+        class: NotGovernedClass::Same,
+        note: "None in every profile: RFC 4585 3.4 leaves T_max_fb_delay to the application (\"no values are defined in this document\"), and libwebrtc holds no feedback to discard: modules/rtp_rtcp/source/rtcp_sender.cc::RTCPSender::SendRTCP @ a222406d sends each NACK and PLI in a compound packet at once (rtp_rtcp_impl2.cc SendNack), with no Early-packet allowance",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_dtls_srtp_server_preference",
+        class: NotGovernedClass::Same,
+        note: "on: as the DTLS server the engine answers use_srtp with the first of its own profiles the client offered (RFC 5764 4.1.1 leaves the choice to the server), as libwebrtc's BoringSSL does (ssl/extensions.cc::ext_srtp_parse_clienthello @ 289645a4: \"Pick the server's most preferred profile\"); off follows the client's order",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_answering_dtls_role",
         class: NotGovernedClass::Same,
         note: "an answer to actpass takes the client role (a=setup:active), as libwebrtc",
@@ -1735,6 +1784,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         setting: "SettingEngineBuilder::with_lite",
         class: NotGovernedClass::Same,
         note: "full ICE, as a browser",
+    },
+    NotGoverned {
+        setting: "SettingEngineBuilder::with_ice_lite_keeps_unselected_candidates",
+        class: NotGovernedClass::Same,
+        note: "a lite agent only (no browser is one); freeing the unselected candidates three seconds after the selection, RFC 8445 8.3.2 MAY with 8.3.1's delay, in every profile",
     },
     NotGoverned {
         setting: "SettingEngineBuilder::with_remote_candidate_scopes",
@@ -1937,7 +1991,7 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
     NotGoverned {
         setting: "MediaEngine::set_audio_packet_time",
         class: NotGovernedClass::Same,
-        note: "no a=ptime / a=maxptime, as Chromium (fixtures)",
+        note: "no a=ptime, as Chromium (fixtures); the a=maxptime written when the application sets none is the governed row audio.default-maxptime",
     },
     NotGoverned {
         setting: "MediaEngine::set_header_extension_encryption",

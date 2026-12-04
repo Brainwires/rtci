@@ -1142,6 +1142,250 @@ fn test_candidates_gathered_together_give_ipv6_a_head_start() {
     );
 }
 
+/// RFC 8421 Section 4 for candidates added one at a time (RFC8421-4-1, -4-3, -5-2): with the
+/// gathering's addresses given first (`plan_local_candidate_addresses`), the candidates take
+/// the head-start order (`Hi = (1 + 2) / 1 = 3`: both IPv6 addresses, then IPv4) whatever order
+/// they arrive in, IPv4 first here; the TCP candidates on those addresses follow the same
+/// order; a candidate outside the plan ranks past the reserved ranks; every priority is unique
+/// (RFC 8445 Section 5.1.2.1) and none changes once given.
+#[test]
+fn rfc8421_4_candidates_added_one_at_a_time_take_the_head_start_order_of_their_plan() {
+    let local_preference = |c: &Candidate| (c.priority() >> 8) & 0xffff;
+    let addresses: Vec<IpAddr> = ["192.0.2.1", "2001:db8::1", "2001:db8::2"]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+    let mut a = Agent::new(Instant::now(), Arc::new(config(true)), provider()).unwrap();
+    a.plan_local_candidate_addresses(&addresses);
+    let mut given = Vec::new();
+    for ip in &addresses {
+        assert!(
+            a.add_local_candidate(candidate(
+                "udp",
+                &ip.to_string(),
+                1000,
+                TcpType::Unspecified
+            ))
+            .unwrap()
+        );
+        // Ranked on arrival; nothing ranked earlier changes.
+        given.push(a.local_candidates.last().unwrap().priority());
+        for (c, p) in a.local_candidates.iter().zip(&given) {
+            assert_eq!(c.priority(), *p);
+        }
+    }
+    assert_eq!(
+        a.local_candidates
+            .iter()
+            .map(|c| (c.address().to_owned(), local_preference(c)))
+            .collect::<Vec<_>>(),
+        vec![
+            ("192.0.2.1".to_owned(), 65533),
+            ("2001:db8::1".to_owned(), 65535),
+            ("2001:db8::2".to_owned(), 65534),
+        ],
+        "IPv6 first by family, with its head start"
+    );
+    // The TCP candidates on the same addresses, IPv4 first again: the plan's order.
+    for ip in &addresses {
+        assert!(
+            a.add_local_candidate(candidate("tcp", &ip.to_string(), 2000, TcpType::Passive))
+                .unwrap()
+        );
+    }
+    let other_pref = |address: &str| {
+        a.local_candidates
+            .iter()
+            .find(|c| c.network_type().is_tcp() && c.address() == address)
+            .map(|c| c.local_preference() - (4 << 13))
+            .unwrap()
+    };
+    assert_eq!(other_pref("2001:db8::1"), 8191);
+    assert_eq!(other_pref("2001:db8::2"), 8190);
+    assert_eq!(other_pref("192.0.2.1"), 8189);
+    // Outside the plan: past the reserved ranks.
+    assert!(
+        a.add_local_candidate(candidate("udp", "192.0.2.9", 1000, TcpType::Unspecified))
+            .unwrap()
+    );
+    let late = a.local_candidates.last().unwrap();
+    assert!(local_preference(late) < 65533, "{}", local_preference(late));
+    let mut priorities: Vec<u32> = a.local_candidates.iter().map(|c| c.priority()).collect();
+    priorities.sort_unstable();
+    priorities.dedup();
+    assert_eq!(
+        priorities.len(),
+        a.local_candidates.len(),
+        "unique priorities"
+    );
+
+    // Without the plan the same arrivals alternate from the first one: IPv4 keeps 65535.
+    let mut b = Agent::new(Instant::now(), Arc::new(config(true)), provider()).unwrap();
+    for ip in &addresses {
+        b.add_local_candidate(candidate(
+            "udp",
+            &ip.to_string(),
+            1000,
+            TcpType::Unspecified,
+        ))
+        .unwrap();
+    }
+    assert_eq!(local_preference(&b.local_candidates[0]), 65535);
+}
+
+/// RFC 8445 Section 5.2 for candidates added together on a lite agent: a dual-stack lite host
+/// gives each candidate the RFC 6724 precedence form (IPv6 `::/0` 40, IPv4 35), the IPv4
+/// candidate added first included. (Before, the batch's ranks skipped that form.)
+#[test]
+fn rfc8445_5_2_a_lite_agents_candidates_added_together_take_the_precedence_form() {
+    let cfg = AgentConfig {
+        lite: true,
+        candidate_types: vec![CandidateType::Host],
+        ..config(false)
+    };
+    let mut a = Agent::new(Instant::now(), Arc::new(cfg), provider()).unwrap();
+    let added = a
+        .add_local_candidates(vec![
+            candidate("udp", "192.0.2.1", 1000, TcpType::Unspecified),
+            candidate("udp", "2001:db8::1", 1000, TcpType::Unspecified),
+        ])
+        .unwrap();
+    assert_eq!(added, vec![true, true]);
+    let local_preference = |i: usize| (a.local_candidates[i].priority() >> 8) & 0xffff;
+    assert_eq!(local_preference(1), (40 << 8) | 255, "IPv6, rank 0");
+    assert_eq!(local_preference(0), (35 << 8) | 254, "IPv4, rank 1");
+}
+
+/// Delivers `m` to the agent's local candidate `local` from `from`.
+fn deliver_to(a: &mut Agent, now: Instant, m: &Message, local: &str, from: &str) -> Result<()> {
+    a.handle_read(TaggedBytesMut {
+        now,
+        transport: TransportContext {
+            local_addr: addr(local),
+            peer_addr: addr(from),
+            ecn: None,
+            transport_protocol: TransportProtocol::UDP,
+        },
+        message: BytesMut::from(&m.raw[..]),
+    })
+}
+
+/// A lite agent (two host candidates, LOCAL and `OTHER`) whose full peer nominated the pair on
+/// LOCAL at `now`.
+fn lite_agent_selected_on_local(now: Instant, cfg: AgentConfig) -> Agent {
+    let cfg = AgentConfig {
+        lite: true,
+        candidate_types: vec![CandidateType::Host],
+        ..cfg
+    };
+    let mut a = Agent::new(now, Arc::new(cfg), provider()).unwrap();
+    a.add_local_candidate(host(addr(LOCAL))).unwrap();
+    a.add_local_candidate(host(addr(LITE_OTHER))).unwrap();
+    a.add_remote_candidate(host(addr(REMOTE_A))).unwrap();
+    a.start_connectivity_checks(now, false, REMOTE_UFRAG.to_owned(), REMOTE_PWD.to_owned())
+        .unwrap();
+    let nominating = peer_request(
+        &a,
+        vec![
+            Box::new(AttrControlling(1)),
+            Box::new(PriorityAttr(1000)),
+            Box::new(UseCandidateAttr::new()),
+        ],
+    );
+    deliver(&mut a, now, &nominating, REMOTE_A).unwrap();
+    assert_eq!(
+        a.get_selected_candidate_pair().map(|(l, _)| l.addr()),
+        Some(addr(LOCAL))
+    );
+    let _ = sent(&mut a);
+    a
+}
+
+const LITE_OTHER: &str = "192.168.0.5:1000";
+
+fn freed_events(a: &mut Agent) -> Vec<SocketAddr> {
+    let mut out = vec![];
+    while let Some(e) = a.poll_event() {
+        if let Event::LocalCandidateFreed(c) = e.event {
+            out.push(c.addr());
+        }
+    }
+    out
+}
+
+/// RFC 8445 Section 8.3.2 (RFC8445-8.3.2-1): "A lite implementation can free candidates that
+/// did not become selected candidates as soon as ICE processing has reached the Completed
+/// state". Three seconds after its selection (Section 8.3.1's delay) the lite agent frees the
+/// other local candidate: `LocalCandidateFreed`, its pair gone from the list, a check that
+/// reaches it unanswered, not signalled any more; the selected pair keeps answering. Before
+/// the three seconds the other candidate still answers. An ICE restart takes it back.
+#[test]
+fn rfc8445_8_3_2_a_lite_agent_frees_the_candidates_that_were_not_selected() {
+    let now = Instant::now();
+    let mut a = lite_agent_selected_on_local(now, config(false));
+    let on_other = |a: &Agent| {
+        a.candidate_pairs
+            .iter()
+            .any(|p| a.local_candidates[p.local_index].addr() == addr(LITE_OTHER))
+    };
+    let check = |a: &Agent| {
+        peer_request(
+            a,
+            vec![Box::new(AttrControlling(1)), Box::new(PriorityAttr(1000))],
+        )
+    };
+
+    // Within the delay: the other candidate answers.
+    let early = now + Duration::from_secs(2);
+    run(&mut a, now, early);
+    let m = check(&a);
+    deliver_to(&mut a, early, &m, LITE_OTHER, REMOTE_A).unwrap();
+    assert_eq!(sent(&mut a).len(), 1, "answered before the delay");
+    assert!(on_other(&a), "the check put a pair on the other candidate");
+    assert!(freed_events(&mut a).is_empty());
+
+    // After it: freed.
+    let later = now + Duration::from_secs(4);
+    run(&mut a, early, later);
+    assert_eq!(freed_events(&mut a), vec![addr(LITE_OTHER)]);
+    assert!(!on_other(&a), "the freed candidate's pairs are gone");
+    let (local, _) = a.get_selected_candidate_pair().unwrap();
+    assert_eq!(local.addr(), addr(LOCAL));
+    let m = check(&a);
+    deliver_to(&mut a, later, &m, LITE_OTHER, REMOTE_A).unwrap();
+    assert!(
+        sent(&mut a).is_empty(),
+        "a check to the freed candidate goes unanswered"
+    );
+    let m = check(&a);
+    deliver_to(&mut a, later, &m, LOCAL, REMOTE_A).unwrap();
+    assert_eq!(sent(&mut a).len(), 1, "the selected pair answers");
+    assert_eq!(
+        a.get_local_candidates_to_signal()
+            .iter()
+            .map(|c| c.addr())
+            .collect::<Vec<_>>(),
+        vec![addr(LOCAL)]
+    );
+
+    // An ICE restart keeps the local candidates: the freed one is the new generation's.
+    a.restart(later, String::new(), String::new(), true)
+        .unwrap();
+    assert_eq!(a.get_local_candidates_to_signal().len(), 2);
+    assert!(a.local_candidates.iter().all(|c| !c.freed));
+}
+
+/// `Agent::set_lite_keeps_unselected_candidates`: nothing is freed.
+#[test]
+fn a_lite_agent_told_to_keep_its_candidates_frees_none() {
+    let now = Instant::now();
+    let mut a = lite_agent_selected_on_local(now, config(false));
+    a.set_lite_keeps_unselected_candidates(true);
+    run(&mut a, now, now + Duration::from_secs(10));
+    assert!(freed_events(&mut a).is_empty());
+    assert_eq!(a.get_local_candidates_to_signal().len(), 2);
+}
+
 /// RFC 6544 Section 4.2: TCP candidates with the same type preference and direction-pref have
 /// a unique other-pref; a single one keeps 8191.
 #[test]
@@ -1793,15 +2037,73 @@ fn test_data_can_be_sent_on_a_valid_pair_before_the_nomination() {
         .unwrap();
     assert!(a.media_path().is_none(), "no valid pair yet");
     run_answering(&mut a, now, now + Duration::from_secs(1), |_, _| true);
-    assert!(a.get_selected_candidate_pair().is_none());
+    assert!(
+        a.get_nominated_candidate_pair().is_none(),
+        "nothing nominated"
+    );
     let path = a.media_path().expect("the best valid pair");
     assert_eq!(path.peer_addr, addr(REMOTE_B));
     assert_eq!(path.local_addr, addr(LOCAL));
     assert!(a.accepts_data(datagram(LOCAL, REMOTE_A)));
+    // The pair data goes on is the W3C selected candidate pair, announced, and the agent is
+    // connected (W3C webrtc-pc: "found a usable connection").
+    assert_eq!(
+        a.get_selected_candidate_pair().map(|(_, r)| r.addr()),
+        Some(addr(REMOTE_B))
+    );
+    assert_eq!(a.state(), ConnectionState::Connected);
+    let mut changes = 0;
+    while let Some(e) = a.poll_event() {
+        if let Event::SelectedCandidatePairChange(_, remote) = e.event {
+            assert_eq!(remote.addr(), addr(REMOTE_B));
+            changes += 1;
+        }
+    }
+    assert_eq!(changes, 1, "the pair data goes on is announced once");
 
-    // The nomination decides from then on, whatever the priorities.
+    // The nomination decides from then on, whatever the priorities: another pair, announced.
     nominate(&mut a, now + Duration::from_secs(1), REMOTE_A);
     assert_eq!(a.media_path().unwrap().peer_addr, addr(REMOTE_A));
+    assert_eq!(
+        a.get_nominated_candidate_pair().map(|(_, r)| r.addr()),
+        Some(addr(REMOTE_A))
+    );
+    let mut moved = false;
+    while let Some(e) = a.poll_event() {
+        if let Event::SelectedCandidatePairChange(_, remote) = e.event {
+            moved = remote.addr() == addr(REMOTE_A);
+        }
+    }
+    assert!(moved, "the nominated pair is announced");
+}
+
+/// The nomination of the pair data already goes on before the selection confirms it: it is
+/// nominated (`SelectedCandidatePairNominated`), no second `SelectedCandidatePairChange`.
+#[test]
+fn test_the_nomination_of_the_pair_in_use_confirms_it_without_a_change() {
+    let now = Instant::now();
+    let cfg = AgentConfig {
+        send_data_before_nomination: true,
+        ..config(false)
+    };
+    let mut a = bare_agent(now, cfg);
+    a.add_remote_candidate(host(addr(REMOTE_A))).unwrap();
+    a.start_connectivity_checks(now, false, REMOTE_UFRAG.to_owned(), REMOTE_PWD.to_owned())
+        .unwrap();
+    run_answering(&mut a, now, now + Duration::from_secs(1), |_, _| true);
+    assert!(a.get_nominated_candidate_pair().is_none());
+    assert!(a.get_selected_candidate_pair().is_some());
+    nominate(&mut a, now + Duration::from_secs(1), REMOTE_A);
+    assert!(a.get_nominated_candidate_pair().is_some());
+    let (mut changes, mut nominated) = (0, 0);
+    while let Some(e) = a.poll_event() {
+        match e.event {
+            Event::SelectedCandidatePairChange(..) => changes += 1,
+            Event::SelectedCandidatePairNominated(..) => nominated += 1,
+            _ => {}
+        }
+    }
+    assert_eq!((changes, nominated), (1, 1));
 }
 
 // --- RFC 8489 Sections 6.3.1, 6.3.3, 7 and 9.1.3: the Binding transactions of ICE ---

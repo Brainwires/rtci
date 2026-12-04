@@ -23,6 +23,8 @@ mod agent_nat_1to1_test;
 #[cfg(test)]
 mod agent_nomination_test;
 #[cfg(test)]
+mod agent_nomination_wait_test;
+#[cfg(test)]
 mod agent_open_rows_test;
 #[cfg(test)]
 mod agent_ported_test;
@@ -293,6 +295,30 @@ pub(crate) const MAX_PREVIOUS_GENERATION_TRANSACTIONS: usize = 16;
 /// previous generation's checks established it).
 pub(crate) const RETIRED_MEDIA_PATH_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a lite agent's selected pair has held before it frees the candidates that did not
+/// become selected ones (RFC 8445 Section 8.3.2 allows it "as soon as ICE processing has
+/// reached the Completed state"). The three seconds of Section 8.3.1, whose reason holds for a
+/// lite agent's peer too: "The three-second delay handles cases when aggressive nomination is
+/// used, and the selected pairs can quickly change after ICE has completed". libwebrtc, the
+/// usual full peer of a lite one, nominates its own selected connection towards a lite agent
+/// (`p2p/base/basic_ice_controller.cc` `GetUseCandidateAttr`, semi-aggressive mode: "Remote is
+/// in LITE ICE AND |conn| is the selected_connection"), and that connection may change while
+/// its checks go on. A new selected pair starts the wait over.
+pub(crate) const LITE_FREE_DELAY: Duration = Duration::from_secs(3);
+
+/// The local candidates whose local preferences must differ (RFC 8445 Section 5.1.2.1, RFC
+/// 6544 Section 4.2): type, component, TCP or not, TCP direction.
+pub(crate) type RankGroup = (CandidateType, u16, bool, TcpType);
+
+pub(crate) fn rank_group(c: &Candidate) -> RankGroup {
+    (
+        c.candidate_type(),
+        c.component(),
+        c.network_type().is_tcp(),
+        c.tcp_type(),
+    )
+}
+
 /// Most early requests remembered: one per (local, remote) address pair, so this bounds how
 /// many paths a peer can have probed before its description arrives.
 pub(crate) const MAX_EARLY_REQUESTS: usize = 16;
@@ -438,6 +464,12 @@ pub enum Event {
     ///
     /// Media should be sent on this pair from now on.
     SelectedCandidatePairChange(Box<Candidate>, Box<Candidate>),
+    /// The pair data already went on before the nomination
+    /// ([`AgentConfig::send_data_before_nomination`]: it was announced with
+    /// [`Event::SelectedCandidatePairChange`]) was selected by the nomination (RFC 8445
+    /// Section 8.1.1), local and remote candidate: the pair in use did not change, so no
+    /// second `SelectedCandidatePairChange` comes; it is now nominated.
+    SelectedCandidatePairNominated(Box<Candidate>, Box<Candidate>),
     /// Emitted when the ICE role switches due to a role conflict (RFC 8445 §7.3.1.1).
     /// The bool is `true` if the agent is now controlling, `false` if now controlled.
     RoleChange(bool),
@@ -467,6 +499,16 @@ pub enum Event {
     /// RFC 8489 Section 9.1.4 has the transaction signal "an integrity protection violation"
     /// instead of a timeout. The pair fails as it would on a timeout; the event says why.
     IntegrityViolation(Box<Candidate>, Box<Candidate>),
+    /// A lite agent freed this local candidate (RFC 8445 Section 8.3.2: "A lite
+    /// implementation can free candidates that did not become selected candidates as soon as
+    /// ICE processing has reached the Completed state"): it did not become the selected pair's,
+    /// its pairs are gone (each with `CandidatePairRemoved`), checks and data that reach it are
+    /// dropped unanswered, and no later description of this session signals it. The agent keeps
+    /// the candidate itself, and the next ICE restart (which keeps the local candidates unless
+    /// told otherwise) takes it back into the new generation: the socket under it stays open
+    /// as long as the application means to restart on it. See
+    /// [`Agent::set_lite_keeps_unselected_candidates`].
+    LocalCandidateFreed(Box<Candidate>),
 }
 
 /// An [`Event`] together with the instant its condition was observed at.
@@ -495,8 +537,8 @@ pub(crate) enum HeldFailure {
     /// The checking timeout (`disconnected_timeout + failed_timeout`) passed with nothing left
     /// that could produce a selected pair.
     CheckingTimeout,
-    /// Consent expired on the selected pair (RFC 7675 Section 5.1) and no pair is left to
-    /// check.
+    /// Consent expired on the pair in use, selected or, before the nomination, the one data
+    /// goes on (RFC 7675 Section 5.1), and no pair is left to check.
     ConsentExpired,
     /// The nomination failed (RFC 8445 Section 7.2.5.3.4, `FailedNomination::FailChecklist`):
     /// the checklist is Failed.
@@ -553,6 +595,17 @@ pub struct Agent {
     /// When the controlling agent nominated `nominated_pair`.
     pub(crate) nomination_started: Option<Instant>,
     pub(crate) selected_pair: Option<usize>,
+    /// The pair data goes on before any pair is selected, with
+    /// [`AgentConfig::send_data_before_nomination`] (RFC 8445 Section 12.1): the "selected
+    /// candidate pair" of W3C webrtc-pc until the nomination selects one. See
+    /// [`Agent::update_preselection`].
+    pub(crate) preselected_pair: Option<usize>,
+    /// When the next consent request on `preselected_pair` goes (RFC 7675 Section 5.1: data
+    /// goes on the pair, so its consent is kept fresh).
+    pub(crate) preselected_consent_at: Option<Instant>,
+    /// Whether a pair was selected in this ICE session (since the last `start`): Section 12.1
+    /// lets data go on a valid pair only "before selected pairs have been produced".
+    pub(crate) selection_produced: bool,
     /// The selected pair's path at the moment an ICE restart was applied, kept until the
     /// restart selects a pair (or the agent fails or closes). See [`Agent::media_path`].
     pub(crate) previous_media_path: Option<MediaPath>,
@@ -722,6 +775,18 @@ pub struct Agent {
     pub(crate) hold_local_candidates_until_conveyed: bool,
     /// [`AgentConfig::path_mtu`].
     pub(crate) path_mtu: Option<usize>,
+    /// The addresses of a gathering in RFC 8421 Section 4's order
+    /// ([`Agent::plan_local_candidate_addresses`]): candidates on them come one at a time and
+    /// are ranked in this order.
+    pub(crate) rank_plan: Vec<IpAddr>,
+    /// For each rank group ([`rank_group`]) a candidate of which came since the plan: the rank
+    /// reserved for each address of the plan, `None` once given out.
+    pub(crate) rank_plan_groups: Vec<(RankGroup, Vec<Option<u16>>)>,
+    /// [`Agent::set_lite_keeps_unselected_candidates`].
+    pub(crate) lite_keeps_unselected_candidates: bool,
+    /// A lite agent with a selected pair: when it frees the candidates that did not become
+    /// selected ones (RFC 8445 Section 8.3.2), [`LITE_FREE_DELAY`] after the selection.
+    pub(crate) lite_free_at: Option<Instant>,
     /// [`AgentConfig::software`], resolved: `None` sends no SOFTWARE attribute.
     pub(crate) software: Option<String>,
 
@@ -861,6 +926,9 @@ impl Agent {
             declined_nominations: Vec::new(),
             nomination_started: None,
             selected_pair: None,
+            preselected_pair: None,
+            preselected_consent_at: None,
+            selection_produced: false,
             previous_media_path: None,
             retired_media_path: None,
             previous_generation: None,
@@ -1018,6 +1086,10 @@ impl Agent {
             send_data_before_nomination: config.send_data_before_nomination,
             hold_local_candidates_until_conveyed: config.hold_local_candidates_until_conveyed,
             path_mtu: config.path_mtu,
+            rank_plan: Vec::new(),
+            rank_plan_groups: Vec::new(),
+            lite_keeps_unselected_candidates: false,
+            lite_free_at: None,
             software: match &config.software {
                 None => Some(DEFAULT_SOFTWARE.to_owned()),
                 Some(s) if s.is_empty() => None,
@@ -1543,17 +1615,54 @@ impl Agent {
     }
 
     /// Adds local candidates gathered together: those without a priority or a rank of their
-    /// own are ranked first as RFC 8421 Section 4 recommends for a dual-stack host (an IPv6
-    /// head start, then the families alternating; see
-    /// [`rank_local_candidates`]), around the ranks
-    /// of the candidates the agent holds, and then each is added as by
+    /// own are ranked as RFC 8421 Section 4 recommends for a dual-stack host (an IPv6 head
+    /// start, then the families alternating; see [`Agent::plan_local_candidate_addresses`]),
+    /// around the ranks of the candidates the agent holds, and then each is added as by
     /// [`Agent::add_local_candidate`], whose results are returned in order.
-    pub fn add_local_candidates(&mut self, mut candidates: Vec<Candidate>) -> Result<Vec<bool>> {
-        crate::candidate::assign_dual_stack_ranks(&self.local_candidates, &mut candidates);
+    pub fn add_local_candidates(&mut self, candidates: Vec<Candidate>) -> Result<Vec<bool>> {
+        let addresses: Vec<IpAddr> = candidates
+            .iter()
+            .filter(|c| c.priority_override == 0 && c.local_preference_rank.is_none())
+            .map(|c| c.base_addr().ip())
+            .collect();
+        self.plan_local_candidate_addresses(&addresses);
         candidates
             .into_iter()
             .map(|c| self.add_local_candidate(c))
             .collect()
+    }
+
+    /// The local addresses of a gathering, before their candidates come one at a time (a
+    /// driver binds its sockets, then adds a host candidate for each; the engine adds TCP and
+    /// server-reflexive candidates on those addresses later): the candidates on these
+    /// addresses (by base) that have neither a priority nor a rank of their own are ranked in
+    /// RFC 8421 Section 4's order of the addresses, whatever order they come in.
+    ///
+    /// RFC 8421 Section 4: "Implementations should prioritize IPv6 candidates by putting some
+    /// of them first in the intermingled checklist", `Hi = (N_4 + N_6) / N_4` of them, and then
+    /// the families alternate; each family keeps the order given. A priority once signalled
+    /// does not change (RFC 8838: a trickled candidate is not trickled again), so the agent
+    /// cannot rank a candidate ahead of one it has ranked already: it reserves, in each group
+    /// of candidates whose local preferences must differ (RFC 8445 Section 5.1.2.1), one rank
+    /// per address of the plan, the group's most preferred free ones, when the group's first
+    /// candidate after the plan comes. A candidate on an address outside the plan is ranked as
+    /// [`Agent::add_local_candidate`] ranks it, past the reserved ranks. A new plan replaces
+    /// the previous one; candidates ranked already keep their ranks.
+    ///
+    /// One address keeps 65535 (Section 5.1.2.1: "When there is only a single IP address, this
+    /// value SHOULD be set to 65535").
+    pub fn plan_local_candidate_addresses(&mut self, addresses: &[IpAddr]) {
+        let mut unique: Vec<IpAddr> = Vec::new();
+        for ip in addresses {
+            if !unique.contains(ip) {
+                unique.push(*ip);
+            }
+        }
+        self.rank_plan = crate::candidate::dual_stack_order(unique.len(), |i| unique[i].is_ipv6())
+            .into_iter()
+            .map(|i| unique[i])
+            .collect();
+        self.rank_plan_groups.clear();
     }
 
     /// Gives a local candidate that has neither a priority nor a rank of its own a local
@@ -1562,43 +1671,26 @@ impl Agent {
     /// that have the same type, the local preference MUST be unique for each one"; RFC 6544
     /// Section 4.2 says the same of a TCP candidate's other-pref).
     ///
-    /// Candidates are ranked in the order they are added, the two address families
-    /// interleaved (RFC 8421 Section 4): the family of the first candidate of a type takes the
-    /// even ranks, the other family the odd ones, so neither family's candidates are all
-    /// checked before the other's. The first candidate keeps the largest value (65535), as
-    /// Section 5.1.2.1 asks of an agent with one address. A priority that has been signalled
-    /// never changes, which is why a later candidate cannot go ahead of an earlier one: an
-    /// application that wants IPv6 first adds its candidates together with
-    /// [`Agent::add_local_candidates`] (RFC 8421's IPv6 head start), adds an IPv6 candidate
-    /// first, or ranks candidates itself with [`Candidate::set_local_preference_rank`].
-    fn rank_local_candidate(&self, c: &mut Candidate) {
+    /// A candidate on an address of the plan ([`Agent::plan_local_candidate_addresses`]) takes
+    /// the rank reserved for that address: RFC 8421 Section 4's order, IPv6 first. Others are
+    /// ranked in the order they are added, the two address families interleaved (RFC 8421
+    /// Section 4): the family of the first candidate of a type takes the even ranks, the other
+    /// family the odd ones, so neither family's candidates are all checked before the other's.
+    /// The first candidate keeps the largest value (65535), as Section 5.1.2.1 asks of an agent
+    /// with one address. A priority that has been signalled never changes, which is why a later
+    /// candidate cannot go ahead of an earlier one: an application that adds candidates one at
+    /// a time and wants RFC 8421's IPv6 head start gives the addresses first
+    /// ([`Agent::plan_local_candidate_addresses`]), adds the candidates together
+    /// ([`Agent::add_local_candidates`]), or ranks candidates itself with
+    /// [`Candidate::set_local_preference_rank`].
+    fn rank_local_candidate(&mut self, c: &mut Candidate) {
         if c.priority_override != 0 || c.local_preference_rank.is_some() {
             return;
         }
-        let same_group = |other: &&Candidate| {
-            other.candidate_type() == c.candidate_type()
-                && other.component() == c.component()
-                && other.network_type().is_tcp() == c.network_type().is_tcp()
-                && other.tcp_type() == c.tcp_type()
-                // (A lite agent's ranked candidates carry their priority as an override.)
-                && (other.priority_override == 0 || other.local_preference_rank.is_some())
+        let rank = match self.planned_rank(c) {
+            Some(rank) => rank,
+            None => self.arrival_rank(c),
         };
-        let ranked: Vec<&Candidate> = self.local_candidates.iter().filter(same_group).collect();
-        let is_v6 = |x: &Candidate| x.network_type().is_ipv6();
-        let parity = match ranked.first() {
-            Some(first) if is_v6(first) != is_v6(c) => 1u16,
-            _ => 0,
-        };
-        let mut rank = parity;
-        while ranked
-            .iter()
-            .any(|other| other.local_preference_rank.unwrap_or(0) == rank)
-        {
-            match rank.checked_add(2) {
-                Some(next) => rank = next,
-                None => break,
-            }
-        }
         c.local_preference_rank = Some(rank);
 
         // RFC 8445 Section 5.2: "If an ICE lite agent is dual-stack or IPv6-only, the local
@@ -1628,12 +1720,90 @@ impl Agent {
         }
     }
 
+    /// The ranks taken in `c`'s group: those of the local candidates the agent ranked (or the
+    /// application did), a lite agent's ranked candidates included (they carry their priority
+    /// as an override).
+    fn taken_ranks(&self, group: RankGroup) -> Vec<u16> {
+        self.local_candidates
+            .iter()
+            .filter(|other| {
+                rank_group(other) == group
+                    && (other.priority_override == 0 || other.local_preference_rank.is_some())
+            })
+            .filter_map(|other| other.local_preference_rank)
+            .collect()
+    }
+
+    /// The rank the plan ([`Agent::plan_local_candidate_addresses`]) reserved for `c`'s
+    /// address in its group, the group's ranks reserved at its first candidate since the plan.
+    /// `None` when `c`'s address is not in the plan or its rank was given out.
+    fn planned_rank(&mut self, c: &Candidate) -> Option<u16> {
+        let position = self
+            .rank_plan
+            .iter()
+            .position(|ip| *ip == c.base_addr().ip())?;
+        let group = rank_group(c);
+        if !self.rank_plan_groups.iter().any(|(g, _)| *g == group) {
+            let taken = self.taken_ranks(group);
+            let mut reserved = Vec::with_capacity(self.rank_plan.len());
+            let mut rank = 0u16;
+            while reserved.len() < self.rank_plan.len() {
+                if !taken.contains(&rank) {
+                    reserved.push(Some(rank));
+                }
+                rank = rank.checked_add(1)?;
+            }
+            self.rank_plan_groups.push((group, reserved));
+        }
+        let (_, reserved) = self
+            .rank_plan_groups
+            .iter_mut()
+            .find(|(g, _)| *g == group)?;
+        reserved.get_mut(position)?.take()
+    }
+
+    /// The rank of a candidate outside the plan: the next free one of its family's parity, past
+    /// the ranks the plan reserved in its group.
+    fn arrival_rank(&self, c: &Candidate) -> u16 {
+        let group = rank_group(c);
+        let same_group = |other: &&Candidate| {
+            rank_group(other) == group
+                // (A lite agent's ranked candidates carry their priority as an override.)
+                && (other.priority_override == 0 || other.local_preference_rank.is_some())
+        };
+        let ranked: Vec<&Candidate> = self.local_candidates.iter().filter(same_group).collect();
+        let reserved: Vec<u16> = self
+            .rank_plan_groups
+            .iter()
+            .filter(|(g, _)| *g == group)
+            .flat_map(|(_, ranks)| ranks.iter().flatten().copied())
+            .collect();
+        let is_v6 = |x: &Candidate| x.network_type().is_ipv6();
+        let parity = match ranked.first() {
+            Some(first) if is_v6(first) != is_v6(c) => 1u16,
+            _ => 0,
+        };
+        let mut rank = parity;
+        while reserved.contains(&rank)
+            || ranked
+                .iter()
+                .any(|other| other.local_preference_rank.unwrap_or(0) == rank)
+        {
+            match rank.checked_add(2) {
+                Some(next) => rank = next,
+                None => break,
+            }
+        }
+        rank
+    }
+
     /// RFC 8445 Section 5.2: "If a host is IPv6 or dual stack, the local preference value
     /// SHOULD be set to the precedence value for IP addresses ... If a host is IPv4 only, the
     /// local preference value SHOULD be set to 65535." Whether the host is IPv6 or dual stack
     /// is judged from the candidates the agent holds when `c` is ranked, `c` included (not
     /// from the configured network types, which by default allow IPv6 on any host): an
-    /// IPv6 candidate, or an IPv4 one beside held IPv6 ones.
+    /// IPv6 candidate, or an IPv4 one beside held IPv6 ones or beside an IPv6 address of the
+    /// gathering's plan ([`Agent::plan_local_candidate_addresses`]).
     ///
     /// Candidates come one at a time, and a signalled priority does not change (re-ranking
     /// would need the candidates conveyed again): an IPv4-only host's candidates keep 65535
@@ -1648,6 +1818,9 @@ impl Agent {
                 .local_candidates
                 .iter()
                 .any(|other| other.network_type().is_ipv6())
+            // A gathering's addresses given beforehand say it too
+            // (`plan_local_candidate_addresses`).
+            || self.rank_plan.iter().any(IpAddr::is_ipv6)
     }
 
     /// Applies the 1:1 NAT mapping to a host candidate the application adds. With a `Host`
@@ -1800,7 +1973,10 @@ impl Agent {
             && self
                 .find_local_candidate(msg.transport.local_addr, msg.transport.transport_protocol)
                 .is_none();
-        self.read_datagram(msg, mdns_socket.then_some(destination))
+        let now = msg.now;
+        let result = self.read_datagram(msg, mdns_socket.then_some(destination));
+        self.update_preselection(self.clock.max(now));
+        result
     }
 
     /// The host's network may have changed: it woke from sleep, a link came up or changed, an
@@ -2393,7 +2569,9 @@ impl Agent {
     pub fn get_local_candidates_to_signal(&self) -> Vec<Candidate> {
         self.local_candidates
             .iter()
-            .filter(|c| c.candidate_type() != CandidateType::PeerReflexive && !c.withdrawn)
+            .filter(|c| {
+                c.candidate_type() != CandidateType::PeerReflexive && !c.withdrawn && !c.freed
+            })
             .cloned()
             .collect()
     }
@@ -2764,6 +2942,19 @@ impl Agent {
         self.tie_breaker
     }
 
+    /// A lite agent keeps answering on the local candidates that did not become the selected
+    /// pair's (`true`). Off by default: once the selected pair has held for three seconds
+    /// (ICE Completed, RFC 8445 Section 8.2), a lite agent frees them (Section 8.3.2: "A lite
+    /// implementation can free candidates that did not become selected candidates as soon as
+    /// ICE processing has reached the Completed state"; see [`Event::LocalCandidateFreed`]).
+    /// Turned on, a wait already running frees nothing. A full agent is not affected.
+    pub fn set_lite_keeps_unselected_candidates(&mut self, keep: bool) {
+        self.lite_keeps_unselected_candidates = keep;
+        if keep {
+            self.lite_free_at = None;
+        }
+    }
+
     /// Whether this agent is a lite implementation.
     pub fn is_lite(&self) -> bool {
         self.lite
@@ -2995,19 +3186,104 @@ impl Agent {
 
     /// The best valid pair's path, when data may be sent before a pair is selected. A lite
     /// agent has no valid pair before a nomination (Section 12.1.1).
+    ///
+    /// Only pairs whose local candidate is not relayed carry data before the selection: a
+    /// relayed pair carries data once it is selected, when its TURN channel is bound. RFC 8445
+    /// Section 7.2.1 has an agent defer binding channels until ICE completes ("it is
+    /// RECOMMENDED that the agent defer creation of a TURN channel until ICE completes"), and
+    /// without the channel data would go as Send indications, where a 1200-byte DTLS record
+    /// exceeds the 1280-byte path MTU RFC 8656 Section 3.7 has a TURN client assume over IPv6
+    /// ("the application MUST assume a Path MTU (PMTU) of 1280 bytes"). A relay-only
+    /// connection starts its data at the selection, as without this setting.
     fn valid_media_path(&self) -> Option<MediaPath> {
+        let pair = &self.candidate_pairs[self.best_pre_selection_pair()?];
+        Some(self.path_of(pair.local_index, pair.remote_index))
+    }
+
+    /// The pair [`Agent::valid_media_path`] sends on: with
+    /// [`AgentConfig::send_data_before_nomination`], the highest-priority valid pair whose
+    /// local candidate is not relayed (a learned one counts as its base's type), whose consent
+    /// has not expired, and that was not left for its silence (`left_silent`).
+    fn best_pre_selection_pair(&self) -> Option<usize> {
+        self.best_pre_selection_pair_other_than(None)
+    }
+
+    /// [`Agent::best_pre_selection_pair`] among the pairs whose 5-tuple is not `except`'s.
+    fn best_pre_selection_pair_other_than(&self, except: Option<usize>) -> Option<usize> {
         if !self.send_data_before_nomination {
             return None;
         }
-        let pair = &self.candidate_pairs[self.get_best_valid_candidate_pair()?];
-        Some(self.path_of(pair.local_index, pair.remote_index))
+        self.candidate_pairs
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| {
+                self.may_carry_data_before_selection(index)
+                    && except.is_none_or(|except| !self.same_five_tuple(except, index))
+            })
+            // The first of equal priorities, as `get_best_valid_candidate_pair`.
+            .fold(None, |best: Option<(usize, u64)>, (index, p)| match best {
+                Some((_, priority)) if priority >= p.priority() => best,
+                _ => Some((index, p.priority())),
+            })
+            .map(|(index, _)| index)
+    }
+
+    /// A pair [`Agent::best_pre_selection_pair`] may choose: one that may be kept in reserve
+    /// for data before the selection (`may_back_up_data_before_selection`) and, unless it is
+    /// the pair in use, with no evidence that its consent is lost (`consent_lost_evidence`, the
+    /// rule the nomination follows too: a consent request on it unanswered for
+    /// `disconnected_timeout` or until its consent expired). RFC 7675 Section 5.1: no data on a
+    /// 5-tuple without consent; W3C webrtc-pc 5.6.4: "connected" holds while a working pair is
+    /// available, and a backup found silent is not one. The pair in use is judged by
+    /// `validate_preselected_pair` (`Disconnected`, then its expiry), as before.
+    fn may_carry_data_before_selection(&self, index: usize) -> bool {
+        let in_use = self
+            .preselected_pair
+            .is_some_and(|in_use| self.same_five_tuple(in_use, index));
+        self.may_back_up_data_before_selection(index)
+            && (in_use || !self.consent_lost_evidence(index, self.clock))
+    }
+
+    /// A pair whose consent is worth keeping for data before the selection (`backup_pairs`):
+    /// valid, not removed, its local candidate not relayed, its consent not expired, and not
+    /// left for its silence. A backup whose request went unanswered is still checked until its
+    /// consent expires: one lost request does not end it.
+    fn may_back_up_data_before_selection(&self, index: usize) -> bool {
+        let p = &self.candidate_pairs[index];
+        p.state == CandidatePairState::Succeeded
+            && p.valid
+            && !p.removed
+            && self.path_local_type(p.local_index) != CandidateType::Relay
+            // RFC 7675 Section 5.1: no data once consent has expired.
+            && self.consent_alive(index, self.clock)
+            && !self.left_silent(index)
+    }
+
+    /// Consent on the pair's 5-tuple was given less than the consent expiry before `now`.
+    fn consent_alive(&self, index: usize, now: Instant) -> bool {
+        self.pair_consent(index)
+            .is_some_and(|consent| now.saturating_duration_since(consent) < self.consent_expiry())
+    }
+
+    /// The pair (its 5-tuple) was left before the selection because its consent requests went
+    /// unanswered (`CandidatePair::left_silent_at`), and no response on it has given consent
+    /// since.
+    fn left_silent(&self, pair_index: usize) -> bool {
+        let left = (0..self.candidate_pairs.len())
+            .filter(|&other| self.same_five_tuple(pair_index, other))
+            .filter_map(|other| self.candidate_pairs[other].left_silent_at)
+            .max();
+        left.is_some_and(|left| {
+            self.pair_consent(pair_index)
+                .is_none_or(|consent| consent <= left)
+        })
     }
 
     /// The type of the local candidate [`Agent::media_path`] leaves from, found the way
     /// `media_path` finds the path. A learned (peer-reflexive) local candidate is of its base's
     /// type: its packets leave from that candidate's base (RFC 8445 Section 7.2.5.3.1).
     fn media_path_local_type(&self) -> Option<CandidateType> {
-        if let Some(pair_index) = self.get_selected_pair() {
+        if let Some(pair_index) = self.get_selected_pair().or(self.preselected_pair) {
             return Some(self.path_local_type(self.candidate_pairs[pair_index].local_index));
         }
         if self.previous_media_path.is_some() {
@@ -3017,8 +3293,8 @@ impl Agent {
             let pair = self.candidate_pairs[self.nominated_pair?];
             return Some(self.path_local_type(pair.local_index));
         }
-        if self.valid_media_path().is_some() {
-            let pair = self.candidate_pairs[self.get_best_valid_candidate_pair()?];
+        if let Some(pair_index) = self.best_pre_selection_pair() {
+            let pair = self.candidate_pairs[pair_index];
             return Some(self.path_local_type(pair.local_index));
         }
         None
@@ -3140,8 +3416,13 @@ impl Agent {
     }
 
     /// Returns the selected pair (local_candidate, remote_candidate) or none
+    ///
+    /// Before a pair is selected, with [`AgentConfig::send_data_before_nomination`], the pair
+    /// data goes on (W3C webrtc-pc `getSelectedCandidatePair`: "the selected candidate pair on
+    /// which packets are sent"; libwebrtc's selected connection, chosen before the nomination).
+    /// [`Agent::get_nominated_candidate_pair`] is the pair RFC 8445 selected.
     pub fn get_selected_candidate_pair(&self) -> Option<(&Candidate, &Candidate)> {
-        if let Some(pair_index) = self.get_selected_pair() {
+        if let Some(pair_index) = self.get_selected_pair().or(self.preselected_pair) {
             let candidate_pair = &self.candidate_pairs[pair_index];
             Some((
                 &self.local_candidates[candidate_pair.local_index],
@@ -3150,6 +3431,17 @@ impl Agent {
         } else {
             None
         }
+    }
+
+    /// The pair RFC 8445 selected (Section 8.1.1: a nominated valid pair), local and remote
+    /// candidate; `None` before the nomination, when [`Agent::get_selected_candidate_pair`]
+    /// may already name the pair data goes on.
+    pub fn get_nominated_candidate_pair(&self) -> Option<(&Candidate, &Candidate)> {
+        let pair = &self.candidate_pairs[self.get_selected_pair()?];
+        Some((
+            &self.local_candidates[pair.local_index],
+            &self.remote_candidates[pair.remote_index],
+        ))
     }
 
     /// The highest-priority pair that is still usable, whether or not it has been nominated.
@@ -3400,6 +3692,8 @@ impl Agent {
         for c in &mut self.local_candidates {
             c.restart_generation = false;
             c.awaiting_restart = false;
+            // A candidate a lite agent freed (Section 8.3.2) is the new generation's again.
+            c.freed = false;
         }
         self.reevaluate_kept_host_candidates();
         // The names lost while the previous session could convey nothing: the new
@@ -3531,6 +3825,17 @@ impl Agent {
             self.conclude_lite_to_lite(now);
         }
 
+        // Connected through the pair data goes on before the selection: the nomination still
+        // runs to its end (the state is `Connected`, so the `Checking` branch above does not
+        // see it), and the pair's consent is kept fresh while data goes on it.
+        if self.selected_pair.is_none() && self.preselected_pair.is_some() {
+            self.expire_unanswered_nomination(now);
+            if self.validate_preselected_pair(now) {
+                self.preselected_keepalive(now);
+                self.backup_keepalive(now);
+            }
+        }
+
         if self.selected_pair.is_some() && self.validate_selected_pair(now) {
             if self.lite && (!self.is_controlling || self.remote_lite) {
                 self.lite_keepalive(now);
@@ -3545,6 +3850,7 @@ impl Agent {
         ) {
             self.maybe_nominate(now);
             self.run_ta(now);
+            self.update_preselection(now);
             self.update_checklist_failure(now);
         }
 
@@ -3577,6 +3883,38 @@ impl Agent {
         // Connected: the next consent request, or the moment its silence counts.
         if let Some(at) = self.selected_pair_deadline() {
             by(at);
+        }
+        // Connected through the pair data goes on before the selection: its next consent
+        // request, and the moment its consent expires.
+        if let Some(pair_index) = self.preselected_pair {
+            if let Some(at) = self.preselected_consent_at {
+                by(at);
+            }
+            let consent = self.pair_consent(pair_index);
+            if let Some(consent) = consent {
+                by(consent + self.consent_expiry());
+            }
+            // The moment its unanswered consent request makes the agent `Disconnected`, as on
+            // a selected pair (`selected_pair_deadline`).
+            if self.disconnected_timeout != ZERO_DURATION
+                && self.connection_state != ConnectionState::Disconnected
+            {
+                let unanswered_since = if self.keepalive_interval == ZERO_DURATION {
+                    consent
+                } else {
+                    self.consent_unanswered_since
+                };
+                if let Some(since) = unanswered_since {
+                    by(since + self.disconnected_timeout);
+                }
+            }
+            // The backups' next consent requests (`backup_keepalive`); a backup not yet
+            // scheduled is scheduled at once.
+            for index in self.backup_pairs() {
+                by(self.candidate_pairs[index]
+                    .backup_consent_at
+                    .unwrap_or(self.last_checking_time));
+            }
         }
         // Connecting (and a lite agent always): a periodic look at the state.
         if self.selected_pair.is_none() || self.lite {
@@ -3632,7 +3970,14 @@ impl Agent {
     }
 
     pub(crate) fn set_selected_pair(&mut self, now: Option<Instant>, selected_pair: Option<usize>) {
+        // The nomination ends the time before the selection (and a cleared selection with it).
+        let preselected = self.preselected_pair.take();
+        self.preselected_consent_at = None;
         if let Some(pair_index) = selected_pair {
+            // The nomination selected the pair data already went on: the pair in use is the
+            // same, announced already (`update_preselection`); it is now nominated.
+            let confirms = self.selected_pair.is_none() && preselected == Some(pair_index);
+            self.selection_produced = true;
             trace!(
                 "[{}]: Set selected candidate pair: {:?}",
                 self.get_name(),
@@ -3656,6 +4001,12 @@ impl Agent {
                 });
                 self.consent_unanswered_since = None;
             }
+            if self.selected_pair != Some(pair_index)
+                && self.lite
+                && !self.lite_keeps_unselected_candidates
+            {
+                self.lite_free_at = Some(now.unwrap_or(self.clock) + LITE_FREE_DELAY);
+            }
             self.selected_pair = Some(pair_index);
             // The restart (if any) has its pair: the previous generation's path is retired. The
             // peer may still send on it until its own selection switches: data on it is taken
@@ -3677,18 +4028,466 @@ impl Agent {
             // Notify when the selected pair changes
             let candidate_pair = &self.candidate_pairs[pair_index];
             if let Some(now) = now {
+                let (local, remote) = (
+                    Box::new(self.local_candidates[candidate_pair.local_index].clone()),
+                    Box::new(self.remote_candidates[candidate_pair.remote_index].clone()),
+                );
                 self.event_outs.push_back(TaggedEvent {
                     now,
-                    event: Event::SelectedCandidatePairChange(
-                        Box::new(self.local_candidates[candidate_pair.local_index].clone()),
-                        Box::new(self.remote_candidates[candidate_pair.remote_index].clone()),
-                    ),
+                    event: if confirms {
+                        Event::SelectedCandidatePairNominated(local, remote)
+                    } else {
+                        Event::SelectedCandidatePairChange(local, remote)
+                    },
                 });
             }
         } else {
             self.selected_pair = None;
             self.next_consent_at = None;
             self.consent_unanswered_since = None;
+            self.lite_free_at = None;
+        }
+    }
+
+    /// RFC 8445 Section 8.3.2: "A lite implementation can free candidates that did not become
+    /// selected candidates as soon as ICE processing has reached the Completed state for all
+    /// ICE sessions using those candidates" (the agent is one session). Completed for a lite
+    /// agent is a selected pair (Section 8.2: "Once the lite agent has produced selected pairs
+    /// for all components of all data streams, the ICE session state is set to Completed"; two
+    /// lite agents: after the updated candidate exchange). Called [`LITE_FREE_DELAY`] after the
+    /// selection.
+    ///
+    /// Freed are the local candidates other than the selected pair's (and those on the path an
+    /// ICE restart retired, which still takes data for a while): their pairs leave the list
+    /// (`CandidatePairRemoved`) and the agent's memory, their open transactions and triggered
+    /// checks go, checks and data that reach them are dropped unanswered, and no later
+    /// description signals them (RFC 8839 Section 4.4.1.3: once ICE has completed a lite agent
+    /// includes "a candidate attribute for each default destination"). Not while an ICE
+    /// restart is staged: its candidates are the next generation's.
+    pub(crate) fn free_unselected_local_candidates(&mut self, now: Instant) {
+        if !self.lite
+            || self.lite_keeps_unselected_candidates
+            || self.has_pending_restart()
+            || self.awaits_lite_update()
+            || self.checklist_state() != agent_selector::ChecklistState::Completed
+        {
+            return;
+        }
+        let Some(selected) = self.selected_pair else {
+            return;
+        };
+        self.clock = self.clock.max(now);
+        let kept_local = self.candidate_pairs[selected].local_index;
+        let retired = self.retired_media_path.map(|(path, _)| path);
+        let mut freed = vec![false; self.local_candidates.len()];
+        for (index, c) in self.local_candidates.iter_mut().enumerate() {
+            let on_retired_path = retired.is_some_and(|path| {
+                c.base_addr() == path.local_addr
+                    && c.network_type().to_protocol() == path.transport_protocol
+            });
+            if index == kept_local || c.freed || on_retired_path {
+                continue;
+            }
+            c.freed = true;
+            freed[index] = true;
+        }
+        if !freed.contains(&true) {
+            return;
+        }
+        for index in 0..self.candidate_pairs.len() {
+            if freed[self.candidate_pairs[index].local_index] {
+                self.announce_pair(index, false);
+            }
+        }
+        self.pending_binding_requests
+            .retain(|r| !freed[r.local_index]);
+        self.triggered_queue.retain(|(l, _)| !freed[*l]);
+        // The pairs go from the list; the indices that name pairs follow.
+        let pairs = std::mem::take(&mut self.candidate_pairs);
+        let mut moved: Vec<Option<usize>> = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            if freed[pair.local_index] {
+                moved.push(None);
+            } else {
+                moved.push(Some(self.candidate_pairs.len()));
+                self.candidate_pairs.push(pair);
+            }
+        }
+        let remap = |index: Option<usize>| index.and_then(|i| moved.get(i).copied().flatten());
+        self.selected_pair = remap(self.selected_pair);
+        self.nominated_pair = remap(self.nominated_pair);
+        self.nomination_proposal = remap(self.nomination_proposal);
+        self.declined_nominations = self
+            .declined_nominations
+            .iter()
+            .filter_map(|&i| remap(Some(i)))
+            .collect();
+        for (index, was_freed) in freed.into_iter().enumerate() {
+            if was_freed {
+                self.event_outs.push_back(TaggedEvent {
+                    now,
+                    event: Event::LocalCandidateFreed(Box::new(
+                        self.local_candidates[index].clone(),
+                    )),
+                });
+            }
+        }
+    }
+
+    /// Data before the selection (RFC 8445 Section 12.1: "An ICE agent MAY send data on any
+    /// valid pair before selected pairs have been produced for the data stream"), with
+    /// [`AgentConfig::send_data_before_nomination`]: the pair it goes on is, until the
+    /// nomination selects one, the selected candidate pair of W3C webrtc-pc
+    /// (`RTCIceTransport.getSelectedCandidatePair`, "the selected candidate pair on which
+    /// packets are sent"), and the agent is `Connected` ("The RTCIceTransport has found a
+    /// usable connection, but is still checking other candidate pairs to see if there is a
+    /// better connection"). libwebrtc does the same: its selected connection is the best
+    /// writable one, nominated or not (`p2p/base/basic_ice_controller.cc`
+    /// `BasicIceController::ShouldSwitchConnection`, `ReadyToSend`), and
+    /// `P2PTransportChannel::SwitchSelectedConnectionInternal` sends on it and announces it.
+    ///
+    /// Announces a new pair with [`Event::SelectedCandidatePairChange`]. When the pair goes
+    /// (its consent expired, it failed or was removed) and no other is valid, the agent is
+    /// `Checking` while pairs are left to check, else `Failed` (or `Disconnected` until it may
+    /// fail): `no_pair_left_before_the_selection`. Its consent is judged as a selected pair's
+    /// (`validate_preselected_pair`). The nomination (RFC 8445 Section 8.1.1) ends it: the
+    /// nominated pair is selected (`set_selected_pair`), with
+    /// [`Event::SelectedCandidatePairNominated`] when it is the same pair. Only before a pair
+    /// was selected in this ICE session, never during an ICE restart that keeps its previous
+    /// path (Section 9), and never on a relayed pair (`best_pre_selection_pair`).
+    ///
+    /// When a consent request on the pair in use has gone unanswered for
+    /// `disconnected_timeout` and another valid pair with consent exists, data moves to the
+    /// best such pair at once (`leave_a_silent_preselected_pair`), announced as a new selected
+    /// pair, and the agent stays (or is again) `Connected`; only with no such pair is it
+    /// `Disconnected` (`validate_preselected_pair`).
+    pub(crate) fn update_preselection(&mut self, now: Instant) {
+        // A lite agent sends nothing before its valid list has a pair (Section 12.1.1), which
+        // only a nomination gives it.
+        // With candidate-pair proposals (webrtc-extensions 7) the application decides the pair:
+        // the agent takes none on its own before it does (`icecandidatepairnominate`, then
+        // `selectCandidatePair`).
+        let wanted = if self.lite
+            || self.candidate_pair_proposals
+            || self.selected_pair.is_some()
+            || self.selection_produced
+            || self.previous_media_path.is_some()
+            || matches!(
+                self.connection_state,
+                ConnectionState::New | ConnectionState::Failed | ConnectionState::Closed
+            ) {
+            None
+        } else {
+            self.leave_a_silent_preselected_pair(now);
+            self.best_pre_selection_pair()
+        };
+        if wanted == self.preselected_pair {
+            return;
+        }
+        let had = self.preselected_pair.is_some();
+        self.preselected_pair = wanted;
+        if self.selected_pair.is_none() {
+            // Another pair in use (or none): its consent is judged afresh.
+            self.consent_unanswered_since = None;
+        }
+        match wanted {
+            Some(pair_index) => {
+                trace!(
+                    "[{}]: data before the selection on {:?}",
+                    self.get_name(),
+                    self.candidate_pairs[pair_index]
+                );
+                // Consent was given by the response that validated the pair; the first
+                // consent request follows one interval after it.
+                let interval = self.next_consent_interval();
+                self.preselected_consent_at = Some(
+                    self.pair_consent(pair_index)
+                        .map_or(now, |at| (at + interval).max(now)),
+                );
+                if !matches!(
+                    self.connection_state,
+                    ConnectionState::Connected | ConnectionState::Completed
+                ) {
+                    self.update_connection_state(Some(now), ConnectionState::Connected);
+                }
+                let pair = &self.candidate_pairs[pair_index];
+                self.event_outs.push_back(TaggedEvent {
+                    now,
+                    event: Event::SelectedCandidatePairChange(
+                        Box::new(self.local_candidates[pair.local_index].clone()),
+                        Box::new(self.remote_candidates[pair.remote_index].clone()),
+                    ),
+                });
+            }
+            None => {
+                self.preselected_consent_at = None;
+                if had
+                    && self.selected_pair.is_none()
+                    && matches!(
+                        self.connection_state,
+                        ConnectionState::Connected | ConnectionState::Disconnected
+                    )
+                {
+                    self.no_pair_left_before_the_selection(now);
+                }
+            }
+        }
+    }
+
+    /// Before the selection, the pair data goes on stops being used once a consent request on
+    /// it has gone unanswered for `disconnected_timeout` (the instant the agent would be
+    /// `Disconnected`) if another valid pair whose consent has not expired can take its place:
+    /// the pair is marked (`CandidatePair::left_silent_at`) and `best_pre_selection_pair` then
+    /// picks the best other one by priority, as it picks the first.
+    ///
+    /// RFC 8445 Section 12.1: "An ICE agent MAY send data on any valid pair before selected
+    /// pairs have been produced for the data stream", so the agent may change the pair before
+    /// the nomination; W3C webrtc-pc 5.6.4, "connected": the state leaves "connected" only "If
+    /// consent checks [RFC7675] fail on the connection in use, and there are no other
+    /// successful candidate pairs available", and `selectedcandidatepairchange` fires "any
+    /// time the RTCIceTransport's selected candidate pair changes". libwebrtc moves the same
+    /// way: a connection whose pings go unanswered (5 pings and 5 s, `kConnectionWriteConnectFailures`,
+    /// `kConnectionWriteConnectTimeout`) is no longer writable (`Connection::UpdateState`,
+    /// `STATE_WRITE_UNRELIABLE`), which resorts the connections (`OnConnectionStateChange`,
+    /// `CONNECT_STATE_CHANGE`), and `BasicIceController::SortAndSwitchConnection` /
+    /// `ShouldSwitchConnection` switch to a writable one (`CompareConnectionStates` ranks
+    /// writability above priority). Before, data stayed on the silent pair until its consent
+    /// expired, 30 seconds after the last response, about 25 seconds later.
+    ///
+    /// Not after the nomination: "Once selected pairs have been produced for a data stream, an
+    /// agent MUST send data on those pairs only" (Section 12.1), and the controlling agent
+    /// "MUST NOT nominate another pair for same component of the data stream within the ICE
+    /// session" (Section 8.1.1). A response on the left pair later gives it consent again, and
+    /// it is a candidate once more.
+    fn leave_a_silent_preselected_pair(&mut self, now: Instant) {
+        let Some(in_use) = self.preselected_pair else {
+            return;
+        };
+        if self.selected_pair.is_some()
+            || !self.preselected_pair_silent(now)
+            || self
+                .best_pre_selection_pair_other_than(Some(in_use))
+                .is_none()
+        {
+            return;
+        }
+        info!(
+            "[{}]: consent request unanswered on the pair in use before the selection {}: moving to another valid pair",
+            self.get_name(),
+            self.candidate_pairs[in_use]
+        );
+        self.candidate_pairs[in_use].left_silent_at = Some(now);
+    }
+
+    /// A consent request on the pair data goes on before the selection has gone unanswered for
+    /// `disconnected_timeout` (with no consent requests, consent itself is that old).
+    fn preselected_pair_silent(&self, now: Instant) -> bool {
+        let Some(pair_index) = self.preselected_pair else {
+            return false;
+        };
+        if self.disconnected_timeout == ZERO_DURATION {
+            return false;
+        }
+        let unanswered = if self.keepalive_interval == ZERO_DURATION {
+            let last_consent = self.pair_consent(pair_index).unwrap_or(self.start_time);
+            now.saturating_duration_since(last_consent)
+        } else {
+            self.consent_unanswered_since
+                .map(|since| now.saturating_duration_since(since))
+                .unwrap_or(ZERO_DURATION)
+        };
+        unanswered >= self.disconnected_timeout
+    }
+
+    /// The pair data went on before the selection is gone (its consent expired, or it failed
+    /// or was removed) and no other valid pair may take its place. W3C webrtc-pc 5.6.4,
+    /// "connected": "If consent checks [RFC7675] fail on the connection in use, and there are
+    /// no other successful candidate pairs available, then the state transitions to
+    /// "checking" (if there are candidate pairs remaining to be checked) or "disconnected"
+    /// (if there are no candidate pairs to check, but the peer is still gathering and/or
+    /// waiting for additional remote candidates)". `Checking` while a pair is still to be
+    /// checked or a nomination is in flight: no pair has been nominated, so either may still
+    /// produce one (RFC 8445 Section 8.1.1), which is where this differs from a nominated
+    /// pair that loses consent (`lose_consent_waiting_for_candidates`: no other pair may be
+    /// nominated in the session). Otherwise `Failed` at once, as a nominated pair is, or
+    /// `Disconnected` until the indications are in and the PAC timer has expired
+    /// ([`Agent::fail_or_hold`]). Before, the agent went `Checking` and failed only by the
+    /// checking timer, a further `disconnected_timeout + failed_timeout` later.
+    fn no_pair_left_before_the_selection(&mut self, now: Instant) {
+        let nominating = self.is_controlling && self.nominated_pair.is_some();
+        if nominating || self.pairs_left_to_check() {
+            self.update_connection_state(Some(now), ConnectionState::Checking);
+            self.checking_duration = now;
+        } else {
+            self.fail_or_hold(now, HeldFailure::ConsentExpired);
+        }
+    }
+
+    /// Consent on the pair data goes on before the selection, judged as on a selected pair
+    /// (`validate_selected_pair`; RFC 7675 Section 5.1 holds for any pair data is sent on,
+    /// nominated or not): once a consent request has gone unanswered for
+    /// `disconnected_timeout`, data moves to another valid pair with consent if there is one
+    /// (`leave_a_silent_preselected_pair`), else the agent is `Disconnected`, and `Connected`
+    /// again when one is answered (or another pair can take its place); at the consent expiry
+    /// the pair is no longer used, its consent transactions are discarded and it is removed
+    /// (Section 5.1: "the same ICE credentials MUST NOT be used on the affected 5-tuple
+    /// again"), and `update_preselection` moves to another valid pair with consent or decides
+    /// the state (`no_pair_left_before_the_selection`). Returns whether the pair is still in
+    /// use.
+    ///
+    /// libwebrtc judges its selected connection the same way whether or not it was nominated:
+    /// `P2PTransportChannel::ComputeIceTransportState` (p2p/base/p2p_transport_channel.cc) is
+    /// "disconnected" when the selected connection is no longer writable after having been,
+    /// with no nomination term, and its selected connection is chosen before the nomination
+    /// (basic_ice_controller.cc). Before, the pair never reported `Disconnected` and the agent
+    /// failed only by its checking timer, about 60 seconds after the path went dark.
+    fn validate_preselected_pair(&mut self, now: Instant) -> bool {
+        let Some(pair_index) = self.preselected_pair else {
+            return false;
+        };
+        let last_consent = self.pair_consent(pair_index).unwrap_or(self.start_time);
+        let since_consent = now.saturating_duration_since(last_consent);
+        if since_consent >= self.consent_expiry() {
+            let (local_index, remote_index) = (
+                self.candidate_pairs[pair_index].local_index,
+                self.candidate_pairs[pair_index].remote_index,
+            );
+            warn!(
+                "[{}]: consent expired on the pair in use before the selection {}: no longer sending on it",
+                self.get_name(),
+                self.candidate_pairs[pair_index]
+            );
+            self.pending_binding_requests.retain(|r| {
+                !(r.consent && r.local_index == local_index && r.remote_index == remote_index)
+            });
+            self.remove_pair_at(now, pair_index, true);
+            self.candidate_pairs[pair_index].consent_lost = true;
+            self.update_preselection(now);
+            return false;
+        }
+        if self.preselected_pair_silent(now) {
+            // Another valid pair with consent takes its place (`leave_a_silent_preselected_pair`):
+            // the agent is not `Disconnected`.
+            self.update_preselection(now);
+            if self.preselected_pair != Some(pair_index) {
+                return self.preselected_pair.is_some();
+            }
+            if self.connection_state == ConnectionState::Connected {
+                self.update_connection_state(Some(now), ConnectionState::Disconnected);
+            }
+        } else if self.connection_state == ConnectionState::Disconnected
+            && self.failure_held.is_none()
+        {
+            // Not `Completed`: the checks have not ended without a nomination.
+            self.update_connection_state(Some(now), ConnectionState::Connected);
+        }
+        true
+    }
+
+    /// The consent requests on the pair data goes on before the selection (RFC 7675 Section
+    /// 5.1), one per interval, each a new transaction sent once; the controlling agent's are
+    /// plain Binding requests (the nomination is its own check).
+    fn preselected_keepalive(&mut self, now: Instant) {
+        if self.keepalive_interval == ZERO_DURATION {
+            return;
+        }
+        let (Some(pair_index), Some(at)) = (self.preselected_pair, self.preselected_consent_at)
+        else {
+            return;
+        };
+        if now < at {
+            return;
+        }
+        self.preselected_consent_at = Some(now + self.next_consent_interval());
+        self.consent_unanswered_since.get_or_insert(now);
+        self.candidate_pairs[pair_index].on_consent_request_sent_at(now);
+        self.send_check(now, pair_index, false, true);
+    }
+
+    /// The valid pairs whose consent is kept while data goes on another one before the
+    /// selection (`backup_keepalive`): pairs [`Agent::best_pre_selection_pair`] could move data
+    /// to, not of the 5-tuple in use, one per 5-tuple, the [`MAX_BACKUP_CONSENT_PAIRS`] of
+    /// highest priority (the first of equal priorities). None after the selection, for a lite
+    /// agent, or without consent requests (`keepalive_interval` zero). A pair whose consent has
+    /// expired, or that was left for its silence, is not one: its consent is kept, not sought.
+    fn backup_pairs(&self) -> Vec<usize> {
+        let Some(in_use) = self.preselected_pair else {
+            return Vec::new();
+        };
+        if self.lite
+            || self.keepalive_interval == ZERO_DURATION
+            || self.selected_pair.is_some()
+            || self.selection_produced
+        {
+            return Vec::new();
+        }
+        let mut eligible: Vec<usize> = (0..self.candidate_pairs.len())
+            .filter(|&index| {
+                !self.same_five_tuple(in_use, index)
+                    && self.may_back_up_data_before_selection(index)
+            })
+            .collect();
+        // Highest priority first; the sort is stable, so the first of equal priorities leads.
+        eligible.sort_by_key(|&index| std::cmp::Reverse(self.candidate_pairs[index].priority()));
+        let mut backups = Vec::with_capacity(MAX_BACKUP_CONSENT_PAIRS);
+        for index in eligible {
+            if backups.len() == MAX_BACKUP_CONSENT_PAIRS {
+                break;
+            }
+            if backups
+                .iter()
+                .all(|&backup| !self.same_five_tuple(backup, index))
+            {
+                backups.push(index);
+            }
+        }
+        backups
+    }
+
+    /// Consent requests on the backup pairs (`backup_pairs`) before the selection, at the
+    /// consent period, each a new transaction sent once, as on the pair in use
+    /// (`preselected_keepalive`), so that when the pair in use goes silent data can move to
+    /// one of them (`leave_a_silent_preselected_pair`) however long the nomination takes.
+    /// Without them a valid pair's consent was its check's response alone, and expired 30
+    /// seconds later: a pair in use that went silent after that had nothing to move to.
+    ///
+    /// RFC 8445 Section 12.1 lets data go on any valid pair before selected pairs are
+    /// produced, and RFC 7675 Section 5.1 lets none go on a 5-tuple whose consent has expired;
+    /// keeping a backup's consent is what keeps the first usable. libwebrtc pings every
+    /// writable connection before ICE completes (`BasicIceController::IsPingable`; 2.5 s apart
+    /// once stable, `kStrongAndStableWritableConnectionPingInterval`, p2p_constants.h); these
+    /// requests are fewer: [`MAX_BACKUP_CONSENT_PAIRS`] pairs at the RFC 7675 period (4 to 6
+    /// seconds, never under 4). Not after the selection: data then goes on the selected pair
+    /// only (Section 12.1) and no other pair is nominated (Section 8.1.1), so a backup's
+    /// consent has no use (Section 8.3 lets an agent free the other candidates).
+    fn backup_keepalive(&mut self, now: Instant) {
+        let backups = self.backup_pairs();
+        for (index, pair) in self.candidate_pairs.iter_mut().enumerate() {
+            if !backups.contains(&index) {
+                pair.backup_consent_at = None;
+            }
+        }
+        for index in backups {
+            let at = match self.candidate_pairs[index].backup_consent_at {
+                Some(at) => at,
+                None => {
+                    // Its consent was given by its last response; the first request follows
+                    // one interval after it, as on the pair in use (`update_preselection`).
+                    let interval = self.next_consent_interval();
+                    let at = self
+                        .pair_consent(index)
+                        .map_or(now, |consent| (consent + interval).max(now));
+                    self.candidate_pairs[index].backup_consent_at = Some(at);
+                    at
+                }
+            };
+            if now < at {
+                continue;
+            }
+            let next = now + self.next_consent_interval();
+            self.candidate_pairs[index].backup_consent_at = Some(next);
+            self.candidate_pairs[index].on_consent_request_sent_at(now);
+            self.send_check(now, index, false, true);
         }
     }
 
@@ -3868,7 +4667,18 @@ impl Agent {
         // ICE session (Section 8.1.1: "the agent MUST NOT nominate another pair for same
         // component of the data stream within the ICE session. Doing so requires an ICE
         // restart").
-        let to_check = !self.triggered_queue.is_empty()
+        if self.pairs_left_to_check() {
+            self.update_connection_state(Some(now), ConnectionState::Checking);
+            self.checking_duration = now;
+        } else {
+            self.fail_or_hold(now, HeldFailure::ConsentExpired);
+        }
+    }
+
+    /// Whether a pair is still to be checked (W3C webrtc-pc 5.6.4 "candidate pairs remaining
+    /// to be checked"): a triggered check queued, or a pair Frozen, Waiting or In Progress.
+    fn pairs_left_to_check(&self) -> bool {
+        !self.triggered_queue.is_empty()
             || self.candidate_pairs.iter().any(|p| {
                 matches!(
                     p.state,
@@ -3876,13 +4686,7 @@ impl Agent {
                         | CandidatePairState::Waiting
                         | CandidatePairState::InProgress
                 )
-            });
-        if to_check {
-            self.update_connection_state(Some(now), ConnectionState::Checking);
-            self.checking_duration = now;
-        } else {
-            self.fail_or_hold(now, HeldFailure::ConsentExpired);
-        }
+            })
     }
 
     /// Sends a STUN Binding request on the selected pair when the consent interval has run
@@ -3899,7 +4703,7 @@ impl Agent {
             Some(at) if now >= at => {
                 self.next_consent_at = Some(now + self.next_consent_interval());
                 self.consent_unanswered_since.get_or_insert(now);
-                self.candidate_pairs[pair_index].on_consent_request_sent();
+                self.candidate_pairs[pair_index].on_consent_request_sent_at(now);
                 // A consent check is a plain Binding request (RFC 7675 Section 5.1); RFC 8445
                 // Section 7.1.2 asks for USE-CANDIDATE "in order to nominate a candidate
                 // pair", which was done. libwebrtc's controlling agent repeats it on every
@@ -4193,6 +4997,8 @@ impl Agent {
         self.announce_all_pairs_removed();
         self.candidate_pairs = Vec::new();
         self.selected_pair = None;
+        self.preselected_pair = None;
+        self.preselected_consent_at = None;
         self.nominated_pair = None;
         self.nomination_proposal = None;
         self.declined_nominations.clear();
@@ -4225,7 +5031,8 @@ impl Agent {
         let mut active_on_ip = None;
         let mut reflexive_on_base = None;
         for (index, c) in self.local_candidates.iter().enumerate() {
-            if c.network_type().to_protocol() != transport_protocol {
+            // A freed candidate (RFC 8445 Section 8.3.2) no longer receives.
+            if c.freed || c.network_type().to_protocol() != transport_protocol {
                 continue;
             }
             let reflexive = matches!(
@@ -5177,11 +5984,52 @@ impl Agent {
         best_pair_index
     }
 
+    /// The valid pair the controlling agent nominates (RFC 8445 Section 8.1.1: "the
+    /// controlling agent picks a valid pair"): the best valid pair with no evidence that its
+    /// consent is lost (`consent_lost_evidence`: left for its silence, or a consent request on
+    /// it unanswered for `disconnected_timeout` or until its consent expired), while there is
+    /// one; the best valid pair otherwise. A pair whose consent merely aged, no request having
+    /// been sent on it (data before the nomination off), keeps its rank. A pair found silent
+    /// would likely leave its nomination unanswered, the next valid pair being tried only when
+    /// it fails; libwebrtc likewise
+    /// nominates its selected connection, which is writable whenever another is
+    /// (`BasicIceController::CompareConnectionStates` ranks writability above priority).
+    pub(crate) fn best_pair_to_nominate(&self, now: Instant) -> Option<usize> {
+        self.best_valid_pair_where(|index| !self.consent_lost_evidence(index, now))
+            .or_else(|| self.get_best_valid_candidate_pair())
+    }
+
+    /// The pair's 5-tuple has shown that its consent is lost, as of `now`: it was left for its
+    /// silence before the selection (`left_silent`), or a consent request on it has gone
+    /// unanswered for `disconnected_timeout`, or until its consent expired. Consent that merely
+    /// aged because no request was sent on the pair is no such evidence: RFC 7675 Section 5.1
+    /// measures the expiry from responses to the requests an agent sends, and a pair nobody
+    /// checked has not been found silent.
+    fn consent_lost_evidence(&self, index: usize, now: Instant) -> bool {
+        if self.left_silent(index) {
+            return true;
+        }
+        let unanswered_since = (0..self.candidate_pairs.len())
+            .filter(|&other| self.same_five_tuple(index, other))
+            .filter_map(|other| self.candidate_pairs[other].consent_unanswered_since)
+            .min();
+        unanswered_since.is_some_and(|since| {
+            (self.disconnected_timeout != ZERO_DURATION
+                && now.saturating_duration_since(since) >= self.disconnected_timeout)
+                || !self.consent_alive(index, now)
+        })
+    }
+
     pub(crate) fn get_best_valid_candidate_pair(&self) -> Option<usize> {
+        self.best_valid_pair_where(|_| true)
+    }
+
+    /// The valid pair of highest priority (the first of equal priorities) that `keep` keeps.
+    fn best_valid_pair_where(&self, keep: impl Fn(usize) -> bool) -> Option<usize> {
         let mut best_pair_index: Option<usize> = None;
 
         for (index, p) in self.candidate_pairs.iter().enumerate() {
-            if p.state != CandidatePairState::Succeeded || !p.valid {
+            if p.state != CandidatePairState::Succeeded || !p.valid || !keep(index) {
                 continue;
             }
 

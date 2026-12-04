@@ -89,13 +89,16 @@ test("chrome profile: renegotiation, Rust offers a new channel", async ({ page }
     s.send({ type: "request-offer" });
     const result = await Promise.race([got, Interop.sleep(15000).then(() => "timeout")]);
     // The new channel opens over the SCTP association that already exists, so its message can
-    // arrive before the offer that the WebSocket carries has reached the page: wait for it.
-    await Interop.until(() => s.remoteOffers > 0 && s.pc.signalingState === "stable", 15000, "Rust's offer").catch(() => {});
+    // arrive before the offer that the WebSocket carries has reached the page: wait until that
+    // offer is answered (remoteOffers counts it before setRemoteDescription runs, while the
+    // state still reads "stable", so the count alone does not mean it was applied).
+    await Interop.until(() => s.answersSent > 0 && s.pc.signalingState === "stable", 15000, "the answer to Rust's offer").catch(() => {});
     s.close();
-    return { result, offers: s.remoteOffers, errors: s.errors };
+    return { result, offers: s.remoteOffers, answers: s.answersSent, errors: s.errors };
   }, CHROME);
   expect(r.errors).toEqual([]);
   expect(r.offers).toBe(1);
+  expect(r.answers).toBe(1);
   expect(r.result).toEqual(["from-rust", "hello-from-rust"]);
 });
 

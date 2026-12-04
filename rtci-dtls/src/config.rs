@@ -64,7 +64,11 @@ impl RustlsVerifierAdapter {
     #[cfg(feature = "crypto-ring")]
     #[must_use]
     pub fn ring() -> Self {
-        Self::new(Arc::new(rustls::crypto::ring::default_provider()))
+        // rustls 0.23.48 deprecates its ring provider for having no post-quantum key exchange.
+        // A verifier uses only its signature verification algorithms, so nothing is lost here.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        Self::new(Arc::new(provider))
     }
 
     /// Uses rustls's AWS-LC-RS verification backend.
@@ -150,6 +154,7 @@ pub struct ConfigBuilder {
     use_srtp_optional: bool,
     alpn_protocols: Vec<String>,
     use_srtp_required: bool,
+    srtp_server_preference: bool,
     client_auth: ClientAuthType,
     bad_certificate_for_a_missing_client_certificate: bool,
     extended_master_secret: ExtendedMasterSecretType,
@@ -202,6 +207,7 @@ impl Default for ConfigBuilder {
             use_srtp_optional: false,
             alpn_protocols: vec![],
             use_srtp_required: false,
+            srtp_server_preference: true,
             client_auth: ClientAuthType::default(),
             bad_certificate_for_a_missing_client_certificate: false,
             extended_master_secret: ExtendedMasterSecretType::default(),
@@ -324,6 +330,21 @@ impl ConfigBuilder {
     /// association is of no use without SRTP.
     pub fn with_use_srtp_required(mut self, use_srtp_required: bool) -> Self {
         self.use_srtp_required = use_srtp_required;
+        self
+    }
+
+    /// Whose order a server follows when the client's `use_srtp` offers several profiles it
+    /// supports. RFC 5764 section 4.1.1 leaves the choice to the server: the client lists its
+    /// profiles "in descending order of preference" and the server answers with "a single
+    /// SRTPProtectionProfile value that the server has chosen", one the client offered.
+    /// `true` (the default) takes the first of this server's own profiles
+    /// ([`with_srtp_protection_profiles`](Self::with_srtp_protection_profiles), most preferred
+    /// first) that the client offered, as BoringSSL does (`ssl/extensions.cc`,
+    /// `ext_srtp_parse_clienthello`: "Pick the server's most preferred profile"), and with it
+    /// Chrome; `false` takes the first of the client's profiles that this server supports, the
+    /// rule of rtci 0.5 and earlier. DTLS 1.2 and DTLS 1.3; a client is not affected.
+    pub fn with_srtp_server_preference(mut self, srtp_server_preference: bool) -> Self {
+        self.srtp_server_preference = srtp_server_preference;
         self
     }
 
@@ -1216,6 +1237,7 @@ impl ConfigBuilder {
             use_srtp_optional: self.use_srtp_optional,
             alpn_protocols: self.alpn_protocols.clone(),
             use_srtp_required: self.use_srtp_required,
+            srtp_server_preference: self.srtp_server_preference,
             server_name,
             client_auth: self.client_auth,
             bad_certificate_for_a_missing_client_certificate: self
@@ -1318,6 +1340,9 @@ pub struct HandshakeConfig {
     /// The ALPN protocols (RFC 7301), most preferred first; empty without ALPN.
     pub(crate) alpn_protocols: Vec<String>,
     pub(crate) use_srtp_required: bool, // A server refuses a client it shares no SRTP profile with
+    /// A server picks the first of its own SRTP profiles the client offered (`true`) or the
+    /// first of the client's it supports (`false`).
+    pub(crate) srtp_server_preference: bool,
     pub(crate) server_name: String,
     pub(crate) client_auth: ClientAuthType, // If we are a client should we request a client certificate
     /// RFC 8122 section 6.2: bad_certificate for a missing required client certificate.
@@ -1390,6 +1415,7 @@ impl fmt::Debug for HandshakeConfig {
                 "local_srtp_protection_profiles",
                 &self.local_srtp_protection_profiles,
             )
+            .field("srtp_server_preference", &self.srtp_server_preference)
             .field("server_name", &self.server_name)
             .field("client_auth", &self.client_auth)
             .field("local_certificates", &self.local_certificates)
@@ -1427,6 +1453,7 @@ impl HandshakeConfig {
             use_srtp_optional: false,
             alpn_protocols: vec![],
             use_srtp_required: false,
+            srtp_server_preference: true,
             server_name: String::new(),
             client_auth: ClientAuthType::NoClientCert,
             bad_certificate_for_a_missing_client_certificate: false,

@@ -40,6 +40,10 @@ mod post_handshake_auth_test;
 #[cfg(test)]
 mod psk_test;
 #[cfg(test)]
+mod reassembly_bound_test;
+#[cfg(test)]
+mod reassembly_robustness_test;
+#[cfg(test)]
 mod record_test;
 #[cfg(test)]
 mod reliability_test;

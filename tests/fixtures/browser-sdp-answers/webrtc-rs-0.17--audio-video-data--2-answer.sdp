@@ -23,6 +23,7 @@ a=rtpmap:0 PCMU/8000
 a=rtcp-fb:0 transport-cc
 a=rtpmap:8 PCMA/8000
 a=rtcp-fb:8 transport-cc
+a=maxptime:120
 a=extmap:1 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
 a=recvonly
 a=fingerprint:sha-256 <certificate>

@@ -462,9 +462,9 @@ fn connected(hosts: &[&str]) -> Result<(World, String)> {
         .pc
         .set_local_description(now, answer.clone())?;
     world.peers[0].pc.set_remote_description(now, answer)?;
-    for i in 0..2 {
-        for addr in world.peers[i].addrs.clone() {
-            world.peers[i].pc.add_local_candidate(Peer::host(addr)?)?;
+    for peer in world.peers.iter_mut() {
+        for addr in peer.addrs.clone() {
+            peer.pc.add_local_candidate(Peer::host(addr)?)?;
         }
     }
     let until = now + Duration::from_secs(5);

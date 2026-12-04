@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/bench-compare.py: the bencher parser, ratios and spread, the verdict's
-threshold and floor, the separation rule and its suspects, new and gone benchmarks, the
-accepted-regression allowlist, and names printed twice or renamed.
+threshold and floor, the separation rule and its suspects, new and gone benchmarks and new ones
+against their recorded figures, the accepted-regression allowlist, and names printed twice or
+renamed.
 
     python3 scripts/test_bench_compare.py
 """
@@ -381,12 +382,123 @@ class LayoutBias(unittest.TestCase):
         self.assertEqual("same", r.verdict)
         self.assertIsNone(r.separated)
 
+    def test_slower_by_the_threshold_in_two_rounds_is_measured_again(self):
+        # Run 46895989309: `SCTP/sack-duplicate-tsns/1000-x300` x1.29 in both rounds of one pair
+        # of binaries (1282 -> 1659 ns), a threshold verdict that was never relinked.
+        results = bc.compare([{"D": 1282.0}, {"D": 1281.0}], [{"D": 1660.0}, {"D": 1658.0}])
+        self.assertEqual(("slower", "threshold"), (results[0].verdict, results[0].by))
+        self.assertEqual(["D"], bc.suspects(results))
+
+    def test_relinked_rounds_back_at_the_base_clear_a_threshold_verdict(self):
+        # Run 46895977788 (0.6.1's bde6acde, the SACK path's assembly 0.6.0's): x1.16 and x1.22
+        # in the first two rounds, then x1.16, x1.00, x0.93, x1.00 with the functions shuffled.
+        base = [1345.0, 1345.0, 1345.0, 1345.0, 1345.0, 1345.0]
+        head = [1558.0, 1646.0, 1557.0, 1344.0, 1248.0, 1345.0]
+        r = bc.compare([{"D": v} for v in base], [{"D": v} for v in head])[0]
+        self.assertEqual("same", r.verdict)
+        self.assertEqual([], bc.suspects([r]))
+
+    def test_a_threshold_cost_stays_slower_in_relinked_rounds(self):
+        base = [{"DTLS/Setup/AES-128-GCM/ring": 300.0}] * 6
+        head = [{"DTLS/Setup/AES-128-GCM/ring": v} for v in (12400.0, 12300.0, 12500.0, 12450.0, 12200.0, 12600.0)]
+        r = bc.compare(base, head)[0]
+        self.assertEqual(("slower", "threshold"), (r.verdict, r.by))
+        self.assertEqual([], bc.suspects([r]), "six rounds are a verdict")
+
+    def test_a_new_benchmark_slower_than_its_figure_is_not_measured_again(self):
+        recorded = [bc.Recorded("N", 100.0, "linux", "x86_64", "sha", "run")]
+        r = bc.compare([{"old": 1.0}] * 2, [{"N": 1000.0}] * 2, recorded=recorded, kind=("linux", "x86_64"))
+        slower = by_name(r)["N"]
+        self.assertEqual(("slower", "recorded"), (slower.verdict, slower.by))
+        self.assertEqual([], bc.suspects(r))
+
     def test_a_cost_in_the_code_stays_separated_under_every_layout(self):
         # Train 36's pacer (round 8, base 89-90 ns): the head beyond the base whatever the layout.
         base = [90.0, 89.0, 92.0, 88.0, 91.0, 90.0]
         head = [102.0, 117.0, 104.0, 100.0, 106.0, 103.0]
         r = bc.compare([{"P": v} for v in base], [{"P": v} for v in head])[0]
         self.assertEqual(("slower", "separation"), (r.verdict, r.by))
+
+
+RECORDED = """
+[[recorded]]
+bench = "SCTP/recv-reverse-fragments/ordered-4096"
+ns = 398333.0
+os = "linux"
+arch = "x86_64"
+sha = "4feee19c"
+run = "46391022694"
+"""
+LINUX = ("linux", "x86_64")
+
+
+class RecordedFigures(unittest.TestCase):
+    """A benchmark the base does not have, against the figure recorded for it."""
+
+    NAME = "SCTP/recv-reverse-fragments/ordered-4096"
+
+    def compare(self, head_ns, kind=LINUX, allowlist=None):
+        recorded = bc.load_recorded(RECORDED)
+        return bc.compare(
+            [{"other": 10.0}] * 2,
+            [{self.NAME: head_ns, "other": 10.0}] * 2,
+            allowlist=allowlist,
+            recorded=recorded,
+            kind=kind,
+        )
+
+    def test_the_perf_1_regression_fails_against_its_recorded_figure(self):
+        # 398 us at 4feee19c (run 46391022694), 3.14 ms at 81d3452d (run 46405548466): "new"
+        # against a base without the bench in both runs, so nothing failed.
+        r = by_name(self.compare(3137959.0))[self.NAME]
+        self.assertEqual("slower", r.verdict)
+        self.assertEqual("recorded", r.by)
+        self.assertTrue(r.fails)
+        self.assertAlmostEqual(3137959.0 / 398333.0, r.ratio)
+        _, failures = bc.report([r], [], bc.DEFAULT_THRESHOLD, bc.DEFAULT_FLOOR_NS)
+        self.assertIn("figure recorded for it", failures[0])
+        self.assertIn("46391022694", failures[0])
+
+    def test_within_the_recorded_ratio_it_stays_new(self):
+        r = by_name(self.compare(398333.0 * 2.9))[self.NAME]
+        self.assertEqual("new", r.verdict)
+        self.assertFalse(r.fails)
+        self.assertEqual(398333.0, r.base_ns)
+
+    def test_another_kind_of_runner_does_not_use_the_figure(self):
+        r = by_name(self.compare(3137959.0, kind=("darwin", "arm64")))[self.NAME]
+        self.assertEqual("new", r.verdict)
+        self.assertIsNone(r.recorded)
+        summary, failures = bc.report([r], [], bc.DEFAULT_THRESHOLD, bc.DEFAULT_FLOOR_NS)
+        self.assertEqual([], failures)
+        self.assertIn("without a figure recorded", summary)
+        self.assertIn(self.NAME, summary)
+
+    def test_an_accepted_entry_accepts_it(self):
+        allow = bc.load_allowlist(
+            '[[accepted]]\nbench = "SCTP/recv-reverse-fragments/*"\nmax_ratio = 10.0\nledger = "x"\n'
+        )
+        r = by_name(self.compare(3137959.0, allowlist=allow))[self.NAME]
+        self.assertEqual("slower", r.verdict)
+        self.assertFalse(r.fails)
+
+    def test_a_base_that_has_it_is_compared_as_before(self):
+        recorded = bc.load_recorded(RECORDED)
+        r = bc.compare([{self.NAME: 3000000.0}] * 2, [{self.NAME: 3100000.0}] * 2, recorded=recorded, kind=LINUX)[0]
+        self.assertEqual("same", r.verdict)
+        self.assertIsNone(r.recorded)
+
+    def test_an_entry_needs_its_fields_once_per_kind_of_runner(self):
+        with self.assertRaises(ValueError):
+            bc.load_recorded('[[recorded]]\nbench = "x"\nns = 5.0\n')
+        with self.assertRaises(ValueError):
+            bc.load_recorded(RECORDED + RECORDED)
+        with self.assertRaises(ValueError):
+            bc.load_recorded(RECORDED.replace("398333.0", "0.0"))
+
+    def test_the_repository_file_reads(self):
+        recorded = bc.load_recorded((HERE.parent / "benches" / "recorded-figures.toml").read_text())
+        self.assertTrue(any(r.bench == self.NAME for r in recorded))
 
 
 class Main(unittest.TestCase):

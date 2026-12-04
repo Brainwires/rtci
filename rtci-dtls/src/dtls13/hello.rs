@@ -493,10 +493,16 @@ pub(crate) fn negotiate(
         && !cfg.local_srtp_protection_profiles.is_empty()
     {
         let (profiles, _mki) = parse_use_srtp(data).map_err(decode_error)?;
-        match profiles
+        let offered: Vec<SrtpProtectionProfile> = profiles
             .iter()
             .map(|profile| SrtpProtectionProfile::from(*profile))
-            .find(|profile| cfg.local_srtp_protection_profiles.contains(profile))
+            .collect();
+        match crate::select_srtp_profile(
+            &offered,
+            &cfg.local_srtp_protection_profiles,
+            cfg.srtp_server_preference,
+        )
+        .ok()
         {
             Some(profile) => srtp_profile = profile,
             // As in DTLS 1.2: without a shared profile the association goes on without

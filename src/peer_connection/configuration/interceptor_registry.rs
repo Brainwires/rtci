@@ -440,6 +440,12 @@ pub struct DefaultInterceptorOptions {
     /// or waits its turn under RFC 4585 section 3.5.2 like other feedback. See
     /// [`RtcpSessionBuilder::with_immediate_congestion_feedback`](interceptor::RtcpSessionBuilder::with_immediate_congestion_feedback).
     pub rtcp_immediate_congestion_feedback: bool,
+    /// `T_max_fb_delay` (RFC 4585 section 3.4): with a value, a NACK, PLI or FIR that could
+    /// reach the sender only after it is discarded instead of held for the next regular RTCP
+    /// packet (section 3.5.2, step 4a). `None` (the default): no bound, as RFC 4585 defines no
+    /// value. See
+    /// [`RtcpSessionBuilder::with_max_feedback_delay`](interceptor::RtcpSessionBuilder::with_max_feedback_delay).
+    pub rtcp_max_feedback_delay: Option<Duration>,
     /// Whether every local SSRC carries a report block for every remote SSRC and for the
     /// endpoint's other SSRCs (RFC 8108 section 5.1: "each SSRC will send RTCP reports for all
     /// other SSRCs, including those co-located at the same endpoint"). `false` by default:
@@ -657,6 +663,15 @@ pub struct DefaultInterceptorOptions {
     /// `Chrome` profile give. See
     /// [`NackResponderBuilder::with_repair_backlog_bound`](interceptor::NackResponderBuilder::with_repair_backlog_bound).
     pub nack_repair_backlog_bound: Option<Duration>,
+    /// The shortest time between two key-frame requests (PLI, FIR) for one media SSRC that
+    /// reach the application (`RTCMessage::RtcpPacket`, `OnKeyFrameRequest`): one that comes
+    /// sooner after the last delivered one is dropped. `None` by default: every request is
+    /// delivered, since RFC 4585 section 6.3.1.1 and RFC 5104 section 4.3.1.2 leave the
+    /// reaction to the encoder, the application's; the `Chrome` profile sets 300 ms, as
+    /// libwebrtc's encoder takes one request per 300 ms. Requests the engine makes itself
+    /// always reach the application. See
+    /// [`KeyFrameRequestInterceptor::with_min_interval`](interceptor::KeyFrameRequestInterceptor::with_min_interval).
+    pub key_frame_request_min_interval: Option<Duration>,
     /// The wall-clock anchor the NTP times of the interceptors derive from (the RTCP sessions'
     /// sender reports and receiver reference times, the RFC 8888 report timestamps, the RFC
     /// 6051 NTP timestamp header extension): the process-wide
@@ -688,6 +703,7 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 "rtcp_immediate_congestion_feedback",
                 &self.rtcp_immediate_congestion_feedback,
             )
+            .field("rtcp_max_feedback_delay", &self.rtcp_max_feedback_delay)
             .field(
                 "rtcp_report_from_every_ssrc",
                 &self.rtcp_report_from_every_ssrc,
@@ -765,6 +781,10 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
             .field("nack_max_repair_age", &self.nack_max_repair_age)
             .field("nack_repair_backlog_bound", &self.nack_repair_backlog_bound)
             .field(
+                "key_frame_request_min_interval",
+                &self.key_frame_request_min_interval,
+            )
+            .field(
                 "rtcp_random",
                 &self.rtcp_random.as_ref().map(|provider| provider.name()),
             )
@@ -791,6 +811,7 @@ impl DefaultInterceptorOptions {
             audio_level_encryption: RTCRtpHeaderExtensionEncryption::BestEffort,
             rtcp_t_rr_interval: Duration::ZERO,
             rtcp_immediate_congestion_feedback: true,
+            rtcp_max_feedback_delay: None,
             rtcp_report_from_every_ssrc: false,
             rtcp_report_aggregation_limit: None,
             twcc_rereport_received: false,
@@ -823,6 +844,7 @@ impl DefaultInterceptorOptions {
             nack_retransmission_rate_limit: interceptor::RetransmissionRateLimit::default(),
             nack_max_repair_age: Some(interceptor::NACK_MAX_REPAIR_AGE),
             nack_repair_backlog_bound: Some(interceptor::NACK_REPAIR_BACKLOG_BOUND),
+            key_frame_request_min_interval: None,
             wall_clock: None,
         }
     }
@@ -895,6 +917,7 @@ impl DefaultInterceptorOptions {
         let session = RtcpSessionBuilder::new()
             .with_t_rr_interval(self.rtcp_t_rr_interval)
             .with_immediate_congestion_feedback(self.rtcp_immediate_congestion_feedback)
+            .with_max_feedback_delay(self.rtcp_max_feedback_delay)
             .with_report_from_every_ssrc(self.rtcp_report_from_every_ssrc)
             .with_report_aggregation_limit(self.rtcp_report_aggregation_limit)
             .with_congestion_feedback_in_budget(self.rtcp_congestion_feedback_in_budget)
@@ -1098,7 +1121,11 @@ pub fn register_default_interceptors_with_options(
     let registry = configure_tradeoff_notifications(registry);
     configure_receiver_reference_time(media_engine);
 
-    let registry = configure_key_frame_requests(registry);
+    let registry = registry.with(
+        Slot::KeyFrameRequests,
+        KeyFrameRequestInterceptor::new()
+            .with_min_interval(options.key_frame_request_min_interval.unwrap_or_default()),
+    );
     let registry = configure_remb(registry);
 
     // Last, so the ids of the extensions registered above stay what they were.
@@ -1173,7 +1200,11 @@ pub fn register_default_interceptors_without_congestion_control(
     let registry = configure_tradeoff_notifications(registry);
     configure_receiver_reference_time(media_engine);
 
-    let registry = configure_key_frame_requests(registry);
+    let registry = registry.with(
+        Slot::KeyFrameRequests,
+        KeyFrameRequestInterceptor::new()
+            .with_min_interval(options.key_frame_request_min_interval.unwrap_or_default()),
+    );
 
     // Last, so the ids of the extensions registered above stay what they were.
     configure_default_header_extensions(media_engine)?;

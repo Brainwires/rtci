@@ -1272,6 +1272,139 @@ fn the_description_slots_are_set_before_the_first_event() -> TestResult {
     Ok(())
 }
 
+/// `RTCRtpSender::send_codec`: the codec the sender's encoding goes out with, its payload
+/// type and `a=fmtp` the remote description's (W3C 5.2.9), so an application reads the peer's
+/// Opus limits (RFC 7587 section 7.1: `maxaveragebitrate`, `maxplaybackrate`) without
+/// parsing the SDP. The answer adds both parameters to its Opus `a=fmtp`.
+#[test]
+fn the_send_codec_has_the_remote_descriptions_payload_type_and_parameters() -> TestResult {
+    let mut offerer = default_peer()?;
+    let mut answerer = default_peer()?;
+    let id = offerer.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    let now = Instant::now();
+    let offer = offerer.create_offer(None)?;
+    offerer.set_local_description(now, offer.clone())?;
+    answerer.set_remote_description(now, offer)?;
+    let answered = answerer.get_transceivers().next().expect("a transceiver");
+    answerer
+        .rtp_transceiver(answered)
+        .expect("transceiver")
+        .set_direction(RTCRtpTransceiverDirection::Sendrecv)?;
+    let answer = answerer.create_answer(None)?;
+    answerer.set_local_description(now, answer.clone())?;
+    let opus_pt = answer
+        .sdp
+        .lines()
+        .find_map(|l| l.strip_prefix("a=rtpmap:")?.strip_suffix(" opus/48000/2"))
+        .expect("Opus in the answer")
+        .to_owned();
+    let opus_fmtp = answer
+        .sdp
+        .lines()
+        .find(|l| l.starts_with(&format!("a=fmtp:{opus_pt} ")))
+        .expect("an Opus fmtp line")
+        .to_owned();
+    let parameters = format!(
+        "{};maxaveragebitrate=20000;maxplaybackrate=16000",
+        opus_fmtp.split_once(' ').expect("parameters").1
+    );
+    let munged = answer
+        .sdp
+        .replace(&opus_fmtp, &format!("a=fmtp:{opus_pt} {parameters}"));
+    offerer.set_remote_description(now, RTCSessionDescription::answer(munged)?)?;
+
+    let mut sender = offerer.rtp_sender(id.into()).expect("sender");
+    let codec = sender.send_codec("").expect("a send codec");
+    assert!(
+        codec.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus"),
+        "{codec:?}"
+    );
+    assert_eq!(
+        opus_pt,
+        codec.payload_type.to_string(),
+        "the answer's number"
+    );
+    let fmtp = &codec.rtp_codec.sdp_fmtp_line;
+    assert!(
+        fmtp.contains("maxaveragebitrate=20000") && fmtp.contains("maxplaybackrate=16000"),
+        "the answer's a=fmtp ({parameters}): {fmtp}"
+    );
+    assert_eq!(None, sender.send_codec("no-such-rid"));
+    Ok(())
+}
+
+/// `RTCRtpSender::send_codec` is the sender's own section's codec (RFC 9429 section 5.11:
+/// "For each "m=" section", the most preferred format of the remote description), not one
+/// list for the connection or the kind: two audio sections, the answer's first leading with
+/// PCMU and its second with Opus, send PCMU and Opus; a video section sends a video codec.
+#[test]
+fn the_send_codec_is_the_senders_own_sections() -> TestResult {
+    let mut offerer = default_peer()?;
+    let mut answerer = default_peer()?;
+    let first = offerer.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    let second = offerer.add_transceiver_from_kind(RtpCodecKind::Audio, None)?;
+    let video = offerer.add_transceiver_from_kind(RtpCodecKind::Video, None)?;
+    let now = Instant::now();
+    let offer = offerer.create_offer(None)?;
+    offerer.set_local_description(now, offer.clone())?;
+    answerer.set_remote_description(now, offer)?;
+    let answer = answerer.create_answer(None)?;
+    answerer.set_local_description(now, answer.clone())?;
+
+    // The first audio section of the answer lists PCMU (static 0) first; the second is left
+    // as answered, Opus first.
+    let audio: Vec<Vec<String>> = media_sections(&answer.sdp)
+        .into_iter()
+        .filter(|s| s[0].starts_with("m=audio"))
+        .collect();
+    assert_eq!(2, audio.len(), "two audio sections: {}", answer.sdp);
+    let m_line = &audio[0][0];
+    let fields: Vec<&str> = m_line.split(' ').collect();
+    assert!(fields[3..].contains(&"0"), "PCMU answered: {m_line}");
+    let mut formats = vec!["0"];
+    formats.extend(fields[3..].iter().filter(|pt| **pt != "0"));
+    let pcmu_first = format!("{} {}", fields[..3].join(" "), formats.join(" "));
+    let opus_pt: u8 = audio[1]
+        .iter()
+        .find_map(|l| l.strip_prefix("a=rtpmap:")?.strip_suffix(" opus/48000/2"))
+        .expect("Opus in the second audio section")
+        .parse()?;
+    let munged = answer.sdp.replacen(m_line.as_str(), &pcmu_first, 1);
+    offerer.set_remote_description(now, RTCSessionDescription::answer(munged)?)?;
+
+    let pcmu = offerer
+        .rtp_sender(first.into())
+        .expect("sender")
+        .send_codec("")
+        .expect("a send codec");
+    assert!(
+        pcmu.rtp_codec.mime_type.eq_ignore_ascii_case("audio/PCMU") && pcmu.payload_type == 0,
+        "the first section sends PCMU on 0: {pcmu:?}"
+    );
+    let opus = offerer
+        .rtp_sender(second.into())
+        .expect("sender")
+        .send_codec("")
+        .expect("a send codec");
+    assert!(
+        opus.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus") && opus.payload_type == opus_pt,
+        "the second section sends Opus on {opus_pt}, not the first section's PCMU: {opus:?}"
+    );
+    let vp = offerer
+        .rtp_sender(video.into())
+        .expect("sender")
+        .send_codec("")
+        .expect("a send codec");
+    assert!(
+        vp.rtp_codec
+            .mime_type
+            .to_ascii_lowercase()
+            .starts_with("video/"),
+        "the video section sends a video codec: {vp:?}"
+    );
+    Ok(())
+}
+
 /// W3C 5.2.9: a sender's codec `sdpFmtpLine` is the one of the current remote description,
 /// a receiver's the one of the local description. The answer adds `stereo=1` to Opus.
 #[test]

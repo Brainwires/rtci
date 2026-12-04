@@ -333,16 +333,16 @@ impl World {
                 message: data,
             });
         }
-        for i in 0..2 {
-            while let Some(event) = self.peers[i].pc.poll_event() {
+        for (i, peer) in self.peers.iter_mut().enumerate() {
+            while let Some(event) = peer.pc.poll_event() {
                 if let RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) = event {
                     if state == RTCPeerConnectionState::Failed {
                         bail!("peer {i} failed");
                     }
-                    self.peers[i].connected = state == RTCPeerConnectionState::Connected;
+                    peer.connected = state == RTCPeerConnectionState::Connected;
                 }
             }
-            while self.peers[i].pc.poll_read().is_some() {}
+            while peer.pc.poll_read().is_some() {}
         }
         Ok(())
     }
@@ -918,7 +918,11 @@ fn the_performance_profile_keeps_low_rate_rtcp_inside_five_percent_on_average() 
     // 4616, which moved the draws from a mean of 4.71% (max 4.89%, 50 pairs, run 46064872094)
     // to a mean of 4.96% (pair 3: 5.04%, run 46234749663). RFC 3550 6.3.1 makes 5% the
     // long-run mean of randomised intervals, which is what is asserted; a draw over 5.25%
-    // would be RTCP the floors do not explain.
+    // would be RTCP the floors do not explain. fix/rtcp-share-low-rate: the sender had counted
+    // the feedback it received without UDP/IP (its regular reports every 2.5 s, not 5) and the
+    // media without the SRTP tag; with both counted the regular reports are 4 s apart on both
+    // sides and the computed share is the 5% (rtci-interceptor
+    // `congestion_feedback_received_counts_against_the_rtcp_budget_as_sent`).
     let long = Scenario {
         seconds: 30,
         ..AUDIO_24K

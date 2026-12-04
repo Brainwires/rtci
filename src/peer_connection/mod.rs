@@ -4197,7 +4197,8 @@ impl RTCPeerConnection {
     /// string), is ranked by the ICE agent: each candidate of a type gets a local preference
     /// of its own (RFC 8445 section 5.1.2.1), the two address families interleaved in the
     /// order the candidates are added, the family of the first one ahead (RFC 8421 sections
-    /// 4 and 5). Add the IPv6 candidates first for RFC 8421's IPv6 head start. The candidate
+    /// 4 and 5). For RFC 8421's IPv6 head start, add a gathering's host candidates together
+    /// with [`add_local_candidates`](Self::add_local_candidates). The candidate
     /// announced (`OnIceCandidateEvent`, the local description) carries the priority it was
     /// given; signal that one. Any other priority is kept as written, and keeping it unique
     /// is the caller's part.
@@ -4279,6 +4280,76 @@ impl RTCPeerConnection {
         self.add_local_candidate_on_default(local_candidate)
     }
 
+    /// Adds the local candidates of one gathering together: as
+    /// [`add_local_candidate`](Self::add_local_candidate) for each, in order, except that the
+    /// candidates the agent ranks (see "Priority" there) are ranked as RFC 8421 section 4
+    /// recommends for a dual-stack host, whatever order they come in: in each transport, the
+    /// host candidates' addresses are given an IPv6 head start of `Hi = (N_4 + N_6) / N_4`
+    /// places, then the families alternate, each family in the order given (RFC 6724's default
+    /// policy puts IPv6 ahead of IPv4; libwebrtc's `SortNetworks` does the same). The TCP
+    /// and server-reflexive candidates the engine gathers on those addresses follow the same
+    /// order. Priorities the agent gave before are kept (RFC 8838: a trickled candidate is not
+    /// trickled again), so the batch ranks below the candidates already ranked. One
+    /// end-of-candidates value in the batch ends the gathering as it does alone.
+    ///
+    /// An addition: `add_local_candidate` one at a time ranks as before.
+    ///
+    /// # Errors
+    ///
+    /// As [`add_local_candidate`](Self::add_local_candidate), for the first candidate that
+    /// fails; the candidates after it are not added.
+    pub fn add_local_candidates(
+        &mut self,
+        local_candidates: Vec<RTCIceCandidateInit>,
+    ) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::ErrConnectionClosed);
+        }
+        // The host candidates' addresses, by the transport they are for (the routing of
+        // `add_local_candidate`).
+        let local = self.local_description().and_then(|l| l.parsed);
+        let mut plans: Vec<(TransportId, Vec<std::net::IpAddr>)> = Vec::new();
+        for init in &local_candidates {
+            let value = init
+                .candidate
+                .strip_prefix("candidate:")
+                .unwrap_or(&init.candidate);
+            let Ok(c) = ice::candidate::unmarshal_candidate(value) else {
+                continue;
+            };
+            if c.candidate_type() != ice::candidate::CandidateType::Host {
+                continue;
+            }
+            let Ok(ip) = c.address().parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let id = if self.pipeline_context.transports.len() > 1 {
+                self.transport_of_candidate(
+                    init.sdp_mid.as_deref(),
+                    init.sdp_mline_index,
+                    local.as_ref(),
+                )
+            } else {
+                self.pipeline_context.transports.default_id()
+            };
+            match plans.iter_mut().find(|(t, _)| *t == id) {
+                Some((_, ips)) => ips.push(ip),
+                None => plans.push((id, vec![ip])),
+            }
+        }
+        for (id, ips) in plans {
+            self.with_transport(id, |pc| {
+                pc.ice_transport_mut()
+                    .agent
+                    .plan_local_candidate_addresses(&ips);
+            });
+        }
+        for init in local_candidates {
+            self.add_local_candidate(init)?;
+        }
+        Ok(())
+    }
+
     /// `add_local_candidate` on the active transport (the default one, unless the candidate
     /// is for another).
     fn add_local_candidate_on_default(
@@ -4332,6 +4403,10 @@ impl RTCPeerConnection {
             {
                 self.streams.history.interface(ip);
                 self.nat64_note_host(ip);
+                // The address is the host's again (`withdraw_local_candidates_of_base`).
+                if c.network_type().is_udp() {
+                    self.streams.lost_bases.retain(|b| *b != c.addr());
+                }
             }
             self.add_ice_local_candidate(
                 candidate_value,
@@ -4356,14 +4431,36 @@ impl RTCPeerConnection {
 
     /// The host no longer has the local transport address `base` (its interface went, or the
     /// application closed the socket): the local candidates based on it are withdrawn from
-    /// every transport, so that no later description or ICE restart signals them. A driver
-    /// calls this when it stops gathering on an address. Returns how many were withdrawn.
+    /// every transport, so that no later description or ICE restart signals them, and what the
+    /// engine runs through that address ends. A driver calls this when it stops gathering on
+    /// an address. Returns how many candidates were withdrawn.
+    ///
+    /// No description lists them from then on: one created later leaves them out, and one set
+    /// earlier (the answer to an ICE restart, which lists the candidates the restart keeps and
+    /// is set before a driver learns of the restart) is read back without their lines
+    /// ([`local_description`](Self::local_description) and the other description getters).
     ///
     /// Withdrawn are the UDP candidates whose base is `base` (the host candidate and the
     /// server-reflexive candidates the engine gathered from it) and, when no other UDP host
-    /// candidate of that transport is on the same IP address, the TCP host candidates the
-    /// engine gathered on that address (RFC 6544 section 4.1). Relayed candidates are not:
-    /// their base is the relayed address on the TURN server.
+    /// candidate of that transport is on the same IP address (the address itself is gone), the
+    /// TCP candidates the engine gathered on that address (RFC 6544 section 4.1: the host
+    /// candidates and the server-reflexive ones of its listeners), and the relayed candidates
+    /// of the engine's TURN allocations made through it.
+    ///
+    /// What the engine ran through the address ends with it (libwebrtc prunes the ports of a
+    /// network that is gone, `BasicPortAllocatorSession::OnNetworksChanged`):
+    ///
+    /// - its TURN allocations made from `base` (over UDP or DTLS), or over a TCP or TLS
+    ///   connection from the address that is gone, are let go: over UDP with one Refresh of
+    ///   LIFETIME 0 (RFC 8656 section 8; sent once and not retransmitted, as libwebrtc's
+    ///   `TurnPort` does when its port goes, since no answer can come back to an address the
+    ///   host no longer has: `turn_local_addresses_in_use` no longer lists it and
+    ///   `OnTurnAllocationReleased` names it at once), over DTLS with close_notify, over TCP
+    ///   or TLS by closing the connection (the allocation lives as long as it, RFC 8656
+    ///   section 3.1); Allocates under way from it are dropped, and a later ICE generation
+    ///   allocates from another base;
+    /// - its server-reflexive probes and their keepalives (RFC 8445 section 5.1.1.4) end;
+    /// - the engine's ICE-TCP listeners on the address that is gone stop.
     ///
     /// RFC 8445 section 5.1.1.4: an agent that monitors its interfaces "SHOULD ... invalidate
     /// candidates whose base has gone away"; section 5.1.1.1: host candidates come from the IP
@@ -4376,61 +4473,75 @@ impl RTCPeerConnection {
     /// What the session in use keeps (`rtci_ice::Agent::withdraw_local_candidate`): the
     /// selected pair goes on carrying data and consent until a restart selects another (RFC
     /// 8445 section 9); every other pair with a withdrawn candidate is removed, and none is
-    /// made. The next ICE restart (or the one staged) drops the candidates; a rollback of a
-    /// local offer whose restart was applied before the call restores them. Not a W3C API: a
-    /// fork addition. A closed connection withdraws nothing.
+    /// made. The next ICE restart (or the one staged) drops the candidates. A rollback of a
+    /// local offer whose restart was applied before the call (RFC 9429 section 5.7) restores
+    /// the session as it was, and the candidates of the address are withdrawn from it again:
+    /// the address is still gone. A host candidate of `base` added later (the address came
+    /// back) ends that. Not a W3C API: a fork addition. A closed connection withdraws nothing.
     pub fn withdraw_local_candidates_of_base(&mut self, base: std::net::SocketAddr) -> usize {
-        use ice::candidate::CandidateType;
-        use shared::TransportProtocol;
         if self.is_closed() {
             return 0;
         }
-        let now = self.pipeline_context.now;
-        let mut withdrawn = 0;
-        for id in self.pipeline_context.transports.ids() {
-            withdrawn += self.with_transport(id, |pc| {
-                let agent = &mut pc.ice_transport_mut().agent;
-                let held = agent.get_local_candidates_to_signal();
-                let on_base: Vec<(std::net::SocketAddr, TransportProtocol)> = held
-                    .iter()
-                    .filter(|c| {
-                        c.network_type().is_udp()
-                            && c.candidate_type() != CandidateType::Relay
-                            && c.base_addr() == base
-                    })
-                    .map(|c| (c.addr(), TransportProtocol::UDP))
-                    .collect();
-                if on_base.is_empty() {
-                    return 0;
-                }
-                let other_host_on_ip = held.iter().any(|c| {
-                    c.network_type().is_udp()
-                        && c.candidate_type() == CandidateType::Host
-                        && c.addr().ip() == base.ip()
-                        && c.addr() != base
-                });
-                let tcp: Vec<(std::net::SocketAddr, TransportProtocol)> = if other_host_on_ip {
-                    Vec::new()
-                } else {
-                    held.iter()
-                        .filter(|c| {
-                            c.network_type().is_tcp()
-                                && c.candidate_type() == CandidateType::Host
-                                && c.addr().ip() == base.ip()
-                        })
-                        .map(|c| (c.addr(), TransportProtocol::TCP))
-                        .collect()
-                };
-                on_base
-                    .into_iter()
-                    .chain(tcp)
-                    .filter(|(addr, protocol)| {
-                        agent.withdraw_local_candidate(now, *addr, *protocol)
-                    })
-                    .count()
-            });
+        if !self.streams.lost_bases.contains(&base) {
+            self.streams.lost_bases.push(base);
         }
+        let mut withdrawn = 0;
+        let mut address_gone = Vec::new();
+        for id in self.pipeline_context.transports.ids() {
+            let (count, gone) =
+                self.with_transport(id, |pc| pc.withdraw_candidates_of_lost_base(base));
+            withdrawn += count;
+            if gone {
+                address_gone.push(id);
+            }
+        }
+        withdrawn += self.let_go_of_lost_base(base, &address_gone);
         withdrawn
+    }
+
+    /// The candidates of the active transport's agent that `withdraw_local_candidates_of_base`
+    /// withdraws for `base`: how many, and whether the address itself is gone from the
+    /// transport (no other UDP host candidate on its IP address).
+    pub(crate) fn withdraw_candidates_of_lost_base(
+        &mut self,
+        base: std::net::SocketAddr,
+    ) -> (usize, bool) {
+        use ice::candidate::CandidateType;
+        use shared::TransportProtocol;
+        let now = self.pipeline_context.now;
+        let agent = &mut self.ice_transport_mut().agent;
+        let held = agent.get_local_candidates_to_signal();
+        let other_host_on_ip = held.iter().any(|c| {
+            c.network_type().is_udp()
+                && c.candidate_type() == CandidateType::Host
+                && c.addr().ip() == base.ip()
+                && c.addr() != base
+        });
+        let mut targets: Vec<(std::net::SocketAddr, TransportProtocol)> = held
+            .iter()
+            .filter(|c| {
+                c.network_type().is_udp()
+                    && c.candidate_type() != CandidateType::Relay
+                    && c.base_addr() == base
+            })
+            .map(|c| (c.addr(), TransportProtocol::UDP))
+            .collect();
+        if !other_host_on_ip {
+            targets.extend(
+                held.iter()
+                    .filter(|c| {
+                        c.network_type().is_tcp()
+                            && c.candidate_type() != CandidateType::Relay
+                            && c.base_addr().ip() == base.ip()
+                    })
+                    .map(|c| (c.addr(), TransportProtocol::TCP)),
+            );
+        }
+        let count = targets
+            .into_iter()
+            .filter(|(addr, protocol)| agent.withdraw_local_candidate(now, *addr, *protocol))
+            .count();
+        (count, !other_host_on_ip)
     }
 
     /// W3C "set the RTCSessionDescription", for an answer or a provisional answer: once the
@@ -5124,6 +5235,25 @@ impl RTCPeerConnection {
     /// one, a new sendrecv transceiver is created. The sender's associated stream is the
     /// track's own stream id.
     ///
+    /// # Lip synchronization
+    ///
+    /// Tracks that share a stream id are put in one lip synchronization group of the offer
+    /// and answer, `a=group:LS` (RFC 9429 section 4.1.2: "Adding tracks to the same "LS" group
+    /// indicates that the playback of these tracks should be synchronized for proper lip
+    /// sync"). A shared stream id is a request, not a label: RFC 5888 section 7 says an
+    /// application that receives a description with an LS group "MUST synchronize the
+    /// playout of the corresponding media streams", so the peer is asked to play these
+    /// tracks in sync. Tracks whose playout need not be synchronized get different stream ids
+    /// (or no stream, [`RTCRtpSender::set_streams`]).
+    ///
+    /// The same rule binds this application, since the engine plays nothing out: when the
+    /// remote description has groups, the receivers of each group of
+    /// [`remote_lip_sync_groups`](Self::remote_lip_sync_groups) are played out in sync, from
+    /// their RTCP sender reports' NTP and RTP timestamp pairs (RFC 3550 section 6.4.1). An
+    /// answer keeps an offered group for the sections that share one stream here or have none.
+    ///
+    /// [`RTCRtpSender::set_streams`]: crate::rtp_transceiver::rtp_sender::RTCRtpSender::set_streams
+    ///
     /// # Returns
     ///
     /// Returns the ID of the `RTCRtpSender` that will send this track.
@@ -5314,6 +5444,7 @@ impl RTCPeerConnection {
     ///
     /// * `track` - The media stream track the transceiver's sender gets.
     /// * `init` - Optional direction (any; sendrecv by default), streams and send encodings.
+    ///   Senders that share a stream are lip-synchronized: see [`add_track`](Self::add_track).
     ///
     /// # Returns
     ///
@@ -6410,6 +6541,94 @@ mod tests {
             held,
             vec!["[::1]:5001".to_owned()],
             "the restart keeps the present address's candidate and drops the withdrawn one"
+        );
+    }
+
+    /// The addresses of a description's host candidate lines, in order.
+    fn host_candidate_addresses(sdp: &str) -> Vec<String> {
+        sdp.lines()
+            .filter_map(|l| l.trim().strip_prefix("a=candidate:"))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .filter(|f| f.len() >= 8 && f[7] == "host")
+            .map(|f| f[4].to_owned())
+            .collect()
+    }
+
+    // RFC 8445 sections 5.1.1.4 and 9, RFC 9429 section 5.3.1: the answer to an ICE restart
+    // lists the candidates the restart keeps (`restart_offered_local_candidates`). The answerer's
+    // driver learns of the restart only once the answer is set (its gathering begins), and then
+    // withdraws the candidate of an address the host lost (`withdraw_local_candidates_of_base`).
+    // The answer read back after that (what a non-trickle application sends) no longer lists it,
+    // its default destination is not that candidate's, and a description made afterwards does
+    // not list it either.
+    #[test]
+    fn a_restart_answer_read_back_leaves_out_a_candidate_withdrawn_after_it() {
+        let peer = || {
+            RTCPeerConnectionBuilder::new()
+                .with_setting_engine(
+                    SettingEngineBuilder::new()
+                        .with_tcp_candidate_gathering(false)
+                        .build(),
+                )
+                .build(Instant::now())
+                .unwrap()
+        };
+        let now = Instant::now();
+        let (mut offerer, mut answerer) = (peer(), peer());
+        offerer.create_data_channel("data", None).unwrap();
+        let offer = offerer.create_offer(None).unwrap();
+        offerer.set_local_description(now, offer.clone()).unwrap();
+        answerer.set_remote_description(now, offer).unwrap();
+        let answer = answerer.create_answer(None).unwrap();
+        answerer.set_local_description(now, answer.clone()).unwrap();
+        offerer.set_remote_description(now, answer).unwrap();
+        for candidate in [
+            "candidate:1 1 udp 2130706431 127.0.0.1 5000 typ host",
+            "candidate:2 1 udp 2130706175 ::1 5001 typ host",
+        ] {
+            answerer
+                .add_local_candidate(RTCIceCandidateInit {
+                    sdp_mline_index: Some(0),
+                    candidate: candidate.to_owned(),
+                    ..Default::default()
+                })
+                .expect("add local candidate");
+        }
+
+        offerer.restart_ice();
+        let offer = offerer.create_offer(None).unwrap();
+        offerer.set_local_description(now, offer.clone()).unwrap();
+        answerer.set_remote_description(now, offer).unwrap();
+        let answer = answerer.create_answer(None).unwrap();
+        assert_eq!(
+            host_candidate_addresses(&answer.sdp),
+            vec!["127.0.0.1".to_owned(), "::1".to_owned()],
+            "precondition: the restart's answer lists the candidates it keeps\n{}",
+            answer.sdp
+        );
+        answerer.set_local_description(now, answer).unwrap();
+        assert_eq!(
+            1,
+            answerer.withdraw_local_candidates_of_base("127.0.0.1:5000".parse().unwrap())
+        );
+
+        let read_back = answerer.local_description().expect("the answer").sdp;
+        assert_eq!(
+            host_candidate_addresses(&read_back),
+            vec!["::1".to_owned()],
+            "the withdrawn candidate is not read back with the answer\n{read_back}"
+        );
+        assert!(
+            read_back.contains("c=IN IP6 ::1"),
+            "the default destination is a candidate still signalled\n{read_back}"
+        );
+        // A description made after the withdrawal (no restart staged) does not list it.
+        let later = answerer.create_offer(None).unwrap();
+        assert_eq!(
+            host_candidate_addresses(&later.sdp),
+            vec!["::1".to_owned()],
+            "an offer made after the withdrawal\n{}",
+            later.sdp
         );
     }
 

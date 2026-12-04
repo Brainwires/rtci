@@ -127,6 +127,45 @@ pub(crate) struct DeferredList {
     /// The streams named that no longer await draining, by first place: those the next
     /// perform resets, in the list's order.
     ready: BTreeMap<usize, u16>,
+    /// A request for every stream: it names, besides `first_at`, the streams still awaiting
+    /// draining that began to before `drain_epoch` passed this
+    /// (`EveryStreamIndex::drain_entered`), in the order of their numbers, which is the order a
+    /// copy of `draining_streams` had. A
+    /// stream of those that stops awaiting draining joins `first_at`, its number for its
+    /// place. Copying the streams instead cost each such request the streams still to drain
+    /// (up to 65,535), and a peer may keep 64 of them.
+    cut: Option<u64>,
+    /// The streams named by `cut` and not yet in `first_at`.
+    implicit: usize,
+}
+
+/// What the resets of every stream (RFC 6525 5.2.2, 5.2.7) visit instead of every stream
+/// (perf-1 follow-up, S4), and the count of streams the reset of every stream leaves pending.
+/// Held out of line, behind one pointer in `Association`, which with `all_streams_pending` moved
+/// here keeps rtci 0.6.0's size and field offsets: inline, the 120 bytes of S4 moved the fields
+/// the SACK path uses, and the Gap Ack Block walk measured 19 % slower for the same
+/// instructions and work (run 46887863614; the bench held the association in its own frame
+/// then, `rtci-sctp/benches/bench.rs` holds it page-aligned on the heap now). None of it is used
+/// per SACK.
+#[derive(Debug, Default)]
+pub(crate) struct EveryStreamIndex {
+    /// Counts the streams that began to await draining (`draining_streams`).
+    pub(super) drain_epoch: u64,
+    /// Of each stream in `draining_streams`, `drain_epoch` when it began to await draining.
+    pub(super) drain_entered: FxHashMap<StreamId, u64>,
+    /// The peer's Outgoing SSN Reset Requests for every stream kept for the streams still to
+    /// drain (`deferred_resets` with a `cut`): each names the streams that were draining when
+    /// it was kept, by when they began to, rather than in a copy of them.
+    pub(super) kept: FxHashSet<u32>,
+    /// The streams that may have an outgoing reset pending set on their own, or writes held
+    /// for one (a superset): what an answer to this side's reset of every stream visits
+    /// (`finish_outgoing_reset`).
+    pub(super) reset_flagged: BTreeSet<StreamId>,
+    /// The streams whose outgoing Stream Sequence Number or Message Identifiers may be past 0
+    /// (a superset): what a performed reset of every stream visits as well.
+    pub(super) outgoing_numbered: BTreeSet<StreamId>,
+    /// The streams whose outgoing reset `Association::all_streams_reset` leaves pending.
+    pub(super) all_streams_pending: usize,
 }
 
 /// What a received RE-CONFIG chunk is answered with.
@@ -904,6 +943,16 @@ impl Association {
         if !changed {
             return;
         }
+        if draining {
+            self.every_stream.drain_epoch += 1;
+            self.every_stream
+                .drain_entered
+                .insert(id, self.every_stream.drain_epoch);
+        } else if let Some(entered) = self.every_stream.drain_entered.remove(&id)
+            && !self.every_stream.kept.is_empty()
+        {
+            self.list_kept_every_stream_requests(id, entered);
+        }
         if let Some(rsns) = self.deferred_listing.get(&id) {
             for rsn in rsns {
                 work(1);
@@ -918,6 +967,34 @@ impl Association {
                 }
             }
         }
+    }
+
+    /// Stream `id`, which began to await draining at `entered` and no longer does, joins the
+    /// lists of the kept every-stream requests that named it by that (`DeferredList::cut`), as
+    /// a stream of a copied list would have stayed in it.
+    fn list_kept_every_stream_requests(&mut self, id: StreamId, entered: u64) {
+        let rsns: Vec<u32> = self.every_stream.kept.iter().copied().collect();
+        for rsn in rsns {
+            work(1);
+            let Some(list) = self.deferred_resets.get_mut(&rsn) else {
+                continue;
+            };
+            if list.cut.is_some_and(|cut| entered <= cut) {
+                list.first_at.insert(id, usize::from(id));
+                list.implicit -= 1;
+                self.deferred_listing.entry(id).or_default().insert(rsn);
+                self.reconfig_request_streams
+                    .entry(rsn)
+                    .or_default()
+                    .insert(id);
+            }
+        }
+    }
+
+    /// Whether the stored request `rsn` is for every stream: it lists none, and is not one
+    /// kept for the streams still to drain (which names those).
+    fn is_every_stream_request(&self, rsn: u32, p: &ParamOutgoingResetRequest) -> bool {
+        p.stream_identifiers.is_empty() && !self.every_stream.kept.contains(&rsn)
     }
 
     /// RFC 6525 5.2.2: performs the peer's Outgoing SSN Reset Request stored as `rsn` as far
@@ -942,6 +1019,10 @@ impl Association {
         // RFC 6525 5.2.2: a request without stream numbers is for every stream.
         let every_stream = !deferred && stored.stream_identifiers.is_empty();
         let every_arc_before = self.every_stream_arc();
+        // A request for every stream kept for the streams still to drain names them by when
+        // they began to (`DeferredList::cut`), not in a copy.
+        let every_kept_for =
+            every_stream.then_some((self.every_stream.drain_epoch, self.draining_streams.len()));
         if !sna32lte(sender_last_tsn, self.peer_last_tsn) {
             debug!(
                 "[{}] resetStream(): senderLastTSN={} > peer_last_tsn={}",
@@ -958,17 +1039,18 @@ impl Association {
             // A new map, not `clear` (which costs the capacity a peer once filled).
             self.skipped_on_absent_streams = FxHashMap::default();
             let to_reset: Vec<u16> = self.undrained_streams.iter().copied().collect();
-            let draining: Vec<u16> = self.draining_streams.iter().copied().collect();
             #[cfg(test)]
             {
                 // The sets are what a pass over every stream finds.
+                let draining: Vec<u16> = self.draining_streams.iter().copied().collect();
                 let mut all: Vec<u16> = self.streams.keys().copied().collect();
                 all.sort_unstable();
                 let (d, r): (Vec<u16>, Vec<u16>) =
                     all.into_iter().partition(|id| self.awaits_drain(*id));
                 assert_eq!((&d, &r), (&draining, &to_reset), "drain sets");
             }
-            (to_reset, Some(draining), vec![])
+            // The streams still to drain are not copied (`every_kept_for`).
+            (to_reset, Some(vec![]), vec![])
         } else if deferred {
             let to_reset: Vec<u16> = self
                 .deferred_resets
@@ -1078,9 +1160,18 @@ impl Association {
         }
 
         let mut result = ReconfigResult::SuccessPerformed;
-        match draining {
-            Some(draining) if draining.is_empty() => self.drop_reset_request(rsn),
-            Some(draining) => {
+        let kept_every = every_kept_for.filter(|(_, draining)| *draining > 0);
+        match (draining, kept_every) {
+            (_, Some((cut, count))) => {
+                debug!(
+                    "[{}] resetStream(): deferring reset of {} streams, application has not drained",
+                    self.side, count
+                );
+                result = ReconfigResult::InProgress;
+                self.keep_every_stream_request(rsn, cut, count);
+            }
+            (Some(draining), None) if draining.is_empty() => self.drop_reset_request(rsn),
+            (Some(draining), None) => {
                 debug!(
                     "[{}] resetStream(): deferring reset of {:?}, application has not drained",
                     self.side, draining
@@ -1089,7 +1180,7 @@ impl Association {
                 // Keep only the streams still waiting, so a retry performs each reset once.
                 self.defer_reset_request(rsn, draining);
             }
-            None => {
+            (None, None) => {
                 if self.forget_streams_reset(rsn, &to_reset) {
                     self.drop_reset_request(rsn);
                 } else {
@@ -1151,8 +1242,58 @@ impl Association {
             DeferredList {
                 first_at,
                 ready: BTreeMap::new(),
+                cut: None,
+                implicit: 0,
             },
         );
+    }
+
+    /// Keeps the stored request `rsn` for every stream for the `count` streams still to drain:
+    /// those that began to before `drain_epoch` passed `cut` (`DeferredList::cut`). What
+    /// [`Self::defer_reset_request`] does with a copy of them, without the copy: the request
+    /// names them from now on, so the reps of those holding DATA back are brought up to date.
+    fn keep_every_stream_request(&mut self, rsn: u32, cut: u64, count: usize) {
+        debug_assert_eq!(
+            count,
+            self.draining_streams.len(),
+            "the streams still to drain"
+        );
+        self.every_stream.kept.insert(rsn);
+        self.deferred_resets.insert(
+            rsn,
+            DeferredList {
+                cut: Some(cut),
+                implicit: count,
+                ..DeferredList::default()
+            },
+        );
+        if self.held_reset_data.is_empty() {
+            return;
+        }
+        // The streams both to drain and holding DATA back, from the smaller of the two.
+        let touched: Vec<StreamId> =
+            if self.draining_streams.len() <= self.held_reset_data.stream_count() {
+                self.draining_streams
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        work(1);
+                        self.held_reset_data.holds_stream(*id)
+                    })
+                    .collect()
+            } else {
+                self.held_reset_data
+                    .streams()
+                    .into_iter()
+                    .filter(|id| {
+                        work(1);
+                        self.draining_streams.contains(id)
+                    })
+                    .collect()
+            };
+        for id in touched {
+            self.refresh_held_reps(id);
+        }
     }
 
     /// Takes the streams `reset` out of the deferred request `rsn`. Returns whether no stream
@@ -1177,7 +1318,7 @@ impl Association {
             }
         }
         // The reps of the streams reset are brought up to date by the release that follows.
-        list.first_at.is_empty()
+        list.first_at.is_empty() && list.implicit == 0
     }
 
     /// Whether DATA chunk `d` waits for a reset that is not performed yet: the peer sent it
@@ -1191,7 +1332,7 @@ impl Association {
         self.reconfig_requests.iter().any(|(rsn, p)| {
             work(1);
             sna32gt(d.tsn, p.sender_last_tsn)
-                && (p.stream_identifiers.is_empty()
+                && (self.is_every_stream_request(*rsn, p)
                     || self.request_names(*rsn, d.stream_identifier))
         })
     }
@@ -1201,6 +1342,17 @@ impl Association {
         self.reconfig_request_streams
             .get(&rsn)
             .is_some_and(|streams| streams.contains(&id))
+            || !self.every_stream.kept.is_empty()
+                && self
+                    .deferred_resets
+                    .get(&rsn)
+                    .and_then(|list| list.cut)
+                    .is_some_and(|cut| {
+                        self.every_stream
+                            .drain_entered
+                            .get(&id)
+                            .is_some_and(|entered| *entered <= cut)
+                    })
     }
 
     /// Stores the peer's request `p` as `rsn`, replacing one stored under it.
@@ -1219,7 +1371,13 @@ impl Association {
 
     fn drop_reset_request(&mut self, rsn: u32) {
         self.reconfig_requests.remove(&rsn);
+        self.every_stream.kept.remove(&rsn);
         if let Some(list) = self.deferred_resets.remove(&rsn) {
+            // A kept every-stream request goes once it names no stream (`forget_streams_reset`).
+            debug_assert_eq!(
+                0, list.implicit,
+                "request {rsn} still names streams to drain"
+            );
             for id in list.first_at.keys() {
                 if let Some(rsns) = self.deferred_listing.get_mut(id) {
                     rsns.remove(&rsn);
@@ -1253,7 +1411,7 @@ impl Association {
         let (mut every, mut named) = (TsnArc::ALL, TsnArc::ALL);
         for (rsn, p) in &self.reconfig_requests {
             let arc = TsnArc::released_by(p.sender_last_tsn);
-            if p.stream_identifiers.is_empty() {
+            if self.is_every_stream_request(*rsn, p) {
                 every = every.intersect(arc);
             } else if self.request_names(*rsn, id) {
                 named = named.intersect(arc);
@@ -1265,9 +1423,9 @@ impl Association {
     /// The TSNs no stored every-stream request holds.
     fn every_stream_arc(&self) -> TsnArc {
         self.reconfig_requests
-            .values()
-            .filter(|p| p.stream_identifiers.is_empty())
-            .fold(TsnArc::ALL, |arc, p| {
+            .iter()
+            .filter(|(rsn, p)| self.is_every_stream_request(**rsn, p))
+            .fold(TsnArc::ALL, |arc, (_, p)| {
                 work(1);
                 arc.intersect(TsnArc::released_by(p.sender_last_tsn))
             })
@@ -1278,7 +1436,7 @@ impl Association {
         let mut arc = TsnArc::ALL;
         for (rsn, p) in &self.reconfig_requests {
             work(1);
-            if p.stream_identifiers.is_empty() || self.request_names(*rsn, id) {
+            if self.is_every_stream_request(*rsn, p) || self.request_names(*rsn, id) {
                 arc = arc.intersect(TsnArc::released_by(p.sender_last_tsn));
             }
         }
@@ -1339,7 +1497,7 @@ impl Association {
                 let (mut every, mut named) = (TsnArc::ALL, TsnArc::ALL);
                 for (rsn, p) in &self.reconfig_requests {
                     let arc = TsnArc::released_by(p.sender_last_tsn);
-                    if p.stream_identifiers.is_empty() {
+                    if self.is_every_stream_request(*rsn, p) {
                         every = every.intersect(arc);
                     } else if self.request_names(*rsn, id) {
                         named = named.intersect(arc);
@@ -1556,7 +1714,7 @@ impl Association {
                 .streams
                 .values()
                 .all(|s| s.sequence_number == 0 && !s.reset_pending_under(all));
-            let counted = self.all_streams_pending == 0
+            let counted = self.every_stream.all_streams_pending == 0
                 && self.maybe_touched.iter().all(|id| {
                     self.streams
                         .get(id)
@@ -1570,7 +1728,7 @@ impl Association {
                         s.generation < generation && s.pending_clock < clock
                     }))
                     .count(),
-                self.all_streams_pending,
+                self.every_stream.all_streams_pending,
                 "streams pending for every-stream reset"
             );
         }
@@ -1595,7 +1753,7 @@ impl Association {
         let markers_left = self.pending_queue.push_reset_group(rsn);
         self.reset_flag_clock += 1;
         self.all_streams_reset = Some((self.next_stream_generation, self.reset_flag_clock));
-        self.all_streams_pending = self.streams.len();
+        self.every_stream.all_streams_pending = self.streams.len();
         let waiting = IncomingResetWaiting {
             streams: vec![],
             markers_left,
@@ -1615,7 +1773,7 @@ impl Association {
     /// Whether no stream has a Stream Sequence Number past 0 or an outgoing reset pending.
     /// The streams of `maybe_touched` found with neither leave it, each once.
     fn no_stream_touched(&mut self) -> bool {
-        if self.all_streams_pending > 0 {
+        if self.every_stream.all_streams_pending > 0 {
             return false;
         }
         let mut untouched = vec![];
@@ -1655,13 +1813,14 @@ impl Association {
             return;
         };
         if covered {
-            self.all_streams_pending -= 1;
+            self.every_stream.all_streams_pending -= 1;
         }
         self.reset_flag_clock += 1;
         s.outgoing_reset_pending = pending;
         s.pending_clock = self.reset_flag_clock;
         if pending {
             self.maybe_touched.insert(id);
+            self.every_stream.reset_flagged.insert(id);
         }
     }
 
@@ -1796,6 +1955,7 @@ impl Association {
             if let Some(s) = self.streams.get_mut(&id) {
                 self.numbering_dirty.insert(id);
                 self.maybe_touched.insert(id);
+                self.every_stream.outgoing_numbered.insert(id);
                 s.sequence_number = next.ssn;
                 s.ordered_mid = next.ordered_mid;
                 s.unordered_mid = next.unordered_mid;
@@ -1936,16 +2096,12 @@ impl Association {
 
     /// RFC 6525 5.2.7 H3, H4: the peer answered the reset of these outgoing streams.
     fn finish_outgoing_reset(&mut self, streams: &[(u16, Option<u64>)], success: bool) {
-        let ids: Vec<(u16, Option<u64>)> = if streams.is_empty() {
-            // Every stream.
-            self.streams
-                .iter()
-                .map(|(id, s)| (*id, Some(s.generation)))
-                .collect()
-        } else {
-            streams.to_vec()
-        };
-        for (id, generation) in ids {
+        if streams.is_empty() {
+            self.finish_outgoing_reset_of_every_stream(success);
+            return;
+        }
+        for (id, generation) in streams.iter().copied() {
+            work(1);
             if self
                 .streams
                 .get(&id)
@@ -1954,20 +2110,57 @@ impl Association {
                 // The stream that asked is gone; this one is another use of its number.
                 continue;
             }
-            self.set_outgoing_reset_pending(id, false);
-            let Some(s) = self.streams.get_mut(&id) else {
-                continue;
-            };
-            if success {
-                s.reset_outgoing_numbers();
+            self.finish_stream_reset(id, success);
+        }
+    }
+
+    /// The reset of every outgoing stream was answered: each stream's pending reset is cleared,
+    /// its numbers start over if the peer performed it, and the writes held for it are queued.
+    /// Done for the streams it changes only (perf-1 follow-up, S4: every stream was visited for
+    /// each answer, and a peer that asks for the reset of every stream and answers it at once
+    /// can repeat both). The flags set as a whole (`all_streams_reset`) are cleared as a whole;
+    /// a stream with a flag of its own or writes held is in `reset_flagged`, one whose numbers
+    /// may be past 0 in `outgoing_numbered`; any other stream would be left as it is. The
+    /// streams are visited in the order of their numbers (the writes held of several streams
+    /// are queued in that order; it was the order of the stream map).
+    fn finish_outgoing_reset_of_every_stream(&mut self, success: bool) {
+        if let Some((generation, _)) = self.all_streams_reset {
+            // No stream's flag is set by it from now on (`covered_by_all_streams_reset`); the
+            // generation still says which streams it reset (`reset_started_under`).
+            self.all_streams_reset = Some((generation, 0));
+        }
+        self.every_stream.all_streams_pending = 0;
+        let mut ids = std::mem::take(&mut self.every_stream.reset_flagged);
+        if success {
+            ids.append(&mut std::mem::take(
+                &mut self.every_stream.outgoing_numbered,
+            ));
+        }
+        for id in ids {
+            work(1);
+            if self.streams.contains_key(&id) {
+                self.finish_stream_reset(id, success);
             }
-            let held = std::mem::take(&mut s.held_writes);
-            // They are numbered as they leave the queue, from the numbers just reset (or
-            // kept, when the peer did not perform the reset).
-            for chunks in held {
-                self.held_write_count = self.held_write_count.saturating_sub(1);
-                self.pending_queue.push_message(chunks);
-            }
+        }
+    }
+
+    /// RFC 6525 5.2.7 H3, H4 for stream `id`, whose reset was answered.
+    fn finish_stream_reset(&mut self, id: StreamId, success: bool) {
+        self.set_outgoing_reset_pending(id, false);
+        let Some(s) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if success {
+            s.reset_outgoing_numbers();
+            self.every_stream.outgoing_numbered.remove(&id);
+        }
+        let held = std::mem::take(&mut s.held_writes);
+        self.every_stream.reset_flagged.remove(&id);
+        // They are numbered as they leave the queue, from the numbers just reset (or
+        // kept, when the peer did not perform the reset).
+        for chunks in held {
+            self.held_write_count = self.held_write_count.saturating_sub(1);
+            self.pending_queue.push_message(chunks);
         }
     }
 

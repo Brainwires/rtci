@@ -921,9 +921,9 @@ fn a_rollback_restores_the_numbers_of_both_directions() -> Result<()> {
 fn by_default_an_answer_uses_the_offers_numbers() -> Result<()> {
     let (mut world, _, answer) = World::negotiated(false)?;
     assert_eq!(described(&answer).0, OFFERER, "{answer}");
-    for i in 0..2 {
-        assert_eq!(world.peers[i].send_numbers(), OFFERER);
-        assert_eq!(world.peers[i].receive_numbers(), OFFERER);
+    for peer in world.peers.iter_mut() {
+        assert_eq!(peer.send_numbers(), OFFERER);
+        assert_eq!(peer.receive_numbers(), OFFERER);
     }
     Ok(())
 }

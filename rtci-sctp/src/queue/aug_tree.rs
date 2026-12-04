@@ -7,6 +7,27 @@
 
 use std::hash::{BuildHasher, RandomState};
 
+#[cfg(test)]
+thread_local! {
+    /// Nodes entered by the trees' operations on this thread; see [`visits`].
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one node entered: what the cost tests bound per fragment.
+fn visit() {
+    #[cfg(test)]
+    VISITS.with(|v| v.set(v.get() + 1));
+}
+
+/// Nodes entered so far on this thread by every tree's insertions, removals, splits, joins and
+/// lookups. An insertion enters about the depth of the tree (2 ln n expected); replacing it by a
+/// removal and a split and two joins entered about four times as many (the treap as e48f3c76
+/// put it in, `handoff/sctp-reassembly-regression.md`).
+#[cfg(test)]
+pub(crate) fn visits() -> usize {
+    VISITS.with(|v| v.get())
+}
+
 #[derive(Debug, Clone)]
 struct Node {
     key: u64,
@@ -80,6 +101,7 @@ impl AugTree {
         let Some(n) = n else {
             return (None, None);
         };
+        visit();
         if self.nodes[n].key < key {
             let (l, r) = self.split(self.nodes[n].right, key);
             self.nodes[n].right = l;
@@ -99,6 +121,7 @@ impl AugTree {
             (None, b) => b,
             (a, None) => a,
             (Some(a), Some(b)) => {
+                visit();
                 if self.nodes[a].priority > self.nodes[b].priority {
                     let right = self.merge(self.nodes[a].right, Some(b));
                     self.nodes[a].right = right;
@@ -114,18 +137,17 @@ impl AugTree {
         }
     }
 
-    fn release(&mut self, n: Option<usize>) {
-        if let Some(n) = n {
-            let (l, r) = (self.nodes[n].left, self.nodes[n].right);
-            self.release(l);
-            self.release(r);
-            self.free.push(n);
+    /// Sets `key`'s weight and value (inserting it, or replacing what it had).
+    pub(crate) fn insert(&mut self, key: u64, weight: u64, value: u64) {
+        if !self.set_held(self.root, key, weight, value) {
+            self.insert_new(key, weight, value);
         }
     }
 
-    /// Sets `key`'s weight and value (inserting it, or replacing what it had).
-    pub(crate) fn insert(&mut self, key: u64, weight: u64, value: u64) {
-        self.remove(key);
+    /// Puts in `key`, which is not held: one descent to where its priority places it and a
+    /// split of what lies below there (perf-1 regression fix: a removal first, then a split and
+    /// two joins over the whole tree, entered about four times as many nodes per fragment).
+    pub(crate) fn insert_new(&mut self, key: u64, weight: u64, value: u64) {
         self.drawn += 1;
         let priority = self.hasher.hash_one(self.drawn);
         let node = Node {
@@ -149,22 +171,93 @@ impl AugTree {
                 self.nodes.len() - 1
             }
         };
-        let (l, r) = self.split(self.root, key);
-        let l = self.merge(l, Some(n));
-        self.root = self.merge(l, r);
+        self.root = Some(self.insert_node(self.root, n));
+    }
+
+    /// Puts node `n` (not linked) into the subtree `t`; the subtree's new root.
+    fn insert_node(&mut self, t: Option<usize>, n: usize) -> usize {
+        let Some(t) = t else {
+            return n;
+        };
+        visit();
+        if self.nodes[n].priority > self.nodes[t].priority {
+            let (l, r) = self.split(Some(t), self.nodes[n].key);
+            self.nodes[n].left = l;
+            self.nodes[n].right = r;
+            self.update(n);
+            return n;
+        }
+        if self.nodes[n].key < self.nodes[t].key {
+            let l = self.insert_node(self.nodes[t].left, n);
+            self.nodes[t].left = Some(l);
+        } else {
+            let r = self.insert_node(self.nodes[t].right, n);
+            self.nodes[t].right = Some(r);
+        }
+        self.update(t);
+        t
+    }
+
+    /// Sets the weight and value of `key` if the subtree `t` holds it, the sums on the way
+    /// redone; whether it held it.
+    fn set_held(&mut self, t: Option<usize>, key: u64, weight: u64, value: u64) -> bool {
+        let Some(t) = t else {
+            return false;
+        };
+        visit();
+        let (l, r) = (self.nodes[t].left, self.nodes[t].right);
+        let held = match key.cmp(&self.nodes[t].key) {
+            std::cmp::Ordering::Equal => {
+                self.nodes[t].weight = weight;
+                self.nodes[t].value = value;
+                true
+            }
+            std::cmp::Ordering::Less => self.set_held(l, key, weight, value),
+            std::cmp::Ordering::Greater => self.set_held(r, key, weight, value),
+        };
+        if held {
+            self.update(t);
+        }
+        held
     }
 
     /// Takes `key` out; whether it was there.
     pub(crate) fn remove(&mut self, key: u64) -> bool {
-        let (l, rest) = self.split(self.root, key);
-        let (mid, r) = match key.checked_add(1) {
-            Some(next) => self.split(rest, next),
-            None => (rest, None),
-        };
-        let found = mid.is_some();
-        self.release(mid);
-        self.root = self.merge(l, r);
+        let (root, found) = self.remove_node(self.root, key);
+        self.root = root;
         found
+    }
+
+    /// Takes `key` out of the subtree `t` (its children joined in its place); the subtree's
+    /// new root and whether `key` was there.
+    fn remove_node(&mut self, t: Option<usize>, key: u64) -> (Option<usize>, bool) {
+        let Some(t) = t else {
+            return (None, false);
+        };
+        visit();
+        let (l, r) = (self.nodes[t].left, self.nodes[t].right);
+        match key.cmp(&self.nodes[t].key) {
+            std::cmp::Ordering::Equal => {
+                self.free.push(t);
+                (self.merge(l, r), true)
+            }
+            std::cmp::Ordering::Less => {
+                let (l, found) = self.remove_node(l, key);
+                self.nodes[t].left = l;
+                if found {
+                    self.update(t);
+                }
+                (Some(t), found)
+            }
+            std::cmp::Ordering::Greater => {
+                let (r, found) = self.remove_node(r, key);
+                self.nodes[t].right = r;
+                if found {
+                    self.update(t);
+                }
+                (Some(t), found)
+            }
+        }
     }
 
     /// How many keys lie below `key`, and the sum of their weights.
@@ -172,6 +265,7 @@ impl AugTree {
         let (mut count, mut sum) = (0, 0);
         let mut n = self.root;
         while let Some(i) = n {
+            visit();
             let node = &self.nodes[i];
             if node.key < key {
                 count += 1 + self.count(node.left);
@@ -204,6 +298,7 @@ impl AugTree {
         let mut found = None;
         let mut n = r;
         while let Some(i) = n {
+            visit();
             if self.min(Some(i)) >= limit {
                 break;
             }
@@ -228,7 +323,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     /// Against a plain map, through random inserts, replacements and removals: the counts and
-    /// sums of ranges and the first key past another with a value below a limit.
+    /// sums of ranges, the first key past another with a value below a limit, and the subtree
+    /// sums and least values (checked at every node after every step).
     #[test]
     fn answers_as_a_plain_map_does() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -250,10 +346,16 @@ mod tests {
                 );
             } else {
                 let (weight, value) = (next(10), next(1000));
+                // A key not held goes in through either entry point.
+                if !plain.contains_key(&key) && next(2) == 0 {
+                    tree.insert_new(key, weight, value);
+                } else {
+                    tree.insert(key, weight, value);
+                }
                 plain.insert(key, (weight, value));
-                tree.insert(key, weight, value);
             }
             assert_eq!(plain.len(), tree.len());
+            check_sums(&tree, tree.root);
             let (low, high) = (next(220), next(220));
             let expected = plain
                 .range(low..=high.max(low))
@@ -275,6 +377,33 @@ mod tests {
                 .map(|(k, _)| *k);
             assert_eq!(expected, tree.first_after_below(low, limit), "step {step}");
         }
+    }
+
+    /// Every node's count, sum and least value are those of its subtree, its keys in order,
+    /// and its priority at least its children's (a treap). Returns the count, sum and least
+    /// value, and the lowest and highest key.
+    fn check_sums(t: &AugTree, n: Option<usize>) -> (usize, u64, u64, Option<(u64, u64)>) {
+        let Some(i) = n else {
+            return (0, 0, u64::MAX, None);
+        };
+        let node = &t.nodes[i];
+        let (lc, ls, lm, lk) = check_sums(t, node.left);
+        let (rc, rs, rm, rk) = check_sums(t, node.right);
+        for child in [node.left, node.right].into_iter().flatten() {
+            assert!(t.nodes[child].priority <= node.priority, "heap order");
+        }
+        if let Some((_, high)) = lk {
+            assert!(high < node.key, "keys in order");
+        }
+        if let Some((low, _)) = rk {
+            assert!(low > node.key, "keys in order");
+        }
+        assert_eq!(node.count, 1 + lc + rc);
+        assert_eq!(node.sum, node.weight + ls + rs);
+        assert_eq!(node.min, node.value.min(lm).min(rm));
+        let low = lk.map_or(node.key, |(low, _)| low);
+        let high = rk.map_or(node.key, |(_, high)| high);
+        (node.count, node.sum, node.min, Some((low, high)))
     }
 
     /// Keys put in increasing order (as a peer chooses) leave the tree shallow.

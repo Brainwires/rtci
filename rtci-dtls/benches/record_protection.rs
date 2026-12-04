@@ -10,8 +10,15 @@
 //! * `Handshake/*` runs a whole mutually authenticated DTLS 1.2 handshake between two in-memory
 //!   endpoints (no socket), so a cost added to key agreement or the key schedule shows too.
 //!
+//! * `Record/DTLS-1.3/*` sends one 1200-byte application-data record over an established DTLS
+//!   1.3 association between two in-memory endpoints and reads it on the other side: one record
+//!   protected and one opened, each with its record-number mask (RFC 9147 section 4.2.3), plus
+//!   the endpoints' own framing. The DTLS 1.3 record keys are not public API, so the record is
+//!   measured through [`Endpoint`].
+//!
 //! Every DTLS 1.2 record cipher the crate has is here: AES-GCM, AES-CBC, AES-CCM, AES-CCM-8 and
-//! ChaCha20-Poly1305. The pull-request job of `.github/workflows/bench.yml` compares each of
+//! ChaCha20-Poly1305; for DTLS 1.3, AES-128-GCM and ChaCha20-Poly1305 (an AES and a ChaCha20
+//! record-number mask). The pull-request job of `.github/workflows/bench.yml` compares each of
 //! these with the base branch (`scripts/bench-compare.py`; `docs/performance.md`).
 //!
 //! The split exists because the provider indirection is deliberately concentrated in setup: a
@@ -36,6 +43,7 @@ use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_main};
 
 use crypto::RTCCryptoProvider;
+use rtci_dtls::cipher_suite::CipherSuiteId;
 use rtci_dtls::config::{ClientAuthType, ConfigBuilder, DtlsVersion};
 use rtci_dtls::content::ContentType;
 use rtci_dtls::crypto::Certificate;
@@ -89,14 +97,15 @@ fn record() -> (RecordLayerHeader, Vec<u8>) {
 
 /// The built-in providers compiled into this benchmark.
 fn providers() -> Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> {
-    let mut providers: Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> = Vec::new();
-    #[cfg(feature = "crypto-ring")]
-    providers.push(("ring", Arc::new(crypto::providers::RingProvider::default())));
-    #[cfg(feature = "crypto-aws-lc-rs")]
-    providers.push((
-        "aws-lc-rs",
-        Arc::new(crypto::providers::AwsLcRsProvider::default()),
-    ));
+    let providers: Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> = vec![
+        #[cfg(feature = "crypto-ring")]
+        ("ring", Arc::new(crypto::providers::RingProvider::default())),
+        #[cfg(feature = "crypto-aws-lc-rs")]
+        (
+            "aws-lc-rs",
+            Arc::new(crypto::providers::AwsLcRsProvider::default()),
+        ),
+    ];
     assert!(
         !providers.is_empty(),
         "enable `ring` or `aws-lc-rs` to run these benchmarks"
@@ -292,6 +301,87 @@ fn benchmark_handshake(group: &mut BenchmarkGroup<WallTime>) {
     }
 }
 
+/// One DTLS 1.3 application-data record from an established client to its server: written,
+/// taken from the client's queue and read by the server. Each record is protected once and
+/// opened once, so it pays for two record-number masks (RFC 9147 section 4.2.3) besides the
+/// AEAD; with the AWS-LC provider the AES mask runs without the record overwrite where AWS-LC's
+/// AES takes its hardware path (ledger row `erase-2-aws-lc-header-mask`), the ChaCha20 mask with
+/// it. The handshake runs once, outside the timed loop.
+fn benchmark_dtls13_record(group: &mut BenchmarkGroup<WallTime>) {
+    let client_addr: SocketAddr = "127.0.0.1:44003".parse().unwrap();
+    let server_addr: SocketAddr = "127.0.0.1:44004".parse().unwrap();
+    for (suite_name, suite) in [
+        ("AES-128-GCM", CipherSuiteId::Tls_Aes_128_Gcm_Sha256),
+        (
+            "CHACHA20-POLY1305",
+            CipherSuiteId::Tls_ChaCha20_Poly1305_Sha256,
+        ),
+    ] {
+        for (name, provider) in providers() {
+            let certificate =
+                Certificate::generate_self_signed(vec!["localhost".into()], provider.crypto())
+                    .unwrap();
+            let configuration = ConfigBuilder::default()
+                .with_crypto_provider(Arc::clone(&provider))
+                .with_insecure_skip_verify(true)
+                .with_protocol_versions(DtlsVersion::Dtls1_3, DtlsVersion::Dtls1_3)
+                .with_cipher_suites(vec![suite]);
+            let client_config = Arc::new(
+                configuration
+                    .clone()
+                    .with_server_name("localhost".to_owned())
+                    .build(true, None)
+                    .unwrap(),
+            );
+            let server_config = Arc::new(
+                configuration
+                    .with_certificates(vec![certificate])
+                    .build(false, None)
+                    .unwrap(),
+            );
+
+            let now = Instant::now();
+            let mut client = Endpoint::new(client_addr, TransportProtocol::UDP, None);
+            let mut server =
+                Endpoint::new(server_addr, TransportProtocol::UDP, Some(server_config));
+            client
+                .connect(now, server_addr, client_config, None)
+                .unwrap();
+            let (mut client_done, mut server_done) = (false, false);
+            // Both ways until neither side has anything left to send (the DTLS 1.3 ACKs too).
+            for _ in 0..8 {
+                server_done |= transfer(&mut client, &mut server, client_addr, now);
+                client_done |= transfer(&mut server, &mut client, server_addr, now);
+            }
+            assert!(
+                client_done && server_done,
+                "the DTLS 1.3 handshake completed"
+            );
+
+            let (_, payload) = record();
+            let payload = &payload[RECORD_LAYER_HEADER_SIZE..];
+            group.bench_function(format!("Record/DTLS-1.3/{suite_name}/{name}"), |b| {
+                b.iter(|| {
+                    client.write(now, server_addr, payload).unwrap();
+                    let packet = client.poll_transmit().expect("the record's datagram");
+                    let events = server
+                        .read(now, client_addr, packet.transport.ecn, packet.message)
+                        .unwrap();
+                    // Nothing is expected back; whatever is queued is dropped, not left to grow.
+                    while server.poll_transmit().is_some() {}
+                    assert!(
+                        events
+                            .iter()
+                            .any(|event| matches!(event, EndpointEvent::ApplicationData(_))),
+                        "the server read the record"
+                    );
+                    events
+                });
+            });
+        }
+    }
+}
+
 fn benches() {
     let mut criterion = Criterion::default().configure_from_args();
     let mut group = criterion.benchmark_group("DTLS");
@@ -299,6 +389,7 @@ fn benches() {
     benchmark_cbc(&mut group);
     benchmark_ccm(&mut group);
     benchmark_chacha20(&mut group);
+    benchmark_dtls13_record(&mut group);
     benchmark_handshake(&mut group);
     group.finish();
 }

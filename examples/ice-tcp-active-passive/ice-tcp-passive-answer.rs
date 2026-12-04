@@ -59,7 +59,7 @@ struct Cli {
 enum Command {
     AddIceCandidate(RTCIceCandidateInit),
     SetRemoteDescription(
-        RTCSessionDescription,
+        Box<RTCSessionDescription>,
         tokio::sync::oneshot::Sender<RTCSessionDescription>,
     ),
 }
@@ -128,7 +128,7 @@ async fn remote_handler(
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
             let _ = cmd_tx
-                .send(Command::SetRemoteDescription(sdp, response_tx))
+                .send(Command::SetRemoteDescription(Box::new(sdp), response_tx))
                 .await;
 
             // Wait for answer
@@ -399,7 +399,7 @@ async fn main() -> Result<()> {
 
                             // Set remote description
                             println!("[Answer] set_remote_description {}", offer);
-                            pc.set_remote_description(Instant::now(), offer)?;
+                            pc.set_remote_description(Instant::now(), *offer)?;
 
                             // Create TCP passive candidate
                             let candidate = CandidateHostConfig {

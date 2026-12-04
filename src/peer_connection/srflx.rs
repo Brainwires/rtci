@@ -874,7 +874,9 @@ impl RTCPeerConnection {
                 || self
                     .ice_transport_of(transport)
                     .agent
-                    .get_selected_candidate_pair()
+                    // RFC 8445's selection, not the pair data goes on before it: the binding
+                    // is kept until ICE has completed.
+                    .get_nominated_candidate_pair()
                     .is_some();
             if completed || self.is_closed() {
                 self.streams.srflx.probes[index].refresh = None;
@@ -1274,6 +1276,33 @@ impl RTCPeerConnection {
         }
     }
 
+    /// `base` is a local address the host no longer has (`withdraw_local_candidates_of_base`):
+    /// the probes from it end, with their transactions, their keepalives (RFC 8445 section
+    /// 5.1.1.4: a binding is kept alive while its candidate may be used, and one whose base is
+    /// gone cannot be) and their connections; and, on the transports in `address_gone`, the
+    /// probes over TCP or TLS from a listener on its IP address.
+    pub(crate) fn end_srflx_of_lost_base(
+        &mut self,
+        base: SocketAddr,
+        address_gone: &[TransportId],
+    ) {
+        let mut ended = vec![];
+        self.streams.srflx.probes.retain(|p| {
+            let lost = match p.kind {
+                Base::Udp => p.base == base,
+                Base::Tcp(_) => address_gone.contains(&p.transport) && p.base.ip() == base.ip(),
+            };
+            if lost {
+                ended.extend(p.attempts.iter().filter_map(|a| a.stream));
+                ended.extend(p.kept.map(|(id, _)| id));
+            }
+            !lost
+        });
+        for id in ended {
+            self.streams.table.close(id);
+        }
+    }
+
     /// Ends every probe of `on`, with its transactions and connections, and forgets what it
     /// announced and the servers its generation took: the gathering of a rolled-back first
     /// local offer is discarded (RFC 9429 section 5.7).
@@ -1481,7 +1510,9 @@ impl RTCPeerConnection {
                 || self
                     .ice_transport_of(transport)
                     .agent
-                    .get_selected_candidate_pair()
+                    // RFC 8445's selection, not the pair data goes on before it: the binding
+                    // is kept until ICE has completed.
+                    .get_nominated_candidate_pair()
                     .is_some();
             if settled {
                 self.streams.srflx.probes[index].kept = None;
@@ -1992,7 +2023,24 @@ mod tests {
         let mut pair = Pair::new(offerer, answerer);
         pair.connect().unwrap();
         drain(&mut pair.offerer, &mut commands);
-        assert!(closed(&commands), "closed once ICE has completed");
+        // `connected` can come before ICE completes (data before the selection, RFC 8445
+        // section 12.1, the W3C selected pair): until the nomination the binding stays open.
+        if pair
+            .offerer
+            .ice_transport()
+            .agent
+            .get_nominated_candidate_pair()
+            .is_none()
+        {
+            assert!(!closed(&commands), "open while ICE has not completed");
+        }
+        let completed = pair
+            .run_until(Duration::from_secs(5), |p| {
+                drain(&mut p.offerer, &mut commands);
+                closed(&commands)
+            })
+            .unwrap();
+        assert!(completed, "closed once ICE has completed");
     }
 
     /// The SOFTWARE attribute of the first server-reflexive Binding request the engine's

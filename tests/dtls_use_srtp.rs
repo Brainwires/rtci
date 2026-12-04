@@ -55,14 +55,14 @@ fn a_data_channel_session_is_set_up_without_use_srtp() -> Result<()> {
             answering_role.unwrap_or(RTCDtlsRole::Client),
             "{what}"
         );
-        for i in 0..2 {
+        for (i, peer) in world.peers.iter_mut().enumerate() {
             assert_eq!(
-                world.peers[i].dtls_state(now),
+                peer.dtls_state(now),
                 RTCDtlsTransportState::Connected,
                 "{what}: peer {i}"
             );
-            assert_eq!(world.peers[i].srtp_cipher(now), "", "{what}: peer {i}");
-            assert!(!world.peers[i].failed(), "{what}: peer {i}");
+            assert_eq!(peer.srtp_cipher(now), "", "{what}: peer {i}");
+            assert!(!peer.failed(), "{what}: peer {i}");
         }
     }
     Ok(())
@@ -80,8 +80,8 @@ fn a_media_session_negotiates_use_srtp() -> Result<()> {
         world.connect()?;
         world.ping_pong("a media session")?;
         let now = world.now;
-        for i in 0..2 {
-            assert_eq!(world.peers[i].srtp_cipher(now), GCM, "peer {i}");
+        for (i, peer) in world.peers.iter_mut().enumerate() {
+            assert_eq!(peer.srtp_cipher(now), GCM, "peer {i}");
         }
     }
     Ok(())
@@ -106,12 +106,8 @@ fn use_srtp_on_every_association_is_an_option() -> Result<()> {
                 1
             };
             let expected = if always[client] { GCM } else { "" };
-            for i in 0..2 {
-                assert_eq!(
-                    world.peers[i].srtp_cipher(now),
-                    expected,
-                    "{what}: peer {i}"
-                );
+            for (i, peer) in world.peers.iter_mut().enumerate() {
+                assert_eq!(peer.srtp_cipher(now), expected, "{what}: peer {i}");
             }
         }
     }
@@ -208,8 +204,8 @@ fn media_added_keeps_an_association_that_has_use_srtp() -> Result<()> {
         "a handshake record was sent"
     );
     let now = world.now;
-    for i in 0..2 {
-        assert_eq!(world.peers[i].srtp_cipher(now), GCM, "peer {i}");
+    for (i, peer) in world.peers.iter_mut().enumerate() {
+        assert_eq!(peer.srtp_cipher(now), GCM, "peer {i}");
     }
     Ok(())
 }
@@ -226,8 +222,58 @@ fn by_default_use_srtp_is_offered_on_every_association() -> Result<()> {
     world.connect()?;
     world.ping_pong("default settings")?;
     let now = world.now;
-    for i in 0..2 {
-        assert_eq!(world.peers[i].srtp_cipher(now), GCM, "peer {i}");
+    for (i, peer) in world.peers.iter_mut().enumerate() {
+        assert_eq!(peer.srtp_cipher(now), GCM, "peer {i}");
+    }
+    Ok(())
+}
+
+/// RFC 5764 section 4.1.1: the DTLS server chooses the SRTP profile among the client's. The
+/// answerer (the DTLS client, `a=setup:active`) offers libwebrtc's order, AES_CM_128_HMAC_SHA1_80
+/// first and the AES-GCM profiles after it (`CryptoOptions::GetSupportedDtlsSrtpCryptoSuites`);
+/// the offerer (the DTLS server) has the engine's default list, AES-GCM first. By default the
+/// server takes its own most preferred profile, AEAD_AES_256_GCM, as BoringSSL does;
+/// `with_dtls_srtp_server_preference(false)` follows the client's order and runs
+/// AES_CM_128_HMAC_SHA1_80, the rule before 0.6.0. Both ends report the same cipher.
+#[test]
+fn as_the_dtls_server_the_engine_takes_aes_gcm_from_a_client_that_lists_aes_cm_first() -> Result<()>
+{
+    use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
+    let libwebrtc_order = vec![
+        SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+        SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm,
+        SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+    ];
+    for (server_preference, expected) in [
+        (None, GCM),
+        (Some(true), GCM),
+        (Some(false), "SRTP_AES128_CM_HMAC_SHA1_80"),
+    ] {
+        let mut server = SettingEngineBuilder::new();
+        if let Some(server_preference) = server_preference {
+            server = server.with_dtls_srtp_server_preference(server_preference);
+        }
+        let client =
+            SettingEngineBuilder::new().with_srtp_protection_profiles(libwebrtc_order.clone());
+        let mut world = World::new(
+            Peer::new("10.0.0.1:5000", server.build())?,
+            Peer::new("10.0.0.2:5000", client.build())?,
+        );
+        world.peers[0].pc.add_transceiver_from_kind(
+            RtpCodecKind::Audio,
+            Some(rtci::rtp_transceiver::RTCRtpTransceiverInit::recvonly()),
+        )?;
+        world.connect()?;
+        world.ping_pong("a media session")?;
+        let now = world.now;
+        assert_eq!(world.peers[0].dtls_role(now), RTCDtlsRole::Server);
+        for (i, peer) in world.peers.iter_mut().enumerate() {
+            assert_eq!(
+                peer.srtp_cipher(now),
+                expected,
+                "server preference {server_preference:?}: peer {i}"
+            );
+        }
     }
     Ok(())
 }

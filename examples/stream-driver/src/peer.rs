@@ -146,7 +146,7 @@ use rtci::peer_connection::transport::{
 use rtci::sansio::Protocol;
 use rtci::shared::error::{Error, IoError, Result};
 use rtci::shared::{EcnCodepoint, TaggedBytesMut, TransportContext, TransportProtocol};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -432,6 +432,39 @@ struct MdnsFamily {
     /// Never bound: every configured address of the family is a loopback one the driver keeps
     /// mDNS off ([`PeerDriverConfig::mdns_on_loopback_on_windows`]).
     off: bool,
+    /// Sends the socket was not ready for yet (`Pending`: its reactor has not reported it
+    /// writable, as before the first send after the bind), in order, at most
+    /// [`MAX_WAITING_SENDS`]; they leave when it is ([`PeerDriver::step`]).
+    waiting: VecDeque<MdnsWaiting>,
+}
+
+/// One route of an mDNS datagram ([`MdnsSockets::routes`]) waiting for its family's socket.
+struct MdnsWaiting {
+    /// The datagram's ([`PeerDriver::mdns_waiting`]): it is booked sent or unsent once
+    /// every route of it has been offered.
+    id: u64,
+    destination: SocketAddr,
+    source: Option<IpAddr>,
+    message: BytesMut,
+}
+
+impl MdnsWaiting {
+    fn poll_send(
+        &self,
+        socket: &dyn AsyncUdpSocket,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<usize>> {
+        socket.poll_send(
+            cx,
+            &Transmit {
+                destination: self.destination,
+                contents: &self.message,
+                traffic_class: 0,
+                segment_size: None,
+                source: self.source,
+            },
+        )
+    }
 }
 
 impl MdnsFamily {
@@ -444,19 +477,40 @@ impl MdnsFamily {
             unavailable: false,
             retry_at: None,
             backoff: MDNS_RETRY_FIRST,
+            waiting: VecDeque::new(),
         }
     }
 
-    fn close(&mut self) {
+    /// Closes the socket; what waited for it is returned (the datagrams' ids), unsent.
+    fn close(&mut self) -> Vec<u64> {
         if let Some((_, reader)) = self.socket.take() {
             reader.abort();
+        }
+        self.waiting.drain(..).map(|w| w.id).collect()
+    }
+
+    /// Offers the first waiting route to the socket: it and the send's result once the
+    /// socket took or refused it, `Pending` (the route kept first) while it is not ready.
+    fn poll_waiting(&mut self, cx: &mut Context<'_>) -> Poll<(MdnsWaiting, io::Result<usize>)> {
+        let Some((socket, _)) = &self.socket else {
+            return Poll::Pending;
+        };
+        let Some(next) = self.waiting.front() else {
+            return Poll::Pending;
+        };
+        match next.poll_send(socket.as_ref(), cx) {
+            Poll::Ready(result) => {
+                let next = self.waiting.pop_front().expect("the front");
+                Poll::Ready((next, result))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
 
 impl Drop for MdnsFamily {
     fn drop(&mut self) {
-        self.close();
+        let _ = self.close();
     }
 }
 
@@ -695,6 +749,11 @@ pub struct PeerDriver {
     mdns_publishing_told: Option<MulticastDnsPublishing>,
     /// mDNS datagrams sent ([`Self::mdns_datagrams_sent`]).
     mdns_sent: u64,
+    /// The mDNS datagrams with a route waiting for its socket ([`MdnsFamily::waiting`]), by
+    /// id: how many routes still wait, and whether a route already sent it.
+    mdns_waiting: HashMap<u64, (usize, bool)>,
+    /// The id of the next mDNS datagram.
+    next_mdns_id: u64,
     /// mDNS datagrams received ([`Self::mdns_datagrams_received`]).
     mdns_received: u64,
     /// Sockets on which the platform refused a TOS / Traffic Class ([`Self::unmarked_sockets`]).
@@ -764,6 +823,8 @@ impl PeerDriver {
             mdns_sockets: None,
             mdns_publishing_told: None,
             mdns_sent: 0,
+            mdns_waiting: HashMap::new(),
+            next_mdns_id: 0,
             mdns_received: 0,
             config,
             unmarked_sockets: 0,
@@ -967,8 +1028,10 @@ impl PeerDriver {
             // The closed connection keeps a timer exactly while a TURN transaction is left.
             let turn_waiting = self.pc.poll_timeout().is_some()
                 && !self.pc.turn_local_addresses_in_use().is_empty();
-            // Datagrams a socket was not ready for yet (a TURN release among them).
-            let sends_waiting = self.sockets.iter().any(|s| !s.waiting.is_empty());
+            // Datagrams a socket was not ready for yet (a TURN release or an mDNS goodbye
+            // among them).
+            let sends_waiting =
+                self.sockets.iter().any(|s| !s.waiting.is_empty()) || !self.mdns_waiting.is_empty();
             if now >= until || !(mdns_waiting || turn_waiting || sends_waiting) {
                 break;
             }
@@ -977,7 +1040,7 @@ impl PeerDriver {
             self.step(until - now).await?;
         }
         // Closing a socket leaves its groups (the system drops its memberships).
-        self.mdns_sockets = None;
+        self.drop_mdns_sockets();
         self.unsent += self
             .sockets
             .iter()
@@ -1012,12 +1075,20 @@ impl PeerDriver {
             let mut input = std::pin::pin!(self.streams.next());
             let mut timer = self.runtime.sleep_until(deadline);
             let sockets = &mut self.sockets;
+            let mdns_sockets = &mut self.mdns_sockets;
             std::future::poll_fn(|cx| {
                 // A socket that was not ready for a datagram: polled with this task's waker,
                 // so that its readiness wakes the step.
                 for (index, host) in sockets.iter_mut().enumerate() {
                     if let Poll::Ready((waiting, result)) = host.poll_waiting(cx) {
                         return Poll::Ready(Woke::Sent(index, waiting, result));
+                    }
+                }
+                if let Some(mdns) = mdns_sockets.as_mut() {
+                    for (ipv6, family) in [(false, &mut mdns.v4), (true, &mut mdns.v6)] {
+                        if let Poll::Ready((waiting, result)) = family.poll_waiting(cx) {
+                            return Poll::Ready(Woke::MdnsSent(ipv6, waiting, result));
+                        }
                     }
                 }
                 if let Poll::Ready(Ok(received)) = datagram.as_mut().poll(cx) {
@@ -1051,6 +1122,10 @@ impl PeerDriver {
             Woke::Stream(input) => self.feed_stream(input),
             Woke::Sent(index, waiting, result) => {
                 self.book_send(index, &waiting, result);
+                self.send_waiting();
+            }
+            Woke::MdnsSent(ipv6, waiting, result) => {
+                self.mdns_waiting_sent(ipv6, &waiting, result);
                 self.send_waiting();
             }
             Woke::Timer => {}
@@ -1156,6 +1231,19 @@ impl PeerDriver {
                 self.book_send(index, &waiting, result);
             }
         }
+        for ipv6 in [false, true] {
+            while let Some(Poll::Ready((waiting, result))) =
+                self.mdns_sockets.as_mut().map(|sockets| {
+                    if ipv6 {
+                        sockets.v6.poll_waiting(&mut cx)
+                    } else {
+                        sockets.v4.poll_waiting(&mut cx)
+                    }
+                })
+            {
+                self.mdns_waiting_sent(ipv6, &waiting, result);
+            }
+        }
     }
 
     /// Counts the end of a send on `self.sockets[index]`: sent (by its marking), or refused
@@ -1201,12 +1289,16 @@ impl PeerDriver {
 
     /// Sends the held mDNS datagrams the budget lets go at `now`, binding the mDNS sockets at
     /// the first, each on the interface of the address the engine names for it
-    /// ([`MdnsSockets::routes`]). A datagram no socket could send is unsent; a send the system
-    /// refuses counts against its family ([`Self::mdns_send_result`]).
+    /// ([`MdnsSockets::routes`]). A socket that is not ready yet (`Pending`: its reactor has
+    /// not reported it writable, as right after the bind, which the first datagram of a
+    /// connection always meets) refuses nothing: the route waits for it, behind the routes
+    /// already waiting ([`MdnsFamily::waiting`]), and leaves from [`Self::step`]. A datagram no
+    /// socket sent is unsent once none of its routes waits any more; a send the system refuses
+    /// counts against its family ([`Self::mdns_send_result`]).
     fn send_mdns(&mut self, now: Instant) {
         while let Some(datagram) = self.mdns_egress.pop_ready(now) {
             self.ensure_mdns(now, false);
-            let Some(sockets) = self.mdns_sockets.as_ref() else {
+            let Some(sockets) = self.mdns_sockets.as_mut() else {
                 self.unsent += 1;
                 continue;
             };
@@ -1214,40 +1306,115 @@ impl PeerDriver {
                 datagram.transport.local_addr.ip(),
                 datagram.transport.peer_addr,
             );
+            let id = self.next_mdns_id;
+            self.next_mdns_id += 1;
+            let mut cx = Context::from_waker(Waker::noop());
             let mut results = Vec::new();
+            let mut waiting = 0;
             for (destination, source) in routes {
-                let family = if destination.is_ipv6() {
-                    &sockets.v6
+                let ipv6 = destination.is_ipv6();
+                let family = if ipv6 {
+                    &mut sockets.v6
                 } else {
-                    &sockets.v4
+                    &mut sockets.v4
                 };
-                if let Some((socket, _)) = &family.socket {
-                    let result = socket.try_send(&Transmit {
-                        destination,
-                        contents: &datagram.message,
-                        traffic_class: 0,
-                        segment_size: None,
-                        source,
-                    });
-                    results.push((destination.is_ipv6(), result));
+                let Some((socket, _)) = &family.socket else {
+                    continue;
+                };
+                let route = MdnsWaiting {
+                    id,
+                    destination,
+                    source,
+                    message: datagram.message.clone(),
+                };
+                if !family.waiting.is_empty() {
+                    // Behind the routes already waiting, in order.
+                    if family.waiting.len() < MAX_WAITING_SENDS {
+                        family.waiting.push_back(route);
+                        waiting += 1;
+                    } else {
+                        // A datagram the socket cannot take is lost, as on the wire.
+                        results.push((ipv6, Err(io::ErrorKind::WouldBlock.into())));
+                    }
+                    continue;
+                }
+                match route.poll_send(socket.as_ref(), &mut cx) {
+                    Poll::Ready(result) => results.push((ipv6, result)),
+                    Poll::Pending => {
+                        family.waiting.push_back(route);
+                        waiting += 1;
+                    }
                 }
             }
-            let mut sent = false;
+            let sent = results.iter().any(|(_, result)| result.is_ok());
+            if waiting > 0 {
+                self.mdns_waiting.insert(id, (waiting, sent));
+            }
             for (ipv6, result) in results {
-                sent |= self.mdns_send_result(ipv6, result, now);
+                self.mdns_send_result(ipv6, result, now);
             }
-            if sent {
-                self.mdns_sent += 1;
-            } else {
-                self.unsent += 1;
+            if waiting == 0 {
+                self.book_mdns(sent);
             }
+        }
+    }
+
+    /// Counts an mDNS datagram whose routes have all been offered: sent by one at least, or
+    /// unsent.
+    fn book_mdns(&mut self, sent: bool) {
+        if sent {
+            self.mdns_sent += 1;
+        } else {
+            self.unsent += 1;
+        }
+    }
+
+    /// One waiting route of mDNS datagram `id` is done, `sent` or not: the datagram is booked
+    /// once none of its routes waits any more.
+    fn mdns_route_done(&mut self, id: u64, sent: bool) {
+        let Some((left, any_sent)) = self.mdns_waiting.get_mut(&id) else {
+            return;
+        };
+        *left -= 1;
+        *any_sent |= sent;
+        if *left == 0 {
+            let any_sent = *any_sent;
+            self.mdns_waiting.remove(&id);
+            self.book_mdns(any_sent);
+        }
+    }
+
+    /// A waiting mDNS route took or refused by its socket: booked against its family and its
+    /// datagram.
+    fn mdns_waiting_sent(&mut self, ipv6: bool, waiting: &MdnsWaiting, result: io::Result<usize>) {
+        let now = self.runtime.now();
+        let sent = self.mdns_send_result(ipv6, result, now);
+        self.mdns_route_done(waiting.id, sent);
+    }
+
+    /// Closes the mDNS sockets (they are bound again at their next use); the routes that
+    /// waited for them are unsent.
+    fn drop_mdns_sockets(&mut self) {
+        let Some(mut sockets) = self.mdns_sockets.take() else {
+            return;
+        };
+        let ids: Vec<u64> = sockets
+            .v4
+            .close()
+            .into_iter()
+            .chain(sockets.v6.close())
+            .collect();
+        for id in ids {
+            self.mdns_route_done(id, false);
         }
     }
 
     /// Books one mDNS send of a family: a success makes the family available again (told
     /// once); a refusal counts, and declares the family unavailable at once when the error
     /// says there is no route or no permission, or after a few in a row. A full send buffer
-    /// (`WouldBlock`) is a lost datagram, as on the wire, not a failure.
+    /// (`WouldBlock`, or a family with [`MAX_WAITING_SENDS`] routes waiting already) is a lost
+    /// datagram, as on the wire, not a failure. (A socket only not ready yet refuses nothing:
+    /// [`Self::send_mdns`].)
     fn mdns_send_result(&mut self, ipv6: bool, result: io::Result<usize>, now: Instant) -> bool {
         let Some(sockets) = self.mdns_sockets.as_mut() else {
             return false;
@@ -1293,7 +1460,7 @@ impl PeerDriver {
         } else {
             &mut sockets.v4
         };
-        family.close();
+        let dropped = family.close();
         family.failures = 0;
         family.retry_at = Some(now + family.backoff);
         family.backoff = (family.backoff * 2).min(MDNS_RETRY_MAX);
@@ -1305,6 +1472,10 @@ impl PeerDriver {
                 )));
         }
         self.refresh_mdns_publishing();
+        // What waited for the closed socket is lost with it.
+        for id in dropped {
+            self.mdns_route_done(id, false);
+        }
     }
 
     /// The host's mDNS sockets (none with [`PeerDriverConfig::mdns_sockets`] off): each family
@@ -1544,15 +1715,19 @@ impl PeerDriver {
                 .map(|s| s.local)
                 .collect();
             if !on.is_empty() {
+                let mut batch = Vec::new();
                 for local in &on {
-                    self.pc
-                        .add_local_candidate(host_candidate(*local, &mid, index)?)?;
+                    batch.push(host_candidate(*local, &mid, index)?);
                 }
-                for ip in addresses {
-                    if !on.iter().any(|local| local.ip() == ip) {
-                        self.open_host_socket(ip, &mid, index)?;
-                    }
-                }
+                let opened = addresses
+                    .into_iter()
+                    .filter(|ip| !on.iter().any(|local| local.ip() == *ip))
+                    .try_for_each(|ip| {
+                        batch.push(self.open_host_socket(ip, &mid, index)?);
+                        Ok::<_, Error>(())
+                    });
+                self.pc.add_local_candidates(batch)?;
+                opened?;
                 return self.end_of_candidates(&mid, index);
             }
             return self.gather_section(&mid, index);
@@ -1598,8 +1773,16 @@ impl PeerDriver {
         };
         let in_use = self.pc.turn_local_addresses_in_use();
         let now = self.runtime.now();
+        let addresses = self.config.addresses.clone();
         for host in self.sockets.iter_mut() {
-            if host.retired_for.is_some() && holds(&host.local) {
+            // A socket of an address the host no longer has stays retired: the rollback
+            // restores the session's candidates as they were, but the engine has withdrawn
+            // that address's again (`withdraw_local_candidates_of_base`), and the socket
+            // closes once the session's pair is elsewhere, as before the rollback.
+            if host.retired_for.is_some()
+                && holds(&host.local)
+                && addresses.contains(&host.local.ip())
+            {
                 host.retired_for = None;
                 host.close_at = None;
             } else if host.retired_for.is_none()
@@ -1690,15 +1873,19 @@ impl PeerDriver {
             return self.gather();
         }
         let mid = kept[0].1.clone();
+        let mut batch = Vec::new();
         for (local, _) in &kept {
-            self.pc
-                .add_local_candidate(host_candidate(*local, &mid, None)?)?;
+            batch.push(host_candidate(*local, &mid, None)?);
         }
-        for ip in addresses {
-            if !kept.iter().any(|(local, _)| local.ip() == ip) {
-                self.open_host_socket(ip, &mid, None)?;
-            }
-        }
+        let opened = addresses
+            .into_iter()
+            .filter(|ip| !kept.iter().any(|(local, _)| local.ip() == *ip))
+            .try_for_each(|ip| {
+                batch.push(self.open_host_socket(ip, &mid, None)?);
+                Ok::<_, Error>(())
+            });
+        self.pc.add_local_candidates(batch)?;
+        opened?;
         self.end_of_candidates(&mid, None)
     }
 
@@ -1720,18 +1907,39 @@ impl PeerDriver {
 
     /// New sockets, one per configured address, for the transport of section `mid`: their
     /// host candidates, then the end of the generation.
+    ///
+    /// The sockets are bound first and their candidates added together
+    /// (`RTCPeerConnection::add_local_candidates`): the agent ranks them in RFC 8421 section
+    /// 4's order, IPv6 first with its head start, whatever order the addresses are in (a host
+    /// whose preferred source is IPv4 and that has no preferred IPv6 one lists IPv4 first).
     fn gather_section(&mut self, mid: &str, index: Option<u16>) -> Result<()> {
         self.reselect_addresses();
         self.prepare_mdns_publishing();
         self.mark_temporary_addresses();
-        for ip in self.config.addresses.clone() {
-            self.open_host_socket(ip, mid, index)?;
-        }
+        let mut batch = Vec::new();
+        let opened = self
+            .config
+            .addresses
+            .clone()
+            .into_iter()
+            .try_for_each(|ip| {
+                batch.push(self.open_host_socket(ip, mid, index)?);
+                Ok::<_, Error>(())
+            });
+        // What was bound is added even when a later bind failed, as before one at a time.
+        self.pc.add_local_candidates(batch)?;
+        opened?;
         self.end_of_candidates(mid, index)
     }
 
-    /// A new UDP socket on `ip` for the transport of section `mid`, and its host candidate.
-    fn open_host_socket(&mut self, ip: IpAddr, mid: &str, index: Option<u16>) -> Result<()> {
+    /// A new UDP socket on `ip` for the transport of section `mid`; its host candidate, for
+    /// the caller to add.
+    fn open_host_socket(
+        &mut self,
+        ip: IpAddr,
+        mid: &str,
+        index: Option<u16>,
+    ) -> Result<RTCIceCandidateInit> {
         let (socket, local) = self.bind_unique_port(ip).map_err(io_error)?;
         let tx = self.datagrams_tx.clone();
         let reader = self.runtime.spawn(Box::pin(read_loop(
@@ -1755,8 +1963,7 @@ impl PeerDriver {
             waiting: VecDeque::new(),
             reader,
         });
-        self.pc
-            .add_local_candidate(host_candidate(local, mid, index)?)
+        host_candidate(local, mid, index)
     }
 
     /// With [`PeerDriverConfig::address_selection`]: the addresses the host has now. When they
@@ -1771,7 +1978,7 @@ impl PeerDriver {
                 if addresses != self.config.addresses {
                     log::debug!("addresses now {addresses:?}");
                     self.config.addresses = addresses;
-                    self.mdns_sockets = None;
+                    self.drop_mdns_sockets();
                 }
             }
             Ok(_) => log::debug!("address selection found no address; keeping the previous ones"),
@@ -1879,6 +2086,13 @@ impl PeerDriver {
             }
             for local in gone {
                 self.pc.withdraw_local_candidates_of_base(local);
+            }
+            // What the engine let go with them leaves before their sockets close, if the
+            // system still takes it: the Refresh of LIFETIME 0 of a TURN allocation made
+            // through such an address (RFC 8656 section 8; sent once, the engine does not wait
+            // for an answer that cannot come back).
+            while let Some(datagram) = self.pc.poll_write() {
+                self.send(datagram);
             }
             self.close_due_sockets(now);
             // A new generation gathers on the addresses the host has now.
@@ -2086,6 +2300,9 @@ enum Woke {
     Stream(DriverInput),
     /// A socket that was not ready took or refused its first waiting datagram.
     Sent(usize, WaitingSend, io::Result<usize>),
+    /// An mDNS socket (IPv6: `true`) that was not ready took or refused its first waiting
+    /// route.
+    MdnsSent(bool, MdnsWaiting, io::Result<usize>),
     Timer,
 }
 

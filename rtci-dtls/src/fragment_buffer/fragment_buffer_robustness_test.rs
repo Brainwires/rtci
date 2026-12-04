@@ -364,3 +364,142 @@ fn readings_and_lengths_are_bounded() -> Result<()> {
     assert!(f.pop().is_ok());
     Ok(())
 }
+
+/// The bytes one junk record carries in the tests below: under a record's 16 KiB.
+const CHUNK: usize = 16_000;
+
+/// Pushes message `seq` of `length` bytes, read from `bytes`, in `CHUNK`-byte fragments up to
+/// offset `upto`; after each, pops as the connection does and checks the bound.
+fn push_in_chunks(
+    f: &mut FragmentBuffer,
+    seq: u16,
+    length: usize,
+    upto: usize,
+    bytes: &[u8],
+) -> Result<usize> {
+    let mut pushed = 0;
+    for offset in (0..upto).step_by(CHUNK) {
+        let end = (offset + CHUNK).min(upto);
+        f.push(&fragment_record(
+            (offset / CHUNK) as u8,
+            11,
+            length as u32,
+            seq,
+            offset as u32,
+            &bytes[offset..end],
+        ))?;
+        pushed += end - offset;
+        assert!(
+            f.held() <= MAX_BUFFERED_BYTES,
+            "one association holds at most {MAX_BUFFERED_BYTES} bytes ({} held)",
+            f.held()
+        );
+        assert_eq!(
+            f.held(),
+            f.cache.values().map(|frags| bytes_of(frags)).sum::<usize>(),
+            "the bytes held are counted as they come and go"
+        );
+    }
+    Ok(pushed)
+}
+
+/// Junk of the longest message length, one byte short of complete, under every message
+/// sequence number of the window ahead of the next expected one: about 2 MB, which used to be
+/// held until a 2 MB cap refused every further handshake record, the genuine ones included.
+/// One association now holds at most `MAX_BUFFERED_BYTES`, and the next expected message, as
+/// long as any, still completes: the messages furthest ahead give way to it.
+#[test]
+fn junk_across_the_window_is_held_within_the_association_bound() -> Result<()> {
+    let length = MAX_HANDSHAKE_MESSAGE_LENGTH;
+    let junk = vec![0xee; length];
+    let mut f = FragmentBuffer::new();
+    let mut pushed = 0;
+    for seq in 1..MESSAGE_SEQUENCE_WINDOW {
+        pushed += push_in_chunks(&mut f, seq, length, length - 1, &junk)?;
+        assert!(f.pop().is_err(), "nothing under the expected sequence yet");
+    }
+    assert!(
+        pushed > 2 * MAX_BUFFERED_BYTES,
+        "the junk is more than twice the bound ({pushed} bytes)"
+    );
+    // What is kept is what is wanted soonest: the messages nearest the expected one.
+    assert!(f.cache.contains_key(&1), "the nearest junk message stays");
+    assert!(
+        !f.cache.contains_key(&(MESSAGE_SEQUENCE_WINDOW - 1)),
+        "the furthest junk message went"
+    );
+
+    let message = pattern(length);
+    push_in_chunks(&mut f, 0, length, length, &message)?;
+    let (reassembled, _) = f.pop()?;
+    assert_eq!(&reassembled[HANDSHAKE_HEADER_LENGTH..], message.as_slice());
+    Ok(())
+}
+
+/// Messages already handed out (kept to see a retransmitted flight) give way before any message
+/// still to come.
+#[test]
+fn messages_already_handed_out_go_before_messages_to_come() -> Result<()> {
+    let length = MAX_HANDSHAKE_MESSAGE_LENGTH;
+    let junk = vec![0xee; length];
+    let mut f = FragmentBuffer::new();
+    f.start_at(8);
+    for seq in 0..8 {
+        push_in_chunks(&mut f, seq, length, length - 1, &junk)?;
+    }
+    assert!(
+        f.cache.contains_key(&7),
+        "the latest handed-out message stays"
+    );
+    let message = pattern(length);
+    push_in_chunks(&mut f, 9, length, length - 1, &message)?;
+    assert_eq!(
+        f.cache.get(&9).map(|frags| bytes_of(frags)),
+        Some(length - 1),
+        "a message to come is held whole, the handed-out ones making room"
+    );
+    assert!(
+        !f.cache.contains_key(&0),
+        "the oldest handed-out message went first"
+    );
+    Ok(())
+}
+
+/// A message of length 0 holds no bytes. When it is the least wanted, shedding used to drop it
+/// alone and report 0 bytes freed, and the endpoint, taking 0 for "nothing held", stopped
+/// trimming while this buffer still held a message's bytes (S13 a). Shedding now goes on past
+/// the empty messages to bytes, as the DTLS 1.3 reassembly does.
+#[test]
+fn shedding_goes_past_empty_messages_to_bytes() -> Result<()> {
+    let mut f = FragmentBuffer::new();
+    // Bytes of message 1, and two empty messages further ahead, the least wanted.
+    f.push(&fragment_record(0, 11, 100, 1, 0, &[0xee; 50]))?;
+    f.push(&fragment_record(
+        1,
+        14,
+        0,
+        MESSAGE_SEQUENCE_WINDOW - 1,
+        0,
+        &[],
+    ))?;
+    f.push(&fragment_record(
+        2,
+        14,
+        0,
+        MESSAGE_SEQUENCE_WINDOW - 2,
+        0,
+        &[],
+    ))?;
+    assert_eq!(f.cache.len(), 3);
+    assert_eq!(f.held(), 50);
+
+    assert_eq!(
+        f.shed_least_wanted(),
+        50,
+        "the bytes of message 1 are freed"
+    );
+    assert!(f.cache.is_empty(), "the empty messages went on the way");
+    assert_eq!(f.held(), 0);
+    assert_eq!(f.shed_least_wanted(), 0, "nothing is held");
+    Ok(())
+}

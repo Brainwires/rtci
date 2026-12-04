@@ -48,6 +48,16 @@ pub(crate) const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// seconds."
 pub(crate) const MIN_CONSENT_INTERVAL: Duration = Duration::from_secs(4);
 
+/// How many valid pairs, besides the one data goes on before the selection, have their consent
+/// kept by consent requests of their own (`Agent::backup_keepalive`): the best two by priority,
+/// one per 5-tuple, so that one backup going dark with the pair in use (two pairs of one
+/// interface, say) still leaves another to move to. libwebrtc pings every writable connection
+/// before ICE completes (`BasicIceController::IsPingable`, 2.5 s apart once stable,
+/// `kStrongAndStableWritableConnectionPingInterval`); here the backups are checked at the
+/// consent period (4 to 6 s, RFC 7675 Section 5.1), a bounded cost: at most 2 x 15 extra
+/// Binding requests (and their responses) a minute, and only until the selection.
+pub(crate) const MAX_BACKUP_CONSENT_PAIRS: usize = 2;
+
 /// RFC 8445 Section 11: "Tr SHOULD be configurable and SHOULD have a default of 15 seconds",
 /// and never less. A full agent's consent checks are its keepalives and come sooner; this is
 /// how long a lite agent stays silent on its selected pair before a Binding indication.

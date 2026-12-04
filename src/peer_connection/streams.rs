@@ -159,6 +159,15 @@ pub(crate) struct EngineStreams {
     pub(crate) history: shared::stream::happy_eyeballs::AddressHistory,
     /// NAT64 on an IPv6-only host (RFC 8305 section 7, RFC 8445 section 5.1.1.2).
     pub(crate) nat64: Nat64,
+    /// Local transport addresses the host no longer has
+    /// (`RTCPeerConnection::withdraw_local_candidates_of_base`): a rollback withdraws their
+    /// candidates from the restored session again. A host candidate of one added later takes
+    /// it off the list.
+    pub(crate) lost_bases: Vec<SocketAddr>,
+    /// The relayed candidates of the TURN allocations let go with a lost address, as the agent
+    /// knows them (address, protocol): withdrawn again after a rollback. An allocation that
+    /// gets such an address again takes it off the list.
+    pub(crate) lost_relays: Vec<(SocketAddr, shared::TransportProtocol)>,
     /// Per transport, the selected pair (local, remote) and when it was first seen selected:
     /// connections and allocations that did not become the selected pair's are let go
     /// [`CONCLUSION_GRACE`] after that, not at once ([`RTCPeerConnection::ice_settled`]).
@@ -260,6 +269,8 @@ impl EngineStreams {
             end_of_gathering_deferred: HashSet::new(),
             unroutable: 0,
             concluded: Vec::new(),
+            lost_bases: Vec::new(),
+            lost_relays: Vec::new(),
             history: shared::stream::happy_eyeballs::AddressHistory::default(),
             nat64: Nat64::default(),
         }
@@ -334,15 +345,27 @@ impl EngineStreams {
     /// A connection known to carry another transport is not it, and with `named_only` (a
     /// datagram that is not STUN, on a connection with several transports) neither is one
     /// whose transport is not known yet: its 5-tuple may be another transport's too.
+    ///
+    /// Two simultaneous-open candidates can end with two connections of one 5-tuple, each
+    /// side's check having opened one before the other's reached it, the other side accepting
+    /// each. RFC 6544 section 7.1 has one connection per 5-tuple ("it first opens a TCP
+    /// connection, if none yet exists, for the 5-tuple defined by the candidate pair") and
+    /// section 9.2 reuses an existing one: of two established ones both ends take the one the
+    /// controlling agent opened (`controlling`: this agent's role), its own connection on the
+    /// controlling side and the accepted one on the controlled side, so that their checks and
+    /// media converge on one connection and the other is closed as unused once ICE completes
+    /// (section 8), by both ends the same.
     fn connection_for(
         &self,
         local: SocketAddr,
         remote: SocketAddr,
         transport: TransportId,
         named_only: bool,
+        controlling: bool,
     ) -> Option<StreamId> {
         let active = local.port() == ACTIVE_PORT && self.active.contains(&local.ip());
         let mut connecting = None;
+        let mut open = None;
         for c in self.table.connections() {
             if c.tag != ICE_TCP || c.remote != remote || c.state == StreamState::Closing {
                 continue;
@@ -360,12 +383,18 @@ impl EngineStreams {
             };
             if fits {
                 if c.state == StreamState::Open {
-                    return Some(c.id);
+                    let opened_here = matches!(c.origin, StreamOrigin::Connected);
+                    if opened_here == controlling {
+                        // The controlling agent's connection (see above).
+                        return Some(c.id);
+                    }
+                    open.get_or_insert(c.id);
+                    continue;
                 }
                 connecting.get_or_insert(c.id);
             }
         }
-        connecting
+        open.or(connecting)
     }
 
     /// Opens a connection from the active candidate on `ip` (an ephemeral port of that
@@ -438,10 +467,11 @@ impl RTCPeerConnection {
     /// the selected pair's is closed.
     pub(crate) fn ice_settled(&mut self, transport: TransportId) -> bool {
         let now = self.pipeline_context.now;
+        // ICE concluded: RFC 8445's selection (nominated), not the pair data goes on before it.
         let pair = self
             .ice_transport_of(transport)
             .agent
-            .get_selected_candidate_pair()
+            .get_nominated_candidate_pair()
             .map(|(local, remote)| (local.addr(), remote.addr()));
         let concluded = &mut self.streams.concluded;
         let Some(pair) = pair else {
@@ -1215,6 +1245,49 @@ impl RTCPeerConnection {
         }
     }
 
+    /// What the engine runs through `base`, a local address the host no longer has
+    /// (`withdraw_local_candidates_of_base`), ends: the TURN allocations made through it
+    /// (`let_go_of_turn_through`), its server-reflexive probes and keepalives
+    /// (`end_srflx_of_lost_base`) and, on the transports in `address_gone` (no other UDP host
+    /// candidate on its IP address), the ICE-TCP listeners on its IP address. Returns how
+    /// many relayed candidates were withdrawn.
+    pub(crate) fn let_go_of_lost_base(
+        &mut self,
+        base: SocketAddr,
+        address_gone: &[TransportId],
+    ) -> usize {
+        let relays = self.let_go_of_turn_through(base, address_gone);
+        self.end_srflx_of_lost_base(base, address_gone);
+        let mut stopped = Vec::new();
+        self.streams.gathers.retain(|g| {
+            let gone = g.ip == base.ip() && address_gone.contains(&g.transport);
+            if gone {
+                stopped.extend(g.listeners.iter().map(|l| l.id));
+            }
+            !gone
+        });
+        for listener in stopped {
+            debug!("{listener}: the host no longer has {}: stopped", base.ip());
+            self.streams.table.stop_listening(listener);
+        }
+        relays
+    }
+
+    /// After a rollback (`revert_local_ice_restart`): the candidates of the addresses the
+    /// host lost since the restart was applied, and the relayed candidates of the allocations
+    /// let go with them, are withdrawn from the restored session of the active transport.
+    pub(crate) fn withdraw_lost_candidates_again(&mut self) {
+        for base in self.streams.lost_bases.clone() {
+            self.withdraw_candidates_of_lost_base(base);
+        }
+        let now = self.pipeline_context.now;
+        let relays = self.streams.lost_relays.clone();
+        let agent = &mut self.ice_transport_mut().agent;
+        for (addr, protocol) in relays {
+            agent.withdraw_local_candidate(now, addr, protocol);
+        }
+    }
+
     /// Stops the listeners of `on`'s ICE-TCP gathering and closes its connections: the
     /// gathering of a rolled-back first local offer is discarded (RFC 9429 section 5.7).
     pub(crate) fn release_transport_streams(&mut self, on: TransportId) {
@@ -1341,7 +1414,13 @@ impl RTCPeerConnection {
             && self.pipeline_context.transports.ids().len() > 1;
         let id = match self
             .streams
-            .connection_for(local, remote, on, named_only)
+            .connection_for(
+                local,
+                remote,
+                on,
+                named_only,
+                self.ice_transport_of(on).agent.role(),
+            )
             .or_else(|| self.lite_pair_connection(on, local, remote))
         {
             Some(id) => Some(id),
@@ -1408,9 +1487,9 @@ impl RTCPeerConnection {
         let mut completed: Vec<(TransportId, Vec<StreamId>)> = vec![];
         for t in &ids {
             let agent = &self.ice_transport_of(*t).agent;
-            // Completed: a pair is selected (RFC 8445 section 6.1.2.1), and the agent has not
-            // failed.
-            if agent.get_selected_candidate_pair().is_none()
+            // Completed: a pair is selected (RFC 8445 section 6.1.2.1: nominated; not the pair
+            // data goes on before that), and the agent has not failed.
+            if agent.get_nominated_candidate_pair().is_none()
                 || agent.state() == ice::state::ConnectionState::Failed
                 // Two lite agents: the pair is the controlling agent's, still to come; a
                 // connection it opened in parallel waits for it (RFC 6544 section 6.1).
@@ -1433,7 +1512,7 @@ impl RTCPeerConnection {
                 // Nothing of this transport is closed until the pair has one again.
                 match self
                     .streams
-                    .connection_for(path.local_addr, path.peer_addr, *t, false)
+                    .connection_for(path.local_addr, path.peer_addr, *t, false, agent.role())
                     .or_else(|| self.lite_pair_connection(*t, path.local_addr, path.peer_addr))
                 {
                     Some(id) => keep.push(id),
@@ -1443,9 +1522,13 @@ impl RTCPeerConnection {
             if let Some(retired) = agent
                 .retired_media_path()
                 .filter(|retired| retired.transport_protocol == TransportProtocol::TCP)
-                && let Some(id) =
-                    self.streams
-                        .connection_for(retired.local_addr, retired.peer_addr, *t, false)
+                && let Some(id) = self.streams.connection_for(
+                    retired.local_addr,
+                    retired.peer_addr,
+                    *t,
+                    false,
+                    agent.role(),
+                )
             {
                 keep.push(id);
             }
@@ -1572,11 +1655,12 @@ impl RTCPeerConnection {
                 continue;
             }
             let (local, remote) = (local.base_addr(), remote.addr());
+            let controlling = agent.role();
             if !self.streams.manages(local)
                 || !self.streams.lite_connects.insert((on, local, remote))
                 || self
                     .streams
-                    .connection_for(local, remote, on, false)
+                    .connection_for(local, remote, on, false, controlling)
                     .is_some()
             {
                 continue;
@@ -1661,6 +1745,25 @@ impl RTCPeerConnection {
             self.streams.table.stop_listening(listener);
         }
     }
+}
+
+/// Whether the ICE-TCP pair of `local` and `remote` runs on the connection from `local_addr`
+/// to `remote_addr`: TCP candidates on those addresses, an active candidate's port (9, RFC 6544
+/// section 4.5) matching any port.
+fn tcp_pair_on(
+    local: &Candidate,
+    remote: &Candidate,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+) -> bool {
+    let port_matches = |candidate: &Candidate, addr: SocketAddr| {
+        candidate.port() == addr.port() || candidate.tcp_type() == TcpType::Active
+    };
+    local.network_type().to_protocol() == TransportProtocol::TCP
+        && (local.base_addr().ip() == local_addr.ip() || local.addr().ip() == local_addr.ip())
+        && (port_matches(local, local_addr) || local.base_addr().port() == local_addr.port())
+        && remote.addr().ip() == remote_addr.ip()
+        && port_matches(remote, remote_addr)
 }
 
 #[cfg(test)]
@@ -1941,23 +2044,4 @@ mod tests {
             .unwrap();
         assert_eq!(pc.streams.connection_transport.get(&third), Some(&default));
     }
-}
-
-/// Whether the ICE-TCP pair of `local` and `remote` runs on the connection from `local_addr`
-/// to `remote_addr`: TCP candidates on those addresses, an active candidate's port (9, RFC 6544
-/// section 4.5) matching any port.
-fn tcp_pair_on(
-    local: &Candidate,
-    remote: &Candidate,
-    local_addr: SocketAddr,
-    remote_addr: SocketAddr,
-) -> bool {
-    let port_matches = |candidate: &Candidate, addr: SocketAddr| {
-        candidate.port() == addr.port() || candidate.tcp_type() == TcpType::Active
-    };
-    local.network_type().to_protocol() == TransportProtocol::TCP
-        && (local.base_addr().ip() == local_addr.ip() || local.addr().ip() == local_addr.ip())
-        && (port_matches(local, local_addr) || local.base_addr().port() == local_addr.port())
-        && remote.addr().ip() == remote_addr.ip()
-        && port_matches(remote, remote_addr)
 }

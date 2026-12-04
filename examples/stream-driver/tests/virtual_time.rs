@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Peer, Result, connect_and_exchange, run_until};
+use common::{Peer, Result, connect_and_exchange, round, run_until};
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::state::{RTCIceConnectionState, RTCPeerConnectionState};
 use rtci::peer_connection::transport::RTCIceCandidateType;
@@ -29,6 +29,17 @@ const STEP: Duration = Duration::from_millis(10);
 fn peers(runtime: &MockRuntime) -> Result<(Peer, Peer)> {
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     Ok((Peer::new(shared.clone(), A)?, Peer::new(shared, B)?))
+}
+
+/// Whether ICE has nominated a pair at `p` (webrtc-stats `RTCIceCandidatePairStats.nominated`):
+/// the pair RFC 8445 section 8.1.1 selected, not only the one data goes on before it.
+fn nominated(p: &mut Peer) -> bool {
+    let now = p.now();
+    p.driver
+        .pc_mut()
+        .get_stats(now, StatsSelector::None)
+        .candidate_pairs()
+        .any(|pair| pair.nominated)
 }
 
 #[test]
@@ -60,11 +71,11 @@ fn two_drivers_connect_and_exchange_a_data_channel_message_on_virtual_time() -> 
 }
 
 /// RFC 7675 section 5.1: "Consent expires after 30 seconds". The path between the two peers
-/// goes dark after they connected; each driver reports its ICE connection (and its peer
-/// connection) disconnected, then failed: at most 30 seconds after the last consent response
-/// it had, or as the PAC timer expires when that is later (W3C webrtc-pc 5.6.4; the drivers'
-/// applications relay the end of the candidates), and the whole wait takes no wall time worth
-/// the name.
+/// goes dark after they connected and ICE nominated a pair; each driver reports its ICE
+/// connection (and its peer connection) disconnected, then failed: at most 30 seconds after the
+/// last consent response it had, or as the PAC timer expires when that is later (W3C webrtc-pc
+/// 5.6.4; the drivers' applications relay the end of the candidates), and the whole wait takes
+/// no wall time worth the name.
 #[test]
 fn consent_expiry_after_30_seconds_elapses_on_virtual_time_and_the_driver_reports_the_failure()
 -> Result<()> {
@@ -76,6 +87,23 @@ fn consent_expiry_after_30_seconds_elapses_on_virtual_time_and_the_driver_report
     b.relay_end_of_candidates = true;
     let begun = runtime.now();
     runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    // The consent this test follows is the nominated pair's (RFC 8445 section 8.1.1). Data
+    // goes before the nomination (section 12.1, on by default), so the channel opens and the
+    // messages cross before the controlling agent's nomination, which Ta paces (section
+    // 6.1.4.2), has gone: the path goes dark once both peers have a nominated pair.
+    let settled = runtime.run(async {
+        for _ in 0..10_000 {
+            if nominated(&mut a) && nominated(&mut b) {
+                return Ok::<_, Box<dyn std::error::Error>>(true);
+            }
+            round(&mut a, &mut b, STEP).await?;
+        }
+        Ok(false)
+    })?;
+    assert!(
+        settled,
+        "both peers nominate a pair before the path goes dark"
+    );
     let dark = runtime.now();
     // "failed" also waits for the PAC timer, 39.5 s after the checks began (W3C webrtc-pc
     // 5.6.4, RFC 8863): consent that expires before that fails the connection then.
@@ -127,6 +155,86 @@ fn consent_expiry_after_30_seconds_elapses_on_virtual_time_and_the_driver_report
         wall < Duration::from_secs(10),
         "30 s of virtual time took {wall:?} of wall time"
     );
+    Ok(())
+}
+
+/// The twin of `consent_expiry_after_30_seconds...` before the nomination: the path goes dark
+/// once the data channel has carried a message each way, while the controlling agent's
+/// nomination (Ta-paced, RFC 8445 section 6.1.4.2) has not selected a pair yet, so data went
+/// on the pair in use before the nomination (section 12.1, the W3C selected pair). Consent on
+/// that pair is judged as on a nominated one (RFC 7675 section 5.1, W3C webrtc-pc 5.6.4): each
+/// driver reports disconnected once a consent request has gone unanswered for 5 seconds, and
+/// failed as consent expires (or as the PAC timer expires when that is later). Before, the
+/// early pair went from connected to checking with no disconnected, and failed only by the
+/// checking timer, about 60 seconds after the path went dark.
+#[test]
+fn consent_expiry_before_the_nomination_reports_disconnected_then_failed_on_virtual_time()
+-> Result<()> {
+    let runtime = MockRuntime::new();
+    let (mut a, mut b) = peers(&runtime)?;
+    a.relay_end_of_candidates = true;
+    b.relay_end_of_candidates = true;
+    let begun = runtime.now();
+    runtime.run(connect_and_exchange(&mut a, &mut b, STEP, 10_000))?;
+    assert!(
+        !nominated(&mut a),
+        "the controlling agent has not nominated a pair yet: the test follows the pair in use before the nomination"
+    );
+    let dark = runtime.now();
+    let pac = (begun + Duration::from_millis(39_500)).saturating_duration_since(dark);
+    runtime
+        .net()
+        .set_links(A, B, LinkConfig::new().with_blocked(true));
+    let failed = |p: &Peer| {
+        p.ice_states
+            .iter()
+            .any(|(s, _)| *s == RTCIceConnectionState::Failed)
+    };
+    let both = runtime.run(run_until(&mut a, &mut b, STEP, 100_000, |a, b| {
+        failed(a) && failed(b)
+    }))?;
+    assert!(
+        both,
+        "both ICE connections fail: {:?} / {:?}",
+        a.ice_states, b.ice_states
+    );
+    for (who, peer) in [("a", &a), ("b", &b)] {
+        let after_dark: Vec<_> = peer
+            .ice_states
+            .iter()
+            .filter(|(_, t)| *t >= dark)
+            .map(|(s, t)| (*s, t.duration_since(dark)))
+            .collect();
+        let at = |state| {
+            after_dark
+                .iter()
+                .find(|(s, _)| *s == state)
+                .map(|(_, t)| *t)
+        };
+        let disconnected = at(RTCIceConnectionState::Disconnected)
+            .ok_or_else(|| format!("{who}: disconnected: {after_dark:?}"))?;
+        let failed = at(RTCIceConnectionState::Failed).ok_or("failed")?;
+        // The first unanswered consent request goes at most one interval (5 s, drawn up to 1.2
+        // times) after the last answered one, before the path went dark; disconnected 5 s
+        // after it, as on a nominated pair.
+        assert!(
+            disconnected >= Duration::from_secs(5) && disconnected <= Duration::from_millis(11_250),
+            "{who}: disconnected {disconnected:?} after the path went dark: {after_dark:?}"
+        );
+        assert!(disconnected < failed, "{who}: disconnected first");
+        assert!(
+            failed >= Duration::from_secs(20)
+                && failed <= Duration::from_secs(31).max(pac + Duration::from_millis(250)),
+            "{who}: failed {failed:?} after the path went dark (PAC timer {pac:?}): {after_dark:?}"
+        );
+        assert!(
+            peer.states
+                .iter()
+                .any(|(s, t)| *s == RTCPeerConnectionState::Failed && *t >= dark),
+            "{who}: the peer connection reports failed: {:?}",
+            peer.states
+        );
+    }
     Ok(())
 }
 
@@ -527,10 +635,24 @@ fn aaaa_and_a_are_asked_together_aaaa_first_and_answered_apart() {
 /// the datagram's local address: with host candidates on two addresses, each of a's sockets
 /// sends (its connectivity checks at least) from its own address and port, and b's datagrams
 /// to a arrive at addresses a sends from.
+///
+/// Each address's pair is checked only while ICE is still checking: the agents start one
+/// check per Ta, 50 ms (RFC 8445 section 6.1.4.2), and stop the others once a pair is
+/// nominated (section 8.1.2); with data before the nomination (section 12.1) the channel opens
+/// one round trip after the first check succeeds. The link's delay is longer than Ta, so that
+/// the second address's checks go out (a's own, and b's, which a answers from that address)
+/// before the first check's answer is back.
 #[test]
 fn the_driver_sends_each_datagram_from_the_socket_of_its_local_address() -> Result<()> {
     const A2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
     let runtime = MockRuntime::new();
+    for ip in [A, A2] {
+        runtime.net().set_links(
+            ip,
+            B,
+            LinkConfig::new().with_delay(Duration::from_millis(100)),
+        );
+    }
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
     let mut a = Peer::with_config(
         shared.clone(),

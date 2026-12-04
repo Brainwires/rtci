@@ -144,21 +144,6 @@ pub use receiver::{
 pub use red::{RedFecPayload, depacketize_red};
 pub use sender::{RedPlacement, UlpfecSendBuilder, UlpfecSendInterceptor};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn onelevelonly_is_read_from_an_fmtp_line() {
-        assert!(one_level_only_from_fmtp("onelevelonly=1"));
-        assert!(one_level_only_from_fmtp("foo=bar; OneLevelOnly = 1"));
-        assert!(!one_level_only_from_fmtp("onelevelonly=0"));
-        assert!(!one_level_only_from_fmtp(""), "absent means 0");
-        assert!(!one_level_only_from_fmtp("onelevelonly=2"));
-        assert!(!one_level_only_from_fmtp("xonelevelonly=1"));
-    }
-}
-
 /// The header extensions whose values libwebrtc writes after its FEC was computed, and zeroes
 /// in its receiver's copies (`RtpPacket::ZeroMutableExtensions`): the transport-wide sequence
 /// number, abs-send-time and toffset (RFC 5450).
@@ -186,4 +171,19 @@ pub(crate) fn with_extensions_zeroed(packet: &rtp::Packet, ids: &[u8]) -> rtp::P
         }
     }
     copy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onelevelonly_is_read_from_an_fmtp_line() {
+        assert!(one_level_only_from_fmtp("onelevelonly=1"));
+        assert!(one_level_only_from_fmtp("foo=bar; OneLevelOnly = 1"));
+        assert!(!one_level_only_from_fmtp("onelevelonly=0"));
+        assert!(!one_level_only_from_fmtp(""), "absent means 0");
+        assert!(!one_level_only_from_fmtp("onelevelonly=2"));
+        assert!(!one_level_only_from_fmtp("xonelevelonly=1"));
+    }
 }

@@ -751,6 +751,8 @@ pub struct MediaEngine {
     /// The packet times this endpoint states in its audio sections; see
     /// [`MediaEngine::set_audio_packet_time`].
     pub(crate) audio_packet_time: RTCPacketTime,
+    /// See [`MediaEngine::set_default_audio_maxptime`].
+    pub(crate) default_audio_maxptime: bool,
 }
 
 /// A media engine with no codecs, its settings at the defaults of
@@ -800,6 +802,7 @@ impl MediaEngine {
             h264_literal_pdon: Default::default(),
             rtcp_cname: Default::default(),
             audio_packet_time: Default::default(),
+            default_audio_maxptime: true,
             offered_header_extensions: Default::default(),
             own_payload_types_in_answers: Default::default(),
         }
@@ -820,7 +823,9 @@ impl MediaEngine {
 pub struct RTCPacketTime {
     /// `a=ptime`; `None` when not stated.
     pub ptime: Option<u32>,
-    /// `a=maxptime`; `None` when not stated.
+    /// `a=maxptime`; `None` when not stated. Given to
+    /// [`MediaEngine::set_audio_packet_time`], `None` leaves the engine's value, from the
+    /// section's codecs (RFC 9429 section 5.2.1), and `Some(0)` states none.
     pub maxptime: Option<u32>,
 }
 
@@ -1675,13 +1680,34 @@ impl MediaEngine {
     /// The packet times this endpoint states in each audio section it offers or answers, as
     /// `a=ptime` and `a=maxptime` (RFC 8866 sections 6.4, 6.5; RFC 7587 section 7 maps Opus's
     /// `ptime` and `maxptime` to them, and section 7.1 handles `maxptime` "in the same way as
-    /// ptime": each side states what it wants to receive, RFC 3264 section 5). Neither is
-    /// stated by default. What the remote side states is
+    /// ptime": each side states what it wants to receive, RFC 3264 section 5).
+    ///
+    /// By default no `a=ptime` is stated, and `a=maxptime` is the one RFC 9429 sections 5.2.1
+    /// and 5.3.1 require of every audio section: "the smallest of the maximum duration values
+    /// across all the codecs included in the "m=" section", 120 for a section with Opus (RFC
+    /// 7587 section 4.2), none for a section whose codecs set no maximum (and none under the
+    /// `Chrome` behaviour profile: [`set_default_audio_maxptime`](Self::set_default_audio_maxptime)).
+    /// A `maxptime` set here is written in its place (one line, never both), in every
+    /// profile, and `Some(0)` states none. What
+    /// the remote side states is
     /// [`RTCRtpTransceiver::remote_packet_time`](crate::rtp_transceiver::RTCRtpTransceiver::remote_packet_time),
     /// which an application that packetizes audio follows. A value of zero is not stated
     /// (RFC 3264 section 5.1: a ptime "MUST be greater than zero").
     pub fn set_audio_packet_time(&mut self, packet_time: RTCPacketTime) {
         self.audio_packet_time = packet_time;
+    }
+
+    /// Whether an audio section for which the application set no `maxptime`
+    /// ([`set_audio_packet_time`](Self::set_audio_packet_time)) states the one its codecs give
+    /// (`true`, the default: RFC 9429 sections 5.2.1 and 5.3.1 require "an "a=maxptime" line"
+    /// in every audio section, "set to the smallest of the maximum duration values across all
+    /// the codecs included in the "m=" section", 120 with Opus). `false` states none unless
+    /// the application sets one, as Chromium: libwebrtc writes `a=maxptime` only from a
+    /// codec's `maxptime` parameter, which no default codec has; the `Chrome` behaviour
+    /// profile sets it. A peer that reads no `a=maxptime` assumes Opus's 120 (RFC 7587 section
+    /// 6.1), so the two forms put the same limit on it.
+    pub fn set_default_audio_maxptime(&mut self, default_maxptime: bool) {
+        self.default_audio_maxptime = default_maxptime;
     }
 
     /// set_multi_codec_negotiation enables or disables the negotiation of multiple codecs.

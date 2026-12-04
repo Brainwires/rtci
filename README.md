@@ -58,9 +58,9 @@ WebRTC uses); every row names the code and the test that proves it. From
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5230 | 5230 (100.0 %) | 5190 (99.2 %) |
+| MUST | 5231 | 5231 (100.0 %) | 5191 (99.2 %) |
 | SHOULD | 1074 | 1074 (100.0 %) | 1057 (98.4 %) |
-| MAY | 612 | 511 (83.5 %) | 508 (83.0 %) |
+| MAY | 612 | 513 (83.8 %) | 510 (83.3 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
 browser or a deployed peer cannot interoperate with it by default. 0 MUST rows are open (0 untested,
@@ -710,7 +710,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.6.1 release); the fuzz crates, the benchmark and the test environment's peers.
+the 0.6.2 release); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 
@@ -873,6 +873,9 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
   and every upstream test is accounted for
 - [Mutation testing](docs/mutation-testing.md) - The `mutants.yml` gate: how a cargo-mutants run is started and read,
   and how missed mutants are taken into the clause audit
+- [Security review brief](docs/security-review-brief.md) - Scope, threat model, attack surface, evidence and known
+  limits for an external security review; [key erasure](docs/key-erasure.md) and
+  [randomness](docs/randomness-audit.md) in detail; [SECURITY.md](SECURITY.md) for reporting a problem
 - [Examples](examples/) - Working code examples
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
 - [FORK.md](FORK.md) - What this code base carries over upstream, and why

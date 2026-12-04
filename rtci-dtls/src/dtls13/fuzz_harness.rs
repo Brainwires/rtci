@@ -187,7 +187,7 @@ pub(crate) fn conn_handle_datagrams(
                 let _ = receiver.read(now, receiver_remote, None, BytesMut::from(payload));
             }
             // Protected under the sender's keys: content type and content from the input.
-            2 | 3 | 4 => {
+            2..=4 => {
                 let sealed = sender
                     .connection_mut(&sender_remote)
                     .and_then(|conn| conn.v13.as_mut())

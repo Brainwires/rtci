@@ -111,7 +111,10 @@ impl MediaStreamTrack {
     ///
     /// # Parameters
     ///
-    /// * `stream_id` - The ID of the [`MediaStream`](crate::media_stream::MediaStream) this track belongs to
+    /// * `stream_id` - The ID of the [`MediaStream`](crate::media_stream::MediaStream) this track belongs to.
+    ///   Tracks sent with one stream id are offered as one lip synchronization group
+    ///   (`a=group:LS`), which the receiving application must play out in sync (RFC 5888
+    ///   section 7); see [`RTCPeerConnection::add_track`](crate::peer_connection::RTCPeerConnection::add_track).
     /// * `track_id` - A unique identifier for this track (typically a UUID)
     /// * `label` - A human-readable label for the track (e.g., "Built-in Microphone")
     /// * `kind` - The kind of media: [`Audio`](RtpCodecKind::Audio) or [`Video`](RtpCodecKind::Video)

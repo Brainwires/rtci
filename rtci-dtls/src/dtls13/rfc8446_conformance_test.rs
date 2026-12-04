@@ -137,6 +137,9 @@ impl Hello {
     }
 }
 
+/// Named changes to an [`Answer`], each applied in turn by a test.
+type AnswerChanges = Vec<(&'static str, Box<dyn Fn(&mut Answer)>)>;
+
 /// A ServerHello (or HelloRetryRequest) whose every field can be changed.
 #[derive(Clone)]
 struct Answer {
@@ -741,7 +744,7 @@ fn a_second_client_hello_that_changes_the_suite_is_an_illegal_parameter() -> Res
 /// protocol_version (RFC 9846 section 4.2.3, the next test).
 #[test]
 fn a_server_hello_or_retry_request_with_wrong_fixed_fields_is_an_illegal_parameter() -> Result<()> {
-    let changes: Vec<(&str, Box<dyn Fn(&mut Answer)>)> = vec![
+    let changes: AnswerChanges = vec![
         (
             "session id echo",
             Box::new(|answer: &mut Answer| answer.session_id_echo = vec![1; 32]),
@@ -943,7 +946,7 @@ fn a_server_hello_with_another_suite_than_its_retry_request_is_refused() -> Resu
 /// (sections 4.2.8.2 and 7.4.2): a P-256 point off the curve, an all-zero X25519 secret.
 #[test]
 fn a_server_share_for_another_group_or_of_a_bad_key_is_refused() -> Result<()> {
-    let changes: Vec<(&str, Box<dyn Fn(&mut Answer)>)> = vec![
+    let changes: AnswerChanges = vec![
         (
             "a group without a client share",
             Box::new(|answer: &mut Answer| {
@@ -2332,7 +2335,10 @@ fn a_completed_new_association_replaces_the_old_one() -> Result<()> {
 }
 
 /// RFC 9147 section 7: a handshake message that is discarded, here one beyond the window
-/// of messages taken out of order, is not acknowledged; one inside it is.
+/// of messages taken out of order, is not acknowledged. Nor is one inside it, buffered:
+/// a buffered message can still go (the reassembly bounds shed it), and an acknowledged record
+/// is never sent again (section 7.2), so records are acknowledged once what they hold has been
+/// processed (`dtls13/reassembly_robustness_test.rs::records_trimmed_from_reassembly_are_sent_again`).
 #[test]
 fn a_discarded_handshake_message_is_not_acknowledged() -> Result<()> {
     let mut pair = Pair::new(client_builder(), no_cookies())?;
@@ -2348,10 +2354,18 @@ fn a_discarded_handshake_message_is_not_acknowledged() -> Result<()> {
         epoch: 0,
         sequence: 40
     }));
-    assert!(noted.contains(&RecordNumber {
-        epoch: 0,
-        sequence: 41
-    }));
+    assert!(
+        !noted.contains(&RecordNumber {
+            epoch: 0,
+            sequence: 41
+        }),
+        "buffered, not processed: not acknowledged yet"
+    );
+    assert_eq!(
+        pair.server_conn().reassembly_seqs_for_test(),
+        [next + 1],
+        "the message inside the window is buffered"
+    );
     Ok(())
 }
 

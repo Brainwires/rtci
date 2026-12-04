@@ -362,7 +362,8 @@ fn max_message_size_follows_the_remote_attribute() -> Result<()> {
             })
             .collect::<String>()
     };
-    let cases: [(&dyn Fn(&str) -> String, u32); 2] = [(&without, 65536), (&zero, 262_144)];
+    type Case<'a> = (&'a dyn Fn(&str) -> String, u32);
+    let cases: [Case; 2] = [(&without, 65536), (&zero, 262_144)];
     for (i, (munge, expected)) in cases.into_iter().enumerate() {
         let port = 52040 + 2 * i as u16;
         let mut pair = Pair::with_setting_engines(

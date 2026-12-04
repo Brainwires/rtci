@@ -182,6 +182,43 @@ impl Peer {
                     .build(),
             )
             .build(now)?;
+        Self::from_pc(pc, addr)
+    }
+
+    /// As [`Peer::new`], with a VP8 video codec and NACK (RFC 4585) in the interceptor chain:
+    /// `video_pc(Chain { nack: true, .. })` of `tests/testenv_impairment.rs`.
+    fn with_media(addr: &str, now: Instant, seed: u64) -> Result<Self> {
+        use rtci::interceptor::Registry;
+        use rtci::peer_connection::configuration::interceptor_registry::configure_nack;
+        use rtci::peer_connection::configuration::media_engine::MediaEngine;
+        use rtci::rtp_transceiver::rtp_sender::{RTCRtpCodecParameters, RtpCodecKind};
+        let provider = Arc::new(SeededProvider {
+            inner: default_provider()?,
+            rng: Mutex::new(Rng(seed)),
+        });
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: vp8_codec(),
+                payload_type: VP8_PT,
+            },
+            RtpCodecKind::Video,
+        )?;
+        let registry = configure_nack(Registry::new(), &mut media_engine);
+        let pc = RTCPeerConnectionBuilder::new()
+            .with_configuration(RTCConfigurationBuilder::new().build())
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(registry)
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_crypto_provider(provider)
+                    .build(),
+            )
+            .build(now)?;
+        Self::from_pc(pc, addr)
+    }
+
+    fn from_pc(pc: RTCPeerConnection, addr: &str) -> Result<Self> {
         Ok(Self {
             pc,
             addr: addr.parse()?,
@@ -283,13 +320,25 @@ impl World {
     /// `salt` changes what the peers draw (and so the course of ICE, DTLS and SCTP) and not
     /// the link's losses and delays.
     fn new(link: Link, seed: u64, salt: u64, failed_nomination: FailedNomination) -> Result<Self> {
+        Self::build(link, seed, salt, |addr, now, peer_seed| {
+            Peer::new(addr, now, peer_seed, failed_nomination)
+        })
+    }
+
+    /// As [`World::new`], each peer made by `make` (its address, the start, its seed).
+    fn build(
+        link: Link,
+        seed: u64,
+        salt: u64,
+        make: impl Fn(&str, Instant, u64) -> Result<Peer>,
+    ) -> Result<Self> {
         let now = Instant::now();
         // Each peer its own stream, apart from each other and from the link's.
         let peer_seed = |i: u64| Rng(seed ^ (0x5eed_0000 + i) ^ (salt << 32)).next_u64();
         Ok(Self {
             peers: [
-                Peer::new("10.0.0.1:5000", now, peer_seed(1), failed_nomination)?,
-                Peer::new("10.0.0.2:5000", now, peer_seed(2), failed_nomination)?,
+                make("10.0.0.1:5000", now, peer_seed(1))?,
+                make("10.0.0.2:5000", now, peer_seed(2))?,
             ],
             now,
             link,
@@ -1182,5 +1231,216 @@ fn the_same_seed_gives_the_same_run() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+const VP8_PT: u8 = 96;
+
+fn vp8_codec() -> rtci::rtp_transceiver::rtp_sender::RTCRtpCodec {
+    rtci::rtp_transceiver::rtp_sender::RTCRtpCodec {
+        mime_type: rtci::peer_connection::configuration::media_engine::MIME_TYPE_VP8.to_owned(),
+        clock_rate: 90000,
+        channels: 0,
+        sdp_fmtp_line: String::new(),
+        rtcp_feedback: vec![],
+    }
+}
+
+/// A call: peer 0 sends a video stream of 1000-byte RTP packets at 200 packets/s to peer 1
+/// (with NACK, RFC 4585) over `link`, seeded with `seed`, for `duration` after both peers
+/// are connected. An error if either peer reports `failed` or sends application data without
+/// consent, if the call does not connect within 30 seconds, or if it is not connected at the
+/// end; a transient `disconnected` is allowed (a consent request left unanswered for
+/// `disconnected_timeout`, which a lost request or response does). Returns how many times a
+/// peer went `disconnected` and how many packets were sent.
+fn call_over(link: Link, seed: u64, duration: Duration) -> Result<(usize, u32)> {
+    use bytes::Bytes;
+    use rtci::media_stream::MediaStreamTrack;
+    use rtci::rtp_transceiver::rtp_sender::{
+        RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    };
+    let mut world = World::build(link, seed, 0, Peer::with_media)?;
+    let ssrc = 0x1234_5678;
+    let sender = world.peers[0].pc.add_track(MediaStreamTrack::new(
+        "call".to_owned(),
+        "video".to_owned(),
+        "video".to_owned(),
+        RtpCodecKind::Video,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(ssrc),
+                ..Default::default()
+            },
+            codec: vp8_codec(),
+            ..Default::default()
+        }],
+    ))?;
+    let now = world.now;
+    let offer = world.peers[0].pc.create_offer(None)?;
+    world.peers[0]
+        .pc
+        .set_local_description(now, offer.clone())?;
+    world.peers[1].pc.set_remote_description(now, offer)?;
+    let answer = world.peers[1].pc.create_answer(None)?;
+    world.peers[1]
+        .pc
+        .set_local_description(now, answer.clone())?;
+    world.peers[0].pc.set_remote_description(now, answer)?;
+    for i in 0..2 {
+        let candidate = world.peers[i].candidate()?;
+        world.peers[i].pc.add_local_candidate(candidate.clone())?;
+        world.peers[1 - i].pc.add_remote_candidate(candidate)?;
+    }
+    for i in 0..2 {
+        world.peers[i]
+            .pc
+            .add_local_candidate(RTCIceCandidateInit::default())?;
+        world.peers[1 - i]
+            .pc
+            .add_remote_candidate(RTCIceCandidateInit {
+                sdp_mid: Some("0".to_owned()),
+                ..Default::default()
+            })?;
+    }
+
+    let start = world.now;
+    let interval = Duration::from_millis(5);
+    let mut connected_at: Option<Instant> = None;
+    let mut next_send = start;
+    let mut sent = 0u32;
+    let states = |world: &World| -> String {
+        world
+            .trace
+            .iter()
+            .filter(|(_, t)| matches!(t, Traced::State(..) | Traced::Ice(..)))
+            .map(|(at, t)| format!("{at:?} {t:?}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    loop {
+        world.pump();
+        if let Some((i, (at, silent_for))) = world
+            .peers
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| p.sent_without_consent.map(|v| (i, v)))
+        {
+            bail!(
+                "seed {seed}, {link:?}: peer {i} sent application data {:?} into the call \
+                 without consent ({silent_for:?} after the last Binding success response)",
+                at - start
+            );
+        }
+        if let Some((i, failed)) = world.peers.iter().enumerate().find(|(_, p)| p.failed()) {
+            let silent_for = world.now - failed.last_binding_success.unwrap_or(start).max(start);
+            bail!(
+                "seed {seed}, {link:?}: peer {i} failed {:?} into the call ({sent} packets \
+                 sent), {silent_for:?} after the last Binding success response reached it: \
+                 {}; states: {}",
+                world.now - start,
+                world.describe(),
+                states(&world)
+            );
+        }
+        let both = world
+            .peers
+            .iter()
+            .all(|p| p.states.last() == Some(&RTCPeerConnectionState::Connected));
+        match connected_at {
+            None if both => connected_at = Some(world.now),
+            None if world.now - start > Duration::from_secs(30) => {
+                bail!(
+                    "seed {seed}, {link:?}: not connected within 30 s: {}",
+                    world.describe()
+                )
+            }
+            Some(at) if world.now - at >= duration => break,
+            _ => {}
+        }
+        if both && world.now >= next_send {
+            let pt = world.peers[0]
+                .pc
+                .rtp_sender(sender)
+                .and_then(|mut s| {
+                    s.get_parameters()
+                        .rtp_parameters
+                        .codecs
+                        .first()
+                        .map(|c| c.payload_type)
+                })
+                .unwrap_or(VP8_PT);
+            if let Some(mut s) = world.peers[0].pc.rtp_sender(sender) {
+                let _ = s.write_rtp(
+                    world.now,
+                    rtci::rtp::Packet {
+                        header: rtci::rtp::header::Header {
+                            version: 2,
+                            payload_type: pt,
+                            sequence_number: sent as u16,
+                            timestamp: sent.wrapping_mul(450),
+                            ssrc,
+                            marker: true,
+                            ..Default::default()
+                        },
+                        payload: Bytes::from(vec![0x10u8; 1000]),
+                    },
+                );
+            }
+            sent += 1;
+            next_send = world.now + interval;
+            continue;
+        }
+        world.advance(both.then_some(next_send))?;
+    }
+    let disconnected = world
+        .peers
+        .iter()
+        .map(|p| {
+            p.states
+                .iter()
+                .filter(|s| **s == RTCPeerConnectionState::Disconnected)
+                .count()
+        })
+        .sum();
+    for (i, p) in world.peers.iter().enumerate() {
+        assert_eq!(
+            p.states.last(),
+            Some(&RTCPeerConnectionState::Connected),
+            "seed {seed}: peer {i} is connected at the end of the call; states: {}",
+            states(&world)
+        );
+    }
+    Ok((disconnected, sent))
+}
+
+/// The virtual-time twin of the real-network `nack_recovers_lost_rtp`
+/// (`tests/testenv_impairment.rs`, netem `delay 30ms 5ms loss 5%` each way), which went
+/// `failed` once in five runs partway through its call (train 40 524752fa, run 46832535889:
+/// 1804 of 2020 packets sent). A call must survive sustained moderate loss: RFC 7675 section
+/// 5.1 lets consent expire only after 30 seconds without an authenticated response (with a
+/// consent request every 4 to 6 seconds, six lost in a row at 5 % loss each way is about
+/// 1.6e-8), RFC 8445 sends each check `Rc` times, and DTLS and SRTP give nothing up on loss.
+/// Two minutes of call on each seed of [`seeds`]: a lost consent request or response makes a
+/// peer `disconnected` for a moment (`disconnected_timeout`), and the call must come back
+/// from it, not fail.
+#[test]
+fn a_call_over_five_percent_loss_stays_connected() -> Result<()> {
+    // `RUST_LOG` shows the engine's own logs (`scripts/dev/lal-ci.sh call`).
+    let _ = env_logger::builder().is_test(true).try_init();
+    let link = Link {
+        loss: 0.05,
+        delay: Duration::from_millis(30),
+        jitter: Duration::from_millis(5),
+    };
+    let mut disconnected = 0;
+    for seed in seeds() {
+        let (d, sent) = call_over(link, seed, Duration::from_secs(120))?;
+        assert!(
+            sent >= 20_000,
+            "seed {seed}: {sent} packets sent in two minutes"
+        );
+        disconnected += d;
+    }
+    println!("CALL-UNDER-LOSS: {disconnected} transient disconnections over the seeds");
     Ok(())
 }

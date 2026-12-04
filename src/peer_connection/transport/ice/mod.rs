@@ -122,6 +122,39 @@ impl IceTransport {
         ))
     }
 
+    /// The local candidates a description this side makes may list: those the agent holds, less
+    /// the ones withdrawn (`ice::Agent::withdraw_local_candidate`,
+    /// `RTCPeerConnection::withdraw_local_candidates_of_base`): their base went away, and no
+    /// description made after the withdrawal names them (RFC 8445 section 5.1.1.4).
+    pub(crate) fn get_describable_local_candidates(&self) -> Vec<RTCIceCandidate> {
+        let withdrawn = self.withdrawn_local_candidates();
+        let kept: Vec<Candidate> = self
+            .agent
+            .get_local_candidates()
+            .iter()
+            .filter(|c| !withdrawn.iter().any(|w| w.equal(c)))
+            .cloned()
+            .collect();
+        IceTransport::rtc_ice_candidates_from_ice_candidates(&kept)
+    }
+
+    /// The local candidates the agent holds but has withdrawn: neither peer-reflexive nor
+    /// among those it signals (`ice::Agent::get_local_candidates_to_signal` leaves out exactly
+    /// the peer-reflexive and the withdrawn ones). The agent keeps them until the next ICE
+    /// restart drops them, for the selected pair that may still be on one.
+    pub(crate) fn withdrawn_local_candidates(&self) -> Vec<Candidate> {
+        let signalled = self.agent.get_local_candidates_to_signal();
+        self.agent
+            .get_local_candidates()
+            .iter()
+            .filter(|c| {
+                c.candidate_type() != ice::candidate::CandidateType::PeerReflexive
+                    && !signalled.iter().any(|s| s.equal(c))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The local candidates gathered for the staged ICE restart, which it keeps in any case
     /// ([`ice::Agent::get_restart_generation_local_candidates`]).
     pub(crate) fn get_restart_generation_local_candidates(&self) -> Vec<RTCIceCandidate> {
@@ -247,9 +280,12 @@ impl IceTransport {
             })
     }
 
-    /// W3C `IceTransport.getSelectedCandidatePair()`.
+    /// W3C `IceTransport.getSelectedCandidatePair()`: "the selected candidate pair on which
+    /// packets are sent".
     ///
-    /// `None` until ICE has nominated a pair.
+    /// `None` until ICE has a pair to send on: the nominated one, or, before the nomination,
+    /// the valid pair data goes on (RFC 8445 section 12.1,
+    /// `SettingEngineBuilder::with_ice_data_before_nomination`, on by default).
     pub(crate) fn get_selected_candidate_pair(&self) -> Option<RTCIceCandidatePair> {
         let (local, remote) = self.agent.get_selected_candidate_pair()?;
         Some(self.exposed_pair(local, remote))

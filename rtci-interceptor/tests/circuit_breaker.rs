@@ -1762,8 +1762,12 @@ fn restarted(ssrc: u32) -> CircuitBreakerNotice {
 /// interval (5 * 25 ms) restarts the voice. Six packets were dropped meanwhile.
 #[test]
 fn a_voice_flow_the_media_timeout_stopped_restarts_on_the_reports_of_the_video_beside_it() {
-    let (harness, told) =
-        voice_beside_video(CircuitBreakerBuilder::new(), &[2000..=2120], None, 3000);
+    let (harness, told) = voice_beside_video(
+        CircuitBreakerBuilder::new(),
+        std::slice::from_ref(&(2000..=2120)),
+        None,
+        3000,
+    );
 
     assert_eq!(
         vec![
@@ -1829,7 +1833,7 @@ fn a_flow_that_trips_again_soon_after_a_restart_is_held_twice_as_long() {
 fn with_automatic_restart_off_the_reports_of_another_flow_restart_nothing() {
     let (harness, told) = voice_beside_video(
         CircuitBreakerBuilder::new().with_automatic_restart(false),
-        &[2000..=2120],
+        std::slice::from_ref(&(2000..=2120)),
         None,
         3000,
     );
@@ -1857,7 +1861,7 @@ fn with_automatic_restart_off_the_reports_of_another_flow_restart_nothing() {
 fn flows_whose_peer_receives_nothing_any_more_cease_and_are_not_restarted() {
     let (harness, told) = voice_beside_video(
         CircuitBreakerBuilder::new(),
-        &[2000..=u64::MAX],
+        std::slice::from_ref(&(2000..=u64::MAX)),
         Some(2000),
         10_000,
     );
