@@ -2465,6 +2465,51 @@ impl RTCPeerConnection {
             .get_local_credentials()
             .ufrag
             .clone();
+        // MUTANT: the answerer's immediate release of 0.6.2 restored.
+        if retired_at_answer {
+            let now = self.pipeline_context.now;
+            let mut ended = vec![];
+            let out = &mut self.pipeline_context.write_outs;
+            let releases = &mut self.streams.turn.releases;
+            for l in self
+                .streams
+                .turn
+                .links
+                .iter_mut()
+                .filter(|l| l.transport == transport && l.relay.is_some())
+            {
+                ended.extend(
+                    std::mem::take(&mut l.data)
+                        .iter()
+                        .filter_map(|c| c.stream()),
+                );
+                if let Some(a) = l.dtls.as_mut() {
+                    let _ = a.endpoint.close(now);
+                    a.flush(out);
+                }
+                release_udp_allocation(l, now, out, releases);
+                if let LinkState::Open(id) = l.state {
+                    ended.push(id);
+                }
+                debug!("{}: a new DTLS association: allocating again", l.url);
+                l.client = None;
+                l.relay = None;
+                l.relay_more.clear();
+                l.dtls = None;
+                l.udp_attempts.clear();
+                l.permitted.clear();
+                l.attempts.clear();
+                l.state = LinkState::Pending;
+                l.race = None;
+                l.query = None;
+                l.discovery = None;
+                l.announced_ufrag = None;
+            }
+            for id in ended {
+                self.streams.table.close(id);
+            }
+            return;
+        }
         let mut fresh = vec![];
         for l in self
             .streams
