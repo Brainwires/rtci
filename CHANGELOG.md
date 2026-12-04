@@ -43,8 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rustls_provider` and depends on `rustls-webpki` (the crate rustls uses) for ring's
   signature algorithms. Tests:
   `rtci-crypto/tests/ring_hybrid_kat.rs::the_ring_hybrid_key_exchange_matches_the_fips_203_and_rfc_7748_vectors`
-  (the FIPS 203 ML-KEM-768 intermediate values, as reproduced in C2SP/CCTV: `d || z` to `ek`,
-  `m` to `c` and `K`, decapsulation back to `K`; RFC 7748 section 6.1 for the X25519 half),
+  (NIST's ACVP vectors for FIPS 203, `ML-KEM-keyGen-FIPS203` and `ML-KEM-encapDecap-FIPS203`,
+  taken byte for byte: `d || z` to the whole `ek`, `m` to the whole `c` and `K`, an invalid `ek`
+  refused; RFC 7748 section 6.1 for the X25519 half),
   `the_ring_hybrid_responder_refuses_an_encapsulation_key_that_fails_the_modulus_check` (FIPS
   203 section 7.2), `tests/conformance.rs::ring_provider_conforms` (the hybrid branch of
   `assert_key_exchange_respond` now runs on ring),
