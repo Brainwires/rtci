@@ -285,13 +285,19 @@ fn a_lost_client_hello_is_retransmitted_on_virtual_time_and_the_peers_connect() 
         gap >= Duration::from_millis(100) && gap <= Duration::from_millis(400),
         "retransmitted after its timer: {gap:?}"
     );
-    let filtered = runtime
+    // Only the first flight was lost: one datagram per ClientHello fragment, all sent at the
+    // first flight's instant (two with the hybrid key share, one without).
+    let lost: Vec<Instant> = runtime
         .net()
         .log()
         .iter()
         .filter(|d| d.fate == Fate::Filtered)
-        .count();
-    assert_eq!(filtered, 1, "exactly one datagram was lost");
+        .map(|d| d.at)
+        .collect();
+    assert!(
+        !lost.is_empty() && lost.len() <= 2 && lost.iter().all(|at| *at == hellos[0]),
+        "only the first ClientHello flight was lost: {lost:?}, flights at {hellos:?}"
+    );
     Ok(())
 }
 
