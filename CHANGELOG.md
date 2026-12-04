@@ -26,13 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   weaken the classical guarantee the default build had, and adds confidentiality against a
   quantum adversary. `KeyExchangeAlgorithm::X25519MlKem768` is supported by both built-in
   providers; `rtci-dtls` offers it first in DTLS 1.3 with either (`hybrid_key_share_works`),
-  so a ClientHello on ring is now two datagrams too; and TURN over TLS on ring runs on the
+  so a ClientHello on ring is now two datagrams too; and TURN over TLS offers the hybrid
+  first on both backends, with the key exchange groups set by the engine in one order,
+  `[X25519MLKEM768, X25519, secp256r1, secp384r1]` (`turn_tls::rustls_provider`): on ring the
   engine's own rustls provider (`rtci_dtls::rustls_provider::ring_crypto_provider`: ring's
-  suites, signature algorithms, random source and key loader from what rustls exports, and the
-  groups `[X25519MLKEM768, X25519, secp256r1, secp384r1]`, the hybrid as a rustls
-  `SupportedKxGroup` over the ring provider), which also serves the WebPKI verifiers of
-  `rtci-dtls` and the interop tests' process default, so rustls's own ring provider
-  (deprecated in 0.23.48) is no longer called anywhere. Key erasure: `ml-kem`'s decapsulation
+  suites, signature algorithms, random source and key loader from what rustls exports, the
+  hybrid as a rustls `SupportedKxGroup` over the ring provider), which also serves the WebPKI
+  verifiers of `rtci-dtls` and the interop tests' process default, so rustls's own ring
+  provider (deprecated in 0.23.48) is no longer called anywhere; on aws-lc-rs rustls's
+  aws-lc-rs provider with those groups set explicitly (not rustls's default order, and not a
+  rustls feature, which would change every rustls user of the process). Key erasure: `ml-kem`'s decapsulation
   key (seed and expanded form) is in boxes it overwrites on drop (its `zeroize` feature); the
   shared secret, the seed and the encapsulation randomness are `Zeroizing`
   (`docs/key-erasure.md`, "Inside the providers"; `scripts/check-provider-versions.py` pins
@@ -54,7 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   setup), `rtci-dtls/src/rustls_provider/rustls_provider_test.rs`,
   `src/peer_connection/turn_tls/turn_tls_test.rs::the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first`,
   `turn_over_tls_negotiates_the_hybrid_post_quantum_group`,
-  `turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid` (HelloRetryRequest).
+  `turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid` (each on every
+  backend of the build; the fallback through a HelloRetryRequest on ring, and at once on
+  aws-lc-rs, whose rustls hybrid sends its X25519 half as a share of its own).
   Mutation (the hybrid removed from the offered groups of DTLS and TURN over TLS):
   `fix/turn-tls-pq-mutant` fails the DTLS and TURN-TLS negotiation tests, the fix passes them.
 

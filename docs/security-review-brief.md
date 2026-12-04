@@ -54,9 +54,10 @@ The engine's cryptography goes through `rtci-crypto` (`RTCCryptoProvider`, `RTCC
 another crate names a crypto implementation. Its allowed exceptions are the certificate crates
 (`CERTIFICATE_FORMAT_ALLOWED`: `rcgen`, `rustls`, `webpki` (`rustls-webpki`), `x509-parser`,
 `der-parser`, `pem`): rustls does its own TLS for TURN over TLS and `stuns:` servers, on ring or
-aws-lc-rs per feature (on ring through the engine's own rustls `CryptoProvider`,
-`rtci-dtls/src/rustls_provider.rs`: ring's suites and webpki's ring signature algorithms, with
-`X25519MLKEM768` from `rtci-crypto`'s ring provider as the first key exchange group), and rcgen
+aws-lc-rs per feature, the key exchange groups set by the engine in one order on both
+(`src/peer_connection/turn_tls.rs` `rustls_provider`: `X25519MLKEM768` first; on ring through
+the engine's own rustls `CryptoProvider`, `rtci-dtls/src/rustls_provider.rs`: ring's suites and
+webpki's ring signature algorithms, with the hybrid from `rtci-crypto`'s ring provider), and rcgen
 generates certificates (`docs/key-erasure.md`, "Inside the providers", the paragraph after the
 table).
 
