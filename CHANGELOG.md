@@ -578,8 +578,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`fix/sack-instr`). Each repeated block removed the range from the map of ranges walked,
   inserted it again and allocated a vector: about 700 instructions per block of
   `SCTP/sack-overlapping-blocks/{1000,4000}-x300` (300 identical blocks), 208,518 per SACK at
-  0.6.1 and 215,335 at 0.6.2 with the same source (callgrind, run 47233808055). Results are
-  unchanged. `scripts/dev/sack-instr-count.sh` counts the SACK benches' instructions per SACK
+  0.6.1 and 215,335 at 0.6.2 with the same source (callgrind, run 47233808055); now 55,387
+  (x0.27 of 0.6.1, run 47235187851). Results are unchanged. `scripts/dev/sack-instr-count.sh` counts the SACK benches' instructions per SACK
   at any commits (`SACK_INSTR_ANNOTATE=1`: per function). Test:
   `sack_gap_cost_test::a_repeated_block_does_not_write_the_walked_ranges` (counted).
   Performance: sctp-sack-repeat-block
