@@ -46,8 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `src/statistics/conformance_test.rs::remote_outbound_round_trip_time_with_the_report_and_the_block_apart`
   (the sender report and the DLRR block in separate calls, at the same instant and apart).
   Mutation (answer once restored): `fix/remote-outbound-rtt-mutant` fails the first three (run
-  47276357047, where the fix passes them); the
-  fourth holds either way. Audit rows STATS-8.10-roundTripTime, RFC3611-4.5-5, RFC3611-5.1-5.
+  47276357047, where the fix passes them); the fourth holds either way. Audit rows STATS-8.10-roundTripTime, RFC3611-4.5-5, RFC3611-5.1-5.
 
 ## [0.6.3] - 2026-12-04
 
