@@ -17,10 +17,16 @@
 #   CACHE <sha> <bench> <callgrind's simulated cache misses per SACK: I1mr D1mr D1mw ILmr DLmr DLmw>
 #
 # and for each commit after the first, per bench, `RATIO <bench> <sha>/<base sha> <ratio>`.
+#
+# SACK_INSTR_ANNOTATE=1 also prints, per commit, the [profile.*] sections of the workspace and
+# rtci-sctp manifests, the resolved dependencies of rtci-sctp (`DEP <sha> <name> <version>`), and
+# for overlapping-blocks/1000 the top $SACK_INSTR_TOP (25) functions of the 150-SACK run by
+# self and by inclusive instructions (`ANNOTATE <sha> self|inclusive <line of callgrind_annotate>`),
+# so that base and head can be compared function by function.
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
-    sed -n '2,19p' "$0" >&2
+    sed -n '2,25p' "$0" >&2
     exit 2
 fi
 root=$(git rev-parse --show-toplevel)
@@ -81,6 +87,14 @@ for line in sys.stdin:
         print(m["executable"])')
     echo "::endgroup::"
     [ -n "$bin" ] || { echo "no sack_instr binary built at $sha" >&2; exit 1; }
+    if [ "${SACK_INSTR_ANNOTATE:-0}" = 1 ]; then
+        for manifest in Cargo.toml rtci-sctp/Cargo.toml; do
+            awk -v s="$sha" -v m="$manifest" '/^\[/ { p = /^\[profile/ } p && NF { print "PROFILE " s " " m ": " $0 }' \
+                "$tree/$manifest"
+        done
+        (cd "$tree" && cargo tree -q -p rtci-sctp --features bench -e normal --prefix none) |
+            awk -v s="$sha" '{ print "DEP " s " " $1 " " $2 }' | sort -u
+    fi
     # The next tree's build overwrites it in the shared target directory.
     cp "$bin" "$work/bin-$sha"
     for spec in $benches; do
@@ -97,6 +111,16 @@ for line in sys.stdin:
         echo "INSTR $sha $name $ir"
         echo "CACHE $sha $name $(per I1mr) $(per D1mr) $(per D1mw) $(per ILmr) $(per DLmr) $(per DLmw)"
         echo "$sha $name $ir" >>"$results"
+        if [ "${SACK_INSTR_ANNOTATE:-0}" = 1 ] && [ "$kind:$n" = overlapping-blocks:1000 ]; then
+            for mode in self inclusive; do
+                inclusive=no
+                [ "$mode" = inclusive ] && inclusive=yes
+                callgrind_annotate --show=Ir --sort=Ir --threshold=100 --inclusive=$inclusive \
+                    "$work/cg-$sha-$kind-$n-$high" 2>/dev/null |
+                    awk '$1 ~ /^[0-9,]+$/ && !/PROGRAM TOTALS/' | head -n "${SACK_INSTR_TOP:-25}" |
+                    sed "s|^|ANNOTATE $sha $mode |"
+            done
+        fi
     done
 done
 

@@ -8048,10 +8048,42 @@ fn gap_covers(coverage: &[(u16, u16)], offset: u32) -> bool {
         .is_some_and(|&(start, _)| u32::from(start) <= offset)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Writes (inserts and removes) to the map of walked ranges on this thread; see
+    /// [`walked_map_writes`].
+    static WALKED_MAP_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` writes to the map of ranges a SACK's Gap Ack Blocks walked ([`not_yet_walked`]).
+fn walked_map_write(n: usize) {
+    #[cfg(test)]
+    WALKED_MAP_WRITES.with(|w| w.set(w.get() + n));
+    let _ = n;
+}
+
+/// Writes to the map of walked ranges so far on this thread ([`walked_map_write`]).
+#[cfg(test)]
+pub(crate) fn walked_map_writes() -> usize {
+    WALKED_MAP_WRITES.with(|w| w.get())
+}
+
 /// The offsets of `start..=end` (none when Start is past End) that are not in `walked`, as
 /// ranges in ascending order; adds them to `walked`, which holds disjoint ranges by start.
+///
+/// A block inside one range walked already (a block repeated, as a peer may do as often as the
+/// chunk holds blocks) changes nothing and is answered without a write to the map or an
+/// allocation. Each such block cost a remove and an insert in the map and a vector: about 700
+/// instructions per block of `SCTP/sack-overlapping-blocks/*` (300 blocks, 208,518
+/// instructions per SACK at 0.6.1 and 215,335 at 0.6.2 with this same source, the difference
+/// codegen or allocator state; `scripts/dev/sack-instr-count.sh`, run 47233808055).
 fn not_yet_walked(walked: &mut BTreeMap<u16, u16>, start: u16, end: u16) -> Vec<(u16, u16)> {
     if start > end {
+        return vec![];
+    }
+    if let Some((_, &e)) = walked.range(..=start).next_back()
+        && e >= end
+    {
         return vec![];
     }
     let mut pieces = vec![];
@@ -8078,6 +8110,7 @@ fn not_yet_walked(walked: &mut BTreeMap<u16, u16>, start: u16, end: u16) -> Vec<
         hi = hi.max(e);
         walked.remove(&s);
     }
+    walked_map_write(overlapping.len() + 1);
     if cursor <= u32::from(end) {
         pieces.push((cursor as u16, end));
     }
