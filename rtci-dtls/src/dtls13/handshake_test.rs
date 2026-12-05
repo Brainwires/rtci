@@ -1899,7 +1899,7 @@ fn client_hello_length(first_fragment: &[u8]) -> usize {
 /// | prefer  | curves only | secp256r1      | yes                |
 /// | default | SecP384r1MLKEM1024 and secp384r1 | SecP384r1MLKEM1024 | yes (listed without a share, RFC 8446 4.2.8) |
 ///
-/// The ClientHello that prefers the group is 1633 bytes longer (SecP384r1MLKEM1024's 4 + 1665
+/// The ClientHello that prefers the group is 1600 bytes longer (SecP384r1MLKEM1024's 4 + 1665
 /// bytes of key share entry in place of secp256r1's 4 + 65; supported_groups is the same
 /// length) and three fragments at the default MTU of 1200, where the default's is two.
 #[test]
@@ -2055,7 +2055,14 @@ fn secp384r1mlkem1024_is_listed_by_default_and_negotiated_when_preferred() -> Re
             (4 + 1665) - (4 + 65),
             "{name}: the SecP384r1MLKEM1024 share in place of secp256r1's"
         );
-        assert!(prefer_hello.3 > default_hello.3 + 1633, "{name}");
+        // On the wire: the same difference, and each further datagram's 13-byte record
+        // header and 12-byte handshake fragment header. Measured (ring, CI): default body 1422,
+        // wire 1472, two datagrams; preferring body 3022, wire 3097, three.
+        assert_eq!(
+            prefer_hello.3 - default_hello.3,
+            (prefer_hello.2 - default_hello.2) + (prefer_hello.1 - default_hello.1) * (13 + 12),
+            "{name}: on the wire"
+        );
     }
     assert_eq!(
         NamedCurve::SecP384r1MlKem1024.iana_name(),

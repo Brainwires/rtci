@@ -3138,7 +3138,7 @@ impl SettingEngineBuilder {
     /// X25519MLKEM768's share second, so a peer that has only X25519MLKEM768 needs no
     /// HelloRetryRequest; a peer with neither hybrid answers with one (DTLS 1.3: for its
     /// curve; TLS 1.3 through rustls, which sends at most two key shares: for X25519). The DTLS
-    /// ClientHello grows by 1633 bytes, to three datagrams at the default MTU where it is
+    /// ClientHello grows by 1600 bytes, to three datagrams at the default MTU where it is
     /// otherwise two. A DTLS 1.3 server takes the first of the client's groups it has a key
     /// share for, so the setting changes what this side offers as the DTLS client, not what it
     /// selects as the server: with it on at both ends the association uses SecP384r1MLKEM1024,

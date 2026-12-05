@@ -31,8 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has a share for, so the DTLS client's setting decides: both ends preferring, or a preferring
   client and a default server, negotiate SecP384r1MLKEM1024; a default client and a preferring
   server X25519MLKEM768. ClientHello: by default 2 bytes longer (the supported_groups entry),
-  still two datagrams at the default MTU of 1200; preferring, 1633 bytes longer (about 3.1 kB),
-  three datagrams. `rtci_dtls::rustls_provider` gains the ring group `SECP384R1MLKEM1024`, and
+  still two datagrams at the default MTU of 1200 (measured: a 1422-byte body, 1472 bytes on the
+  wire); preferring, 1600 bytes longer (3022-byte body, 3097 bytes on the wire), three
+  datagrams. `rtci_dtls::rustls_provider` gains the ring group `SECP384R1MLKEM1024`, and
   is now built on aws-lc-rs as well (`AWS_LC_RS_SECP384R1MLKEM1024`, `AWS_LC_RS_KX_GROUPS`,
   `aws_lc_rs_crypto_provider`); its default lists add SecP384r1MLKEM1024 second
   (`[X25519MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1]`), and
