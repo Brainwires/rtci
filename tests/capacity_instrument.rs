@@ -805,6 +805,34 @@ fn run_cell(cell: Cell, seed: u64, phase_ms: u64) -> Result<Figures> {
             println!("ITRACE {} seed {seed} {line}", cell.name());
         }
     }
+    if std::env::var_os("RTC_INSTR_RTX").is_some() {
+        // DIAG: what the caller's video retransmissions did at the callee.
+        let now = world.now;
+        let callee = &mut world.peers[1];
+        let (received, rtx) = callee
+            .pc
+            .get_stats(now, rtci::statistics::StatsSelector::None)
+            .inbound_rtp_streams()
+            .filter_map(|s| {
+                s.retransmitted_packets_received
+                    .map(|rtx| (s.received_rtp_stream_stats.packets_received, rtx))
+            })
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let originals = received - rtx;
+        let first = callee.video_delivered.saturating_sub(originals);
+        let link = &world.uplinks[0];
+        println!(
+            "IRTX cell={} seed={seed} rtx_sent={} rtx_dropped={} rtx_arrived={rtx} duplicate={} late={} useful={} unusable={} gaps={}",
+            cell.name(),
+            link.rtx_sent,
+            link.rtx_dropped,
+            rtx.saturating_sub(first),
+            callee.video_late,
+            first.saturating_sub(callee.video_late),
+            callee.unusable,
+            callee.builder.skipped_gaps(),
+        );
+    }
     let caller = &world.peers[0];
     let callee = &world.peers[1];
     let (caller_out, caller_longest, caller_open) = disconnects(&caller.states, end);

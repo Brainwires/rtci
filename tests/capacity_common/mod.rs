@@ -684,6 +684,11 @@ pub struct Peer {
     /// How long after its capture each usable frame came out of the decoder.
     pub usable_lag: Vec<Duration>,
     pub unusable: u64,
+    /// DIAG: video packets handed to the application (each sequence number once: the engine
+    /// passes one copy on), and of them those older than the builder's `nack_horizon` when
+    /// they arrived (a repair of a gap already given up).
+    pub video_delivered: u64,
+    pub video_late: u64,
     pub last_keyframe_request: Option<Instant>,
     pub keyframe_requests: Vec<Duration>,
     /// The sending side: every `OnPacerDiscard` (time, frames, packets), and the key-frame
@@ -1031,6 +1036,8 @@ impl Peer {
             usable_at: Vec::new(),
             usable_lag: Vec::new(),
             unusable: 0,
+            video_delivered: 0,
+            video_late: 0,
             last_keyframe_request: None,
             keyframe_requests: Vec::new(),
             pacer_discards: Vec::new(),
@@ -1497,6 +1504,15 @@ impl World {
             moved = true;
             match message.message {
                 RTCMessage::RtpPacket(_, packet) if packet.header.payload_type == VP8_PT => {
+                    peer.video_delivered += 1;
+                    let seq = packet.header.sequence_number;
+                    if peer
+                        .builder
+                        .nack_horizon()
+                        .is_some_and(|h| (1..0x8000).contains(&h.wrapping_sub(seq)))
+                    {
+                        peer.video_late += 1;
+                    }
                     peer.builder.push(now, packet);
                     peer.take_frames(now, at);
                     // A decoder without its reference asks for a key frame, at most once a
