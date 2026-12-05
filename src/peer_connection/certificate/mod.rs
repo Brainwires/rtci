@@ -1678,10 +1678,20 @@ mod test {
         Ok(())
     }
 
-    /// `from_key_pair` rejects key types outside its supported list.
+    /// `from_key_pair` accepts an ECDSA P-384 key (rcgen 0.14.11 and later generate one by
+    /// default), as it does Ed25519, P-256 and RSA.
+    #[test]
+    fn test_from_key_pair_accepts_p384() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        assert!(RTCCertificate::from_key_pair(kp).is_ok());
+    }
+
+    /// `from_key_pair` rejects key types outside its supported list: P-521, which rcgen can
+    /// generate only with its aws-lc-rs backend.
+    #[cfg(feature = "crypto-aws-lc-rs")]
     #[test]
     fn test_from_key_pair_unsupported_rejects() {
-        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P521_SHA512).unwrap();
         assert!(RTCCertificate::from_key_pair(kp).is_err());
     }
 
