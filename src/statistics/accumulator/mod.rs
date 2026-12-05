@@ -239,10 +239,28 @@ impl RTCStatsAccumulator {
     /// The report holding `entries`, with their ids and timestamps sealed.
     fn report(&self, now: Instant, mut entries: Vec<RTCStatsReportEntry>) -> RTCStatsReport {
         let seal = self.seal(now);
+        // The `tlsGroup` of each transport object in the report, by its sealed id.
+        let tls_groups = self
+            .every_transport()
+            .into_iter()
+            .filter(|transport| {
+                !transport.tls_group.is_empty()
+                    && entries.iter().any(|entry| {
+                        matches!(entry, RTCStatsReportEntry::Transport(stats)
+                            if stats.stats.id == transport.transport_id)
+                    })
+            })
+            .map(|transport| {
+                (
+                    seal.id_of(&transport.transport_id),
+                    transport.tls_group.clone(),
+                )
+            })
+            .collect();
         for entry in &mut entries {
             seal.entry(entry);
         }
-        RTCStatsReport::new(entries)
+        RTCStatsReport::new(entries).with_tls_groups(tls_groups)
     }
 
     /// The id a report gives the object the accumulators name `name` (for a test that looks

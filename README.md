@@ -565,7 +565,8 @@ that ported code trips over first:
   row / column / 2-D protection, retransmission); ULPFEC (RFC 5109) in RED, as browsers send it for video, through
   `configure_ulpfec` (opt-in, not in the default codecs)
 - **Statistics** - `getStats` per the W3C WebRTC Statistics API, for what a transport measures (members that need an
-  encoder, decoder or playout are left out, not reported as 0)
+  encoder, decoder or playout are left out, not reported as 0); the transport's key exchange group, webrtc-provisional-stats
+  `tlsGroup` (`X25519MLKEM768` by default), through `RTCStatsReport::tls_group`
 - **Interceptors** - Composable RTP/RTCP pipeline: the RTCP session (reports, CNAME, BYE, RFC 3550 / RFC 4585 timing, compound packets), NACK, TWCC and RFC 8888 feedback,
   bandwidth estimation (GCC) with a pacer, the RTP circuit breaker and key-frame requests by default; the jitter buffer, FlexFEC and ULPFEC are opt-in.
   The encoder's target: `register_default_interceptors_with_handles` (`DefaultInterceptorHandles::congestion_control`) or `RTCRtpSender::target_bitrates`

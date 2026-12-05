@@ -1625,6 +1625,82 @@ fn the_hybrid_post_quantum_group_is_negotiated_where_the_provider_has_it() -> Re
     Ok(())
 }
 
+/// The key exchange group each end reports (`State::key_exchange_group`), client then server.
+fn key_exchange_groups(
+    pair: &Pair,
+) -> (
+    Option<crate::curve::named_curve::NamedCurve>,
+    Option<crate::curve::named_curve::NamedCurve>,
+) {
+    (
+        pair.client
+            .get_connection_state(server_addr())
+            .and_then(|state| state.key_exchange_group()),
+        pair.server
+            .get_connection_state(client_addr())
+            .and_then(|state| state.key_exchange_group()),
+    )
+}
+
+/// `State::key_exchange_group`, what webrtc-provisional-stats reports as
+/// `RTCTransportStats.tlsGroup` ("Descriptive name of the group used for the encryption", the
+/// IANA TLS Supported Groups description): in DTLS 1.3 the group of the ServerHello's
+/// key_share (RFC 8446 section 4.2.8), in DTLS 1.2 the curve of the ServerKeyExchange (RFC 8422
+/// section 5.4), the same at both ends, with each built-in provider. The hybrid where both
+/// ends have it; with the post-quantum share off the classical group the server took instead
+/// (P-256, the first of the default curves); none before the handshake.
+#[test]
+fn the_key_exchange_group_is_the_one_the_handshake_used() -> Result<()> {
+    use crate::curve::named_curve::NamedCurve;
+
+    for (name, provider) in &built_in_providers() {
+        let pair = Pair::new(
+            hybrid_client(provider),
+            hybrid_server(provider).with_cookie_exchange(false),
+        )?;
+        assert_eq!(key_exchange_groups(&pair), (None, None), "{name}");
+        let pair = pair.complete();
+        assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_3), "{name}");
+        let hybrid = Some(NamedCurve::X25519MlKem768);
+        assert_eq!(key_exchange_groups(&pair), (hybrid, hybrid), "{name}");
+        assert_eq!(
+            NamedCurve::X25519MlKem768.iana_name(),
+            Some("X25519MLKEM768")
+        );
+
+        // The post-quantum share off at either end: a classical group, by name.
+        for (client_pq, server_pq) in [(false, true), (true, false)] {
+            let pair = Pair::new(
+                hybrid_client(provider).with_post_quantum_key_share(client_pq),
+                hybrid_server(provider)
+                    .with_cookie_exchange(false)
+                    .with_post_quantum_key_share(server_pq),
+            )?
+            .complete();
+            let what = format!("{name}, client pq {client_pq}, server pq {server_pq}");
+            assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_3), "{what}");
+            let p256 = Some(NamedCurve::P256);
+            assert_eq!(key_exchange_groups(&pair), (p256, p256), "{what}");
+            assert_eq!(NamedCurve::P256.iana_name(), Some("secp256r1"));
+        }
+
+        // DTLS 1.2: the ECDHE curve.
+        let pair = Pair::new(
+            hybrid_client(provider),
+            hybrid_server(provider)
+                .with_protocol_versions(DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_2),
+        )?
+        .complete();
+        assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_2), "{name}");
+        let p256 = Some(NamedCurve::P256);
+        assert_eq!(key_exchange_groups(&pair), (p256, p256), "{name}: DTLS 1.2");
+    }
+    assert_eq!(NamedCurve::X25519.iana_name(), Some("x25519"));
+    assert_eq!(NamedCurve::P384.iana_name(), Some("secp384r1"));
+    assert_eq!(NamedCurve::Unsupported.iana_name(), None);
+    Ok(())
+}
+
 /// The hybrid across the providers: a ring client (its ML-KEM-768 is RustCrypto's `ml-kem`)
 /// against an aws-lc-rs server (AWS-LC's) and the other way round negotiate X25519MLKEM768
 /// in DTLS 1.3 from the two-fragment ClientHello, with no HelloRetryRequest, and the secret

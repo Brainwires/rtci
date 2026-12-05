@@ -442,6 +442,9 @@ pub(crate) struct Conn13 {
     /// 2.2), and whether it came without an (EC)DHE exchange (psk_ke).
     pub(crate) psk: Option<SecretVec>,
     pub(crate) psk_without_key_exchange: bool,
+    /// The group of the handshake's (EC)DHE exchange (the ServerHello's key_share), once
+    /// computed; `None` with psk_ke.
+    pub(crate) key_exchange_group: Option<crate::curve::named_curve::NamedCurve>,
     /// The handshake was made with a PSK, so neither side sent a certificate.
     pub(crate) resumed: bool,
     /// That PSK is an external one (RFC 8446 section 2.2), not a ticket of an earlier
@@ -660,6 +663,7 @@ impl Conn13 {
             remote_connection_id: vec![],
             accepted_connection_ids: VecDeque::new(),
             connection_ids_negotiated: false,
+            key_exchange_group: None,
             newest_record_read: false,
             spare_connection_ids: VecDeque::new(),
             early_records: VecDeque::new(),

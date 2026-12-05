@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The transport's key exchange group in the stats: webrtc-provisional-stats
+  `RTCTransportStats.tlsGroup`** (`train/0.6.6`). "Descriptive name of the group used for the
+  encryption, as defined in the "Description" column of the IANA TLS Supported Groups registry"
+  (webrtc-provisional-stats editor's draft, `RTCTransportStats` non-standardized members; added
+  to webrtc-stats by w3c/webrtc-stats#355 for #279 and moved to the provisional document with the
+  other unimplemented members by #622). In DTLS 1.3 the group of the ServerHello's key_share
+  (RFC 8446 section 4.2.8: `X25519MLKEM768` by default on both built-in providers, a classical
+  group where either end has the post-quantum share off), in DTLS 1.2 the ECDHE curve of the
+  ServerKeyExchange (RFC 8422 section 5.4: `secp256r1` by default); absent without an (EC)DHE
+  exchange (a pre-shared key without one, a resumed DTLS 1.2 session) and before the handshake.
+  The names are the registry's exactly: `x25519` is lower case there, `X25519MLKEM768`,
+  `secp256r1` and `secp384r1` are as written. API, all additions (`cargo semver-checks` minor):
+  `RTCStatsReport::tls_group(transport_id) -> Option<&str>`, `rtci_dtls::state::State::key_exchange_group()`
+  and `NamedCurve::iana_name()`. An accessor on the report rather than a field of
+  `RTCTransportStats`, because that struct is not `#[non_exhaustive]` and has only public
+  fields: a new field would break code that builds one with a struct literal
+  (`constructible_struct_adds_field`), which the 0.6 line does not do; serializing an
+  `RTCTransportStats` therefore gives no `tlsGroup` (the interop peer adds it from the report).
+  The stream driver has no transport stats of its own, so nothing changes there. Tests:
+  `rtci-dtls/src/dtls13/handshake_test.rs::the_key_exchange_group_is_the_one_the_handshake_used`
+  (each built-in provider: DTLS 1.3 hybrid at both ends; the post-quantum share off at the client
+  and at the server, P-256 at both ends; DTLS 1.2, P-256; none before the handshake),
+  `tests/dtls13_peer_connections.rs::each_side_reports_the_key_exchange_group` (two peer
+  connections on every pair of built-in providers report `X25519MLKEM768` under DTLS 1.3 and
+  `secp256r1` under DTLS 1.2, nothing before the handshake),
+  `src/peer_connection/handler/dtls/tls_version_test.rs::handshake_completion_reports_the_tls_version_as_server_hello_hex`
+  (the names, and an empty member without a group). Mutation (`train-066-mutant-group`: the
+  association reports the group it offered first in place of the one the handshake used) fails
+  `the_key_exchange_group_is_the_one_the_handshake_used`.
+
 ## [0.6.5] - 2026-12-04
 
 A patch release of the 0.6 line: post-quantum key exchange on the default build, and no API break.

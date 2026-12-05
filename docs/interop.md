@@ -34,7 +34,8 @@ received. `interop/peers.spec.mjs` holds the scenarios and the checks, the same 
 each peer is a Playwright project, so a cell is `<scenario> [<peer>]`. Most scenarios run in both
 directions, "(peer offers)" and "(Rust offers)". The Rust side reports its own view of the same
 session (its RTP and RTCP counts, sequence coverage per stream, W3C stats with the transport's
-`tlsVersion`, `dtlsCipher`, `srtpCipher` and selected pair, SCTP limits), so a cell checks both.
+`tlsVersion`, `dtlsCipher`, `tlsGroup` (webrtc-provisional-stats), `srtpCipher` and selected pair,
+SCTP limits), so a cell checks both.
 
 A known engine gap is an expected failure (`xfail`: Playwright `test.fail` with an `engine-gap: <reason> [<citation>]` annotation), which the gate accepts until the cell starts passing. A scenario a peer's stack cannot express is `na-peer`, with the reason and a citation (the stack's
 source or documentation at the pinned version, or what the peer observed at run time), never a
