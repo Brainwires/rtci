@@ -564,7 +564,20 @@ key, "in a freed block of 692 bytes". What it took to find out what that was:
 secret crossing the provider boundary (kept inverted) and derives what the association
 computes from them; a test allocator keeps every block freed during the association (and
 tracks those still allocated after it) and searches them all. On Linux the whole process is
-searched after a worker thread has dropped the association. `rtci-srtp/tests/key_*` do the
+searched after a worker thread has dropped the association. The two thread stacks are taken
+from `pthread_getattr_np` and handled by exact address range: the searching thread's is left
+out, hits in the worker's are named as its stack, and nothing else of the mapping that holds
+either is. (Until 0.6.2 the search left out, or excused, the whole `/proc/self/maps` line
+holding a stack. qemu-user's emulated maps joins neighbouring mappings with the same
+permissions, so that line held more: master run 46921082127 missed the live exported keying
+material in the no-AES-NI cell. Measured on GitHub-hosted Ubuntu 26.04 under that cell's
+emulated CPU, 300 runs at each commit, run 47119106974: the old search passed 300 of 300, the
+exact-range search 300 of 300 with no page unreadable, and in every one of its runs the line
+holding the searching thread's 2 MiB stack spanned 5 MiB, the worker's stack included, which
+the old search therefore never searched. The change removes those exclusions and found no
+residue in what they hid; `scripts/dev/maps-merge-reps.sh` repeats it.) A chunk that cannot
+be read is read again page by page, and pages that still cannot are reported rather than
+skipped silently. `rtci-srtp/tests/key_*` do the
 same for SRTP contexts with keys they compute themselves; `rtci-srtp/tests/key_residue.rs` is
 the stack measurement described above, with the whole-process search on Linux. It computes the
 keys it looks for on a worker whose stack is overwritten and unmapped before anything is

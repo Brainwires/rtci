@@ -68,6 +68,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   environment's browser cells use the engine's own P-256 certificate. Mutation
   (`train-066-mutant-p384`: the providers' P-384 import removed again) fails the four tests.
 
+### Testing
+
+- **The DTLS key-erasure process search excludes the thread stacks by exact range, not by
+  `/proc/self/maps` line** (`fix/maps-merge`, 114aa499e; the code shipped in 0.6.2 without an
+  entry, this records it and its measurement). `tests/dtls_secret_erasure.rs` left out the whole
+  maps line holding the searching thread's stack and excused every hit in the line holding the
+  worker's; qemu-user's emulated maps joins neighbouring mappings with the same permissions,
+  so on master run 46921082127 the no-AES-NI cell's control missed the live exported keying
+  material. Both stacks now come from `pthread_getattr_np` and are handled by exact range, an
+  unreadable chunk is re-read page by page and reported (`UNREADABLE`), and a `MERGED` line
+  says when a stack's maps line holds more than the stack. Measurement, run 47119106974
+  (`scripts/dev/maps-merge-reps.sh`, GitHub-hosted Ubuntu 26.04, qemu with that cell's CPU, 300
+  repetitions at the base 0cb2a7913 and at the fix): base 300 of 300 passed, fix 300 of 300
+  passed with no unreadable page, and all 300 fix runs printed `MERGED`: the maps line holding
+  the searching thread's 2 MiB stack spanned 5 MiB and held the worker's stack too, so the old
+  search never searched the worker's stack there. The fix removes those false exclusions and
+  finds no residue in what they hid (no new failure); the original miss did not recur in 300
+  base runs. `docs/key-erasure.md`, "What the tests look at".
+
 ### Added
 
 - **The transport's key exchange group in the stats: webrtc-provisional-stats
