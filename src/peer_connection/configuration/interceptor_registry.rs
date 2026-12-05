@@ -1647,7 +1647,6 @@ fn configure_nack_with(
             NackGeneratorBuilder::new()
                 .with_max_nacks_per_packet(options.nack_max_nacks_per_packet)
                 .with_interval(options.nack_interval)
-                .with_round_trip_time(options.nack_initial_rtt)
                 .build(),
         )
 }

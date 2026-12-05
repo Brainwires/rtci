@@ -150,7 +150,7 @@ impl Default for NackGeneratorBuilder {
             max_nacks_per_packet: 0,
             max_packet_age: None,
             reorder_delay: Duration::ZERO,
-            round_trip_time: Some(DEFAULT_ROUND_TRIP_TIME),
+            round_trip_time: None, // DIAG
         }
     }
 }
