@@ -587,3 +587,51 @@ fn the_aws_lc_rs_providers_offer_and_negotiate_secp384r1mlkem1024() {
         (NamedGroup::X25519MLKEM768, Full)
     );
 }
+
+/// RFC 10024 section 4.2 on the rustls path: a client share whose encapsulation key fails the
+/// FIPS 203 section 7.2 check, or whose ECDHE part is invalid (an all-zero X25519 key, a P-384
+/// point off the curve), and a server share of the wrong length, are refused by the engine's
+/// groups with `PeerMisbehaved::InvalidKeyShare`. rustls answers any error of a key exchange
+/// with illegal_parameter (rustls 0.23.48 `server/tls13.rs` at `start_and_complete`,
+/// `client/tls13.rs` at `complete`), the alert the RFC asks for here; a decapsulation that
+/// fails for another reason gets the same alert from rustls, not internal_error
+/// (`docs/conformance/audit/rfc10024.md`, RFC10024-4.2-6).
+#[test]
+fn the_hybrid_groups_refuse_bad_shares_as_invalid_key_shares() {
+    for (group, ek, ecdh, server_share_len) in [
+        (X25519MLKEM768, 0..1184, 1184..1216, 1120),
+        (SECP384R1MLKEM1024, 97..1665, 0..97, 1665),
+    ] {
+        let name = group.name();
+        let valid = group.start().expect("a client share").pub_key().to_vec();
+        let mut failing_key_check = valid.clone();
+        failing_key_check[ek.start] = 0xff;
+        failing_key_check[ek.start + 1] |= 0x0f;
+        let mut bad_ecdh = valid.clone();
+        if ecdh.len() == 32 {
+            bad_ecdh[ecdh].fill(0);
+        } else {
+            bad_ecdh[ecdh.end - 1] ^= 0x01;
+        }
+        for (what, share) in [("key check", failing_key_check), ("ECDHE part", bad_ecdh)] {
+            assert!(
+                matches!(
+                    group.start_and_complete(&share),
+                    Err(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))
+                ),
+                "{name:?}: {what}"
+            );
+        }
+        assert!(group.start_and_complete(&valid).is_ok(), "{name:?}");
+        for len in [server_share_len - 1, server_share_len + 1] {
+            let client = group.start().expect("a client share");
+            assert!(
+                matches!(
+                    client.complete(&vec![4; len]),
+                    Err(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))
+                ),
+                "{name:?}: a server share of {len} bytes"
+            );
+        }
+    }
+}

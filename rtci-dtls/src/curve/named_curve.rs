@@ -50,12 +50,21 @@ impl NamedCurveKeypair {
             .active
             .take()
             .ok_or(Error::ErrNamedCurveAndPrivateKeyMismatch)?;
-        let secret = active
-            .complete(peer_public_key)
-            .map_err(|error| Error::Crypto(error.to_string()));
+        let secret = active.complete(peer_public_key).map_err(key_share_error);
         // The provider computed the shared secret in its own stack frames: see `scrub_stack`.
         crypto::scrub_stack();
         secret
+    }
+}
+
+/// A failed key exchange: the peer's share refused (`Error::ErrInvalidKeyShare`, which the
+/// handshake answers with illegal_parameter) or anything else (`Error::Crypto`: randomness, a
+/// decapsulation that failed for another reason than the ciphertext's length, which it answers
+/// with internal_error; RFC 10024 section 4.2).
+fn key_share_error(error: crypto::CryptoError) -> Error {
+    match error {
+        crypto::CryptoError::InvalidPublicKey => Error::ErrInvalidKeyShare,
+        other => Error::Crypto(other.to_string()),
     }
 }
 
@@ -101,7 +110,7 @@ impl NamedCurve {
     ) -> Result<(Vec<u8>, crypto::SecretVec)> {
         let response = crypto
             .key_exchange_respond(self.crypto_algorithm()?, peer_share)
-            .map_err(|error| Error::Crypto(error.to_string()));
+            .map_err(key_share_error);
         crypto::scrub_stack();
         response
     }

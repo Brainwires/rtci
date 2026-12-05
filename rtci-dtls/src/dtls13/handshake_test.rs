@@ -2154,6 +2154,7 @@ fn the_hybrid_group_is_not_offered_without_a_provider_for_it() -> Result<()> {
         header_mask: true,
         respond: true,
         hybrid: false,
+        failing_completion: Default::default(),
     });
     let config = ConfigBuilder::default()
         .with_crypto_provider(without)
@@ -2172,13 +2173,38 @@ fn the_hybrid_group_is_not_offered_without_a_provider_for_it() -> Result<()> {
 /// A provider that wraps another and passes `supports` and the older operations through,
 /// but leaves the operations only DTLS 1.3 uses at the trait's defaults unless told to
 /// forward them: what an application's wrapper written before DTLS 1.3 looks like.
-struct PassThrough {
-    inner: Arc<dyn RTCCryptoProvider>,
-    header_mask: bool,
-    respond: bool,
+pub(crate) struct PassThrough {
+    pub(crate) inner: Arc<dyn RTCCryptoProvider>,
+    pub(crate) header_mask: bool,
+    pub(crate) respond: bool,
     /// Whether `supports` says yes for the hybrids, X25519MLKEM768 and SecP384r1MLKEM1024 (a
     /// provider without ML-KEM says no).
-    hybrid: bool,
+    pub(crate) hybrid: bool,
+    /// Once set, a hybrid exchange started from then on fails to complete with a provider
+    /// error, as an ML-KEM decapsulation that failed for another reason than the ciphertext's
+    /// length would (RFC 10024 section 4.2). Set after the configuration is built, whose
+    /// check of the hybrids must succeed.
+    pub(crate) failing_completion: std::sync::atomic::AtomicBool,
+}
+
+/// A key exchange whose completion fails with a provider error (`PassThrough::failing_completion`).
+struct FailingCompletion(Box<dyn crypto::ActiveKeyExchange>);
+
+impl crypto::ActiveKeyExchange for FailingCompletion {
+    fn algorithm(&self) -> crypto::KeyExchangeAlgorithm {
+        self.0.algorithm()
+    }
+    fn public_key(&self) -> &[u8] {
+        self.0.public_key()
+    }
+    fn complete(
+        self: Box<Self>,
+        _peer_public_key: &[u8],
+    ) -> std::result::Result<crypto::SecretVec, crypto::CryptoError> {
+        Err(crypto::CryptoError::Provider(
+            "ML-KEM decapsulation failed (test)".into(),
+        ))
+    }
 }
 
 impl RTCCryptoProvider for PassThrough {
@@ -2267,7 +2293,19 @@ impl crypto::RTCCrypto for PassThrough {
         &self,
         algorithm: crypto::KeyExchangeAlgorithm,
     ) -> std::result::Result<Box<dyn crypto::ActiveKeyExchange>, crypto::CryptoError> {
-        self.inner.crypto().start_key_exchange(algorithm)
+        let exchange = self.inner.crypto().start_key_exchange(algorithm)?;
+        if self
+            .failing_completion
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && matches!(
+                algorithm,
+                crypto::KeyExchangeAlgorithm::X25519MlKem768
+                    | crypto::KeyExchangeAlgorithm::SecP384r1MlKem1024
+            )
+        {
+            return Ok(Box::new(FailingCompletion(exchange)));
+        }
+        Ok(exchange)
     }
     fn key_exchange_respond(
         &self,
@@ -2323,6 +2361,7 @@ fn a_provider_without_record_number_masks_falls_back_to_dtls_1_2() -> Result<()>
             header_mask,
             respond: true,
             hybrid: true,
+            failing_completion: Default::default(),
         });
         let client = client_builder().with_crypto_provider(wrapped);
         assert_eq!(
@@ -2355,6 +2394,7 @@ fn a_provider_that_cannot_answer_a_hybrid_share_is_not_offered_the_group() -> Re
             header_mask: true,
             respond,
             hybrid: true,
+            failing_completion: Default::default(),
         });
         let config = ConfigBuilder::default()
             .with_crypto_provider(wrapped)

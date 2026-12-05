@@ -598,7 +598,9 @@ impl ActiveKeyExchange for HybridKeyExchange {
         let kem_secret = self
             .decapsulation_key
             .decapsulate(ciphertext.into())
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
+            // The ciphertext's length was checked above (an illegal_parameter); a failure here
+            // is another (RFC 10024 section 4.2: an internal_error).
+            .map_err(|_| CryptoError::Provider("ML-KEM decapsulation failed".into()))?;
         // Allocated at its full length, as in `respond`.
         let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(X25519MLKEM768_SECRET_LEN));
         secret.extend_from_slice(kem_secret.as_ref());
@@ -725,7 +727,9 @@ impl ActiveKeyExchange for P384MlKem1024KeyExchange {
         let kem_secret = self
             .decapsulation_key
             .decapsulate(ciphertext.into())
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
+            // The ciphertext's length was checked above (an illegal_parameter); a failure here
+            // is another (RFC 10024 section 4.2: an internal_error).
+            .map_err(|_| CryptoError::Provider("ML-KEM decapsulation failed".into()))?;
         secret.extend_from_slice(kem_secret.as_ref());
         Ok(SecretVec::new(std::mem::take(&mut *secret)))
     }

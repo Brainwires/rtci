@@ -71,6 +71,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the cross-provider test. `docs/crypto-provider-decisions.md`, "SecP384r1MLKEM1024, and which
   hybrid comes first (0.6.7)".
 
+### Fixed
+
+- **DTLS 1.3 answers a key exchange that fails on its own side with internal_error, not
+  illegal_parameter** (`train/0.6.7`; RFC 10024 section 4.2, RFC 8446 section 6.2). The client
+  (taking the ServerHello's share) and the server (answering the ClientHello's) sent
+  illegal_parameter for every failure of the key exchange. RFC 10024 section 4.2 keeps
+  illegal_parameter for the peer's fault (a share of the wrong length, an ML-KEM encapsulation
+  key that fails the FIPS 203 section 7.2 check, an invalid ECDHE part) and asks for
+  internal_error when "ML-KEM decapsulation fails for any other reason". `rtci-shared` gains
+  `Error::ErrInvalidKeyShare` (the enum is `#[non_exhaustive]`: additive), which a refused share
+  now gives (`NamedCurveKeypair::complete`, `respond_with_crypto`; it was `Error::Crypto`); the
+  handshake sends illegal_parameter for it and internal_error for anything else. The aws-lc-rs
+  provider reports an ML-KEM decapsulation that fails after the ciphertext's length was checked
+  as `CryptoError::Provider` (it was `InvalidPublicKey`); ring's cannot fail (implicit
+  rejection). DTLS 1.2 is unchanged (illegal_parameter for a bad point, RFC 8422 section 5.10).
+  The rustls path (TURN over TLS) sends what rustls sends: illegal_parameter for any key
+  exchange error, so the internal_error case stays open there (class E,
+  `docs/conformance/audit/rfc10024.md`). Tests:
+  `rtci-dtls/src/dtls13/rfc8446_conformance_test.rs`
+  (`a_hybrid_client_share_that_fails_its_checks_is_an_illegal_parameter`,
+  `a_hybrid_server_share_that_fails_its_checks_is_an_illegal_parameter`,
+  `a_hybrid_decapsulation_that_fails_otherwise_is_an_internal_error`, both hybrids),
+  `rtci-dtls/src/rustls_provider/rustls_provider_test.rs::the_hybrid_groups_refuse_bad_shares_as_invalid_key_shares`.
+  New audit table `docs/conformance/audit/rfc10024.md`.
+
 ### Security
 
 - **The aws-lc-rs provider's X25519MLKEM768 left its 32-byte ML-KEM shared secret in a freed

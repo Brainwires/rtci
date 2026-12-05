@@ -85,6 +85,18 @@ fn illegal(error: Error) -> Refusal {
     refuse(alert::ILLEGAL_PARAMETER, error)
 }
 
+/// A key exchange that failed (RFC 8446 section 4.2.8.2, RFC 10024 section 4.2): the peer's share
+/// refused (the wrong length, not a valid point, an all-zero secret, an ML-KEM encapsulation key
+/// that fails the FIPS 203 check) is an illegal_parameter; any other failure (randomness, an
+/// ML-KEM decapsulation that failed for another reason) an internal_error.
+fn key_exchange_refusal(error: Error) -> Refusal {
+    if matches!(error, Error::ErrInvalidKeyShare) {
+        illegal(error)
+    } else {
+        internal(error)
+    }
+}
+
 fn unexpected() -> Refusal {
     refuse(alert::UNEXPECTED_MESSAGE, Error::ErrUnhandledContextType)
 }
@@ -527,7 +539,9 @@ impl Conn13 {
                     .into_iter()
                     .find(|keypair| keypair.curve as u16 == group)
                     .ok_or_else(|| illegal(Error::ErrInvalidNamedCurve))?;
-                let secret = keypair.complete(key_exchange).map_err(illegal)?;
+                let secret = keypair
+                    .complete(key_exchange)
+                    .map_err(key_exchange_refusal)?;
                 self.key_exchange_group = Some(keypair.curve);
                 secret
             }
@@ -1101,7 +1115,7 @@ impl Conn13 {
             let (share, secret) = negotiated
                 .group
                 .respond_with_crypto(self.provider.crypto(), client_share)
-                .map_err(illegal)?;
+                .map_err(key_exchange_refusal)?;
             self.key_exchange_group = Some(negotiated.group);
             (Some(share), secret)
         };
