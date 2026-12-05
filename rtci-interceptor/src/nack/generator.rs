@@ -4,6 +4,7 @@ use super::receive_log::ReceiveLog;
 use super::{older_than, stream_supports_nack};
 use crate::Interceptor;
 use crate::stream_info::StreamInfo;
+#[allow(unused_imports)]
 use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::TransportContext;
@@ -532,14 +533,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
                 .get_mut(&ssrc)
                 .is_some_and(|asked_for| asked_for.remove(&seq));
             let rtx_payload_type = self.rtx_payload_types.get(&ssrc).copied();
-            let repair = (was_asked_for && rtx_payload_type.is_none())
-                || rtx_payload_type == Some(rtp_packet.header.payload_type)
-                || msg.message.attributes.iter().any(|attribute| {
-                    matches!(
-                        attribute,
-                        Attribute::Retransmitted { .. } | Attribute::RecoveredByFec
-                    )
-                });
+            // MUTANT (old counting): asked for only while the generator still holds a request.
+            let _ = (was_asked_for, rtx_payload_type);
+            let repair = self
+                .requests
+                .get(&ssrc)
+                .and_then(|requests| requests.get(&seq))
+                .is_some_and(|request| request.last_asked.is_some());
             let advanced = self
                 .reordering
                 .entry(ssrc)
