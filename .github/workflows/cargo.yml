@@ -709,8 +709,10 @@ jobs:
       # a workspace build turns on what any member asks for.
       - name: Peer connection without a built-in provider
         run: cargo test --package rtci --no-default-features --test no_builtin_crypto_provider --verbose
+      # rtci-crypto depends on rtci-shared (0.6.8): packaging it alone fails until that version
+      # is on crates.io, so the two are packaged together, as the publication-order job does.
       - name: Verify publishable package
-        run: cargo package --package rtci-crypto --no-default-features
+        run: cargo package --package rtci-shared --package rtci-crypto --no-default-features
       - name: Disk left after the build
         if: always()
         run: df -h
