@@ -88,10 +88,8 @@ pub fn ring_crypto_provider() -> CryptoProvider {
 #[cfg(feature = "crypto-ring")]
 #[must_use]
 pub fn ring_crypto_provider_prefer_post_quantum_1024() -> CryptoProvider {
-    CryptoProvider {
-        kx_groups: RING_KX_GROUPS_PREFER_POST_QUANTUM_1024.to_vec(),
-        ..ring_crypto_provider()
-    }
+    // MUTANT train-067-mutant-1024-order: the setting is ignored.
+    ring_crypto_provider()
 }
 
 /// The key exchange groups the engine's rustls provider on ring offers, in order: the hybrid
@@ -210,10 +208,8 @@ pub fn aws_lc_rs_crypto_provider() -> rustls::crypto::CryptoProvider {
 #[cfg(feature = "crypto-aws-lc-rs")]
 #[must_use]
 pub fn aws_lc_rs_crypto_provider_prefer_post_quantum_1024() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::CryptoProvider {
-        kx_groups: AWS_LC_RS_KX_GROUPS_PREFER_POST_QUANTUM_1024.to_vec(),
-        ..rustls::crypto::aws_lc_rs::default_provider()
-    }
+    // MUTANT train-067-mutant-1024-order: the setting is ignored.
+    aws_lc_rs_crypto_provider()
 }
 
 /// The `rtci-crypto` provider a group runs on.

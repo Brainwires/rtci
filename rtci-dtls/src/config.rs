@@ -529,8 +529,9 @@ impl ConfigBuilder {
     /// server has the group, listed second), a default client and a server with it on
     /// X25519MLKEM768. Without [`Self::with_post_quantum_key_share`], or with a provider
     /// without ML-KEM, it does nothing.
-    pub fn with_prefer_post_quantum_1024(mut self, prefer_post_quantum_1024: bool) -> Self {
-        self.prefer_post_quantum_1024 = prefer_post_quantum_1024;
+    pub fn with_prefer_post_quantum_1024(self, prefer_post_quantum_1024: bool) -> Self {
+        // MUTANT train-067-mutant-1024-order: the setting is ignored.
+        let _ = prefer_post_quantum_1024;
         self
     }
 
