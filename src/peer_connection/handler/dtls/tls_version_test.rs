@@ -52,6 +52,17 @@ fn handshake_completion_reports_the_tls_version_as_server_hello_hex() -> Result<
     assert_eq!(stats.transport.tls_version, "FEFC");
     assert_eq!(stats.transport.tls_group, "X25519MLKEM768");
 
+    // SecP384r1MLKEM1024 (RFC 10024, 0x11ED) by its IANA description.
+    let mut handler = DtlsHandler::new(&mut context, &mut stats);
+    handler.update_dtls_stats_from_profile(
+        SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+        &[vec![0x30u8, 0x82, 0x01, 0x0a]],
+        Some("TLS_AES_128_GCM_SHA256".to_owned()),
+        Some(dtls::config::DtlsVersion::Dtls1_3),
+        Some(dtls::curve::named_curve::NamedCurve::SecP384r1MlKem1024),
+    )?;
+    assert_eq!(stats.transport.tls_group, "SecP384r1MLKEM1024");
+
     // A handshake without an (EC)DHE exchange (a PSK without one, a resumed DTLS 1.2
     // session): no group, so the member is absent.
     let mut handler = DtlsHandler::new(&mut context, &mut stats);

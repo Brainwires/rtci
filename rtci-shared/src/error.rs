@@ -1126,6 +1126,11 @@ pub enum Error {
     /// Invalid named curve.
     #[error("invalid named curve")]
     ErrInvalidNamedCurve,
+    /// The peer's key share was refused: the wrong length, not a valid point, an all-zero
+    /// shared secret, or an ML-KEM encapsulation key that fails the FIPS 203 section 7.2 check
+    /// (RFC 8446 section 4.2.8.2, RFC 10024 section 4.2: an illegal_parameter).
+    #[error("invalid key share")]
+    ErrInvalidKeyShare,
     /// Invalid private key type.
     #[error("invalid private key type")]
     ErrInvalidPrivateKey,

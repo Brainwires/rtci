@@ -492,10 +492,20 @@ struct TurnRefusal {
 const MAX_CACHED_CREDENTIALS: usize = 16;
 
 impl EngineTurn {
-    /// The links of the `turn:...?transport=tcp` and `turns:` URLs among `urls`.
-    pub(crate) fn new(urls: &[Url], enabled: bool, tls: TurnTlsConfig) -> Self {
+    /// The links of the `turn:...?transport=tcp` and `turns:` URLs among `urls`; TLS prefers
+    /// SecP384r1MLKEM1024 with `prefer_post_quantum_1024`
+    /// (`SettingEngineBuilder::with_prefer_post_quantum_1024`).
+    pub(crate) fn new(
+        urls: &[Url],
+        enabled: bool,
+        tls: TurnTlsConfig,
+        prefer_post_quantum_1024: bool,
+    ) -> Self {
         let servers = ServersInForce::new(turn_servers(urls));
-        let tls_config = tls.client_config().ok().flatten();
+        let tls_config = tls
+            .client_config_with(prefer_post_quantum_1024)
+            .ok()
+            .flatten();
         Self {
             servers,
             udp_bases: vec![],
@@ -3279,7 +3289,8 @@ impl RTCPeerConnection {
                 CipherSuiteId::Tls_Aes_256_Gcm_Sha384,
                 CipherSuiteId::Tls_ChaCha20_Poly1305_Sha256,
             ])
-            .with_extended_master_secret(dtls::config::ExtendedMasterSecretType::Request);
+            .with_extended_master_secret(dtls::config::ExtendedMasterSecretType::Request)
+            .with_prefer_post_quantum_1024(self.setting_engine.prefer_post_quantum_1024);
         if let Some(verifier) = &tls.verifier {
             builder = builder.with_server_cert_verifier(verifier.clone());
         } else if let Some(roots) = &tls.roots {
@@ -4186,7 +4197,7 @@ mod tests {
         .iter()
         .map(|u| Url::parse_url(u).unwrap())
         .collect();
-        let mut turn = EngineTurn::new(&urls, true, TurnTlsConfig::default());
+        let mut turn = EngineTurn::new(&urls, true, TurnTlsConfig::default(), false);
         // The TCP allocations beside: `a_tcp_or_tls_server_gets_a_tcp_allocation_link_too`.
         turn.tcp_relay = false;
         assert!(
@@ -4237,7 +4248,7 @@ mod tests {
                 .all(|l| l.transport == TransportId(1))
         );
         // The application gathers from `turn:` over UDP: no link for it.
-        let mut turn = EngineTurn::new(&urls, true, TurnTlsConfig::default());
+        let mut turn = EngineTurn::new(&urls, true, TurnTlsConfig::default(), false);
         turn.tcp_relay = false;
         turn.relay_gathering = RelayGathering::Application;
         turn.make_links(first, "u1");
@@ -4258,7 +4269,7 @@ mod tests {
         .iter()
         .map(|u| Url::parse_url(u).unwrap())
         .collect();
-        let mut turn = EngineTurn::new(&urls, true, TurnTlsConfig::default());
+        let mut turn = EngineTurn::new(&urls, true, TurnTlsConfig::default(), false);
         turn.make_links(TransportId::default(), "u1");
         let links: Vec<(RTCIceServerTransportProtocol, bool)> = turn
             .links

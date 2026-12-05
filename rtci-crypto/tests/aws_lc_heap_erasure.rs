@@ -96,8 +96,8 @@ fn counters() -> (usize, usize, usize) {
 /// Every key-holding object the engine makes with the AWS-LC provider, used and dropped: AEADs
 /// (SRTP and DTLS AES-GCM, DTLS ChaCha20-Poly1305), HMACs (SRTP HMAC-SHA1, PRF and HKDF
 /// SHA-256 / SHA-384, cookie MACs), DTLS 1.3 record-number masks, every key exchange (ECDH
-/// private scalars and shared secrets, X25519MLKEM768), and the signing keys the provider
-/// generates (Ed25519, ECDSA P-256, RSA).
+/// private scalars and shared secrets, X25519MLKEM768, SecP384r1MLKEM1024), and the signing
+/// keys the provider generates (Ed25519, ECDSA P-256, RSA).
 fn every_key_object(provider: &AwsLcRsProvider) {
     let crypto = provider.crypto();
     for (algorithm, key_len) in [
@@ -144,6 +144,7 @@ fn every_key_object(provider: &AwsLcRsProvider) {
         KeyExchangeAlgorithm::P256,
         KeyExchangeAlgorithm::P384,
         KeyExchangeAlgorithm::X25519MlKem768,
+        KeyExchangeAlgorithm::SecP384r1MlKem1024,
     ] {
         let initiator = crypto
             .start_key_exchange(algorithm)

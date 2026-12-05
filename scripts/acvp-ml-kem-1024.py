@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Writes rtci-crypto/tests/vectors/acvp/ml_kem_1024.rs: the known answers of the
+SecP384r1MLKEM1024 tests (rtci-crypto/tests/ring_p384_mlkem1024_kat.rs), taken from the raw
+published files and never typed in by hand.
+
+* NIST's ACVP vectors for ML-KEM-1024 under FIPS 203 (the final standard), from
+  usnistgov/ACVP-Server at a pinned commit, `gen-val/json-files/`:
+  `ML-KEM-keyGen-FIPS203/internalProjection.json` test group 3 (ML-KEM-1024, AFT: the seed
+  `d`, `z` and the whole encapsulation key `ek`), and
+  `ML-KEM-encapDecap-FIPS203/internalProjection.json` test groups 3 (ML-KEM-1024
+  encapsulation, AFT: `ek`, the randomness `m`, the whole ciphertext `c` and the shared key
+  `k`) and 12 (ML-KEM-1024 encapsulationKeyCheck, VAL: `ek` and whether it passes the FIPS 203
+  section 7.2 check). Every case of each group is written.
+* RFC 5903 section 8.2 (the 384-bit random ECP group): the private keys `i` and `r`, their
+  public keys and the shared secret `girx`, from the RFC's text.
+
+Each file is checked against the SHA-256 recorded here before anything is read from it, so a
+change upstream is noticed rather than written. The output is rustfmt-neutral (one constant per
+line group), and `--check` fails when the file in the tree is not what the sources give.
+
+Usage:
+    python3 scripts/acvp-ml-kem-1024.py            # fetch and write
+    python3 scripts/acvp-ml-kem-1024.py --check    # fetch and compare
+    python3 scripts/acvp-ml-kem-1024.py --from DIR # read DIR/<name> instead of fetching
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import pathlib
+import re
+import sys
+import urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "rtci-crypto" / "tests" / "vectors" / "acvp" / "ml_kem_1024.rs"
+
+ACVP_COMMIT = "c719d09ba78c58c8a2083f0967c23fafb2e088bc"
+ACVP_BASE = f"https://raw.githubusercontent.com/usnistgov/ACVP-Server/{ACVP_COMMIT}/gen-val/json-files"
+SOURCES = {
+    # name: (url, sha256)
+    "ML-KEM-keyGen-FIPS203.json": (
+        f"{ACVP_BASE}/ML-KEM-keyGen-FIPS203/internalProjection.json",
+        "1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713",
+    ),
+    "ML-KEM-encapDecap-FIPS203.json": (
+        f"{ACVP_BASE}/ML-KEM-encapDecap-FIPS203/internalProjection.json",
+        "42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055",
+    ),
+    "rfc5903.txt": (
+        "https://www.rfc-editor.org/rfc/rfc5903.txt",
+        "939fab548a6e6bb49a5b3c4dd24a3c5df54a46645447b2d6f4df4fd88ff2d69f",
+    ),
+}
+RFC5903_SHA256 = SOURCES["rfc5903.txt"][1]
+
+
+def fetch(name: str, local: pathlib.Path | None) -> bytes:
+    url, _ = SOURCES[name]
+    if local is not None:
+        return (local / name).read_bytes()
+    with urllib.request.urlopen(url, timeout=60) as response:  # noqa: S310 (pinned https URLs)
+        return response.read()
+
+
+def checked(name: str, data: bytes, expected: str) -> bytes:
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != expected:
+        raise SystemExit(f"acvp-ml-kem-1024: {name}: SHA-256 {digest}, expected {expected}")
+    return data
+
+
+def group(document: dict, tg_id: int, parameter_set: str, kind: str | None) -> list[dict]:
+    for test_group in document["testGroups"]:
+        if test_group["tgId"] == tg_id:
+            if test_group.get("parameterSet") != parameter_set:
+                raise SystemExit(f"acvp-ml-kem-1024: tgId {tg_id} is {test_group.get('parameterSet')}")
+            if kind is not None and test_group.get("function") != kind:
+                raise SystemExit(f"acvp-ml-kem-1024: tgId {tg_id} is {test_group.get('function')}")
+            return test_group["tests"]
+    raise SystemExit(f"acvp-ml-kem-1024: no tgId {tg_id}")
+
+
+def rfc5903_value(text: str, label: str) -> str:
+    """The hex words after `label:` in RFC 5903 section 8.2, joined (page breaks skipped)."""
+    section = text[text.index("8.2.  384-Bit Random ECP Group") : text.index("8.3.  521-Bit Random ECP Group")]
+    match = re.search(r"^" + re.escape(label) + r":\n((?: [0-9A-F]{8}(?: [0-9A-F]{8})*\n)+)", section, re.M)
+    if not match:
+        raise SystemExit(f"acvp-ml-kem-1024: RFC 5903 8.2 has no {label}")
+    value = "".join(match.group(1).split()).lower()
+    if len(value) != 96:
+        raise SystemExit(f"acvp-ml-kem-1024: RFC 5903 8.2 {label} is {len(value) // 2} bytes")
+    return value
+
+
+def hex_const(name: str, value: str, doc: str) -> str:
+    return f'/// {doc}\npub const {name}: &str =\n    "{value}";'
+
+
+def hex_field(value: str, indent: str) -> str:
+    if len(value) <= 96:
+        return f'"{value}"'
+    parts = [f'{indent}    "{value[start:start + 96]}",' for start in range(0, len(value), 96)]
+    return "concat!(\n" + "\n".join(parts) + f"\n{indent})"
+
+
+def render(keygen: list[dict], encaps: list[dict], key_check: list[dict], p384: dict[str, str]) -> str:
+    out = [
+        "// @generated by scripts/acvp-ml-kem-1024.py from the raw published files; do not edit.",
+        "//",
+        f"// usnistgov/ACVP-Server @ {ACVP_COMMIT}, gen-val/json-files/:",
+        f"//   ML-KEM-keyGen-FIPS203/internalProjection.json (SHA-256 {SOURCES['ML-KEM-keyGen-FIPS203.json'][1]}),",
+        "//     tgId 3 (ML-KEM-1024, AFT), every case;",
+        f"//   ML-KEM-encapDecap-FIPS203/internalProjection.json (SHA-256 {SOURCES['ML-KEM-encapDecap-FIPS203.json'][1]}),",
+        "//     tgId 3 (ML-KEM-1024 encapsulation, AFT) and tgId 12 (ML-KEM-1024 encapsulationKeyCheck,",
+        "//     VAL), every case.",
+        f"// RFC 5903 section 8.2 (https://www.rfc-editor.org/rfc/rfc5903.txt, SHA-256 {RFC5903_SHA256}).",
+        "",
+        "/// An ACVP ML-KEM-1024 keyGen case: the seed `d || z` and the encapsulation key it expands to.",
+        "pub struct KeyGen {",
+        "    pub tc_id: u32,",
+        "    pub d: &'static str,",
+        "    pub z: &'static str,",
+        "    pub ek: &'static str,",
+        "}",
+        "",
+        "/// An ACVP ML-KEM-1024 encapsulation case: encapsulation to `ek` with the randomness `m` gives",
+        "/// the ciphertext `c` and the shared key `k`.",
+        "pub struct Encapsulation {",
+        "    pub tc_id: u32,",
+        "    pub ek: &'static str,",
+        "    pub m: &'static str,",
+        "    pub c: &'static str,",
+        "    pub k: &'static str,",
+        "}",
+        "",
+        "/// An ACVP ML-KEM-1024 encapsulationKeyCheck case: whether `ek` passes the FIPS 203",
+        "/// section 7.2 check.",
+        "pub struct KeyCheck {",
+        "    pub tc_id: u32,",
+        "    pub ek: &'static str,",
+        "    pub passes: bool,",
+        "}",
+        "",
+        f"pub const KEYGEN_CASES: usize = {len(keygen)};",
+        f"pub const ENCAPSULATION_CASES: usize = {len(encaps)};",
+        f"pub const KEY_CHECK_CASES: usize = {len(key_check)};",
+        "",
+        "pub const KEYGEN: [KeyGen; KEYGEN_CASES] = [",
+    ]
+    for case in keygen:
+        out += [
+            "    KeyGen {",
+            f"        tc_id: {case['tcId']},",
+            f"        d: \"{case['d'].lower()}\",",
+            f"        z: \"{case['z'].lower()}\",",
+            f"        ek: {hex_field(case['ek'].lower(), '        ')},",
+            "    },",
+        ]
+    out += ["];", "", "pub const ENCAPSULATION: [Encapsulation; ENCAPSULATION_CASES] = ["]
+    for case in encaps:
+        out += [
+            "    Encapsulation {",
+            f"        tc_id: {case['tcId']},",
+            f"        ek: {hex_field(case['ek'].lower(), '        ')},",
+            f"        m: \"{case['m'].lower()}\",",
+            f"        c: {hex_field(case['c'].lower(), '        ')},",
+            f"        k: \"{case['k'].lower()}\",",
+            "    },",
+        ]
+    out += ["];", "", "pub const KEY_CHECK: [KeyCheck; KEY_CHECK_CASES] = ["]
+    for case in key_check:
+        out += [
+            "    KeyCheck {",
+            f"        tc_id: {case['tcId']},",
+            f"        ek: {hex_field(case['ek'].lower(), '        ')},",
+            f"        passes: {'true' if case['testPassed'] else 'false'},",
+            "    },",
+        ]
+    out += ["];", ""]
+    for name, label, doc in [
+        ("P384_I", "i", "RFC 5903 section 8.2: the initiator's private key `i`."),
+        ("P384_GIX", "gix", "RFC 5903 section 8.2: the x-coordinate of `g^i`."),
+        ("P384_GIY", "giy", "RFC 5903 section 8.2: the y-coordinate of `g^i`."),
+        ("P384_R", "r", "RFC 5903 section 8.2: the responder's private key `r`."),
+        ("P384_GRX", "grx", "RFC 5903 section 8.2: the x-coordinate of `g^r`."),
+        ("P384_GRY", "gry", "RFC 5903 section 8.2: the y-coordinate of `g^r`."),
+        ("P384_GIRX", "girx", "RFC 5903 section 8.2: the shared secret, the x-coordinate of `g^ir`."),
+    ]:
+        out += [hex_const(name, p384[label], doc), ""]
+    return "\n".join(out)
+
+
+def main(argv: list[str]) -> int:
+    local = None
+    if "--from" in argv:
+        local = pathlib.Path(argv[argv.index("--from") + 1])
+    keygen_doc = json.loads(
+        checked("ML-KEM-keyGen-FIPS203.json", fetch("ML-KEM-keyGen-FIPS203.json", local), SOURCES["ML-KEM-keyGen-FIPS203.json"][1])
+    )
+    encap_doc = json.loads(
+        checked(
+            "ML-KEM-encapDecap-FIPS203.json",
+            fetch("ML-KEM-encapDecap-FIPS203.json", local),
+            SOURCES["ML-KEM-encapDecap-FIPS203.json"][1],
+        )
+    )
+    rfc = checked("rfc5903.txt", fetch("rfc5903.txt", local), RFC5903_SHA256).decode("utf-8")
+    keygen = group(keygen_doc, 3, "ML-KEM-1024", None)
+    encaps = group(encap_doc, 3, "ML-KEM-1024", "encapsulation")
+    key_check = group(encap_doc, 12, "ML-KEM-1024", "encapsulationKeyCheck")
+    for case in keygen:
+        assert len(case["ek"]) == 2 * 1568 and len(case["d"]) == 64 and len(case["z"]) == 64, case["tcId"]
+    for case in encaps:
+        assert len(case["ek"]) == 2 * 1568 and len(case["c"]) == 2 * 1568, case["tcId"]
+        assert len(case["m"]) == 64 and len(case["k"]) == 64, case["tcId"]
+    for case in key_check:
+        assert len(case["ek"]) == 2 * 1568, case["tcId"]
+    p384 = {label: rfc5903_value(rfc, label) for label in ["i", "gix", "giy", "r", "grx", "gry", "girx"]}
+    text = render(keygen, encaps, key_check, p384)
+    if "--check" in argv:
+        if not OUT.exists() or OUT.read_text(encoding="utf-8") != text:
+            print(f"acvp-ml-kem-1024: {OUT.relative_to(ROOT)} is not what the sources give", file=sys.stderr)
+            return 1
+        return 0
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(text, encoding="utf-8")
+    print(
+        f"acvp-ml-kem-1024: wrote {OUT.relative_to(ROOT)}: {len(keygen)} keyGen, {len(encaps)} encapsulation, "
+        f"{len(key_check)} encapsulationKeyCheck cases ({sum(1 for c in key_check if not c['testPassed'])} invalid keys)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

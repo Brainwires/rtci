@@ -51,6 +51,9 @@ impl FixedKeyExchange {
             // The length of an initiator's share; a responder's is shorter, and this
             // stand-in takes either.
             KeyExchangeAlgorithm::X25519MlKem768 => vec![0x33; 1216],
+            // A P-384 point followed by an ML-KEM-1024 encapsulation key: the same length
+            // as a responder's share (a point and a ciphertext).
+            KeyExchangeAlgorithm::SecP384r1MlKem1024 => [&[0x04][..], &[0x44; 1664][..]].concat(),
         };
         Self {
             algorithm,
@@ -75,6 +78,7 @@ impl ActiveKeyExchange for FixedKeyExchange {
         let len = match self.algorithm {
             KeyExchangeAlgorithm::P384 => 48,
             KeyExchangeAlgorithm::X25519MlKem768 => 64,
+            KeyExchangeAlgorithm::SecP384r1MlKem1024 => 80,
             _ => 32,
         };
         Ok(SecretVec::new(vec![0x5a; len]))

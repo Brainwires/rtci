@@ -547,6 +547,91 @@ fn ring_hybrid_decapsulation_key_and_shared_secret_are_erased() {
     );
 }
 
+/// The ring provider's SecP384r1MLKEM1024 (`ml-kem`'s ML-KEM-1024 beside ring's P-384, RFC
+/// 10024): the ML-KEM seed halves `d` and `z` (in `ml-kem`'s own boxes, overwritten when the
+/// decapsulation key is dropped), the P-384 scalar in its `ErasedOnDrop` slot, and the 80-byte
+/// hybrid secret: all found live, none left in freed memory. The peer's answer is made first,
+/// from its own seeds, so the exchange completes to a known secret.
+#[cfg(feature = "test-support")]
+#[test]
+fn ring_p384_mlkem1024_decapsulation_key_and_shared_secret_are_erased() {
+    use rtci_crypto::KeyExchangeAlgorithm;
+    use rtci_crypto::providers::{
+        ring_key_exchange_respond_with_seed, ring_key_exchange_with_seed,
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Below the order of P-384 (its first byte is under 0xff), so ring takes it as drawn.
+    const P384_SEED: [u8; 48] = [
+        0x3a, 0x6a, 0xb5, 0x9f, 0x97, 0xde, 0x63, 0x2a, 0xc8, 0xe4, 0xc2, 0xe5, 0x44, 0x56, 0x79,
+        0xb8, 0x45, 0xfe, 0x44, 0x14, 0x14, 0x1c, 0x4b, 0x79, 0x4d, 0x41, 0x42, 0x29, 0x7e, 0x85,
+        0xf4, 0xa8, 0xd9, 0x92, 0x9d, 0xff, 0x35, 0x93, 0xe1, 0x66, 0x42, 0x3b, 0x09, 0xde, 0x97,
+        0x78, 0xc6, 0x5d,
+    ];
+    const D: [u8; 32] = [
+        0xe3, 0x09, 0xb7, 0x9c, 0x28, 0x10, 0xdd, 0x2b, 0xcd, 0xce, 0xc9, 0x40, 0x34, 0x17, 0xd8,
+        0x73, 0x23, 0xf3, 0x6c, 0x4c, 0xea, 0xdf, 0xc8, 0x4f, 0xa3, 0x14, 0xec, 0xe3, 0xb4, 0xfe,
+        0xf4, 0x4e,
+    ];
+    const Z: [u8; 32] = [
+        0xba, 0x2c, 0xdb, 0x0e, 0x9e, 0x92, 0xfb, 0x73, 0x56, 0xd6, 0x13, 0x5c, 0xea, 0x1f, 0x68,
+        0x79, 0x17, 0x0c, 0x00, 0xda, 0xcc, 0x65, 0xe3, 0xb4, 0x1a, 0x93, 0x89, 0xc0, 0x80, 0x84,
+        0x2c, 0x3e,
+    ];
+    const PEER_P384_SEED: [u8; 48] = [
+        0x5c, 0x62, 0xb7, 0xc4, 0xbe, 0x4b, 0xf8, 0x00, 0xf4, 0x4d, 0x91, 0x73, 0x7a, 0xe3, 0x61,
+        0x53, 0x13, 0x96, 0xe1, 0x0d, 0x9a, 0xde, 0x2a, 0x45, 0x3a, 0xa4, 0x4f, 0x5c, 0xd4, 0xb8,
+        0x6a, 0xa7, 0xf1, 0x10, 0xa0, 0x3a, 0x71, 0x02, 0xea, 0x97, 0x2a, 0x87, 0xc4, 0xc8, 0x52,
+        0x41, 0x0f, 0x23,
+    ];
+    const PEER_M: [u8; 32] = [
+        0xf5, 0xce, 0x6a, 0xac, 0xdc, 0x7c, 0xe7, 0xb4, 0x03, 0xe8, 0xdc, 0x4b, 0x8a, 0xb2, 0xc4,
+        0xa2, 0xa9, 0xaf, 0xb2, 0x63, 0x33, 0x79, 0xc8, 0xa0, 0x87, 0x89, 0xb6, 0xe6, 0x3f, 0xa0,
+        0x75, 0x78,
+    ];
+    let algorithm = KeyExchangeAlgorithm::SecP384r1MlKem1024;
+    let seed = [&P384_SEED[..], &D[..], &Z[..]].concat();
+    let initiator = ring_key_exchange_with_seed(algorithm, &seed).expect("the initiator");
+    let (peer_share, peer_secret) = ring_key_exchange_respond_with_seed(
+        algorithm,
+        initiator.public_key(),
+        &[&PEER_P384_SEED[..], &PEER_M[..]].concat(),
+    )
+    .expect("the peer's answer");
+    drop(initiator);
+    assert_eq!(peer_secret.as_ref().len(), 80);
+    let expected: Vec<u8> = peer_secret.as_ref().iter().map(|b| !b).collect();
+    let shared_plain = peer_secret.as_ref().to_vec();
+    drop(peer_secret);
+    let outcome = run(
+        &[D.to_vec(), Z.to_vec(), P384_SEED.to_vec(), shared_plain],
+        || Object::Exchange {
+            exchange: Some(ring_key_exchange_with_seed(algorithm, &seed).expect("a key exchange")),
+            peer_public: peer_share.clone(),
+            expected: expected.clone(),
+        },
+    );
+    println!(
+        "RING SecP384r1MLKEM1024: live d {}, z {}, P-384 scalar {}; left in freed memory: d {}, z {}, P-384 scalar {}, shared secret {}",
+        outcome.live[0],
+        outcome.live[1],
+        outcome.live[2],
+        outcome.freed[0],
+        outcome.freed[1],
+        outcome.freed[2],
+        outcome.freed[3]
+    );
+    assert!(
+        outcome.live[..3].iter().all(|live| *live),
+        "a secret was not found while alive (d, z, P-384 scalar): {:?}",
+        &outcome.live[..3]
+    );
+    assert!(
+        outcome.freed.iter().all(|freed| *freed == 0),
+        "left in freed memory (d, z, P-384 scalar, shared secret): {:?}",
+        outcome.freed
+    );
+}
+
 /// The ring provider's signing key objects, which the crate makes from the PKCS#8 the
 /// application supplies (the application's own copies are its to protect): an Ed25519 key
 /// (its secret prefix, the second half of SHA-512 of the seed, RFC 8032 section 5.1.5) and an

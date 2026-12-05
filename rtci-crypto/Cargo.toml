@@ -10,8 +10,9 @@ repository.workspace = true
 keywords = ["webrtc", "crypto", "dtls", "srtp", "sans-io"]
 categories = ["cryptography", "network-programming"]
 readme = "README.md"
-# The Wycheproof vectors (about 4.7 MB) and the test that reads them stay in the repository.
-exclude = ["tests/vectors/", "tests/wycheproof.rs"]
+# The Wycheproof vectors (about 4.7 MB), the ACVP ML-KEM-1024 vectors (about 330 kB) and the
+# tests that read them stay in the repository.
+exclude = ["tests/vectors/", "tests/wycheproof.rs", "tests/ring_p384_mlkem1024_kat.rs"]
 
 [package.metadata.docs.rs]
 features = ["crypto-ring", "crypto-aws-lc-rs", "test-support", "ecdsa-rfc6979"]

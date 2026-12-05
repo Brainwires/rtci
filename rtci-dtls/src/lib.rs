@@ -140,9 +140,11 @@ pub mod prf;
 pub mod record_layer;
 /// DTLS 1.2 session resumption (RFC 5246 section 7.3, RFC 5077, RFC 7627 section 5.3).
 pub(crate) mod resumption;
-/// The engine's rustls `CryptoProvider` on the ring backend, with the X25519MLKEM768 key
-/// exchange of `rtci-crypto`'s ring provider.
-#[cfg(feature = "crypto-ring")]
+/// The engine's rustls `CryptoProvider`s and key exchange groups: on the ring backend, with
+/// the X25519MLKEM768 and SecP384r1MLKEM1024 key exchanges of `rtci-crypto`'s ring provider;
+/// on aws-lc-rs, SecP384r1MLKEM1024 from `rtci-crypto`'s aws-lc-rs provider beside rustls's
+/// own groups.
+#[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
 pub mod rustls_provider;
 pub mod session;
 /// Signature and hash algorithm pairs, as negotiated for certificate verification.

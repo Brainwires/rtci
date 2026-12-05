@@ -51,20 +51,20 @@ whole session reproducible in a test without a socket or a sleep.
 
 ## Status
 
-As of 2026-11-30 the workspace is audited clause by clause against 113 specifications (the W3C WebRTC
+As of 2026-11-30 the workspace is audited clause by clause against 114 specifications (the W3C WebRTC
 API, statistics, extensions, encoded transform and SVC specifications, and the IETF RFCs and drafts
 WebRTC uses); every row names the code and the test that proves it. From
 [docs/conformance/audit/COUNTS.md](docs/conformance/audit/COUNTS.md), of the rows that bind this engine:
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5233 | 5233 (100.0 %) | 5193 (99.2 %) |
+| MUST | 5245 | 5244 (100.0 %) | 5204 (99.2 %) |
 | SHOULD | 1074 | 1074 (100.0 %) | 1057 (98.4 %) |
 | MAY | 612 | 513 (83.8 %) | 510 (83.3 %) |
 
 "RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
-browser or a deployed peer cannot interoperate with it by default. 0 MUST rows are open (0 untested,
-0 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
+browser or a deployed peer cannot interoperate with it by default. 1 MUST rows are open (0 untested,
+1 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
 is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST
 although a peer could take the RFC form; docs/conformance.md ("Standing departures from a MUST") gives each one's
 ground (the standards bodies' work, then libwebrtc, then a measurement in this repository) and the setting that
@@ -570,7 +570,7 @@ that ported code trips over first:
 - **Interceptors** - Composable RTP/RTCP pipeline: the RTCP session (reports, CNAME, BYE, RFC 3550 / RFC 4585 timing, compound packets), NACK, TWCC and RFC 8888 feedback,
   bandwidth estimation (GCC) with a pacer, the RTP circuit breaker and key-frame requests by default; the jitter buffer, FlexFEC and ULPFEC are opt-in.
   The encoder's target: `register_default_interceptors_with_handles` (`DefaultInterceptorHandles::congestion_control`) or `RTCRtpSender::target_bitrates`
-- **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider; both built-ins offer the hybrid post-quantum key exchange X25519MLKEM768 in DTLS 1.3 and TURN over TLS
+- **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider; both built-ins offer the hybrid post-quantum key exchanges of RFC 10024 in DTLS 1.3 and TURN over TLS: X25519MLKEM768 first, and SecP384r1MLKEM1024 (P-384 and ML-KEM-1024), which `SettingEngineBuilder::with_prefer_post_quantum_1024` puts first
 
 Each claim above, with its specification section, where it is implemented and the test that proves it, is in
 [docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption
@@ -711,7 +711,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.6.6 release); the fuzz crates, the benchmark and the test environment's peers.
+the 0.6.7 release); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 

@@ -3425,3 +3425,218 @@ fn a_receiver_takes_a_key_update_past_the_last_epoch() -> Result<()> {
     assert_eq!(pair.client_sends(b"past"), vec![b"past".to_vec()]);
     Ok(())
 }
+
+// ----------------------------------------------------------------------------------------
+// RFC 10024 (the hybrid groups X25519MLKEM768 and SecP384r1MLKEM1024) section 4.2: what each
+// end checks in the other's share, and the alert it sends (docs/conformance/audit/rfc10024.md).
+// ----------------------------------------------------------------------------------------
+
+const X25519MLKEM768: u16 = 0x11ec;
+const SECP384R1MLKEM1024: u16 = 0x11ed;
+/// An MTU that holds a whole hybrid hello in one record, so each test changes one message.
+const WHOLE_HELLOS: usize = 4000;
+
+/// A valid client share of `group`, from the default provider.
+fn hybrid_client_share(group: u16) -> Vec<u8> {
+    let algorithm = match group {
+        X25519MLKEM768 => crypto::KeyExchangeAlgorithm::X25519MlKem768,
+        _ => crypto::KeyExchangeAlgorithm::SecP384r1MlKem1024,
+    };
+    provider()
+        .crypto()
+        .start_key_exchange(algorithm)
+        .expect("a hybrid share")
+        .public_key()
+        .to_vec()
+}
+
+/// The (encapsulation key, ECDH part) ranges of a client share of `group` (RFC 10024 4.1).
+fn client_share_layout(group: u16) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    match group {
+        X25519MLKEM768 => (0..1184, 1184..1216),
+        _ => (97..1665, 0..97),
+    }
+}
+
+/// RFC 10024 section 4.2: "the server MUST perform the encapsulation key check described in
+/// Section 7.2 of [NIST-FIPS-203] on the client's encapsulation key and abort with an
+/// illegal_parameter alert if it fails", and "both client and server MUST process the ECDHE
+/// part ... including all validity checks, and abort with an illegal_parameter alert if it
+/// fails" (section 4.3 for X25519's all-zero check); a share of another length is refused the
+/// same way (RFC 8446 section 4.2.8.2). For both hybrids, each change made to a valid client
+/// share: illegal_parameter and no ServerHello. The unchanged share gets a ServerHello.
+#[test]
+fn a_hybrid_client_share_that_fails_its_checks_is_an_illegal_parameter() -> Result<()> {
+    for group in [X25519MLKEM768, SECP384R1MLKEM1024] {
+        let valid = hybrid_client_share(group);
+        let (ek, ecdh) = client_share_layout(group);
+        // The first coefficient of the encapsulation key set to 0xfff, above q = 3329.
+        let mut failing_key_check = valid.clone();
+        failing_key_check[ek.start] = 0xff;
+        failing_key_check[ek.start + 1] |= 0x0f;
+        let mut short = valid.clone();
+        short.pop();
+        let mut long = valid.clone();
+        long.push(0);
+        let mut bad_ecdh = valid.clone();
+        if group == X25519MLKEM768 {
+            // An all-zero X25519 key: the all-zero shared secret (RFC 10024 4.3, RFC 7748 6.1).
+            bad_ecdh[ecdh].fill(0);
+        } else {
+            // A P-384 point off the curve (its y changed).
+            bad_ecdh[ecdh.end - 1] ^= 0x01;
+        }
+        let cases = [
+            ("the encapsulation key check fails", failing_key_check, true),
+            ("one byte short", short, true),
+            ("one byte long", long, true),
+            ("an invalid ECDHE part", bad_ecdh, true),
+            ("unchanged", valid, false),
+        ];
+        for (what, share, refused) in cases {
+            let answer = server_answers(no_cookies().with_mtu(WHOLE_HELLOS), |hello| {
+                hello.set(messages::EXT_SUPPORTED_GROUPS, u16_list(&[group]));
+                hello.set(
+                    messages::EXT_KEY_SHARE,
+                    client_key_shares(&[(group, share)]),
+                );
+            })?;
+            let what = format!("group {group:#06x}: {what}");
+            if refused {
+                assert_eq!(
+                    plaintext_alerts(&answer),
+                    fatal(alert::ILLEGAL_PARAMETER),
+                    "{what}"
+                );
+                assert!(
+                    answer
+                        .iter()
+                        .all(|datagram| datagram[0] == CONTENT_TYPE_ALERT),
+                    "{what}: no ServerHello"
+                );
+            } else {
+                assert!(plaintext_alerts(&answer).is_empty(), "{what}");
+                assert_eq!(
+                    first_message(&answer[0]).0,
+                    messages::SERVER_HELLO,
+                    "{what}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A client that offers the hybrids (preferring SecP384r1MLKEM1024 or not, so that the server
+/// takes the one under test), with MTUs that keep each hello in one record.
+fn hybrid_pair(group: u16) -> Result<Pair> {
+    Pair::new(
+        client_builder()
+            .with_post_quantum_key_share(true)
+            .with_prefer_post_quantum_1024(group == SECP384R1MLKEM1024)
+            .with_mtu(WHOLE_HELLOS),
+        no_cookies().with_mtu(WHOLE_HELLOS),
+    )
+}
+
+/// The ServerHello's key_share `(group, key_exchange)` changed by `change`.
+fn change_server_share(answer: &mut Answer, group: u16, change: impl FnOnce(&mut Vec<u8>)) {
+    let data = answer.get(messages::EXT_KEY_SHARE).expect("a key_share");
+    assert_eq!(
+        u16::from_be_bytes([data[0], data[1]]),
+        group,
+        "the server took it"
+    );
+    let mut key = data[4..].to_vec();
+    change(&mut key);
+    let mut share = vec![];
+    put_u16(&mut share, group);
+    put_vec16(&mut share, |out| out.extend_from_slice(&key));
+    answer.set(messages::EXT_KEY_SHARE, share);
+}
+
+/// RFC 10024 section 4.2: "the client MUST check if the ciphertext length matches the selected
+/// group and abort with an illegal_parameter alert if it fails", and the ECDHE part of the
+/// server's share is checked as the client's is (an all-zero X25519 key, a P-384 point off the
+/// curve): illegal_parameter, for both hybrids.
+#[test]
+fn a_hybrid_server_share_that_fails_its_checks_is_an_illegal_parameter() -> Result<()> {
+    for group in [X25519MLKEM768, SECP384R1MLKEM1024] {
+        type Change = Box<dyn Fn(&mut Vec<u8>)>;
+        let changes: Vec<(&str, Change)> = vec![
+            (
+                "a ciphertext one byte short",
+                Box::new(|key| key.truncate(key.len() - 1)),
+            ),
+            ("a ciphertext one byte long", Box::new(|key| key.push(0))),
+            (
+                "an invalid ECDHE part",
+                Box::new(move |key| {
+                    if group == X25519MLKEM768 {
+                        // The X25519 key after the 1088-byte ciphertext, all zero.
+                        key[1088..].fill(0);
+                    } else {
+                        // The P-384 point before the ciphertext, off the curve.
+                        key[96] ^= 0x01;
+                    }
+                }),
+            ),
+        ];
+        for (what, change) in &changes {
+            let mut pair = hybrid_pair(group)?;
+            assert_eq!(
+                client_refuses(&mut pair, |answer| change_server_share(
+                    answer, group, change
+                )),
+                fatal(alert::ILLEGAL_PARAMETER),
+                "group {group:#06x}: {what}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// RFC 10024 section 4.2: "If ML-KEM decapsulation fails for any other reason, the connection
+/// MUST be aborted with an internal_error alert." A provider whose hybrid exchange fails to
+/// complete with an error of its own (not a refused share) makes the client send
+/// internal_error, for both hybrids; the same server share with the provider working is taken.
+#[test]
+fn a_hybrid_decapsulation_that_fails_otherwise_is_an_internal_error() -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    for group in [X25519MLKEM768, SECP384R1MLKEM1024] {
+        for failing in [true, false] {
+            let wrapper = Arc::new(PassThrough {
+                inner: provider(),
+                header_mask: true,
+                respond: true,
+                hybrid: true,
+                failing_completion: Default::default(),
+            });
+            let wrapped: Arc<dyn crypto::RTCCryptoProvider> = wrapper.clone();
+            let client = client_builder()
+                .with_crypto_provider(wrapped)
+                .with_post_quantum_key_share(true)
+                .with_prefer_post_quantum_1024(group == SECP384R1MLKEM1024)
+                .with_mtu(WHOLE_HELLOS)
+                .build(true, None)?;
+            // After the configuration's own check of the hybrids.
+            wrapper.failing_completion.store(failing, Ordering::SeqCst);
+            let server = no_cookies().with_mtu(WHOLE_HELLOS).build(false, None)?;
+            let mut pair = Pair::with(Arc::new(client), Arc::new(server))?;
+            let alerts = client_refuses(&mut pair, |answer| {
+                change_server_share(answer, group, |_| {})
+            });
+            let expected = if failing {
+                fatal(alert::INTERNAL_ERROR)
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                alerts, expected,
+                "group {group:#06x}, failing completion: {failing}"
+            );
+        }
+    }
+    Ok(())
+}

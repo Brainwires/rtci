@@ -254,6 +254,19 @@ DTLS 1.2 and 1.3 handshakes with the default configuration are unchanged (the si
 list is the same); a TURN-over-TLS ClientHello from the ring build gains a 32-byte X25519 key share
 after the hybrid's, as the aws-lc-rs build's already had. The capacity baseline is 0.6.5's
 (capacity-compare on the cut). The cut commit changes the same files as 0.6.5's.
+0.6.7: `rtci-ice 0.6.7` is as long as `rtci-ice 0.6.6` (14 bytes). A patch with additions only
+(`train/0.6.7`: variants of the `#[non_exhaustive]` `KeyExchangeAlgorithm`, `NamedCurve` and
+`shared::Error`, new builder methods, new items in `rtci_dtls::rustls_provider`, which is now also
+built with aws-lc-rs alone); the SemVer Check runs against 0.6.6 on the release pull request. On the
+wire: the default DTLS 1.3 ClientHello lists SecP384r1MLKEM1024 (0x11ED) second in
+supported_groups without a key share, 2 bytes more, still two datagrams at the default MTU (ring,
+measured: 1422-byte body, 1472 bytes on the wire); with `with_prefer_post_quantum_1024` it carries
+the SecP384r1MLKEM1024 and X25519MLKEM768 shares, 1600 bytes more (3022-byte body, 3097 on the
+wire, three datagrams), and a ServerHello that takes the group is two datagrams. The default
+TURN-over-TLS ClientHello also gains the 2-byte supported_groups entry; its key shares are
+unchanged. DTLS 1.3 sends internal_error, not illegal_parameter, when its own side of a key
+exchange fails. The capacity baseline is 0.6.6's (capacity-compare on the cut). The cut commit
+changes the same files as 0.6.6's.
 
 ## Publish
 

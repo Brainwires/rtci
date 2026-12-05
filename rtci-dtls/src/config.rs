@@ -168,6 +168,7 @@ pub struct ConfigBuilder {
     connection_id_migration: bool,
     invalid_record_limit: Option<u64>,
     post_quantum_key_share: bool,
+    prefer_post_quantum_1024: bool,
     psk: Option<PskCallback>,
     psk_identity_hint: Option<Vec<u8>>,
     session_tickets: u8,
@@ -221,6 +222,7 @@ impl Default for ConfigBuilder {
             connection_id_migration: false,
             invalid_record_limit: None,
             post_quantum_key_share: true,
+            prefer_post_quantum_1024: false,
             psk: None,
             psk_identity_hint: None,
             session_tickets: 0,
@@ -495,14 +497,40 @@ impl ConfigBuilder {
         self
     }
 
-    /// Whether DTLS 1.3 offers and accepts the hybrid post-quantum group X25519MLKEM768
-    /// (draft-ietf-tls-ecdhe-mlkem, code point 0x11EC), preferred over the curves. On by
-    /// default; it takes effect only with a crypto provider that has ML-KEM (both built-in
-    /// providers: aws-lc-rs through AWS-LC, ring through RustCrypto's `ml-kem`). Its key share
-    /// is 1216 bytes, so a ClientHello that carries it does not fit one datagram and is sent as
+    /// Whether DTLS 1.3 offers and accepts the hybrid post-quantum groups X25519MLKEM768 and
+    /// SecP384r1MLKEM1024 (RFC 10024, draft-ietf-tls-ecdhe-mlkem; code points 0x11EC and
+    /// 0x11ED), preferred over the curves. On by default; it takes effect only with a crypto
+    /// provider that has ML-KEM (both built-in providers: aws-lc-rs through AWS-LC, ring
+    /// through RustCrypto's `ml-kem`). By default the groups are, most preferred first,
+    /// `[X25519MLKEM768, SecP384r1MLKEM1024, secp256r1, x25519, secp384r1]`, and a client sends
+    /// key shares for X25519MLKEM768 (1216 bytes) and secp256r1: SecP384r1MLKEM1024 is listed
+    /// without a share, so a server that has it and not X25519MLKEM768 may choose it (with a
+    /// HelloRetryRequest), and [`Self::with_prefer_post_quantum_1024`] puts it first. The
+    /// X25519MLKEM768 share makes the ClientHello too long for one datagram, so it is sent as
     /// two fragments.
     pub fn with_post_quantum_key_share(mut self, post_quantum_key_share: bool) -> Self {
         self.post_quantum_key_share = post_quantum_key_share;
+        self
+    }
+
+    /// Whether DTLS 1.3 prefers SecP384r1MLKEM1024 (RFC 10024; P-384 ECDH and ML-KEM-1024,
+    /// code point 0x11ED) to X25519MLKEM768. Off by default: X25519MLKEM768 comes first, as
+    /// browsers and other TLS stacks offer it, and RFC 10024 sets no order between the two.
+    ///
+    /// On, the groups are `[SecP384r1MLKEM1024, X25519MLKEM768, secp256r1, x25519, secp384r1]`
+    /// and a client sends key shares for the two hybrids (1665 and 1216 bytes): a server that
+    /// has SecP384r1MLKEM1024 takes it, one that has only X25519MLKEM768 takes that, neither
+    /// with a HelloRetryRequest; a server with neither (curves only) answers with a
+    /// HelloRetryRequest for its curve. Both shares make a ClientHello of about 3 kB, three
+    /// fragments at the default MTU (1200) where it is otherwise two. A server selects the
+    /// first of the client's groups that it has and has a share for, so this setting changes
+    /// what this side offers as a client, not what it picks as a server: two ends with it on
+    /// negotiate SecP384r1MLKEM1024, a client with it on and a default server too (a default
+    /// server has the group, listed second), a default client and a server with it on
+    /// X25519MLKEM768. Without [`Self::with_post_quantum_key_share`], or with a provider
+    /// without ML-KEM, it does nothing.
+    pub fn with_prefer_post_quantum_1024(mut self, prefer_post_quantum_1024: bool) -> Self {
+        self.prefer_post_quantum_1024 = prefer_post_quantum_1024;
         self
     }
 
@@ -1063,13 +1091,35 @@ impl ConfigBuilder {
             }
             max_version = DtlsVersion::Dtls1_2;
         }
-        // The groups of DTLS 1.3: the hybrid with ML-KEM first where the provider has it
-        // (and the configuration does not switch it off), then the curves.
+        // The groups of DTLS 1.3: the hybrids with ML-KEM first where the provider has them
+        // (and the configuration does not switch them off), X25519MLKEM768 before
+        // SecP384r1MLKEM1024 unless the configuration prefers the latter, then the curves.
         let mut local_tls13_groups = vec![];
-        if self.post_quantum_key_share && hybrid_key_share_works(crypto_provider.crypto()) {
-            local_tls13_groups.push(NamedCurve::X25519MlKem768);
+        if self.post_quantum_key_share {
+            for group in [NamedCurve::X25519MlKem768, NamedCurve::SecP384r1MlKem1024] {
+                if group.crypto_algorithm().is_ok_and(|algorithm| {
+                    hybrid_key_share_works(crypto_provider.crypto(), algorithm)
+                }) {
+                    local_tls13_groups.push(group);
+                }
+            }
+            if self.prefer_post_quantum_1024 {
+                local_tls13_groups.sort_by_key(|group| *group != NamedCurve::SecP384r1MlKem1024);
+            }
         }
         local_tls13_groups.extend_from_slice(&local_named_curves);
+        // The groups a client sends key shares for (RFC 8446 section 4.2.8): the first two
+        // of `local_tls13_groups`, leaving SecP384r1MLKEM1024 listed without one unless it
+        // is preferred (it is then first, and X25519MLKEM768's share goes second, so that a
+        // server without the larger group needs no HelloRetryRequest).
+        let local_tls13_key_share_groups: Vec<NamedCurve> = local_tls13_groups
+            .iter()
+            .copied()
+            .filter(|group| {
+                self.prefer_post_quantum_1024 || *group != NamedCurve::SecP384r1MlKem1024
+            })
+            .take(crate::dtls13::hello::KEY_SHARES_OFFERED)
+            .collect();
 
         // A list with TLS 1.3 suites only leaves nothing to negotiate DTLS 1.2 with.
         let min_version = if max_version == DtlsVersion::Dtls1_3
@@ -1257,6 +1307,7 @@ impl ConfigBuilder {
             max_version,
             local_tls13_cipher_suites,
             local_tls13_groups,
+            local_tls13_key_share_groups,
             // The extension belongs to both versions (RFC 9146 for DTLS 1.2, RFC 9147
             // section 9 for 1.3). A hello carries it even when no connection id is asked for
             // (RFC 9147 section 5.1: so that the peer can ask for one), unless that is
@@ -1369,8 +1420,13 @@ pub struct HandshakeConfig {
     /// The TLS 1.3 cipher suites, for DTLS 1.3. Empty when DTLS 1.3 is not negotiated.
     pub(crate) local_tls13_cipher_suites: Vec<CipherSuiteId>,
     /// The key exchange groups of DTLS 1.3, most preferred first: `local_named_curves`,
-    /// with X25519MLKEM768 in front where the provider has it.
+    /// with X25519MLKEM768 and SecP384r1MLKEM1024 in front where the provider has them (in
+    /// that order unless `ConfigBuilder::with_prefer_post_quantum_1024`).
     pub(crate) local_tls13_groups: Vec<NamedCurve>,
+    /// The groups of `local_tls13_groups` a client sends key shares for in its first
+    /// ClientHello, in the same order: the first two, SecP384r1MLKEM1024 left out unless
+    /// preferred.
+    pub(crate) local_tls13_key_share_groups: Vec<NamedCurve>,
     /// The length of the connection ids this side asks its peer to send, if it uses the
     /// connection_id extension at all.
     pub(crate) connection_id: Option<usize>,
@@ -1477,6 +1533,7 @@ impl HandshakeConfig {
             max_version: DtlsVersion::Dtls1_2,
             local_tls13_cipher_suites: vec![],
             local_tls13_groups: vec![],
+            local_tls13_key_share_groups: vec![],
             connection_id: None,
             connection_id_migration: false,
             invalid_record_limit: None,
@@ -1600,14 +1657,17 @@ impl HandshakeConfig {
     }
 }
 
-/// Whether `crypto` can do both ends of the X25519MLKEM768 exchange: it says so, and one
-/// exchange made at once with it (a client share, the server's answer by encapsulation, the
-/// client's decapsulation) gives both sides the same secret. A provider that wraps another
-/// and passes `supports` through while leaving `key_exchange_respond` at its Diffie-Hellman
-/// default says yes and cannot answer a hybrid share; such a provider is not offered the
-/// group, rather than failing every handshake that picks it.
-fn hybrid_key_share_works(crypto: &dyn crypto::RTCCrypto) -> bool {
-    let algorithm = crypto::KeyExchangeAlgorithm::X25519MlKem768;
+/// Whether `crypto` can do both ends of a hybrid exchange (X25519MLKEM768,
+/// SecP384r1MLKEM1024): it says so, and one exchange made at once with it (a client share, the
+/// server's answer by encapsulation, the client's decapsulation) gives both sides the same
+/// secret. A provider that wraps another and passes `supports` through while leaving
+/// `key_exchange_respond` at its Diffie-Hellman default says yes and cannot answer a hybrid
+/// share; such a provider is not offered the group, rather than failing every handshake that
+/// picks it.
+fn hybrid_key_share_works(
+    crypto: &dyn crypto::RTCCrypto,
+    algorithm: crypto::KeyExchangeAlgorithm,
+) -> bool {
     if !crypto.supports(crypto::CryptoAlgorithm::KeyExchange(algorithm)) {
         return false;
     }

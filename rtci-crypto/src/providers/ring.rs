@@ -6,7 +6,7 @@ use crate::{
     PublicKeyEncoding, RTCCrypto, RTCCryptoProvider, RTCRandom, SecretVec, SignatureScheme,
     SigningKey, StreamCipher, StreamCipherAlgorithm, constant_time_eq,
 };
-use ml_kem::{Decapsulate, KeyExport, MlKem768};
+use ml_kem::{Decapsulate, KeyExport, MlKem768, MlKem1024};
 use ring::aead;
 use ring::agreement;
 use ring::digest;
@@ -51,8 +51,8 @@ impl RTCCryptoProvider for RingProvider {
 }
 
 /// Ring-backed cryptographic operations, with documented RustCrypto fallbacks for primitives Ring
-/// does not expose (MD5, AES block/CTR/CBC, AES-CCM, and the ML-KEM-768 half of the
-/// X25519MLKEM768 key exchange, which is RustCrypto's `ml-kem`).
+/// does not expose (MD5, AES block/CTR/CBC, AES-CCM, and the ML-KEM halves of the
+/// X25519MLKEM768 and SecP384r1MLKEM1024 key exchanges, which are RustCrypto's `ml-kem`).
 #[derive(Default)]
 pub struct RingCrypto;
 
@@ -112,7 +112,8 @@ impl RTCCrypto for RingCrypto {
                     KeyExchangeAlgorithm::P256
                         | KeyExchangeAlgorithm::P384
                         | KeyExchangeAlgorithm::X25519
-                        | KeyExchangeAlgorithm::X25519MlKem768,
+                        | KeyExchangeAlgorithm::X25519MlKem768
+                        | KeyExchangeAlgorithm::SecP384r1MlKem1024,
                 )
                 | CryptoAlgorithm::Signature(
                     SignatureScheme::Ed25519
@@ -239,6 +240,9 @@ impl RTCCrypto for RingCrypto {
     ) -> Result<(Vec<u8>, SecretVec), CryptoError> {
         if algorithm == KeyExchangeAlgorithm::X25519MlKem768 {
             return RingHybridKeyExchange::respond_with(peer_share, &SystemRandom::new());
+        }
+        if algorithm == KeyExchangeAlgorithm::SecP384r1MlKem1024 {
+            return RingP384MlKem1024KeyExchange::respond_with(peer_share, &SystemRandom::new());
         }
         let exchange = self.start_key_exchange(algorithm)?;
         let share = exchange.public_key().to_vec();
@@ -571,6 +575,9 @@ impl RingKeyExchange {
             KeyExchangeAlgorithm::X25519 => &agreement::X25519,
             // Not a Diffie-Hellman exchange: its own type.
             KeyExchangeAlgorithm::X25519MlKem768 => return RingHybridKeyExchange::start_with(rng),
+            KeyExchangeAlgorithm::SecP384r1MlKem1024 => {
+                return RingP384MlKem1024KeyExchange::start_with(rng);
+            }
         };
         let private_key = agreement::EphemeralPrivateKey::generate(backend_algorithm, rng)
             .map_err(|_| CryptoError::RandomnessFailed)?;
@@ -767,6 +774,159 @@ impl ActiveKeyExchange for RingHybridKeyExchange {
         let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519);
         agreement::agree_ephemeral(this.x25519.into_inner(), &peer, |x25519_secret| {
             SecretVec::new(x25519_secret.to_vec())
+        })
+        .map_err(|_| CryptoError::InvalidPublicKey)
+    }
+}
+
+/// The lengths of SecP384r1MLKEM1024 (RFC 10024 sections 4.1 to 4.3; FIPS 203 table 3).
+const ML_KEM_1024_ENCAPSULATION_KEY_LEN: usize = 1568;
+const ML_KEM_1024_CIPHERTEXT_LEN: usize = 1568;
+/// An uncompressed P-384 point, `0x04 || x || y` (RFC 8446 section 4.2.8.2).
+const P384_POINT_LEN: usize = 97;
+/// The random bytes ring draws for a P-384 private scalar.
+#[cfg(feature = "test-support")]
+const P384_SEED_LEN: usize = 48;
+
+/// The initiator's half of SecP384r1MLKEM1024 on ring and RustCrypto's `ml-kem` (ring has no
+/// ML-KEM): a P-384 private key and an ML-KEM-1024 decapsulation key. The share is the
+/// uncompressed P-384 point followed by the encapsulation key (97 + 1568 = 1665 bytes), the
+/// peer's a P-384 point followed by the ML-KEM ciphertext (97 + 1568), the secret the P-384
+/// secret (the x-coordinate, 48 bytes) followed by the ML-KEM shared secret (32): 80 bytes. The
+/// ECDH part comes first in all three, unlike X25519MLKEM768 (RFC 10024 sections 4.1, 4.2 and
+/// 4.3, and section 5 for why).
+///
+/// Randomness, erasure and the test-support seams as for [`RingHybridKeyExchange`]: the P-384
+/// scalar is drawn first, then the 64-byte ML-KEM seed `d || z`; a responder draws its P-384
+/// scalar, then the 32 bytes `m` of the encapsulation.
+struct RingP384MlKem1024KeyExchange {
+    /// ring's ephemeral private key keeps the scalar inline and does not erase it; it is
+    /// consumed by value by `agree_ephemeral`, so it leaves its slot through `into_inner`.
+    p384: ErasedOnDrop<agreement::EphemeralPrivateKey>,
+    decapsulation_key: ml_kem::DecapsulationKey<MlKem1024>,
+    share: Vec<u8>,
+}
+
+impl RingP384MlKem1024KeyExchange {
+    fn start_with(rng: &dyn SecureRandom) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        let p384 = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P384, rng)
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        let p384_public = p384.compute_public_key().map_err(|_| {
+            CryptoError::Provider("key exchange public-key generation failed".into())
+        })?;
+        let mut seed = Zeroizing::new(ml_kem::Seed::default());
+        debug_assert_eq!(seed.len(), ML_KEM_768_SEED_LEN);
+        rng.fill(seed.as_mut_slice())
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        // `from_seed` takes the seed by value (a copy of the `Zeroizing` buffer, in the frames
+        // the caller scrubs); the key keeps `d` and `z` in boxes it erases on drop.
+        let decapsulation_key = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(*seed);
+        let encapsulation_key = decapsulation_key.encapsulation_key().to_bytes();
+        let mut share = Vec::with_capacity(P384_POINT_LEN + ML_KEM_1024_ENCAPSULATION_KEY_LEN);
+        share.extend_from_slice(p384_public.as_ref());
+        share.extend_from_slice(encapsulation_key.as_slice());
+        Ok(Box::new(Self {
+            p384: ErasedOnDrop::new(p384),
+            decapsulation_key,
+            share,
+        }))
+    }
+
+    /// The responder's half: agrees with the initiator's P-384 key and encapsulates to its
+    /// ML-KEM key with 32 random bytes `m`. The share is a P-384 point followed by the
+    /// ciphertext, the secret the P-384 secret followed by the ML-KEM shared secret.
+    fn respond_with(
+        peer_share: &[u8],
+        rng: &dyn SecureRandom,
+    ) -> Result<(Vec<u8>, SecretVec), CryptoError> {
+        if peer_share.len() != P384_POINT_LEN + ML_KEM_1024_ENCAPSULATION_KEY_LEN {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let (peer_p384, encapsulation_key) = peer_share.split_at(P384_POINT_LEN);
+        // `EncapsulationKey::new` checks the encoding (FIPS 203 section 7.2, the modulus check
+        // of each coefficient; RFC 10024 section 4.2).
+        let encapsulation_key: &ml_kem::Key<ml_kem::EncapsulationKey<MlKem1024>> =
+            encapsulation_key
+                .try_into()
+                .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let encapsulation_key = ml_kem::EncapsulationKey::<MlKem1024>::new(encapsulation_key)
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let p384 = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P384, rng)
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        let p384_public = p384.compute_public_key().map_err(|_| {
+            CryptoError::Provider("key exchange public-key generation failed".into())
+        })?;
+        let mut secret = Zeroizing::new(Vec::with_capacity(48 + 32));
+        // ring checks the peer's point (uncompressed, on the curve; RFC 8446 section 4.2.8.2).
+        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P384, peer_p384);
+        agreement::agree_ephemeral(p384, &peer, |p384_secret| {
+            secret.extend_from_slice(p384_secret);
+        })
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let mut m = Zeroizing::new(ml_kem::B32::default());
+        debug_assert_eq!(m.len(), ML_KEM_768_ENCAPSULATION_RANDOMNESS_LEN);
+        rng.fill(m.as_mut_slice())
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        let (ciphertext, mut kem_secret) = encapsulation_key.encapsulate_deterministic(&m);
+        secret.extend_from_slice(kem_secret.as_slice());
+        kem_secret.as_mut_slice().zeroize();
+        let mut share = Vec::with_capacity(P384_POINT_LEN + ML_KEM_1024_CIPHERTEXT_LEN);
+        share.extend_from_slice(p384_public.as_ref());
+        share.extend_from_slice(ciphertext.as_slice());
+        Ok((share, SecretVec::new(std::mem::take(&mut *secret))))
+    }
+}
+
+impl ActiveKeyExchange for RingP384MlKem1024KeyExchange {
+    fn algorithm(&self) -> KeyExchangeAlgorithm {
+        KeyExchangeAlgorithm::SecP384r1MlKem1024
+    }
+
+    fn public_key(&self) -> &[u8] {
+        &self.share
+    }
+
+    fn complete(self: Box<Self>, peer_share: &[u8]) -> Result<SecretVec, CryptoError> {
+        // RFC 10024 section 4.2: the length of the answer is checked first.
+        if peer_share.len() != P384_POINT_LEN + ML_KEM_1024_CIPHERTEXT_LEN {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let this = *self;
+        let (peer_p384, ciphertext) = peer_share.split_at(P384_POINT_LEN);
+        let ciphertext: &ml_kem::Ciphertext<MlKem1024> = ciphertext
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let mut secret = Zeroizing::new(Vec::with_capacity(48 + 32));
+        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P384, peer_p384);
+        agreement::agree_ephemeral(this.p384.into_inner(), &peer, |p384_secret| {
+            secret.extend_from_slice(p384_secret);
+        })
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+        // Implicit rejection (FIPS 203 algorithm 18): a ciphertext that was not made for this
+        // key gives another secret, never an error.
+        let mut kem_secret = this.decapsulation_key.decapsulate(ciphertext);
+        secret.extend_from_slice(kem_secret.as_slice());
+        kem_secret.as_mut_slice().zeroize();
+        Ok(SecretVec::new(std::mem::take(&mut *secret)))
+    }
+
+    /// The P-384 half: its public key is the first 97 bytes of the share (RFC 10024 section
+    /// 4.1), and the same key answers a peer that chose secp384r1 alone
+    /// (draft-ietf-tls-hybrid-design section 3.2).
+    fn classical_component(&self) -> Option<(KeyExchangeAlgorithm, &[u8])> {
+        Some((KeyExchangeAlgorithm::P384, &self.share[..P384_POINT_LEN]))
+    }
+
+    /// P-384 with the peer's P-384 public key; the ML-KEM decapsulation key is dropped
+    /// unused, which erases it.
+    fn complete_classical_component(
+        self: Box<Self>,
+        peer_p384: &[u8],
+    ) -> Result<SecretVec, CryptoError> {
+        let this = *self;
+        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P384, peer_p384);
+        agreement::agree_ephemeral(this.p384.into_inner(), &peer, |p384_secret| {
+            SecretVec::new(p384_secret.to_vec())
         })
         .map_err(|_| CryptoError::InvalidPublicKey)
     }
@@ -975,8 +1135,9 @@ fn verify_public_key_encoding(
 
 /// Test support: the ring provider's key exchange with its private key drawn from `seed`
 /// (exactly the seed length of the curve; for X25519MLKEM768 the 64-byte ML-KEM seed
-/// `d || z` followed by the 32-byte X25519 seed), so that a test knows the private key. Not
-/// part of the supported API.
+/// `d || z` followed by the 32-byte X25519 seed; for SecP384r1MLKEM1024 the 48-byte P-384
+/// scalar followed by the 64-byte ML-KEM seed `d || z`), so that a test knows the private key.
+/// Not part of the supported API.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn ring_key_exchange_with_seed(
@@ -990,13 +1151,21 @@ pub fn ring_key_exchange_with_seed(
         let (ml_kem, x25519) = seed.split_at(ML_KEM_768_SEED_LEN);
         return RingHybridKeyExchange::start_with(&fixed_sequence(&[ml_kem, x25519]));
     }
+    if algorithm == KeyExchangeAlgorithm::SecP384r1MlKem1024 {
+        if seed.len() != P384_SEED_LEN + ML_KEM_768_SEED_LEN {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        let (p384, ml_kem) = seed.split_at(P384_SEED_LEN);
+        return RingP384MlKem1024KeyExchange::start_with(&fixed_sequence(&[p384, ml_kem]));
+    }
     RingKeyExchange::start_with(algorithm, &fixed_slice(seed))
 }
 
 /// Test support: the ring provider's answer to a key exchange with its randomness drawn from
 /// `seed` (the seed length of the curve; for X25519MLKEM768 the 32 bytes `m` of the
-/// encapsulation followed by the 32-byte X25519 seed), so that a test knows the share and the
-/// secret it will give (a known-answer test). Not part of the supported API.
+/// encapsulation followed by the 32-byte X25519 seed; for SecP384r1MLKEM1024 the 48-byte P-384
+/// scalar followed by the 32 bytes `m`), so that a test knows the share and the secret it will
+/// give (a known-answer test). Not part of the supported API.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn ring_key_exchange_respond_with_seed(
@@ -1010,6 +1179,13 @@ pub fn ring_key_exchange_respond_with_seed(
         }
         let (m, x25519) = seed.split_at(ML_KEM_768_ENCAPSULATION_RANDOMNESS_LEN);
         return RingHybridKeyExchange::respond_with(peer_share, &fixed_sequence(&[m, x25519]));
+    }
+    if algorithm == KeyExchangeAlgorithm::SecP384r1MlKem1024 {
+        if seed.len() != P384_SEED_LEN + ML_KEM_768_ENCAPSULATION_RANDOMNESS_LEN {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        let (p384, m) = seed.split_at(P384_SEED_LEN);
+        return RingP384MlKem1024KeyExchange::respond_with(peer_share, &fixed_sequence(&[p384, m]));
     }
     let exchange = RingKeyExchange::start_with(algorithm, &fixed_slice(seed))?;
     let share = exchange.public_key().to_vec();

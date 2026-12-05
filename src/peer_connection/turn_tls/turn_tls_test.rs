@@ -400,7 +400,8 @@ fn backends() -> Vec<(&'static str, Arc<rustls::crypto::CryptoProvider>, bool)> 
     backends
 }
 
-/// `provider` without its hybrid group: a server that has only the curves.
+/// `provider` without its hybrid groups (X25519MLKEM768, SecP384r1MLKEM1024): a server that
+/// has only the curves.
 fn without_hybrid(
     provider: &rustls::crypto::CryptoProvider,
 ) -> Arc<rustls::crypto::CryptoProvider> {
@@ -409,19 +410,23 @@ fn without_hybrid(
             .kx_groups
             .iter()
             .copied()
-            .filter(|group| group.name() != rustls::NamedGroup::X25519MLKEM768)
+            .filter(|group| {
+                group.name() != rustls::NamedGroup::X25519MLKEM768
+                    && group.name() != rustls::NamedGroup::from(0x11ed)
+            })
             .collect(),
         ..provider.clone()
     })
 }
 
 /// TURN over TLS runs on the engine's own rustls provider on either backend (ring:
-/// `rtci_dtls::rustls_provider`, the hybrid from `rtci-crypto`'s ring provider, ML-KEM-768 from
-/// RustCrypto's `ml-kem` beside ring's X25519; aws-lc-rs: rustls's provider with the groups set
-/// here), which offers X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem, 0x11EC) first, then X25519 and
-/// the NIST curves, and the ClientHello carries the hybrid's 1216-byte share first and its X25519
-/// half as a share of its own after it (on ring since 0.6.6). rustls's own ring provider, deprecated
-/// in 0.23.48 for lacking a post-quantum key exchange, is not used.
+/// `rtci_dtls::rustls_provider`, the hybrids from `rtci-crypto`'s ring provider, ML-KEM from
+/// RustCrypto's `ml-kem` beside ring's X25519 and P-384; aws-lc-rs: rustls's provider with the
+/// groups of `rtci_dtls::rustls_provider::AWS_LC_RS_KX_GROUPS`), which offers X25519MLKEM768
+/// (RFC 10024, 0x11EC) first, then SecP384r1MLKEM1024 (0x11ED) without a key share, then X25519
+/// and the NIST curves, and the ClientHello carries the hybrid's 1216-byte share first and its
+/// X25519 half as a share of its own after it (on ring since 0.6.6). rustls's own ring
+/// provider, deprecated in 0.23.48 for lacking a post-quantum key exchange, is not used.
 #[test]
 fn the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first() {
     for (name, provider, hybrid_component) in backends() {
@@ -430,6 +435,7 @@ fn the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first() {
             groups,
             vec![
                 rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::from(0x11ed),
                 rustls::NamedGroup::X25519,
                 rustls::NamedGroup::secp256r1,
                 rustls::NamedGroup::secp384r1,
@@ -458,7 +464,11 @@ fn the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first() {
                         .collect::<Vec<_>>()
                 })
                 .expect("supported_groups");
-            assert_eq!(groups, vec![0x11ec, 0x001d, 0x0017, 0x0018], "{name}");
+            assert_eq!(
+                groups,
+                vec![0x11ec, 0x11ed, 0x001d, 0x0017, 0x0018],
+                "{name}"
+            );
             let expected = if hybrid_component {
                 vec![(0x11ec, 1216), (0x001d, 32)]
             } else {

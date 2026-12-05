@@ -106,7 +106,8 @@ impl RTCCrypto for AwsLcRsCrypto {
                     KeyExchangeAlgorithm::P256
                         | KeyExchangeAlgorithm::P384
                         | KeyExchangeAlgorithm::X25519
-                        | KeyExchangeAlgorithm::X25519MlKem768,
+                        | KeyExchangeAlgorithm::X25519MlKem768
+                        | KeyExchangeAlgorithm::SecP384r1MlKem1024,
                 )
                 | CryptoAlgorithm::Signature(
                     SignatureScheme::Ed25519
@@ -223,6 +224,9 @@ impl RTCCrypto for AwsLcRsCrypto {
         if algorithm == KeyExchangeAlgorithm::X25519MlKem768 {
             return HybridKeyExchange::start();
         }
+        if algorithm == KeyExchangeAlgorithm::SecP384r1MlKem1024 {
+            return P384MlKem1024KeyExchange::start();
+        }
         AwsLcRsKeyExchange::start(algorithm)
     }
 
@@ -233,6 +237,9 @@ impl RTCCrypto for AwsLcRsCrypto {
     ) -> Result<(Vec<u8>, SecretVec), CryptoError> {
         if algorithm == KeyExchangeAlgorithm::X25519MlKem768 {
             return HybridKeyExchange::respond(peer_share);
+        }
+        if algorithm == KeyExchangeAlgorithm::SecP384r1MlKem1024 {
+            return P384MlKem1024KeyExchange::respond(peer_share);
         }
         let exchange = self.start_key_exchange(algorithm)?;
         let share = exchange.public_key().to_vec();
@@ -497,6 +504,8 @@ impl AeadCipher for AwsLcRsAead {
 const ML_KEM_768_ENCAPSULATION_KEY_LEN: usize = 1184;
 const ML_KEM_768_CIPHERTEXT_LEN: usize = 1088;
 const X25519_LEN: usize = 32;
+/// The ML-KEM-768 secret followed by the X25519 one.
+const X25519MLKEM768_SECRET_LEN: usize = 32 + X25519_LEN;
 
 /// The initiator's half of X25519MLKEM768: an ML-KEM-768 decapsulation key and an X25519
 /// private key. Its share is the encapsulation key followed by the X25519 public key.
@@ -553,7 +562,10 @@ impl HybridKeyExchange {
         let x25519_public = x25519
             .compute_public_key()
             .map_err(|_| Self::failure("key exchange public-key generation failed"))?;
-        let mut secret = kem_secret.as_ref().to_vec();
+        // Allocated at its full length: growing it would move the ML-KEM secret and leave it in
+        // the freed block (`aws_lc_rs_hybrid_secret_erasure.rs`).
+        let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(X25519MLKEM768_SECRET_LEN));
+        secret.extend_from_slice(kem_secret.as_ref());
         agreement::agree(
             &x25519,
             agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519),
@@ -565,7 +577,7 @@ impl HybridKeyExchange {
         )?;
         let mut share = ciphertext.as_ref().to_vec();
         share.extend_from_slice(x25519_public.as_ref());
-        Ok((share, SecretVec::new(secret)))
+        Ok((share, SecretVec::new(std::mem::take(&mut *secret))))
     }
 }
 
@@ -586,8 +598,12 @@ impl ActiveKeyExchange for HybridKeyExchange {
         let kem_secret = self
             .decapsulation_key
             .decapsulate(ciphertext.into())
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
-        let mut secret = kem_secret.as_ref().to_vec();
+            // The ciphertext's length was checked above (an illegal_parameter); a failure here
+            // is another (RFC 10024 section 4.2: an internal_error).
+            .map_err(|_| CryptoError::Provider("ML-KEM decapsulation failed".into()))?;
+        // Allocated at its full length, as in `respond`.
+        let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(X25519MLKEM768_SECRET_LEN));
+        secret.extend_from_slice(kem_secret.as_ref());
         agreement::agree(
             &self.x25519,
             agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519),
@@ -597,7 +613,125 @@ impl ActiveKeyExchange for HybridKeyExchange {
                 Ok(())
             },
         )?;
-        Ok(SecretVec::new(secret))
+        Ok(SecretVec::new(std::mem::take(&mut *secret)))
+    }
+}
+
+/// The lengths of SecP384r1MLKEM1024 (RFC 10024 sections 4.1 to 4.3).
+const ML_KEM_1024_ENCAPSULATION_KEY_LEN: usize = 1568;
+const ML_KEM_1024_CIPHERTEXT_LEN: usize = 1568;
+/// An uncompressed P-384 point.
+const P384_POINT_LEN: usize = 97;
+/// The P-384 secret (the x-coordinate) followed by the ML-KEM shared secret.
+const P384_MLKEM1024_SECRET_LEN: usize = 48 + 32;
+
+/// The initiator's half of SecP384r1MLKEM1024 (RFC 10024): a P-384 private key and an
+/// ML-KEM-1024 decapsulation key, both AWS-LC's (aws-lc-rs exposes ML-KEM-1024 and ECDH P-384
+/// but no hybrid of the two, so the hybrid is composed here). Its share is the uncompressed
+/// P-384 point followed by the encapsulation key; the secret the P-384 secret followed by the
+/// ML-KEM one (the ECDH part first, unlike X25519MLKEM768).
+struct P384MlKem1024KeyExchange {
+    p384: agreement::PrivateKey,
+    decapsulation_key: aws_lc_rs::kem::DecapsulationKey,
+    share: Vec<u8>,
+}
+
+impl P384MlKem1024KeyExchange {
+    fn start() -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        let p384 = agreement::PrivateKey::generate(&agreement::ECDH_P384)
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        let p384_public = p384
+            .compute_public_key()
+            .map_err(|_| HybridKeyExchange::failure("key exchange public-key generation failed"))?;
+        let decapsulation_key =
+            aws_lc_rs::kem::DecapsulationKey::generate(&aws_lc_rs::kem::ML_KEM_1024)
+                .map_err(|_| CryptoError::RandomnessFailed)?;
+        let encapsulation_key = decapsulation_key
+            .encapsulation_key()
+            .and_then(|key| key.key_bytes())
+            .map_err(|_| HybridKeyExchange::failure("ML-KEM key generation failed"))?;
+        let mut share = Vec::with_capacity(P384_POINT_LEN + ML_KEM_1024_ENCAPSULATION_KEY_LEN);
+        share.extend_from_slice(p384_public.as_ref());
+        share.extend_from_slice(encapsulation_key.as_ref());
+        Ok(Box::new(Self {
+            p384,
+            decapsulation_key,
+            share,
+        }))
+    }
+
+    /// The responder's half: agrees with the initiator's P-384 key and encapsulates to its
+    /// ML-KEM key (AWS-LC checks the key, FIPS 203 section 7.2). The share is a P-384 point
+    /// followed by the ciphertext, the secret the P-384 secret followed by the ML-KEM one.
+    fn respond(peer_share: &[u8]) -> Result<(Vec<u8>, SecretVec), CryptoError> {
+        if peer_share.len() != P384_POINT_LEN + ML_KEM_1024_ENCAPSULATION_KEY_LEN {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let (peer_p384, encapsulation_key) = peer_share.split_at(P384_POINT_LEN);
+        check_wire_share(KeyExchangeAlgorithm::P384, peer_p384)?;
+        let encapsulation_key =
+            aws_lc_rs::kem::EncapsulationKey::new(&aws_lc_rs::kem::ML_KEM_1024, encapsulation_key)
+                .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let p384 = agreement::PrivateKey::generate(&agreement::ECDH_P384)
+            .map_err(|_| CryptoError::RandomnessFailed)?;
+        let p384_public = p384
+            .compute_public_key()
+            .map_err(|_| HybridKeyExchange::failure("key exchange public-key generation failed"))?;
+        let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(P384_MLKEM1024_SECRET_LEN));
+        agreement::agree(
+            &p384,
+            agreement::UnparsedPublicKey::new(&agreement::ECDH_P384, peer_p384),
+            CryptoError::InvalidPublicKey,
+            |p384_secret| {
+                secret.extend_from_slice(p384_secret);
+                Ok(())
+            },
+        )?;
+        let (ciphertext, kem_secret) = encapsulation_key
+            .encapsulate()
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        secret.extend_from_slice(kem_secret.as_ref());
+        let mut share = Vec::with_capacity(P384_POINT_LEN + ML_KEM_1024_CIPHERTEXT_LEN);
+        share.extend_from_slice(p384_public.as_ref());
+        share.extend_from_slice(ciphertext.as_ref());
+        Ok((share, SecretVec::new(std::mem::take(&mut *secret))))
+    }
+}
+
+impl ActiveKeyExchange for P384MlKem1024KeyExchange {
+    fn algorithm(&self) -> KeyExchangeAlgorithm {
+        KeyExchangeAlgorithm::SecP384r1MlKem1024
+    }
+
+    fn public_key(&self) -> &[u8] {
+        &self.share
+    }
+
+    fn complete(self: Box<Self>, peer_share: &[u8]) -> Result<SecretVec, CryptoError> {
+        // RFC 10024 section 4.2: the length of the answer is checked first.
+        if peer_share.len() != P384_POINT_LEN + ML_KEM_1024_CIPHERTEXT_LEN {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let (peer_p384, ciphertext) = peer_share.split_at(P384_POINT_LEN);
+        check_wire_share(KeyExchangeAlgorithm::P384, peer_p384)?;
+        let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(P384_MLKEM1024_SECRET_LEN));
+        agreement::agree(
+            &self.p384,
+            agreement::UnparsedPublicKey::new(&agreement::ECDH_P384, peer_p384),
+            CryptoError::InvalidPublicKey,
+            |p384_secret| {
+                secret.extend_from_slice(p384_secret);
+                Ok(())
+            },
+        )?;
+        let kem_secret = self
+            .decapsulation_key
+            .decapsulate(ciphertext.into())
+            // The ciphertext's length was checked above (an illegal_parameter); a failure here
+            // is another (RFC 10024 section 4.2: an internal_error).
+            .map_err(|_| CryptoError::Provider("ML-KEM decapsulation failed".into()))?;
+        secret.extend_from_slice(kem_secret.as_ref());
+        Ok(SecretVec::new(std::mem::take(&mut *secret)))
     }
 }
 
@@ -658,8 +792,9 @@ fn check_wire_share(algorithm: KeyExchangeAlgorithm, share: &[u8]) -> Result<(),
         KeyExchangeAlgorithm::P256 => share.len() == 65 && share[0] == 0x04,
         KeyExchangeAlgorithm::P384 => share.len() == 97 && share[0] == 0x04,
         KeyExchangeAlgorithm::X25519 => share.len() == 32,
-        // Its own type (`HybridKeyExchange`) splits the share at fixed lengths.
-        KeyExchangeAlgorithm::X25519MlKem768 => true,
+        // Their own types (`HybridKeyExchange`, `P384MlKem1024KeyExchange`) split the share
+        // at fixed lengths and check the P-384 part here.
+        KeyExchangeAlgorithm::X25519MlKem768 | KeyExchangeAlgorithm::SecP384r1MlKem1024 => true,
     };
     if wire {
         Ok(())
@@ -823,7 +958,11 @@ impl SigningKey for AwsLcRsSigningKey {
 fn agreement_algorithm(algorithm: KeyExchangeAlgorithm) -> &'static agreement::Algorithm {
     match algorithm {
         KeyExchangeAlgorithm::P256 => &agreement::ECDH_P256,
-        KeyExchangeAlgorithm::P384 => &agreement::ECDH_P384,
+        // SecP384r1MLKEM1024 has its own type (`P384MlKem1024KeyExchange`); its
+        // Diffie-Hellman half is P-384.
+        KeyExchangeAlgorithm::P384 | KeyExchangeAlgorithm::SecP384r1MlKem1024 => {
+            &agreement::ECDH_P384
+        }
         // The hybrid has its own type (`HybridKeyExchange`); its Diffie-Hellman half is
         // X25519.
         KeyExchangeAlgorithm::X25519 | KeyExchangeAlgorithm::X25519MlKem768 => &agreement::X25519,

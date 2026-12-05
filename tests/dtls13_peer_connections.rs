@@ -12,7 +12,9 @@
 //!   offers both, whichever of them is the DTLS client.
 //! - Each side reports the key exchange group of the handshake (webrtc-provisional-stats
 //!   `RTCTransportStats.tlsGroup`, `RTCStatsReport::tls_group`): `X25519MLKEM768` in DTLS 1.3
-//!   with every built-in provider and across them, the ECDHE curve (`secp256r1`) in DTLS 1.2.
+//!   with every built-in provider and across them, the ECDHE curve (`secp256r1`) in DTLS 1.2;
+//!   `SecP384r1MLKEM1024` when the DTLS client prefers it
+//!   (`SettingEngineBuilder::with_prefer_post_quantum_1024`).
 
 mod dtls_sdp_common;
 
@@ -125,6 +127,66 @@ fn each_side_reports_the_key_exchange_group() -> Result<()> {
                         "{what}: peer {i}"
                     );
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `SettingEngineBuilder::with_prefer_post_quantum_1024`: SecP384r1MLKEM1024 (RFC 10024,
+/// 0x11ED) is listed by every engine (second, without a key share, by default), and the
+/// setting puts it first with its share and X25519MLKEM768's second. The DTLS server takes the
+/// first of the client's groups it has a key share for, so the DTLS client's setting decides:
+/// both ends default, `X25519MLKEM768` (as before); both preferring, `SecP384r1MLKEM1024`; one
+/// end preferring, `SecP384r1MLKEM1024` when it is the DTLS client and `X25519MLKEM768` when it
+/// is the DTLS server. Asserted in both DTLS roles (the answerer as the client, then as the
+/// server), through `tlsGroup` at both ends, with data both ways.
+#[test]
+fn the_dtls_clients_post_quantum_preference_decides_the_group() -> Result<()> {
+    for answering_role in [RTCDtlsRole::Client, RTCDtlsRole::Server] {
+        for (offerer_prefers, answerer_prefers) in
+            [(false, false), (true, true), (true, false), (false, true)]
+        {
+            let client_prefers = if answering_role == RTCDtlsRole::Client {
+                answerer_prefers
+            } else {
+                offerer_prefers
+            };
+            let expected = if client_prefers {
+                "SecP384r1MLKEM1024"
+            } else {
+                "X25519MLKEM768"
+            };
+            let what = format!(
+                "answerer {answering_role:?}, offerer prefers 1024: {offerer_prefers}, \
+                 answerer prefers 1024: {answerer_prefers}"
+            );
+            let mut world = World::new(
+                Peer::new(
+                    "10.0.0.1:5000",
+                    SettingEngineBuilder::new()
+                        .with_prefer_post_quantum_1024(offerer_prefers)
+                        .build(),
+                )?,
+                Peer::new(
+                    "10.0.0.2:5000",
+                    SettingEngineBuilder::new()
+                        .with_answering_dtls_role(answering_role)
+                        .with_prefer_post_quantum_1024(answerer_prefers)
+                        .build(),
+                )?,
+            );
+            world.connect()?;
+            world.ping_pong(&what)?;
+            let now = world.now;
+            for (i, peer) in world.peers.iter_mut().enumerate() {
+                let (version, _) = version_and_cipher(peer, now);
+                assert_eq!(version, "FEFC", "{what}: peer {i}");
+                assert_eq!(
+                    tls_group(peer, now).as_deref(),
+                    Some(expected),
+                    "{what}: peer {i}"
+                );
             }
         }
     }

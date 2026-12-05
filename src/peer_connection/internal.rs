@@ -277,6 +277,7 @@ pub(super) fn new_dtls_transport(
     dtls_transport.srtp_key_lifetime = setting_engine.srtp_key_lifetime;
     dtls_transport.flight_interval_rule = setting_engine.dtls_flight_interval;
     dtls_transport.cookie_exchange = setting_engine.dtls_cookie_exchange;
+    dtls_transport.prefer_post_quantum_1024 = setting_engine.prefer_post_quantum_1024;
     dtls_transport.connection_id_length = setting_engine.dtls_connection_id_length;
     dtls_transport.alpn = !setting_engine.dtls_alpn_off;
     dtls_transport.srtp_server_preference = !setting_engine.dtls_srtp_client_preference;
@@ -317,6 +318,7 @@ impl RTCPeerConnection {
         }
         let streams_settings = setting_engine.streams;
         let turn_tls = setting_engine.turn_tls.clone();
+        let prefer_post_quantum_1024 = setting_engine.prefer_post_quantum_1024;
 
         // Each media section negotiates its own codecs unless the application asked for one
         // codec set (RFC 9429 section 5.10 answers every m= section from its own formats).
@@ -354,12 +356,16 @@ impl RTCPeerConnection {
         let engine_srflx = super::srflx::EngineSrflx::new(
             &agent_config.urls,
             streams_settings.reflexive,
-            turn_tls.client_config().ok().flatten(),
+            turn_tls
+                .client_config_with(prefer_post_quantum_1024)
+                .ok()
+                .flatten(),
         );
         let mut engine_turn = super::turn_streams::EngineTurn::new(
             &agent_config.urls,
             streams_settings.turn,
             turn_tls,
+            prefer_post_quantum_1024,
         );
         engine_turn.tcp_relay = streams_settings.turn_tcp_relay;
         engine_turn.relay_gathering = streams_settings.relay;
