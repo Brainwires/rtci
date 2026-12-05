@@ -1251,6 +1251,96 @@ fn a_p384_certificate_signs_dtls_1_3_and_1_2() -> Result<()> {
     Ok(())
 }
 
+/// DTLS 1.2 (RFC 5246 section 7.4.1.4.1, RFC 8422 section 5.10): a server whose P-256 key signs
+/// only with SHA-384 signs its ServerKeyExchange with the `(ECDSA, SHA-384)` pair, and a client
+/// whose P-256 key does the same signs its CertificateVerify so; each side verifies the other
+/// with the certificate's curve and the pair's hash, with every pair of built-in providers. A
+/// P-384 key signing only with SHA-256 likewise.
+#[test]
+fn a_dtls12_ecdsa_key_may_sign_with_the_other_curves_hash() -> Result<()> {
+    use crate::signature_hash_algorithm::tls12_ecdsa_test::{
+        built_in_providers, certificate_signing,
+    };
+    use crypto::SignatureScheme as Scheme;
+
+    for (server_name, server_provider) in &built_in_providers() {
+        for (client_name, client_provider) in &built_in_providers() {
+            for (alg, scheme) in [
+                (&rcgen::PKCS_ECDSA_P256_SHA256, Scheme::EcdsaP256Sha384),
+                (&rcgen::PKCS_ECDSA_P384_SHA384, Scheme::EcdsaP384Sha256),
+            ] {
+                let what = format!("{client_name} client, {server_name} server, {scheme:?}");
+                let mut pair = Pair::new(
+                    ConfigBuilder::default()
+                        .with_crypto_provider(client_provider.clone())
+                        .with_insecure_skip_verify(true)
+                        .with_post_quantum_key_share(false)
+                        .with_certificates(vec![certificate_signing(
+                            alg,
+                            vec![scheme],
+                            client_provider,
+                        )]),
+                    ConfigBuilder::default()
+                        .with_crypto_provider(server_provider.clone())
+                        .with_insecure_skip_verify(true)
+                        .with_protocol_versions(DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_2)
+                        .with_client_auth(ClientAuthType::RequireAnyClientCert)
+                        .with_certificates(vec![certificate_signing(
+                            alg,
+                            vec![scheme],
+                            server_provider,
+                        )]),
+                )?;
+                pair.run();
+                assert!(
+                    pair.client_complete && pair.server_complete,
+                    "{what}: {:?} {:?}",
+                    pair.client_error,
+                    pair.server_error
+                );
+                assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_2), "{what}");
+                assert_eq!(pair.client_sends(b"1.2"), vec![b"1.2".to_vec()], "{what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DTLS 1.3 is unaffected: `ecdsa_secp384r1_sha384` names the curve and the hash (RFC 8446
+/// section 4.2.3), so a server whose CertificateVerify claims it while its certificate's key is
+/// P-256 (signing P-256 with SHA-384, which DTLS 1.2 would allow) is refused by the client with
+/// decrypt_error: the signature is checked as P-384 / SHA-384 and does not verify.
+#[test]
+fn a_dtls13_ecdsa_scheme_that_does_not_match_the_certificates_curve_is_refused() -> Result<()> {
+    use crate::signature_hash_algorithm::tls12_ecdsa_test::{
+        built_in_providers, certificate_signing,
+    };
+    use crypto::SignatureScheme as Scheme;
+
+    for (name, provider) in &built_in_providers() {
+        let mut pair = Pair::new(
+            hybrid_client(provider).with_post_quantum_key_share(false),
+            ConfigBuilder::default()
+                .with_crypto_provider(provider.clone())
+                .with_protocol_versions(DtlsVersion::Dtls1_3, DtlsVersion::Dtls1_3)
+                .with_certificates(vec![certificate_signing(
+                    &rcgen::PKCS_ECDSA_P256_SHA256,
+                    vec![Scheme::EcdsaP384Sha384],
+                    provider,
+                )]),
+        )?;
+        pair.run();
+        assert!(!pair.client_complete, "{name}");
+        assert!(
+            matches!(pair.client_error, Some(Error::ErrKeySignatureMismatch)),
+            "{name}: {:?}",
+            pair.client_error
+        );
+        assert!(pair.client.is_connection_failed(&server_addr()), "{name}");
+    }
+    Ok(())
+}
+
 #[test]
 fn the_peer_certificate_callback_decides() -> Result<()> {
     // The WebRTC fingerprint check: the callback sees the certificate and its word is final.

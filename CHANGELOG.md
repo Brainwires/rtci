@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **DTLS 1.2 verifies an ECDSA signature with the certificate's curve and the hash the
+  signature_algorithms pair names** (`train/0.6.6`; RFC 5246 section 7.4.1.4.1, RFC 8422 section
+  5.10). In TLS 1.2 an ECDSA pair names the hash only, and the curve is the certificate's, so a
+  P-256 key may sign `(ECDSA, SHA-384)` and a P-384 key `(ECDSA, SHA-256)`. `rtci-dtls`'s
+  verifier took `(ECDSA, SHA-384)` to be P-384 / SHA-384 (the TLS 1.3 meaning) and refused a
+  P-256 peer that signed its ServerKeyExchange or CertificateVerify with SHA-384, and told P-384
+  / SHA-256 apart by the key's length. Now the curve comes from the certificate's
+  SubjectPublicKeyInfo parameters (RFC 5480 section 2.1.1.1; P-256 and P-384, any other refused)
+  and the hash from the pair. `rtci-crypto` gains `SignatureScheme::EcdsaP256Sha384` (the enum is
+  `#[non_exhaustive]`: additive), verified by both built-in providers. A pair is listed in
+  signature_algorithms only if the provider verifies its hash on every curve it verifies ECDSA
+  on (where DTLS 1.2 may be negotiated), so a provider that lacks a combination is never offered
+  it, rather than failing at the signature; with the built-in providers the list is unchanged
+  (ECDSA with SHA-256 and SHA-384; SHA-512 was and stays unlisted). A DTLS 1.2 signing key signs
+  a pair with its own curve and the pair's hash when it supports that (an application key may;
+  the built-in providers' keys sign their curve's hash only, as before). DTLS 1.3 is unchanged:
+  a scheme names curve and hash (RFC 8446 section 4.2.3), and a CertificateVerify that claims
+  `ecdsa_secp384r1_sha384` with a P-256 certificate is refused with decrypt_error. Tests:
+  `rtci-crypto/tests/ecdsa_cross_hash.rs::every_provider_verifies_ecdsa_with_the_other_curves_hash`
+  (RFC 6979 A.2.5 P-256 / SHA-384 and A.2.6 P-384 / SHA-256 "sample" signatures on both providers,
+  refused under the other hash), `rtci-dtls/src/signature_hash_algorithm/tls12_ecdsa_test.rs`
+  (`a_dtls12_ecdsa_signature_is_verified_with_the_certificates_curve_and_the_pairs_hash`,
+  `a_pair_the_provider_cannot_verify_on_every_curve_is_not_listed_for_dtls_1_2`,
+  `the_built_in_providers_list_the_ecdsa_pairs_they_verify_on_every_curve`,
+  `a_tls12_ecdsa_pair_stands_for_its_hash_on_every_curve`),
+  `rtci-dtls/src/dtls13/handshake_test.rs::a_dtls12_ecdsa_key_may_sign_with_the_other_curves_hash`
+  (P-256 / SHA-384 and P-384 / SHA-256 keys at both ends, every pair of providers),
+  `a_dtls13_ecdsa_scheme_that_does_not_match_the_certificates_curve_is_refused`,
+  `tests/dtls12_ecdsa_hash_rtc2rtc.rs::a_p256_key_signing_sha384_connects_over_dtls_1_2` (two
+  peer connections whose P-256 keys sign SHA-384 only, every pair of providers). The signing
+  keys of those tests are RustCrypto `p256` / `p384` (dev-dependencies of `rtci-dtls` and `rtci`):
+  neither built-in provider signs the cross pairs. Mutation (`train-066-mutant-sig-curve`: the
+  verifier maps the pair to the TLS 1.3 scheme again) fails the DTLS 1.2 verification and
+  handshake tests.
+
 - **The engine's rustls provider on ring sends the hybrid's X25519 half as a key share of its
   own, so a classical-only TLS 1.3 server needs no HelloRetryRequest** (`train/0.6.6`;
   draft-ietf-tls-hybrid-design section 3.2, draft-ietf-tls-ecdhe-mlkem section 3.1, RFC 8446

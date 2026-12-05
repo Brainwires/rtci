@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod signature_hash_algorithm_test;
+#[cfg(test)]
+pub(crate) mod tls12_ecdsa_test;
 
 use std::fmt;
 
@@ -208,6 +210,113 @@ impl SignatureHashAlgorithm {
         self.crypto_scheme()
             .is_ok_and(|scheme| private_key.signing_key.supports(scheme))
     }
+
+    /// DTLS 1.2: the provider schemes this pair stands for. A TLS 1.2 ECDSA pair names a hash
+    /// and leaves the curve to the certificate (RFC 5246 section 7.4.1.4.1; RFC 8422 section
+    /// 5.10), so `(ECDSA, h)` is the scheme of each certificate curve this crate takes with
+    /// `h`; any other pair is its one scheme. (In TLS 1.3 an ECDSA scheme names the curve too,
+    /// RFC 8446 section 4.2.3: [`crypto_scheme`](Self::crypto_scheme).)
+    pub(crate) fn tls12_schemes(&self) -> Vec<crypto::SignatureScheme> {
+        if self.signature == SignatureAlgorithm::Ecdsa {
+            EcdsaCurve::ALL
+                .into_iter()
+                .filter_map(|curve| curve.scheme(self.hash))
+                .collect()
+        } else {
+            self.crypto_scheme().into_iter().collect()
+        }
+    }
+
+    /// DTLS 1.2: the scheme `private_key` signs this pair with: the one of
+    /// [`tls12_schemes`](Self::tls12_schemes) its key supports (for ECDSA, the scheme of its
+    /// curve with this hash).
+    pub(crate) fn tls12_signing_scheme(
+        &self,
+        private_key: &CryptoPrivateKey,
+    ) -> Option<crypto::SignatureScheme> {
+        self.tls12_schemes()
+            .into_iter()
+            .find(|scheme| private_key.signing_key.supports(*scheme))
+    }
+
+    /// DTLS 1.2: whether `private_key` can sign this pair.
+    pub(crate) fn is_compatible_tls12(&self, private_key: &CryptoPrivateKey) -> bool {
+        self.tls12_signing_scheme(private_key).is_some()
+    }
+
+    /// Whether this side may list the pair in signature_algorithms with `crypto`: the provider
+    /// verifies its TLS 1.3 scheme, and, where DTLS 1.2 may be negotiated (`dtls12`), every
+    /// curve the provider verifies ECDSA on at all with this hash, since in TLS 1.2 the peer's
+    /// certificate chooses the curve (RFC 5246 section 7.4.1.4.1: listing a pair says the
+    /// signatures it makes are verified). A pair the provider cannot verify on one of those
+    /// curves is not listed, so the peer never picks it, rather than failing the handshake at
+    /// the signature.
+    pub(crate) fn listed_with(&self, crypto: &dyn crypto::RTCCrypto, dtls12: bool) -> bool {
+        let verifies = |scheme: crypto::SignatureScheme| {
+            crypto.supports(crypto::CryptoAlgorithm::Signature(scheme))
+        };
+        if !self.crypto_scheme().is_ok_and(verifies) {
+            return false;
+        }
+        if !dtls12 || self.signature != SignatureAlgorithm::Ecdsa {
+            return true;
+        }
+        EcdsaCurve::ALL
+            .into_iter()
+            .filter(|curve| curve.verified_by(crypto))
+            .all(|curve| curve.scheme(self.hash).is_some_and(verifies))
+    }
+}
+
+/// The curves of the ECDSA certificate keys this crate verifies and signs with.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum EcdsaCurve {
+    /// secp256r1, OID 1.2.840.10045.3.1.7.
+    P256,
+    /// secp384r1, OID 1.3.132.0.34.
+    P384,
+}
+
+impl EcdsaCurve {
+    pub(crate) const ALL: [EcdsaCurve; 2] = [EcdsaCurve::P256, EcdsaCurve::P384];
+
+    /// The curve named by the parameters of an id-ecPublicKey SubjectPublicKeyInfo (RFC 5480
+    /// section 2.1.1.1), as a dotted OID.
+    pub(crate) fn from_oid(oid: &str) -> Option<Self> {
+        match oid {
+            "1.2.840.10045.3.1.7" => Some(EcdsaCurve::P256),
+            "1.3.132.0.34" => Some(EcdsaCurve::P384),
+            _ => None,
+        }
+    }
+
+    /// The provider scheme of ECDSA on this curve with `hash`, if the provider contract has
+    /// one.
+    pub(crate) fn scheme(self, hash: HashAlgorithm) -> Option<crypto::SignatureScheme> {
+        match (self, hash) {
+            (EcdsaCurve::P256, HashAlgorithm::Sha256) => {
+                Some(crypto::SignatureScheme::EcdsaP256Sha256)
+            }
+            (EcdsaCurve::P256, HashAlgorithm::Sha384) => {
+                Some(crypto::SignatureScheme::EcdsaP256Sha384)
+            }
+            (EcdsaCurve::P384, HashAlgorithm::Sha256) => {
+                Some(crypto::SignatureScheme::EcdsaP384Sha256)
+            }
+            (EcdsaCurve::P384, HashAlgorithm::Sha384) => {
+                Some(crypto::SignatureScheme::EcdsaP384Sha384)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `crypto` verifies ECDSA on this curve with any hash.
+    fn verified_by(self, crypto: &dyn crypto::RTCCrypto) -> bool {
+        [HashAlgorithm::Sha256, HashAlgorithm::Sha384]
+            .into_iter()
+            .filter_map(|hash| self.scheme(hash))
+            .any(|scheme| crypto.supports(crypto::CryptoAlgorithm::Signature(scheme)))
+    }
 }
 
 pub(crate) fn default_signature_schemes() -> Vec<SignatureHashAlgorithm> {
@@ -264,7 +373,7 @@ pub(crate) fn select_signature_scheme(
     private_key: &CryptoPrivateKey,
 ) -> Result<SignatureHashAlgorithm> {
     for ss in sigs {
-        if ss.is_compatible(private_key) {
+        if ss.is_compatible_tls12(private_key) {
             return Ok(*ss);
         }
     }
@@ -297,7 +406,7 @@ pub(crate) fn select_common_signature_scheme(
 ) -> Result<SignatureHashAlgorithm> {
     local
         .iter()
-        .find(|scheme| remote.contains(scheme) && scheme.is_compatible(private_key))
+        .find(|scheme| remote.contains(scheme) && scheme.is_compatible_tls12(private_key))
         .copied()
         .ok_or(Error::ErrNoAvailableSignatureSchemes)
 }

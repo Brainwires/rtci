@@ -20,7 +20,10 @@ features = ["crypto-ring", "crypto-aws-lc-rs", "test-support", "ecdsa-rfc6979"]
 default = ["crypto-ring"]
 crypto-ring = ["dep:ring", "dep:ml-kem", "dep:aes", "dep:ctr", "dep:ccm", "dep:md-5", "dep:sha1", "dep:sha2"]
 crypto-aws-lc-rs = ["dep:aws-lc-rs", "dep:aes", "dep:ctr", "dep:ccm", "dep:md-5", "dep:sha1"]
-test-support = []
+# Test seams: the seeded key exchanges of the ring provider, and an ECDSA test signer that signs
+# P-256 / P-384 with either hash (`test_support`; RustCrypto p256 / p384), which TLS 1.2 allows
+# and neither built-in provider signs. Never in a release graph.
+test-support = ["dep:p256", "dep:p384"]
 # RFC 6979 deterministic ECDSA (P-256 / SHA-256, P-384 / SHA-384) for a signing key that exports
 # its PKCS#8 form: RFC 8446 appendix C.3 (`rfc6979::deterministic_ecdsa`). RustCrypto's p256 and
 # p384, default features off. Off by default.

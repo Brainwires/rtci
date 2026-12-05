@@ -268,7 +268,9 @@ rand.workspace = true
 # The tests, examples and the interop peer run the `StrictRfc` profile, whose deterministic ECDSA
 # (RFC 8446 C.3, `with_deterministic_ecdsa`) needs the RFC 6979 signer: the feature is on for
 # them, while the library's default graph stays without it.
-crypto = { workspace = true, features = ["ecdsa-rfc6979"] }
+# `test-support`: `crypto::test_support::EcdsaTestSigner` for tests/dtls12_ecdsa_hash_rtc2rtc.rs (a
+# P-256 key that signs with SHA-384, which DTLS 1.2 allows and neither built-in provider signs).
+crypto = { workspace = true, features = ["ecdsa-rfc6979", "test-support"] }
 sansio.workspace = true
 shared.workspace = true
 ice.workspace = true

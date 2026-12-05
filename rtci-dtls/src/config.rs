@@ -966,15 +966,12 @@ impl ConfigBuilder {
         }
 
         let sigs: Vec<u16> = self.signature_schemes.iter().map(|x| *x as u16).collect();
+        // A pair is listed only if the provider verifies what it stands for: in DTLS 1.2 an
+        // ECDSA pair on every curve the provider verifies (the peer's certificate picks it).
+        let dtls12 = self.min_version == DtlsVersion::Dtls1_2;
         let local_signature_schemes: Vec<_> = parse_signature_schemes(&sigs, self.insecure_hashes)?
             .into_iter()
-            .filter(|algorithm| {
-                algorithm.crypto_scheme().is_ok_and(|scheme| {
-                    crypto_provider
-                        .crypto()
-                        .supports(crypto::CryptoAlgorithm::Signature(scheme))
-                })
-            })
+            .filter(|algorithm| algorithm.listed_with(crypto_provider.crypto(), dtls12))
             .collect();
 
         let has_non_psk_suites = local_cipher_suites.iter().any(|(_, is_psk)| !is_psk);
@@ -1017,8 +1014,9 @@ impl ConfigBuilder {
                         };
                         signature_family_matches
                             && algorithm
-                                .crypto_scheme()
-                                .is_ok_and(|scheme| signing_key.supports(scheme))
+                                .tls12_schemes()
+                                .into_iter()
+                                .any(|scheme| signing_key.supports(scheme))
                     })
             });
             // A mixed config keeps its psk suites either way, so being left with only those

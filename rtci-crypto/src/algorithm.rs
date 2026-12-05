@@ -178,6 +178,10 @@ pub enum SignatureScheme {
     RsaPssSha384,
     /// RSASSA-PSS with SHA-512 (TLS 1.3 `rsa_pss_rsae_sha512`).
     RsaPssSha512,
+    /// ECDSA P-256 with SHA-384 and ASN.1 DER signatures: the TLS 1.2 pairing of an ECDSA
+    /// signature with a hash other than the curve's (RFC 5246 section 7.4.1.4.1, RFC 8422
+    /// section 5.10), for verification. TLS 1.3 never names it (RFC 8446 section 4.2.3).
+    EcdsaP256Sha384,
 }
 
 /// The encoding of public-key bytes.
