@@ -414,9 +414,12 @@ impl NackGeneratorInterceptor {
                         // The next waits for the retransmission to have had a round trip.
                         Some(last_asked) => {
                             pass == Pass::Every
-                                && self.round_trip_time.is_none_or(|rtt| {
-                                    now.saturating_duration_since(last_asked) >= rtt
-                                })
+                                // DIAG: a repeat no sooner than 100 ms after the last request.
+                                && now.saturating_duration_since(last_asked)
+                                    >= self
+                                        .round_trip_time
+                                        .unwrap_or_default()
+                                        .max(Duration::from_millis(100))
                         }
                     };
                     if due {
