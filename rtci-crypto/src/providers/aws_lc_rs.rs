@@ -504,6 +504,8 @@ impl AeadCipher for AwsLcRsAead {
 const ML_KEM_768_ENCAPSULATION_KEY_LEN: usize = 1184;
 const ML_KEM_768_CIPHERTEXT_LEN: usize = 1088;
 const X25519_LEN: usize = 32;
+/// The ML-KEM-768 secret followed by the X25519 one.
+const X25519MLKEM768_SECRET_LEN: usize = 32 + X25519_LEN;
 
 /// The initiator's half of X25519MLKEM768: an ML-KEM-768 decapsulation key and an X25519
 /// private key. Its share is the encapsulation key followed by the X25519 public key.
@@ -560,7 +562,10 @@ impl HybridKeyExchange {
         let x25519_public = x25519
             .compute_public_key()
             .map_err(|_| Self::failure("key exchange public-key generation failed"))?;
-        let mut secret = kem_secret.as_ref().to_vec();
+        // Allocated at its full length: growing it would move the ML-KEM secret and leave it in
+        // the freed block (`aws_lc_rs_hybrid_secret_erasure.rs`).
+        let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(X25519MLKEM768_SECRET_LEN));
+        secret.extend_from_slice(kem_secret.as_ref());
         agreement::agree(
             &x25519,
             agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519),
@@ -572,7 +577,7 @@ impl HybridKeyExchange {
         )?;
         let mut share = ciphertext.as_ref().to_vec();
         share.extend_from_slice(x25519_public.as_ref());
-        Ok((share, SecretVec::new(secret)))
+        Ok((share, SecretVec::new(std::mem::take(&mut *secret))))
     }
 }
 
@@ -594,7 +599,9 @@ impl ActiveKeyExchange for HybridKeyExchange {
             .decapsulation_key
             .decapsulate(ciphertext.into())
             .map_err(|_| CryptoError::InvalidPublicKey)?;
-        let mut secret = kem_secret.as_ref().to_vec();
+        // Allocated at its full length, as in `respond`.
+        let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(X25519MLKEM768_SECRET_LEN));
+        secret.extend_from_slice(kem_secret.as_ref());
         agreement::agree(
             &self.x25519,
             agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519),
@@ -604,7 +611,7 @@ impl ActiveKeyExchange for HybridKeyExchange {
                 Ok(())
             },
         )?;
-        Ok(SecretVec::new(secret))
+        Ok(SecretVec::new(std::mem::take(&mut *secret)))
     }
 }
 

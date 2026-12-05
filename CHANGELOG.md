@@ -70,6 +70,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the cross-provider test. `docs/crypto-provider-decisions.md`, "SecP384r1MLKEM1024, and which
   hybrid comes first (0.6.7)".
 
+### Security
+
+- **The aws-lc-rs provider's X25519MLKEM768 left its 32-byte ML-KEM shared secret in a freed
+  block of the Rust heap on every exchange** (`train/0.6.7`; RFC 8446 section 7.1,
+  `docs/key-erasure.md`). Both `HybridKeyExchange::respond` and `complete`
+  (`rtci-crypto/src/providers/aws_lc_rs.rs`) started the hybrid secret as
+  `kem_secret.as_ref().to_vec()` (a 32-byte allocation) and appended the X25519 secret to it, so
+  the vector grew into a new block and the old one, the ML-KEM secret still in it, went back to
+  the allocator unerased (whether the system allocator moves it depends on what follows the block;
+  the final `SecretVec` was erased, the abandoned block was not). AWS-LC's own heap check
+  (`aws_lc_heap_erasure.rs`) watches the C heap only, so it could not see this. The secret is now
+  built in a `Zeroizing` buffer allocated at its full 64 bytes, as the ring provider and the new
+  SecP384r1MLKEM1024 do. Every release with the aws-lc-rs X25519MLKEM768 up to 0.6.6 is affected.
+  Test: `rtci-crypto/tests/aws_lc_rs_hybrid_secret_erasure.rs` (a global allocator that copies
+  every block freed during the exchange, with reallocation always an allocation, a copy and a
+  free, so a moved secret is always seen; both hybrids, initiator and responder, both halves of
+  the secret searched; a control in which the old construction is found). Mutation
+  `train-067-mutant-768-realloc` (the old construction) fails it.
+
 ## [0.6.6] - 2026-12-04
 
 A patch release of the 0.6 line with additions only and no API break. DTLS 1.2 verifies an ECDSA
