@@ -2134,12 +2134,13 @@ impl NackResponderInterceptor {
         {
             self.retransmitted_under.pop_front();
         }
-        let under = &self.retransmitted_under;
+        // MUTANT: the target in force read from the backlog rule's history (cleared by a give-up).
+        let targets = &self.targets;
         let in_force_at = |at: Instant| {
-            under
+            targets
                 .iter()
                 .rev()
-                .find(|(sent, _)| *sent == at)
+                .find(|(set, _)| *set <= at)
                 .map(|(_, in_force)| *in_force)
         };
         let before = self.retransmitted.octets;
