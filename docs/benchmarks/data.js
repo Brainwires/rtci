@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796445712380,
+  "lastUpdate": 1796453126541,
   "repoUrl": "https://github.com/Brainwires/rtci",
   "entries": {
     "WebRTC-RS Criterion Benchmarks": [
@@ -35723,6 +35723,978 @@ window.BENCHMARK_DATA = {
             "name": "SCTP/reconfig-every-stream-answers/4000-x200",
             "value": 4812706,
             "range": "± 11296",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "joshguyette@yahoo.com",
+            "name": "Josh Guyette",
+            "username": "nightness"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "86b52d851406039c4b307fb83d74d0ec34baf9d8",
+          "message": "Release 0.6.7 (#95)\n\n* stats: the transport's key exchange group (webrtc-provisional-stats tlsGroup)\n\nRTCStatsReport::tls_group(transport_id) gives the IANA TLS Supported\nGroups description of the DTLS handshake's key exchange: the DTLS 1.3\nkey_share group (RFC 8446 4.2.8; X25519MLKEM768 by default), the DTLS\n1.2 ECDHE curve (RFC 8422 5.4); none without an (EC)DHE exchange.\nrtci-dtls: State::key_exchange_group, NamedCurve::iana_name.\n\nAn accessor, not a field: RTCTransportStats is not non_exhaustive and\nhas only public fields, so a field would break struct literals on the\n0.6 line (cargo-semver-checks constructible_struct_adds_field).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* rustls provider on ring: send the hybrid's X25519 half as a share of its own\n\nRingX25519MlKem768 implements rustls's hybrid_component /\ncomplete_hybrid_component (as rustls's aws-lc-rs X25519MLKEM768 does), so\nthe ClientHello carries the X25519MLKEM768 share and an X25519 share that\nis the hybrid's X25519 key (draft-ietf-tls-hybrid-design 3.2), and a\nclassical-only TLS 1.3 server needs no HelloRetryRequest. rtci-crypto's\nActiveKeyExchange gains the provided methods classical_component and\ncomplete_classical_component, implemented by the ring hybrid.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* ECDSA P-384 certificate keys: import on both providers, accept in from_key_pair\n\nrcgen 0.14.11's KeyPair::generate() returns a P-384 key, which\nCryptoPrivateKey::from_key_pair and RTCCertificate::from_key_pair refused.\nring and aws-lc-rs now import an ECDSA P-384 PKCS#8 key and sign\necdsa_secp384r1_sha384 with it; the DTLS signature lists already offered\nECDSA/SHA-384 after ECDSA/SHA-256. Generation stays on P-256 (RFC 8827\n6.5); the fingerprint is the certificate's SHA-256 hash.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs: P-384 row, browsers not checked\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs(key erasure): the process search's exact-range exclusion and its measurement\n\nfix/maps-merge (114aa499e) shipped in 0.6.2 without an entry. Run\n47119106974 (300 reps each, qemu no-AES-NI CPU): base 300/300, fix\n300/300 with no unreadable page, and every fix run reported the stack's\nmaps line holding 5 MiB (the worker's stack included), which the old\nsearch skipped. Recorded in the CHANGELOG and docs/key-erasure.md.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* docs(key erasure): the MERGED geometry is from one kept run\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* tests: clippy vec_init_then_push on the cfg-gated provider lists (repo precedent)\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* DTLS 1.2: verify ECDSA with the certificate's curve and the pair's hash\n\nRFC 5246 7.4.1.4.1 / RFC 8422 5.10: a TLS 1.2 ECDSA pair names the hash;\nthe curve is the certificate's. The verifier took (ECDSA, SHA-384) to be\nP-384 (the TLS 1.3 meaning) and refused a P-256 key's SHA-384 signature,\nand guessed P-384/SHA-256 from the key length. Now the curve comes from\nthe SPKI parameters (RFC 5480 2.1.1.1) and the hash from the pair.\n\nrtci-crypto gains SignatureScheme::EcdsaP256Sha384 (non_exhaustive enum,\nappended), verified by ring and aws-lc-rs. A pair is listed only if the\nprovider verifies its hash on every curve it verifies ECDSA on (when DTLS\n1.2 is in range), so an unverifiable combination is never offered. DTLS\n1.2 signing uses the key's curve with the pair's hash. DTLS 1.3 is\nunchanged; a mismatched 1.3 scheme is refused (decrypt_error), tested.\nTest signer: rtci_crypto::test_support::EcdsaTestSigner (p256/p384 behind\ntest-support, so the crypto boundary holds).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* CHANGELOG: the cross-hash tests' signer is rtci-crypto's test_support\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* audit: RFC 5246 7.4.1.4.1 curve-from-certificate and RFC 8422 5.10 ECDSA hash rows; RFC 8446 rows the train touches\n\nrfc5246.md: RFC5246-7.4.1.4.1-5 (a listed pair is one this side accepts;\nan ECDSA pair names the hash, the curve is the certificate's) and\nRFC5246-8422-5.10-2 (ECDSA over the pair's hash), both tested with\ntheir tests named. rfc8446.md: 4.2.3-22 names the 0.6.6 fix and its\ntests (the row had cited the one P-384/SHA-256 case that worked);\n4.2.3-1 adds the P-384 and the DTLS 1.3 mismatch tests; 4.2.8-5 records\nthe rustls group's X25519 reuse, which draft-ietf-tls-hybrid-design-16\nsection 3.2 permits (outside the DTLS 1.3 table's scope).\nCOUNTS.md, OPEN-MUST.md and README's status table regenerated\n(MUST 5231 -> 5233, all tested).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Release 0.6.6\n\nCHANGELOG: [Unreleased] becomes [0.6.6] (2026-12-04) with a summary and a fresh empty\n[Unreleased]: DTLS 1.2 ECDSA verified with the certificate's curve and the named hash\n(mutant train-066-mutant-sig-curve), ECDSA P-384 key import (train-066-mutant-p384), the\nhybrid's X25519 half as a key share of its own in the rustls provider on ring\n(train-066-mutant-hybrid-share), tlsGroup through RTCStatsReport::tls_group\n(train-066-mutant-group), the key-erasure search's measurement recorded. Version 0.6.6 in\nthe workspace, rtci-video, examples/stream-driver and the layers peer's lock file; README\nrelease note; FORK.md; releasing note.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* test: from_key_pair accepts P-384 now; the unsupported-key test uses P-521 (aws-lc-rs backend, where rcgen can make one)\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* SecP384r1MLKEM1024 (RFC 10024, 0x11ED) on both providers, in DTLS 1.3 and the rustls providers; prefer_post_quantum_1024 puts it first\n\nThe higher-level hybrid of RFC 10024: P-384 ECDH and ML-KEM-1024, client share\nP-384 point || ek (1665 bytes), server share P-384 point || ct (1665), secret\nP-384 x || ML-KEM ss (80; ECDH part first, sections 4.1 to 4.3).\n\n- rtci-crypto: KeyExchangeAlgorithm::SecP384r1MlKem1024 (non_exhaustive enum).\n  ring: ring P-384 + RustCrypto ml-kem MlKem1024, P-384 classical component,\n  test-support seeds. aws-lc-rs: AWS-LC P-384 + kem::ML_KEM_1024 composed\n  (aws-lc-rs has no such hybrid). Conformance check covers both hybrids.\n- rtci-dtls: NamedCurve::SecP384r1MlKem1024 (\"SecP384r1MLKEM1024\"),\n  ConfigBuilder::with_prefer_post_quantum_1024. Default groups\n  [X25519MLKEM768, SecP384r1MLKEM1024, P-256, X25519, P-384], shares 768 and\n  P-256 (1024 listed without a share); preferring: 1024 first, shares 1024\n  and 768. Server rule unchanged (first client group with a share, else HRR).\n- rustls_provider: SECP384R1MLKEM1024 (ring), AWS_LC_RS_SECP384R1MLKEM1024,\n  default lists add 1024 second; *_prefer_post_quantum_1024 providers whose\n  first group carries an X25519MLKEM768 share as its hybrid_component.\n  Module now also built on aws-lc-rs; TURN over TLS takes its providers.\n- rtci: SettingEngineBuilder::with_prefer_post_quantum_1024 (DTLS, TURN over\n  DTLS, TURN over TLS); behaviour-profile entry (left alone, EngineOnly).\n- Tests: ACVP ML-KEM-1024 keyGen/encap/key-check KATs (scripts/acvp-ml-kem-1024.py\n  from the raw files) with RFC 5903 8.2, cross-provider, key residue (ring and\n  AWS-LC), DTLS matrix with HRR and ClientHello sizes, hello-loss with a\n  three-datagram ClientHello, rustls matrix, rtc2rtc tlsGroup.\n- Docs: CHANGELOG, crypto-provider-decisions, key-erasure, vectors.tsv,\n  RFC 8446 4.2.8 audit evidence, README.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* aws-lc-rs X25519MLKEM768: build the hybrid secret at full length (no freed copy of the ML-KEM secret)\n\nHybridKeyExchange::respond and complete started the secret as\nkem_secret.as_ref().to_vec() (32 bytes) and appended the X25519 secret: the\ngrowth moved it and freed the old block with the ML-KEM secret in it. Now a\nZeroizing buffer of the full 64 bytes, as ring and SecP384r1MLKEM1024 do.\n\nTest: rtci-crypto/tests/aws_lc_rs_hybrid_secret_erasure.rs, a recording\nglobal allocator (realloc = alloc + copy + free, so a moved secret is always\nseen) searching freed Rust blocks for both halves of both hybrids' secrets,\nwith a control for the old construction. CHANGELOG Security; key-erasure row.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* ClientHello sizes: the preferring ClientHello is 1600 bytes longer (not 1633); exact wire assertion\n\n(4 + 1665) - (4 + 65) = 1600. The wire difference is the body difference plus each\nfurther datagram's 13-byte record and 12-byte fragment headers, now asserted exactly.\nMeasured on CI (ring): default 1422-byte body, 1472 on the wire, 2 datagrams;\npreferring 3022 and 3097, 3 datagrams. CHANGELOG, crypto-provider-decisions and the\nsetting's documentation corrected.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* RFC 10024 4.2 alerts: illegal_parameter for a refused hybrid share, internal_error otherwise\n\nDTLS 1.3 sent illegal_parameter for every key exchange failure. A refused peer share\n(wrong length, failed FIPS 203 7.2 key check, invalid ECDHE part) now gives\nshared::Error::ErrInvalidKeyShare (new, additive) and illegal_parameter; anything else\n(randomness, a decapsulation failing for another reason) internal_error. aws-lc-rs\nreports a decapsulation failure after the length check as CryptoError::Provider.\n\nTests (both hybrids): client shares failing the key check / of the wrong length /\nwith an invalid ECDHE part; server shares of the wrong ciphertext length / invalid\nECDHE part; a provider whose hybrid completion fails -> internal_error. rustls\ngroups map the same refusals to InvalidKeyShare (rustls answers illegal_parameter).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Audit: RFC 10024 clause table (16 rows; counts regenerated)\n\nThe share and secret definitions of sections 4.1 to 4.3 and the six keyword clauses of\n4.2 and 4.3, for X25519MLKEM768 and SecP384r1MLKEM1024 (SecP256r1MLKEM768 not\nimplemented: n/a). RFC10024-4.3-3 tested (mutation train-067-mutant-1024-combiner,\nrun 47476980380). Ten rows untested, class B, until the runs of the pushed mutants\n(768-layout, 1024-layout, 768-combiner, kex-alert, codepoints) are recorded;\nRFC10024-4.2-6 partial, class E: rustls sends illegal_parameter for every key\nexchange error, so a decapsulation failing otherwise is not an internal_error on the\nTLS path. COUNTS.md, OPEN-MUST.md, open-must.tsv, README status regenerated.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Audit: RFC 10024 mutation runs recorded; ten rows tested (1 open MUST: the rustls alert, class E)\n\nRuns (agent-test, expect fail, each failed its predicted tests): 768-layout 47478337535,\n1024-layout 47478335169, kex-alert 47478332409, 768-combiner 47478340363, codepoints\n47478344117 (and 1024-combiner 47476980380, 1024-order 47476977250, 768-realloc\n47478329447). rfc10024.md notes and verdicts, key-erasure.md, open-must.tsv, CHANGELOG;\nCOUNTS.md, OPEN-MUST.md and the README status regenerated.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n* Release 0.6.7\n\nCHANGELOG: [Unreleased] becomes [0.6.7] (2026-12-04) with a summary and a fresh empty\n[Unreleased]: SecP384r1MLKEM1024 (RFC 10024, 0x11ED) on both providers, X25519MLKEM768\nstill first, with_prefer_post_quantum_1024 (mutants train-067-mutant-1024-order\n47476977250, -1024-combiner 47476980380, -1024-layout 47478335169, -768-layout\n47478337535, -768-combiner 47478340363, -codepoints 47478344117); RFC 10024 4.2 alerts in\nDTLS 1.3 (-kex-alert 47478332409); the aws-lc-rs X25519MLKEM768 secret no longer left in a\nfreed block (-768-realloc 47478329447); the RFC 10024 audit table. Version 0.6.7 in the\nworkspace, rtci-video, examples/stream-driver and the layers peer's lock file; README\nrelease note; FORK.md; releasing note (default ClientHello +2 bytes, prefer-1024 sizes).\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-12-05T00:12:50-06:00",
+          "tree_id": "413fce07a7122c2254009fc0ef15339aa830b80d",
+          "url": "https://github.com/Brainwires/rtci/commit/86b52d851406039c4b307fb83d74d0ec34baf9d8"
+        },
+        "date": 1796453125842,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "RTP/MarshalTo",
+            "value": 20,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTP/Marshal",
+            "value": 37,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTP/Unmarshal",
+            "value": 129,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport MarshalTo",
+            "value": 12,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport Marshal",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SenderReport Unmarshal",
+            "value": 88,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport MarshalTo",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport Marshal",
+            "value": 26,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/ReceiverReport Unmarshal",
+            "value": 88,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication MarshalTo",
+            "value": 1,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication Marshal",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/PictureLossIndication Unmarshal",
+            "value": 63,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack MarshalTo",
+            "value": 4,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack Marshal",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/TransportLayerNack Unmarshal",
+            "value": 76,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye MarshalTo",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye Marshal",
+            "value": 27,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Goodbye Unmarshal",
+            "value": 103,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription MarshalTo",
+            "value": 52,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription Marshal",
+            "value": 72,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/SourceDescription Unmarshal",
+            "value": 142,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Compound Unmarshal",
+            "value": 172,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "RTCP/Compound Marshal",
+            "value": 38,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMappedAddress_AddTo",
+            "value": 40,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkAlternateServer_AddTo",
+            "value": 42,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_GetNotFound",
+            "value": 3,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_Get",
+            "value": 12,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCode_AddTo",
+            "value": 66,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCodeAttribute_AddTo",
+            "value": 50,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkErrorCodeAttribute_GetFrom",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkFingerprint_AddTo",
+            "value": 47,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkFingerprint_Check",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkBuildOverhead/Build",
+            "value": 191,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkBuildOverhead/Raw",
+            "value": 132,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageIntegrity_AddTo",
+            "value": 233,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageIntegrity_Check",
+            "value": 227,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_Write",
+            "value": 34,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageType_Value",
+            "value": 0,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_WriteTo",
+            "value": 3,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_ReadFrom",
+            "value": 25,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_ReadBytes",
+            "value": 9,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkIsMessage",
+            "value": 0,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_NewTransactionID",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageFull",
+            "value": 157,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessageFullHardcore",
+            "value": 63,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_WriteHeader",
+            "value": 2,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_CloneTo",
+            "value": 46,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkMessage_AddTo",
+            "value": 1,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkDecode",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUsername_AddTo",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUsername_GetFrom",
+            "value": 17,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_AddTo",
+            "value": 30,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_AddTo_BadLength",
+            "value": 4,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkNonce_GetFrom",
+            "value": 19,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUnknownAttributes/AddTo",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkUnknownAttributes/GetFrom",
+            "value": 15,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXOR",
+            "value": 21,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXORMappedAddress_AddTo",
+            "value": 39,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "STUN/BenchmarkXORMappedAddress_GetFrom",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SDP/Marshal",
+            "value": 1492,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SDP/Unmarshal",
+            "value": 3909,
+            "range": "± 23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP",
+            "value": 1075,
+            "range": "± 14",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP",
+            "value": 1090,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTCP",
+            "value": 198,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTCP",
+            "value": 231,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AEAD-AES-128-GCM/ring",
+            "value": 362,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AEAD-AES-128-GCM/ring",
+            "value": 336,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-again/AEAD-AES-128-GCM/ring",
+            "value": 353,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AEAD-AES-128-GCM/ring",
+            "value": 223,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AEAD-AES-128-GCM/ring",
+            "value": 205,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AEAD-AES-256-GCM/ring",
+            "value": 378,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AEAD-AES-256-GCM/ring",
+            "value": 352,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AEAD-AES-256-GCM/ring",
+            "value": 229,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AEAD-AES-256-GCM/ring",
+            "value": 210,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1057,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1086,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-again/AES-CM-HMAC-SHA1-80/ring",
+            "value": 1032,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Encrypt/RTP-160B/AES-CM-HMAC-SHA1-80/ring",
+            "value": 325,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Decrypt/RTP-160B/AES-CM-HMAC-SHA1-80/ring",
+            "value": 339,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Setup/AES-128-CM-HMAC-SHA1-80/ring",
+            "value": 2973,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SRTP/Setup/AEAD-AES-128-GCM/ring",
+            "value": 2078,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkIsChannelData",
+            "value": 1,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelData_Encode",
+            "value": 4,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelData_Decode",
+            "value": 24,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelNumber/AddTo",
+            "value": 30,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkChannelNumber/GetFrom",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkData/AddTo",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkData/AddToRaw",
+            "value": 29,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkLifetime/AddTo",
+            "value": 31,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "TURN/BenchmarkLifetime/GetFrom",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Media/Buffer/Interleaved to Deinterleaved",
+            "value": 219652,
+            "range": "± 743",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Media/Buffer/Deinterleaved to Interleaved",
+            "value": 219087,
+            "range": "± 519",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-GCM/ring",
+            "value": 1492,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-GCM/ring",
+            "value": 267,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-GCM/ring",
+            "value": 277,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-256-CBC/ring",
+            "value": 1928,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-256-CBC/ring",
+            "value": 3189,
+            "range": "± 70",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-256-CBC/ring",
+            "value": 2684,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-CCM/ring",
+            "value": 1106,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-CCM/ring",
+            "value": 1612,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-CCM/ring",
+            "value": 1641,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/AES-128-CCM-8/ring",
+            "value": 1102,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/AES-128-CCM-8/ring",
+            "value": 1603,
+            "range": "± 17",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/AES-128-CCM-8/ring",
+            "value": 1627,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Setup/CHACHA20-POLY1305/ring",
+            "value": 1211,
+            "range": "± 10",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Encrypt/CHACHA20-POLY1305/ring",
+            "value": 792,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Decrypt/CHACHA20-POLY1305/ring",
+            "value": 806,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Record/DTLS-1.3/AES-128-GCM/ring",
+            "value": 1246,
+            "range": "± 11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Record/DTLS-1.3/CHACHA20-POLY1305/ring",
+            "value": 2348,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "DTLS/Handshake/DTLS-1.2/ring",
+            "value": 344030,
+            "range": "± 1548",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Pacer/write+poll",
+            "value": 92,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/buffer",
+            "value": 131,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/buffer+answer",
+            "value": 1320,
+            "range": "± 84",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/NackResponder/nack-75-full-memory",
+            "value": 547894,
+            "range": "± 22068",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Gcc/feedback-10",
+            "value": 2179,
+            "range": "± 76",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "Interceptor/Ulpfec/encode-10x1200",
+            "value": 2023,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/unordered-4096",
+            "value": 684254,
+            "range": "± 9086",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/unordered-16384",
+            "value": 2863714,
+            "range": "± 101065",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/ordered-4096",
+            "value": 835152,
+            "range": "± 10207",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-reverse-fragments/ordered-16384",
+            "value": 3466062,
+            "range": "± 55858",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/ordered-4096",
+            "value": 598159,
+            "range": "± 3082",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/ordered-16384",
+            "value": 2577060,
+            "range": "± 33843",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/unordered-4096",
+            "value": 578790,
+            "range": "± 4394",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/unordered-16384",
+            "value": 2431928,
+            "range": "± 55922",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/idata-4096",
+            "value": 1418455,
+            "range": "± 13614",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-run/idata-16384",
+            "value": 6100766,
+            "range": "± 138534",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/unordered-4096",
+            "value": 2844632,
+            "range": "± 41044",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/unordered-16384",
+            "value": 12845263,
+            "range": "± 159594",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/idata-4096",
+            "value": 9017233,
+            "range": "± 281733",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/idata-16384",
+            "value": 42319350,
+            "range": "± 451110",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/ordered-4096",
+            "value": 7780803,
+            "range": "± 267205",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/part-candidate-messages/ordered-16384",
+            "value": 40073620,
+            "range": "± 525135",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/orphan-looks/4096",
+            "value": 7347504,
+            "range": "± 323554",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/renege-largest/4096",
+            "value": 5175043,
+            "range": "± 255804",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/orphan-looks/16384",
+            "value": 34538943,
+            "range": "± 513980",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/renege-largest/16384",
+            "value": 30341267,
+            "range": "± 909169",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/repeat-2000-x1000",
+            "value": 969300,
+            "range": "± 11070",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/repeat-8000-x1000",
+            "value": 3632111,
+            "range": "± 118081",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/top-down-2000-x1000",
+            "value": 1241109,
+            "range": "± 17333",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-pattern/top-down-8000-x1000",
+            "value": 4223959,
+            "range": "± 153555",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/forward-tsn-streams/1000-x1000",
+            "value": 1265115,
+            "range": "± 48852",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/forward-tsn-streams/4000-x1000",
+            "value": 7984952,
+            "range": "± 718715",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-performed-with-held/1024-x256",
+            "value": 351520,
+            "range": "± 1379",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-performed-with-held/4096-x256",
+            "value": 982988,
+            "range": "± 9531",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-data-past-requests/64x4000-1024",
+            "value": 2892714,
+            "range": "± 43524",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-data-past-requests/64x4000-4096",
+            "value": 5491833,
+            "range": "± 103356",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/middle-4096",
+            "value": 367325,
+            "range": "± 2278",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/middle-16384",
+            "value": 1534927,
+            "range": "± 14031",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/alternate-4096",
+            "value": 2747105,
+            "range": "± 96825",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/recv-gap-blocks/alternate-16384",
+            "value": 11420209,
+            "range": "± 299877",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-duplicate-tsns/1000-x300",
+            "value": 961,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-duplicate-tsns/4000-x300",
+            "value": 960,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-overlapping-blocks/1000-x300",
+            "value": 3856,
+            "range": "± 43",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/sack-overlapping-blocks/4000-x300",
+            "value": 3866,
+            "range": "± 38",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-kept/4000-x1",
+            "value": 7949986,
+            "range": "± 731854",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-kept/4000-x60",
+            "value": 7336136,
+            "range": "± 645474",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-answers/8-x200",
+            "value": 335734,
+            "range": "± 1412",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "SCTP/reconfig-every-stream-answers/4000-x200",
+            "value": 7558493,
+            "range": "± 881593",
             "unit": "ns/iter"
           }
         ]
