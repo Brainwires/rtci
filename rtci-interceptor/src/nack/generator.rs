@@ -499,7 +499,7 @@ impl NackGeneratorInterceptor {
                 (None, None) => None,
                 (rtt, repaired_in) => Some(
                     rtt.map_or(Duration::ZERO, |rtt| {
-                        rtt + timing.map_or(Duration::ZERO, RepairTiming::queue)
+                        rtt + timing.map_or(Duration::ZERO, |_| Duration::ZERO) // MUTANT
                     })
                     .max(repaired_in.unwrap_or_default()),
                 ),
