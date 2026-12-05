@@ -411,7 +411,9 @@ impl DTLSConn {
                 .peer_certificates
                 .clone_from(&v13.peer_certificates);
             self.state.srtp_protection_profile = v13.srtp_profile;
-            self.state.key_exchange_group = v13.key_exchange_group;
+            // MUTANT: the group offered first, not the one the handshake used.
+            let _ = v13.key_exchange_group;
+            self.state.key_exchange_group = v13.cfg.local_tls13_groups.first().copied();
             self.state
                 .application_protocol
                 .clone_from(&v13.application_protocol);
