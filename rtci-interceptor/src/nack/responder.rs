@@ -1143,6 +1143,10 @@ pub struct NackResponderInterceptor {
     repair_backlog_bound: Option<Duration>,
     /// See [`NackResponderBuilder::with_probe_padding`].
     probe_padding: bool,
+    /// The target each retransmission still in the window was sent under, by when it was
+    /// sent: kept apart from `targets`, which a give-up forgets (the backlog rule starts over),
+    /// while the rate a retransmission was sent at stays what it was.
+    retransmitted_under: VecDeque<(Instant, f64)>,
     /// The targets set within [`COLLAPSE_LOOK_BACK`] (and the one in force before), oldest
     /// first; cleared when repairs are given up.
     targets: VecDeque<(Instant, f64)>,
@@ -1185,6 +1189,7 @@ impl NackResponderInterceptor {
             max_repair_age: Some(MAX_REPAIR_AGE),
             repair_backlog_bound: Some(REPAIR_BACKLOG_BOUND),
             probe_padding: true,
+            retransmitted_under: VecDeque::new(),
             targets: VecDeque::new(),
             reserve_since: None,
         }
@@ -1559,6 +1564,10 @@ impl NackResponderInterceptor {
                 original_packet.clone()
             };
         self.retransmitted.add(now, size);
+        // The target it was sent under, for `uncharge_collapsed`.
+        if let Some(target) = self.target_bps {
+            self.retransmitted_under.push_back((now, target));
+        }
         self.release_at = None;
 
         // Tagged so a send history downstream counts it as new bytes on the wire rather
@@ -2105,8 +2114,8 @@ impl NackResponderInterceptor {
 
     /// RFC 4588 section 7 holds the originals and the retransmissions to the acceptable rate
     /// when they are sent. A retransmission sent under a target the congestion controller has
-    /// since collapsed from (`target` at most [`COLLAPSE_AT`] of the one in force when it was
-    /// sent, as far as [`COLLAPSE_LOOK_BACK`] remembers) kept to the rate of its time: it no
+    /// since collapsed from (`target` at most [`COLLAPSE_AT`] of the one it was sent under,
+    /// which is recorded with it and survives a give-up) kept to the rate of its time: it no
     /// longer counts against the rate window under the new target. Counted, a burst of repairs
     /// made just before a collapse (and lost in the queue that the collapse filled) took the
     /// whole window under the lower target, and the repairs of the key frame that answered the
@@ -2116,12 +2125,21 @@ impl NackResponderInterceptor {
         if self.rate_limit != RetransmissionRateLimit::WithinTarget || target <= 0.0 {
             return;
         }
-        let targets = &self.targets;
+        // What the window no longer holds needs no record.
+        let oldest = self.retransmitted.sent.front().map(|(at, _)| *at);
+        while self
+            .retransmitted_under
+            .front()
+            .is_some_and(|(at, _)| oldest.is_none_or(|oldest| *at < oldest))
+        {
+            self.retransmitted_under.pop_front();
+        }
+        let under = &self.retransmitted_under;
         let in_force_at = |at: Instant| {
-            targets
+            under
                 .iter()
                 .rev()
-                .find(|(set, _)| *set <= at)
+                .find(|(sent, _)| *sent == at)
                 .map(|(_, in_force)| *in_force)
         };
         let before = self.retransmitted.octets;

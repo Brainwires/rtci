@@ -903,3 +903,93 @@ fn a_key_frame_request_drops_the_requests_waiting_for_room() {
         "a later request leaves"
     );
 }
+
+/// Writes originals `range` of [`SSRC`], `spacing` apart from `base` (the first at
+/// `base + spacing * range.start`).
+fn write_spaced(
+    chain: &mut impl Interceptor,
+    base: Instant,
+    spacing: Duration,
+    range: std::ops::Range<u16>,
+) {
+    for sequence_number in range {
+        chain
+            .handle_write(TaggedPacket {
+                now: base + spacing * u32::from(sequence_number),
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+                    header: rtp::header::Header {
+                        version: 2,
+                        payload_type: 96,
+                        sequence_number,
+                        ssrc: SSRC,
+                        ..Default::default()
+                    },
+                    payload: vec![0u8; PAYLOAD].into(),
+                })),
+            })
+            .unwrap();
+    }
+    while chain.poll_write().is_some() {}
+}
+
+/// The target a retransmission was sent under stays what it was across a give-up (which
+/// forgets the targets the backlog rule looks back on). Repairs leave at 2 Mbit/s; the target
+/// then falls to 1.05 Mbit/s with a backlog of two seconds of it, which is given up for a key
+/// frame; the key frame is written, and when the target falls to 400 kbit/s (under half of 2
+/// Mbit/s) the repairs sent at 2 Mbit/s no longer count, and the key frame's lost packet leaves
+/// at once. Counted (the give-up having forgotten what they were sent under), they took the
+/// window, and the key frame's repair waited for them to leave it
+/// (`cap/nopacer/gap300/up/q100/rl0`, seed 11).
+#[test]
+fn repairs_sent_before_a_give_up_leave_the_window_when_the_target_halves_from_theirs() {
+    let base = Instant::now();
+    let mut chain = responder(NackResponderBuilder::new());
+    write_spaced(&mut chain, base, Duration::from_millis(2), 0..300);
+    let ms = |ms: u64| base + Duration::from_millis(ms);
+    let burst: Vec<u16> = (0..20).collect();
+    assert_eq!(20, nack(&mut chain, ms(600), &burst, Some(5_000_000.0)));
+    let at_two_megabits: Vec<u16> = (20..30).collect();
+    let made = nack(&mut chain, ms(610), &at_two_megabits, Some(2_000_000.0));
+    assert!(made > 0, "repairs leave at 2 Mbit/s");
+    // Two seconds of 1.05 Mbit/s waiting, after the target fell from 5 Mbit/s: given up.
+    let backlog: Vec<u16> = (30..300).collect();
+    read_nack(&mut chain, ms(620), &backlog, Some(1_050_000.0), None);
+    let mut given_up = false;
+    while let Some(tagged) = chain.poll_read() {
+        if let Packet::Rtcp(packets) = &tagged.message.packet {
+            given_up |= packets.iter().any(|packet| {
+                packet
+                    .as_any()
+                    .is::<rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+            });
+        }
+    }
+    assert_eq!(0, drain(&mut chain).retransmitted, "none of the backlog");
+    assert!(given_up, "the backlog is given up for a key frame");
+    // The key frame.
+    for sequence_number in 300..306u16 {
+        chain
+            .handle_write(TaggedPacket {
+                now: ms(630),
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+                    header: rtp::header::Header {
+                        version: 2,
+                        payload_type: 96,
+                        sequence_number,
+                        ssrc: SSRC,
+                        ..Default::default()
+                    },
+                    payload: vec![0u8; PAYLOAD].into(),
+                })),
+            })
+            .unwrap();
+    }
+    while chain.poll_write().is_some() {}
+    assert_eq!(
+        1,
+        nack(&mut chain, ms(650), &[302], Some(400_000.0)),
+        "the key frame's repair leaves at once"
+    );
+}

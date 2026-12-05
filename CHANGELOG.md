@@ -62,12 +62,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`cap/nopacer/gap300/up/q100/rl0`: max_age 0.80 -> 1.68 s on the branch before this
   change, every run one more PLI and key frame; trace: NACKs received kept rising while no
   retransmission left for 0.9 s). A retransmission now counts only while the target is more
-  than half the one in force when it was sent (`COLLAPSE_AT`, remembered as far as
-  `COLLAPSE_LOOK_BACK`). libwebrtc has no such window on video (no
+  than half the one it was sent under (`COLLAPSE_AT`; the target is recorded with each
+  retransmission and survives a give-up, which forgets the targets the backlog rule looks back
+  on: read from that history instead, the repairs made before a give-up stayed charged and
+  the key frame's repair after it waited for them, seed 11 of the cell). libwebrtc has no such window on video (no
   `retransmission_rate_limiter` in `call/rtp_video_sender.cc` @ a222406d); its packet history
   refuses only a copy still in the pacer or one resent within a round trip, which the
   responder has (`in_pacer`, 20 ms). Test:
-  `rtci-interceptor/tests/nack_retransmission_rate.rs::repairs_sent_before_a_collapse_leave_the_window_to_the_repairs_after_it`.
+  `rtci-interceptor/tests/nack_retransmission_rate.rs::{repairs_sent_before_a_collapse_leave_the_window_to_the_repairs_after_it,
+  repairs_sent_before_a_give_up_leave_the_window_when_the_target_halves_from_theirs}`.
   Performance: nack-first-at-once
 - **A key-frame request from the receiver drops the repairs still waiting for room**
   (`fix/nack-reordering`; RFC 4585 6.3.1, RFC 5104 4.3.1, RFC 4588 section 7). A PLI or FIR
