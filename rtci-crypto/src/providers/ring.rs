@@ -823,8 +823,9 @@ impl RingP384MlKem1024KeyExchange {
         let decapsulation_key = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(*seed);
         let encapsulation_key = decapsulation_key.encapsulation_key().to_bytes();
         let mut share = Vec::with_capacity(P384_POINT_LEN + ML_KEM_1024_ENCAPSULATION_KEY_LEN);
-        share.extend_from_slice(p384_public.as_ref());
+        // MUTANT train-067-mutant-1024-layout: the ML-KEM part first.
         share.extend_from_slice(encapsulation_key.as_slice());
+        share.extend_from_slice(p384_public.as_ref());
         Ok(Box::new(Self {
             p384: ErasedOnDrop::new(p384),
             decapsulation_key,
@@ -842,7 +843,7 @@ impl RingP384MlKem1024KeyExchange {
         if peer_share.len() != P384_POINT_LEN + ML_KEM_1024_ENCAPSULATION_KEY_LEN {
             return Err(CryptoError::InvalidPublicKey);
         }
-        let (peer_p384, encapsulation_key) = peer_share.split_at(P384_POINT_LEN);
+        let (encapsulation_key, peer_p384) = peer_share.split_at(ML_KEM_1024_ENCAPSULATION_KEY_LEN);
         // `EncapsulationKey::new` checks the encoding (FIPS 203 section 7.2, the modulus check
         // of each coefficient; RFC 10024 section 4.2).
         let encapsulation_key: &ml_kem::Key<ml_kem::EncapsulationKey<MlKem1024>> =
@@ -871,8 +872,8 @@ impl RingP384MlKem1024KeyExchange {
         secret.extend_from_slice(kem_secret.as_slice());
         kem_secret.as_mut_slice().zeroize();
         let mut share = Vec::with_capacity(P384_POINT_LEN + ML_KEM_1024_CIPHERTEXT_LEN);
-        share.extend_from_slice(p384_public.as_ref());
         share.extend_from_slice(ciphertext.as_slice());
+        share.extend_from_slice(p384_public.as_ref());
         Ok((share, SecretVec::new(std::mem::take(&mut *secret))))
     }
 }
@@ -892,7 +893,7 @@ impl ActiveKeyExchange for RingP384MlKem1024KeyExchange {
             return Err(CryptoError::InvalidPublicKey);
         }
         let this = *self;
-        let (peer_p384, ciphertext) = peer_share.split_at(P384_POINT_LEN);
+        let (ciphertext, peer_p384) = peer_share.split_at(ML_KEM_1024_CIPHERTEXT_LEN);
         let ciphertext: &ml_kem::Ciphertext<MlKem1024> = ciphertext
             .try_into()
             .map_err(|_| CryptoError::InvalidPublicKey)?;
@@ -914,7 +915,10 @@ impl ActiveKeyExchange for RingP384MlKem1024KeyExchange {
     /// 4.1), and the same key answers a peer that chose secp384r1 alone
     /// (draft-ietf-tls-hybrid-design section 3.2).
     fn classical_component(&self) -> Option<(KeyExchangeAlgorithm, &[u8])> {
-        Some((KeyExchangeAlgorithm::P384, &self.share[..P384_POINT_LEN]))
+        Some((
+            KeyExchangeAlgorithm::P384,
+            &self.share[ML_KEM_1024_ENCAPSULATION_KEY_LEN..],
+        ))
     }
 
     /// P-384 with the peer's P-384 public key; the ML-KEM decapsulation key is dropped
