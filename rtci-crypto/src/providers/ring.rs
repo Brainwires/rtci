@@ -857,10 +857,11 @@ impl RingP384MlKem1024KeyExchange {
             CryptoError::Provider("key exchange public-key generation failed".into())
         })?;
         let mut secret = Zeroizing::new(Vec::with_capacity(48 + 32));
+        let mut p384_part = Zeroizing::new(Vec::with_capacity(48));
         // ring checks the peer's point (uncompressed, on the curve; RFC 8446 section 4.2.8.2).
         let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P384, peer_p384);
         agreement::agree_ephemeral(p384, &peer, |p384_secret| {
-            secret.extend_from_slice(p384_secret);
+            p384_part.extend_from_slice(p384_secret);
         })
         .map_err(|_| CryptoError::InvalidPublicKey)?;
         let mut m = Zeroizing::new(ml_kem::B32::default());
@@ -868,8 +869,10 @@ impl RingP384MlKem1024KeyExchange {
         rng.fill(m.as_mut_slice())
             .map_err(|_| CryptoError::RandomnessFailed)?;
         let (ciphertext, mut kem_secret) = encapsulation_key.encapsulate_deterministic(&m);
+        // MUTANT train-067-mutant-1024-combiner: the ML-KEM secret first.
         secret.extend_from_slice(kem_secret.as_slice());
         kem_secret.as_mut_slice().zeroize();
+        secret.extend_from_slice(&p384_part);
         let mut share = Vec::with_capacity(P384_POINT_LEN + ML_KEM_1024_CIPHERTEXT_LEN);
         share.extend_from_slice(p384_public.as_ref());
         share.extend_from_slice(ciphertext.as_slice());
@@ -897,16 +900,19 @@ impl ActiveKeyExchange for RingP384MlKem1024KeyExchange {
             .try_into()
             .map_err(|_| CryptoError::InvalidPublicKey)?;
         let mut secret = Zeroizing::new(Vec::with_capacity(48 + 32));
+        let mut p384_part = Zeroizing::new(Vec::with_capacity(48));
         let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P384, peer_p384);
         agreement::agree_ephemeral(this.p384.into_inner(), &peer, |p384_secret| {
-            secret.extend_from_slice(p384_secret);
+            p384_part.extend_from_slice(p384_secret);
         })
         .map_err(|_| CryptoError::InvalidPublicKey)?;
         // Implicit rejection (FIPS 203 algorithm 18): a ciphertext that was not made for this
         // key gives another secret, never an error.
         let mut kem_secret = this.decapsulation_key.decapsulate(ciphertext);
+        // MUTANT train-067-mutant-1024-combiner: the ML-KEM secret first.
         secret.extend_from_slice(kem_secret.as_slice());
         kem_secret.as_mut_slice().zeroize();
+        secret.extend_from_slice(&p384_part);
         Ok(SecretVec::new(std::mem::take(&mut *secret)))
     }
 
