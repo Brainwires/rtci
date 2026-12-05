@@ -2915,9 +2915,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                 } else {
                     Vec::new()
                 };
-                for ssrc in ssrcs {
-                    self.drop_waiting_requests(ssrc);
-                }
+                let _ = ssrcs; // MUTANT: the waiting requests stay
             }
         }
         if carries_target {
