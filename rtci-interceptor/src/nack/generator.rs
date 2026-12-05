@@ -636,7 +636,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
                     else {
                         continue;
                     };
-                    self.given_up.insert(ssrc, newest.wrapping_add(1));
+                    let _ = newest; // MUTANT: the request ends nothing
                 }
             }
         }
