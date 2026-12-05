@@ -702,8 +702,9 @@ impl RingHybridKeyExchange {
         rng.fill(m.as_mut_slice())
             .map_err(|_| CryptoError::RandomnessFailed)?;
         let (ciphertext, mut kem_secret) = encapsulation_key.encapsulate_deterministic(&m);
+        // MUTANT train-067-mutant-768-combiner: the X25519 secret first.
+        let mut kem_part = Zeroizing::new(kem_secret.as_slice().to_vec());
         let mut secret = Zeroizing::new(Vec::with_capacity(kem_secret.len() + X25519_LEN));
-        secret.extend_from_slice(kem_secret.as_slice());
         kem_secret.as_mut_slice().zeroize();
         let x25519 = agreement::EphemeralPrivateKey::generate(&agreement::X25519, rng)
             .map_err(|_| CryptoError::RandomnessFailed)?;
@@ -715,6 +716,8 @@ impl RingHybridKeyExchange {
             secret.extend_from_slice(x25519_secret);
         })
         .map_err(|_| CryptoError::InvalidPublicKey)?;
+        secret.extend_from_slice(&kem_part);
+        kem_part.zeroize();
         let mut share = Vec::with_capacity(ML_KEM_768_CIPHERTEXT_LEN + X25519_LEN);
         share.extend_from_slice(ciphertext.as_slice());
         share.extend_from_slice(x25519_public.as_ref());
@@ -743,14 +746,15 @@ impl ActiveKeyExchange for RingHybridKeyExchange {
         // Implicit rejection (FIPS 203 algorithm 18): a ciphertext that was not made for this
         // key gives another secret, never an error.
         let mut kem_secret = this.decapsulation_key.decapsulate(ciphertext);
+        // MUTANT train-067-mutant-768-combiner: the X25519 secret first.
         let mut secret = Zeroizing::new(Vec::with_capacity(kem_secret.len() + X25519_LEN));
-        secret.extend_from_slice(kem_secret.as_slice());
-        kem_secret.as_mut_slice().zeroize();
         let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519);
         agreement::agree_ephemeral(this.x25519.into_inner(), &peer, |x25519_secret| {
             secret.extend_from_slice(x25519_secret);
         })
         .map_err(|_| CryptoError::InvalidPublicKey)?;
+        secret.extend_from_slice(kem_secret.as_slice());
+        kem_secret.as_mut_slice().zeroize();
         Ok(SecretVec::new(std::mem::take(&mut *secret)))
     }
 
