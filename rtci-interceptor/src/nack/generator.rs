@@ -49,7 +49,7 @@ pub struct NackGeneratorBuilder {
 /// a222406d, lines 44-45). RFC 4585 and RFC 4588 set no interval: a first request leaves when
 /// its gap is found (RFC 4585 3.5.2, early feedback), and a request is repeated once a round
 /// trip has passed (RFC 4588 6.3), which the look finds within this interval.
-pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(20);
+pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(100); // DIAG
 /// The round-trip time assumed until the RTCP session measures one, by default: 100 ms,
 /// libwebrtc's `kDefaultRtt` (`modules/video_coding/nack_requester.cc` at a222406d, line 36).
 /// RFC 4588 6.3 bases the time between two requests for one packet on the observed round trip
