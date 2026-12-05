@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-04
+
+A patch release of the 0.6 line with additions only and no API break. Both crypto providers gain
+the higher-level hybrid post-quantum key exchange SecP384r1MLKEM1024 (RFC 10024; P-384 ECDH and
+ML-KEM-1024, code point 0x11ED) for DTLS 1.3 and the engine's rustls providers (TURN over TLS,
+applications). X25519MLKEM768 stays first by default; SecP384r1MLKEM1024 is listed second without a
+key share, and `SettingEngineBuilder::with_prefer_post_quantum_1024` (`ConfigBuilder::with_prefer_post_quantum_1024`,
+`ring_crypto_provider_prefer_post_quantum_1024`) puts it first with its share and keeps
+X25519MLKEM768's second. On the wire, the default DTLS ClientHello grows by 2 bytes (still two
+datagrams: 1422-byte body, 1472 bytes); preferring 1024 it is 3022 / 3097 bytes in three. DTLS 1.3
+answers a key exchange that fails on its own side with internal_error, a refused peer share with
+illegal_parameter (RFC 10024 section 4.2). Security: the aws-lc-rs provider's X25519MLKEM768 no
+longer leaves its ML-KEM shared secret in a freed Rust heap block. New API, all additive:
+`KeyExchangeAlgorithm::SecP384r1MlKem1024`, `NamedCurve::SecP384r1MlKem1024`,
+`shared::Error::ErrInvalidKeyShare` (variants of `#[non_exhaustive]` enums), the two
+`with_prefer_post_quantum_1024` methods, and in `rtci_dtls::rustls_provider` the
+SecP384r1MLKEM1024 groups, group lists and providers on both backends (the module is now built
+on aws-lc-rs too). Known answers: every NIST ACVP ML-KEM-1024 keyGen, encapsulation and
+encapsulationKeyCheck case (FIPS 203), fetched raw by `scripts/acvp-ml-kem-1024.py`. Mutation
+runs (agent-test, each failing its predicted tests): `train-067-mutant-1024-order` 47476977250,
+`-1024-combiner` 47476980380, `-768-realloc` 47478329447, `-kex-alert` 47478332409,
+`-1024-layout` 47478335169, `-768-layout` 47478337535, `-768-combiner` 47478340363,
+`-codepoints` 47478344117; the train green in 47478323663 and 47478326540. Audit: the new
+RFC 10024 table (16 rows); 1 MUST row open (RFC10024-4.2-6 on the rustls path: rustls answers
+every key exchange error with illegal_parameter, class E), 0 SHOULD rows open.
+
 ### Added
 
 - **SecP384r1MLKEM1024, the higher-level hybrid post-quantum key exchange, on both providers,
