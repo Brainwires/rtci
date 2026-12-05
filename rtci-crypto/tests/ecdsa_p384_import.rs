@@ -9,6 +9,7 @@
 
 use rtci_crypto::{CryptoError, PublicKeyEncoding, RTCCryptoProvider, SignatureScheme};
 
+#[allow(clippy::vec_init_then_push)]
 fn providers() -> Vec<(&'static str, Box<dyn RTCCryptoProvider>)> {
     let mut providers: Vec<(&'static str, Box<dyn RTCCryptoProvider>)> = Vec::new();
     #[cfg(feature = "crypto-ring")]

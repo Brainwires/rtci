@@ -20,6 +20,7 @@ use rtci::peer_connection::transport::RTCDtlsTransportState;
 use rtci::statistics::StatsSelector;
 use std::sync::Arc;
 
+#[allow(clippy::vec_init_then_push)]
 fn built_in_providers() -> Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> {
     let mut providers: Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> = Vec::new();
     #[cfg(feature = "crypto-ring")]
