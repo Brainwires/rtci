@@ -147,9 +147,9 @@ impl ActiveKeyExchange for ActiveRingX25519MlKem768 {
     /// when X25519 is one of the provider's groups (it is: `RING_KX_GROUPS`), so a server
     /// without the hybrid needs no HelloRetryRequest.
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
-        self.classical
-            .as_deref()
-            .map(|share| (NamedGroup::X25519, share))
+        // MUTANT: the classical component is not offered.
+        let _ = &self.classical;
+        None
     }
 
     /// The server chose X25519: the agreement with the X25519 half alone.
