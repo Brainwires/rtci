@@ -234,7 +234,13 @@ impl std::fmt::Debug for CryptoPrivateKey {
 }
 
 impl CryptoPrivateKey {
-    /// Imports an rcgen key pair into an explicit provider.
+    /// Imports an rcgen key pair into an explicit provider: Ed25519, ECDSA P-256, ECDSA P-384
+    /// (what rcgen 0.14.11's `KeyPair::generate()` returns) or RSA.
+    ///
+    /// A P-384 key signs `ecdsa_secp384r1_sha384` only (RFC 8446 section 4.2.3; in DTLS 1.2 the
+    /// ECDSA / SHA-384 pair of RFC 5246 section 7.4.1.4.1, which this crate advertises after
+    /// ECDSA / SHA-256 in that order), so the peer must accept that scheme: every DTLS stack
+    /// this crate knows of does.
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
     pub fn from_key_pair(key_pair: &KeyPair, crypto: &dyn RTCCrypto) -> Result<Self> {
         let serialized_der = crypto::SecretVec::new(key_pair.serialize_der());
@@ -242,6 +248,8 @@ impl CryptoPrivateKey {
             CryptoSignatureScheme::Ed25519
         } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P256_SHA256) {
             CryptoSignatureScheme::EcdsaP256Sha256
+        } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384) {
+            CryptoSignatureScheme::EcdsaP384Sha384
         } else if key_pair.is_compatible(&rcgen::PKCS_RSA_SHA256) {
             CryptoSignatureScheme::RsaPkcs1Sha256
         } else {

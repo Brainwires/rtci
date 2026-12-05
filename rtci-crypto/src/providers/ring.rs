@@ -133,6 +133,7 @@ impl RTCCrypto for RingCrypto {
                 | CryptoAlgorithm::SigningKeyImport(
                     SignatureScheme::Ed25519
                         | SignatureScheme::EcdsaP256Sha256
+                        | SignatureScheme::EcdsaP384Sha384
                         | SignatureScheme::RsaPkcs1Sha256,
                 )
         )
@@ -772,7 +773,8 @@ impl ActiveKeyExchange for RingHybridKeyExchange {
 
 enum RingSigningKeyKind {
     Ed25519(signature::Ed25519KeyPair),
-    EcdsaP256(signature::EcdsaKeyPair),
+    /// ECDSA P-256 with SHA-256 or P-384 with SHA-384: the scheme fixes the curve.
+    Ecdsa(signature::EcdsaKeyPair),
     Rsa(signature::RsaKeyPair),
 }
 
@@ -821,16 +823,17 @@ impl RingSigningKey {
                     PublicKeyEncoding::Ed25519Raw,
                 )
             }
-            SignatureScheme::EcdsaP256Sha256 => {
-                let key = signature::EcdsaKeyPair::from_pkcs8(
-                    &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-                    pkcs8_der,
-                    &rng,
-                )
-                .map_err(|_| CryptoError::InvalidPrivateKey)?;
+            SignatureScheme::EcdsaP256Sha256 | SignatureScheme::EcdsaP384Sha384 => {
+                let algorithm = if scheme == SignatureScheme::EcdsaP256Sha256 {
+                    &signature::ECDSA_P256_SHA256_ASN1_SIGNING
+                } else {
+                    &signature::ECDSA_P384_SHA384_ASN1_SIGNING
+                };
+                let key = signature::EcdsaKeyPair::from_pkcs8(algorithm, pkcs8_der, &rng)
+                    .map_err(|_| CryptoError::InvalidPrivateKey)?;
                 let public = key.public_key().as_ref().to_vec();
                 (
-                    RingSigningKeyKind::EcdsaP256(key),
+                    RingSigningKeyKind::Ecdsa(key),
                     public,
                     PublicKeyEncoding::EcUncompressedPoint,
                 )
@@ -890,7 +893,7 @@ impl SigningKey for RingSigningKey {
         }
         match self.kind.get() {
             RingSigningKeyKind::Ed25519(key) => Ok(key.sign(message).as_ref().to_vec()),
-            RingSigningKeyKind::EcdsaP256(key) => key
+            RingSigningKeyKind::Ecdsa(key) => key
                 .sign(&SystemRandom::new(), message)
                 .map(|signature| signature.as_ref().to_vec())
                 .map_err(|_| CryptoError::Provider("signature generation failed".into())),

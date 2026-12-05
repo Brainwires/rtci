@@ -1208,6 +1208,49 @@ fn the_certificate_can_be_ed25519_or_ecdsa() -> Result<()> {
     Ok(())
 }
 
+/// An ECDSA P-384 certificate key (what rcgen 0.14.11's `KeyPair::generate()` returns, imported
+/// by `CryptoPrivateKey::from_key_pair`) signs the handshake with `ecdsa_secp384r1_sha384` (RFC
+/// 8446 section 4.2.3) in DTLS 1.3, and the ServerKeyExchange with the ECDSA / SHA-384 pair in
+/// DTLS 1.2 (RFC 5246 section 7.4.1.4.1, RFC 8422 section 5.4), with each built-in provider
+/// at each end; the client verifies it and data crosses.
+#[test]
+fn a_p384_certificate_signs_dtls_1_3_and_1_2() -> Result<()> {
+    for (server_name, server_provider) in &built_in_providers() {
+        for (client_name, client_provider) in &built_in_providers() {
+            let what = format!("{client_name} client, {server_name} server");
+            let certificate = Certificate::generate_self_signed_with_alg(
+                vec!["localhost".to_owned()],
+                &rcgen::PKCS_ECDSA_P384_SHA384,
+                server_provider.crypto(),
+            )?;
+            assert!(
+                certificate
+                    .private_key
+                    .signing_key
+                    .supports(crypto::SignatureScheme::EcdsaP384Sha384),
+                "{what}"
+            );
+            for version in [DtlsVersion::Dtls1_3, DtlsVersion::Dtls1_2] {
+                let mut pair = Pair::new(
+                    hybrid_client(client_provider).with_post_quantum_key_share(false),
+                    ConfigBuilder::default()
+                        .with_crypto_provider(server_provider.clone())
+                        .with_certificates(vec![certificate.clone()])
+                        .with_protocol_versions(DtlsVersion::Dtls1_2, version),
+                )?
+                .complete();
+                assert_eq!(pair.versions().0, Some(version), "{what}");
+                assert_eq!(
+                    pair.client_sends(b"P-384"),
+                    vec![b"P-384".to_vec()],
+                    "{what}, {version:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn the_peer_certificate_callback_decides() -> Result<()> {
     // The WebRTC fingerprint check: the callback sees the certificate and its word is final.

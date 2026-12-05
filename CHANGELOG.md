@@ -43,6 +43,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `the_client_hello_carries_the_hybrid_and_the_x25519_share`,
   `the_hybrid_offers_its_x25519_half_as_a_share_of_its_own` and the two TURN-over-TLS tests.
 
+- **ECDSA P-384 certificate keys are accepted, so rcgen's default key works**
+  (`train/0.6.6`; RFC 8446 section 4.2.3, RFC 5246 section 7.4.1.4.1, RFC 8422 section 5.1.1).
+  rcgen 0.14.11 (2026-12-04) changed `KeyPair::generate()` from P-256 to P-384, and
+  `rtci_dtls::crypto::CryptoPrivateKey::from_key_pair` and `RTCCertificate::from_key_pair`
+  refused anything but Ed25519, P-256 and RSA ("Unsupported key_pair"), so an application that
+  made its key with rcgen's default could not use it (0.6.5 fixed the engine's own certificates by
+  naming P-256; this fixes the keys applications bring). Both built-in providers now import an
+  ECDSA P-384 PKCS#8 key (`CryptoAlgorithm::SigningKeyImport(EcdsaP384Sha384)`) and sign
+  `ecdsa_secp384r1_sha384` with it, and both `from_key_pair` accept it. Nothing changes on the
+  wire: the DTLS 1.2 signature_algorithms and DTLS 1.3 signature_algorithms lists already offered
+  ECDSA / SHA-384 right after ECDSA / SHA-256, and a P-384 key signs that pair only. The
+  fingerprint is the certificate's SHA-256 hash (followed, as for any certificate signed with
+  SHA-384, by a SHA-384 one: RFC 8122 section 5). Generation stays on P-256: the engine's
+  self-signed certificates and `SigningKeyGeneration` are unchanged (RFC 8827 section 6.5).
+  No API change beyond the accepted key (`docs/crypto-provider-decisions.md`). Tests:
+  `rtci-crypto/tests/ecdsa_p384_import.rs::every_provider_imports_and_signs_with_an_ecdsa_p384_key`
+  (each provider imports a P-384 PKCS#8 key, signs, and each verifies the other's signature),
+  `rtci-dtls/src/dtls13/handshake_test.rs::a_p384_certificate_signs_dtls_1_3_and_1_2` (every
+  pair of providers), `tests/dtls_p384_certificate_rtc2rtc.rs::p384_certificates_connect_over_dtls_1_3_and_1_2`
+  (two peer connections with P-384 certificates, every pair of providers, DTLS 1.3 and 1.2),
+  `rcgen_default_and_p384_key_pairs_are_accepted` (rcgen's default key through both
+  `from_key_pair`; the first fingerprint is SHA-256 over the DER). No browser test: the test
+  environment's browser cells use the engine's own P-256 certificate. Mutation
+  (`train-066-mutant-p384`: the providers' P-384 import removed again) fails the four tests.
+
 ### Added
 
 - **The transport's key exchange group in the stats: webrtc-provisional-stats
