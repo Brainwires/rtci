@@ -267,6 +267,24 @@ TURN-over-TLS ClientHello also gains the 2-byte supported_groups entry; its key 
 unchanged. DTLS 1.3 sends internal_error, not illegal_parameter, when its own side of a key
 exchange fails. The capacity baseline is 0.6.6's (capacity-compare on the cut). The cut commit
 changes the same files as 0.6.6's.
+0.6.8: `rtci-ice 0.6.8` is as long as `rtci-ice 0.6.7` (14 bytes). A patch with additions only
+(`train/0.6.8`: `MockRuntime::deterministic`, the `shared::random` module and
+`shared::time::wall_clock_now`, the `deterministic` features of rtci-shared, rtci-crypto and rtci
+(off by default), `DefaultInterceptorOptions::nack_interval` / `nack_initial_rtt` on the
+`#[non_exhaustive]` struct); the SemVer Check runs against 0.6.7 on the release pull request.
+**Publication order changed:** rtci-crypto now names rtci-shared (an optional dependency, for its
+`deterministic` feature), so rtci-shared is published before rtci-crypto (the list above:
+`rtci-interceptor-derive`, `rtci-shared`, `rtci-crypto`, ...; `cargo publish --workspace` orders
+it by itself; one crate at a time, follow the list). **Default behaviour change, NACK:** the
+generator asks for a gap on the packet that reveals it (was: at its next look, up to 100 ms
+later), looks every 20 ms (was 100 ms) and assumes a 100 ms round trip until one is measured
+(before, a packet was asked for again at every look until then); a retransmission is never taken
+for path reordering; the responder no longer charges a retransmission sent under a target since
+collapsed from, and a PLI or FIR drops the repairs still waiting for room. Expect NACKs earlier
+and, before the first round-trip measurement, fewer repeats; `nack_interval` and
+`nack_initial_rtt` set the two values. Reports, compound packets and per-stream interceptor work
+now go in SSRC order (ordered maps) instead of hash order. The capacity baseline is 0.6.7's
+(capacity-compare on the cut). The cut commit changes the same files as 0.6.7's.
 
 ## Publish
 

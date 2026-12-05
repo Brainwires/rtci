@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-05
+
+A patch release of the 0.6 line with additions only and no API break, and a default behaviour
+change in NACK. The NACK generator no longer takes a retransmission for path reordering (one that
+arrived after the receiver gave its gap up stopped every NACK for ten seconds in ParolNet's
+simulation), asks for a gap on the packet that reveals it, looks for repeats every 20 ms and
+assumes a 100 ms round trip until one is measured (`DefaultInterceptorOptions::nack_interval` /
+`nack_initial_rtt` set them). After a capacity collapse the NACK responder no longer charges the
+repairs sent under the old target against the new one, and a PLI or FIR drops the repairs still
+waiting for room, so the key frame's repairs are not held behind them. New for tests:
+`MockRuntime::deterministic(seed)` hands the engine a seeded random source and a fixed wall clock,
+so two peer connections on it exchange the same datagrams byte for byte in every run and process
+(the `deterministic` features, off by default; `shared::random`, `shared::time::wall_clock_now`);
+the engine's maps that decide what is sent first are ordered. Publication order: rtci-shared now
+comes before rtci-crypto (docs/releasing.md). CI: the macOS jobs run in `cargo-macos.yml`. Mutation
+runs (agent-test, each failing its predicted tests): NACK 47502470691, 47502473738, 47523543395,
+47524928667. Cell evidence (`cap/nopacer/gap300/up/q100/rl0`, seeds 1-20): one more key frame in 3
+runs -> 1 with the PLI/FIR drop (47524235349), the receiver-side horizon measured and refused
+(47524242275). ParolNet sweep on the branch: worst 0.313 s (47524941641). Capacity-compare against
+v0.6.7 holds for both changes: 47524931527 (NACK), 47505844126 (deterministic engine). Trace
+determinism: seed 7 twice, seeds 7 and 8, seed 11 in a second process
+(`examples/stream-driver/tests/deterministic.rs`).
+
 ### Added
 
 - **A deterministic engine on the mock runtime: `MockRuntime::deterministic(seed)`**
