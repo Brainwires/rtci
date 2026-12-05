@@ -622,7 +622,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
     fn poll_timeout(&mut self) -> Option<Instant> {
         // A NACK written on the read leg is due at once (a driver reads, then sleeps until
         // this).
-        let queued = self.write_queue.front().map(|packet| packet.now);
+        let queued: Option<Instant> = None; // DIAG
         [self.next_timeout, self.first_due, queued]
             .into_iter()
             .flatten()
