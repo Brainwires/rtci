@@ -505,6 +505,7 @@ const ML_KEM_768_ENCAPSULATION_KEY_LEN: usize = 1184;
 const ML_KEM_768_CIPHERTEXT_LEN: usize = 1088;
 const X25519_LEN: usize = 32;
 /// The ML-KEM-768 secret followed by the X25519 one.
+#[allow(dead_code)] // MUTANT: unused by the 0.6.6 construction.
 const X25519MLKEM768_SECRET_LEN: usize = 32 + X25519_LEN;
 
 /// The initiator's half of X25519MLKEM768: an ML-KEM-768 decapsulation key and an X25519
@@ -562,10 +563,8 @@ impl HybridKeyExchange {
         let x25519_public = x25519
             .compute_public_key()
             .map_err(|_| Self::failure("key exchange public-key generation failed"))?;
-        // Allocated at its full length: growing it would move the ML-KEM secret and leave it in
-        // the freed block (`aws_lc_rs_hybrid_secret_erasure.rs`).
-        let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(X25519MLKEM768_SECRET_LEN));
-        secret.extend_from_slice(kem_secret.as_ref());
+        // MUTANT train-067-mutant-768-realloc: the 0.6.6 construction (a 32-byte copy, grown).
+        let mut secret = zeroize::Zeroizing::new(kem_secret.as_ref().to_vec());
         agreement::agree(
             &x25519,
             agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519),
@@ -599,9 +598,8 @@ impl ActiveKeyExchange for HybridKeyExchange {
             .decapsulation_key
             .decapsulate(ciphertext.into())
             .map_err(|_| CryptoError::InvalidPublicKey)?;
-        // Allocated at its full length, as in `respond`.
-        let mut secret = zeroize::Zeroizing::new(Vec::with_capacity(X25519MLKEM768_SECRET_LEN));
-        secret.extend_from_slice(kem_secret.as_ref());
+        // MUTANT train-067-mutant-768-realloc: the 0.6.6 construction (a 32-byte copy, grown).
+        let mut secret = zeroize::Zeroizing::new(kem_secret.as_ref().to_vec());
         agreement::agree(
             &self.x25519,
             agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519),
