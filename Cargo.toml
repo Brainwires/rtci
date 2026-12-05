@@ -222,6 +222,13 @@ performance-defaults = []
 # nonce is the default (docs/conformance/audit/rfc8446.md, RFC8446-C.3-1). With the setting
 # on and the feature off, the DTLS transport refuses to start and says so.
 ecdsa-rfc6979 = ["crypto/ecdsa-rfc6979"]
+# A test's deterministic source (`shared::random::Deterministic`): while one is active on a
+# thread, every random number the engine draws there (identifiers, starting values, the RTCP
+# session's timing, the crypto provider's `random()`, the ring provider's keys and signatures)
+# and the wall clock it reads come from a seed. `rtci-stream-driver`'s `runtime-mock` turns it on
+# for `MockRuntime::deterministic`. Never in a shipped default: under it every key is
+# predictable; without an active source nothing changes. docs/randomness-audit.md.
+deterministic = ["shared/deterministic", "crypto/deterministic"]
 crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs", "dtls/crypto-aws-lc-rs", "rustls/aws-lc-rs", "rcgen/aws_lc_rs", "ice/crypto-aws-lc-rs", "stun/crypto-aws-lc-rs", "srtp/crypto-aws-lc-rs", "turn/crypto-aws-lc-rs", "sframe/crypto-aws-lc-rs"]
 
 [dependencies]

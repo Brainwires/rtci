@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A deterministic engine on the mock runtime: `MockRuntime::deterministic(seed)`**
+  (`rtci-stream-driver`, feature `runtime-mock`). The runtime hands the engine a seeded random
+  source and a fixed wall clock (`shared::random::Deterministic`, rtci-shared's new
+  `deterministic` feature, also in rtci-crypto and rtci; off by default, turned on by
+  `runtime-mock`): while it is active on the runtime's thread, every random number the engine
+  draws (ICE credentials, STUN transaction IDs, DTLS randoms and cookies, SSRCs, first sequence
+  numbers and RTP timestamps, SCTP tags, the RTCP session's timing, SSRC and CNAME, certificate
+  names and serials) comes from the seed, the ring provider's key generation, key exchanges
+  and signatures use a fixed byte drawn from it, and the wall clock (NTP times, the SDP session
+  version, `gmt_unix_time`, certificate validity) is 2026-01-01 00:00:00 UTC plus the virtual
+  time. Two peer connections built and driven on it exchange the same datagrams, byte for byte,
+  in every run and every process; another seed gives other bytes
+  (`examples/stream-driver/tests/deterministic.rs`). An application no longer wires a seeded
+  provider, an RTCP `with_random`, a wall clock, a certificate and its own SSRC and sequence
+  sources for that. Test only: under it every key is predictable; without an active source
+  nothing changes, and a build without the feature cannot make one.
+  docs/randomness-audit.md, "Deterministic runs".
+- `shared::random` (`random`, `fill`, `below`, `is_deterministic`), the one source of the
+  engine's own random draws, and `shared::time::wall_clock_now`, its one read of wall-clock
+  fields that have no monotonic instant (DTLS `gmt_unix_time`, the SDP session version, X.509
+  validity checks). `SystemInstant::now` and `SystemInstant::shared` follow a deterministic
+  source when one is active.
+
+### Changed
+
+- The engine's random draws that called `rand` directly (`rtci-rtp`'s sequencer, packetizer and
+  VP9 picture ids, the interceptors' SSRCs and starting values, `rtci-stun` transaction IDs,
+  `rtci-sctp`'s fallback source and state cookies, `rtci-sdp` session ids, `rtci-ice` mDNS
+  names, the core's SSRCs, nonces, track ids, certificate serials, DTMF and SRV ordering,
+  `shared::util::generate_crypto_random_string`) and the built-in providers' `random()` /
+  `fill_secret` go through `shared::random`: `rand`'s thread-local CSPRNG as before, unless a
+  test's deterministic source is active. The mDNS jitter's default seed is drawn there too
+  instead of from the process's hash seed. Left out: `rtci-interceptor`'s NACK generator sender
+  SSRC (`nack/generator.rs`), worked on elsewhere.
+- Ordered maps where iteration order decides what is sent first: every `HashMap` / `HashSet` of
+  `rtci-interceptor` except the NACK generator's (the RTCP session, the RTP session wrapper,
+  NACK responder, TWCC, congestion control, GCC / REMB, reports, XR, pause/resume, pacing, the
+  jitter buffers, RFC 8888, FEC, RED, TST), the core's SCTP handler, data channel registry,
+  gathering and TURN state and negotiated header extensions, and `rtci-dtls`'s endpoint are
+  `BTreeMap` / `BTreeSet`. Report blocks, compound packets and per-stream work are now in SSRC
+  (or key) order instead of the process's hash order.
+
+### CI
+
+- The macOS jobs (`Build (macos-latest)`, `Test (macOS, default features)`, the two AArch64
+  `SRTP and DTLS key residue (macos-latest, stable, ...)` jobs and their fork pull request
+  forms) moved from `cargo.yml` to `cargo-macos.yml`, with the same triggers and the same job
+  names, so a macOS job stuck on a runner can be cancelled and moved to GitHub's without
+  cancelling the whole cargo run (GitHub cancels runs, not jobs: 8 of 38 minutes on 0.6.6).
+  `cargo.yml` keeps Windows in `test_platforms` and picks runners for Windows and the video job
+  only.
+
 ## [0.6.7] - 2026-12-04
 
 A patch release of the 0.6 line with additions only and no API break. Both crypto providers gain

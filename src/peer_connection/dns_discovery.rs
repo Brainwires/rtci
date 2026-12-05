@@ -6,7 +6,6 @@
 //! ([`StreamCommand::ResolveRecords`](shared::stream::StreamCommand::ResolveRecords)); this is
 //! the sans-I/O state of one lookup.
 
-use rand::RngExt;
 use shared::stream::{DnsRecord, RECORDS_TIMEOUT, RecordKind};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -112,7 +111,9 @@ impl Discovery {
         match self.step {
             Step::Naptr => self.on_naptr(records),
             Step::Srv => {
-                self.targets = order_srv(records, |total| rand::rng().random_range(0..=total));
+                self.targets = order_srv(records, |total| {
+                    shared::random::below(u64::from(total) + 1) as _
+                });
                 self.step = Step::Targets;
                 if self.targets.is_empty() {
                     // RFC 5928 section 3 / RFC 2782: no SRV record, the host itself.

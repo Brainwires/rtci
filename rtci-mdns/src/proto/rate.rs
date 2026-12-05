@@ -1,7 +1,5 @@
 //! The message budget and the jitter source of an [`Mdns`](super::Mdns).
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -134,14 +132,15 @@ impl MdnsRateLimit {
 pub(crate) struct Jitter(u64);
 
 impl Jitter {
-    /// Seeded with `seed`, or from the process's hash seed when none is given. Under
+    /// Seeded with `seed`, or from `shared::random` when none is given (`rand`'s CSPRNG, or a
+    /// test's deterministic source when one is active on the thread). Under
     /// `cfg(fuzzing)` the default seed is fixed, so a fuzz input replays identically.
     pub(crate) fn new(seed: Option<u64>) -> Self {
         Self(seed.unwrap_or_else(|| {
             if cfg!(fuzzing) {
                 0
             } else {
-                RandomState::new().build_hasher().finish()
+                shared::random::random::<u64>()
             }
         }))
     }

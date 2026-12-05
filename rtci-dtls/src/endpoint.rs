@@ -19,8 +19,8 @@ use crate::config::HandshakeConfig;
 use crate::cookie::{ClientHelloPrefix, CookieSecrets};
 use crate::state::State;
 use bytes::BytesMut;
-use std::collections::hash_map::Keys;
-use std::collections::{HashMap, VecDeque, hash_map::Entry::Vacant};
+use std::collections::btree_map::Keys;
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry::Vacant};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -123,12 +123,12 @@ pub struct Endpoint {
     local_addr: SocketAddr,
     transport_protocol: TransportProtocol,
     transmits: VecDeque<TransportMessage<BytesMut>>,
-    connections: HashMap<SocketAddr, DTLSConn>,
+    connections: BTreeMap<SocketAddr, DTLSConn>,
     /// Server associations in the making for addresses that already have an established one:
     /// the client there has echoed a cookie for a new ClientHello (RFC 6347 4.2.8). The
     /// established association stays in `connections`, and in use, until the new handshake
     /// completes; then this one takes its place.
-    pending: HashMap<SocketAddr, DTLSConn>,
+    pending: BTreeMap<SocketAddr, DTLSConn>,
     server_config: Option<Arc<HandshakeConfig>>,
     /// What the server's cookies are made with.
     cookie_secrets: CookieSecrets,
@@ -150,8 +150,8 @@ impl Endpoint {
             local_addr,
             transport_protocol: protocol,
             transmits: VecDeque::new(),
-            connections: HashMap::new(),
-            pending: HashMap::new(),
+            connections: BTreeMap::new(),
+            pending: BTreeMap::new(),
             server_config,
             cookie_secrets: CookieSecrets::default(),
             reassembly_total: Arc::new(AtomicUsize::new(0)),
@@ -2082,10 +2082,10 @@ mod tests {
     /// record of the same epoch in `original` — i.e. the flight was regenerated, not replayed
     /// verbatim (a replay would be dropped by the peer's replay window, RFC 6347 4.1.2.6).
     fn assert_fresh_sequence_numbers(original: &[BytesMut], retransmit: &[BytesMut]) {
-        use std::collections::HashMap;
+        use std::collections::BTreeMap;
 
         let by_epoch = |flight: &[BytesMut]| {
-            let mut per_epoch: HashMap<u16, Vec<u64>> = HashMap::new();
+            let mut per_epoch: BTreeMap<u16, Vec<u64>> = BTreeMap::new();
             for datagram in flight {
                 for (epoch, sequence_number) in record_sequence_numbers(datagram) {
                     per_epoch.entry(epoch).or_default().push(sequence_number);
@@ -2238,7 +2238,7 @@ mod tests {
             first.push(transmit.message);
         }
         assert!(!first.is_empty(), "the client retransmits its last flight");
-        let epochs: std::collections::HashSet<u16> = first
+        let epochs: std::collections::BTreeSet<u16> = first
             .iter()
             .flat_map(|datagram| record_sequence_numbers(datagram))
             .map(|(epoch, _)| epoch)

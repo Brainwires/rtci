@@ -47,7 +47,7 @@ use shared::stream::happy_eyeballs::{
 };
 use shared::stream::{Framing, StreamId, StreamLayer};
 use shared::{TaggedBytesMut, TransportContext, TransportProtocol};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -221,7 +221,7 @@ pub(crate) struct TurnLink {
     /// Its peers' data connections.
     data: Vec<tcp_relay::DataConn>,
     /// The peer addresses it has created a permission for.
-    permitted: HashSet<IpAddr>,
+    permitted: BTreeSet<IpAddr>,
     state: LinkState,
     race: Option<HappyEyeballs>,
     attempts: Vec<StreamId>,
@@ -238,7 +238,7 @@ pub(crate) struct TurnLink {
     query: Option<u64>,
     /// The NAPTR / SRV discovery of a server whose URI gives no port.
     discovery: Option<crate::peer_connection::dns_discovery::Discovery>,
-    held: HashMap<IpAddr, Vec<(SocketAddr, Vec<u8>)>>,
+    held: BTreeMap<IpAddr, Vec<(SocketAddr, Vec<u8>)>>,
     /// The ICE generation (local ufrag) the link last started for: a failed or released link
     /// starts over, from the resolution, for a new one (RFC 5928 section 3).
     generation: Option<String>,
@@ -292,7 +292,7 @@ impl TurnLink {
             udp_attempts: vec![],
             relay_tcp,
             data: vec![],
-            permitted: HashSet::new(),
+            permitted: BTreeSet::new(),
             state: LinkState::Pending,
             race: None,
             attempts: vec![],
@@ -304,7 +304,7 @@ impl TurnLink {
             announced_ufrag: None,
             query: None,
             discovery: None,
-            held: HashMap::new(),
+            held: BTreeMap::new(),
             generation: None,
             redirects: 0,
             redirect_guard: stun::alternate::RedirectGuard::new(),
@@ -429,9 +429,9 @@ pub(crate) struct EngineTurn {
     /// another); those writes go nowhere rather than out of the application's socket from an
     /// address that is not its own. An allocation that gets such an address again takes it
     /// back.
-    dead_relays: HashSet<SocketAddr>,
+    dead_relays: BTreeSet<SocketAddr>,
     /// The transports whose links were made (once each, failed ones are not made again).
-    made_for: HashSet<TransportId>,
+    made_for: BTreeSet<TransportId>,
     links: Vec<TurnLink>,
     pub(crate) enabled: bool,
     tls: TurnTlsConfig,
@@ -509,8 +509,8 @@ impl EngineTurn {
         Self {
             servers,
             udp_bases: vec![],
-            dead_relays: HashSet::new(),
-            made_for: HashSet::new(),
+            dead_relays: BTreeSet::new(),
+            made_for: BTreeSet::new(),
             links: vec![],
             enabled,
             tls,

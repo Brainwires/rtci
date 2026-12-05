@@ -1730,7 +1730,7 @@ impl interceptor::RtcpRandom for ProviderRtcpRandom {
         let mut bytes = [0u8; 4];
         match self.0.random().fill(&mut bytes) {
             Ok(()) => u32::from_be_bytes(bytes),
-            Err(_) => rand::random(),
+            Err(_) => shared::random::random(),
         }
     }
 }

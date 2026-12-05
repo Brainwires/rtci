@@ -1062,7 +1062,7 @@ impl RTCStatsAccumulator {
         if !marked {
             return None;
         }
-        let codepoint = marking.codepoint(stream.ect_preference, rand::random::<bool>());
+        let codepoint = marking.codepoint(stream.ect_preference, shared::random::random::<bool>());
         if codepoint == shared::EcnCodepoint::Ect1 {
             stream.on_ect1_sent();
         }

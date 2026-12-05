@@ -180,7 +180,7 @@ impl RTCPeerConnection {
             | RTCRtpTransceiverDirection::Inactive) => direction,
             _ => RTCRtpTransceiverDirection::Sendrecv,
         };
-        let token: u64 = rand::random();
+        let token: u64 = shared::random::random();
         let mut session = RTCRtpTransceiverInternal::new(
             kind,
             None,
@@ -313,7 +313,7 @@ impl RTCPeerConnection {
                 }
                 None => {
                     transceiver.set_fec_session(Some(FecSessionState {
-                        token: rand::random(),
+                        token: shared::random::random(),
                         semantics: offered.semantics,
                         local,
                         remote: Some(offered.format),
@@ -334,7 +334,7 @@ impl RTCPeerConnection {
         );
         transceiver.set_mid(offered.fec_mid.clone())?;
         transceiver.set_fec_session(Some(FecSessionState {
-            token: rand::random(),
+            token: shared::random::random(),
             semantics: offered.semantics,
             local,
             remote: Some(offered.format),

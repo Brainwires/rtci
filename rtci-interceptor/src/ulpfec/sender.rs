@@ -15,7 +15,7 @@ use bytes::Bytes;
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -340,8 +340,8 @@ impl UlpfecSendBuilder {
             initial_fec_sequence_number: self.initial_fec_sequence_number,
             filter: self.filter,
             zero_mutable_extensions: self.zero_mutable_extensions,
-            streams: HashMap::new(),
-            sequence_offsets: HashMap::new(),
+            streams: BTreeMap::new(),
+            sequence_offsets: BTreeMap::new(),
             wire: None,
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
@@ -477,11 +477,11 @@ pub struct UlpfecSendInterceptor {
     /// See [`UlpfecSendBuilder::with_mutable_extensions_zeroed`].
     zero_mutable_extensions: bool,
     /// Keyed by the media SSRC.
-    streams: HashMap<u32, ProtectedStream>,
+    streams: BTreeMap<u32, ProtectedStream>,
     /// FEC packets inserted so far into each media stream's sequence space. Kept apart from
     /// `streams` so a stream that is unbound and bound again continues where it was: going back
     /// would reuse sequence numbers already on the wire.
-    sequence_offsets: HashMap<u32, u16>,
+    sequence_offsets: BTreeMap<u32, u16>,
     /// Where the media packets are read from once [`wire_tap`](Self::wire_tap) was called: as
     /// they left, below everything that edits them.
     wire: Option<WireImages>,
@@ -529,7 +529,7 @@ impl UlpfecSendInterceptor {
         if count == 0 {
             return Vec::new();
         }
-        let images: HashMap<u16, Bytes> = block.iter().cloned().collect();
+        let images: BTreeMap<u16, Bytes> = block.iter().cloned().collect();
         let encoder = UlpfecEncoder::new();
         let mut out = Vec::with_capacity(count);
         for index in 0..count {
@@ -1475,7 +1475,7 @@ impl Interceptor for UlpfecSendInterceptor {
                     ssrc_fec,
                     info.clock_rate,
                     self.initial_fec_sequence_number
-                        .unwrap_or_else(rand::random),
+                        .unwrap_or_else(shared::random::random),
                 ))
             }
         };

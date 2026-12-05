@@ -36,7 +36,7 @@ use crate::stream_info::StreamInfo;
 use crate::{Interceptor, Packet, TaggedPacket, interceptor};
 use log::error;
 use shared::error::Error;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
@@ -160,8 +160,8 @@ impl<P> JitterBufferBuilder<P> {
             max_delay: self.max_delay,
             initial_delay: self.initial_delay,
             discards: self.discards,
-            streams: HashMap::new(),
-            targets: HashMap::new(),
+            streams: BTreeMap::new(),
+            targets: BTreeMap::new(),
             last_now: None,
         }
     }
@@ -185,11 +185,11 @@ pub struct JitterBufferInterceptor<P> {
     discards: Option<JitterBufferDiscards>,
 
     /// Per-SSRC jitter buffer state, created in `bind_remote_stream`.
-    streams: HashMap<u32, JitterBufferStream>,
+    streams: BTreeMap<u32, JitterBufferStream>,
 
     /// The application's target of each SSRC that has one ([`JitterBufferControl`]), for
     /// the streams bound later too.
-    targets: HashMap<u32, Duration>,
+    targets: BTreeMap<u32, Duration>,
 
     /// Monotonic timestamp tracked from `handle_read` / `handle_timeout` calls,
     /// used by `poll_read` instead of `Instant::now()` to avoid wall-clock dependency.

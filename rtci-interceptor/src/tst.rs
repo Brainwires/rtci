@@ -12,7 +12,7 @@ use rtcp::payload_feedbacks::video_back_channel_message::{VbcmEntry, VideoBackCh
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 /// Whether `a` is after `b` in the 8-bit command sequence space (RFC 5104 4.3.3.2: "the
@@ -43,7 +43,7 @@ fn newer(a: u8, b: u8) -> bool {
 #[derive(Debug, Default, Clone)]
 pub struct TstrCommands {
     /// The last command to each media sender: its sequence number and index.
-    last: HashMap<u32, (u8, u8)>,
+    last: BTreeMap<u32, (u8, u8)>,
 }
 
 impl TstrCommands {
@@ -102,7 +102,7 @@ impl TstrCommands {
 /// sequence number").
 #[derive(Debug, Default, Clone)]
 pub struct VbcmCommands {
-    last: HashMap<u32, VbcmEntry>,
+    last: BTreeMap<u32, VbcmEntry>,
 }
 
 impl VbcmCommands {
@@ -189,9 +189,9 @@ impl TstnResponderBuilder {
         TstnResponderInterceptor {
             fixed_index: self.fixed_index,
             unnegotiated: self.unnegotiated,
-            local: HashSet::new(),
-            index: HashMap::new(),
-            acknowledged: HashMap::new(),
+            local: BTreeSet::new(),
+            index: BTreeMap::new(),
+            acknowledged: BTreeMap::new(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
         }
@@ -209,11 +209,11 @@ pub struct TstnResponderInterceptor {
     fixed_index: Option<u8>,
     unnegotiated: bool,
     /// Local media SSRCs that negotiated `ccm tstr`, and those bound without it.
-    local: HashSet<u32>,
+    local: BTreeSet<u32>,
     /// The index in use for each local media SSRC.
-    index: HashMap<u32, u8>,
+    index: BTreeMap<u32, u8>,
     /// The highest sequence number answered, by (media SSRC, requester).
-    acknowledged: HashMap<(u32, u32), u8>,
+    acknowledged: BTreeMap<(u32, u32), u8>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }

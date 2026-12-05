@@ -12,7 +12,7 @@ use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 /// Media packets gathered before a repair block is produced.
@@ -240,7 +240,7 @@ pub struct FlexFec03SendInterceptor {
     /// Probe clusters are filled with repair packets ([`FlexFec03SendBuilder::with_probe_fill`]).
     probe_fill: bool,
     /// Keyed by the **media** SSRC being protected.
-    streams: HashMap<u32, ProtectedStream>,
+    streams: BTreeMap<u32, ProtectedStream>,
     /// Pinned by the builder; random per repair stream when unset.
     initial_sequence_number: Option<u16>,
     initial_timestamp: Option<u32>,
@@ -265,7 +265,7 @@ impl FlexFec03SendInterceptor {
             rate: FecRate::new(num_media_packets, num_fec_packets, true),
             base_layer_only: true,
             probe_fill: true,
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
             initial_sequence_number: None,
             initial_timestamp: None,
             wire: None,
@@ -619,7 +619,8 @@ impl Interceptor for FlexFec03SendInterceptor {
                 ProtectedStream {
                     encoder: FlexFec03Encoder::new(payload_type_fec, ssrc_fec)
                         .with_base_sequence_number(
-                            self.initial_sequence_number.unwrap_or_else(rand::random),
+                            self.initial_sequence_number
+                                .unwrap_or_else(shared::random::random),
                         ),
                     block: Vec::new(),
                     block_started: None,
@@ -634,7 +635,9 @@ impl Interceptor for FlexFec03SendInterceptor {
                         } else {
                             info.clock_rate
                         },
-                        initial_timestamp: self.initial_timestamp.unwrap_or_else(rand::random),
+                        initial_timestamp: self
+                            .initial_timestamp
+                            .unwrap_or_else(shared::random::random),
                         epoch: None,
                     },
                     retransmission: crate::nack::stream_supports_rtx_repair(info),

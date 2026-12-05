@@ -88,7 +88,9 @@ impl HandshakeRandom {
     // may be called multiple times
     /// Fills in the current time and fresh random bytes.
     pub fn populate(&mut self, random: &dyn crypto::RTCRandom) -> shared::error::Result<()> {
-        self.gmt_unix_time = SystemTime::now(); // Exemption: wall-clock is correct here to generate randomness
+        // Wall-clock time (RFC 5246 section 7.4.1.2); a test's fixed clock under a deterministic
+        // source (`shared::random::Deterministic`).
+        self.gmt_unix_time = shared::time::wall_clock_now();
         random
             .fill(&mut self.random_bytes)
             .map_err(|error| shared::error::Error::Crypto(error.to_string()))?;

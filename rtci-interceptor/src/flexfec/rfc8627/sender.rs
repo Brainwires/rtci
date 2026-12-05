@@ -14,7 +14,7 @@ use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The protection applied when the builder names none: flexible masks, two interleaved repair
@@ -284,8 +284,8 @@ impl FlexFecSendBuilder {
             retransmissions: self.retransmissions,
             initial_sequence_number: self.initial_sequence_number,
             initial_timestamp: self.initial_timestamp,
-            streams: HashMap::new(),
-            repair_streams: HashMap::new(),
+            streams: BTreeMap::new(),
+            repair_streams: BTreeMap::new(),
             wire: None,
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
@@ -326,7 +326,7 @@ struct ProtectedStream {
     /// Recent source packets and when they were sent, oldest first, for retransmission.
     history: VecDeque<(Instant, rtp::Packet)>,
     /// When each sequence number was last retransmitted.
-    last_retransmit: HashMap<u16, Instant>,
+    last_retransmit: BTreeMap<u16, Instant>,
     /// Whether the stream can be repaired by retransmission: by RTX (`nack` and an RTX stream
     /// negotiated), or FlexFEC retransmissions are on.
     retransmission: bool,
@@ -364,9 +364,9 @@ pub struct FlexFecSendInterceptor {
     initial_sequence_number: Option<u16>,
     initial_timestamp: Option<u32>,
     /// Keyed by the **source** SSRC being protected.
-    streams: HashMap<u32, ProtectedStream>,
+    streams: BTreeMap<u32, ProtectedStream>,
     /// Keyed by the repair SSRC.
-    repair_streams: HashMap<u32, RepairStream>,
+    repair_streams: BTreeMap<u32, RepairStream>,
     /// Where the source packets are read from once [`wire_tap`](Self::wire_tap) was called: as
     /// they left, below everything that edits them.
     wire: Option<WireImages>,
@@ -826,7 +826,7 @@ impl Interceptor for FlexFecSendInterceptor {
             .or_insert_with(|| RepairStream {
                 encoder: FlexFecEncoder::new(payload_type_fec, repair_ssrc)
                     .with_base_sequence_number(
-                        initial_sequence_number.unwrap_or_else(rand::random),
+                        initial_sequence_number.unwrap_or_else(shared::random::random),
                     ),
                 // The rate of `flexfec` is recommended to match the source's (section 5.1); 90
                 // kHz is the video clock when a stream names none.
@@ -835,7 +835,7 @@ impl Interceptor for FlexFecSendInterceptor {
                 } else {
                     info.clock_rate
                 },
-                initial_timestamp: initial_timestamp.unwrap_or_else(rand::random),
+                initial_timestamp: initial_timestamp.unwrap_or_else(shared::random::random),
                 epoch: None,
                 users: 0,
             })
@@ -848,7 +848,7 @@ impl Interceptor for FlexFecSendInterceptor {
                 block: Vec::new(),
                 block_started: None,
                 history: VecDeque::new(),
-                last_retransmit: HashMap::new(),
+                last_retransmit: BTreeMap::new(),
                 // RTX, this encoder's own retransmissions, or (a stream with `nack` and no RTX:
                 // RFC 8627 section 1.1.7 left FlexFEC alone negotiated) the NACK responder's
                 // FlexFEC retransmissions on the repair stream (`RepairForm::FlexFec`): RFC 8854

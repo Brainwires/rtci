@@ -434,8 +434,9 @@ impl Vp9Payloader {
 
         if !self.initialized {
             if self.initial_picture_id_fn.is_none() {
-                self.initial_picture_id_fn =
-                    Some(Arc::new(|| -> u16 { rand::random::<u16>() & 0x7FFF }));
+                self.initial_picture_id_fn = Some(Arc::new(|| -> u16 {
+                    shared::random::random::<u16>() & 0x7FFF
+                }));
             }
             self.picture_id = if let Some(f) = &self.initial_picture_id_fn {
                 f() & 0x7FFF
@@ -445,7 +446,7 @@ impl Vp9Payloader {
             // The first picture of temporal layer 0 increments it to the initial value.
             self.tl0_pic_idx = self
                 .initial_tl0_pic_idx
-                .unwrap_or_else(rand::random::<u8>)
+                .unwrap_or_else(shared::random::random::<u8>)
                 .wrapping_sub(1);
             self.initialized = true;
         }

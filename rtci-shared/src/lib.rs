@@ -77,6 +77,7 @@ pub mod replay_detector;
 
 /// The crate-wide error type shared by every protocol in the stack.
 pub mod error;
+pub mod random;
 /// `serde` helpers for types that have no natural serialized form, such as [`std::time::Instant`].
 pub mod serde;
 pub mod stream;

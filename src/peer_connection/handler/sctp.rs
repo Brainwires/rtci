@@ -16,7 +16,7 @@ use sctp::{
 use shared::error::{Error, Result};
 use shared::marshal::Unmarshal;
 use shared::{TransportContext, TransportMessage};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 pub(crate) struct SctpHandlerContext {
@@ -50,7 +50,7 @@ pub(crate) struct SctpHandlerContext {
     /// parked stream is retried from `poll_read` (the application asks for data), from
     /// `handle_read`, and from `handle_timeout`, for which `poll_timeout` reports a deadline as
     /// soon as the pipeline has room for it again (see [`SctpHandler::resumable`]).
-    pending_readable: HashSet<(AssociationHandle, StreamId)>,
+    pending_readable: BTreeSet<(AssociationHandle, StreamId)>,
 
     /// A drain from `poll_read` took data out of a receive buffer, and the SACK that tells
     /// the peer about the space has not been flushed yet.
@@ -74,7 +74,7 @@ pub(crate) struct SctpHandlerContext {
     /// on a stream the peer created. A stream enters this set on `StreamEvent::Opened` and
     /// leaves it when its first message is drained, so only that message can configure it,
     /// and a stream this side opened itself is never reconfigured by the peer.
-    peer_opened_streams: HashSet<(AssociationHandle, StreamId)>,
+    peer_opened_streams: BTreeSet<(AssociationHandle, StreamId)>,
 
     /// Unordered channels this side opened in band that have not heard from the peer yet,
     /// with the reliability they were opened with.
@@ -87,7 +87,7 @@ pub(crate) struct SctpHandlerContext {
     /// which it must answer by resetting the stream. So the stream starts out ordered and is
     /// switched to unordered when its first message from the peer is drained; a stream enters
     /// here when its OPEN is written and leaves then, or when it closes.
-    ordered_until_reply: HashMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
+    ordered_until_reply: BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
 
     /// Associations that came up here and whose `SCTPHandshakeComplete` still waits in
     /// `event_outs`.
@@ -103,7 +103,7 @@ pub(crate) struct SctpHandlerContext {
     /// it. [`SctpHandler::poll_event`] takes the association out of here as it hands the
     /// event on, and the pipeline pumps the reads right after the events, so the held data
     /// follows at once.
-    unannounced: HashSet<AssociationHandle>,
+    unannounced: BTreeSet<AssociationHandle>,
 
     /// Transport context of the most recent inbound datagram, **per association**.
     ///
@@ -115,7 +115,7 @@ pub(crate) struct SctpHandlerContext {
     /// Keyed by association because the 5-tuple is a property of the association, not of the
     /// stream. An association with no entry has never received a datagram, so it cannot have
     /// parked data either.
-    association_transport: HashMap<AssociationHandle, TransportContext>,
+    association_transport: BTreeMap<AssociationHandle, TransportContext>,
 
     /// What lies under the associations may have changed (ICE selected a candidate pair, or a
     /// DTLS handshake completed and with it a cipher suite): the peer connection, which sees
@@ -155,12 +155,12 @@ impl SctpHandlerContext {
             event_outs: VecDeque::new(),
             flush_dirty: false,
             abort_requested: false,
-            pending_readable: HashSet::new(),
+            pending_readable: BTreeSet::new(),
             window_update_due: false,
-            peer_opened_streams: HashSet::new(),
-            ordered_until_reply: HashMap::new(),
-            unannounced: HashSet::new(),
-            association_transport: HashMap::new(),
+            peer_opened_streams: BTreeSet::new(),
+            ordered_until_reply: BTreeMap::new(),
+            unannounced: BTreeSet::new(),
+            association_transport: BTreeMap::new(),
             path_dirty: false,
             path_changed: false,
             selected_pair_changes: 0,
@@ -251,9 +251,9 @@ enum PartOutcome {
 /// which "the receiver SHOULD close the corresponding data channel".
 #[derive(Debug, Default)]
 pub(crate) struct InboundReassembly {
-    messages: HashMap<(AssociationHandle, StreamId), PartialMessage>,
+    messages: BTreeMap<(AssociationHandle, StreamId), PartialMessage>,
     /// Bytes held in `messages`, per association.
-    held: HashMap<AssociationHandle, usize>,
+    held: BTreeMap<AssociationHandle, usize>,
 }
 
 impl InboundReassembly {
@@ -423,10 +423,10 @@ impl<'a> SctpHandler<'a> {
     /// (see [`Self::apply_peer_reliability`]) whichever of the two delivers it.
     #[allow(clippy::too_many_arguments)]
     fn drain_stream(
-        ctx_pending: &mut HashSet<(AssociationHandle, StreamId)>,
-        peer_opened: &mut HashSet<(AssociationHandle, StreamId)>,
-        ordered_until_reply: &mut HashMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
-        unannounced: &HashSet<AssociationHandle>,
+        ctx_pending: &mut BTreeSet<(AssociationHandle, StreamId)>,
+        peer_opened: &mut BTreeSet<(AssociationHandle, StreamId)>,
+        ordered_until_reply: &mut BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
+        unannounced: &BTreeSet<AssociationHandle>,
         reassembly: &mut InboundReassembly,
         conn: &mut Association,
         ch: AssociationHandle,
@@ -573,10 +573,10 @@ impl<'a> SctpHandler<'a> {
         ch: AssociationHandle,
         now: Instant,
         event_outs: &mut VecDeque<TaggedRTCEventInternal>,
-        pending_readable: &mut HashSet<(AssociationHandle, StreamId)>,
-        peer_opened: &mut HashSet<(AssociationHandle, StreamId)>,
-        ordered_until_reply: &mut HashMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
-        unannounced: &mut HashSet<AssociationHandle>,
+        pending_readable: &mut BTreeSet<(AssociationHandle, StreamId)>,
+        peer_opened: &mut BTreeSet<(AssociationHandle, StreamId)>,
+        ordered_until_reply: &mut BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
+        unannounced: &mut BTreeSet<AssociationHandle>,
         reassembly: &mut InboundReassembly,
         limits: ReceiveLimits,
         budget: &mut usize,
@@ -819,7 +819,7 @@ impl<'a> SctpHandler<'a> {
         reconfig: ReconfigEvent,
         now: Instant,
         event_outs: &mut VecDeque<TaggedRTCEventInternal>,
-        ordered_until_reply: &mut HashMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
+        ordered_until_reply: &mut BTreeMap<(AssociationHandle, StreamId), (ReliabilityType, u32)>,
     ) {
         match reconfig {
             ReconfigEvent::OutgoingStreamsResetFailed { streams, denied } => {
@@ -1294,8 +1294,8 @@ impl<'a>
                 }
             }
 
-            let mut sctp_events: HashMap<AssociationHandle, VecDeque<AssociationEvent>> =
-                HashMap::new();
+            let mut sctp_events: BTreeMap<AssociationHandle, VecDeque<AssociationEvent>> =
+                BTreeMap::new();
             if let Some((ch, event)) = routed {
                 // `ch` is the association this datagram belongs to — the only safe key for
                 // remembering its 5-tuple.
@@ -2042,7 +2042,7 @@ mod tests {
             .connect(now, ClientConfig::new(client_config), server_addr())
             .expect("client connect");
 
-        let mut server_conns: HashMap<AssociationHandle, Association> = HashMap::new();
+        let mut server_conns: BTreeMap<AssociationHandle, Association> = BTreeMap::new();
         let mut connected = false;
 
         for _ in 0..50 {
@@ -2260,8 +2260,8 @@ mod tests {
             )
             .expect("connect B");
 
-        let mut sa: HashMap<AssociationHandle, Association> = HashMap::new();
-        let mut sb: HashMap<AssociationHandle, Association> = HashMap::new();
+        let mut sa: BTreeMap<AssociationHandle, Association> = BTreeMap::new();
+        let mut sb: BTreeMap<AssociationHandle, Association> = BTreeMap::new();
         let mut a_up = false;
         let mut b_up = false;
 
@@ -5167,7 +5167,7 @@ mod tests {
             }
         }
         let mut order: Vec<StreamId> = vec![];
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
         let mut at = a.now;
         for _ in 0..64 {
             let sent = flush(&mut a.ctx);
@@ -5891,7 +5891,7 @@ mod tests {
                     &[7u8; 3000],
                 );
                 let sent = flush(from);
-                let kinds: HashSet<u8> = sent
+                let kinds: BTreeSet<u8> = sent
                     .iter()
                     .flat_map(|p| wire_chunks(p))
                     .map(|c| c.kind)
@@ -5899,7 +5899,7 @@ mod tests {
                     .collect();
                 assert_eq!(
                     kinds,
-                    HashSet::from([chunk]),
+                    BTreeSet::from([chunk]),
                     "the peer interleaves: {peer_interleaves}"
                 );
                 client_read(to, 0, sent, now);
@@ -6071,7 +6071,7 @@ mod tests {
                 }
             }
             let (sent, _) = pump(&mut a, &mut b, now, 64);
-            let mut seen = HashSet::new();
+            let mut seen = BTreeSet::new();
             let order: Vec<StreamId> = sent
                 .iter()
                 .flat_map(|p| wire_i_data(p))
@@ -6382,7 +6382,7 @@ mod tests {
         let now = Instant::now();
         let ch = AssociationHandle(3);
         let mut event_outs = VecDeque::new();
-        let mut ordered_until_reply = HashMap::new();
+        let mut ordered_until_reply = BTreeMap::new();
         ordered_until_reply.insert((ch, 4), (ReliabilityType::Reliable, 0));
 
         SctpHandler::process_reconfig_event(

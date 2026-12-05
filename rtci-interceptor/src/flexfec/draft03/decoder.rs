@@ -2,7 +2,7 @@
 
 use super::encoder::BASE_RTP_HEADER_SIZE;
 use shared::marshal::{Marshal, MarshalSize, Unmarshal};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -96,7 +96,7 @@ pub struct FlexFec03Decoder {
     /// recovery after it arrived.
     repair_window: Option<Duration>,
     /// When each held media packet arrived, by sequence number.
-    media_arrivals: HashMap<u16, Instant>,
+    media_arrivals: BTreeMap<u16, Instant>,
     /// The arrival instant of the packet being decoded.
     now: Option<Instant>,
 }
@@ -110,7 +110,7 @@ impl FlexFec03Decoder {
             recovered: Vec::new(),
             repair_packets: Vec::new(),
             repair_window: None,
-            media_arrivals: HashMap::new(),
+            media_arrivals: BTreeMap::new(),
             now: None,
         }
     }

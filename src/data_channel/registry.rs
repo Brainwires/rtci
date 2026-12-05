@@ -6,7 +6,7 @@ use crate::peer_connection::transport::dtls::role::RTCDtlsRole;
 use crate::peer_connection::transport::sctp::SCTP_MAX_CHANNELS;
 use sctp::StreamId;
 use shared::error::{Error, Result};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Every data channel on a peer connection, indexed by both of its identifiers.
 ///
@@ -24,13 +24,13 @@ use std::collections::HashMap;
 /// every event name a channel by handle, while SCTP hands us a stream id.
 #[derive(Default)]
 pub(crate) struct DataChannelRegistry {
-    channels: HashMap<RTCDataChannelId, RTCDataChannelInternal>,
+    channels: BTreeMap<RTCDataChannelId, RTCDataChannelInternal>,
 
     /// Wire stream id -> handle, for every channel that has been assigned one. Doubles as the
     /// authoritative "which stream ids are taken" set consulted when assigning new ones: it is
     /// fed by all three channel origins (locally deferred, out-of-band, and accepted from the
     /// peer), so a generated id cannot collide with one the peer opened first.
-    by_stream: HashMap<StreamId, RTCDataChannelId>,
+    by_stream: BTreeMap<StreamId, RTCDataChannelId>,
 
     /// Monotonic handle counter. Never decremented, never reused.
     next_handle: RTCDataChannelId,
@@ -54,8 +54,8 @@ pub(crate) const MAX_KEPT_CHANNEL_ERRORS: usize = 64;
 impl DataChannelRegistry {
     pub(crate) fn new() -> Self {
         Self {
-            channels: HashMap::new(),
-            by_stream: HashMap::new(),
+            channels: BTreeMap::new(),
+            by_stream: BTreeMap::new(),
             next_handle: 0,
             errors: std::collections::VecDeque::new(),
             sctp_failure_cause: None,
@@ -182,8 +182,9 @@ impl DataChannelRegistry {
     /// Handles of channels still awaiting a stream id, in creation order.
     ///
     /// Ascending handle order is creation order, because handles are issued monotonically.
-    /// Sorting matters: `channels` is a `HashMap`, so without it two runs of the same program
-    /// would hand out different stream ids.
+    /// `channels` is a `BTreeMap` keyed by handle, so this is already that order (it was a
+    /// `HashMap`, whose order would hand out different stream ids in two runs of the same
+    /// program); the sort keeps it so whatever the map.
     pub(crate) fn pending_stream_id_handles(&self) -> Vec<RTCDataChannelId> {
         let mut handles: Vec<_> = self
             .channels
@@ -286,7 +287,7 @@ impl DataChannelRegistry {
     /// Removes every channel, in handle order, freeing all stream ids.
     pub(crate) fn drain(&mut self) -> Vec<RTCDataChannelInternal> {
         self.by_stream.clear();
-        let mut channels: Vec<_> = self.channels.drain().map(|(_, channel)| channel).collect();
+        let mut channels: Vec<_> = std::mem::take(&mut self.channels).into_values().collect();
         channels.sort_by_key(|channel| channel.id);
         channels
     }
