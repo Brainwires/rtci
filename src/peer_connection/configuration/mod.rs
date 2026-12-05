@@ -220,7 +220,6 @@ use crate::peer_connection::certificate::RTCCertificate;
 pub use crate::peer_connection::transport::ice::server::RTCIceServer;
 use serde::{Deserialize, Serialize};
 use shared::error::{Error, Result};
-use std::time::SystemTime;
 
 pub mod behaviour_profile;
 pub(crate) mod bundle_policy;
@@ -428,7 +427,9 @@ impl RTCConfiguration {
     pub(crate) fn validate(&mut self) -> Result<()> {
         // <https://www.w3.org/TR/webrtc/#constructor> (step #3)
         if !self.certificates.is_empty() {
-            let now = SystemTime::now(); // Exemption: wall-clock is correct here to check X.509 certificate expiry
+            // Wall-clock time to check X.509 certificate expiry (a test's fixed clock under a
+            // deterministic source).
+            let now = shared::time::wall_clock_now();
             for cert in &self.certificates {
                 cert.expires
                     .duration_since(now)

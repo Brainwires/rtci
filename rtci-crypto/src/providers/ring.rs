@@ -67,6 +67,10 @@ impl RTCRandom for RingRandom {
 
     fn fill_secret(&self, output: &mut [u8]) -> Result<(), CryptoError> {
         use ring::rand::SecureRandom;
+        #[cfg(feature = "deterministic")]
+        if shared::random::is_deterministic() {
+            return common::fill_random(output);
+        }
         SystemRandom::new()
             .fill(output)
             .map_err(|_| CryptoError::RandomnessFailed)
@@ -239,10 +243,10 @@ impl RTCCrypto for RingCrypto {
         peer_share: &[u8],
     ) -> Result<(Vec<u8>, SecretVec), CryptoError> {
         if algorithm == KeyExchangeAlgorithm::X25519MlKem768 {
-            return RingHybridKeyExchange::respond_with(peer_share, &SystemRandom::new());
+            return RingHybridKeyExchange::respond_with(peer_share, ring_rng().get());
         }
         if algorithm == KeyExchangeAlgorithm::SecP384r1MlKem1024 {
-            return RingP384MlKem1024KeyExchange::respond_with(peer_share, &SystemRandom::new());
+            return RingP384MlKem1024KeyExchange::respond_with(peer_share, ring_rng().get());
         }
         let exchange = self.start_key_exchange(algorithm)?;
         let share = exchange.public_key().to_vec();
@@ -562,7 +566,7 @@ struct RingKeyExchange {
 
 impl RingKeyExchange {
     fn start(algorithm: KeyExchangeAlgorithm) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        Self::start_with(algorithm, &SystemRandom::new())
+        Self::start_with(algorithm, ring_rng().get())
     }
 
     fn start_with(
@@ -939,6 +943,41 @@ enum RingSigningKeyKind {
     Rsa(signature::RsaKeyPair),
 }
 
+/// The random source of ring's key generation, key exchanges and signatures: its
+/// operating-system `SystemRandom`, or, while a deterministic source is active on the thread
+/// (feature `deterministic`, `shared::random::Deterministic`, a test's virtual-time run), one
+/// byte drawn from that source repeated over every request. ring's `SecureRandom` is sealed,
+/// so its fixed-byte test source is the seam: a test key, the same for the same seed, never
+/// a real one.
+enum RingRng {
+    System(SystemRandom),
+    #[cfg(feature = "deterministic")]
+    #[allow(deprecated)]
+    Fixed(ring::test::rand::FixedByteRandom),
+}
+
+impl RingRng {
+    fn get(&self) -> &dyn SecureRandom {
+        match self {
+            RingRng::System(rng) => rng,
+            #[cfg(feature = "deterministic")]
+            RingRng::Fixed(rng) => rng,
+        }
+    }
+}
+
+fn ring_rng() -> RingRng {
+    #[cfg(feature = "deterministic")]
+    if shared::random::is_deterministic() {
+        // 0x01 to 0xFE: a scalar of one repeated byte is then in range for P-256 and P-384
+        // (neither zero nor at least the group order), so key generation never retries.
+        let byte = 1 + shared::random::below(254) as u8;
+        #[allow(deprecated)]
+        return RingRng::Fixed(ring::test::rand::FixedByteRandom { byte });
+    }
+    RingRng::System(SystemRandom::new())
+}
+
 struct RingSigningKey {
     scheme: SignatureScheme,
     /// ring's key pairs keep the private key inline (an RSA key also in limb buffers of its
@@ -951,12 +990,12 @@ struct RingSigningKey {
 
 impl RingSigningKey {
     fn generate(scheme: SignatureScheme) -> Result<Arc<dyn SigningKey>, CryptoError> {
-        let rng = SystemRandom::new();
+        let rng = ring_rng();
         let pkcs8 = match scheme {
-            SignatureScheme::Ed25519 => signature::Ed25519KeyPair::generate_pkcs8(&rng),
+            SignatureScheme::Ed25519 => signature::Ed25519KeyPair::generate_pkcs8(rng.get()),
             SignatureScheme::EcdsaP256Sha256 => signature::EcdsaKeyPair::generate_pkcs8(
                 &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-                &rng,
+                rng.get(),
             ),
             _ => {
                 return Err(CryptoError::UnsupportedAlgorithm(
@@ -972,7 +1011,7 @@ impl RingSigningKey {
         scheme: SignatureScheme,
         pkcs8_der: &[u8],
     ) -> Result<Arc<dyn SigningKey>, CryptoError> {
-        let rng = SystemRandom::new();
+        let rng = ring_rng();
         let (kind, public_key, public_key_encoding) = match scheme {
             SignatureScheme::Ed25519 => {
                 let key = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8_der)
@@ -990,7 +1029,7 @@ impl RingSigningKey {
                 } else {
                     &signature::ECDSA_P384_SHA384_ASN1_SIGNING
                 };
-                let key = signature::EcdsaKeyPair::from_pkcs8(algorithm, pkcs8_der, &rng)
+                let key = signature::EcdsaKeyPair::from_pkcs8(algorithm, pkcs8_der, rng.get())
                     .map_err(|_| CryptoError::InvalidPrivateKey)?;
                 let public = key.public_key().as_ref().to_vec();
                 (
@@ -1055,7 +1094,7 @@ impl SigningKey for RingSigningKey {
         match self.kind.get() {
             RingSigningKeyKind::Ed25519(key) => Ok(key.sign(message).as_ref().to_vec()),
             RingSigningKeyKind::Ecdsa(key) => key
-                .sign(&SystemRandom::new(), message)
+                .sign(ring_rng().get(), message)
                 .map(|signature| signature.as_ref().to_vec())
                 .map_err(|_| CryptoError::Provider("signature generation failed".into())),
             RingSigningKeyKind::Rsa(key) => {
@@ -1066,7 +1105,7 @@ impl SigningKey for RingSigningKey {
                     _ => &signature::RSA_PKCS1_SHA256,
                 };
                 let mut signature = vec![0; key.public().modulus_len()];
-                key.sign(encoding, &SystemRandom::new(), message, &mut signature)
+                key.sign(encoding, ring_rng().get(), message, &mut signature)
                     .map_err(|_| CryptoError::Provider("signature generation failed".into()))?;
                 Ok(signature)
             }

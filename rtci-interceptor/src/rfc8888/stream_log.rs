@@ -4,8 +4,8 @@ use crate::jitterbuffer::sequence::SequenceExtender;
 use rtcp::transport_feedbacks::cc_feedback_report::{
     CcFeedbackMetricBlock, CcFeedbackReportBlock, Ecn,
 };
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The most packets one report block can describe, from the 16-bit `num_reports` field.
@@ -65,7 +65,7 @@ pub(crate) struct StreamLog {
     /// span, which a peer can stretch at will by jumping its sequence numbers.
     arrivals_waiting: u64,
     initialised: bool,
-    log: HashMap<u64, PacketReport>,
+    log: BTreeMap<u64, PacketReport>,
 }
 
 impl StreamLog {
@@ -80,7 +80,7 @@ impl StreamLog {
             reported_high: 0,
             arrivals_waiting: 0,
             initialised: false,
-            log: HashMap::new(),
+            log: BTreeMap::new(),
         }
     }
 

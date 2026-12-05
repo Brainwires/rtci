@@ -15,7 +15,7 @@
 //! sender byte for byte as it first left. An RTX retransmission never matches: it is a new
 //! packet of the retransmission stream, with a sequence number of its own.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 /// How many recent packets of a stream are remembered: the NACK responder's own send buffer
 /// holds 1024 packets by default, and nothing older can be asked for again.
@@ -24,7 +24,7 @@ const REMEMBERED: usize = crate::twcc::sender::REMEMBERED;
 /// What was written on recent packets of one stream, by sequence number.
 #[derive(Debug)]
 struct Stream<V> {
-    values: HashMap<u16, V>,
+    values: BTreeMap<u16, V>,
     /// The sequence numbers remembered, oldest first.
     order: VecDeque<u16>,
 }
@@ -33,13 +33,13 @@ struct Stream<V> {
 /// sequence number.
 #[derive(Debug)]
 pub(crate) struct FirstTransmissions<V> {
-    streams: HashMap<u32, Stream<V>>,
+    streams: BTreeMap<u32, Stream<V>>,
 }
 
 impl<V> Default for FirstTransmissions<V> {
     fn default() -> Self {
         Self {
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
         }
     }
 }
@@ -48,7 +48,7 @@ impl<V> FirstTransmissions<V> {
     /// Remembers `value` as what the packet `sequence_number` of `ssrc` was given.
     pub(crate) fn remember(&mut self, ssrc: u32, sequence_number: u16, value: V) {
         let stream = self.streams.entry(ssrc).or_insert_with(|| Stream {
-            values: HashMap::new(),
+            values: BTreeMap::new(),
             order: VecDeque::new(),
         });
         if stream.values.insert(sequence_number, value).is_none() {

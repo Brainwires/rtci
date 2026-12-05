@@ -17,7 +17,6 @@ use rustls::pki_types::CertificateDer;
 use shared::error::{Error, Result};
 use shared::{TransportContext, TransportProtocol};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 pub(crate) mod fingerprint;
 pub(crate) mod parameters;
@@ -373,7 +372,8 @@ impl DtlsTransport {
         } = config;
         // Wall-clock time for X.509 validity: the expiry of configured certificates, the
         // validity period of a generated one.
-        let now = SystemTime::now(); // Exemption: wall-clock is correct here to check X.509 certificate expiry
+        // (A test's fixed clock under a deterministic source, `shared::random::Deterministic`.)
+        let now = shared::time::wall_clock_now();
         if !certificates.is_empty() {
             for cert in &certificates {
                 cert.expires

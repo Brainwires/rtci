@@ -61,6 +61,10 @@ impl RTCRandom for AwsLcRsRandom {
 
     fn fill_secret(&self, output: &mut [u8]) -> Result<(), CryptoError> {
         use aws_lc_rs::rand::SecureRandom;
+        #[cfg(feature = "deterministic")]
+        if shared::random::is_deterministic() {
+            return common::fill_random(output);
+        }
         SystemRandom::new()
             .fill(output)
             .map_err(|_| CryptoError::RandomnessFailed)

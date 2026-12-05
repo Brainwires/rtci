@@ -99,7 +99,7 @@ pub struct Gcc {
     /// default priority (`low`: DSCP 0).
     paths: std::collections::BTreeMap<u8, DelayPath>,
     /// The DSCP of each sent stream, by SSRC; a stream not named is DSCP 0.
-    codepoints: std::collections::HashMap<u32, u8>,
+    codepoints: std::collections::BTreeMap<u32, u8>,
     rate: RateCalculator,
     delay_control: RateController,
     loss_control: LossController,
@@ -217,7 +217,7 @@ impl Gcc {
                 0,
                 DelayPath::new(ThresholdTimeBase::default()),
             )]),
-            codepoints: std::collections::HashMap::new(),
+            codepoints: std::collections::BTreeMap::new(),
             rate: RateCalculator::default(),
             delay_control: RateController::new(initial, min, max),
             loss_control: LossController::new(initial, min, max),
@@ -805,7 +805,7 @@ mod tests {
         gcc.on_flow_codepoints(&[(1, 34), (2, 46), (3, 0)]);
         assert_eq!(
             gcc.codepoints,
-            std::collections::HashMap::from([(1, 34), (2, 46)])
+            std::collections::BTreeMap::from([(1, 34), (2, 46)])
         );
         gcc.on_flow_codepoints(&[(1, 0), (2, 0)]);
         assert!(gcc.codepoints.is_empty());

@@ -35,8 +35,10 @@ peer = ["dep:rtci", "dep:bytes"]
 # the crate builds without any async runtime, for an application's own (`custom-runtime`).
 runtime-tokio = ["dep:tokio"]
 runtime-smol = ["dep:smol"]
-# `MockRuntime`: a virtual clock and an in-memory network, for tests on virtual time.
-runtime-mock = ["dep:async-task"]
+# `MockRuntime`: a virtual clock and an in-memory network, for tests on virtual time; with
+# `MockRuntime::deterministic`, a seeded random source and a fixed wall clock for the engine
+# (rtci-shared's and, with `peer`, rtci's `deterministic`: test only, keys are predictable).
+runtime-mock = ["dep:async-task", "shared/deterministic", "rtci?/deterministic"]
 
 [dependencies]
 shared = { workspace = true, default-features = false, features = ["ifaces"] }
@@ -127,4 +129,8 @@ required-features = ["peer", "runtime-mock"]
 
 [[test]]
 name = "task"
+required-features = ["peer", "runtime-mock"]
+
+[[test]]
+name = "deterministic"
 required-features = ["peer", "runtime-mock"]

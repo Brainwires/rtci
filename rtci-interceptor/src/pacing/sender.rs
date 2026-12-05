@@ -11,7 +11,7 @@ use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -500,14 +500,14 @@ pub struct PacerInterceptor {
     /// How many times the queue was flushed at a collapse.
     flushes: u64,
     /// The media SSRCs of the bound streams other than audio.
-    video: HashSet<u32>,
+    video: BTreeSet<u32>,
     /// The SSRCs of the audio streams: their packets are not queued behind others.
-    audio: HashSet<u32>,
+    audio: BTreeSet<u32>,
     /// The flows the circuit breaker has ceased ([`CircuitBreakerNotice`]): their packets do
     /// not leave, and are not charged to the budget.
-    ceased: HashSet<u32>,
+    ceased: BTreeSet<u32>,
     /// The streams that may not send ([`StreamsNotSending`]): their packets are dropped.
-    not_sending: HashSet<u32>,
+    not_sending: BTreeSet<u32>,
     /// Packets dropped because their stream may not send.
     not_sending_dropped: u64,
     /// Whether a packet inside the budget leaves at once when nothing is queued ahead of it.
@@ -522,10 +522,10 @@ pub struct PacerInterceptor {
     discarded_frames: u64,
     /// The repair flows (RTX, FEC SSRCs) of the bound streams other than audio: a discard on
     /// one asks for no key frame.
-    repair_flows: HashSet<u32>,
+    repair_flows: BTreeSet<u32>,
     /// The RFC 8627 FlexFEC repair flows among them: a retransmission there (R=1, F=0) carries
     /// the whole source packet, not an RTX original sequence number.
-    flexfec_flows: HashSet<u32>,
+    flexfec_flows: BTreeSet<u32>,
     /// (repair SSRC, media SSRC) of the bound streams: a repair flow is one flow with its
     /// stream in the share by priority. A few entries, searched in order.
     repaired_by: Vec<(u32, u32)>,
@@ -545,7 +545,7 @@ pub struct PacerInterceptor {
     virtual_time: f64,
     /// The RTP timestamp of the newest frame discarded on each stream: its packets written
     /// later are discarded too.
-    discarded_frame: HashMap<u32, u32>,
+    discarded_frame: BTreeMap<u32, u32>,
     /// Whether the application is told to pause (see "Pausing the source").
     paused: bool,
     /// When the pause in force, or the last one, began.
@@ -586,25 +586,25 @@ impl PacerInterceptor {
             backlog: Backlog::default(),
             targets: VecDeque::new(),
             flushes: 0,
-            video: HashSet::new(),
-            audio: HashSet::new(),
-            ceased: HashSet::new(),
-            not_sending: HashSet::new(),
+            video: BTreeSet::new(),
+            audio: BTreeSet::new(),
+            ceased: BTreeSet::new(),
+            not_sending: BTreeSet::new(),
             not_sending_dropped: 0,
             immediate_release: true,
             probe: None,
             forced: 0,
             dropped: 0,
             discarded_frames: 0,
-            repair_flows: HashSet::new(),
-            flexfec_flows: HashSet::new(),
+            repair_flows: BTreeSet::new(),
+            flexfec_flows: BTreeSet::new(),
             repaired_by: Vec::new(),
             audio_in_share: true,
             held_audio: VecDeque::new(),
             priorities: Vec::new(),
             flows: Vec::new(),
             virtual_time: 0.0,
-            discarded_frame: HashMap::new(),
+            discarded_frame: BTreeMap::new(),
             paused: false,
             pause_began: None,
             pauses: 0,
@@ -1362,7 +1362,7 @@ impl PacerInterceptor {
         self.flows.clear();
         self.virtual_time = 0.0;
         self.flushes += 1;
-        let mut asked: HashSet<u32> = HashSet::new();
+        let mut asked: BTreeSet<u32> = BTreeSet::new();
         for (ssrc, packets) in &streams {
             // `PacerDiscard`, and for a media stream the key-frame request.
             self.discard(now, *ssrc, packets, LocalKeyFrameRequest::PacerFlush);

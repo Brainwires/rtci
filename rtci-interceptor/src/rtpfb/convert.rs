@@ -9,7 +9,7 @@ use rtcp::transport_feedbacks::cc_feedback_report::{CcFeedbackReport, Ecn};
 use rtcp::transport_feedbacks::transport_layer_cc::{
     PacketStatusChunk, ReferenceTimeUnwrapper, SymbolTypeTcc, TransportLayerCc,
 };
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// TWCC's reference time counts in multiples of 64 ms.
@@ -116,7 +116,7 @@ impl FeedbackTimeline {
     pub fn convert_ccfb(
         &mut self,
         feedback: &CcFeedbackReport,
-    ) -> (Duration, HashMap<u32, Vec<Acknowledgement>>) {
+    ) -> (Duration, BTreeMap<u32, Vec<Acknowledgement>>) {
         let units = self.ccfb_timestamp.extend(feedback.report_timestamp);
         ccfb_acknowledgements(
             feedback,
@@ -237,7 +237,9 @@ fn twcc_acknowledgements(feedback: &TransportLayerCc, reference: Duration) -> Ve
 /// section 3.1), on the receiver's clock: a later arrival is a larger value, within a report and
 /// from one report to the next, until the 32-bit report timestamp wraps. A connection converts
 /// through a [`FeedbackTimeline`], which follows the wrap.
-pub fn convert_ccfb(feedback: &CcFeedbackReport) -> (Duration, HashMap<u32, Vec<Acknowledgement>>) {
+pub fn convert_ccfb(
+    feedback: &CcFeedbackReport,
+) -> (Duration, BTreeMap<u32, Vec<Acknowledgement>>) {
     FeedbackTimeline::new().convert_ccfb(feedback)
 }
 
@@ -245,8 +247,8 @@ pub fn convert_ccfb(feedback: &CcFeedbackReport) -> (Duration, HashMap<u32, Vec<
 fn ccfb_acknowledgements(
     feedback: &CcFeedbackReport,
     report_time: Duration,
-) -> (Duration, HashMap<u32, Vec<Acknowledgement>>) {
-    let mut per_stream = HashMap::new();
+) -> (Duration, BTreeMap<u32, Vec<Acknowledgement>>) {
+    let mut per_stream = BTreeMap::new();
     // Arrivals are offsets *back* from the report timestamp, so the newest arrival is the
     // smallest offset.
     let mut newest_arrival: Option<Duration> = None;

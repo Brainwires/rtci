@@ -58,7 +58,7 @@ impl ReceiverStream {
     pub(crate) fn new(ssrc: u32, clock_rate: u32) -> Self {
         Self {
             ssrc,
-            receiver_ssrc: rand::random::<u32>(),
+            receiver_ssrc: shared::random::random::<u32>(),
             clock_rate: clock_rate as f64,
             payload_clock_rates: vec![],
             last_clock_rate: clock_rate as f64,

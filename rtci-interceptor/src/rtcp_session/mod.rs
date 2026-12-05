@@ -49,7 +49,7 @@ use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
 use shared::time::{SystemInstant, near_leap_second};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -747,11 +747,11 @@ impl RtcpSessionBuilder {
             left: false,
             locals: Vec::new(),
             departing: Vec::new(),
-            remotes: HashMap::new(),
+            remotes: BTreeMap::new(),
             remote_order: Vec::new(),
             ecn_summary_next: 0,
             report_cursor: 0,
-            members: HashMap::new(),
+            members: BTreeMap::new(),
             pmembers: 0,
             avg_rtcp_size: 0.0,
             srtcp_overhead: 0,
@@ -774,17 +774,17 @@ impl RtcpSessionBuilder {
             sender_report_requested: None,
             clock_rate_switch: None,
             compound_sent: false,
-            identifier_reports: HashMap::new(),
-            reference_times: HashMap::new(),
+            identifier_reports: BTreeMap::new(),
+            reference_times: BTreeMap::new(),
             dlrr_turns: 0,
-            dlrr_limits: HashMap::new(),
+            dlrr_limits: BTreeMap::new(),
             wall_clock: self.wall_clock,
             reduced_size_failed: false,
             unanswered_reduced_nacks: 0,
             awaited: None,
-            collided: HashSet::new(),
-            said_bye: HashMap::new(),
-            identifiers: HashMap::new(),
+            collided: BTreeSet::new(),
+            said_bye: BTreeMap::new(),
+            identifiers: BTreeMap::new(),
             bye: None,
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
@@ -1043,8 +1043,8 @@ pub struct RtcpSessionInterceptor {
     /// Local SSRCs unbound since the chain was last driven: each says BYE unless bound again.
     departing: Vec<Local>,
     /// The SDES items of a local SSRC after its CNAME ([`RtcpSessionControl::StreamIdentifiers`]).
-    identifiers: HashMap<u32, Vec<SourceDescriptionItem>>,
-    remotes: HashMap<u32, Remote>,
+    identifiers: BTreeMap<u32, Vec<SourceDescriptionItem>>,
+    remotes: BTreeMap<u32, Remote>,
     /// The bound remote SSRCs in the order they were bound, for the round robin of report
     /// blocks.
     remote_order: Vec<u32>,
@@ -1053,7 +1053,7 @@ pub struct RtcpSessionInterceptor {
     ecn_summary_next: usize,
     report_cursor: usize,
     /// The remote members of the session.
-    members: HashMap<u32, Member>,
+    members: BTreeMap<u32, Member>,
     pmembers: usize,
     avg_rtcp_size: f64,
     /// What SRTCP adds to each compound packet ([`RtcpSessionControl::SrtcpOverhead`]).
@@ -1098,25 +1098,25 @@ pub struct RtcpSessionInterceptor {
     compound_sent: bool,
     /// For each local SSRC with stream identifiers, the regular (full) compound packets
     /// sent since they were given (`sdes_identifiers_due`).
-    identifier_reports: HashMap<u32, u64>,
+    identifier_reports: BTreeMap<u32, u64>,
     /// The latest receiver reference time received from each participant, by sender SSRC,
     /// kept until the participant leaves: every regular report from a sender answers it.
-    reference_times: HashMap<u32, ReferenceTime>,
+    reference_times: BTreeMap<u32, ReferenceTime>,
     /// The DLRR sub-blocks sent so far, which orders the participants' turns.
     dlrr_turns: u64,
     /// The largest DLRR block each bound stream's `rcvr-rtt=<mode>:<max>` allows, in octets
     /// (RFC 3611 section 5.1), by SSRC.
-    dlrr_limits: HashMap<u32, usize>,
+    dlrr_limits: BTreeMap<u32, usize>,
     wall_clock: Option<SystemInstant>,
     reduced_size_failed: bool,
     unanswered_reduced_nacks: u32,
     /// The packets the last reduced-size NACK asked for.
     awaited: Option<(u32, Vec<u16>)>,
     /// Local media SSRCs a collision was reported for.
-    collided: HashSet<u32>,
+    collided: BTreeSet<u32>,
     /// Sources that said BYE and when (RFC 3550 6.2.1: the entry is kept, marked, for a
     /// while, so that a packet that was overtaken by the BYE does not bring the source back).
-    said_bye: HashMap<u32, Instant>,
+    said_bye: BTreeMap<u32, Instant>,
     bye: Option<ByeBackoff>,
 
     read_queue: VecDeque<TaggedPacket>,
@@ -2254,7 +2254,7 @@ impl RtcpSessionInterceptor {
     /// A newer TMMBR replaces the entries a held repetition has for the same media senders
     /// (RFC 5104 section 4.2.1.2: the entry is sent with its current values).
     fn supersede_held_requests(&mut self, newer: &TemporaryMaximumBitrateRequest) {
-        let asked: HashSet<u32> = newer.entries.iter().map(|entry| entry.ssrc).collect();
+        let asked: BTreeSet<u32> = newer.entries.iter().map(|entry| entry.ssrc).collect();
         self.held_for_regular.retain_mut(|held| {
             let Some(request) = held
                 .as_any()

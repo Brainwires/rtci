@@ -34,7 +34,7 @@ use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::{MarshalSize, Unmarshal};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The abs-send-time header extension's URI.
@@ -252,8 +252,8 @@ impl RembGeneratorBuilder {
             interval: self.interval,
             sender_ssrc: self
                 .sender_ssrc
-                .unwrap_or_else(|| rand::random::<u32>().max(1)),
-            streams: HashMap::new(),
+                .unwrap_or_else(|| shared::random::random::<u32>().max(1)),
+            streams: BTreeMap::new(),
             estimates: BTreeMap::new(),
             epoch: None,
             next_update: None,
@@ -269,7 +269,7 @@ impl RembGeneratorBuilder {
 pub struct RembGeneratorInterceptor {
     interval: Duration,
     sender_ssrc: u32,
-    streams: HashMap<u32, RembStream>,
+    streams: BTreeMap<u32, RembStream>,
     estimates: BTreeMap<EstimateKey, Estimate>,
     /// The first arrival: what arrival times are measured from.
     epoch: Option<Instant>,
@@ -459,7 +459,7 @@ impl Interceptor for RembGeneratorInterceptor {
 #[derive(Default)]
 pub struct AbsSendTimeInterceptor {
     /// The extension id, by SSRC (media, RTX and FEC of each stream).
-    ids: HashMap<u32, u8>,
+    ids: BTreeMap<u32, u8>,
     epoch: Option<Instant>,
     /// The stamp each recent packet left with: a packet that passes again (a retransmission
     /// sent as it was, no RTX negotiated) keeps it. See [`crate::first_transmission`].

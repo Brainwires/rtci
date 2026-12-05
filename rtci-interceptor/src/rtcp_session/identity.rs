@@ -37,7 +37,7 @@ pub(crate) struct ThreadRandom;
 
 impl RtcpRandom for ThreadRandom {
     fn next_u32(&mut self) -> u32 {
-        rand::random::<u32>()
+        shared::random::random::<u32>()
     }
 }
 

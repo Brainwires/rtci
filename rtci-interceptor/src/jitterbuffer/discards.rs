@@ -11,7 +11,7 @@
 //!
 //! [`JitterBufferInterceptor`]: crate::JitterBufferInterceptor
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// The packets each remote stream's jitter buffer discarded, shared by a jitter buffer and the
@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 /// [`XrReportBuilder::with_jitter_buffer_discards`]: crate::XrReportBuilder::with_jitter_buffer_discards
 #[derive(Debug, Clone, Default)]
 pub struct JitterBufferDiscards {
-    streams: Arc<Mutex<HashMap<u32, StreamDiscards>>>,
+    streams: Arc<Mutex<BTreeMap<u32, StreamDiscards>>>,
 }
 
 /// How many of a stream's discarded sequence numbers wait for the XR generator: it takes them
@@ -105,7 +105,7 @@ impl JitterBufferDiscards {
         self.lock().remove(&ssrc);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, StreamDiscards>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, StreamDiscards>> {
         self.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

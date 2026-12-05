@@ -57,7 +57,6 @@ use ::sdp::description::common::Attribute;
 use ::sdp::description::media::MediaDescription;
 use ::sdp::description::session::*;
 use ::sdp::util::ConnectionRole;
-use rand::RngExt;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 
@@ -375,7 +374,7 @@ impl RTCPeerConnection {
         // a counter is ambient state, and `rtci` may be used many times over in one process.
         // Randomness is what keeps two connections' transports from comparing equal — see
         // `RTCTransportId`.
-        let transport_id_nonce: u64 = rand::rng().random();
+        let transport_id_nonce: u64 = shared::random::random();
         let ice_transport_id = RTCTransportId::new(transport_id_nonce, TransportKind::Ice);
         let dtls_transport_id = RTCTransportId::new(transport_id_nonce, TransportKind::Dtls);
         let sctp_transport_id = RTCTransportId::new(transport_id_nonce, TransportKind::Sctp);
@@ -489,7 +488,7 @@ impl RTCPeerConnection {
             stats: RTCStatsAccumulator::for_connection(
                 setting_engine.ecn,
                 setting_engine.ecn_initiation,
-                rand::rng().random(),
+                shared::random::random(),
             )
             .with_ecn_marking(setting_engine.ecn_marking),
             announced_ice_connection_state: RTCIceConnectionState::New,
@@ -3993,7 +3992,7 @@ impl RTCPeerConnection {
     }
 
     pub(super) fn unused_ssrc(&self, minted: &mut Vec<SSRC>) -> SSRC {
-        self.unused_ssrc_drawn(minted, &mut rand::random::<u32>)
+        self.unused_ssrc_drawn(minted, &mut shared::random::random::<u32>)
     }
 
     /// Adds the SSRCs of every local stream (each sender's encodings with their RTX and FEC
@@ -4159,7 +4158,7 @@ impl RTCPeerConnection {
         &self,
         track: &MediaStreamTrack,
     ) -> Vec<RTCRtpEncodingParameters> {
-        self.send_encodings_from_track_drawn(track, &mut rand::random::<u32>)
+        self.send_encodings_from_track_drawn(track, &mut shared::random::random::<u32>)
     }
 
     /// [`send_encodings_from_track`](Self::send_encodings_from_track) with the SSRCs it mints

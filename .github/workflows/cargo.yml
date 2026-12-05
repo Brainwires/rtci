@@ -17,7 +17,8 @@ env:
   CARGO_TERM_COLOR: always
   # The real-multicast mDNS tests probe the host first and skip where it does not deliver
   # multicast to itself; on the systems named here they run or fail, never skip (Linux runners
-  # always deliver; `test_platforms` adds macOS and GitHub-hosted Windows).
+  # always deliver; `test_platforms` adds GitHub-hosted Windows, cargo-macos.yml's `test_macos`
+  # macOS).
   RTCI_EXPECT_HOST_MULTICAST: linux
 
 jobs:
@@ -33,37 +34,10 @@ jobs:
       - name: Build
         run: cargo build --verbose
 
-  # macOS: on our runner first (the runners job's pick), GitHub's macos-latest when ours is busy.
-  # GitHub's hosted macOS arm64 capacity left these jobs without a runner ("The job was not
-  # acquired by Runner of type hosted even after multiple attempts", runs 46516236657,
-  # 46652631195, 46697657482). The job keeps its old name, `Build (macos-latest)`.
-  build_macos:
-    timeout-minutes: 20
-    name: Build (macos-latest)
-    needs: runners
-    if: >-
-      github.event_name != 'pull_request_target' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository) &&
-      !cancelled()
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').build_macos || 'macos-latest' }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Build
-        run: cargo build --verbose
-
-  # A pull request from a fork: the macOS build on GitHub's runner only.
-  build_macos_fork:
-    timeout-minutes: 20
-    name: Build (macos-latest, fork pull request)
-    runs-on: macos-latest
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name != github.repository
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Build
-        run: cargo build --verbose
+  # The macOS jobs (`Build (macos-latest)`, `Test (macOS, default features)`, the two AArch64
+  # key residue measurements and their fork pull request forms) are in cargo-macos.yml, a
+  # workflow of their own with the same triggers, so a stuck macOS job can be cancelled and
+  # moved without cancelling this whole run.
 
   test:
     timeout-minutes: 45
@@ -112,8 +86,9 @@ jobs:
         if: always()
         run: df -h
 
-  # macOS and Windows: the whole workspace's tests with default features, on our runners first
-  # (GitHub's when ours are busy).
+  # Windows: the whole workspace's tests with default features, on our runners first (GitHub's
+  # when ours are busy). macOS: cargo-macos.yml's `test_macos`, whose steps copy these; a change
+  # here is made there too.
   #
   # Self-hosted runners only take a push or a pull request from a branch of this repository. A
   # pull request from a fork runs `test_platforms_fork` on GitHub's runners and never names our
@@ -135,7 +110,7 @@ jobs:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
         with:
-          jobs: test_macos=macos-arm64 test_windows=windows-x64 video_codecs=linux-x64 build_macos=macos-arm64 residue_macos=macos-arm64
+          jobs: test_windows=windows-x64 video_codecs=linux-x64
           vars: ${{ toJSON(vars) }}
           runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
 
@@ -161,9 +136,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS
-            key: test_macos
-            github: macos-latest
           - name: Windows
             key: test_windows
             github: windows-latest
@@ -487,7 +459,9 @@ jobs:
   # because rtci-crypto overwrites the stack after each RustCrypto AES record operation there;
   # docs/key-erasure.md). How deep an unoptimised build's frames go depends on the
   # compiler (rustc 1.99.1 went past the 32 KiB that used to be overwritten), so the oldest
-  # one is measured too. x86-64 Linux, with the whole process searched, and AArch64 macOS.
+  # one is measured too. x86-64 Linux, with the whole process searched, and AArch64 macOS
+  # (cargo-macos.yml's `key_residue_macos`, whose steps copy these: a change here is made there
+  # too).
   # The DTLS measurement (rtci-dtls/tests/key_residue.rs) runs in the same builds: every step of
   # DTLS 1.2 and 1.3 associations, the export and resumption included.
   key_residue:
@@ -505,7 +479,7 @@ jobs:
           - { os: 'windows-latest', toolchain: 'stable', profile: 'unoptimised' }
           - { os: 'windows-latest', toolchain: 'stable', profile: 'optimised' }
     runs-on: ${{ matrix.os }}
-    env: &residue-env
+    env:
       CARGO_INCREMENTAL: 0
       # With the rust-version toolchain, as in the `msrv` job: dependencies resolve to versions
       # that support it. With stable, as in every other job.
@@ -514,7 +488,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    steps: &residue-steps
+    steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: The toolchain to measure with
         id: toolchain
@@ -573,50 +547,6 @@ jobs:
   # really lacks them. Optimised build only (emulation is slow). The probe prints each path's
   # stack depth there (`RECORD DEPTH`) and fails when one digs deeper than its overwrite.
 
-  # AArch64 macOS: on our runner first (the runners job's pick), GitHub's macos-latest when ours is
-  # busy; the same steps as `key_residue`. GitHub's hosted macOS arm64 capacity left these jobs
-  # without a runner (runs 46516236657, 46652631195, 46697657482). Names unchanged.
-  key_residue_macos:
-    timeout-minutes: 45
-    name: SRTP and DTLS key residue (${{ matrix.os }}, ${{ matrix.toolchain }}, ${{ matrix.profile }})
-    needs: runners
-    if: >-
-      github.event_name != 'pull_request_target' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository) &&
-      !cancelled()
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ 'macos-latest' ]
-        toolchain: [ 'stable' ]
-        profile: [ 'unoptimised', 'optimised' ]
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').residue_macos || 'macos-latest' }}
-    env: *residue-env
-    defaults:
-      run:
-        shell: bash
-    steps: *residue-steps
-
-  # A pull request from a fork: the macOS residue measurement on GitHub's runner only.
-  key_residue_macos_fork:
-    timeout-minutes: 45
-    name: SRTP and DTLS key residue (${{ matrix.os }}, ${{ matrix.toolchain }}, ${{ matrix.profile }}, fork pull request)
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name != github.repository
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ 'macos-latest' ]
-        toolchain: [ 'stable' ]
-        profile: [ 'unoptimised', 'optimised' ]
-    runs-on: macos-latest
-    env: *residue-env
-    defaults:
-      run:
-        shell: bash
-    steps: *residue-steps
   key_residue_portable:
     # The SRTP step alone ran 4,911 s under `max` without AES-NI (run 46330505768).
     timeout-minutes: 180
@@ -915,11 +845,12 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # rtci-crypto is new in this release and has no intra-workspace dependencies, so it is the
-      # first crate in publication order and the only one whose packaging can be verified from
-      # a clean checkout today.
-      - name: Package rtci-crypto first
-        run: cargo package --package rtci-crypto --allow-dirty
+      # rtci-shared has no intra-workspace dependency; rtci-crypto's only one is rtci-shared (its
+      # optional `deterministic` feature), so the two come first in publication order. Packaged in
+      # one call, cargo resolves rtci-shared at this workspace's version from the package it has
+      # just made, before that version is on crates.io (a release cut bumps it).
+      - name: Package rtci-shared and rtci-crypto first
+        run: cargo package --package rtci-shared --package rtci-crypto --allow-dirty
       - name: Package crates with no rtci-crypto dependency
         run: cargo package --package rtci-shared --allow-dirty
       # Crates depending on rtci-crypto cannot be packaged one at a time until rtci-crypto at

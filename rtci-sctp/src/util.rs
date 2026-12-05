@@ -52,7 +52,7 @@ impl RandomAssociationIdGenerator {
 impl AssociationIdGenerator for RandomAssociationIdGenerator {
     fn generate_aid(&mut self) -> AssociationId {
         loop {
-            let association_id = rand::random::<u32>();
+            let association_id = shared::random::random::<u32>();
             if association_id != 0 {
                 return association_id;
             }
@@ -68,7 +68,8 @@ impl AssociationIdGenerator for RandomAssociationIdGenerator {
 /// initial TSNs, unauthenticated State Cookies, the Initiate Tag of an INIT ACK for an
 /// existing association, HEARTBEAT nonces and the HEARTBEAT timer's jitter.
 ///
-/// By default `rand`'s thread-local CSPRNG, so that `rtci-sctp` stays usable without an RTC
+/// By default `rand`'s thread-local CSPRNG (through `shared::random`, which a test's
+/// deterministic source can take over), so that `rtci-sctp` stays usable without an RTC
 /// crypto provider. With one ([`EndpointConfig::random_source`](crate::EndpointConfig::random_source))
 /// every value comes from `RTCCryptoProvider::random()`, as in the other crates of the
 /// workspace: a caller that seeds that source gets the same values in every run. Should the
@@ -88,7 +89,7 @@ impl RandomSource {
             .as_ref()
             .is_some_and(|provider| provider.random().fill(output).is_ok());
         if !drawn {
-            rand::RngExt::fill(&mut rand::rng(), output);
+            shared::random::fill(output);
         }
     }
 

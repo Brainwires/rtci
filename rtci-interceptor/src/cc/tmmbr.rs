@@ -11,7 +11,7 @@
 //! written here.
 
 use bytes::{BufMut, Bytes, BytesMut};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// RTPFB feedback message type of a TMMBR.
@@ -184,7 +184,7 @@ pub(crate) fn net_media_bitrate(tuples: &[TmmbEntry], packet_rate: f64) -> Optio
 pub(crate) struct TmmbrState {
     /// The latest request of each owner (the SSRC that sent the TMMBR), with when it was last
     /// heard from.
-    requests: HashMap<u32, (TmmbEntry, Instant)>,
+    requests: BTreeMap<u32, (TmmbEntry, Instant)>,
     /// The bounding set last computed.
     bounding: Vec<TmmbEntry>,
     /// The bounding set in force: the limit is its net media bit rate at the packet rate the

@@ -52,7 +52,7 @@ use crate::{Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -343,8 +343,8 @@ impl CircuitBreakerBuilder {
     pub fn build_with_handle(self, handle: &CircuitBreakerHandle) -> CircuitBreakerInterceptor {
         CircuitBreakerInterceptor {
             config: self.config,
-            flows: HashMap::new(),
-            codepoints: HashMap::new(),
+            flows: BTreeMap::new(),
+            codepoints: BTreeMap::new(),
             awaiting_rtcp_since: None,
             calculated_interval: None,
             shared: handle.shared.clone(),
@@ -356,7 +356,7 @@ impl CircuitBreakerBuilder {
 
 #[derive(Default)]
 struct Shared {
-    states: HashMap<u32, CircuitBreakerState>,
+    states: BTreeMap<u32, CircuitBreakerState>,
     restarts: Vec<u32>,
     dropped: u64,
     /// The round trip time measured elsewhere in the chain, smoothed as section 3 says.
@@ -739,10 +739,10 @@ fn is_newer(a: u16, b: u16) -> bool {
 /// history, so a packet it drops is never numbered or recorded as sent.
 pub struct CircuitBreakerInterceptor {
     config: Config,
-    flows: HashMap<u32, Flow>,
+    flows: BTreeMap<u32, Flow>,
     /// The DSCP of each stream sent, as the peer connection says (`FlowCodepoints`): grouped
     /// flows form one group per codepoint (RFC 8083 section 8). A stream not named is 0.
-    codepoints: HashMap<u32, u8>,
+    codepoints: BTreeMap<u32, u8>,
     /// When media was first sent since RTCP last reported on it: what the RTCP timeout runs
     /// from. `None` while nothing sent is waiting to be reported on.
     awaiting_rtcp_since: Option<Instant>,

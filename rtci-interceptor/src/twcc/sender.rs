@@ -11,7 +11,7 @@ use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::Marshal;
 use std::collections::VecDeque;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,7 @@ struct LocalStream {
     hdr_ext_id: u8,
     /// RTP sequence number → the transport-wide number it was given, for the last
     /// [`REMEMBERED`] packets of the stream.
-    numbers: HashMap<u16, u16>,
+    numbers: BTreeMap<u16, u16>,
     /// The same packets in the order they were numbered, oldest first.
     order: VecDeque<u16>,
 }
@@ -75,7 +75,7 @@ impl LocalStream {
     fn new(hdr_ext_id: u8) -> Self {
         Self {
             hdr_ext_id,
-            numbers: HashMap::new(),
+            numbers: BTreeMap::new(),
             order: VecDeque::new(),
         }
     }
@@ -158,21 +158,21 @@ const HALF_CYCLE: u16 = 1 << 15;
 pub struct TwccSenderInterceptor {
     /// Transport-wide sequence number counter, shared across all streams.
     next_sequence_number: u16,
-    streams: HashMap<u32, LocalStream>,
+    streams: BTreeMap<u32, LocalStream>,
     /// Inbound packets ready for the next interceptor.
     read_queue: VecDeque<TaggedPacket>,
     /// Outbound packets ready for the next interceptor: what passed through, plus
     /// anything this one generated.
     write_queue: VecDeque<TaggedPacket>,
     /// The retransmission (RTX) SSRCs of the numbered streams.
-    repair_flows: HashSet<u32>,
+    repair_flows: BTreeSet<u32>,
     /// The RFC 8627 FlexFEC repair SSRCs of the numbered streams: a retransmission there (R=1,
     /// F=0) carries the whole source packet, whose SSRC and sequence number name it.
-    flexfec_flows: HashSet<u32>,
+    flexfec_flows: BTreeSet<u32>,
     /// Transport-wide number → the retransmission it was given to, as
     /// [`RetransmissionsReported`] names it; the numbers with the instant each was
     /// remembered, oldest first, in `retransmission_order`.
-    retransmissions: HashMap<u16, ReportedRetransmission>,
+    retransmissions: BTreeMap<u16, ReportedRetransmission>,
     retransmission_order: VecDeque<(u16, Instant)>,
 }
 
