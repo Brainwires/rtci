@@ -669,8 +669,9 @@ impl RingHybridKeyExchange {
             CryptoError::Provider("key exchange public-key generation failed".into())
         })?;
         let mut share = Vec::with_capacity(ML_KEM_768_ENCAPSULATION_KEY_LEN + X25519_LEN);
-        share.extend_from_slice(encapsulation_key.as_slice());
+        // MUTANT train-067-mutant-768-layout: the X25519 part first.
         share.extend_from_slice(x25519_public.as_ref());
+        share.extend_from_slice(encapsulation_key.as_slice());
         Ok(Box::new(Self {
             decapsulation_key,
             x25519: ErasedOnDrop::new(x25519),
@@ -688,8 +689,7 @@ impl RingHybridKeyExchange {
         if peer_share.len() != ML_KEM_768_ENCAPSULATION_KEY_LEN + X25519_LEN {
             return Err(CryptoError::InvalidPublicKey);
         }
-        let (encapsulation_key, peer_x25519) =
-            peer_share.split_at(ML_KEM_768_ENCAPSULATION_KEY_LEN);
+        let (peer_x25519, encapsulation_key) = peer_share.split_at(X25519_LEN);
         // `EncapsulationKey::new` checks the encoding (FIPS 203 section 7.2, the modulus check
         // of each coefficient).
         let encapsulation_key: &ml_kem::Key<ml_kem::EncapsulationKey<MlKem768>> = encapsulation_key
@@ -716,8 +716,8 @@ impl RingHybridKeyExchange {
         })
         .map_err(|_| CryptoError::InvalidPublicKey)?;
         let mut share = Vec::with_capacity(ML_KEM_768_CIPHERTEXT_LEN + X25519_LEN);
-        share.extend_from_slice(ciphertext.as_slice());
         share.extend_from_slice(x25519_public.as_ref());
+        share.extend_from_slice(ciphertext.as_slice());
         Ok((share, SecretVec::new(std::mem::take(&mut *secret))))
     }
 }
@@ -736,7 +736,7 @@ impl ActiveKeyExchange for RingHybridKeyExchange {
             return Err(CryptoError::InvalidPublicKey);
         }
         let this = *self;
-        let (ciphertext, peer_x25519) = peer_share.split_at(ML_KEM_768_CIPHERTEXT_LEN);
+        let (peer_x25519, ciphertext) = peer_share.split_at(X25519_LEN);
         let ciphertext: &ml_kem::Ciphertext<MlKem768> = ciphertext
             .try_into()
             .map_err(|_| CryptoError::InvalidPublicKey)?;
@@ -758,10 +758,7 @@ impl ActiveKeyExchange for RingHybridKeyExchange {
     /// (draft-ietf-tls-ecdhe-mlkem section 3.1), and the same key answers a peer that chose
     /// X25519 alone (draft-ietf-tls-hybrid-design section 3.2).
     fn classical_component(&self) -> Option<(KeyExchangeAlgorithm, &[u8])> {
-        Some((
-            KeyExchangeAlgorithm::X25519,
-            &self.share[ML_KEM_768_ENCAPSULATION_KEY_LEN..],
-        ))
+        Some((KeyExchangeAlgorithm::X25519, &self.share[..X25519_LEN]))
     }
 
     /// X25519 with the peer's X25519 public key; the ML-KEM decapsulation key is dropped
