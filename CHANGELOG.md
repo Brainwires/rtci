@@ -81,9 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   says when a stack's maps line holds more than the stack. Measurement, run 47119106974
   (`scripts/dev/maps-merge-reps.sh`, GitHub-hosted Ubuntu 26.04, qemu with that cell's CPU, 300
   repetitions at the base 0cb2a7913 and at the fix): base 300 of 300 passed, fix 300 of 300
-  passed with no unreadable page, and all 300 fix runs printed `MERGED`: the maps line holding
-  the searching thread's 2 MiB stack spanned 5 MiB and held the worker's stack too, so the old
-  search never searched the worker's stack there. The fix removes those false exclusions and
+  passed with no unreadable page, and all 300 fix runs printed `MERGED` (in the run whose lines
+  the log kept, the maps line holding the searching thread's 2 MiB stack spanned 5 MiB with the
+  worker's stack inside it, so the old search searched neither). The fix removes those false
+  exclusions and
   finds no residue in what they hid (no new failure); the original miss did not recur in 300
   base runs. `docs/key-erasure.md`, "What the tests look at".
 

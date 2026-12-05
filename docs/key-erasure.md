@@ -572,9 +572,10 @@ holding a stack. qemu-user's emulated maps joins neighbouring mappings with the 
 permissions, so that line held more: master run 46921082127 missed the live exported keying
 material in the no-AES-NI cell. Measured on GitHub-hosted Ubuntu 26.04 under that cell's
 emulated CPU, 300 runs at each commit, run 47119106974: the old search passed 300 of 300, the
-exact-range search 300 of 300 with no page unreadable, and in every one of its runs the line
-holding the searching thread's 2 MiB stack spanned 5 MiB, the worker's stack included, which
-the old search therefore never searched. The change removes those exclusions and found no
+exact-range search 300 of 300 with no page unreadable, and every one of its runs reported a
+stack's maps line holding more than the stack; in the run whose lines the log kept, the line
+holding the searching thread's 2 MiB stack spanned 5 MiB with the worker's stack inside it, so
+the old search searched neither. The change removes those exclusions and found no
 residue in what they hid; `scripts/dev/maps-merge-reps.sh` repeats it.) A chunk that cannot
 be read is read again page by page, and pages that still cannot are reported rather than
 skipped silently. `rtci-srtp/tests/key_*` do the
