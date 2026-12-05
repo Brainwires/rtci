@@ -74,6 +74,105 @@ const MAX_REORDERING_ALLOWANCE: Duration = Duration::from_millis(500);
 /// when the gap a late packet fills was opened.
 const ADVANCES_KEPT: usize = 512;
 
+/// How far back the least transit time of a stream's packets is looked for, as the delay of
+/// its path without a queue.
+const TRANSIT_WINDOW: Duration = Duration::from_secs(10);
+/// How long a measured repair round trip (request to retransmission, Karn's rule) is kept.
+const REPAIR_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
+
+/// What a stream shows of the round trip a repair takes now (RFC 4588 6.3: the time before a
+/// packet is asked for again "shall be based on the observed round-trip time"): how much
+/// longer than its least its packets take to arrive (RFC 3550 A.8's relative transit time, a
+/// queue the RTCP session's round trip may predate), and how long the repairs of packets asked
+/// for once took to come (Karn's rule, RFC 6298 3: a packet asked for twice gives no sample).
+struct RepairTiming {
+    clock_rate: u32,
+    /// The arrival and RTP timestamp transit times are measured from.
+    anchor: Option<(Instant, u32)>,
+    /// The least transit times of the window, in arrival order, increasing (seconds).
+    least: VecDeque<(Instant, f64)>,
+    /// The transit time of the newest original packet (seconds).
+    latest: Option<f64>,
+    /// When each repair came and how long after its request.
+    repairs: VecDeque<(Instant, Duration)>,
+}
+
+impl RepairTiming {
+    fn new(clock_rate: u32) -> Self {
+        Self {
+            clock_rate,
+            anchor: None,
+            least: VecDeque::new(),
+            latest: None,
+            repairs: VecDeque::new(),
+        }
+    }
+
+    /// An original packet with RTP timestamp `timestamp` arrived at `now`.
+    fn on_original(&mut self, now: Instant, timestamp: u32) {
+        if self.clock_rate == 0 {
+            return;
+        }
+        let (at, base) = *self.anchor.get_or_insert((now, timestamp));
+        let elapsed = timestamp.wrapping_sub(base) as i32;
+        if elapsed.unsigned_abs() > 1 << 30 {
+            // Far from the anchor (a jump, or hours of media): measured afresh.
+            *self = Self::new(self.clock_rate);
+            self.anchor = Some((now, timestamp));
+            return self.on_original(now, timestamp);
+        }
+        let transit = now.saturating_duration_since(at).as_secs_f64()
+            - f64::from(elapsed) / f64::from(self.clock_rate);
+        while self
+            .least
+            .back()
+            .is_some_and(|(_, least)| *least >= transit)
+        {
+            self.least.pop_back();
+        }
+        self.least.push_back((now, transit));
+        while self
+            .least
+            .front()
+            .is_some_and(|(seen, _)| now.saturating_duration_since(*seen) > TRANSIT_WINDOW)
+        {
+            self.least.pop_front();
+        }
+        self.latest = Some(transit);
+    }
+
+    /// The repair of a packet asked for once came at `now`, `took` after the request.
+    fn on_repair(&mut self, now: Instant, took: Duration) {
+        self.repairs.push_back((now, took));
+        while self
+            .repairs
+            .front()
+            .is_some_and(|(came, _)| now.saturating_duration_since(*came) > REPAIR_SAMPLE_WINDOW)
+        {
+            self.repairs.pop_front();
+        }
+    }
+
+    /// How much longer the newest packet took than the least of the window.
+    fn queue(&self) -> Duration {
+        match (self.latest, self.least.front()) {
+            (Some(latest), Some((_, least))) if latest > *least => {
+                Duration::from_secs_f64(latest - least)
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// The longest a repair took within the sample window.
+    fn repair_round_trip(&self, now: Instant) -> Option<Duration> {
+        self.repairs
+            .iter()
+            .filter(|(came, _)| now.saturating_duration_since(*came) <= REPAIR_SAMPLE_WINDOW)
+            .map(|(_, took)| *took)
+            .max()
+    }
+}
+
 /// The reordering a stream has shown: how late its out-of-order packets came, against when
 /// the first packet that overtook each arrived (RFC 4588 6.3: the first request waits for
 /// reordering to be ruled out).
@@ -314,6 +413,8 @@ pub struct NackGeneratorInterceptor {
     first_due: Option<Instant>,
     /// The reordering each stream showed.
     reordering: BTreeMap<u32, Reordering>,
+    /// What each stream shows of the round trip a repair takes now.
+    timing: BTreeMap<u32, RepairTiming>,
 
     /// Queue for outgoing NACK packets
     write_queue: VecDeque<TaggedPacket>,
@@ -342,6 +443,7 @@ impl NackGeneratorInterceptor {
             asked_for: BTreeMap::new(),
             first_due: None,
             reordering: BTreeMap::new(),
+            timing: BTreeMap::new(),
             write_queue: VecDeque::new(),
         }
     }
@@ -387,6 +489,21 @@ impl NackGeneratorInterceptor {
                     .get(&ssrc)
                     .map_or(Duration::ZERO, |reordering| reordering.allowance(now)),
             );
+            // RFC 4588 6.3: a packet is asked for again once a repair could have come: the RTCP
+            // session's round trip with the queue the stream's packets show on top (a queue
+            // that built up since the round trip was measured delays the repair as well), or
+            // the longest a repair of this stream took lately, whichever is longer.
+            let timing = self.timing.get(&ssrc);
+            let repaired_in = timing.and_then(|timing| timing.repair_round_trip(now));
+            let repeat_after = match (self.round_trip_time, repaired_in) {
+                (None, None) => None,
+                (rtt, repaired_in) => Some(
+                    rtt.map_or(Duration::ZERO, |rtt| {
+                        rtt + timing.map_or(Duration::ZERO, RepairTiming::queue)
+                    })
+                    .max(repaired_in.unwrap_or_default()),
+                ),
+            };
             let requests = self.requests.entry(ssrc).or_default();
             // A packet that arrived, or that the log no longer covers, is forgotten.
             requests.retain(|sequence_number, _| missing.contains(sequence_number));
@@ -414,8 +531,8 @@ impl NackGeneratorInterceptor {
                         // The next waits for the retransmission to have had a round trip.
                         Some(last_asked) => {
                             pass == Pass::Every
-                                && self.round_trip_time.is_none_or(|rtt| {
-                                    now.saturating_duration_since(last_asked) >= rtt
+                                && repeat_after.is_none_or(|after| {
+                                    now.saturating_duration_since(last_asked) >= after
                                 })
                         }
                     };
@@ -498,6 +615,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
                         self.requests.remove(source);
                         self.asked_for.remove(source);
                         self.reordering.remove(source);
+                        self.timing.remove(source);
                     }
                 }
             }
@@ -540,6 +658,29 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
                         Attribute::Retransmitted { .. } | Attribute::RecoveredByFec
                     )
                 });
+            if let Some(timing) = self.timing.get_mut(&ssrc) {
+                let retransmission = (was_asked_for && rtx_payload_type.is_none())
+                    || rtx_payload_type == Some(rtp_packet.header.payload_type)
+                    || msg
+                        .message
+                        .attributes
+                        .iter()
+                        .any(|attribute| matches!(attribute, Attribute::Retransmitted { .. }));
+                if !repair {
+                    timing.on_original(msg.now, rtp_packet.header.timestamp);
+                } else if retransmission
+                    && let Some(Request {
+                        last_asked: Some(asked),
+                        asked: 1,
+                        ..
+                    }) = self
+                        .requests
+                        .get(&ssrc)
+                        .and_then(|requests| requests.get(&seq))
+                {
+                    timing.on_repair(msg.now, msg.now.saturating_duration_since(*asked));
+                }
+            }
             let advanced = self
                 .reordering
                 .entry(ssrc)
@@ -636,6 +777,8 @@ impl Interceptor for NackGeneratorInterceptor {
             && let Some(receive_log) = ReceiveLog::new(self.size)
         {
             self.receive_logs.insert(info.ssrc, receive_log);
+            self.timing
+                .insert(info.ssrc, RepairTiming::new(info.clock_rate));
             match info.payload_type_rtx {
                 Some(payload_type_rtx) => {
                     self.rtx_payload_types.insert(info.ssrc, payload_type_rtx)
@@ -650,6 +793,7 @@ impl Interceptor for NackGeneratorInterceptor {
         self.requests.remove(&info.ssrc);
         self.asked_for.remove(&info.ssrc);
         self.reordering.remove(&info.ssrc);
+        self.timing.remove(&info.ssrc);
         self.rtx_payload_types.remove(&info.ssrc);
         self.horizons.remove(&info.ssrc);
     }
