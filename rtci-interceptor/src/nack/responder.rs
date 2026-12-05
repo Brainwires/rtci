@@ -2098,7 +2098,8 @@ impl NackResponderInterceptor {
     /// loss waited a second for it to clear: one more key frame and one more second of frozen
     /// picture (`tests/capacity_instrument.rs`, `cap/nopacer/gap300/up/q100/rl0`).
     fn uncharge_collapsed(&mut self, target: f64) {
-        if self.rate_limit != RetransmissionRateLimit::WithinTarget || target <= 0.0 {
+        // MUTANT (old charging): every retransmission of the window counts.
+        if self.rate_limit == RetransmissionRateLimit::WithinTarget || target <= 0.0 {
             return;
         }
         let targets = &self.targets;
