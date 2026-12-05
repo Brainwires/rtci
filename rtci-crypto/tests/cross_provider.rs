@@ -149,6 +149,90 @@ fn the_hybrid_key_exchange_is_interoperable() {
     }
 }
 
+/// SecP384r1MLKEM1024 (RFC 10024) across the providers, both ways: ring's is RustCrypto's
+/// ML-KEM-1024 beside ring's P-384, aws-lc-rs's AWS-LC's of both, so a share made by one and
+/// answered by the other agreeing on the whole 80-byte secret checks each against an
+/// independent implementation and the share layout between them (P-384 point first in both
+/// shares). The order of the secret is checked against plain P-384 exchanges with the same
+/// keys: the hybrid's first 48 bytes are the P-384 secret of its classical components (the
+/// ring initiator's P-384 key, reused by `complete_classical_component`, with the responder's
+/// P-384 point), so neither provider can put the ML-KEM secret first unnoticed.
+#[test]
+fn the_secp384r1mlkem1024_key_exchange_is_interoperable() {
+    let (ring, aws) = providers();
+    let hybrid = KeyExchangeAlgorithm::SecP384r1MlKem1024;
+    for (name, initiator, responder) in [
+        (
+            "ring initiates, aws-lc-rs answers",
+            ring.crypto(),
+            aws.crypto(),
+        ),
+        (
+            "aws-lc-rs initiates, ring answers",
+            aws.crypto(),
+            ring.crypto(),
+        ),
+    ] {
+        for _ in 0..4 {
+            let exchange = initiator.start_key_exchange(hybrid).unwrap();
+            assert_eq!(exchange.public_key().len(), 97 + 1568, "{name}");
+            assert_eq!(
+                exchange.public_key()[0],
+                0x04,
+                "{name}: an uncompressed point first"
+            );
+            let (share, responder_secret) = responder
+                .key_exchange_respond(hybrid, exchange.public_key())
+                .unwrap();
+            assert_eq!(share.len(), 97 + 1568, "{name}");
+            assert_eq!(share[0], 0x04, "{name}: an uncompressed point first");
+            let initiator_secret = exchange.complete(&share).unwrap();
+            assert_eq!(initiator_secret.len(), 80, "{name}");
+            assert_eq!(
+                initiator_secret.as_ref(),
+                responder_secret.as_ref(),
+                "{name}"
+            );
+        }
+        // An altered ciphertext is rejected implicitly by both (FIPS 203 algorithm 18): the
+        // ends disagree on the ML-KEM half, with no error, and agree on the P-384 half.
+        let exchange = initiator.start_key_exchange(hybrid).unwrap();
+        let (mut share, responder_secret) = responder
+            .key_exchange_respond(hybrid, exchange.public_key())
+            .unwrap();
+        share[97 + 100] ^= 0x80;
+        let initiator_secret = exchange.complete(&share).unwrap();
+        assert_eq!(
+            initiator_secret.as_ref()[..48],
+            responder_secret.as_ref()[..48],
+            "{name}"
+        );
+        assert_ne!(
+            initiator_secret.as_ref()[48..],
+            responder_secret.as_ref()[48..],
+            "{name}"
+        );
+    }
+
+    // The order: ring's initiator (whose classical component exposes its P-384 key for a
+    // plain agreement) against aws-lc-rs's answer, and the same answer's P-384 point agreed
+    // with that key alone.
+    for responder in [aws.crypto(), ring.crypto()] {
+        let exchange = ring.crypto().start_key_exchange(hybrid).unwrap();
+        let client_share = exchange.public_key().to_vec();
+        let (share, secret) = responder
+            .key_exchange_respond(hybrid, &client_share)
+            .unwrap();
+        let p384_secret = exchange.complete_classical_component(&share[..97]).unwrap();
+        assert_eq!(p384_secret.len(), 48);
+        assert_eq!(
+            &secret.as_ref()[..48],
+            p384_secret.as_ref(),
+            "the P-384 secret first (RFC 10024 section 4.3)"
+        );
+    }
+}
+
 #[test]
 fn generated_and_imported_signatures_are_interoperable() {
     let (ring, aws) = providers();

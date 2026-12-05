@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **SecP384r1MLKEM1024, the higher-level hybrid post-quantum key exchange, on both providers,
+  in DTLS 1.3 and in the engine's rustls providers; a setting puts it first**
+  (`train/0.6.7`; RFC 10024 sections 4.1 to 4.3, IANA TLS Supported Groups 4589 = 0x11ED). The
+  group combines ECDH over P-384 with ML-KEM-1024: client share the uncompressed P-384 point
+  then the encapsulation key (1665 bytes), server share a P-384 point then the ciphertext
+  (1665), secret the P-384 x-coordinate then the ML-KEM secret (80 bytes; the ECDH part first,
+  the reverse of X25519MLKEM768). `rtci-crypto` gains `KeyExchangeAlgorithm::SecP384r1MlKem1024`
+  (the enum is `#[non_exhaustive]`: additive): on ring, ring's P-384 beside RustCrypto's `ml-kem`
+  ML-KEM-1024, its P-384 half as its classical component; on aws-lc-rs, AWS-LC's P-384 and
+  ML-KEM-1024 composed in the crate (aws-lc-rs and rustls have no such hybrid). `rtci-dtls` gains
+  `NamedCurve::SecP384r1MlKem1024` (IANA description `SecP384r1MLKEM1024`, what
+  `RTCStatsReport::tls_group` reports) and `ConfigBuilder::with_prefer_post_quantum_1024`; the
+  engine `SettingEngineBuilder::with_prefer_post_quantum_1024` (DTLS 1.3, TURN over DTLS and TURN
+  over TLS). The order follows the decided policy: RFC 10024 sets none, so X25519MLKEM768 stays
+  first by default with its key share (browsers speak it; no HelloRetryRequest with them), and
+  SecP384r1MLKEM1024 is listed second **without** a key share, so a server that prefers it may
+  choose it. The setting puts SecP384r1MLKEM1024 first with its share and keeps X25519MLKEM768's
+  share second, so a peer without the larger group still needs no HelloRetryRequest; a peer with
+  neither hybrid answers with one. A DTLS 1.3 server takes the first of the client's groups it
+  has a share for, so the DTLS client's setting decides: both ends preferring, or a preferring
+  client and a default server, negotiate SecP384r1MLKEM1024; a default client and a preferring
+  server X25519MLKEM768. ClientHello: by default 2 bytes longer (the supported_groups entry),
+  still two datagrams at the default MTU of 1200; preferring, 1633 bytes longer (about 3.1 kB),
+  three datagrams. `rtci_dtls::rustls_provider` gains the ring group `SECP384R1MLKEM1024`, and
+  is now built on aws-lc-rs as well (`AWS_LC_RS_SECP384R1MLKEM1024`, `AWS_LC_RS_KX_GROUPS`,
+  `aws_lc_rs_crypto_provider`); its default lists add SecP384r1MLKEM1024 second
+  (`[X25519MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1]`), and
+  `ring_crypto_provider_prefer_post_quantum_1024` / `aws_lc_rs_crypto_provider_prefer_post_quantum_1024`
+  (`RING_KX_GROUPS_PREFER_POST_QUANTUM_1024`, `AWS_LC_RS_KX_GROUPS_PREFER_POST_QUANTUM_1024`)
+  put first `SECP384R1MLKEM1024_WITH_X25519MLKEM768`, SecP384r1MLKEM1024 carrying an X25519MLKEM768
+  share as its rustls `hybrid_component`: rustls 0.23 sends two key shares at most, so the
+  preferring ClientHello carries both hybrids and no X25519 share, and a classical-only TLS
+  server answers it with a HelloRetryRequest (the default ClientHello needs none there). TURN over
+  TLS on aws-lc-rs now takes its provider from `rtci_dtls::rustls_provider`. Tests:
+  `rtci-crypto/tests/ring_p384_mlkem1024_kat.rs` (NIST ACVP ML-KEM-1024 under FIPS 203, every
+  keyGen, encapsulation and encapsulationKeyCheck case of ACVP-Server `c719d09b`, written into
+  `tests/vectors/acvp/ml_kem_1024.rs` by the new `scripts/acvp-ml-kem-1024.py` from the raw
+  files with their SHA-256 checked, and RFC 5903 section 8.2 for the P-384 half: whole shares
+  and the whole 80-byte secret compared; registered in `docs/conformance/vectors.tsv`),
+  `rtci-crypto/tests/cross_provider.rs::the_secp384r1mlkem1024_key_exchange_is_interoperable`
+  (ring against aws-lc-rs both ways, and the order of the secret against a plain P-384
+  agreement), `rtci_crypto::conformance::assert_key_exchange_respond` (lengths and refusals of
+  both hybrids), `rtci-dtls/src/dtls13/handshake_test.rs::secp384r1mlkem1024_is_listed_by_default_and_negotiated_when_preferred`
+  (each combination of default and preferring ends, a curves-only server and a server with only
+  one hybrid, HelloRetryRequest or not, ClientHello lengths and datagram counts),
+  `secp384r1mlkem1024_is_negotiated_across_the_providers`, the hello-loss tests with a
+  three-datagram ClientHello (`dtls13/hello_loss_test.rs`, "both hybrid key shares"),
+  `rtci-dtls/src/rustls_provider/rustls_provider_test.rs`
+  (`a_client_preferring_1024_gets_1024_where_the_server_has_it_and_768_without_a_retry`,
+  `the_client_hello_preferring_1024_carries_both_hybrid_shares`,
+  `the_secp384r1mlkem1024_group_agrees_through_the_rustls_trait`,
+  `the_aws_lc_rs_providers_offer_and_negotiate_secp384r1mlkem1024`),
+  `tests/dtls13_peer_connections.rs::the_dtls_clients_post_quantum_preference_decides_the_group`
+  (two peer connections, every combination in both DTLS roles, `tlsGroup` at both ends). Key
+  erasure: `ring_key_object_erasure.rs::ring_p384_mlkem1024_decapsulation_key_and_shared_secret_are_erased`
+  and AWS-LC's block check with the group (`docs/key-erasure.md`). Mutations:
+  `train-067-mutant-1024-order` (the setting ignored) fails the preferring tests;
+  `train-067-mutant-1024-combiner` (the ring provider's secret in the wrong order) fails the KAT
+  and the cross-provider test. `docs/crypto-provider-decisions.md`, "SecP384r1MLKEM1024, and which
+  hybrid comes first (0.6.7)".
+
 ## [0.6.6] - 2026-12-04
 
 A patch release of the 0.6 line with additions only and no API break. DTLS 1.2 verifies an ECDSA

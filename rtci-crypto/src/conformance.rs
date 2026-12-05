@@ -532,9 +532,10 @@ fn assert_x25519_rfc7748(crypto: &dyn RTCCrypto) {
     }
 }
 
-/// Checks the responder's side of a key exchange, and X25519MLKEM768
-/// (draft-ietf-tls-ecdhe-mlkem) where the provider has it: the lengths of its shares and
-/// secret, agreement, and that malformed shares are refused. A provider without it says so.
+/// Checks the responder's side of a key exchange, and the hybrid groups X25519MLKEM768 and
+/// SecP384r1MLKEM1024 (RFC 10024, draft-ietf-tls-ecdhe-mlkem) where the provider has them:
+/// the lengths of their shares and secrets, agreement, and that malformed shares are refused. A
+/// provider without one says so.
 pub fn assert_key_exchange_respond(crypto: &dyn RTCCrypto) {
     for algorithm in [
         KeyExchangeAlgorithm::P256,
@@ -550,32 +551,76 @@ pub fn assert_key_exchange_respond(crypto: &dyn RTCCrypto) {
         assert!(crypto.key_exchange_respond(algorithm, &[0; 1]).is_err());
     }
 
-    let hybrid = KeyExchangeAlgorithm::X25519MlKem768;
+    // X25519MLKEM768: an ML-KEM-768 encapsulation key (1184 bytes) and an X25519 key (32); an
+    // ML-KEM-768 ciphertext (1088) and an X25519 key; the ML-KEM shared secret (32) followed
+    // by the X25519 one (32).
+    assert_hybrid_key_exchange(
+        crypto,
+        &HybridLayout {
+            algorithm: KeyExchangeAlgorithm::X25519MlKem768,
+            initiator_share: 1216,
+            responder_share: 1120,
+            secret: 64,
+            first_secret_part: 32,
+            ciphertext_at: 0,
+        },
+    );
+    // SecP384r1MLKEM1024: an uncompressed P-384 point (97 bytes) and an ML-KEM-1024
+    // encapsulation key (1568); a P-384 point and an ML-KEM-1024 ciphertext (1568); the P-384
+    // secret (48) followed by the ML-KEM one (32).
+    assert_hybrid_key_exchange(
+        crypto,
+        &HybridLayout {
+            algorithm: KeyExchangeAlgorithm::SecP384r1MlKem1024,
+            initiator_share: 1665,
+            responder_share: 1665,
+            secret: 80,
+            first_secret_part: 48,
+            ciphertext_at: 97,
+        },
+    );
+}
+
+/// The lengths of a hybrid group's shares and secret.
+struct HybridLayout {
+    algorithm: KeyExchangeAlgorithm,
+    initiator_share: usize,
+    responder_share: usize,
+    secret: usize,
+    /// The length of the secret's first component.
+    first_secret_part: usize,
+    /// Where the ML-KEM ciphertext starts in the responder's share.
+    ciphertext_at: usize,
+}
+
+fn assert_hybrid_key_exchange(crypto: &dyn RTCCrypto, layout: &HybridLayout) {
+    let hybrid = layout.algorithm;
     if !crypto.supports(CryptoAlgorithm::KeyExchange(hybrid)) {
         assert!(matches!(
             crypto.start_key_exchange(hybrid).map(|_| ()),
             Err(CryptoError::UnsupportedAlgorithm(_))
         ));
-        assert!(crypto.key_exchange_respond(hybrid, &[0; 1216]).is_err());
+        assert!(
+            crypto
+                .key_exchange_respond(hybrid, &vec![0; layout.initiator_share])
+                .is_err()
+        );
         return;
     }
     let initiator = crypto.start_key_exchange(hybrid).unwrap();
     assert_eq!(initiator.algorithm(), hybrid);
-    // An ML-KEM-768 encapsulation key (1184 bytes) and an X25519 key (32).
-    assert_eq!(initiator.public_key().len(), 1216);
+    assert_eq!(initiator.public_key().len(), layout.initiator_share);
     let initiator_share = initiator.public_key().to_vec();
     let (share, responder_secret) = crypto
         .key_exchange_respond(hybrid, &initiator_share)
         .unwrap();
-    // An ML-KEM-768 ciphertext (1088 bytes) and an X25519 key (32).
-    assert_eq!(share.len(), 1120);
+    assert_eq!(share.len(), layout.responder_share);
     let initiator_secret = initiator.complete(&share).unwrap();
-    // The ML-KEM shared secret (32 bytes) followed by the X25519 one (32).
-    assert_eq!(initiator_secret.len(), 64);
+    assert_eq!(initiator_secret.len(), layout.secret);
     assert_eq!(initiator_secret.as_ref(), responder_secret.as_ref());
     assert_ne!(
         initiator_secret.as_ref()[..32],
-        initiator_secret.as_ref()[32..]
+        initiator_secret.as_ref()[layout.first_secret_part..layout.first_secret_part + 32]
     );
 
     // Encapsulation is randomised: a second answer to the same share is another secret.
@@ -585,13 +630,23 @@ pub fn assert_key_exchange_respond(crypto: &dyn RTCCrypto) {
     assert_ne!(other_secret.as_ref(), responder_secret.as_ref());
 
     // Shares of the wrong length, either way.
-    for length in [0, 32, 1120, 1215, 1217] {
+    for length in [
+        0,
+        32,
+        layout.initiator_share - 1,
+        layout.initiator_share + 1,
+    ] {
         assert!(matches!(
             crypto.key_exchange_respond(hybrid, &vec![1; length]),
             Err(CryptoError::InvalidPublicKey)
         ));
     }
-    for length in [0, 32, 1119, 1121, 1216] {
+    for length in [
+        0,
+        32,
+        layout.responder_share - 1,
+        layout.responder_share + 1,
+    ] {
         let initiator = crypto.start_key_exchange(hybrid).unwrap();
         assert!(matches!(
             initiator.complete(&vec![1; length]),
@@ -604,7 +659,7 @@ pub fn assert_key_exchange_respond(crypto: &dyn RTCCrypto) {
     let (mut share, responder_secret) = crypto
         .key_exchange_respond(hybrid, initiator.public_key())
         .unwrap();
-    share[0] ^= 1;
+    share[layout.ciphertext_at] ^= 1;
     let initiator_secret = initiator.complete(&share).unwrap();
     assert_ne!(initiator_secret.as_ref(), responder_secret.as_ref());
 }

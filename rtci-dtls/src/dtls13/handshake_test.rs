@@ -1684,17 +1684,25 @@ fn the_hybrid_post_quantum_group_is_negotiated_where_the_provider_has_it() -> Re
             NamedCurve::X25519MlKem768,
             "{name}"
         );
-        assert_eq!(config.local_tls13_groups.len(), 4, "{name}");
-        // Not a curve of DTLS 1.2.
-        assert!(
-            !config
-                .local_named_curves
-                .contains(&NamedCurve::X25519MlKem768)
+        // SecP384r1MLKEM1024 is listed second (without a key share: its own test below).
+        assert_eq!(
+            config.local_tls13_groups[1],
+            NamedCurve::SecP384r1MlKem1024,
+            "{name}"
         );
+        assert_eq!(config.local_tls13_groups.len(), 5, "{name}");
+        // Not curves of DTLS 1.2.
+        for hybrid in [NamedCurve::X25519MlKem768, NamedCurve::SecP384r1MlKem1024] {
+            assert!(!config.local_named_curves.contains(&hybrid));
+        }
         let off = hybrid_client(provider)
             .with_post_quantum_key_share(false)
             .build(true, None)?;
         assert!(!off.local_tls13_groups.contains(&NamedCurve::X25519MlKem768));
+        assert!(
+            !off.local_tls13_groups
+                .contains(&NamedCurve::SecP384r1MlKem1024)
+        );
 
         for cookie_exchange in [true, false] {
             let mut pair = Pair::new(
@@ -1834,6 +1842,260 @@ fn the_key_exchange_group_is_the_one_the_handshake_used() -> Result<()> {
     Ok(())
 }
 
+/// What one DTLS 1.3 handshake did: the client's first flight, whether the server answered it
+/// with a HelloRetryRequest (the cookie exchange is off, so only a missing key share draws
+/// one), and the key exchange group each end reports.
+struct Negotiated {
+    client_hello: Vec<BytesMut>,
+    retry: bool,
+    groups: (
+        Option<crate::curve::named_curve::NamedCurve>,
+        Option<crate::curve::named_curve::NamedCurve>,
+    ),
+}
+
+fn negotiate13(client: HandshakeConfig, server: HandshakeConfig) -> Result<Negotiated> {
+    assert!(!server.cookie_exchange);
+    let mut pair = Pair::with(Arc::new(client), Arc::new(server))?;
+    let client_hello = take(&mut pair.client);
+    pair.deliver_to_server(client_hello.clone());
+    let flight = take(&mut pair.server);
+    let retry = flight[0][27..59] == super::messages::HELLO_RETRY_REQUEST_RANDOM;
+    pair.deliver_to_client(flight);
+    let mut pair = pair.complete();
+    assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_3));
+    assert_eq!(pair.client_sends(b"up"), vec![b"up".to_vec()]);
+    assert_eq!(pair.server_sends(b"down"), vec![b"down".to_vec()]);
+    Ok(Negotiated {
+        client_hello,
+        retry,
+        groups: key_exchange_groups(&pair),
+    })
+}
+
+/// The ClientHello's body length, from the handshake header of its first fragment (13 bytes of
+/// record header, then msg_type and a 24-bit length).
+fn client_hello_length(first_fragment: &[u8]) -> usize {
+    assert_eq!(first_fragment[13], 1, "a ClientHello");
+    usize::from(first_fragment[14]) << 16
+        | usize::from(first_fragment[15]) << 8
+        | usize::from(first_fragment[16])
+}
+
+/// SecP384r1MLKEM1024 (RFC 10024, 0x11ED) in DTLS 1.3, with each built-in provider. By default
+/// it is listed second, after X25519MLKEM768, without a key share (the shares are
+/// X25519MLKEM768's and secp256r1's), so two default ends negotiate X25519MLKEM768 from a
+/// two-fragment ClientHello with no HelloRetryRequest. `with_prefer_post_quantum_1024` puts it
+/// first with its share and keeps X25519MLKEM768's second; the server takes the first of the
+/// client's groups that it has and has a share for (`hello.rs` `negotiate`), so:
+///
+/// | client  | server  | group              | HelloRetryRequest |
+/// |---------|---------|--------------------|-------------------|
+/// | default | default | X25519MLKEM768     | no                |
+/// | prefer  | prefer  | SecP384r1MLKEM1024 | no                |
+/// | prefer  | default | SecP384r1MLKEM1024 | no (a default server has the group) |
+/// | default | prefer  | X25519MLKEM768     | no (the client's order decides) |
+/// | prefer  | X25519MLKEM768 and curves | X25519MLKEM768 | no (the second share) |
+/// | prefer  | curves only | secp256r1      | yes                |
+/// | default | SecP384r1MLKEM1024 and secp384r1 | SecP384r1MLKEM1024 | yes (listed without a share, RFC 8446 4.2.8) |
+///
+/// The ClientHello that prefers the group is 1633 bytes longer (SecP384r1MLKEM1024's 4 + 1665
+/// bytes of key share entry in place of secp256r1's 4 + 65; supported_groups is the same
+/// length) and three fragments at the default MTU of 1200, where the default's is two.
+#[test]
+fn secp384r1mlkem1024_is_listed_by_default_and_negotiated_when_preferred() -> Result<()> {
+    use crate::curve::named_curve::NamedCurve::{self, *};
+
+    for (name, provider) in &built_in_providers() {
+        let client = |prefer: bool| {
+            hybrid_client(provider)
+                .with_prefer_post_quantum_1024(prefer)
+                .build(true, None)
+        };
+        let server = |prefer: bool| {
+            hybrid_server(provider)
+                .with_cookie_exchange(false)
+                .with_prefer_post_quantum_1024(prefer)
+                .build(false, None)
+        };
+
+        let default = client(false)?;
+        assert_eq!(
+            default.local_tls13_groups,
+            vec![X25519MlKem768, SecP384r1MlKem1024, P256, X25519, P384],
+            "{name}"
+        );
+        assert_eq!(
+            default.local_tls13_key_share_groups,
+            vec![X25519MlKem768, P256],
+            "{name}"
+        );
+        let prefer = client(true)?;
+        assert_eq!(
+            prefer.local_tls13_groups,
+            vec![SecP384r1MlKem1024, X25519MlKem768, P256, X25519, P384],
+            "{name}"
+        );
+        assert_eq!(
+            prefer.local_tls13_key_share_groups,
+            vec![SecP384r1MlKem1024, X25519MlKem768],
+            "{name}"
+        );
+        // Without the post-quantum groups the setting does nothing.
+        let off = hybrid_client(provider)
+            .with_post_quantum_key_share(false)
+            .with_prefer_post_quantum_1024(true)
+            .build(true, None)?;
+        assert_eq!(off.local_tls13_groups, vec![P256, X25519, P384], "{name}");
+        assert_eq!(
+            off.local_tls13_key_share_groups,
+            vec![P256, X25519],
+            "{name}"
+        );
+
+        let mut curves_only = server(false)?;
+        curves_only.local_tls13_groups = vec![P256, X25519, P384];
+        let mut with_768 = server(false)?;
+        with_768.local_tls13_groups = vec![X25519MlKem768, P256, X25519, P384];
+        let mut with_1024 = server(false)?;
+        with_1024.local_tls13_groups = vec![SecP384r1MlKem1024, P384];
+        let s1024 = Some(SecP384r1MlKem1024);
+        let s768 = Some(X25519MlKem768);
+        let p256 = Some(P256);
+        let cases: Vec<(
+            &str,
+            HandshakeConfig,
+            HandshakeConfig,
+            Option<NamedCurve>,
+            bool,
+        )> = vec![
+            (
+                "default / default",
+                client(false)?,
+                server(false)?,
+                s768,
+                false,
+            ),
+            (
+                "prefer / prefer",
+                client(true)?,
+                server(true)?,
+                s1024,
+                false,
+            ),
+            (
+                "prefer / default",
+                client(true)?,
+                server(false)?,
+                s1024,
+                false,
+            ),
+            (
+                "default / prefer",
+                client(false)?,
+                server(true)?,
+                s768,
+                false,
+            ),
+            (
+                "prefer / X25519MLKEM768 and curves",
+                client(true)?,
+                with_768,
+                s768,
+                false,
+            ),
+            (
+                "prefer / curves only",
+                client(true)?,
+                curves_only,
+                p256,
+                true,
+            ),
+            (
+                "default / SecP384r1MLKEM1024 and secp384r1",
+                client(false)?,
+                with_1024,
+                s1024,
+                true,
+            ),
+        ];
+        let mut lengths = vec![];
+        for (what, client, server, group, retry) in cases {
+            let negotiated = negotiate13(client, server)?;
+            assert_eq!(negotiated.groups, (group, group), "{name}: {what}");
+            assert_eq!(negotiated.retry, retry, "{name}: {what}: HelloRetryRequest");
+            for datagram in &negotiated.client_hello {
+                assert!(datagram.len() <= 1200, "{name}: {what}");
+            }
+            lengths.push((
+                what,
+                negotiated.client_hello.len(),
+                client_hello_length(&negotiated.client_hello[0]),
+                negotiated
+                    .client_hello
+                    .iter()
+                    .map(|datagram| datagram.len())
+                    .sum::<usize>(),
+            ));
+        }
+        // The ClientHello sizes: (case, datagrams, body bytes, bytes on the wire).
+        println!("{name}: ClientHello (case, datagrams, body, wire): {lengths:?}");
+        let default_hello = lengths[0];
+        let prefer_hello = lengths[1];
+        assert_eq!(
+            default_hello.1, 2,
+            "{name}: the default ClientHello is two fragments"
+        );
+        assert_eq!(
+            prefer_hello.1, 3,
+            "{name}: preferring 1024, three fragments"
+        );
+        assert_eq!(
+            prefer_hello.2 - default_hello.2,
+            (4 + 1665) - (4 + 65),
+            "{name}: the SecP384r1MLKEM1024 share in place of secp256r1's"
+        );
+        assert!(prefer_hello.3 > default_hello.3 + 1633, "{name}");
+    }
+    assert_eq!(
+        NamedCurve::SecP384r1MlKem1024.iana_name(),
+        Some("SecP384r1MLKEM1024")
+    );
+    assert_eq!(NamedCurve::from(0x11ed), NamedCurve::SecP384r1MlKem1024);
+    Ok(())
+}
+
+/// SecP384r1MLKEM1024 across the providers (ring: RustCrypto's ML-KEM-1024 and ring's P-384;
+/// aws-lc-rs: AWS-LC's), both preferring it: a ring client against an aws-lc-rs server and the
+/// other way round negotiate it with no HelloRetryRequest, and the secret both derived carries
+/// data both ways.
+#[cfg(all(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+#[test]
+fn secp384r1mlkem1024_is_negotiated_across_the_providers() -> Result<()> {
+    use crate::curve::named_curve::NamedCurve;
+    let ring: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
+    let aws: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::AwsLcRsProvider::new());
+    for (name, client, server) in [
+        ("ring client, aws-lc-rs server", &ring, &aws),
+        ("aws-lc-rs client, ring server", &aws, &ring),
+    ] {
+        let negotiated = negotiate13(
+            hybrid_client(client)
+                .with_prefer_post_quantum_1024(true)
+                .build(true, None)?,
+            hybrid_server(server)
+                .with_cookie_exchange(false)
+                .with_prefer_post_quantum_1024(true)
+                .build(false, None)?,
+        )?;
+        let group = Some(NamedCurve::SecP384r1MlKem1024);
+        assert_eq!(negotiated.groups, (group, group), "{name}");
+        assert!(!negotiated.retry, "{name}");
+        assert_eq!(negotiated.client_hello.len(), 3, "{name}");
+    }
+    Ok(())
+}
+
 /// The hybrid across the providers: a ring client (its ML-KEM-768 is RustCrypto's `ml-kem`)
 /// against an aws-lc-rs server (AWS-LC's) and the other way round negotiate X25519MLKEM768
 /// in DTLS 1.3 from the two-fragment ClientHello, with no HelloRetryRequest, and the secret
@@ -1907,7 +2169,8 @@ struct PassThrough {
     inner: Arc<dyn RTCCryptoProvider>,
     header_mask: bool,
     respond: bool,
-    /// Whether `supports` says yes for X25519MLKEM768 (a provider without ML-KEM says no).
+    /// Whether `supports` says yes for the hybrids, X25519MLKEM768 and SecP384r1MLKEM1024 (a
+    /// provider without ML-KEM says no).
     hybrid: bool,
 }
 
@@ -1926,10 +2189,13 @@ impl RTCCryptoProvider for PassThrough {
 impl crypto::RTCCrypto for PassThrough {
     fn supports(&self, algorithm: crypto::CryptoAlgorithm) -> bool {
         if !self.hybrid
-            && algorithm
-                == crypto::CryptoAlgorithm::KeyExchange(
-                    crypto::KeyExchangeAlgorithm::X25519MlKem768,
+            && matches!(
+                algorithm,
+                crypto::CryptoAlgorithm::KeyExchange(
+                    crypto::KeyExchangeAlgorithm::X25519MlKem768
+                        | crypto::KeyExchangeAlgorithm::SecP384r1MlKem1024,
                 )
+            )
         {
             return false;
         }
@@ -2071,8 +2337,8 @@ fn a_provider_without_record_number_masks_falls_back_to_dtls_1_2() -> Result<()>
     Ok(())
 }
 
-/// Likewise a provider that says it has X25519MLKEM768 but answers a share with the
-/// Diffie-Hellman default of `key_exchange_respond` is not offered the group.
+/// Likewise a provider that says it has X25519MLKEM768 and SecP384r1MLKEM1024 but answers a
+/// share with the Diffie-Hellman default of `key_exchange_respond` is offered neither.
 #[test]
 fn a_provider_that_cannot_answer_a_hybrid_share_is_not_offered_the_group() -> Result<()> {
     use crate::curve::named_curve::NamedCurve;
@@ -2087,12 +2353,13 @@ fn a_provider_that_cannot_answer_a_hybrid_share_is_not_offered_the_group() -> Re
             .with_crypto_provider(wrapped)
             .with_insecure_skip_verify(true)
             .build(true, None)?;
-        assert_eq!(
-            config
-                .local_tls13_groups
-                .contains(&NamedCurve::X25519MlKem768),
-            respond
-        );
+        for hybrid in [NamedCurve::X25519MlKem768, NamedCurve::SecP384r1MlKem1024] {
+            assert_eq!(
+                config.local_tls13_groups.contains(&hybrid),
+                respond,
+                "{hybrid:?}"
+            );
+        }
     }
     Ok(())
 }

@@ -22,9 +22,10 @@ use shared::error::{Error, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
-/// How many of its groups a client sends a key share for: the first two it prefers, so that
-/// a server which supports either answers without a HelloRetryRequest.
-const KEY_SHARES_OFFERED: usize = 2;
+/// How many of its groups a client sends a key share for: the first two it prefers (but
+/// SecP384r1MLKEM1024 only where it is preferred: `HandshakeConfig::local_tls13_key_share_groups`),
+/// so that a server which supports either answers without a HelloRetryRequest.
+pub(crate) const KEY_SHARES_OFFERED: usize = 2;
 
 /// What a client that offers DTLS 1.3 keeps from its ClientHello until the server answers.
 pub(crate) struct ClientOffer {
@@ -73,7 +74,7 @@ impl ClientOffer {
         early_data: &[u8],
     ) -> Result<Self> {
         let mut key_shares = vec![];
-        for curve in cfg.local_tls13_groups.iter().take(KEY_SHARES_OFFERED) {
+        for curve in &cfg.local_tls13_key_share_groups {
             key_shares.push(curve.generate_keypair_with_crypto(cfg.provider().crypto())?);
         }
         if key_shares.is_empty() {

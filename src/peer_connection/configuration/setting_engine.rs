@@ -678,6 +678,8 @@ pub struct SettingEngine {
     pub(crate) dtls_flight_interval: DtlsFlightInterval,
     /// [`SettingEngineBuilder::with_dtls_cookie_exchange`].
     pub(crate) dtls_cookie_exchange: bool,
+    /// [`SettingEngineBuilder::with_prefer_post_quantum_1024`].
+    pub(crate) prefer_post_quantum_1024: bool,
 }
 
 /// What an answer's `a=ice-options` line says of the `trickle` and `ice2` options
@@ -863,6 +865,7 @@ impl SettingEngine {
             default_ice_pacing_omitted: Default::default(),
             dtls_flight_interval: Default::default(),
             dtls_cookie_exchange: false,
+            prefer_post_quantum_1024: false,
             // Master's fields of the train-12 merge, at the value the derive gave them.
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
@@ -3121,6 +3124,31 @@ impl SettingEngineBuilder {
     /// do a cookie exchange with every handshake").
     pub fn with_dtls_cookie_exchange(mut self, cookie_exchange: bool) -> Self {
         self.0.dtls_cookie_exchange = cookie_exchange;
+        self
+    }
+
+    /// Prefers the hybrid post-quantum group SecP384r1MLKEM1024 (RFC 10024: P-384 ECDH and
+    /// ML-KEM-1024, code point 0x11ED) to X25519MLKEM768 (0x11EC) in DTLS 1.3 (the peer
+    /// connection's DTLS, and TURN over DTLS) and in TLS 1.3 (TURN over TLS). Off by default:
+    /// X25519MLKEM768 comes first, as browsers offer it, with no HelloRetryRequest against
+    /// them; RFC 10024 sets no order between the two. SecP384r1MLKEM1024 is listed either way
+    /// (second, without a key share, by default), so a peer that prefers it can choose it.
+    ///
+    /// On, a client offers SecP384r1MLKEM1024 first with its key share (1665 bytes) and keeps
+    /// X25519MLKEM768's share second, so a peer that has only X25519MLKEM768 needs no
+    /// HelloRetryRequest; a peer with neither hybrid answers with one (DTLS 1.3: for its
+    /// curve; TLS 1.3 through rustls, which sends at most two key shares: for X25519). The DTLS
+    /// ClientHello grows by 1633 bytes, to three datagrams at the default MTU where it is
+    /// otherwise two. A DTLS 1.3 server takes the first of the client's groups it has a key
+    /// share for, so the setting changes what this side offers as the DTLS client, not what it
+    /// selects as the server: with it on at both ends the association uses SecP384r1MLKEM1024,
+    /// and also with it on at the client alone (an engine's default lists the group).
+    /// [`RTCStatsReport::tls_group`](crate::statistics::report::RTCStatsReport::tls_group)
+    /// reports `SecP384r1MLKEM1024` then. `dtls::config::ConfigBuilder::with_prefer_post_quantum_1024`
+    /// and `dtls::rustls_provider::ring_crypto_provider_prefer_post_quantum_1024` are the same
+    /// setting for `rtci-dtls` and rustls used on their own.
+    pub fn with_prefer_post_quantum_1024(mut self, prefer_post_quantum_1024: bool) -> Self {
+        self.0.prefer_post_quantum_1024 = prefer_post_quantum_1024;
         self
     }
 

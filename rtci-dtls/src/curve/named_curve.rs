@@ -18,6 +18,10 @@ pub enum NamedCurve {
     /// `X25519MLKEM768` (`0x11ec`, draft-ietf-tls-ecdhe-mlkem): the hybrid of ML-KEM-768
     /// and X25519. A group of DTLS 1.3 only, and only with a provider that has ML-KEM.
     X25519MlKem768 = 0x11ec,
+    /// `SecP384r1MLKEM1024` (`0x11ed`, RFC 10024, draft-ietf-tls-ecdhe-mlkem): the hybrid of
+    /// P-384 ECDH and ML-KEM-1024. A group of DTLS 1.3 only, and only with a provider that has
+    /// ML-KEM.
+    SecP384r1MlKem1024 = 0x11ed,
 }
 
 impl From<u16> for NamedCurve {
@@ -27,6 +31,7 @@ impl From<u16> for NamedCurve {
             0x0018 => NamedCurve::P384,
             0x001d => NamedCurve::X25519,
             0x11ec => NamedCurve::X25519MlKem768,
+            0x11ed => NamedCurve::SecP384r1MlKem1024,
             _ => NamedCurve::Unsupported,
         }
     }
@@ -56,14 +61,16 @@ impl NamedCurveKeypair {
 
 impl NamedCurve {
     /// The group's name in the "Description" column of the IANA TLS Supported Groups registry
-    /// (`x25519`, `secp256r1`, `secp384r1`, `X25519MLKEM768`): what webrtc-provisional-stats
-    /// `RTCTransportStats.tlsGroup` reports. `None` for [`NamedCurve::Unsupported`].
+    /// (`x25519`, `secp256r1`, `secp384r1`, `X25519MLKEM768`, `SecP384r1MLKEM1024`): what
+    /// webrtc-provisional-stats `RTCTransportStats.tlsGroup` reports. `None` for
+    /// [`NamedCurve::Unsupported`].
     pub const fn iana_name(self) -> Option<&'static str> {
         match self {
             Self::P256 => Some("secp256r1"),
             Self::P384 => Some("secp384r1"),
             Self::X25519 => Some("x25519"),
             Self::X25519MlKem768 => Some("X25519MLKEM768"),
+            Self::SecP384r1MlKem1024 => Some("SecP384r1MLKEM1024"),
             Self::Unsupported => None,
         }
     }
@@ -74,6 +81,7 @@ impl NamedCurve {
             Self::P384 => Ok(KeyExchangeAlgorithm::P384),
             Self::X25519 => Ok(KeyExchangeAlgorithm::X25519),
             Self::X25519MlKem768 => Ok(KeyExchangeAlgorithm::X25519MlKem768),
+            Self::SecP384r1MlKem1024 => Ok(KeyExchangeAlgorithm::SecP384r1MlKem1024),
             Self::Unsupported => Err(Error::ErrInvalidNamedCurve),
         }
     }
@@ -81,7 +89,7 @@ impl NamedCurve {
     /// Whether the group is one of TLS 1.3 only: not an elliptic curve a DTLS 1.2 ECDHE
     /// exchange can use.
     pub(crate) const fn is_tls13_only(self) -> bool {
-        matches!(self, Self::X25519MlKem768)
+        matches!(self, Self::X25519MlKem768 | Self::SecP384r1MlKem1024)
     }
 
     /// The responder's side of a key exchange over this group: its share for the peer's,

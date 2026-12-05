@@ -143,17 +143,28 @@ fn handshake_losing(
 
 /// A client whose first ClientHello is more than one datagram, and a server with the cookie
 /// exchange on (the default), for each crypto backend built: the hybrid key share where the
-/// provider has it, a small MTU otherwise.
+/// provider has it (two datagrams), both hybrid key shares (a client preferring
+/// SecP384r1MLKEM1024: three datagrams, and a ServerHello of two with a default server, which
+/// takes that group), a small MTU otherwise.
 fn fragmenting_pairs() -> Vec<(&'static str, Pair, Vec<BytesMut>)> {
     fn builders(
         provider: Arc<dyn RTCCryptoProvider>,
         hybrid: bool,
         mtu: Option<usize>,
     ) -> (ConfigBuilder, ConfigBuilder) {
+        preferring(provider, hybrid, false, mtu)
+    }
+    fn preferring(
+        provider: Arc<dyn RTCCryptoProvider>,
+        hybrid: bool,
+        prefer_post_quantum_1024: bool,
+        mtu: Option<usize>,
+    ) -> (ConfigBuilder, ConfigBuilder) {
         let mut client = ConfigBuilder::default()
             .with_crypto_provider(provider.clone())
             .with_insecure_skip_verify(true)
-            .with_post_quantum_key_share(hybrid);
+            .with_post_quantum_key_share(hybrid)
+            .with_prefer_post_quantum_1024(prefer_post_quantum_1024);
         let mut server = ConfigBuilder::default()
             .with_crypto_provider(provider.clone())
             .with_insecure_skip_verify(true)
@@ -174,6 +185,8 @@ fn fragmenting_pairs() -> Vec<(&'static str, Pair, Vec<BytesMut>)> {
         let ring: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
         let (client, server) = builders(ring.clone(), true, None);
         setups.push(("ring, hybrid key share", client, server));
+        let (client, server) = preferring(ring.clone(), true, true, None);
+        setups.push(("ring, both hybrid key shares", client, server));
         let (client, server) = builders(ring, false, Some(200));
         setups.push(("ring, small MTU", client, server));
     }
@@ -182,6 +195,8 @@ fn fragmenting_pairs() -> Vec<(&'static str, Pair, Vec<BytesMut>)> {
         let aws: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::AwsLcRsProvider::new());
         let (client, server) = builders(aws.clone(), true, None);
         setups.push(("aws-lc-rs, hybrid key share", client, server));
+        let (client, server) = preferring(aws.clone(), true, true, None);
+        setups.push(("aws-lc-rs, both hybrid key shares", client, server));
         let (client, server) = builders(aws, false, Some(200));
         setups.push(("aws-lc-rs, small MTU", client, server));
     }

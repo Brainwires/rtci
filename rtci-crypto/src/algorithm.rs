@@ -149,6 +149,15 @@ pub enum KeyExchangeAlgorithm {
     /// the shared secret the ML-KEM secret followed by the X25519 one (64 bytes). A
     /// responder goes through [`RTCCrypto::key_exchange_respond`](crate::RTCCrypto::key_exchange_respond).
     X25519MlKem768,
+    /// SecP384r1MLKEM1024 (RFC 10024, draft-ietf-tls-ecdhe-mlkem; code point 0x11ED): ECDH over
+    /// P-384 and ML-KEM-1024 side by side. Not a Diffie-Hellman exchange: the initiator's share
+    /// is an uncompressed P-384 point followed by an ML-KEM-1024 encapsulation key (97 + 1568 =
+    /// 1665 bytes), the responder's an uncompressed P-384 point followed by an ML-KEM
+    /// ciphertext (97 + 1568 = 1665 bytes), and the shared secret the P-384 secret (the
+    /// x-coordinate, 48 bytes) followed by the ML-KEM one (32 bytes): 80 bytes (RFC 10024
+    /// sections 4.1 to 4.3; the ECDH part first, unlike X25519MLKEM768). A responder goes
+    /// through [`RTCCrypto::key_exchange_respond`](crate::RTCCrypto::key_exchange_respond).
+    SecP384r1MlKem1024,
 }
 
 /// Signature schemes currently used by DTLS.

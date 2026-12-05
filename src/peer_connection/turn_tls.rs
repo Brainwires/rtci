@@ -48,59 +48,96 @@ impl std::fmt::Debug for TurnTlsConfig {
 /// elsewhere in the engine), else the process default.
 ///
 /// On either backend the key exchange groups are set here, in the same order:
-/// `[X25519MLKEM768, X25519, secp256r1, secp384r1]`, the hybrid post-quantum group
-/// (draft-ietf-tls-ecdhe-mlkem, 0x11EC) first, so TURN over TLS 1.3 has post-quantum key
-/// exchange on both backends, as DTLS 1.3 does. The order is the engine's own and not rustls's
-/// default (rustls's aws-lc-rs default has the hybrid first too, with the curves in another
-/// order; a rustls feature could change it for every rustls user of the process, which this
-/// does not).
+/// `[X25519MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1]`, the hybrid
+/// post-quantum groups (RFC 10024, draft-ietf-tls-ecdhe-mlkem; 0x11EC, 0x11ED) first, so TURN
+/// over TLS 1.3 has post-quantum key exchange on both backends, as DTLS 1.3 does. The order is
+/// the engine's own and not rustls's default (rustls's aws-lc-rs default has X25519MLKEM768
+/// first too, no SecP384r1MLKEM1024, and the curves in another order; a rustls feature could
+/// change it for every rustls user of the process, which this does not).
 pub(crate) fn rustls_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
+    rustls_provider_with(false)
+}
+
+/// [`rustls_provider`], preferring SecP384r1MLKEM1024 when `prefer_post_quantum_1024`
+/// (`SettingEngineBuilder::with_prefer_post_quantum_1024`): the groups
+/// `[SecP384r1MLKEM1024, X25519MLKEM768, X25519, secp256r1, secp384r1]`, with key shares for
+/// both hybrids (`rtci_dtls::rustls_provider`). The process default is taken as it is.
+pub(crate) fn rustls_provider_with(
+    prefer_post_quantum_1024: bool,
+) -> Option<Arc<rustls::crypto::CryptoProvider>> {
     #[cfg(feature = "crypto-ring")]
     {
-        Some(ring_rustls_provider())
+        Some(ring_rustls_provider_with(prefer_post_quantum_1024))
     }
     #[cfg(all(feature = "crypto-aws-lc-rs", not(feature = "crypto-ring")))]
     {
-        Some(aws_lc_rs_rustls_provider())
+        Some(aws_lc_rs_rustls_provider_with(prefer_post_quantum_1024))
     }
     #[cfg(not(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
     {
+        let _ = prefer_post_quantum_1024;
         rustls::crypto::CryptoProvider::get_default().cloned()
     }
 }
 
 /// The engine's rustls provider on ring (`rtci_dtls::rustls_provider`): ring's suites and
-/// signature algorithms, and the hybrid from `rtci-crypto`'s ring provider (ML-KEM-768 from
-/// RustCrypto's `ml-kem` beside ring's X25519) first. rustls's own ring provider, deprecated in
-/// 0.23.48 for lacking a post-quantum key exchange, is not used.
+/// signature algorithms, and the hybrids from `rtci-crypto`'s ring provider (ML-KEM-768 from
+/// RustCrypto's `ml-kem` beside ring's X25519, ML-KEM-1024 beside ring's P-384) first. rustls's
+/// own ring provider, deprecated in 0.23.48 for lacking a post-quantum key exchange, is not
+/// used.
 #[cfg(feature = "crypto-ring")]
 pub(crate) fn ring_rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(dtls::rustls_provider::ring_crypto_provider())
+    ring_rustls_provider_with(false)
 }
 
-/// The engine's rustls provider on aws-lc-rs: rustls's aws-lc-rs provider (its suites,
-/// signature algorithms, random source and key loader) with the key exchange groups set to
-/// `[X25519MLKEM768, X25519, secp256r1, secp384r1]`, AWS-LC's ML-KEM in the hybrid. rustls's
-/// aws-lc-rs hybrid also offers its X25519 half as a share of its own, so the ClientHello
-/// carries both and a server without the hybrid completes on X25519 without a HelloRetryRequest.
+#[cfg(feature = "crypto-ring")]
+pub(crate) fn ring_rustls_provider_with(
+    prefer_post_quantum_1024: bool,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(if prefer_post_quantum_1024 {
+        dtls::rustls_provider::ring_crypto_provider_prefer_post_quantum_1024()
+    } else {
+        dtls::rustls_provider::ring_crypto_provider()
+    })
+}
+
+/// The engine's rustls provider on aws-lc-rs (`rtci_dtls::rustls_provider::aws_lc_rs_crypto_provider`):
+/// rustls's aws-lc-rs provider (its suites, signature algorithms, random source and key loader)
+/// with the key exchange groups set to
+/// `[X25519MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1]`, AWS-LC's ML-KEM in both
+/// hybrids (SecP384r1MLKEM1024 through `rtci-crypto`'s aws-lc-rs provider: rustls has no such
+/// group). rustls's aws-lc-rs X25519MLKEM768 also offers its X25519 half as a share of its own,
+/// so the ClientHello carries both and a server without the hybrid completes on X25519 without
+/// a HelloRetryRequest.
 #[cfg(feature = "crypto-aws-lc-rs")]
 pub(crate) fn aws_lc_rs_rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    use rustls::crypto::aws_lc_rs::kx_group;
-    Arc::new(rustls::crypto::CryptoProvider {
-        kx_groups: vec![
-            kx_group::X25519MLKEM768,
-            kx_group::X25519,
-            kx_group::SECP256R1,
-            kx_group::SECP384R1,
-        ],
-        ..rustls::crypto::aws_lc_rs::default_provider()
+    aws_lc_rs_rustls_provider_with(false)
+}
+
+#[cfg(feature = "crypto-aws-lc-rs")]
+pub(crate) fn aws_lc_rs_rustls_provider_with(
+    prefer_post_quantum_1024: bool,
+) -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(if prefer_post_quantum_1024 {
+        dtls::rustls_provider::aws_lc_rs_crypto_provider_prefer_post_quantum_1024()
+    } else {
+        dtls::rustls_provider::aws_lc_rs_crypto_provider()
     })
 }
 
 impl TurnTlsConfig {
     /// The rustls client configuration, or `None` when nothing could verify a server.
     pub(crate) fn client_config(&self) -> Result<Option<Arc<rustls::ClientConfig>>> {
-        let Some(provider) = rustls_provider() else {
+        self.client_config_with(false)
+    }
+
+    /// The rustls client configuration, preferring SecP384r1MLKEM1024 when
+    /// `prefer_post_quantum_1024`, or `None` when nothing could verify a server.
+    pub(crate) fn client_config_with(
+        &self,
+        prefer_post_quantum_1024: bool,
+    ) -> Result<Option<Arc<rustls::ClientConfig>>> {
+        let Some(provider) = rustls_provider_with(prefer_post_quantum_1024) else {
             return Ok(None);
         };
         self.client_config_on(provider)
