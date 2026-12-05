@@ -405,22 +405,9 @@ fn verify_signature(
     // TLS 1.2: an ECDSA pair names the hash, and the curve is the certificate's (RFC 5246
     // section 7.4.1.4.1, RFC 8422 section 5.10): the scheme is the curve of the key's
     // SubjectPublicKeyInfo parameters (RFC 5480 section 2.1.1.1) with the pair's hash.
-    let scheme = if hash_algorithm.signature == SignatureAlgorithm::Ecdsa {
-        let curve = certificate
-            .tbs_certificate
-            .subject_pki
-            .algorithm
-            .parameters
-            .as_ref()
-            .and_then(|parameters| parameters.as_oid().ok())
-            .and_then(|oid| EcdsaCurve::from_oid(&oid.to_id_string()))
-            .ok_or(Error::ErrKeySignatureVerifyUnimplemented)?;
-        curve
-            .scheme(hash_algorithm.hash)
-            .ok_or(Error::ErrKeySignatureVerifyUnimplemented)?
-    } else {
-        hash_algorithm.crypto_scheme()?
-    };
+    // MUTANT: the pair read with its TLS 1.3 meaning (the hash names the curve).
+    let _ = EcdsaCurve::ALL;
+    let scheme = hash_algorithm.crypto_scheme()?;
 
     let public_key = &certificate
         .tbs_certificate
