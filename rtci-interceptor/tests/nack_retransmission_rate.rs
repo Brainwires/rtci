@@ -806,3 +806,63 @@ fn a_retransmission_waiting_in_the_pacer_is_not_made_again() {
     pump(&mut chain);
     assert_eq!(3, count(), "50 ms after it left: made again");
 }
+
+/// Sends originals `first..last`, 10 ms apart from `base` (the first at `base + 10 ms * first`).
+fn send_range(chain: &mut impl Interceptor, base: Instant, range: std::ops::Range<u16>) {
+    for sequence_number in range {
+        chain
+            .handle_write(TaggedPacket {
+                now: base + Duration::from_millis(10) * u32::from(sequence_number),
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+                    header: rtp::header::Header {
+                        version: 2,
+                        payload_type: 96,
+                        sequence_number,
+                        ssrc: SSRC,
+                        ..Default::default()
+                    },
+                    payload: vec![0u8; PAYLOAD].into(),
+                })),
+            })
+            .unwrap();
+    }
+    while chain.poll_write().is_some() {}
+}
+
+/// RFC 4588 section 7 judges the rate when a retransmission is sent. Twenty retransmissions
+/// leave at 300 ms under a 2.5 Mbit/s target (20 280 octets, well within it); at 600 ms the
+/// target has collapsed to 200 kbit/s (25 000 octets a second, which the 60 originals of the
+/// window already exceed) and the receiver asks for two packets of the key frame sent since.
+/// Those two leave at once, on the retransmission reserve (2028 octets): the burst sent under
+/// the old target no longer counts against the new one. Counted, it took the whole window
+/// and the key frame's repairs waited until it left, a second after it was sent
+/// (`tests/capacity_instrument.rs`, `cap/nopacer/gap300/up/q100/rl0`: one more key frame and
+/// 0.9 s more frozen picture).
+#[test]
+fn repairs_sent_before_a_collapse_leave_the_window_to_the_repairs_after_it() {
+    let base = Instant::now();
+    let mut chain = responder(NackResponderBuilder::new());
+    send_range(&mut chain, base, 0..30);
+    let burst: Vec<u16> = (0..20).collect();
+    assert_eq!(
+        20,
+        nack(
+            &mut chain,
+            base + Duration::from_millis(300),
+            &burst,
+            Some(2_500_000.0)
+        ),
+        "the burst fits the old target"
+    );
+    send_range(&mut chain, base, 30..60);
+    let at = base + Duration::from_millis(600);
+    assert_eq!(
+        2,
+        nack(&mut chain, at, &[50, 51], Some(200_000.0)),
+        "the key frame's repairs leave at once after the collapse"
+    );
+    // A retransmission sent under the new target counts against it: the window's room, the
+    // reserve, is spent, and a further request waits.
+    assert_eq!(0, nack(&mut chain, at, &[52], None));
+}

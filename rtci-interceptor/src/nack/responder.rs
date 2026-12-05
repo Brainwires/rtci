@@ -96,6 +96,12 @@ pub enum RetransmissionRateLimit {
     /// are served and the retransmissions leave the window: with nothing waiting and nothing
     /// retransmitted within the last window it is zero.
     ///
+    /// The rate is judged when a retransmission is sent: one sent under a target the
+    /// controller has since collapsed from (the new target at most half the one in force then)
+    /// no longer counts against the window under the new target, so the repairs of what the
+    /// collapse lost (the key frame that answers it) are not held back by the repairs made
+    /// before it.
+    ///
     /// **At the congestion controller's floor.** The controller's minimum bit rate is this
     /// engine's setting, not the RFC's, and the controller announces it with its target
     /// ([`MinimumTarget`]). The original media is never told less than that minimum (the least
@@ -244,6 +250,16 @@ impl RateWindow {
     fn add(&mut self, now: Instant, octets: usize) {
         self.sent.push_back((now, octets));
         self.octets += octets;
+    }
+
+    /// Takes back every entry sent at an instant `charged` says no longer counts.
+    fn uncharge(&mut self, charged: impl Fn(Instant) -> bool) {
+        for entry in self.sent.iter_mut() {
+            if entry.1 > 0 && !charged(entry.0) {
+                self.octets -= entry.1;
+                entry.1 = 0;
+            }
+        }
     }
 
     /// Takes back `octets` added at `at`, if the entry is still in the window.
@@ -2072,6 +2088,35 @@ impl NackResponderInterceptor {
         }
     }
 
+    /// RFC 4588 section 7 holds the originals and the retransmissions to the acceptable rate
+    /// when they are sent. A retransmission sent under a target the congestion controller has
+    /// since collapsed from (`target` at most [`COLLAPSE_AT`] of the one in force when it was
+    /// sent, as far as [`COLLAPSE_LOOK_BACK`] remembers) kept to the rate of its time: it no
+    /// longer counts against the rate window under the new target. Counted, a burst of repairs
+    /// made just before a collapse (and lost in the queue that the collapse filled) took the
+    /// whole window under the lower target, and the repairs of the key frame that answered the
+    /// loss waited a second for it to clear: one more key frame and one more second of frozen
+    /// picture (`tests/capacity_instrument.rs`, `cap/nopacer/gap300/up/q100/rl0`).
+    fn uncharge_collapsed(&mut self, target: f64) {
+        if self.rate_limit != RetransmissionRateLimit::WithinTarget || target <= 0.0 {
+            return;
+        }
+        let targets = &self.targets;
+        let in_force_at = |at: Instant| {
+            targets
+                .iter()
+                .rev()
+                .find(|(set, _)| *set <= at)
+                .map(|(_, in_force)| *in_force)
+        };
+        let before = self.retransmitted.octets;
+        self.retransmitted
+            .uncharge(|at| in_force_at(at).is_none_or(|in_force| target > COLLAPSE_AT * in_force));
+        if self.retransmitted.octets != before {
+            self.release_at = None;
+        }
+    }
+
     /// Notes the target `target` set at `now` (for [`Self::backlog_collapsed`]).
     fn note_target(&mut self, now: Instant, target: f64) {
         if self.targets.back().is_some_and(|(_, last)| *last == target) {
@@ -2776,6 +2821,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
 
         if carries_target && let Some(target) = self.target_bps {
             self.note_target(now, target);
+            // RFC 4588 7: the rate is judged when a retransmission is sent.
+            self.uncharge_collapsed(target);
             // The target fell under what the waiting repairs need.
             self.give_up_a_backlog(now);
         }

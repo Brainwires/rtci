@@ -50,6 +50,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rtci-interceptor/tests/nack_request_policy.rs::{a_gap_is_asked_for_on_the_packet_that_reveals_it,
   a_held_back_first_request_leaves_when_the_allowance_has_passed}`.
   Performance: nack-first-at-once
+- **A retransmission sent under a target the congestion controller has since collapsed from no
+  longer counts against the retransmission window under the new one** (`fix/nack-reordering`;
+  RFC 4588 section 7: the rate of originals and retransmissions is judged when they are sent).
+  `RetransmissionRateLimit::WithinTarget` charged every retransmission of the last second
+  against the current target. Requests made as soon as a gap is found put a burst of repairs
+  on the wire while the target was still high (most of them lost in the queue the capacity
+  drop had filled); when the target then fell to a fifth, that burst alone exceeded the
+  window, and the repairs of the key frame answering the loss waited a second for it to clear:
+  the receiver gave the key frame up and asked again a second later
+  (`cap/nopacer/gap300/up/q100/rl0`: max_age 0.80 -> 1.68 s on the branch before this
+  change, every run one more PLI and key frame; trace: NACKs received kept rising while no
+  retransmission left for 0.9 s). A retransmission now counts only while the target is more
+  than half the one in force when it was sent (`COLLAPSE_AT`, remembered as far as
+  `COLLAPSE_LOOK_BACK`). libwebrtc has no such window on video (no
+  `retransmission_rate_limiter` in `call/rtp_video_sender.cc` @ a222406d); its packet history
+  refuses only a copy still in the pacer or one resent within a round trip, which the
+  responder has (`in_pacer`, 20 ms). Test:
+  `rtci-interceptor/tests/nack_retransmission_rate.rs::repairs_sent_before_a_collapse_leave_the_window_to_the_repairs_after_it`.
+  Performance: nack-first-at-once
 
 ### Added
 
