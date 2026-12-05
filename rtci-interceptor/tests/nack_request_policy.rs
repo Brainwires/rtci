@@ -614,3 +614,58 @@ fn a_held_back_first_request_leaves_when_the_allowance_has_passed() {
         .unwrap();
     assert_eq!(vec![2], written_nacks(&mut chain));
 }
+
+/// A key-frame request this endpoint sends (here a PLI, RFC 4585 6.3.1) gives up decoding the
+/// stream until the next key frame: the packets lost before it are no longer asked for (RFC
+/// 4588 6.3; libwebrtc ends them when the key frame is continuous, `NackRequester::ClearUpTo`),
+/// so the repairs go to the key frame. A packet lost after it is asked for as before.
+#[test]
+fn a_key_frame_request_ends_the_requests_for_what_came_before_it() {
+    let mut chain = generator(NackGeneratorBuilder::new());
+    let base = Instant::now();
+    chain.handle_read(rtp(base, 1)).unwrap();
+    chain.handle_read(rtp(base, 3)).unwrap();
+    while chain.poll_read().is_some() {}
+    assert_eq!(vec![2], written_nacks(&mut chain), "asked for at once");
+    assert_eq!(
+        vec![vec![2]],
+        asked_at(&mut chain, base, 1..=1),
+        "and again"
+    );
+
+    // The application gives the gap up and asks for a key frame.
+    let pli = rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
+        sender_ssrc: 1,
+        media_ssrc: SSRC,
+    };
+    chain
+        .handle_write(TaggedPacket {
+            now: base + TICK + Duration::from_millis(10),
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(pli)])),
+        })
+        .unwrap();
+    let mut passed = 0;
+    while let Some(tagged) = chain.poll_write() {
+        if let Packet::Rtcp(packets) = tagged.message.packet {
+            assert!(packets.iter().all(|packet| {
+                packet
+                    .as_any()
+                    .downcast_ref::<TransportLayerNack>()
+                    .is_none()
+            }));
+            passed += packets.len();
+        }
+    }
+    assert_eq!(1, passed, "the PLI goes on");
+    assert!(
+        asked_at(&mut chain, base, 2..=5).iter().all(Vec::is_empty),
+        "2 is no longer asked for"
+    );
+
+    // A loss after the request is asked for.
+    chain.handle_read(rtp(base + TICK * 5, 4)).unwrap();
+    chain.handle_read(rtp(base + TICK * 5, 6)).unwrap();
+    while chain.poll_read().is_some() {}
+    assert_eq!(vec![5], written_nacks(&mut chain));
+}

@@ -69,6 +69,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responder has (`in_pacer`, 20 ms). Test:
   `rtci-interceptor/tests/nack_retransmission_rate.rs::repairs_sent_before_a_collapse_leave_the_window_to_the_repairs_after_it`.
   Performance: nack-first-at-once
+- **A key-frame request ends the repair of what came before it, at both ends**
+  (`fix/nack-reordering`; RFC 4585 6.3.1, RFC 5104 4.3.1, RFC 4588 sections 6.3 and 7). A PLI
+  or FIR says the receiver decodes again from the next key frame. The NACK generator now
+  stops asking for the packets up to the newest received when this endpoint sends one (while
+  the receive log covers them), as libwebrtc ends them when the key frame is continuous
+  (`NackRequester::ClearUpTo`, `video/rtp_video_stream_receiver2.cc:1679-1689` @ a222406d)
+  and with the key-frame request it makes itself (`nack_requester.cc:213-219`). The NACK
+  responder drops the requests of a video stream still waiting for room in the rate limit when
+  it reads one for that stream (RFC 4588 7: "selectively retransmit only the packets that it
+  deems important"); libwebrtc's sender has no such queue. Without them the room the window
+  had after a collapse went to repairs of abandoned frames, oldest first, before the key
+  frame's (`cap/nopacer/gap300/up/q100/rl0`: 3 of 20 runs one more key frame on 142f0258a).
+  Tests: `rtci-interceptor/tests/nack_request_policy.rs::a_key_frame_request_ends_the_requests_for_what_came_before_it`,
+  `rtci-interceptor/tests/nack_retransmission_rate.rs::a_key_frame_request_drops_the_requests_waiting_for_room`.
+  Performance: nack-first-at-once
 
 ### Added
 

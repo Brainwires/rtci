@@ -310,6 +310,9 @@ pub struct NackGeneratorInterceptor {
     /// passed them, the limits gave them up), so that their retransmission, arriving late, is
     /// not taken for the path's reordering.
     asked_for: HashMap<u32, HashSet<u16>>,
+    /// Per SSRC, the first sequence number after the newest received when this endpoint last
+    /// asked for a key frame: nothing before it is asked for while the log covers it.
+    given_up: HashMap<u32, u16>,
     /// When the earliest first request held back by a reordering allowance falls due.
     first_due: Option<Instant>,
     /// The reordering each stream showed.
@@ -340,6 +343,7 @@ impl NackGeneratorInterceptor {
             horizons: HashMap::new(),
             requests: HashMap::new(),
             asked_for: HashMap::new(),
+            given_up: HashMap::new(),
             first_due: None,
             reordering: HashMap::new(),
             write_queue: VecDeque::new(),
@@ -364,6 +368,14 @@ impl NackGeneratorInterceptor {
             // asked for (and its request is forgotten below).
             if let Some(&horizon) = self.horizons.get(&ssrc) {
                 missing.retain(|&sequence_number| !older_than(sequence_number, horizon));
+            }
+            // Nor what came before a key-frame request this endpoint made.
+            if let Some(&given_up) = self.given_up.get(&ssrc) {
+                if receive_log.covers(given_up.wrapping_sub(1)) {
+                    missing.retain(|&sequence_number| !older_than(sequence_number, given_up));
+                } else {
+                    self.given_up.remove(&ssrc);
+                }
             }
             if missing.is_empty() {
                 self.requests.remove(&ssrc);
@@ -497,6 +509,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
                         self.horizons.remove(source);
                         self.requests.remove(source);
                         self.asked_for.remove(source);
+                        self.given_up.remove(source);
                         self.reordering.remove(source);
                     }
                 }
@@ -595,6 +608,38 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
                 None => self.horizons.remove(media_ssrc),
             };
         }
+        // A key-frame request this endpoint sends (PLI, RFC 4585 6.3.1; FIR, RFC 5104 4.3.1)
+        // gives up decoding the stream until the next key frame: what was lost before it is no
+        // longer of use (RFC 4588 6.3), and asking for it spends the repairs the key frame
+        // will need. libwebrtc ends those requests when the key frame is continuous
+        // (`RtpVideoStreamReceiver2::FrameContinuous` -> `NackRequester::ClearUpTo`,
+        // video/rtp_video_stream_receiver2.cc:1679-1689 @ a222406d) and clears them with the
+        // key-frame request it makes itself (`nack_requester.cc:213-219`). Here the requests
+        // for packets up to the newest received end with the request, as under a horizon,
+        // until the receive log no longer covers them.
+        if let Packet::Rtcp(ref packets) = msg.message.packet {
+            for packet in packets {
+                let any = packet.as_any();
+                let ssrcs: Vec<u32> = if let Some(pli) = any
+                    .downcast_ref::<rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+                {
+                    vec![pli.media_ssrc]
+                } else if let Some(fir) = any
+                    .downcast_ref::<rtcp::payload_feedbacks::full_intra_request::FullIntraRequest>()
+                {
+                    fir.fir.iter().map(|entry| entry.ssrc).collect()
+                } else {
+                    continue;
+                };
+                for ssrc in ssrcs {
+                    let Some(newest) = self.receive_logs.get(&ssrc).and_then(ReceiveLog::newest)
+                    else {
+                        continue;
+                    };
+                    self.given_up.insert(ssrc, newest.wrapping_add(1));
+                }
+            }
+        }
         self.write_queue.push_back(msg);
         Ok(())
     }
@@ -649,6 +694,7 @@ impl Interceptor for NackGeneratorInterceptor {
         self.receive_logs.remove(&info.ssrc);
         self.requests.remove(&info.ssrc);
         self.asked_for.remove(&info.ssrc);
+        self.given_up.remove(&info.ssrc);
         self.reordering.remove(&info.ssrc);
         self.rtx_payload_types.remove(&info.ssrc);
         self.horizons.remove(&info.ssrc);

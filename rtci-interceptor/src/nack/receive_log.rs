@@ -113,6 +113,11 @@ impl ReceiveLog {
         self.get_received(seq)
     }
 
+    /// The newest sequence number received, once one has been.
+    pub(crate) fn newest(&self) -> Option<u16> {
+        self.started.then_some(self.end)
+    }
+
     /// Whether `seq` is within the window the log tracks (the newest `size` sequence numbers).
     pub(crate) fn covers(&self, seq: u16) -> bool {
         let diff = self.end.wrapping_sub(seq);
