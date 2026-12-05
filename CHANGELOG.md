@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-04
+
+A patch release of the 0.6 line with additions only and no API break. DTLS 1.2 verifies an ECDSA
+signature with the curve of the peer's certificate and the hash the peer named, as TLS 1.2
+defines it: a peer whose P-256 key signed with SHA-384 was refused, though both were advertised.
+Applications can hand the engine rcgen's default key (ECDSA P-384 since rcgen 0.14.11, which 0.6.5
+and earlier refused with "Unsupported key_pair"); the engine's own certificates stay on P-256. The
+engine's rustls provider on ring (TURN over TLS, and applications that use `ring_crypto_provider()`)
+sends the X25519 half of its post-quantum X25519MLKEM768 share as a key share of its own, so a TLS
+1.3 server without the hybrid answers at once instead of with a HelloRetryRequest. The stats report
+the transport's key exchange group, webrtc-provisional-stats `tlsGroup` (`X25519MLKEM768` by
+default), through `RTCStatsReport::tls_group`. New API, all additive: `RTCStatsReport::tls_group`,
+`rtci_dtls::state::State::key_exchange_group`, `NamedCurve::iana_name`,
+`ActiveKeyExchange::{classical_component, complete_classical_component}` (provided methods),
+`SignatureScheme::EcdsaP256Sha384`, ECDSA P-384 key import on both providers. Also recorded: the
+DTLS key-erasure process search's exact-range exclusion (shipped in 0.6.2) and its 300-run
+measurement. Audit: 0 MUST and 0 SHOULD rows open.
+
 ### Fixed
 
 - **DTLS 1.2 verifies an ECDSA signature with the certificate's curve and the hash the
