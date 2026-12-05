@@ -561,9 +561,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
         // RFC 4585 3.5.2: feedback for an event (here a loss) is sent early, not at the next
         // look; the RTCP session decides when it may leave (an Early packet, or the next
         // Regular one). As libwebrtc's `NackRequester::OnReceivedPacket`.
-        if let Some(ssrc) = gap_found {
-            self.generate_nacks(msg.now, Pass::FirstRequests, Some(ssrc));
-        }
+        // MUTANT (no immediate NACK): the first request waits for the next look.
+        let _ = gap_found;
 
         self.read_queue.push_back(msg);
 
