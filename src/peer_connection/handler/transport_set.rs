@@ -34,7 +34,7 @@ use std::net::SocketAddr;
 /// Names one transport of a [`TransportSet`]. Internal: the W3C objects carry
 /// [`RTCTransportId`](crate::peer_connection::transport::RTCTransportId)s, which stay what
 /// they were.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct TransportId(pub(crate) usize);
 
 /// One transport: an ICE agent, the DTLS endpoint over it and the SRTP contexts that

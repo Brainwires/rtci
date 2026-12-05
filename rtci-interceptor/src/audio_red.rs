@@ -68,7 +68,7 @@ use bytes::Bytes;
 use rtp::codec::red::{RedDecoder, RedEncoder, RedPacket, parse_red_fmtp};
 use sansio::Protocol;
 use shared::error::Error;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 /// How many earlier primaries a RED packet carries by default: one, as Chromium sends Opus
@@ -202,14 +202,14 @@ impl RedAudioBuilder {
     pub fn build(self) -> RedAudioInterceptor {
         RedAudioInterceptor {
             config: self,
-            senders: HashMap::new(),
+            senders: BTreeMap::new(),
             redundancy_sent: VecDeque::new(),
             primaries_sent: VecDeque::new(),
             estimate: None,
             target: None,
             minimum: 0.0,
             estimate_fell: None,
-            receivers: HashMap::new(),
+            receivers: BTreeMap::new(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
         }
@@ -290,7 +290,7 @@ const REDUNDANCY_RATE_MIN_SPAN: std::time::Duration = std::time::Duration::from_
 /// documentation.
 pub struct RedAudioInterceptor {
     config: RedAudioBuilder,
-    senders: HashMap<u32, SendStream>,
+    senders: BTreeMap<u32, SendStream>,
     /// The octets RED added to the packets sent (the redundant blocks and the RED headers),
     /// and when, over the last [`REDUNDANCY_RATE_WINDOW`]: RFC 8854 section 8, "the total
     /// amount of data must remain within any bandwidth limits indicated by congestion
@@ -308,7 +308,7 @@ pub struct RedAudioInterceptor {
     minimum: f64,
     /// When the estimate last fell by more than [`ESTIMATE_DECREASE`].
     estimate_fell: Option<Instant>,
-    receivers: HashMap<u32, ReceiveStream>,
+    receivers: BTreeMap<u32, ReceiveStream>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }

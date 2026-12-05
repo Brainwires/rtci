@@ -10,7 +10,7 @@ use crate::stream_info::StreamInfo;
 use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The longest repair window a receiver built without
@@ -74,8 +74,8 @@ impl FlexFecReceiveBuilder {
             max_repair_window: self.max_repair_window,
             in_band_payload_type: self.in_band_payload_type,
             decoder: None,
-            repair_streams: HashMap::new(),
-            source_streams: HashMap::new(),
+            repair_streams: BTreeMap::new(),
+            source_streams: BTreeMap::new(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
         }
@@ -98,9 +98,9 @@ pub struct FlexFecReceiveInterceptor {
     /// Built at the first binding; buffers for the longest repair window bound so far.
     decoder: Option<FlexFecDecoder>,
     /// Repair SSRC to its payload type and how many source streams named it.
-    repair_streams: HashMap<u32, (u8, usize)>,
+    repair_streams: BTreeMap<u32, (u8, usize)>,
     /// Source SSRC to the repair SSRC it was bound with, if any.
-    source_streams: HashMap<u32, Option<u32>>,
+    source_streams: BTreeMap<u32, Option<u32>>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }

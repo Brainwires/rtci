@@ -467,7 +467,7 @@ impl RTCCertificate {
         distinguished_name.push(rcgen::DnType::CommonName, name);
         params.distinguished_name = distinguished_name;
         // RFC 5280 section 4.1.2.2: a positive serial of at most 20 octets.
-        let mut serial: [u8; 16] = rand::random();
+        let mut serial: [u8; 16] = shared::random::random();
         serial[0] &= 0x7f;
         params.serial_number = Some(serial.to_vec().into());
         params.not_before = now.into();

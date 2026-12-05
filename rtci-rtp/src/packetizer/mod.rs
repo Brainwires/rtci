@@ -190,7 +190,7 @@ pub fn new_packetizer(
         ssrc,
         payloader,
         sequencer,
-        timestamp: rand::random::<u32>(),
+        timestamp: shared::random::random::<u32>(),
         clock_rate,
         abs_send_time_ext_id: 0,
         time_baseline: SystemInstant::now(now),

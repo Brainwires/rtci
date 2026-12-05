@@ -1,7 +1,6 @@
 use super::{param_header::*, param_type::*, *};
 
 use bytes::{Bytes, BytesMut};
-use rand::RngExt;
 use std::fmt;
 
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -52,10 +51,11 @@ impl Param for ParamStateCookie {
 impl ParamStateCookie {
     pub(crate) fn new() -> Self {
         // This 256-bit value is an unpredictable challenge echoed by the peer. SCTP remains usable
-        // without an RTC crypto provider, so this deliberately uses `rand`'s thread-local CSPRNG.
+        // without an RTC crypto provider, so this deliberately uses `rand`'s thread-local CSPRNG
+        // (`shared::random`: a test's deterministic source when one is active).
         let mut cookie = BytesMut::new();
         cookie.resize(32, 0);
-        rand::rng().fill(cookie.as_mut());
+        shared::random::fill(cookie.as_mut());
 
         ParamStateCookie {
             cookie: cookie.freeze(),

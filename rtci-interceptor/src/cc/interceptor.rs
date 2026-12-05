@@ -24,7 +24,7 @@ use rtcp::transport_feedbacks::tmmb::{
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::{MarshalSize, Unmarshal};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -313,19 +313,19 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
                 tmmbn_owed: false,
                 tmmbn_from: BTreeSet::new(),
                 tmmbr_ssrc: None,
-                ecn_counters: HashMap::new(),
+                ecn_counters: BTreeMap::new(),
                 tmmbr_requests: TmmbrRequester::default(),
                 receiver_ssrc: crate::rfc8888::sender::random_ssrc(),
                 path: None,
                 path_candidate: None,
                 probing,
-                probe_packets: HashMap::new(),
-                probe_clusters: HashMap::new(),
+                probe_packets: BTreeMap::new(),
+                probe_clusters: BTreeMap::new(),
                 probe_asked: None,
                 probe_marked: None,
                 probe_unanswered: false,
                 probe_chain_changed: false,
-                probe_senders: std::collections::HashSet::new(),
+                probe_senders: std::collections::BTreeSet::new(),
                 sent: VecDeque::new(),
                 last_target: None,
                 send_rate_told_to_rtcp: self.send_rate_told_to_rtcp,
@@ -336,13 +336,13 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
                 prune_horizon: self.prune_horizon,
                 history: History::new(),
                 timeline: FeedbackTimeline::new(),
-                streams: HashMap::new(),
+                streams: BTreeMap::new(),
                 local_ssrcs: Vec::new(),
                 tmmbr: BTreeMap::new(),
                 remb: None,
                 round_trip_time: None,
                 departures: VecDeque::new(),
-                never_sent: HashMap::new(),
+                never_sent: BTreeMap::new(),
                 per_packet_feedback: false,
                 applied_max: None,
                 unnegotiated_tmmbr: self.unnegotiated_tmmbr,
@@ -503,7 +503,7 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     history: History,
     /// The receiver's clock, followed across feedback reports.
     timeline: FeedbackTimeline,
-    streams: HashMap<u32, LocalStream>,
+    streams: BTreeMap<u32, LocalStream>,
     /// Media SSRCs in the order they were bound: the first sends this endpoint's TMMBRs when
     /// none has been sent yet and the endpoint sends.
     local_ssrcs: Vec<u32>,
@@ -519,7 +519,7 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// The sequence numbers each local SSRC jumped over on its way out, while receiver reports
     /// are the loss-based controller's input: the packets the pacer discarded, which the
     /// receiver counts as lost.
-    never_sent: HashMap<u32, NeverSent>,
+    never_sent: BTreeMap<u32, NeverSent>,
     /// Whether TWCC or RFC 8888 feedback has ever been read.
     per_packet_feedback: bool,
     /// The external maximum last handed to the estimator.
@@ -538,7 +538,7 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     tmmbr_ssrc: Option<u32>,
     /// The last RFC 6679 ECN counters read about each local stream: (CE, packets received),
     /// each kept in the width of its field.
-    ecn_counters: HashMap<u32, rtcp::transport_feedbacks::ecn_feedback::EcnCounters>,
+    ecn_counters: BTreeMap<u32, rtcp::transport_feedbacks::ecn_feedback::EcnCounters>,
     /// The receiver side of TMMBR: the limits this endpoint asks of remote senders.
     tmmbr_requests: TmmbrRequester,
     /// The SSRC a receive-only endpoint sends its TMMBRs from (RFC 3550 section 8: random,
@@ -553,9 +553,9 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     probing: Option<ProbeController>,
     /// The packets that left as part of a probe cluster and await their report: SSRC and RTP
     /// sequence number to cluster.
-    probe_packets: HashMap<(u32, u16), u32>,
+    probe_packets: BTreeMap<(u32, u16), u32>,
     /// What is known of each cluster in flight.
-    probe_clusters: HashMap<u32, ProbeCluster>,
+    probe_clusters: BTreeMap<u32, ProbeCluster>,
     /// The cluster last asked for, and when.
     probe_asked: Option<(u32, Instant)>,
     /// The newest cluster a packet left for that feedback will report.
@@ -571,7 +571,7 @@ pub struct CongestionControlInterceptor<E: BandwidthEstimator> {
     /// padding, has sent): its going unanswered says nothing of the chain as it is now.
     probe_chain_changed: bool,
     /// The SSRCs that have sent since probing began.
-    probe_senders: std::collections::HashSet<u32>,
+    probe_senders: std::collections::BTreeSet<u32>,
     /// Departures of the last second with their sizes, for the rate being sent.
     sent: VecDeque<(Instant, usize)>,
     circuit_breaker: Option<CircuitBreakerHandle>,

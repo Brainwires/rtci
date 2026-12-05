@@ -57,7 +57,7 @@ impl FecSessionSsrcMap {
 
     /// A map with a random key.
     pub fn random() -> Self {
-        Self::new(rand::random())
+        Self::new(shared::random::random())
     }
 
     /// The key.

@@ -17,6 +17,14 @@
 //!   datagram is logged with its traffic class and fate ([`MockNet::log`]). Names resolve from
 //!   a table ([`MockNet::add_host`]). TCP is reliable: its bytes take the link's delay, never
 //!   its loss, and a blocked link holds a connection attempt forever.
+//! - **Deterministic engine** ([`MockRuntime::deterministic`]). The runtime also hands the
+//!   engine a seeded random source and a fixed wall clock (`shared::random::Deterministic`):
+//!   every random number `rtci` draws on the runtime's thread (ICE credentials, STUN
+//!   transaction IDs, DTLS randoms and keys, SSRCs, sequence numbers, RTP timestamps, SCTP
+//!   tags, the RTCP session's timing) and every wall-clock time it writes (NTP times, the SDP
+//!   session version, `gmt_unix_time`) follow the seed, so two connections built on it
+//!   exchange the same datagrams, byte for byte, in every run and every process. Test only:
+//!   the keys are predictable.
 
 use super::{
     AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, BoxFuture, JoinHandle, MulticastConfig,
@@ -49,6 +57,8 @@ impl fmt::Debug for MockRuntime {
 
 struct Shared {
     base: Instant,
+    /// The engine's seeded source and wall clock ([`MockRuntime::deterministic`]).
+    deterministic: Option<Arc<shared::random::Deterministic>>,
     state: Mutex<State>,
     ready: Mutex<VecDeque<async_task::Runnable>>,
     running: AtomicBool,
@@ -102,9 +112,47 @@ impl MockRuntime {
 
     /// As [`new`](Self::new), loss drawn from `seed`.
     pub fn with_seed(seed: u64) -> Self {
+        Self::build(seed, false)
+    }
+
+    /// A runtime, as [`with_seed`](Self::with_seed), that also makes the engine's randomness
+    /// and wall clock follow `seed`: a `shared::random::Deterministic` source seeded with
+    /// `seed`, its wall clock reading 2026-01-01 00:00:00 UTC
+    /// (`Deterministic::DEFAULT_WALL_CLOCK_EPOCH`) at the runtime's start and moving with its
+    /// virtual clock.
+    ///
+    /// The source is active on the thread that makes the runtime (for as long as the runtime
+    /// lives, so the peer connections a test builds before [`run`](Self::run) draw from it
+    /// too) and on whichever thread runs it ([`run`](Self::run),
+    /// [`run_until_idle`](Self::run_until_idle), [`Runtime::block_on`]). Every random number
+    /// `rtci` draws there comes from the seed's one stream, in the order the executor runs
+    /// the draws, which is the same every time; so two peer connections built and driven on
+    /// it exchange the same datagrams, byte for byte, at the same virtual instants, in every
+    /// run and in every process, and another seed gives other bytes. What an application
+    /// supplies itself (a crypto provider of its own, an RTCP session's `with_random`, fixed
+    /// SSRCs) is used as given.
+    ///
+    /// **Test only**: every key drawn under it is predictable.
+    pub fn deterministic(seed: u64) -> Self {
+        Self::build(seed, true)
+    }
+
+    fn build(seed: u64, deterministic: bool) -> Self {
+        let base = Instant::now();
+        let deterministic = deterministic.then(|| {
+            shared::random::Deterministic::new(
+                seed,
+                base,
+                shared::random::Deterministic::DEFAULT_WALL_CLOCK_EPOCH,
+            )
+        });
+        if let Some(source) = &deterministic {
+            source.attach();
+        }
         Self {
             shared: Arc::new(Shared {
-                base: Instant::now(),
+                base,
+                deterministic,
                 state: Mutex::new(State {
                     elapsed: Duration::ZERO,
                     seq: 0,
@@ -116,6 +164,21 @@ impl MockRuntime {
                 running: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// The engine's seeded source and wall clock, for a runtime made by
+    /// [`deterministic`](Self::deterministic).
+    pub fn deterministic_source(&self) -> Option<&Arc<shared::random::Deterministic>> {
+        self.shared.deterministic.as_ref()
+    }
+
+    /// Makes the engine's seeded source ([`deterministic`](Self::deterministic)) active on
+    /// this thread while the guard lives; `None` for a runtime without one.
+    fn enter(&self) -> Option<shared::random::DeterministicGuard> {
+        self.shared
+            .deterministic
+            .as_ref()
+            .map(|source| source.enter())
     }
 
     /// The virtual clock.
@@ -141,6 +204,7 @@ impl MockRuntime {
 
     /// Runs the tasks that can run now, without moving the clock.
     pub fn run_until_idle(&self) {
+        let _deterministic = self.enter();
         loop {
             // The queue's lock is not held while a task runs: it may wake others.
             let next = lock(&self.shared.ready).pop_front();
@@ -171,6 +235,7 @@ impl MockRuntime {
             }
         }
         let _running = Running(&self.shared.running);
+        let _deterministic = self.enter();
         let woken = Arc::new(Flag(AtomicBool::new(true)));
         let waker = Waker::from(woken.clone());
         let mut cx = Context::from_waker(&waker);

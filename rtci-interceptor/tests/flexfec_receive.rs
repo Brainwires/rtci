@@ -516,10 +516,32 @@ fn a_recovered_packet_stops_the_nack_generator_asking_for_it() {
         while chain.poll_read().is_some() {}
     };
 
-    // 202 is lost, then rebuilt from the repair packets — all before the NACK timer fires.
+    let asked = |chain: &mut dyn Interceptor| {
+        let mut asked_for = Vec::new();
+        while let Some(packet) = chain.poll_write() {
+            if let Packet::Rtcp(rtcp_packets) = &packet.message.packet {
+                for rtcp_packet in rtcp_packets {
+                    if let Some(nack) = rtcp_packet
+                        .as_any()
+                        .downcast_ref::<rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack>(
+                        ) {
+                        for pair in &nack.nacks {
+                            asked_for.extend(pair.packet_list());
+                        }
+                    }
+                }
+            }
+        }
+        asked_for
+    };
+
+    // 202 is lost: the packet that reveals the gap has it asked for at once (RFC 4585 3.5.2;
+    // the generator does not wait for FEC, as libwebrtc's does not). Then it is rebuilt from
+    // the repair packets, before the NACK timer fires.
     for packet in media.iter().filter(|p| p.header.sequence_number != 202) {
         receive(&mut chain, packet);
     }
+    assert_eq!(vec![202], asked(&mut chain), "asked for when found missing");
     for packet in &repair {
         receive(&mut chain, packet);
     }
@@ -528,25 +550,10 @@ fn a_recovered_packet_stops_the_nack_generator_asking_for_it() {
         .handle_timeout(epoch + NACK_INTERVAL * 2)
         .expect("handle_timeout");
 
-    let mut asked_for = Vec::new();
-    while let Some(packet) = chain.poll_write() {
-        if let Packet::Rtcp(rtcp_packets) = &packet.message.packet {
-            for rtcp_packet in rtcp_packets {
-                if let Some(nack) = rtcp_packet
-                    .as_any()
-                    .downcast_ref::<rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack>(
-                    ) {
-                    for pair in &nack.nacks {
-                        asked_for.push(pair.packet_id);
-                    }
-                }
-            }
-        }
-    }
-
+    let asked_for = asked(&mut chain);
     assert!(
         !asked_for.contains(&202),
-        "the generator asked for a packet FEC had already rebuilt: {asked_for:?}"
+        "the generator asked again for a packet FEC had already rebuilt: {asked_for:?}"
     );
 }
 

@@ -1,9 +1,10 @@
 //! FEC statistics between two `rtci` peer connections in virtual time: VP8 in RED with ULPFEC
 //! in RED packets of its own (RFC 2198, RFC 5109 section 14.2, the form libwebrtc sends), a
 //! fixed amount of FEC, and a network that loses packets (NACK is on, the default interceptors
-//! negotiate it for video; the first test's stream has no RTX, so a repair would be the packet
-//! again: none leaves there, FEC rebuilds each lost media packet before it is asked for and a
-//! lost FEC packet is not sent again without RTX). What the receiver's
+//! negotiate it for video; the first test's stream has no RTX, so a repair is the packet again:
+//! a lost media packet is asked for when the next packet reveals its gap, before the FEC packet
+//! that rebuilds it arrives, as libwebrtc asks, and a lost FEC packet is not sent again without
+//! RTX). What the receiver's
 //! webrtc-stats say (`fecPacketsReceived`, `fecBytesReceived`, `fecPacketsDiscarded`, 8.5)
 //! and what the engine's own FEC counts say (`RTCPeerConnection::fec_stats`) are checked
 //! against what crossed the wire.
@@ -201,6 +202,10 @@ struct World {
     seen: std::collections::HashSet<u16>,
     /// Packets sent again under a sequence number already seen.
     sent_again: u64,
+    /// The sequence numbers the network lost the first time they crossed it.
+    lost_seqs: std::collections::HashSet<u16>,
+    /// The sequence numbers of the packets sent again.
+    sent_again_seqs: std::collections::HashSet<u16>,
 }
 
 impl World {
@@ -232,12 +237,14 @@ impl World {
                         self.sent_rtp += 1;
                     } else {
                         self.sent_again += 1;
+                        self.sent_again_seqs.insert(header.sequence_number);
                     }
                     if header.sequence_number % 5 == 2
                         || (self.bursts && header.sequence_number % 10 == 3)
                     {
                         if first {
                             self.lost += 1;
+                            self.lost_seqs.insert(header.sequence_number);
                         }
                         continue;
                     }
@@ -326,6 +333,8 @@ impl World {
             bursts: false,
             seen: std::collections::HashSet::new(),
             sent_again: 0,
+            lost_seqs: std::collections::HashSet::new(),
+            sent_again_seqs: std::collections::HashSet::new(),
         };
         let sender = if let Some(rtx) = rtx {
             world.peers[0].pc.add_track(MediaStreamTrack::new(
@@ -449,16 +458,31 @@ fn fec_in_red_is_counted_by_both_ends_and_what_it_rebuilt_is_reported() -> Resul
     assert_eq!(sent[0].fec_packets_sent, 30, "{sent:?}");
     assert!(sent[0].fec_bytes_sent > 30 * 200, "{sent:?}");
     assert_eq!(world.sent_rtp, 60 + 30, "every media and FEC packet left");
-    // Nothing left twice. There is no RTX stream here, so a repair would be the packet again
-    // under its own sequence number (it reaches the wire since the stampers keep a packet
-    // sent again as it was: `tests/nack_without_rtx_rtc2rtc.rs`). The network lost one RED
-    // packet in five, never two of a block: FEC rebuilt every lost media packet before a
-    // repair of it was due (`packets_recovered` below), and the FEC data
-    // of a lost FEC packet is not sent again (without RTX its sequence number is not
-    // answered either), although the receiver asks for it.
-    assert_eq!(
-        world.sent_again, 0,
-        "no FEC packet is sent again, and FEC rebuilt the media before it was asked for"
+    // What left twice. There is no RTX stream here, so a repair is the packet again under its
+    // own sequence number (it reaches the wire since the stampers keep a packet sent again as
+    // it was: `tests/nack_without_rtx_rtc2rtc.rs`). The network lost one RED packet in five,
+    // never two of a block, so FEC rebuilds every lost media packet (`packets_recovered`
+    // below); but the receiver asks for a lost packet as soon as the next one reveals the gap
+    // (RFC 4585 3.5.2), which is before the FEC packet that rebuilds it arrives, and the
+    // sender answers. libwebrtc does the same: `NackRequester::OnReceivedPacket` asks at once
+    // on a gap (`modules/video_coding/nack_requester.cc:175-184` @ a222406d, no wait for FEC;
+    // a packet FEC rebuilt is only kept from being asked for later, lines 163-173, 223-226),
+    // and `RTPSender::ReSendPacket` resends the original without RTX
+    // (`modules/rtp_rtcp/source/rtp_sender.cc:335-339`); RFC 5109, RFC 8627 1.1.7 and RFC 8854
+    // section 8 ask no wait either. So repairs leave, each of a packet the network lost (and,
+    // lost by it again, at most one a lost packet's sequence number); the FEC data of a lost
+    // FEC packet is not sent again (without RTX its sequence number is not answered).
+    assert!(
+        world.sent_again_seqs.is_subset(&world.lost_seqs),
+        "only lost packets are sent again: {:?} of {:?}",
+        world.sent_again_seqs,
+        world.lost_seqs
+    );
+    assert!(
+        world.sent_again <= world.lost,
+        "at most one repair a lost packet: {} for {}",
+        world.sent_again,
+        world.lost
     );
 
     let now = world.now;

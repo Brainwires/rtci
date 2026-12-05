@@ -35,7 +35,7 @@ use sequence::SequenceExtender;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -153,7 +153,7 @@ impl CallQuality {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct XrReportHandle {
-    call_quality: Arc<Mutex<HashMap<u32, CallQuality>>>,
+    call_quality: Arc<Mutex<BTreeMap<u32, CallQuality>>>,
 }
 
 impl XrReportHandle {
@@ -178,7 +178,7 @@ impl XrReportHandle {
         self.lock().get(&ssrc).copied()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, CallQuality>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, CallQuality>> {
         self.call_quality
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -378,7 +378,7 @@ impl XrReportBuilder {
             configured_ssrc: self.sender_ssrc,
             receiver_ssrc: random_ssrc(),
             local_ssrcs: vec![],
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
             round_trip: None,
             next_timeout: None,
             read_queue: VecDeque::new(),
@@ -491,7 +491,7 @@ impl RemoteStream {
     fn on_packet(&mut self, now: Instant, sequence_number: u16, timestamp: u32) {
         let extended = self.sequence.extend(sequence_number);
         if self.receipt_origin.is_none() {
-            self.receipt_origin = Some((now, rand::random()));
+            self.receipt_origin = Some((now, shared::random::random()));
         }
         match self.begin {
             None => self.begin = Some(extended),
@@ -567,7 +567,7 @@ pub struct XrReportInterceptor {
     configured_ssrc: Option<u32>,
     receiver_ssrc: u32,
     local_ssrcs: Vec<u32>,
-    streams: HashMap<u32, RemoteStream>,
+    streams: BTreeMap<u32, RemoteStream>,
     /// The most recent round trip time the RTCP session measured.
     round_trip: Option<Duration>,
     next_timeout: Option<Instant>,

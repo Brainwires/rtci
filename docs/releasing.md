@@ -14,19 +14,19 @@ Nineteen crates, all at the workspace version. Dependencies come first: normal a
 dependencies, and dev-dependencies that carry a version (cargo keeps those in the published
 manifest, so they must resolve on crates.io too).
 
-1. `rtci-crypto`
-2. `rtci-interceptor-derive`
-3. `rtci-sframe`
-4. `rtci-shared`
-5. `rtci-dtls`
-6. `rtci-mdns`
-7. `rtci-rtcp`
-8. `rtci-rtp`
-9. `rtci-interceptor`
-10. `rtci-media`
-11. `rtci-sctp`
-12. `rtci-datachannel`
-13. `rtci-sdp`
+1. `rtci-interceptor-derive`
+2. `rtci-shared`
+3. `rtci-crypto`
+4. `rtci-dtls`
+5. `rtci-mdns`
+6. `rtci-rtcp`
+7. `rtci-rtp`
+8. `rtci-interceptor`
+9. `rtci-media`
+10. `rtci-sctp`
+11. `rtci-datachannel`
+12. `rtci-sdp`
+13. `rtci-sframe`
 14. `rtci-srtp`
 15. `rtci-stun`
 16. `rtci-ice`
@@ -143,7 +143,7 @@ What a tag starts:
 | Workflow | On a `v*` tag | What it does |
 |---|---|---|
 | `release.yml` | yes (`v[0-9]*.[0-9]*.[0-9]*`, so `v0.1.0`) | git-cliff release notes, then the GitHub release with them. Its crates.io publish step is commented out: it publishes nothing. |
-| `cargo.yml`, `audit.yml`, `grcov.yml`, `semver.yml`, `test-env.yml`, `bench.yml`, `fuzz.yml`, `agent-test.yml` | no | Branch pushes, pull requests or dispatch only. |
+| `cargo.yml`, `cargo-macos.yml`, `audit.yml`, `grcov.yml`, `semver.yml`, `test-env.yml`, `bench.yml`, `fuzz.yml`, `agent-test.yml` | no | Branch pushes, pull requests or dispatch only. |
 
 No workflow builds or uploads binaries. `semver.yml` compares later changes with the latest
 tag (`cargo semver-checks --baseline-rev`).
@@ -161,8 +161,8 @@ From a clean checkout of the release commit:
 
 ```sh
 # What goes into each package, and nothing large or unintended
-for p in rtci-crypto rtci-interceptor-derive rtci-sframe rtci-shared rtci-dtls rtci-mdns rtci-rtcp \
-         rtci-rtp rtci-interceptor rtci-media rtci-sctp rtci-datachannel rtci-sdp rtci-srtp \
+for p in rtci-interceptor-derive rtci-shared rtci-crypto rtci-dtls rtci-mdns rtci-rtcp rtci-rtp \
+         rtci-interceptor rtci-media rtci-sctp rtci-datachannel rtci-sdp rtci-sframe rtci-srtp \
          rtci-stun rtci-ice rtci-turn rtci rtci-stream-driver; do
   cargo package --list -p "$p" > "/tmp/$p.files"
 done
@@ -174,7 +174,7 @@ cargo publish --workspace --dry-run
 
 # A crate whose workspace dependencies are already on crates.io (or that has none) can be
 # checked on its own as well:
-cargo publish --dry-run -p rtci-crypto
+cargo publish --dry-run -p rtci-shared
 
 # Cargo.lock is gitignored, and the dry run does not leave one in the checkout on the current
 # toolchain (0.2.1: none was written). Make it explicitly before the publish, from the same
@@ -267,6 +267,24 @@ TURN-over-TLS ClientHello also gains the 2-byte supported_groups entry; its key 
 unchanged. DTLS 1.3 sends internal_error, not illegal_parameter, when its own side of a key
 exchange fails. The capacity baseline is 0.6.6's (capacity-compare on the cut). The cut commit
 changes the same files as 0.6.6's.
+0.6.8: `rtci-ice 0.6.8` is as long as `rtci-ice 0.6.7` (14 bytes). A patch with additions only
+(`train/0.6.8`: `MockRuntime::deterministic`, the `shared::random` module and
+`shared::time::wall_clock_now`, the `deterministic` features of rtci-shared, rtci-crypto and rtci
+(off by default), `DefaultInterceptorOptions::nack_interval` / `nack_initial_rtt` on the
+`#[non_exhaustive]` struct); the SemVer Check runs against 0.6.7 on the release pull request.
+**Publication order changed:** rtci-crypto now names rtci-shared (an optional dependency, for its
+`deterministic` feature), so rtci-shared is published before rtci-crypto (the list above:
+`rtci-interceptor-derive`, `rtci-shared`, `rtci-crypto`, ...; `cargo publish --workspace` orders
+it by itself; one crate at a time, follow the list). **Default behaviour change, NACK:** the
+generator asks for a gap on the packet that reveals it (was: at its next look, up to 100 ms
+later), looks every 20 ms (was 100 ms) and assumes a 100 ms round trip until one is measured
+(before, a packet was asked for again at every look until then); a retransmission is never taken
+for path reordering; the responder no longer charges a retransmission sent under a target since
+collapsed from, and a PLI or FIR drops the repairs still waiting for room. Expect NACKs earlier
+and, before the first round-trip measurement, fewer repeats; `nack_interval` and
+`nack_initial_rtt` set the two values. Reports, compound packets and per-stream interceptor work
+now go in SSRC order (ordered maps) instead of hash order. The capacity baseline is 0.6.7's
+(capacity-compare on the cut). The cut commit changes the same files as 0.6.7's.
 
 ## Publish
 
@@ -279,8 +297,8 @@ cargo publish --workspace
 or one crate at a time, in the order above:
 
 ```sh
-cargo publish -p rtci-crypto
 cargo publish -p rtci-interceptor-derive
+cargo publish -p rtci-shared
 # ... every crate of the list, in order ...
 cargo publish -p rtci
 ```

@@ -2,7 +2,7 @@
 
 use super::stream_log::{MAX_REPORTS_PER_BLOCK, StreamLog};
 use rtcp::transport_feedbacks::cc_feedback_report::{CcFeedbackReport, Ecn};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// Header, sender SSRC and report timestamp — the fixed cost of any report.
@@ -35,7 +35,7 @@ fn per_stream_share(max_size: usize, stream_count: usize) -> usize {
 /// Records packet arrivals per stream and builds feedback reports from them.
 #[derive(Debug, Default)]
 pub struct CcFeedbackRecorder {
-    streams: HashMap<u32, StreamLog>,
+    streams: BTreeMap<u32, StreamLog>,
 }
 
 impl CcFeedbackRecorder {

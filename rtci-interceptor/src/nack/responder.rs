@@ -10,7 +10,7 @@ use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::MarshalSize;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Builder for the NackResponderInterceptor.
@@ -95,6 +95,12 @@ pub enum RetransmissionRateLimit {
     /// ([`NackResponderBuilder::with_max_reserve_fraction`]). It is released as the requests
     /// are served and the retransmissions leave the window: with nothing waiting and nothing
     /// retransmitted within the last window it is zero.
+    ///
+    /// The rate is judged when a retransmission is sent: one sent under a target the
+    /// controller has since collapsed from (the new target at most half the one in force then)
+    /// no longer counts against the window under the new target, so the repairs of what the
+    /// collapse lost (the key frame that answers it) are not held back by the repairs made
+    /// before it.
     ///
     /// **At the congestion controller's floor.** The controller's minimum bit rate is this
     /// engine's setting, not the RFC's, and the controller announces it with its target
@@ -244,6 +250,16 @@ impl RateWindow {
     fn add(&mut self, now: Instant, octets: usize) {
         self.sent.push_back((now, octets));
         self.octets += octets;
+    }
+
+    /// Takes back every entry sent at an instant `charged` says no longer counts.
+    fn uncharge(&mut self, charged: impl Fn(Instant) -> bool) {
+        for entry in self.sent.iter_mut() {
+            if entry.1 > 0 && !charged(entry.0) {
+                self.octets -= entry.1;
+                entry.1 = 0;
+            }
+        }
     }
 
     /// Takes back `octets` added at `at`, if the entry is still in the window.
@@ -498,7 +514,7 @@ struct LocalStream {
     last_sent: Option<(u16, Instant)>,
     /// When each sequence number was last retransmitted, so a repeated NACK within
     /// [`MIN_RETRANSMIT_INTERVAL`] does not resend it again.
-    last_retransmit: HashMap<u16, Instant>,
+    last_retransmit: BTreeMap<u16, Instant>,
     /// The RID extension id, if negotiated.
     rid_extension_id: Option<u8>,
     /// The repaired-RID extension id, if negotiated.
@@ -536,7 +552,7 @@ struct LocalStream {
     /// repairs and when the retransmission was made, oldest first in `repairs_order`: how
     /// RFC 8888 feedback, which reports the RTX stream under its own sequence numbers, names
     /// a retransmission.
-    repairs_by_rtx: HashMap<u16, (u16, Instant)>,
+    repairs_by_rtx: BTreeMap<u16, (u16, Instant)>,
     repairs_order: VecDeque<(u16, Instant)>,
     /// Whether the stream is video (not audio): a key frame can be asked for it.
     video: bool,
@@ -607,7 +623,7 @@ fn held_packet(sent_at: &[Option<(u16, Instant, u64)>], seq: u16) -> Option<u64>
 /// 22 us per NACK with a full memory of 1024 entries, and a datagram can carry 75 NACKs).
 #[derive(Default)]
 struct Repairs {
-    entries: HashMap<u16, Repair>,
+    entries: BTreeMap<u16, Repair>,
     /// `(made, seq)` of the entries [`RepairState::InPacer`].
     in_pacer: BTreeSet<(Instant, u16)>,
     /// `(left, seq)` of the entries [`RepairState::Unreported`].
@@ -619,7 +635,7 @@ struct Repairs {
     /// Entries whose packet's place in the send buffer was written again since the last expiry.
     written_over: Vec<u16>,
     /// Entries in the pacer whose packet's place was written again: no longer of a packet held.
-    stale_in_pacer: HashSet<u16>,
+    stale_in_pacer: BTreeSet<u16>,
     /// Entries visited by [`Repairs::expire`]: the work expiry costs, which tests bound.
     expiry_visits: u64,
 }
@@ -1053,20 +1069,20 @@ pub struct NackResponderInterceptor {
     /// The `rtx-time` this endpoint announced, by retransmission payload type
     /// ([`NackControl::LocalRtxTime`](super::NackControl::LocalRtxTime)): it replaces
     /// `max_packet_age` for the streams repaired under that payload type.
-    local_rtx_times: HashMap<u8, Duration>,
+    local_rtx_times: BTreeMap<u8, Duration>,
 
     /// Send buffers per local stream SSRC
-    streams: HashMap<u32, LocalStream>,
+    streams: BTreeMap<u32, LocalStream>,
 
     /// The next sequence number of each retransmission SSRC this interceptor has sent on,
     /// kept when its stream is unbound: a stream bound again with the same RTX SSRC (a
     /// renegotiation re-binding it) carries on from here. Starting over would repeat sequence
     /// numbers on a live SSRC, which SRTP refuses to protect twice (the packet index is the
     /// SSRC's rollover counter and sequence number).
-    rtx_sequence_numbers: HashMap<u32, u16>,
+    rtx_sequence_numbers: BTreeMap<u32, u16>,
     /// The RFC 8627 FlexFEC repair streams this responder retransmits on, by repair SSRC
     /// ([`FlexFecRepairStream`]).
-    flexfec_repair: HashMap<u32, FlexFecRepairStream>,
+    flexfec_repair: BTreeMap<u32, FlexFecRepairStream>,
 
     /// Queue for retransmitted packets
     write_queue: VecDeque<TaggedPacket>,
@@ -1076,14 +1092,14 @@ pub struct NackResponderInterceptor {
     read_queue: VecDeque<TaggedPacket>,
     /// The RTP session (transport) of each SSRC, from the peer connection's
     /// [`RtpSessionAssignment`](crate::RtpSessionAssignment)s; empty while there is one.
-    sessions: HashMap<u32, usize>,
+    sessions: BTreeMap<u32, usize>,
     /// The streams that may not send ([`StreamsNotSending`](crate::StreamsNotSending)): no
     /// NACK for them is answered and no probe is padded on their RTX streams.
-    not_sending: HashSet<u32>,
+    not_sending: BTreeSet<u32>,
     /// The streams a FEC encoder fills probe clusters for
     /// ([`FecProbeFiller`](crate::cc::probe::FecProbeFiller)): while one of them sends, a
     /// cluster the pacer sends is left to the FEC encoder (RFC 8854 section 8).
-    fec_probe_streams: HashSet<u32>,
+    fec_probe_streams: BTreeSet<u32>,
     /// The clusters left to the FEC encoder, newest last, until it says how much of each it
     /// filled ([`FecProbeFilled`](crate::cc::probe::FecProbeFilled)): the request, the pacer's
     /// fill (`None`: no pacer, the whole cluster) and the request's RTP session.
@@ -1105,7 +1121,7 @@ pub struct NackResponderInterceptor {
     /// NACKed packets waiting for room, oldest request first.
     pending: VecDeque<PendingRetransmission>,
     /// When each waiting packet was last asked for, and which packet it is (its serial).
-    pending_asked: HashMap<(u32, u16), (Instant, u64)>,
+    pending_asked: BTreeMap<(u32, u16), (Instant, u64)>,
     /// The octets of `pending`.
     pending_octets: usize,
     /// The reserve last announced, bits per second.
@@ -1127,6 +1143,10 @@ pub struct NackResponderInterceptor {
     repair_backlog_bound: Option<Duration>,
     /// See [`NackResponderBuilder::with_probe_padding`].
     probe_padding: bool,
+    /// The target each retransmission still in the window was sent under, by when it was
+    /// sent: kept apart from `targets`, which a give-up forgets (the backlog rule starts over),
+    /// while the rate a retransmission was sent at stays what it was.
+    retransmitted_under: VecDeque<(Instant, f64)>,
     /// The targets set within [`COLLAPSE_LOOK_BACK`] (and the one in force before), oldest
     /// first; cleared when repairs are given up.
     targets: VecDeque<(Instant, f64)>,
@@ -1141,15 +1161,15 @@ impl NackResponderInterceptor {
             read_queue: VecDeque::new(),
             size,
             max_packet_age: None,
-            local_rtx_times: HashMap::new(),
-            streams: HashMap::new(),
-            rtx_sequence_numbers: HashMap::new(),
-            flexfec_repair: HashMap::new(),
+            local_rtx_times: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            rtx_sequence_numbers: BTreeMap::new(),
+            flexfec_repair: BTreeMap::new(),
             write_queue: VecDeque::new(),
             retransmissions_queued: 0,
-            sessions: HashMap::new(),
-            not_sending: HashSet::new(),
-            fec_probe_streams: HashSet::new(),
+            sessions: BTreeMap::new(),
+            not_sending: BTreeSet::new(),
+            fec_probe_streams: BTreeSet::new(),
             fec_probe_pending: VecDeque::new(),
             rate_limit: RetransmissionRateLimit::default(),
             target_bps: None,
@@ -1159,7 +1179,7 @@ impl NackResponderInterceptor {
             max_reserve_fraction: MAX_RETRANSMISSION_RESERVE,
             round_trip_time: None,
             pending: VecDeque::new(),
-            pending_asked: HashMap::new(),
+            pending_asked: BTreeMap::new(),
             pending_octets: 0,
             announced_reserve: 0.0,
             release_at: None,
@@ -1169,6 +1189,7 @@ impl NackResponderInterceptor {
             max_repair_age: Some(MAX_REPAIR_AGE),
             repair_backlog_bound: Some(REPAIR_BACKLOG_BOUND),
             probe_padding: true,
+            retransmitted_under: VecDeque::new(),
             targets: VecDeque::new(),
             reserve_since: None,
         }
@@ -1402,6 +1423,21 @@ impl NackResponderInterceptor {
         }
     }
 
+    /// Drops the requests of the video stream `ssrc` that wait for room.
+    fn drop_waiting_requests(&mut self, ssrc: u32) {
+        if !self.streams.get(&ssrc).is_some_and(|stream| stream.video) {
+            return;
+        }
+        let mut index = 0;
+        while let Some(entry) = self.pending.get(index) {
+            if entry.ssrc == ssrc {
+                self.remove_pending(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     fn remove_pending(&mut self, index: usize) {
         if let Some(entry) = self.pending.remove(index) {
             self.pending_asked
@@ -1528,6 +1564,10 @@ impl NackResponderInterceptor {
                 original_packet.clone()
             };
         self.retransmitted.add(now, size);
+        // The target it was sent under, for `uncharge_collapsed`.
+        if let Some(target) = self.target_bps {
+            self.retransmitted_under.push_back((now, target));
+        }
         self.release_at = None;
 
         // Tagged so a send history downstream counts it as new bytes on the wire rather
@@ -2069,6 +2109,44 @@ impl NackResponderInterceptor {
                     crate::LocalKeyFrameRequest::RepairGivenUp,
                 ))),
             });
+        }
+    }
+
+    /// RFC 4588 section 7 holds the originals and the retransmissions to the acceptable rate
+    /// when they are sent. A retransmission sent under a target the congestion controller has
+    /// since collapsed from (`target` at most [`COLLAPSE_AT`] of the one it was sent under,
+    /// which is recorded with it and survives a give-up) kept to the rate of its time: it no
+    /// longer counts against the rate window under the new target. Counted, a burst of repairs
+    /// made just before a collapse (and lost in the queue that the collapse filled) took the
+    /// whole window under the lower target, and the repairs of the key frame that answered the
+    /// loss waited a second for it to clear: one more key frame and one more second of frozen
+    /// picture (`tests/capacity_instrument.rs`, `cap/nopacer/gap300/up/q100/rl0`).
+    fn uncharge_collapsed(&mut self, target: f64) {
+        if self.rate_limit != RetransmissionRateLimit::WithinTarget || target <= 0.0 {
+            return;
+        }
+        // What the window no longer holds needs no record.
+        let oldest = self.retransmitted.sent.front().map(|(at, _)| *at);
+        while self
+            .retransmitted_under
+            .front()
+            .is_some_and(|(at, _)| oldest.is_none_or(|oldest| *at < oldest))
+        {
+            self.retransmitted_under.pop_front();
+        }
+        let under = &self.retransmitted_under;
+        let in_force_at = |at: Instant| {
+            under
+                .iter()
+                .rev()
+                .find(|(sent, _)| *sent == at)
+                .map(|(_, in_force)| *in_force)
+        };
+        let before = self.retransmitted.octets;
+        self.retransmitted
+            .uncharge(|at| in_force_at(at).is_none_or(|in_force| target > COLLAPSE_AT * in_force));
+        if self.retransmitted.octets != before {
+            self.release_at = None;
         }
     }
 
@@ -2776,6 +2854,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
 
         if carries_target && let Some(target) = self.target_bps {
             self.note_target(now, target);
+            // RFC 4588 7: the rate is judged when a retransmission is sent.
+            self.uncharge_collapsed(target);
             // The target fell under what the waiting repairs need.
             self.give_up_a_backlog(now);
         }
@@ -2835,6 +2915,26 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                     .downcast_ref::<rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack>()
                 {
                     self.handle_nack(now, nack);
+                }
+                // A key-frame request (PLI, RFC 4585 6.3.1; FIR, RFC 5104 4.3.1): the receiver
+                // decodes the video stream again from the next key frame, and the packets it
+                // asked for before are of no use to it (RFC 4588 7: the sender may "selectively
+                // retransmit only the packets that it deems important"). Those still waiting
+                // for room are dropped, so the room goes to the key frame's repairs.
+                let any = rtcp_packet.as_any();
+                let ssrcs: Vec<u32> = if let Some(pli) = any
+                    .downcast_ref::<rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+                {
+                    vec![pli.media_ssrc]
+                } else if let Some(fir) = any
+                    .downcast_ref::<rtcp::payload_feedbacks::full_intra_request::FullIntraRequest>()
+                {
+                    fir.fir.iter().map(|entry| entry.ssrc).collect()
+                } else {
+                    Vec::new()
+                };
+                for ssrc in ssrcs {
+                    self.drop_waiting_requests(ssrc);
                 }
             }
         }
@@ -3034,7 +3134,7 @@ impl Interceptor for NackResponderInterceptor {
             let rtx_sequence_number = info
                 .ssrc_rtx
                 .and_then(|ssrc_rtx| self.rtx_sequence_numbers.get(&ssrc_rtx).copied())
-                .unwrap_or_else(rand::random::<u16>);
+                .unwrap_or_else(shared::random::random::<u16>);
             self.streams.insert(
                 info.ssrc,
                 LocalStream {
@@ -3046,7 +3146,7 @@ impl Interceptor for NackResponderInterceptor {
                     fec_in_red: section_fec_in_red(info),
                     rtx_sequence_number,
                     last_sent: None,
-                    last_retransmit: HashMap::new(),
+                    last_retransmit: BTreeMap::new(),
                     rid_extension_id: extension_id(info, RTP_STREAM_ID_URI),
                     repaired_rid_extension_id: extension_id(info, REPAIRED_RTP_STREAM_ID_URI),
                     mid_extension_id: extension_id(info, MID_URI),
@@ -3056,7 +3156,7 @@ impl Interceptor for NackResponderInterceptor {
                     sent_at: vec![None; usize::from(self.size).max(1)],
                     written: 0,
                     repairs: Repairs::default(),
-                    repairs_by_rtx: HashMap::new(),
+                    repairs_by_rtx: BTreeMap::new(),
                     repairs_order: VecDeque::new(),
                     video: !info.mime_type.to_ascii_lowercase().starts_with("audio/"),
                     probe_template: None,
@@ -3369,10 +3469,10 @@ mod tests {
     fn expired_by_a_full_pass(
         responder: &NackResponderInterceptor,
         now: Instant,
-    ) -> HashMap<u16, Repair> {
+    ) -> BTreeMap<u16, Repair> {
         let wait = responder.report_wait();
         let stream = &responder.streams[&SSRC];
-        let mut entries: HashMap<u16, Repair> = stream
+        let mut entries: BTreeMap<u16, Repair> = stream
             .repairs
             .iter()
             .map(|(seq, repair)| (*seq, *repair))
@@ -3459,7 +3559,7 @@ mod tests {
                 let before = responder.streams[&SSRC].repairs.len();
                 responder.expire_repairs(later);
                 let repairs = &responder.streams[&SSRC].repairs;
-                let left: HashMap<u16, Repair> = repairs
+                let left: BTreeMap<u16, Repair> = repairs
                     .iter()
                     .map(|(seq, repair)| (*seq, *repair))
                     .collect();

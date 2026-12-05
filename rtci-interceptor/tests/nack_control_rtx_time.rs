@@ -50,14 +50,17 @@ fn rtp(now: Instant, sequence_number: u16) -> TaggedPacket {
     }
 }
 
-/// Receives 1 and 3 (2 is missing) and counts the NACK cycles, of fifty, that ask for 2.
+/// Receives 1 and 3 (2 is missing) and counts the times 2 is asked for: at once, on the packet
+/// that revealed the gap (RFC 4585 3.5.2), then at each of fifty NACK cycles that asks again.
 fn times_asked(chain: &mut impl Interceptor, base: Instant) -> usize {
     chain.handle_read(rtp(base, 1)).unwrap();
     chain.handle_read(rtp(base, 3)).unwrap();
     while chain.poll_read().is_some() {}
-    (1..=50u32)
+    (0..=50u32)
         .filter(|tick| {
-            chain.handle_timeout(base + TICK * *tick).unwrap();
+            if *tick > 0 {
+                chain.handle_timeout(base + TICK * *tick).unwrap();
+            }
             let mut asked = false;
             while let Some(tagged) = chain.poll_write() {
                 if let Packet::Rtcp(packets) = tagged.message.packet {
@@ -105,12 +108,12 @@ fn remote_rtx_time(chain: &mut impl Interceptor, now: Instant, payload_type_rtx:
 fn the_generator_stops_asking_at_the_remote_rtx_time() {
     let base = Instant::now();
 
-    // No limit configured, none announced: asked for at every cycle.
+    // No limit configured, none announced: asked for at once and at every cycle.
     let mut chain = generator(Some(RTX_PAYLOAD_TYPE), None);
-    assert_eq!(50, times_asked(&mut chain, base));
+    assert_eq!(51, times_asked(&mut chain, base));
 
-    // The remote sender keeps packets for half a second: found missing at the first cycle,
-    // asked for then and for the half second after.
+    // The remote sender keeps packets for half a second: found missing at once, asked for
+    // then and for the half second after.
     let mut chain = generator(Some(RTX_PAYLOAD_TYPE), None);
     remote_rtx_time(&mut chain, base, RTX_PAYLOAD_TYPE, 500);
     assert_eq!(6, times_asked(&mut chain, base));
@@ -131,12 +134,12 @@ fn a_remote_rtx_time_is_for_the_streams_of_its_retransmission_format() {
     // Another retransmission format's time is not this stream's.
     let mut chain = generator(Some(RTX_PAYLOAD_TYPE), None);
     remote_rtx_time(&mut chain, base, 99, 500);
-    assert_eq!(50, times_asked(&mut chain, base));
+    assert_eq!(51, times_asked(&mut chain, base));
 
     // A stream with no retransmission format has no rtx-time.
     let mut chain = generator(None, None);
     remote_rtx_time(&mut chain, base, RTX_PAYLOAD_TYPE, 500);
-    assert_eq!(50, times_asked(&mut chain, base));
+    assert_eq!(51, times_asked(&mut chain, base));
 
     // Withdrawn (a renegotiation without the parameter): the configured age again.
     let mut chain = generator(Some(RTX_PAYLOAD_TYPE), None);
@@ -151,7 +154,7 @@ fn a_remote_rtx_time_is_for_the_streams_of_its_retransmission_format() {
         )
         .unwrap();
     while chain.poll_write().is_some() {}
-    assert_eq!(50, times_asked(&mut chain, base));
+    assert_eq!(51, times_asked(&mut chain, base));
 }
 
 /// How many packets the responder sends again when packet 5, sent at the start, is asked

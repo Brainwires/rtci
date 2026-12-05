@@ -21,7 +21,14 @@ pub struct SystemInstant {
 
 impl SystemInstant {
     /// Captures the current monotonic instant together with the current wall-clock time.
+    ///
+    /// While a deterministic source is active on the thread (feature `deterministic`,
+    /// `crate::random::Deterministic`) it reads that source's fixed wall clock instead: its
+    /// epoch plus the time from its base instant to `now`.
     pub fn now(now: Instant) -> Self {
+        if let Some(anchor) = crate::random::deterministic_wall_clock() {
+            return Self::at(now, anchor.unix(now));
+        }
         Self {
             instant: now,
             duration_since_unix_epoch: SystemTime::now()
@@ -40,7 +47,13 @@ impl SystemInstant {
     /// [`now`](Self::now) at a different moment would pair a different wall-clock reading with
     /// each anchor instant: under a clock the caller drives (virtual time) the two differ by
     /// however far that clock ran ahead of the machine's.
+    ///
+    /// While a deterministic source is active on the thread (feature `deterministic`) it is
+    /// that source's anchor instead, so a run on virtual time repeats within one process.
     pub fn shared(now: Instant) -> Self {
+        if let Some(anchor) = crate::random::deterministic_wall_clock() {
+            return anchor;
+        }
         static SHARED: OnceLock<SystemInstant> = OnceLock::new();
         *SHARED.get_or_init(|| Self::now(now))
     }
@@ -132,6 +145,18 @@ impl SystemInstant {
         /*let duration_since_unix_epoch =*/
         Duration::new(u / 1_000_000_000, (u % 1_000_000_000) as u32)
     }
+}
+
+/// The wall-clock time, for a field specified as one that has no monotonic instant to pair
+/// with (DTLS `gmt_unix_time`, the SDP session version, an X.509 validity check).
+///
+/// While a deterministic source is active on the thread (feature `deterministic`,
+/// `crate::random::Deterministic`) it is that source's fixed epoch.
+pub fn wall_clock_now() -> SystemTime {
+    if let Some(anchor) = crate::random::deterministic_wall_clock() {
+        return UNIX_EPOCH + anchor.duration_since_unix_epoch();
+    }
+    SystemTime::now() // Exemption: wall-clock is correct here: the fields this answers for are wall-clock time
 }
 
 /// Whether the NTP timestamp `ntp` falls where a positive leap second could make it

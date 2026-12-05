@@ -27,7 +27,7 @@ use crate::{Attribute, AttributedPacket, Interceptor, Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -151,10 +151,10 @@ pub struct PerRtpSession<T: Interceptor> {
     factory: Factory<T>,
     instances: BTreeMap<usize, T>,
     /// The session of each SSRC, from assignments and tagged reads.
-    sessions: HashMap<u32, usize>,
+    sessions: BTreeMap<u32, usize>,
     /// The streams bound, by media SSRC and direction (`true`: local), with the session
     /// each is bound in.
-    streams: HashMap<(bool, u32), (StreamInfo, usize)>,
+    streams: BTreeMap<(bool, u32), (StreamInfo, usize)>,
     /// Broadcast control messages, for a session that starts later.
     controls: VecDeque<TaggedPacket>,
     read_queue: VecDeque<TaggedPacket>,
@@ -184,8 +184,8 @@ impl<T: Interceptor> PerRtpSession<T> {
         Self {
             factory: Box::new(factory),
             instances: BTreeMap::from([(0, first)]),
-            sessions: HashMap::new(),
-            streams: HashMap::new(),
+            sessions: BTreeMap::new(),
+            streams: BTreeMap::new(),
             controls: VecDeque::new(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
@@ -592,7 +592,7 @@ impl<T: Interceptor> Interceptor for PerRtpSession<T> {
 mod tests {
     use super::*;
     use crate::{RtcpSessionBuilder, RtcpSessionControl};
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -910,7 +910,7 @@ mod tests {
                 if let Packet::Rtcp(packets) = &packet.message.packet
                     && !packets.is_empty()
                 {
-                    let named: HashSet<u32> =
+                    let named: BTreeSet<u32> =
                         packets.iter().flat_map(|p| p.destination_ssrc()).collect();
                     reports.push((RtpSession::of(&packet.message), named));
                 }
@@ -919,7 +919,7 @@ mod tests {
         assert!(reports.len() > 10, "{}", reports.len());
         for (tag, named) in &reports {
             let session = tag.expect("tagged with its session");
-            let own: HashSet<u32> = sessions[session].1.into_iter().collect();
+            let own: BTreeSet<u32> = sessions[session].1.into_iter().collect();
             assert!(named.is_subset(&own), "session {session} named {named:x?}");
         }
         for session in [0, 1] {

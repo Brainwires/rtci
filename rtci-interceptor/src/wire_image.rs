@@ -20,7 +20,7 @@ use bytes::Bytes;
 use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::Marshal;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -38,15 +38,15 @@ pub const MAX_RETRANSMISSION_IMAGES: usize = 1024;
 
 #[derive(Default)]
 struct Shared {
-    watched: HashSet<u32>,
+    watched: BTreeSet<u32>,
     images: VecDeque<TaggedPacket>,
     dropped: u64,
     /// Repair streams whose FlexFEC retransmissions (R=1) get the wire image of the packet
     /// they carry.
-    retransmission_streams: HashSet<u32>,
+    retransmission_streams: BTreeSet<u32>,
     /// The latest wire images of each watched stream, by sequence number, for those
     /// retransmissions (kept only while a repair stream is registered).
-    kept: HashMap<u32, (HashMap<u16, Bytes>, VecDeque<u16>)>,
+    kept: BTreeMap<u32, (BTreeMap<u16, Bytes>, VecDeque<u16>)>,
 }
 
 impl Shared {

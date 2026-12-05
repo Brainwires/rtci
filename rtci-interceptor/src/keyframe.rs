@@ -7,7 +7,7 @@ use rtcp::payload_feedbacks::full_intra_request::{FirEntry, FullIntraRequest};
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use sansio::Protocol;
 use shared::error::Error;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Marks inbound RTCP that asks for a key frame — a Picture Loss Indication (RFC 4585 §6.3.1) or
@@ -68,12 +68,12 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct KeyFrameRequestInterceptor {
     /// The last FIR command sequence number seen, by (requester SSRC, target SSRC).
-    fir_commands: HashMap<(u32, u32), u8>,
+    fir_commands: BTreeMap<(u32, u32), u8>,
     /// See [`Self::with_min_interval`]; zero: every request is delivered.
     min_interval: Duration,
     /// When a key-frame request for each media SSRC was last delivered, while
     /// `min_interval` is set.
-    last_delivered: HashMap<u32, Instant>,
+    last_delivered: BTreeMap<u32, Instant>,
     reads: VecDeque<TaggedPacket>,
     writes: VecDeque<TaggedPacket>,
 }
@@ -328,7 +328,7 @@ impl KeyFrameRequestInterceptor {
 #[derive(Debug, Default, Clone)]
 pub struct FirCommands {
     /// The sequence number of the last command sent to each media sender.
-    last: HashMap<u32, u8>,
+    last: BTreeMap<u32, u8>,
 }
 
 impl FirCommands {

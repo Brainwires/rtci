@@ -19,6 +19,10 @@ default = ["ifaces", "marshal", "replay"]
 ifaces = []
 marshal = []
 replay = []
+# A seeded random source and a fixed wall clock a test can make active on a thread
+# (`random::Deterministic`), for runs that repeat exactly. Never in a shipped default: under it
+# every key is predictable. `rtci-stream-driver`'s `runtime-mock` turns it on.
+deterministic = []
 
 [dependencies]
 thiserror.workspace = true

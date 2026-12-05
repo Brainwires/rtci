@@ -32,7 +32,7 @@ use shared::stream::{
     StreamOrigin, StreamState, StreamTable, StreamTransmit,
 };
 use shared::{TaggedBytesMut, TransportContext, TransportProtocol};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
@@ -127,27 +127,27 @@ pub(crate) struct EngineStreams {
     pub(crate) driver_seen: bool,
     gathers: Vec<TcpGather>,
     /// Addresses of the active candidates the engine added (port 9).
-    active: HashSet<IpAddr>,
+    active: BTreeSet<IpAddr>,
     /// Bases of the passive and simultaneous-open candidates the engine added.
-    bound: HashSet<SocketAddr>,
+    bound: BTreeSet<SocketAddr>,
     /// Connections an active candidate opened (its ephemeral port is not a candidate's).
-    active_connections: HashSet<StreamId>,
+    active_connections: BTreeSet<StreamId>,
     /// Connections that have delivered a message.
-    answered: HashSet<StreamId>,
+    answered: BTreeSet<StreamId>,
     /// The transport each ICE-TCP connection carries: the one whose check opened it, the
     /// one whose listener accepted it, or (a listening port shared by several transports)
     /// the one its first Binding request names.
-    connection_transport: HashMap<StreamId, TransportId>,
+    connection_transport: BTreeMap<StreamId, TransportId>,
     /// Two lite agents (RFC 6544 section 6.1): the pairs (transport, local, remote) whose
     /// connection this side opened when it selected them, once each.
-    lite_connects: HashSet<(TransportId, SocketAddr, SocketAddr)>,
+    lite_connects: BTreeSet<(TransportId, SocketAddr, SocketAddr)>,
     /// Two lite agents, this side controlled: transports whose updated candidate exchange
     /// was applied, and whose connections opened in parallel with it are still to be matched
     /// against its pair (RFC 6544 section 6.1).
-    pub(crate) lite_updates: HashSet<TransportId>,
+    pub(crate) lite_updates: BTreeSet<TransportId>,
     /// The transports whose end of gathering was signalled while their listeners or TURN
     /// allocations were still being made.
-    pub(crate) end_of_gathering_deferred: HashSet<TransportId>,
+    pub(crate) end_of_gathering_deferred: BTreeSet<TransportId>,
     /// Writes for an engine candidate that no connection could take.
     pub(crate) unroutable: u64,
     /// The TURN-over-stream links.
@@ -198,7 +198,7 @@ pub(crate) enum Nat64State {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Nat64 {
     pub(crate) state: Nat64State,
-    host_ips: HashSet<IpAddr>,
+    host_ips: BTreeSet<IpAddr>,
 }
 
 impl Nat64 {
@@ -259,14 +259,14 @@ impl EngineStreams {
             table: StreamTable::new(settings.limits),
             driver_seen: false,
             gathers: Vec::new(),
-            active: HashSet::new(),
-            bound: HashSet::new(),
-            active_connections: HashSet::new(),
-            answered: HashSet::new(),
-            connection_transport: HashMap::new(),
-            lite_connects: HashSet::new(),
-            lite_updates: HashSet::new(),
-            end_of_gathering_deferred: HashSet::new(),
+            active: BTreeSet::new(),
+            bound: BTreeSet::new(),
+            active_connections: BTreeSet::new(),
+            answered: BTreeSet::new(),
+            connection_transport: BTreeMap::new(),
+            lite_connects: BTreeSet::new(),
+            lite_updates: BTreeSet::new(),
+            end_of_gathering_deferred: BTreeSet::new(),
             unroutable: 0,
             concluded: Vec::new(),
             lost_bases: Vec::new(),

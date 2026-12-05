@@ -6601,7 +6601,7 @@ pub(crate) fn jsep_origin(
     let drawn = match random.fill(&mut bytes) {
         Ok(()) => u64::from_be_bytes(bytes),
         // The id needs uniqueness, not a particular source.
-        Err(_) => rand::random(),
+        Err(_) => shared::random::random(),
     };
     Origin::jsep(
         drawn % (u64::MAX >> 1),

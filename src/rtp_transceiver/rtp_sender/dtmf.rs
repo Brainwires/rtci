@@ -249,8 +249,8 @@ impl DtmfState {
             }
             None => {
                 // Nothing sent yet in the stream: a random base (RFC 3550 5.1).
-                let base: u32 = rand::random();
-                let seq: u16 = rand::random();
+                let base: u32 = shared::random::random();
+                let seq: u16 = shared::random::random();
                 self.last_sent = Some((seq, base, at));
                 base
             }
@@ -260,7 +260,7 @@ impl DtmfState {
     fn packet(&mut self, at: Instant, stream: DtmfStream, event: EventPacket) -> rtp::Packet {
         let sequence_number = match self.last_sent {
             Some((seq, _, _)) => seq.wrapping_add(1),
-            None => rand::random(),
+            None => shared::random::random(),
         };
         let timestamp_reference = self.last_sent.map(|(_, ts, sent)| (ts, sent));
         self.seq_offset = self.seq_offset.wrapping_add(1);

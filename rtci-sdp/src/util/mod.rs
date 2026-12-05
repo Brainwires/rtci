@@ -78,7 +78,7 @@ impl From<&str> for ConnectionRole {
 /// being cryptographically random.
 pub(crate) fn new_session_id() -> u64 {
     // RFC 9429 section 5.2.1: "the value MUST be less than (2^63)-1".
-    rand::random::<u64>() % (u64::MAX >> 1)
+    shared::random::random::<u64>() % (u64::MAX >> 1)
 }
 
 // Codec represents a codec

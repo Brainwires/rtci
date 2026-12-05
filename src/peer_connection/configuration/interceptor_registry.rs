@@ -642,6 +642,17 @@ pub struct DefaultInterceptorOptions {
     /// it is missing (RFC 4588 section 6.3, Appendix A gives no number). See
     /// [`NackGeneratorBuilder::with_max_nacks_per_packet`](interceptor::NackGeneratorBuilder::with_max_nacks_per_packet).
     pub nack_max_nacks_per_packet: u16,
+    /// How often the NACK generator looks for missing packets to ask for again, a round trip
+    /// after the last request (RFC 4588 section 6.3); a gap is asked for when it is found
+    /// (RFC 4585 section 3.5.2), not at the next look. 20 ms by default, libwebrtc's
+    /// (`NACK_DEFAULT_INTERVAL`; neither RFC sets one). See
+    /// [`NackGeneratorBuilder::with_interval`](interceptor::NackGeneratorBuilder::with_interval).
+    pub nack_interval: Duration,
+    /// The round-trip time the NACK generator assumes until the RTCP session measures one: a
+    /// packet is not asked for again sooner (RFC 4588 section 6.3). 100 ms by default,
+    /// libwebrtc's (`NACK_DEFAULT_ROUND_TRIP_TIME`). See
+    /// [`NackGeneratorBuilder::with_round_trip_time`](interceptor::NackGeneratorBuilder::with_round_trip_time).
+    pub nack_initial_rtt: Duration,
     /// How the NACK responder's retransmissions are held to the congestion controller's
     /// target (RFC 4588 section 7). See
     /// [`NackResponderBuilder::with_rate_limit`](interceptor::NackResponderBuilder::with_rate_limit).
@@ -774,6 +785,8 @@ impl std::fmt::Debug for DefaultInterceptorOptions {
                 &self.rfc8888_leap_second_window,
             )
             .field("nack_max_nacks_per_packet", &self.nack_max_nacks_per_packet)
+            .field("nack_interval", &self.nack_interval)
+            .field("nack_initial_rtt", &self.nack_initial_rtt)
             .field(
                 "nack_retransmission_rate_limit",
                 &self.nack_retransmission_rate_limit,
@@ -841,6 +854,8 @@ impl DefaultInterceptorOptions {
             congestion_feedback_stretch_when_stable: false,
             rtcp_random: None,
             nack_max_nacks_per_packet: 0,
+            nack_interval: interceptor::NACK_DEFAULT_INTERVAL,
+            nack_initial_rtt: interceptor::NACK_DEFAULT_ROUND_TRIP_TIME,
             nack_retransmission_rate_limit: interceptor::RetransmissionRateLimit::default(),
             nack_max_repair_age: Some(interceptor::NACK_MAX_REPAIR_AGE),
             nack_repair_backlog_bound: Some(interceptor::NACK_REPAIR_BACKLOG_BOUND),
@@ -1631,6 +1646,8 @@ fn configure_nack_with(
             Slot::NackGenerator,
             NackGeneratorBuilder::new()
                 .with_max_nacks_per_packet(options.nack_max_nacks_per_packet)
+                .with_interval(options.nack_interval)
+                .with_round_trip_time(options.nack_initial_rtt)
                 .build(),
         )
 }
@@ -1730,7 +1747,7 @@ impl interceptor::RtcpRandom for ProviderRtcpRandom {
         let mut bytes = [0u8; 4];
         match self.0.random().fill(&mut bytes) {
             Ok(()) => u32::from_be_bytes(bytes),
-            Err(_) => rand::random(),
+            Err(_) => shared::random::random(),
         }
     }
 }

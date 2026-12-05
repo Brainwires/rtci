@@ -12,7 +12,7 @@ use shared::error::Error;
 use shared::marshal::MarshalSize;
 use shared::time::{SystemInstant, near_leap_second};
 use shared::{EcnCodepoint, TransportContext};
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -113,7 +113,7 @@ pub(crate) fn stream_supports_ccfb(info: &StreamInfo) -> bool {
 /// An SSRC for a participant that sends no media: random, and never 0 (RFC 3550 section 8).
 pub(crate) fn random_ssrc() -> u32 {
     loop {
-        let ssrc: u32 = rand::random();
+        let ssrc: u32 = shared::random::random();
         if ssrc != 0 {
             return ssrc;
         }
@@ -273,7 +273,7 @@ pub struct Rfc8888Interceptor {
     local_ssrcs: Vec<u32>,
     recorder: CcFeedbackRecorder,
     /// Remote streams being reported on.
-    streams: HashSet<u32>,
+    streams: BTreeSet<u32>,
     next_timeout: Option<Instant>,
     /// When reports were last built: an early report waits [`MIN_EARLY_REPORT_SPACING`] after it.
     last_report: Option<Instant>,
@@ -302,7 +302,7 @@ impl Rfc8888Interceptor {
             receiver_ssrc: random_ssrc(),
             local_ssrcs: Vec::new(),
             recorder: CcFeedbackRecorder::new(),
-            streams: HashSet::new(),
+            streams: BTreeSet::new(),
             next_timeout: None,
             last_report: None,
             epoch: None,

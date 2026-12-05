@@ -39,7 +39,7 @@ use sansio::Protocol;
 use shared::error::Error;
 use shared::marshal::Marshal;
 use shared::time::{SystemInstant, near_leap_second};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Where [`NtpTimestampInterceptor`] sits in the default set: `Slot::Custom(1_850)`.
@@ -104,7 +104,7 @@ impl NtpTimestampBuilder {
             initial_window: self.initial_window,
             interval: self.interval,
             wall_clock: self.wall_clock,
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
             first: Default::default(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
@@ -130,7 +130,7 @@ pub struct NtpTimestampInterceptor {
     /// [`NtpTimestampBuilder::with_wall_clock`].
     wall_clock: Option<SystemInstant>,
     /// By media SSRC.
-    streams: HashMap<u32, Stamped>,
+    streams: BTreeMap<u32, Stamped>,
     /// What each recent packet left with (the extension's value, or none): a packet that
     /// passes again (a retransmission sent as it was, no RTX negotiated) leaves with the
     /// same. See [`crate::first_transmission`].

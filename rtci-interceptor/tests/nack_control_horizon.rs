@@ -57,11 +57,14 @@ fn generator() -> impl Interceptor {
     chain
 }
 
+/// Receives `sequence_numbers`. The requests the generator makes at once for the gaps they
+/// reveal (RFC 4585 3.5.2) leave here; the cycles that follow ask again a round trip later.
 fn receive(chain: &mut impl Interceptor, now: Instant, ssrc: u32, sequence_numbers: &[u16]) {
     for &sequence_number in sequence_numbers {
         chain.handle_read(rtp(now, ssrc, sequence_number)).unwrap();
     }
     while chain.poll_read().is_some() {}
+    while chain.poll_write().is_some() {}
 }
 
 fn horizon(chain: &mut impl Interceptor, now: Instant, media_ssrc: u32, oldest: Option<u16>) {

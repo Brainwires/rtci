@@ -158,7 +158,7 @@ pub use track_supported_constraints::MediaTrackSupportConstraints;
 /// A new identifier for a stream or a track, generated as mediacapture-main 4.2 and 4.3 ask:
 /// a UUID (RFC 9562 version 4, random), 36 characters.
 pub fn generate_id() -> String {
-    let bits: u128 = rand::random();
+    let bits: u128 = shared::random::random();
     // Version 4 and the RFC 9562 variant.
     let bits = (bits & !(0xf << 76) | (0x4 << 76)) & !(0x3 << 62) | (0x2 << 62);
     let hex = format!("{bits:032x}");

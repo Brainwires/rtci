@@ -41,7 +41,7 @@ use rtcp::transport_feedbacks::pause_resume::{PauseResume, PauseResumeEntry, Pau
 use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -269,10 +269,10 @@ enum Command {
 #[derive(Default)]
 struct Shared {
     commands: Vec<Command>,
-    local: HashMap<u32, PauseState>,
-    remote: HashMap<u32, RemotePauseState>,
+    local: BTreeMap<u32, PauseState>,
+    remote: BTreeMap<u32, RemotePauseState>,
     /// The PauseID each remote stream's sender uses now, as far as known.
-    remote_pause_ids: HashMap<u32, u16>,
+    remote_pause_ids: BTreeMap<u32, u16>,
 }
 
 fn lock(shared: &Arc<Mutex<Shared>>) -> MutexGuard<'_, Shared> {
@@ -429,16 +429,16 @@ impl PauseResumeBuilder {
             PauseResumeInterceptor {
                 config: self,
                 shared: shared.clone(),
-                senders: HashMap::new(),
-                receivers: HashMap::new(),
-                initially_paused: HashSet::new(),
+                senders: BTreeMap::new(),
+                receivers: BTreeMap::new(),
+                initially_paused: BTreeSet::new(),
                 local_ssrcs: Vec::new(),
-                last_heard: HashMap::new(),
-                round_trips: HashMap::new(),
-                cnames: HashMap::new(),
-                fraction_lost: HashMap::new(),
+                last_heard: BTreeMap::new(),
+                round_trips: BTreeMap::new(),
+                cnames: BTreeMap::new(),
+                fraction_lost: BTreeMap::new(),
                 stop_repeating: Vec::new(),
-                fallback_ssrc: rand::random(),
+                fallback_ssrc: shared::random::random(),
                 now: None,
                 read_queue: VecDeque::new(),
                 write_queue: VecDeque::new(),
@@ -554,7 +554,9 @@ impl SenderStream {
     fn paused_sequence_number(&mut self) -> u32 {
         match self.highest {
             Some(highest) => highest,
-            None => u32::from(*self.first.get_or_insert_with(rand::random)).wrapping_sub(1),
+            None => {
+                u32::from(*self.first.get_or_insert_with(shared::random::random)).wrapping_sub(1)
+            }
         }
     }
 
@@ -612,25 +614,25 @@ const MAX_REQUEST_TRIES: u8 = 5;
 pub struct PauseResumeInterceptor {
     config: PauseResumeBuilder,
     shared: Arc<Mutex<Shared>>,
-    senders: HashMap<u32, SenderStream>,
-    receivers: HashMap<u32, ReceiverStream>,
+    senders: BTreeMap<u32, SenderStream>,
+    receivers: BTreeMap<u32, ReceiverStream>,
     /// The local SSRCs that were bound initially paused once: a later binding (after a
     /// renegotiation) does not pause them again; RFC 7728 signalling decides from then on
     /// (RFC 8853 section 5.3.4).
-    initially_paused: HashSet<u32>,
+    initially_paused: BTreeSet<u32>,
     /// Every bound local SSRC: a request is sent from one of them (section 7: "any of its
     /// SSRCs MAY be used").
     local_ssrcs: Vec<u32>,
     /// When each remote SSRC was last heard from (RTP or RTCP), for the time-out of a
     /// requester (section 6.3.2).
-    last_heard: HashMap<u32, Instant>,
+    last_heard: BTreeMap<u32, Instant>,
     /// The round trip the RTCP session measured to the receiver of each local SSRC.
-    round_trips: HashMap<u32, Duration>,
+    round_trips: BTreeMap<u32, Duration>,
     /// The CNAME of each remote SSRC, from the RTCP session (section 6.2: one CNAME across
     /// the received SSRCs is a single receiver).
-    cnames: HashMap<u32, String>,
+    cnames: BTreeMap<u32, String>,
     /// The latest fraction lost the receivers reported on each local SSRC.
-    fraction_lost: HashMap<u32, u8>,
+    fraction_lost: BTreeMap<u32, u8>,
     /// Keys whose repetitions the RTCP session is to stop (a stream left the paused states).
     stop_repeating: Vec<u32>,
     fallback_ssrc: u32,
@@ -829,7 +831,7 @@ impl PauseResumeInterceptor {
             }
         }
         // "duplicate REFUSED notifications MUST NOT be scheduled".
-        let mut seen: HashSet<(u32, u16)> = HashSet::new();
+        let mut seen: BTreeSet<(u32, u16)> = BTreeSet::new();
         for (ssrc, pause_id) in refused {
             let receives = self
                 .senders
