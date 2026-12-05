@@ -66,9 +66,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (two peer connections, every combination in both DTLS roles, `tlsGroup` at both ends). Key
   erasure: `ring_key_object_erasure.rs::ring_p384_mlkem1024_decapsulation_key_and_shared_secret_are_erased`
   and AWS-LC's block check with the group (`docs/key-erasure.md`). Mutations:
-  `train-067-mutant-1024-order` (the setting ignored) fails the preferring tests;
-  `train-067-mutant-1024-combiner` (the ring provider's secret in the wrong order) fails the KAT
-  and the cross-provider test. `docs/crypto-provider-decisions.md`, "SecP384r1MLKEM1024, and which
+  `train-067-mutant-1024-order` (the setting ignored) fails the seven preferring tests (run
+  47476977250); `train-067-mutant-1024-combiner` (the ring provider's secret in the wrong order)
+  fails the KAT and the cross-provider test (run 47476980380); `train-067-mutant-1024-layout`
+  (47478335169), `train-067-mutant-768-layout` (47478337535), `train-067-mutant-768-combiner`
+  (47478340363) and `train-067-mutant-codepoints` (47478344117) fail the KATs, the
+  cross-provider test and the code point tests. `docs/crypto-provider-decisions.md`, "SecP384r1MLKEM1024, and which
   hybrid comes first (0.6.7)".
 
 ### Fixed
@@ -94,7 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `a_hybrid_server_share_that_fails_its_checks_is_an_illegal_parameter`,
   `a_hybrid_decapsulation_that_fails_otherwise_is_an_internal_error`, both hybrids),
   `rtci-dtls/src/rustls_provider/rustls_provider_test.rs::the_hybrid_groups_refuse_bad_shares_as_invalid_key_shares`.
-  New audit table `docs/conformance/audit/rfc10024.md`.
+  Mutation `train-067-mutant-kex-alert` (the alerts swapped) fails the five alert tests (run
+  47478332409). New audit table `docs/conformance/audit/rfc10024.md`.
 
 ### Security
 
@@ -113,7 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every block freed during the exchange, with reallocation always an allocation, a copy and a
   free, so a moved secret is always seen; both hybrids, initiator and responder, both halves of
   the secret searched; a control in which the old construction is found). Mutation
-  `train-067-mutant-768-realloc` (the old construction) fails it.
+  `train-067-mutant-768-realloc` (the old construction) fails it (run 47478329447).
 
 ## [0.6.6] - 2026-12-04
 
