@@ -90,10 +90,11 @@ fn illegal(error: Error) -> Refusal {
 /// that fails the FIPS 203 check) is an illegal_parameter; any other failure (randomness, an
 /// ML-KEM decapsulation that failed for another reason) an internal_error.
 fn key_exchange_refusal(error: Error) -> Refusal {
+    // MUTANT train-067-mutant-kex-alert: the alerts swapped.
     if matches!(error, Error::ErrInvalidKeyShare) {
-        illegal(error)
-    } else {
         internal(error)
+    } else {
+        illegal(error)
     }
 }
 
