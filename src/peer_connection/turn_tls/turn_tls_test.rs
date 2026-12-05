@@ -393,7 +393,7 @@ fn key_shares(hello: &Hello) -> Vec<(u16, usize)> {
 fn backends() -> Vec<(&'static str, Arc<rustls::crypto::CryptoProvider>, bool)> {
     let mut backends: Vec<(&'static str, Arc<rustls::crypto::CryptoProvider>, bool)> = vec![];
     #[cfg(feature = "crypto-ring")]
-    backends.push(("ring", ring_rustls_provider(), false));
+    backends.push(("ring", ring_rustls_provider(), true));
     #[cfg(feature = "crypto-aws-lc-rs")]
     backends.push(("aws-lc-rs", aws_lc_rs_rustls_provider(), true));
     assert!(!backends.is_empty());
@@ -419,8 +419,8 @@ fn without_hybrid(
 /// `rtci_dtls::rustls_provider`, the hybrid from `rtci-crypto`'s ring provider, ML-KEM-768 from
 /// RustCrypto's `ml-kem` beside ring's X25519; aws-lc-rs: rustls's provider with the groups set
 /// here), which offers X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem, 0x11EC) first, then X25519 and
-/// the NIST curves, and the ClientHello carries the hybrid's 1216-byte share first (on aws-lc-rs
-/// with the X25519 half as a share of its own after it). rustls's own ring provider, deprecated
+/// the NIST curves, and the ClientHello carries the hybrid's 1216-byte share first and its X25519
+/// half as a share of its own after it (on ring since 0.6.6). rustls's own ring provider, deprecated
 /// in 0.23.48 for lacking a post-quantum key exchange, is not used.
 #[test]
 fn the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first() {
@@ -515,9 +515,9 @@ fn turn_over_tls_negotiates_the_hybrid_post_quantum_group() {
 }
 
 /// A server without the hybrid (the same provider's curves alone: X25519 and the NIST curves)
-/// gets a handshake on X25519 (RFC 8446 section 4.1.4): on ring, whose ClientHello carries the
-/// hybrid share alone, through a HelloRetryRequest for X25519; on aws-lc-rs, whose ClientHello
-/// carries the X25519 half as a share of its own, at once. TURN messages cross the connection.
+/// gets a handshake on X25519 (RFC 8446 section 4.1.4) at once, with no HelloRetryRequest, on
+/// either backend: the ClientHello carries the hybrid's X25519 half as a share of its own (on ring
+/// since 0.6.6; before, ring's took a HelloRetryRequest). TURN messages cross the connection.
 #[test]
 fn turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid() {
     for (name, provider, hybrid_component) in backends() {

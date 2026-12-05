@@ -1535,6 +1535,7 @@ impl Session {
                         "selectedCandidatePairId": t.selected_candidate_pair_id,
                         "tlsVersion": t.tls_version,
                         "dtlsCipher": t.dtls_cipher,
+                        "tlsGroup": report.tls_group(&t.stats.id),
                         "srtpCipher": t.srtp_cipher,
                         "dtlsRole": serde_json::to_value(t).ok().and_then(|v| v.get("dtlsRole").cloned()),
                         "selectedPair": selected,

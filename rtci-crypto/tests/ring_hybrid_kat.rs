@@ -256,3 +256,47 @@ fn the_ring_hybrid_responder_refuses_an_encapsulation_key_that_fails_the_modulus
         Err(CryptoError::InvalidPrivateKey)
     ));
 }
+
+/// The hybrid's classical component (`ActiveKeyExchange::classical_component`,
+/// `complete_classical_component`), which a TLS 1.3 client offers as an X25519 share of its own
+/// beside the hybrid's, with the same key (draft-ietf-tls-hybrid-design section 3.2): X25519
+/// and the last 32 bytes of the share (Alice's public key of RFC 7748 section 6.1 from her
+/// seed), and completing it alone with Bob's public key gives the RFC 7748 shared secret, 32
+/// bytes. Not a point (the wrong length) is refused.
+#[test]
+fn the_ring_hybrid_classical_component_is_its_x25519_half() {
+    let initiator_seed = [hex(KEYGEN_D), hex(KEYGEN_Z), hex(ALICE_PRIVATE)].concat();
+    let initiator = ring_key_exchange_with_seed(HYBRID, &initiator_seed).expect("the initiator");
+    let (algorithm, share) = initiator
+        .classical_component()
+        .expect("a classical component");
+    assert_eq!(algorithm, KeyExchangeAlgorithm::X25519);
+    assert_eq!(share, &hex(ALICE_PUBLIC)[..], "RFC 7748 section 6.1");
+    assert_eq!(share, &initiator.public_key()[1184..]);
+    let secret = initiator
+        .complete_classical_component(&hex(BOB_PUBLIC))
+        .expect("the X25519 secret");
+    assert_eq!(
+        secret.as_ref(),
+        &hex(X25519_SHARED)[..],
+        "RFC 7748 section 6.1"
+    );
+
+    let initiator = ring_key_exchange_with_seed(HYBRID, &initiator_seed).expect("the initiator");
+    assert!(matches!(
+        initiator.complete_classical_component(&[9; 31]),
+        Err(CryptoError::InvalidPublicKey)
+    ));
+
+    // A plain X25519 exchange is not a hybrid: no classical component, and completing one is
+    // refused.
+    let plain = RingProvider::new()
+        .crypto()
+        .start_key_exchange(KeyExchangeAlgorithm::X25519)
+        .expect("X25519");
+    assert!(plain.classical_component().is_none());
+    assert!(matches!(
+        plain.complete_classical_component(&hex(BOB_PUBLIC)),
+        Err(CryptoError::UnsupportedAlgorithm(_))
+    ));
+}

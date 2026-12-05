@@ -246,6 +246,14 @@ X25519MLKEM768 (new dependency `ml-kem` 0.3.4, pure Rust), so DTLS 1.3 and TURN 
 post-quantum hybrid first on both backends; no API change beyond additions. A DTLS 1.3 ClientHello
 from the ring build now carries the 1216-byte hybrid share. The capacity baseline is 0.6.4's
 (capacity-compare on the cut). The cut commit changes the same files as 0.6.4's.
+0.6.6: `rtci-ice 0.6.6` is as long as `rtci-ice 0.6.5` (14 bytes). A patch with additions only
+(`train/0.6.6`: new methods, provided trait methods, a variant of the `#[non_exhaustive]`
+`SignatureScheme`; `tlsGroup` is an accessor on `RTCStatsReport` because `RTCTransportStats` is not
+`#[non_exhaustive]`); the SemVer Check runs against 0.6.5 on the release pull request. On the wire:
+DTLS 1.2 and 1.3 handshakes with the default configuration are unchanged (the signature_algorithms
+list is the same); a TURN-over-TLS ClientHello from the ring build gains a 32-byte X25519 key share
+after the hybrid's, as the aws-lc-rs build's already had. The capacity baseline is 0.6.5's
+(capacity-compare on the cut). The cut commit changes the same files as 0.6.5's.
 
 ## Publish
 

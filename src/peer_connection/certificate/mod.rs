@@ -553,7 +553,13 @@ impl RTCCertificate {
     ///
     /// Kept by the Brainwires fork: upstream removed it in favour of the provider-neutral
     /// [`generate_from_signing_key`](Self::generate_from_signing_key), which this now wraps.
-    /// Only Ed25519, ECDSA P-256/SHA-256 and RSA/SHA-256 key pairs are accepted, as before.
+    /// Ed25519, ECDSA P-256/SHA-256, ECDSA P-384/SHA-384 and RSA/SHA-256 key pairs are accepted.
+    /// P-384 since 0.6.6: it is what rcgen 0.14.11's `KeyPair::generate()` returns; its
+    /// certificate is signed with ECDSA / SHA-384 and its DTLS handshakes with
+    /// `ecdsa_secp384r1_sha384` (RFC 8446 section 4.2.3; the ECDSA / SHA-384 pair in DTLS 1.2),
+    /// which a peer must accept. The fingerprint is the SHA-256 hash of the certificate, as for
+    /// any key (RFC 8122 section 5). The engine's own certificates stay on P-256 (RFC 8827
+    /// section 6.5).
     ///
     /// # Errors
     ///
@@ -571,6 +577,8 @@ impl RTCCertificate {
             SignatureScheme::Ed25519
         } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P256_SHA256) {
             SignatureScheme::EcdsaP256Sha256
+        } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384) {
+            SignatureScheme::EcdsaP384Sha384
         } else if key_pair.is_compatible(&rcgen::PKCS_RSA_SHA256) {
             SignatureScheme::RsaPkcs1Sha256
         } else {
@@ -1670,10 +1678,20 @@ mod test {
         Ok(())
     }
 
-    /// `from_key_pair` rejects key types outside its supported list.
+    /// `from_key_pair` accepts an ECDSA P-384 key (rcgen 0.14.11 and later generate one by
+    /// default), as it does Ed25519, P-256 and RSA.
+    #[test]
+    fn test_from_key_pair_accepts_p384() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        assert!(RTCCertificate::from_key_pair(kp).is_ok());
+    }
+
+    /// `from_key_pair` rejects key types outside its supported list: P-521, which rcgen can
+    /// generate only with its aws-lc-rs backend.
+    #[cfg(feature = "crypto-aws-lc-rs")]
     #[test]
     fn test_from_key_pair_unsupported_rejects() {
-        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P521_SHA512).unwrap();
         assert!(RTCCertificate::from_key_pair(kp).is_err());
     }
 

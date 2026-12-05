@@ -55,6 +55,19 @@ impl NamedCurveKeypair {
 }
 
 impl NamedCurve {
+    /// The group's name in the "Description" column of the IANA TLS Supported Groups registry
+    /// (`x25519`, `secp256r1`, `secp384r1`, `X25519MLKEM768`): what webrtc-provisional-stats
+    /// `RTCTransportStats.tlsGroup` reports. `None` for [`NamedCurve::Unsupported`].
+    pub const fn iana_name(self) -> Option<&'static str> {
+        match self {
+            Self::P256 => Some("secp256r1"),
+            Self::P384 => Some("secp384r1"),
+            Self::X25519 => Some("x25519"),
+            Self::X25519MlKem768 => Some("X25519MLKEM768"),
+            Self::Unsupported => None,
+        }
+    }
+
     pub(crate) const fn crypto_algorithm(self) -> Result<KeyExchangeAlgorithm> {
         match self {
             Self::P256 => Ok(KeyExchangeAlgorithm::P256),

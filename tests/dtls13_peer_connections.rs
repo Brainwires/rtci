@@ -10,16 +10,21 @@
 //!   counted in `stats_conformance_rtc2rtc.rs`.)
 //! - A peer whose cipher suite list has no TLS 1.3 suite negotiates DTLS 1.2 with one that
 //!   offers both, whichever of them is the DTLS client.
+//! - Each side reports the key exchange group of the handshake (webrtc-provisional-stats
+//!   `RTCTransportStats.tlsGroup`, `RTCStatsReport::tls_group`): `X25519MLKEM768` in DTLS 1.3
+//!   with every built-in provider and across them, the ECDHE curve (`secp256r1`) in DTLS 1.2.
 
 mod dtls_sdp_common;
 
 use anyhow::Result;
 use dtls::cipher_suite::CipherSuiteId;
 use dtls_sdp_common::{Peer, World};
+use rtci::crypto::RTCCryptoProvider;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::transport::{RTCDtlsRole, RTCDtlsTransportState};
 use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
 use rtci::statistics::StatsSelector;
+use std::sync::Arc;
 use std::time::Instant;
 
 fn peer(
@@ -44,6 +49,86 @@ fn version_and_cipher(peer: &mut Peer, now: Instant) -> (String, String) {
         .transport()
         .map(|transport| (transport.tls_version.clone(), transport.dtls_cipher.clone()))
         .unwrap_or_default()
+}
+
+/// webrtc-provisional-stats `tlsGroup` of a peer's transport, as the report gives it.
+fn tls_group(peer: &mut Peer, now: Instant) -> Option<String> {
+    let report = peer.pc.get_stats(now, StatsSelector::None);
+    let transport = report.transport()?;
+    report.tls_group(&transport.stats.id).map(str::to_owned)
+}
+
+/// The built-in crypto providers of the build, by name.
+#[allow(clippy::vec_init_then_push)]
+fn built_in_providers() -> Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> {
+    let mut providers: Vec<(&'static str, Arc<dyn RTCCryptoProvider>)> = Vec::new();
+    #[cfg(feature = "crypto-ring")]
+    providers.push((
+        "ring",
+        Arc::new(rtci::crypto::providers::RingProvider::new()),
+    ));
+    #[cfg(feature = "crypto-aws-lc-rs")]
+    providers.push((
+        "aws-lc-rs",
+        Arc::new(rtci::crypto::providers::AwsLcRsProvider::new()),
+    ));
+    providers
+}
+
+fn peer_on(
+    addr: &str,
+    provider: &Arc<dyn RTCCryptoProvider>,
+    suites: Option<Vec<CipherSuiteId>>,
+) -> Result<Peer> {
+    let mut setting_engine = SettingEngineBuilder::new().with_crypto_provider(provider.clone());
+    if let Some(suites) = suites {
+        setting_engine = setting_engine.with_dtls_cipher_suites(suites);
+    }
+    Peer::new(addr, setting_engine.build())
+}
+
+/// webrtc-provisional-stats `RTCTransportStats.tlsGroup` ("Descriptive name of the group used
+/// for the encryption", the "Description" of the IANA TLS Supported Groups registry): two peer
+/// connections report the hybrid post-quantum group `X25519MLKEM768` (RFC 10024, 0x11EC) under
+/// DTLS 1.3 with each built-in provider and with one provider at each end (the key_share group
+/// of the ServerHello, RFC 8446 section 4.2.8), and the ECDHE curve under DTLS 1.2 (RFC 8422
+/// section 5.4: P-256, `secp256r1`, the first of the default curves). Nothing before the
+/// handshake.
+#[test]
+fn each_side_reports_the_key_exchange_group() -> Result<()> {
+    let providers = built_in_providers();
+    assert!(!providers.is_empty());
+    for (offerer_name, offerer) in &providers {
+        for (answerer_name, answerer) in &providers {
+            for (dtls, suites, group) in [
+                ("DTLS 1.3", None, "X25519MLKEM768"),
+                ("DTLS 1.2", Some(dtls_1_2_only()), "secp256r1"),
+            ] {
+                let what =
+                    format!("{dtls}, offerer on {offerer_name}, answerer on {answerer_name}");
+                let mut world = World::new(
+                    peer_on("10.0.0.1:5000", offerer, suites.clone())?,
+                    peer_on("10.0.0.2:5000", answerer, None)?,
+                );
+                let now = world.now;
+                assert_eq!(tls_group(&mut world.peers[0], now), None, "{what}");
+                world.connect()?;
+                world.ping_pong(&what)?;
+                let now = world.now;
+                for (i, peer) in world.peers.iter_mut().enumerate() {
+                    let (version, _) = version_and_cipher(peer, now);
+                    let expected_version = if suites.is_some() { "FEFD" } else { "FEFC" };
+                    assert_eq!(version, expected_version, "{what}: peer {i}");
+                    assert_eq!(
+                        tls_group(peer, now).as_deref(),
+                        Some(group),
+                        "{what}: peer {i}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn dtls_1_2_only() -> Vec<CipherSuiteId> {

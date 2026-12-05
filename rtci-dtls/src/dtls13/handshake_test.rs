@@ -1208,6 +1208,139 @@ fn the_certificate_can_be_ed25519_or_ecdsa() -> Result<()> {
     Ok(())
 }
 
+/// An ECDSA P-384 certificate key (what rcgen 0.14.11's `KeyPair::generate()` returns, imported
+/// by `CryptoPrivateKey::from_key_pair`) signs the handshake with `ecdsa_secp384r1_sha384` (RFC
+/// 8446 section 4.2.3) in DTLS 1.3, and the ServerKeyExchange with the ECDSA / SHA-384 pair in
+/// DTLS 1.2 (RFC 5246 section 7.4.1.4.1, RFC 8422 section 5.4), with each built-in provider
+/// at each end; the client verifies it and data crosses.
+#[test]
+fn a_p384_certificate_signs_dtls_1_3_and_1_2() -> Result<()> {
+    for (server_name, server_provider) in &built_in_providers() {
+        for (client_name, client_provider) in &built_in_providers() {
+            let what = format!("{client_name} client, {server_name} server");
+            let certificate = Certificate::generate_self_signed_with_alg(
+                vec!["localhost".to_owned()],
+                &rcgen::PKCS_ECDSA_P384_SHA384,
+                server_provider.crypto(),
+            )?;
+            assert!(
+                certificate
+                    .private_key
+                    .signing_key
+                    .supports(crypto::SignatureScheme::EcdsaP384Sha384),
+                "{what}"
+            );
+            for version in [DtlsVersion::Dtls1_3, DtlsVersion::Dtls1_2] {
+                let mut pair = Pair::new(
+                    hybrid_client(client_provider).with_post_quantum_key_share(false),
+                    ConfigBuilder::default()
+                        .with_crypto_provider(server_provider.clone())
+                        .with_certificates(vec![certificate.clone()])
+                        .with_protocol_versions(DtlsVersion::Dtls1_2, version),
+                )?
+                .complete();
+                assert_eq!(pair.versions().0, Some(version), "{what}");
+                assert_eq!(
+                    pair.client_sends(b"P-384"),
+                    vec![b"P-384".to_vec()],
+                    "{what}, {version:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DTLS 1.2 (RFC 5246 section 7.4.1.4.1, RFC 8422 section 5.10): a server whose P-256 key signs
+/// only with SHA-384 signs its ServerKeyExchange with the `(ECDSA, SHA-384)` pair, and a client
+/// whose P-256 key does the same signs its CertificateVerify so; each side verifies the other
+/// with the certificate's curve and the pair's hash, with every pair of built-in providers. A
+/// P-384 key signing only with SHA-256 likewise.
+#[test]
+fn a_dtls12_ecdsa_key_may_sign_with_the_other_curves_hash() -> Result<()> {
+    use crate::signature_hash_algorithm::tls12_ecdsa_test::{
+        built_in_providers, certificate_signing,
+    };
+    use crypto::SignatureScheme as Scheme;
+
+    for (server_name, server_provider) in &built_in_providers() {
+        for (client_name, client_provider) in &built_in_providers() {
+            for (alg, scheme) in [
+                (&rcgen::PKCS_ECDSA_P256_SHA256, Scheme::EcdsaP256Sha384),
+                (&rcgen::PKCS_ECDSA_P384_SHA384, Scheme::EcdsaP384Sha256),
+            ] {
+                let what = format!("{client_name} client, {server_name} server, {scheme:?}");
+                let mut pair = Pair::new(
+                    ConfigBuilder::default()
+                        .with_crypto_provider(client_provider.clone())
+                        .with_insecure_skip_verify(true)
+                        .with_post_quantum_key_share(false)
+                        .with_certificates(vec![certificate_signing(
+                            alg,
+                            vec![scheme],
+                            client_provider,
+                        )]),
+                    ConfigBuilder::default()
+                        .with_crypto_provider(server_provider.clone())
+                        .with_insecure_skip_verify(true)
+                        .with_protocol_versions(DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_2)
+                        .with_client_auth(ClientAuthType::RequireAnyClientCert)
+                        .with_certificates(vec![certificate_signing(
+                            alg,
+                            vec![scheme],
+                            server_provider,
+                        )]),
+                )?;
+                pair.run();
+                assert!(
+                    pair.client_complete && pair.server_complete,
+                    "{what}: {:?} {:?}",
+                    pair.client_error,
+                    pair.server_error
+                );
+                assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_2), "{what}");
+                assert_eq!(pair.client_sends(b"1.2"), vec![b"1.2".to_vec()], "{what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DTLS 1.3 is unaffected: `ecdsa_secp384r1_sha384` names the curve and the hash (RFC 8446
+/// section 4.2.3), so a server whose CertificateVerify claims it while its certificate's key is
+/// P-256 (signing P-256 with SHA-384, which DTLS 1.2 would allow) is refused by the client with
+/// decrypt_error: the signature is checked as P-384 / SHA-384 and does not verify.
+#[test]
+fn a_dtls13_ecdsa_scheme_that_does_not_match_the_certificates_curve_is_refused() -> Result<()> {
+    use crate::signature_hash_algorithm::tls12_ecdsa_test::{
+        built_in_providers, certificate_signing,
+    };
+    use crypto::SignatureScheme as Scheme;
+
+    for (name, provider) in &built_in_providers() {
+        let mut pair = Pair::new(
+            hybrid_client(provider).with_post_quantum_key_share(false),
+            ConfigBuilder::default()
+                .with_crypto_provider(provider.clone())
+                .with_protocol_versions(DtlsVersion::Dtls1_3, DtlsVersion::Dtls1_3)
+                .with_certificates(vec![certificate_signing(
+                    &rcgen::PKCS_ECDSA_P256_SHA256,
+                    vec![Scheme::EcdsaP384Sha384],
+                    provider,
+                )]),
+        )?;
+        pair.run();
+        assert!(!pair.client_complete, "{name}");
+        assert!(
+            matches!(pair.client_error, Some(Error::ErrKeySignatureMismatch)),
+            "{name}: {:?}",
+            pair.client_error
+        );
+        assert!(pair.client.is_connection_failed(&server_addr()), "{name}");
+    }
+    Ok(())
+}
+
 #[test]
 fn the_peer_certificate_callback_decides() -> Result<()> {
     // The WebRTC fingerprint check: the callback sees the certificate and its word is final.
@@ -1622,6 +1755,82 @@ fn the_hybrid_post_quantum_group_is_negotiated_where_the_provider_has_it() -> Re
         assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_2), "{name}");
         assert_eq!(pair.client_sends(b"1.2"), vec![b"1.2".to_vec()]);
     }
+    Ok(())
+}
+
+/// The key exchange group each end reports (`State::key_exchange_group`), client then server.
+fn key_exchange_groups(
+    pair: &Pair,
+) -> (
+    Option<crate::curve::named_curve::NamedCurve>,
+    Option<crate::curve::named_curve::NamedCurve>,
+) {
+    (
+        pair.client
+            .get_connection_state(server_addr())
+            .and_then(|state| state.key_exchange_group()),
+        pair.server
+            .get_connection_state(client_addr())
+            .and_then(|state| state.key_exchange_group()),
+    )
+}
+
+/// `State::key_exchange_group`, what webrtc-provisional-stats reports as
+/// `RTCTransportStats.tlsGroup` ("Descriptive name of the group used for the encryption", the
+/// IANA TLS Supported Groups description): in DTLS 1.3 the group of the ServerHello's
+/// key_share (RFC 8446 section 4.2.8), in DTLS 1.2 the curve of the ServerKeyExchange (RFC 8422
+/// section 5.4), the same at both ends, with each built-in provider. The hybrid where both
+/// ends have it; with the post-quantum share off the classical group the server took instead
+/// (P-256, the first of the default curves); none before the handshake.
+#[test]
+fn the_key_exchange_group_is_the_one_the_handshake_used() -> Result<()> {
+    use crate::curve::named_curve::NamedCurve;
+
+    for (name, provider) in &built_in_providers() {
+        let pair = Pair::new(
+            hybrid_client(provider),
+            hybrid_server(provider).with_cookie_exchange(false),
+        )?;
+        assert_eq!(key_exchange_groups(&pair), (None, None), "{name}");
+        let pair = pair.complete();
+        assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_3), "{name}");
+        let hybrid = Some(NamedCurve::X25519MlKem768);
+        assert_eq!(key_exchange_groups(&pair), (hybrid, hybrid), "{name}");
+        assert_eq!(
+            NamedCurve::X25519MlKem768.iana_name(),
+            Some("X25519MLKEM768")
+        );
+
+        // The post-quantum share off at either end: a classical group, by name.
+        for (client_pq, server_pq) in [(false, true), (true, false)] {
+            let pair = Pair::new(
+                hybrid_client(provider).with_post_quantum_key_share(client_pq),
+                hybrid_server(provider)
+                    .with_cookie_exchange(false)
+                    .with_post_quantum_key_share(server_pq),
+            )?
+            .complete();
+            let what = format!("{name}, client pq {client_pq}, server pq {server_pq}");
+            assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_3), "{what}");
+            let p256 = Some(NamedCurve::P256);
+            assert_eq!(key_exchange_groups(&pair), (p256, p256), "{what}");
+            assert_eq!(NamedCurve::P256.iana_name(), Some("secp256r1"));
+        }
+
+        // DTLS 1.2: the ECDHE curve.
+        let pair = Pair::new(
+            hybrid_client(provider),
+            hybrid_server(provider)
+                .with_protocol_versions(DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_2),
+        )?
+        .complete();
+        assert_eq!(pair.versions().0, Some(DtlsVersion::Dtls1_2), "{name}");
+        let p256 = Some(NamedCurve::P256);
+        assert_eq!(key_exchange_groups(&pair), (p256, p256), "{name}: DTLS 1.2");
+    }
+    assert_eq!(NamedCurve::X25519.iana_name(), Some("x25519"));
+    assert_eq!(NamedCurve::P384.iana_name(), Some("secp384r1"));
+    assert_eq!(NamedCurve::Unsupported.iana_name(), None);
     Ok(())
 }
 

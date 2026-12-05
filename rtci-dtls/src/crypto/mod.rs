@@ -41,7 +41,7 @@ use rcgen::KeyPair;
 
 use crate::curve::named_curve::*;
 use crate::record_layer::record_layer_header::*;
-use crate::signature_hash_algorithm::{SignatureAlgorithm, SignatureHashAlgorithm};
+use crate::signature_hash_algorithm::{EcdsaCurve, SignatureAlgorithm, SignatureHashAlgorithm};
 use shared::error::*;
 
 pub(crate) fn crypto_error(error: crypto::CryptoError) -> Error {
@@ -234,7 +234,13 @@ impl std::fmt::Debug for CryptoPrivateKey {
 }
 
 impl CryptoPrivateKey {
-    /// Imports an rcgen key pair into an explicit provider.
+    /// Imports an rcgen key pair into an explicit provider: Ed25519, ECDSA P-256, ECDSA P-384
+    /// (what rcgen 0.14.11's `KeyPair::generate()` returns) or RSA.
+    ///
+    /// A P-384 key signs `ecdsa_secp384r1_sha384` only (RFC 8446 section 4.2.3; in DTLS 1.2 the
+    /// ECDSA / SHA-384 pair of RFC 5246 section 7.4.1.4.1, which this crate advertises after
+    /// ECDSA / SHA-256 in that order), so the peer must accept that scheme: every DTLS stack
+    /// this crate knows of does.
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
     pub fn from_key_pair(key_pair: &KeyPair, crypto: &dyn RTCCrypto) -> Result<Self> {
         let serialized_der = crypto::SecretVec::new(key_pair.serialize_der());
@@ -242,6 +248,8 @@ impl CryptoPrivateKey {
             CryptoSignatureScheme::Ed25519
         } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P256_SHA256) {
             CryptoSignatureScheme::EcdsaP256Sha256
+        } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384) {
+            CryptoSignatureScheme::EcdsaP384Sha384
         } else if key_pair.is_compatible(&rcgen::PKCS_RSA_SHA256) {
             CryptoSignatureScheme::RsaPkcs1Sha256
         } else {
@@ -275,7 +283,12 @@ pub(crate) fn generate_key_signature(
     let msg = value_key_message(client_random, server_random, public_key, named_curve);
     private_key
         .signing_key
-        .sign(algorithm.crypto_scheme()?, &msg)
+        .sign(
+            algorithm
+                .tls12_signing_scheme(private_key)
+                .ok_or(Error::ErrNoAvailableSignatureSchemes)?,
+            &msg,
+        )
         .map_err(crypto_error)
 }
 
@@ -389,22 +402,24 @@ fn verify_signature(
             )));
         }
     }
-    let scheme = match (hash_algorithm.signature, hash_algorithm.hash) {
-        (SignatureAlgorithm::Ecdsa, crate::signature_hash_algorithm::HashAlgorithm::Sha256) => {
-            if certificate
-                .tbs_certificate
-                .subject_pki
-                .subject_public_key
-                .data
-                .len()
-                == 97
-            {
-                crypto::SignatureScheme::EcdsaP384Sha256
-            } else {
-                crypto::SignatureScheme::EcdsaP256Sha256
-            }
-        }
-        _ => hash_algorithm.crypto_scheme()?,
+    // TLS 1.2: an ECDSA pair names the hash, and the curve is the certificate's (RFC 5246
+    // section 7.4.1.4.1, RFC 8422 section 5.10): the scheme is the curve of the key's
+    // SubjectPublicKeyInfo parameters (RFC 5480 section 2.1.1.1) with the pair's hash.
+    let scheme = if hash_algorithm.signature == SignatureAlgorithm::Ecdsa {
+        let curve = certificate
+            .tbs_certificate
+            .subject_pki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|parameters| parameters.as_oid().ok())
+            .and_then(|oid| EcdsaCurve::from_oid(&oid.to_id_string()))
+            .ok_or(Error::ErrKeySignatureVerifyUnimplemented)?;
+        curve
+            .scheme(hash_algorithm.hash)
+            .ok_or(Error::ErrKeySignatureVerifyUnimplemented)?
+    } else {
+        hash_algorithm.crypto_scheme()?
     };
 
     let public_key = &certificate
@@ -473,7 +488,12 @@ pub(crate) fn generate_certificate_verify(
 ) -> Result<Vec<u8>> {
     private_key
         .signing_key
-        .sign(algorithm.crypto_scheme()?, handshake_bodies)
+        .sign(
+            algorithm
+                .tls12_signing_scheme(private_key)
+                .ok_or(Error::ErrNoAvailableSignatureSchemes)?,
+            handshake_bodies,
+        )
         .map_err(crypto_error)
 }
 

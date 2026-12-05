@@ -273,6 +273,28 @@ pub trait ActiveKeyExchange: Send {
 
     /// Consumes the private key and derives the shared secret.
     fn complete(self: Box<Self>, peer_public_key: &[u8]) -> Result<SecretVec, CryptoError>;
+
+    /// For a hybrid exchange, its classical component: the algorithm and the share of the
+    /// classical key pair inside it, which a TLS 1.3 client may offer as a key share of its own
+    /// beside the hybrid one, reusing the key (draft-ietf-tls-hybrid-design section 3.2). `None`
+    /// (the default) for an exchange that is not a hybrid, or a hybrid that does not offer it.
+    fn classical_component(&self) -> Option<(KeyExchangeAlgorithm, &[u8])> {
+        None
+    }
+
+    /// Completes the classical component alone, for a peer that chose the classical group
+    /// over the hybrid: consumes the private keys (the post-quantum one is discarded) and
+    /// derives the classical shared secret from the peer's classical share. Only for an
+    /// exchange whose [`classical_component`](Self::classical_component) is `Some`; the default
+    /// refuses.
+    fn complete_classical_component(
+        self: Box<Self>,
+        _peer_public_key: &[u8],
+    ) -> Result<SecretVec, CryptoError> {
+        Err(CryptoError::UnsupportedAlgorithm(
+            crate::CryptoAlgorithm::KeyExchange(self.algorithm()),
+        ))
+    }
 }
 
 /// A provider-owned signing key, including external or non-exportable keys.

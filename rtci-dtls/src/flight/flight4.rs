@@ -366,7 +366,10 @@ impl Flight for Flight4 {
                         local_keypair,
                         curve,
                     ) {
-                        Ok(pre_master_secret) => pre_master_secret,
+                        Ok(pre_master_secret) => {
+                            state.key_exchange_group = Some(curve);
+                            pre_master_secret
+                        }
                         Err(err) => {
                             return Err((
                                 Some(Alert {

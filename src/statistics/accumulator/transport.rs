@@ -44,6 +44,9 @@ pub struct TransportStatsAccumulator {
     pub tls_version: String,
     /// The DTLS cipher suite name.
     pub dtls_cipher: String,
+    /// The group of the DTLS handshake's key exchange, by its IANA TLS Supported Groups name
+    /// (webrtc-provisional-stats `tlsGroup`); empty without one.
+    pub tls_group: String,
 
     // SRTP
     /// The SRTP cipher suite name.
@@ -194,6 +197,7 @@ impl Default for TransportStatsAccumulator {
             dtls_role: RTCDtlsRole::default(),
             tls_version: String::new(),
             dtls_cipher: String::new(),
+            tls_group: String::new(),
             srtp_cipher: String::new(),
             selected_candidate_pair_id: String::new(),
             selected_candidate_pair_changes: 0,

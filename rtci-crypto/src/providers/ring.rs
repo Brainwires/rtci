@@ -117,6 +117,7 @@ impl RTCCrypto for RingCrypto {
                 | CryptoAlgorithm::Signature(
                     SignatureScheme::Ed25519
                         | SignatureScheme::EcdsaP256Sha256
+                        | SignatureScheme::EcdsaP256Sha384
                         | SignatureScheme::EcdsaP384Sha256
                         | SignatureScheme::EcdsaP384Sha384
                         | SignatureScheme::RsaPkcs1Sha1
@@ -133,6 +134,7 @@ impl RTCCrypto for RingCrypto {
                 | CryptoAlgorithm::SigningKeyImport(
                     SignatureScheme::Ed25519
                         | SignatureScheme::EcdsaP256Sha256
+                        | SignatureScheme::EcdsaP384Sha384
                         | SignatureScheme::RsaPkcs1Sha256,
                 )
         )
@@ -744,11 +746,36 @@ impl ActiveKeyExchange for RingHybridKeyExchange {
         .map_err(|_| CryptoError::InvalidPublicKey)?;
         Ok(SecretVec::new(std::mem::take(&mut *secret)))
     }
+
+    /// The X25519 half: its public key is the last 32 bytes of the share
+    /// (draft-ietf-tls-ecdhe-mlkem section 3.1), and the same key answers a peer that chose
+    /// X25519 alone (draft-ietf-tls-hybrid-design section 3.2).
+    fn classical_component(&self) -> Option<(KeyExchangeAlgorithm, &[u8])> {
+        Some((
+            KeyExchangeAlgorithm::X25519,
+            &self.share[ML_KEM_768_ENCAPSULATION_KEY_LEN..],
+        ))
+    }
+
+    /// X25519 with the peer's X25519 public key; the ML-KEM decapsulation key is dropped
+    /// unused, which erases it.
+    fn complete_classical_component(
+        self: Box<Self>,
+        peer_x25519: &[u8],
+    ) -> Result<SecretVec, CryptoError> {
+        let this = *self;
+        let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519);
+        agreement::agree_ephemeral(this.x25519.into_inner(), &peer, |x25519_secret| {
+            SecretVec::new(x25519_secret.to_vec())
+        })
+        .map_err(|_| CryptoError::InvalidPublicKey)
+    }
 }
 
 enum RingSigningKeyKind {
     Ed25519(signature::Ed25519KeyPair),
-    EcdsaP256(signature::EcdsaKeyPair),
+    /// ECDSA P-256 with SHA-256 or P-384 with SHA-384: the scheme fixes the curve.
+    Ecdsa(signature::EcdsaKeyPair),
     Rsa(signature::RsaKeyPair),
 }
 
@@ -797,16 +824,17 @@ impl RingSigningKey {
                     PublicKeyEncoding::Ed25519Raw,
                 )
             }
-            SignatureScheme::EcdsaP256Sha256 => {
-                let key = signature::EcdsaKeyPair::from_pkcs8(
-                    &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-                    pkcs8_der,
-                    &rng,
-                )
-                .map_err(|_| CryptoError::InvalidPrivateKey)?;
+            SignatureScheme::EcdsaP256Sha256 | SignatureScheme::EcdsaP384Sha384 => {
+                let algorithm = if scheme == SignatureScheme::EcdsaP256Sha256 {
+                    &signature::ECDSA_P256_SHA256_ASN1_SIGNING
+                } else {
+                    &signature::ECDSA_P384_SHA384_ASN1_SIGNING
+                };
+                let key = signature::EcdsaKeyPair::from_pkcs8(algorithm, pkcs8_der, &rng)
+                    .map_err(|_| CryptoError::InvalidPrivateKey)?;
                 let public = key.public_key().as_ref().to_vec();
                 (
-                    RingSigningKeyKind::EcdsaP256(key),
+                    RingSigningKeyKind::Ecdsa(key),
                     public,
                     PublicKeyEncoding::EcUncompressedPoint,
                 )
@@ -866,7 +894,7 @@ impl SigningKey for RingSigningKey {
         }
         match self.kind.get() {
             RingSigningKeyKind::Ed25519(key) => Ok(key.sign(message).as_ref().to_vec()),
-            RingSigningKeyKind::EcdsaP256(key) => key
+            RingSigningKeyKind::Ecdsa(key) => key
                 .sign(&SystemRandom::new(), message)
                 .map(|signature| signature.as_ref().to_vec())
                 .map_err(|_| CryptoError::Provider("signature generation failed".into())),
@@ -896,6 +924,7 @@ fn verification_algorithm(
     match scheme {
         SignatureScheme::Ed25519 => &signature::ED25519,
         SignatureScheme::EcdsaP256Sha256 => &signature::ECDSA_P256_SHA256_ASN1,
+        SignatureScheme::EcdsaP256Sha384 => &signature::ECDSA_P256_SHA384_ASN1,
         SignatureScheme::EcdsaP384Sha256 => &signature::ECDSA_P384_SHA256_ASN1,
         SignatureScheme::EcdsaP384Sha384 => &signature::ECDSA_P384_SHA384_ASN1,
         SignatureScheme::RsaPkcs1Sha1 => &signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
@@ -921,6 +950,7 @@ fn verify_public_key_encoding(
         (SignatureScheme::Ed25519, PublicKeyEncoding::Ed25519Raw)
             | (
                 SignatureScheme::EcdsaP256Sha256
+                    | SignatureScheme::EcdsaP256Sha384
                     | SignatureScheme::EcdsaP384Sha256
                     | SignatureScheme::EcdsaP384Sha384,
                 PublicKeyEncoding::EcUncompressedPoint

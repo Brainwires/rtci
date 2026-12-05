@@ -404,6 +404,7 @@ impl<'a> DtlsHandler<'a> {
         peer_certificates: &[Vec<u8>],
         dtls_cipher: Option<String>,
         version: Option<dtls::config::DtlsVersion>,
+        group: Option<dtls::curve::named_curve::NamedCurve>,
     ) -> Result<()> {
         // Update transport DTLS state
         self.stats
@@ -441,6 +442,14 @@ impl<'a> DtlsHandler<'a> {
         if let Some(cipher) = dtls_cipher {
             self.stats.transport.dtls_cipher = cipher;
         }
+
+        // webrtc-provisional-stats `tlsGroup`: the key exchange group by its IANA TLS Supported
+        // Groups name (the DTLS 1.3 key_share group, the DTLS 1.2 ECDHE curve); none without an
+        // (EC)DHE exchange.
+        self.stats.transport.tls_group = group
+            .and_then(|group| group.iana_name())
+            .unwrap_or_default()
+            .to_owned();
 
         // Register the local certificate and the certificates it was issued through, and set
         // local_certificate_id
@@ -611,6 +620,7 @@ impl<'a>
             let mut peer_certificates_for_stats: Vec<Vec<u8>> = vec![];
             let mut dtls_cipher_for_stats: Option<String> = None;
             let mut dtls_version_for_stats = None;
+            let mut dtls_group_for_stats = None;
             let mut application_protocol = None;
 
             // The server's handshake begins with the first datagram it reads for the
@@ -688,6 +698,7 @@ impl<'a>
                                     dtls_cipher_for_stats =
                                         state.cipher_suite().map(|cs| cs.to_string());
                                     dtls_version_for_stats = state.negotiated_version();
+                                    dtls_group_for_stats = state.key_exchange_group();
                                     application_protocol =
                                         Some(state.application_protocol().map(str::to_owned));
 
@@ -814,6 +825,7 @@ impl<'a>
                     &peer_certificates_for_stats,
                     dtls_cipher_for_stats,
                     dtls_version_for_stats,
+                    dtls_group_for_stats,
                 )?;
             }
 
@@ -1384,6 +1396,7 @@ mod tests {
         DtlsHandler::new(&mut context, &mut stats).update_dtls_stats_from_profile(
             SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
             &peer_chain,
+            None,
             None,
             None,
         )?;

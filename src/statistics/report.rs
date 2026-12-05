@@ -151,6 +151,8 @@ pub struct RTCStatsReport {
     entries: HashMap<String, RTCStatsReportEntry>,
     /// Ordered list of entry IDs for iteration.
     order: Vec<String>,
+    /// The `tlsGroup` of each transport object that has one, by the object's id.
+    tls_groups: HashMap<String, String>,
 }
 
 impl RTCStatsReport {
@@ -168,7 +170,14 @@ impl RTCStatsReport {
         Self {
             entries: map,
             order,
+            tls_groups: HashMap::new(),
         }
+    }
+
+    /// The report with the `tlsGroup` of its transport objects, by their ids.
+    pub(crate) fn with_tls_groups(mut self, tls_groups: HashMap<String, String>) -> Self {
+        self.tls_groups = tls_groups;
+        self
     }
 
     /// Returns the number of stats entries in the report.
@@ -225,6 +234,26 @@ impl RTCStatsReport {
             RTCStatsReportEntry::Transport(s) => Some(s),
             _ => None,
         })
+    }
+
+    /// The `tlsGroup` of the transport object `transport_id` (an
+    /// [`RTCTransportStats`]'s `stats.id`): the group of its DTLS handshake's key exchange, by
+    /// the name in the "Description" column of the IANA TLS Supported Groups registry, such as
+    /// `"X25519MLKEM768"`, `"x25519"` or `"secp256r1"` (webrtc-provisional-stats,
+    /// `RTCTransportStats` non-standardized members: "Descriptive name of the group used for
+    /// the encryption"). The DTLS 1.3 key_share group (RFC 8446 section 4.2.8) or the DTLS 1.2
+    /// ECDHE curve (RFC 8422 section 5.4).
+    ///
+    /// `None` before the handshake completes, for an id that is not a transport object of this
+    /// report, and when the handshake had no (EC)DHE exchange (a pre-shared key without one, a
+    /// resumed DTLS 1.2 session): the member is absent.
+    ///
+    /// An accessor rather than a field of [`RTCTransportStats`]: that struct is not
+    /// `#[non_exhaustive]`, so a new field would break code that builds one with a struct
+    /// literal, which the 0.6 line does not do (`docs/semver.md`). Serializing an
+    /// [`RTCTransportStats`] therefore gives no `tlsGroup`; add it from here.
+    pub fn tls_group(&self, transport_id: &str) -> Option<&str> {
+        self.tls_groups.get(transport_id).map(String::as_str)
     }
 
     /// Returns an iterator over all inbound RTP stream stats.

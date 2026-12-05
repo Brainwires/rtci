@@ -58,7 +58,7 @@ WebRTC uses); every row names the code and the test that proves it. From
 
 | Level | Rows that apply | RFC behaviour tested | Tested as the default |
 | --- | ---: | ---: | ---: |
-| MUST | 5231 | 5231 (100.0 %) | 5191 (99.2 %) |
+| MUST | 5233 | 5233 (100.0 %) | 5193 (99.2 %) |
 | SHOULD | 1074 | 1074 (100.0 %) | 1057 (98.4 %) |
 | MAY | 612 | 513 (83.8 %) | 510 (83.3 %) |
 
@@ -565,7 +565,8 @@ that ported code trips over first:
   row / column / 2-D protection, retransmission); ULPFEC (RFC 5109) in RED, as browsers send it for video, through
   `configure_ulpfec` (opt-in, not in the default codecs)
 - **Statistics** - `getStats` per the W3C WebRTC Statistics API, for what a transport measures (members that need an
-  encoder, decoder or playout are left out, not reported as 0)
+  encoder, decoder or playout are left out, not reported as 0); the transport's key exchange group, webrtc-provisional-stats
+  `tlsGroup` (`X25519MLKEM768` by default), through `RTCStatsReport::tls_group`
 - **Interceptors** - Composable RTP/RTCP pipeline: the RTCP session (reports, CNAME, BYE, RFC 3550 / RFC 4585 timing, compound packets), NACK, TWCC and RFC 8888 feedback,
   bandwidth estimation (GCC) with a pacer, the RTP circuit breaker and key-frame requests by default; the jitter buffer, FlexFEC and ULPFEC are opt-in.
   The encoder's target: `register_default_interceptors_with_handles` (`DefaultInterceptorHandles::congestion_control`) or `RTCRtpSender::target_bitrates`
@@ -710,7 +711,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
 `rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.6.5 release); the fuzz crates, the benchmark and the test environment's peers.
+the 0.6.6 release); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 

@@ -43,6 +43,9 @@ pem.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# `test_support::EcdsaTestSigner`: an ECDSA key that signs with the other curve's hash (P-256 /
+# SHA-384, P-384 / SHA-256), which DTLS 1.2 allows and neither built-in provider signs.
+crypto = { workspace = true, features = ["test-support"] }
 criterion.workspace = true
 local-sync.workspace = true
 core_affinity.workspace = true

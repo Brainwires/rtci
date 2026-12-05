@@ -36,6 +36,11 @@ pub mod providers;
 #[cfg(feature = "test-support")]
 pub mod conformance;
 
+/// Test signers the built-in providers do not offer. Not part of the supported API.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support;
+
 /// Deterministic providers for fuzz targets. Gated behind `cfg(fuzzing)`; not part of the
 /// supported API.
 #[cfg(all(

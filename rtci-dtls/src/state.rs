@@ -96,6 +96,10 @@ pub struct State {
     pub(crate) tls13: Option<(crate::dtls13::suite::Suite13, SecretVec)>,
     /// The version negotiated, once a ServerHello has settled it.
     pub(crate) negotiated_version: Option<crate::config::DtlsVersion>,
+    /// The group of the handshake's (EC)DHE key exchange, once it has been computed: the
+    /// key_share group in DTLS 1.3, the ServerKeyExchange curve in DTLS 1.2. `None` without
+    /// one (a PSK without (EC)DHE, a resumed DTLS 1.2 session).
+    pub(crate) key_exchange_group: Option<NamedCurve>,
     /// The DTLS 1.3 handshake resumed a session, or used an external PSK, in place of
     /// certificates (RFC 8446 section 2.2).
     pub(crate) resumed: bool,
@@ -255,6 +259,7 @@ impl State {
             tls13_offer: None,
             tls13: None,
             negotiated_version: None,
+            key_exchange_group: None,
             resumed: false,
             clock: None,
             early_data: vec![],
@@ -513,6 +518,17 @@ impl State {
     /// DTLS 1.3).
     pub fn negotiated_version(&self) -> Option<crate::config::DtlsVersion> {
         self.negotiated_version
+    }
+
+    /// The group of the handshake's key exchange, once the handshake has computed it: in
+    /// DTLS 1.3 the group of the ServerHello's key_share (RFC 8446 section 4.2.8), in DTLS
+    /// 1.2 the named curve of the ServerKeyExchange's ECDHE parameters (RFC 8422 section
+    /// 5.4). `None` when the handshake had no (EC)DHE exchange: a pre-shared key without one
+    /// (DTLS 1.2 PSK suites, DTLS 1.3 psk_ke), a resumed DTLS 1.2 session (RFC 5246 section
+    /// 7.3). [`NamedCurve::iana_name`] gives the name webrtc-provisional-stats reports as
+    /// `tlsGroup`. Not kept by [`marshal_binary`](Self::marshal_binary).
+    pub fn key_exchange_group(&self) -> Option<NamedCurve> {
+        self.key_exchange_group
     }
 
     /// Whether the session's keys are bound to the whole handshake: the extended master secret

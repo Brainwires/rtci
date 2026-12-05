@@ -7,6 +7,173 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-04
+
+A patch release of the 0.6 line with additions only and no API break. DTLS 1.2 verifies an ECDSA
+signature with the curve of the peer's certificate and the hash the peer named, as TLS 1.2
+defines it: a peer whose P-256 key signed with SHA-384 was refused, though both were advertised.
+Applications can hand the engine rcgen's default key (ECDSA P-384 since rcgen 0.14.11, which 0.6.5
+and earlier refused with "Unsupported key_pair"); the engine's own certificates stay on P-256. The
+engine's rustls provider on ring (TURN over TLS, and applications that use `ring_crypto_provider()`)
+sends the X25519 half of its post-quantum X25519MLKEM768 share as a key share of its own, so a TLS
+1.3 server without the hybrid answers at once instead of with a HelloRetryRequest. The stats report
+the transport's key exchange group, webrtc-provisional-stats `tlsGroup` (`X25519MLKEM768` by
+default), through `RTCStatsReport::tls_group`. New API, all additive: `RTCStatsReport::tls_group`,
+`rtci_dtls::state::State::key_exchange_group`, `NamedCurve::iana_name`,
+`ActiveKeyExchange::{classical_component, complete_classical_component}` (provided methods),
+`SignatureScheme::EcdsaP256Sha384`, ECDSA P-384 key import on both providers. Also recorded: the
+DTLS key-erasure process search's exact-range exclusion (shipped in 0.6.2) and its 300-run
+measurement. Audit: 0 MUST and 0 SHOULD rows open.
+
+### Fixed
+
+- **DTLS 1.2 verifies an ECDSA signature with the certificate's curve and the hash the
+  signature_algorithms pair names** (`train/0.6.6`; RFC 5246 section 7.4.1.4.1, RFC 8422 section
+  5.10). In TLS 1.2 an ECDSA pair names the hash only, and the curve is the certificate's, so a
+  P-256 key may sign `(ECDSA, SHA-384)` and a P-384 key `(ECDSA, SHA-256)`. `rtci-dtls`'s
+  verifier took `(ECDSA, SHA-384)` to be P-384 / SHA-384 (the TLS 1.3 meaning) and refused a
+  P-256 peer that signed its ServerKeyExchange or CertificateVerify with SHA-384, and told P-384
+  / SHA-256 apart by the key's length. Now the curve comes from the certificate's
+  SubjectPublicKeyInfo parameters (RFC 5480 section 2.1.1.1; P-256 and P-384, any other refused)
+  and the hash from the pair. `rtci-crypto` gains `SignatureScheme::EcdsaP256Sha384` (the enum is
+  `#[non_exhaustive]`: additive), verified by both built-in providers. A pair is listed in
+  signature_algorithms only if the provider verifies its hash on every curve it verifies ECDSA
+  on (where DTLS 1.2 may be negotiated), so a provider that lacks a combination is never offered
+  it, rather than failing at the signature; with the built-in providers the list is unchanged
+  (ECDSA with SHA-256 and SHA-384; SHA-512 was and stays unlisted). A DTLS 1.2 signing key signs
+  a pair with its own curve and the pair's hash when it supports that (an application key may;
+  the built-in providers' keys sign their curve's hash only, as before). DTLS 1.3 is unchanged:
+  a scheme names curve and hash (RFC 8446 section 4.2.3), and a CertificateVerify that claims
+  `ecdsa_secp384r1_sha384` with a P-256 certificate is refused with decrypt_error. Tests:
+  `rtci-crypto/tests/ecdsa_cross_hash.rs::every_provider_verifies_ecdsa_with_the_other_curves_hash`
+  (RFC 6979 A.2.5 P-256 / SHA-384 and A.2.6 P-384 / SHA-256 "sample" signatures on both providers,
+  refused under the other hash), `rtci-dtls/src/signature_hash_algorithm/tls12_ecdsa_test.rs`
+  (`a_dtls12_ecdsa_signature_is_verified_with_the_certificates_curve_and_the_pairs_hash`,
+  `a_pair_the_provider_cannot_verify_on_every_curve_is_not_listed_for_dtls_1_2`,
+  `the_built_in_providers_list_the_ecdsa_pairs_they_verify_on_every_curve`,
+  `a_tls12_ecdsa_pair_stands_for_its_hash_on_every_curve`),
+  `rtci-dtls/src/dtls13/handshake_test.rs::a_dtls12_ecdsa_key_may_sign_with_the_other_curves_hash`
+  (P-256 / SHA-384 and P-384 / SHA-256 keys at both ends, every pair of providers),
+  `a_dtls13_ecdsa_scheme_that_does_not_match_the_certificates_curve_is_refused`,
+  `tests/dtls12_ecdsa_hash_rtc2rtc.rs::a_p256_key_signing_sha384_connects_over_dtls_1_2` (two
+  peer connections whose P-256 keys sign SHA-384 only, every pair of providers). The signing
+  keys of those tests are `rtci_crypto::test_support::EcdsaTestSigner` (RustCrypto `p256` /
+  `p384`, behind `rtci-crypto`'s `test-support` feature, so the crypto boundary holds): neither
+  built-in provider signs the cross pairs. Mutation (`train-066-mutant-sig-curve`: the
+  verifier maps the pair to the TLS 1.3 scheme again) fails the DTLS 1.2 verification and
+  handshake tests.
+
+- **The engine's rustls provider on ring sends the hybrid's X25519 half as a key share of its
+  own, so a classical-only TLS 1.3 server needs no HelloRetryRequest** (`train/0.6.6`;
+  draft-ietf-tls-hybrid-design section 3.2, draft-ietf-tls-ecdhe-mlkem section 3.1, RFC 8446
+  sections 4.1.4 and 4.2.8). `rtci_dtls::rustls_provider::ring_crypto_provider()` (TURN over TLS
+  and `stuns:` on the default build, and applications that take it for their own TLS) offered
+  X25519MLKEM768 first with its share alone: rustls sends one presumptive share unless the hybrid
+  names its classical component, so a server without the hybrid answered with a
+  HelloRetryRequest for X25519, a round trip and a wasted key exchange on every connection.
+  The group now implements rustls's `ActiveKeyExchange::hybrid_component` and
+  `complete_hybrid_component` as rustls's own aws-lc-rs X25519MLKEM768 does: the ClientHello
+  carries the hybrid's share (1216 bytes) and then an X25519 share that is the hybrid's X25519
+  public key (rustls puts it in once, for the X25519 group of the provider's list), and a server
+  that takes X25519 is answered with the X25519 key alone, the ML-KEM key dropped (and erased).
+  A server with the hybrid still gets it. `rtci-crypto`'s `ActiveKeyExchange` gains the provided
+  methods `classical_component` and `complete_classical_component` (defaults: `None` and a
+  refusal; implemented by the ring provider's hybrid), an addition a downstream provider
+  compiles unchanged against (`docs/crypto-provider-decisions.md`, "Key shares";
+  `docs/key-erasure.md`). Tests:
+  `rtci-dtls/src/rustls_provider/rustls_provider_test.rs::a_classical_only_server_needs_no_hello_retry_request`
+  (an in-memory rustls client on `ring_crypto_provider()` against a classical-only server: TLS
+  1.3, X25519, `HandshakeKind::Full` at both ends; against a hybrid server: X25519MLKEM768,
+  `Full`), `the_client_hello_carries_the_hybrid_and_the_x25519_share` (the ClientHello's
+  key_share, parsed: `[(0x11ec, 1216), (0x001d, 32)]`, the second equal to the last 32 bytes of
+  the first), `the_hybrid_offers_its_x25519_half_as_a_share_of_its_own` (agrees with ring's
+  X25519 server),
+  `rtci-crypto/tests/ring_hybrid_kat.rs::the_ring_hybrid_classical_component_is_its_x25519_half`
+  (RFC 7748 section 6.1 through the seeded seam), and
+  `src/peer_connection/turn_tls/turn_tls_test.rs::the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first`,
+  `turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid` (now two shares and
+  no HelloRetryRequest on ring as on aws-lc-rs). Mutation (`train-066-mutant-hybrid-share`:
+  `hybrid_component` returns `None`) fails `a_classical_only_server_needs_no_hello_retry_request`,
+  `the_client_hello_carries_the_hybrid_and_the_x25519_share`,
+  `the_hybrid_offers_its_x25519_half_as_a_share_of_its_own` and the two TURN-over-TLS tests.
+
+- **ECDSA P-384 certificate keys are accepted, so rcgen's default key works**
+  (`train/0.6.6`; RFC 8446 section 4.2.3, RFC 5246 section 7.4.1.4.1, RFC 8422 section 5.1.1).
+  rcgen 0.14.11 (2026-12-04) changed `KeyPair::generate()` from P-256 to P-384, and
+  `rtci_dtls::crypto::CryptoPrivateKey::from_key_pair` and `RTCCertificate::from_key_pair`
+  refused anything but Ed25519, P-256 and RSA ("Unsupported key_pair"), so an application that
+  made its key with rcgen's default could not use it (0.6.5 fixed the engine's own certificates by
+  naming P-256; this fixes the keys applications bring). Both built-in providers now import an
+  ECDSA P-384 PKCS#8 key (`CryptoAlgorithm::SigningKeyImport(EcdsaP384Sha384)`) and sign
+  `ecdsa_secp384r1_sha384` with it, and both `from_key_pair` accept it. Nothing changes on the
+  wire: the DTLS 1.2 signature_algorithms and DTLS 1.3 signature_algorithms lists already offered
+  ECDSA / SHA-384 right after ECDSA / SHA-256, and a P-384 key signs that pair only. The
+  fingerprint is the certificate's SHA-256 hash (followed, as for any certificate signed with
+  SHA-384, by a SHA-384 one: RFC 8122 section 5). Generation stays on P-256: the engine's
+  self-signed certificates and `SigningKeyGeneration` are unchanged (RFC 8827 section 6.5).
+  No API change beyond the accepted key (`docs/crypto-provider-decisions.md`). Tests:
+  `rtci-crypto/tests/ecdsa_p384_import.rs::every_provider_imports_and_signs_with_an_ecdsa_p384_key`
+  (each provider imports a P-384 PKCS#8 key, signs, and each verifies the other's signature),
+  `rtci-dtls/src/dtls13/handshake_test.rs::a_p384_certificate_signs_dtls_1_3_and_1_2` (every
+  pair of providers), `tests/dtls_p384_certificate_rtc2rtc.rs::p384_certificates_connect_over_dtls_1_3_and_1_2`
+  (two peer connections with P-384 certificates, every pair of providers, DTLS 1.3 and 1.2),
+  `rcgen_default_and_p384_key_pairs_are_accepted` (rcgen's default key through both
+  `from_key_pair`; the first fingerprint is SHA-256 over the DER). No browser test: the test
+  environment's browser cells use the engine's own P-256 certificate. Mutation
+  (`train-066-mutant-p384`: the providers' P-384 import removed again) fails the four tests.
+
+### Testing
+
+- **The DTLS key-erasure process search excludes the thread stacks by exact range, not by
+  `/proc/self/maps` line** (`fix/maps-merge`, 114aa499e; the code shipped in 0.6.2 without an
+  entry, this records it and its measurement). `tests/dtls_secret_erasure.rs` left out the whole
+  maps line holding the searching thread's stack and excused every hit in the line holding the
+  worker's; qemu-user's emulated maps joins neighbouring mappings with the same permissions,
+  so on master run 46921082127 the no-AES-NI cell's control missed the live exported keying
+  material. Both stacks now come from `pthread_getattr_np` and are handled by exact range, an
+  unreadable chunk is re-read page by page and reported (`UNREADABLE`), and a `MERGED` line
+  says when a stack's maps line holds more than the stack. Measurement, run 47119106974
+  (`scripts/dev/maps-merge-reps.sh`, GitHub-hosted Ubuntu 26.04, qemu with that cell's CPU, 300
+  repetitions at the base 0cb2a7913 and at the fix): base 300 of 300 passed, fix 300 of 300
+  passed with no unreadable page, and all 300 fix runs printed `MERGED` (in the run whose lines
+  the log kept, the maps line holding the searching thread's 2 MiB stack spanned 5 MiB with the
+  worker's stack inside it, so the old search searched neither). The fix removes those false
+  exclusions and
+  finds no residue in what they hid (no new failure); the original miss did not recur in 300
+  base runs. `docs/key-erasure.md`, "What the tests look at".
+
+### Added
+
+- **The transport's key exchange group in the stats: webrtc-provisional-stats
+  `RTCTransportStats.tlsGroup`** (`train/0.6.6`). "Descriptive name of the group used for the
+  encryption, as defined in the "Description" column of the IANA TLS Supported Groups registry"
+  (webrtc-provisional-stats editor's draft, `RTCTransportStats` non-standardized members; added
+  to webrtc-stats by w3c/webrtc-stats#355 for #279 and moved to the provisional document with the
+  other unimplemented members by #622). In DTLS 1.3 the group of the ServerHello's key_share
+  (RFC 8446 section 4.2.8: `X25519MLKEM768` by default on both built-in providers, a classical
+  group where either end has the post-quantum share off), in DTLS 1.2 the ECDHE curve of the
+  ServerKeyExchange (RFC 8422 section 5.4: `secp256r1` by default); absent without an (EC)DHE
+  exchange (a pre-shared key without one, a resumed DTLS 1.2 session) and before the handshake.
+  The names are the registry's exactly: `x25519` is lower case there, `X25519MLKEM768`,
+  `secp256r1` and `secp384r1` are as written. API, all additions (`cargo semver-checks` minor):
+  `RTCStatsReport::tls_group(transport_id) -> Option<&str>`, `rtci_dtls::state::State::key_exchange_group()`
+  and `NamedCurve::iana_name()`. An accessor on the report rather than a field of
+  `RTCTransportStats`, because that struct is not `#[non_exhaustive]` and has only public
+  fields: a new field would break code that builds one with a struct literal
+  (`constructible_struct_adds_field`), which the 0.6 line does not do; serializing an
+  `RTCTransportStats` therefore gives no `tlsGroup` (the interop peer adds it from the report).
+  The stream driver has no transport stats of its own, so nothing changes there. Tests:
+  `rtci-dtls/src/dtls13/handshake_test.rs::the_key_exchange_group_is_the_one_the_handshake_used`
+  (each built-in provider: DTLS 1.3 hybrid at both ends; the post-quantum share off at the client
+  and at the server, P-256 at both ends; DTLS 1.2, P-256; none before the handshake),
+  `tests/dtls13_peer_connections.rs::each_side_reports_the_key_exchange_group` (two peer
+  connections on every pair of built-in providers report `X25519MLKEM768` under DTLS 1.3 and
+  `secp256r1` under DTLS 1.2, nothing before the handshake),
+  `src/peer_connection/handler/dtls/tls_version_test.rs::handshake_completion_reports_the_tls_version_as_server_hello_hex`
+  (the names, and an empty member without a group). Mutation (`train-066-mutant-group`: the
+  association reports the group it offered first in place of the one the handshake used) fails
+  `the_key_exchange_group_is_the_one_the_handshake_used`.
+
 ## [0.6.5] - 2026-12-04
 
 A patch release of the 0.6 line: post-quantum key exchange on the default build, and no API break.

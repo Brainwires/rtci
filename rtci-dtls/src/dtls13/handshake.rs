@@ -527,7 +527,9 @@ impl Conn13 {
                     .into_iter()
                     .find(|keypair| keypair.curve as u16 == group)
                     .ok_or_else(|| illegal(Error::ErrInvalidNamedCurve))?;
-                keypair.complete(key_exchange).map_err(illegal)?
+                let secret = keypair.complete(key_exchange).map_err(illegal)?;
+                self.key_exchange_group = Some(keypair.curve);
+                secret
             }
             // psk_ke: the (EC)DHE input of the key schedule is zeros (RFC 8446 section 7.1).
             None if psk.is_some() => {
@@ -1100,6 +1102,7 @@ impl Conn13 {
                 .group
                 .respond_with_crypto(self.provider.crypto(), client_share)
                 .map_err(illegal)?;
+            self.key_exchange_group = Some(negotiated.group);
             (Some(share), secret)
         };
 
