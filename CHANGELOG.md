@@ -39,8 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `a_dtls13_ecdsa_scheme_that_does_not_match_the_certificates_curve_is_refused`,
   `tests/dtls12_ecdsa_hash_rtc2rtc.rs::a_p256_key_signing_sha384_connects_over_dtls_1_2` (two
   peer connections whose P-256 keys sign SHA-384 only, every pair of providers). The signing
-  keys of those tests are RustCrypto `p256` / `p384` (dev-dependencies of `rtci-dtls` and `rtci`):
-  neither built-in provider signs the cross pairs. Mutation (`train-066-mutant-sig-curve`: the
+  keys of those tests are `rtci_crypto::test_support::EcdsaTestSigner` (RustCrypto `p256` /
+  `p384`, behind `rtci-crypto`'s `test-support` feature, so the crypto boundary holds): neither
+  built-in provider signs the cross pairs. Mutation (`train-066-mutant-sig-curve`: the
   verifier maps the pair to the TLS 1.3 scheme again) fails the DTLS 1.2 verification and
   handshake tests.
 
