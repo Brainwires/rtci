@@ -69,6 +69,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responder has (`in_pacer`, 20 ms). Test:
   `rtci-interceptor/tests/nack_retransmission_rate.rs::repairs_sent_before_a_collapse_leave_the_window_to_the_repairs_after_it`.
   Performance: nack-first-at-once
+- **A key-frame request from the receiver drops the repairs still waiting for room**
+  (`fix/nack-reordering`; RFC 4585 6.3.1, RFC 5104 4.3.1, RFC 4588 section 7). A PLI or FIR
+  says the receiver decodes the video stream again from the next key frame, so the packets it
+  asked for before are of no use to it; the NACK responder now drops a video stream's requests
+  still waiting for room in the rate limit when it reads one for that stream (section 7: the
+  sender may "selectively retransmit only the packets that it deems important").
+  Retransmissions already sent and the send buffer are untouched. Without it the room the
+  window had after a collapse went, oldest first, to repairs of frames the receiver had given
+  up, sent into a queue still full, before the key frame's (`cap/nopacer/gap300/up/q100/rl0`,
+  seeds 1-20: runs with one more key frame 3 -> 1, run 47524235349 against 142f0258a).
+  libwebrtc's sender keeps no such queue (it retransmits when the NACK is read, or not at
+  all). **Decided against:** the same at the receiver, the NACK generator ending its requests
+  for the packets up to the newest received when this endpoint sends a PLI or FIR (an
+  implicit horizon). Measured it made the cell worse (19 of 20 runs with one more key frame,
+  run 47524242275): a key frame can already be on its way when the application's request
+  leaves (here the sender's own, asked for when the responder gave a collapsed backlog up,
+  `LocalKeyFrameRequest::RepairGivenUp`), and the packets of it lost before the request,
+  numbered below the newest received, were then never asked for. libwebrtc ends those
+  requests only once the key frame is continuous (`NackRequester::ClearUpTo` from
+  `RtpVideoStreamReceiver2::FrameContinuous`, `video/rtp_video_stream_receiver2.cc:1679-1689`
+  @ a222406d), which a codec-agnostic generator cannot see; an application that can tells it
+  with `NackControl::Horizon`. Test:
+  `rtci-interceptor/tests/nack_retransmission_rate.rs::a_key_frame_request_drops_the_requests_waiting_for_room`.
+  Performance: nack-first-at-once
 
 ### Added
 

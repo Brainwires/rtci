@@ -1418,6 +1418,21 @@ impl NackResponderInterceptor {
         }
     }
 
+    /// Drops the requests of the video stream `ssrc` that wait for room.
+    fn drop_waiting_requests(&mut self, ssrc: u32) {
+        if !self.streams.get(&ssrc).is_some_and(|stream| stream.video) {
+            return;
+        }
+        let mut index = 0;
+        while let Some(entry) = self.pending.get(index) {
+            if entry.ssrc == ssrc {
+                self.remove_pending(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     fn remove_pending(&mut self, index: usize) {
         if let Some(entry) = self.pending.remove(index) {
             self.pending_asked
@@ -2882,6 +2897,26 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackResponderInterceptor {
                     .downcast_ref::<rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack>()
                 {
                     self.handle_nack(now, nack);
+                }
+                // A key-frame request (PLI, RFC 4585 6.3.1; FIR, RFC 5104 4.3.1): the receiver
+                // decodes the video stream again from the next key frame, and the packets it
+                // asked for before are of no use to it (RFC 4588 7: the sender may "selectively
+                // retransmit only the packets that it deems important"). Those still waiting
+                // for room are dropped, so the room goes to the key frame's repairs.
+                let any = rtcp_packet.as_any();
+                let ssrcs: Vec<u32> = if let Some(pli) = any
+                    .downcast_ref::<rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+                {
+                    vec![pli.media_ssrc]
+                } else if let Some(fir) = any
+                    .downcast_ref::<rtcp::payload_feedbacks::full_intra_request::FullIntraRequest>()
+                {
+                    fir.fir.iter().map(|entry| entry.ssrc).collect()
+                } else {
+                    Vec::new()
+                };
+                for ssrc in ssrcs {
+                    self.drop_waiting_requests(ssrc);
                 }
             }
         }
