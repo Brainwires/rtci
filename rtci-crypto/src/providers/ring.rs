@@ -744,6 +744,30 @@ impl ActiveKeyExchange for RingHybridKeyExchange {
         .map_err(|_| CryptoError::InvalidPublicKey)?;
         Ok(SecretVec::new(std::mem::take(&mut *secret)))
     }
+
+    /// The X25519 half: its public key is the last 32 bytes of the share
+    /// (draft-ietf-tls-ecdhe-mlkem section 3.1), and the same key answers a peer that chose
+    /// X25519 alone (draft-ietf-tls-hybrid-design section 3.2).
+    fn classical_component(&self) -> Option<(KeyExchangeAlgorithm, &[u8])> {
+        Some((
+            KeyExchangeAlgorithm::X25519,
+            &self.share[ML_KEM_768_ENCAPSULATION_KEY_LEN..],
+        ))
+    }
+
+    /// X25519 with the peer's X25519 public key; the ML-KEM decapsulation key is dropped
+    /// unused, which erases it.
+    fn complete_classical_component(
+        self: Box<Self>,
+        peer_x25519: &[u8],
+    ) -> Result<SecretVec, CryptoError> {
+        let this = *self;
+        let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_x25519);
+        agreement::agree_ephemeral(this.x25519.into_inner(), &peer, |x25519_secret| {
+            SecretVec::new(x25519_secret.to_vec())
+        })
+        .map_err(|_| CryptoError::InvalidPublicKey)
+    }
 }
 
 enum RingSigningKeyKind {

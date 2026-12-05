@@ -97,6 +97,12 @@ seed, the encapsulation randomness and the hybrid secret being assembled are `Ze
 buffers, and `ml-kem`'s shared-key value is overwritten as soon as it is copied out
 (`RingHybridKeyExchange`, `rtci-crypto/src/providers/ring.rs`). Measured:
 `ring_key_object_erasure.rs::ring_hybrid_decapsulation_key_and_shared_secret_are_erased`.
+Since 0.6.6 a TLS client may complete the X25519 half alone, when the server chose the X25519
+share it sent beside the hybrid's (`complete_classical_component`, for rustls's
+`complete_hybrid_component`): the X25519 key leaves its `ErasedOnDrop` through `into_inner` as in
+`complete`, the X25519 secret goes straight into a `SecretVec`, and the unused decapsulation
+key is dropped, which overwrites it as above. The erasure test covers `complete`; this path holds
+no secret that `complete` does not.
 
 ## SRTP keys on the stack: what is guaranteed, and how it is known
 

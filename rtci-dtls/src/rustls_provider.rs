@@ -12,9 +12,11 @@
 //! default build's TLS 1.3 offers a
 //! key exchange whose confidentiality does not rest on X25519 alone, as its DTLS 1.3 does.
 //!
-//! The hybrid is offered first and alone in the ClientHello (rustls sends one presumptive key
-//! share, that of the first group): a server without it answers with a HelloRetryRequest for a
-//! group it has, and the handshake completes on that one (RFC 8446 section 4.1.4).
+//! The ClientHello carries two key shares: the hybrid's, and an X25519 share that is the X25519
+//! half of the hybrid's (rustls's `ActiveKeyExchange::hybrid_component`, as its own aws-lc-rs
+//! group does; the key reuse draft-ietf-tls-hybrid-design section 3.2 permits). A server without
+//! the hybrid takes the X25519 share at once, with no HelloRetryRequest (RFC 8446 section
+//! 4.1.4); one that has neither group asks for another with a HelloRetryRequest.
 
 use crate::crypto_provider::{self as crypto, KeyExchangeAlgorithm, RTCCrypto, RTCRandom};
 use rustls::crypto::{
@@ -78,9 +80,15 @@ impl SupportedKxGroup for RingX25519MlKem768 {
             .start_key_exchange(KeyExchangeAlgorithm::X25519MlKem768)
             .map_err(kx_error)?;
         let share = exchange.public_key().to_vec();
+        // The X25519 half, which rustls offers as a key share of its own.
+        let classical = match exchange.classical_component() {
+            Some((KeyExchangeAlgorithm::X25519, share)) => Some(share.to_vec()),
+            _ => None,
+        };
         Ok(Box::new(ActiveRingX25519MlKem768 {
             exchange: Mutex::new(Some(exchange)),
             share,
+            classical,
         }))
     }
 
@@ -115,17 +123,44 @@ impl SupportedKxGroup for RingX25519MlKem768 {
 struct ActiveRingX25519MlKem768 {
     exchange: Mutex<Option<Box<dyn crypto::ActiveKeyExchange>>>,
     share: Vec<u8>,
+    /// The X25519 public key inside `share`: the classical component.
+    classical: Option<Vec<u8>>,
+}
+
+impl ActiveRingX25519MlKem768 {
+    fn take(&self) -> Result<Box<dyn crypto::ActiveKeyExchange>, Error> {
+        self.exchange
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .ok_or_else(|| Error::General("X25519MLKEM768 completed twice".into()))
+    }
 }
 
 impl ActiveKeyExchange for ActiveRingX25519MlKem768 {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
-        let exchange = self
-            .exchange
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-            .ok_or_else(|| Error::General("X25519MLKEM768 completed twice".into()))?;
-        let secret = exchange.complete(peer_pub_key).map_err(kx_error)?;
+        let secret = self.take()?.complete(peer_pub_key).map_err(kx_error)?;
+        Ok(SharedSecret::from(secret.into_bytes()))
+    }
+
+    /// The X25519 half of the share, which rustls sends as the client's X25519 key share
+    /// when X25519 is one of the provider's groups (it is: `RING_KX_GROUPS`), so a server
+    /// without the hybrid needs no HelloRetryRequest.
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        self.classical
+            .as_deref()
+            .map(|share| (NamedGroup::X25519, share))
+    }
+
+    /// The server chose X25519: the agreement with the X25519 half alone.
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<SharedSecret, Error> {
+        let secret = self
+            .take()?
+            .complete_classical_component(peer_pub_key)
+            .map_err(kx_error)?;
         Ok(SharedSecret::from(secret.into_bytes()))
     }
 

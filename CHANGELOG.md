@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The engine's rustls provider on ring sends the hybrid's X25519 half as a key share of its
+  own, so a classical-only TLS 1.3 server needs no HelloRetryRequest** (`train/0.6.6`;
+  draft-ietf-tls-hybrid-design section 3.2, draft-ietf-tls-ecdhe-mlkem section 3.1, RFC 8446
+  sections 4.1.4 and 4.2.8). `rtci_dtls::rustls_provider::ring_crypto_provider()` (TURN over TLS
+  and `stuns:` on the default build, and applications that take it for their own TLS) offered
+  X25519MLKEM768 first with its share alone: rustls sends one presumptive share unless the hybrid
+  names its classical component, so a server without the hybrid answered with a
+  HelloRetryRequest for X25519, a round trip and a wasted key exchange on every connection.
+  The group now implements rustls's `ActiveKeyExchange::hybrid_component` and
+  `complete_hybrid_component` as rustls's own aws-lc-rs X25519MLKEM768 does: the ClientHello
+  carries the hybrid's share (1216 bytes) and then an X25519 share that is the hybrid's X25519
+  public key (rustls puts it in once, for the X25519 group of the provider's list), and a server
+  that takes X25519 is answered with the X25519 key alone, the ML-KEM key dropped (and erased).
+  A server with the hybrid still gets it. `rtci-crypto`'s `ActiveKeyExchange` gains the provided
+  methods `classical_component` and `complete_classical_component` (defaults: `None` and a
+  refusal; implemented by the ring provider's hybrid), an addition a downstream provider
+  compiles unchanged against (`docs/crypto-provider-decisions.md`, "Key shares";
+  `docs/key-erasure.md`). Tests:
+  `rtci-dtls/src/rustls_provider/rustls_provider_test.rs::a_classical_only_server_needs_no_hello_retry_request`
+  (an in-memory rustls client on `ring_crypto_provider()` against a classical-only server: TLS
+  1.3, X25519, `HandshakeKind::Full` at both ends; against a hybrid server: X25519MLKEM768,
+  `Full`), `the_client_hello_carries_the_hybrid_and_the_x25519_share` (the ClientHello's
+  key_share, parsed: `[(0x11ec, 1216), (0x001d, 32)]`, the second equal to the last 32 bytes of
+  the first), `the_hybrid_offers_its_x25519_half_as_a_share_of_its_own` (agrees with ring's
+  X25519 server),
+  `rtci-crypto/tests/ring_hybrid_kat.rs::the_ring_hybrid_classical_component_is_its_x25519_half`
+  (RFC 7748 section 6.1 through the seeded seam), and
+  `src/peer_connection/turn_tls/turn_tls_test.rs::the_turn_tls_provider_offers_the_hybrid_post_quantum_group_first`,
+  `turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid` (now two shares and
+  no HelloRetryRequest on ring as on aws-lc-rs). Mutation (`train-066-mutant-hybrid-share`:
+  `hybrid_component` returns `None`) fails `a_classical_only_server_needs_no_hello_retry_request`,
+  `the_client_hello_carries_the_hybrid_and_the_x25519_share`,
+  `the_hybrid_offers_its_x25519_half_as_a_share_of_its_own` and the two TURN-over-TLS tests.
+
 ### Added
 
 - **The transport's key exchange group in the stats: webrtc-provisional-stats
