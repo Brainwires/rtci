@@ -4,7 +4,7 @@
 
 use rtci_interceptor::{
     Attribute, AttributedPacket, Interceptor, NACK_SUGGESTED_MAX_NACKS_PER_PACKET,
-    NACK_SUGGESTED_MAX_PACKET_AGE, NackGeneratorBuilder, NackResponderBuilder, Packet,
+    NACK_SUGGESTED_MAX_PACKET_AGE, NackControl, NackGeneratorBuilder, NackResponderBuilder, Packet,
     RTCPFeedback, Registry, RtcpSessionEvent, Slot, StreamInfo, TaggedPacket,
 };
 use rtcp::transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack};
@@ -55,13 +55,31 @@ fn generator(builder: NackGeneratorBuilder) -> impl Interceptor {
     chain
 }
 
-/// Receives 1 and 3 at `base` (2 is missing) and returns, for each of `ticks` NACK cycles,
-/// whether 2 was asked for.
+/// Receives 1 and 3 at `base` (2 is missing) and returns whether 2 was asked for at once, on
+/// the packet that revealed the gap (RFC 4585 3.5.2), then for each of `ticks` NACK cycles.
 fn requests(chain: &mut impl Interceptor, base: Instant, ticks: u32) -> Vec<bool> {
     chain.handle_read(rtp(base, 1)).unwrap();
     chain.handle_read(rtp(base, 3)).unwrap();
     while chain.poll_read().is_some() {}
-    cycles(chain, base, 1..=ticks)
+    let mut asked = vec![written_nacks(chain).contains(&2)];
+    asked.extend(cycles(chain, base, 1..=ticks));
+    asked
+}
+
+/// The sequence numbers the NACKs waiting for `poll_write` ask for (of [`SSRC`]).
+fn written_nacks(chain: &mut impl Interceptor) -> Vec<u16> {
+    let mut asked = vec![];
+    while let Some(tagged) = chain.poll_write() {
+        if let Packet::Rtcp(packets) = tagged.message.packet {
+            for packet in packets {
+                if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
+                    assert_eq!(SSRC, nack.media_ssrc);
+                    asked.extend(nack.nacks.iter().flat_map(|p| p.packet_list()));
+                }
+            }
+        }
+    }
+    asked
 }
 
 fn cycles(
@@ -94,7 +112,8 @@ fn count(asked: &[bool]) -> usize {
 
 /// RFC 4588 Appendix A: a receiver may limit how often it asks for one packet. With a limit
 /// of ten requests (`NACK_SUGGESTED_MAX_NACKS_PER_PACKET`; libwebrtc's is 100), it gives the
-/// packet up after the tenth.
+/// packet up after the tenth: the one made at once and nine cycles' (a round trip apart, the
+/// 100 ms assumed before one is measured).
 #[test]
 fn a_lost_packet_is_asked_for_ten_times_then_given_up() {
     let mut chain = generator(
@@ -115,7 +134,7 @@ fn a_lost_packet_is_not_asked_for_past_its_age() {
             .with_max_packet_age(Some(Duration::from_millis(500))),
     );
     let asked = requests(&mut chain, Instant::now(), 50);
-    // Found missing at the first cycle, asked for then and for the half second after.
+    // Found missing at once, asked for then and for the half second after.
     assert_eq!(6, count(&asked));
     assert!(asked[..6].iter().all(|asked| *asked));
 
@@ -134,7 +153,8 @@ fn a_lost_packet_is_not_asked_for_past_its_age() {
 fn by_default_a_lost_packet_is_asked_for_while_it_is_missing() {
     let mut chain = generator(NackGeneratorBuilder::new());
     let asked = requests(&mut chain, Instant::now(), 50);
-    assert_eq!(50, count(&asked));
+    // At once, then at each cycle: a round trip (100 ms assumed) after the last request.
+    assert_eq!(51, count(&asked));
 }
 
 /// The limits can be lifted: the request repeats for as long as the packet is missing.
@@ -145,7 +165,7 @@ fn without_limits_the_request_repeats() {
             .with_max_nacks_per_packet(0)
             .with_max_packet_age(None),
     );
-    assert_eq!(50, count(&requests(&mut chain, Instant::now(), 50)));
+    assert_eq!(51, count(&requests(&mut chain, Instant::now(), 50)));
 }
 
 /// RFC 4588 6.3: "the timer value shall be based on the observed round-trip time": a packet
@@ -158,7 +178,8 @@ fn a_repeated_request_waits_for_a_round_trip() {
             .with_max_packet_age(None)
             .with_round_trip_time(Duration::from_millis(250)),
     );
-    let asked = requests(&mut chain, Instant::now(), 10);
+    // At once, then at the first cycle 250 ms after each request.
+    let asked = requests(&mut chain, Instant::now(), 9);
     assert_eq!(
         vec![
             true, false, false, true, false, false, true, false, false, true
@@ -176,8 +197,9 @@ fn the_measured_round_trip_time_paces_the_requests() {
             .with_max_packet_age(None),
     );
     let base = Instant::now();
+    // Before a measurement, the 100 ms assumed (`NACK_DEFAULT_ROUND_TRIP_TIME`).
     let asked = requests(&mut chain, base, 3);
-    assert_eq!(vec![true, true, true], asked);
+    assert_eq!(vec![true, true, true, true], asked);
 
     chain
         .handle_read(TaggedPacket {
@@ -208,13 +230,14 @@ fn the_first_request_waits_out_the_reordering_allowance() {
     };
     let mut chain = generator(builder());
     let asked = requests(&mut chain, Instant::now(), 4);
-    // Missing at the first cycle, 200 ms old at the third.
-    assert_eq!(vec![false, false, true, true], asked);
+    // Missing from the start, not asked for at once nor at the first cycle; 200 ms old at the
+    // second.
+    assert_eq!(vec![false, false, true, true, true], asked);
 
     // A packet that was only late is never asked for.
     let mut chain = generator(builder());
     let base = Instant::now();
-    assert_eq!(vec![false], requests(&mut chain, base, 1));
+    assert_eq!(vec![false, false], requests(&mut chain, base, 1));
     chain
         .handle_read(rtp(base + Duration::from_millis(150), 2))
         .unwrap();
@@ -309,26 +332,23 @@ fn asked_at(
 
 /// RFC 4588 6.3: the first request is delayed "to allow for reordering". The generator learns
 /// how much a stream reorders: after 2 came 60 ms behind 3, a later gap (5) is not asked for
-/// at the cycle that first finds it missing, only once 75 ms (60 ms and a quarter) have passed
-/// since; a packet that the path only reordered is then never asked for. Without that
-/// history (a fresh generator), the gap is asked for at once.
+/// when it is found, only once 75 ms (60 ms and a quarter) have passed since; a packet that the
+/// path only reordered is then never asked for. Without that history (a fresh generator), a
+/// gap is asked for at once. The stream has RTX: 2, asked for at once, still counts as
+/// reordered when it comes unrepaired (its retransmission would come as one).
 #[test]
 fn a_stream_that_reorders_has_its_gaps_asked_for_after_its_reordering() {
-    let feed = |chain: &mut dyn FnMut(Instant, u16), base: Instant| {
-        chain(base, 1);
-        chain(base, 3);
-        chain(base + Duration::from_millis(60), 2);
-    };
     let builder = || NackGeneratorBuilder::new().with_max_packet_age(None);
 
     let base = Instant::now();
-    let mut chain = generator(builder());
-    feed(
-        &mut |now, seq| {
-            chain.handle_read(rtp(now, seq)).unwrap();
-        },
-        base,
-    );
+    let mut chain = generator_rtx(builder());
+    chain.handle_read(rtp(base, 1)).unwrap();
+    chain.handle_read(rtp(base, 3)).unwrap();
+    while chain.poll_read().is_some() {}
+    assert_eq!(vec![2], written_nacks(&mut chain), "no history: at once");
+    chain
+        .handle_read(rtp(base + Duration::from_millis(60), 2))
+        .unwrap();
     while chain.poll_read().is_some() {}
     assert_eq!(vec![Vec::<u16>::new()], asked_at(&mut chain, base, 1..=1));
     for seq in [4, 6] {
@@ -337,16 +357,17 @@ fn a_stream_that_reorders_has_its_gaps_asked_for_after_its_reordering() {
             .unwrap();
     }
     while chain.poll_read().is_some() {}
-    // Found missing at 200 ms, asked for at 300 ms (100 ms later, past 75 ms).
+    assert!(written_nacks(&mut chain).is_empty(), "5 is held back");
+    // Found missing at 150 ms, due at 225 ms: asked for at the first look after (300 ms).
     assert_eq!(
         vec![vec![], vec![5]],
         asked_at(&mut chain, base, 2..=3),
-        "the learned allowance holds the first request back one cycle"
+        "the learned allowance holds the first request back"
     );
 
     // The retransmission of 5 arrives (it says nothing about reordering).
     chain
-        .handle_read(rtp(base + Duration::from_millis(310), 5))
+        .handle_read(retransmitted(rtp(base + Duration::from_millis(310), 5)))
         .unwrap();
     // A late packet within the allowance is never asked for.
     chain
@@ -356,6 +377,7 @@ fn a_stream_that_reorders_has_its_gaps_asked_for_after_its_reordering() {
         .handle_read(rtp(base + Duration::from_millis(350), 9))
         .unwrap();
     while chain.poll_read().is_some() {}
+    assert!(written_nacks(&mut chain).is_empty(), "8 is held back");
     assert_eq!(vec![Vec::<u16>::new()], asked_at(&mut chain, base, 4..=4));
     chain
         .handle_read(rtp(base + Duration::from_millis(420), 8))
@@ -367,11 +389,228 @@ fn a_stream_that_reorders_has_its_gaps_asked_for_after_its_reordering() {
         .collect();
     assert!(!later.contains(&8), "8 came 70 ms late: {later:?}");
 
-    // Without reordering seen, the first cycle asks.
-    let mut chain = generator(builder());
+    // Without reordering seen, a gap is asked for at once.
+    let mut chain = generator_rtx(builder());
     for seq in [4, 6] {
         chain.handle_read(rtp(base, seq)).unwrap();
     }
     while chain.poll_read().is_some() {}
-    assert_eq!(vec![vec![5]], asked_at(&mut chain, base, 1..=1));
+    assert_eq!(vec![5], written_nacks(&mut chain));
+}
+
+/// The RTX payload type of [`stream_info_rtx`].
+const RTX_PAYLOAD_TYPE: u8 = 97;
+
+/// [`stream_info`] with an RTX stream (RFC 4588).
+fn stream_info_rtx() -> StreamInfo {
+    StreamInfo {
+        ssrc_rtx: Some(0x5678),
+        payload_type_rtx: Some(RTX_PAYLOAD_TYPE),
+        ..stream_info()
+    }
+}
+
+fn generator_rtx(builder: NackGeneratorBuilder) -> impl Interceptor {
+    generator_for(builder, stream_info_rtx())
+}
+
+fn generator_for(builder: NackGeneratorBuilder, info: StreamInfo) -> impl Interceptor {
+    let mut chain = Registry::new()
+        .with(Slot::NackGenerator, builder.build())
+        .build();
+    chain.bind_remote_stream(&info);
+    chain
+}
+
+/// `packet` as the peer connection hands a retransmission to the chain: rewritten from RTX
+/// into the original, with what it was on the wire (`Attribute::Retransmitted`).
+fn retransmitted(mut packet: TaggedPacket) -> TaggedPacket {
+    let Packet::Rtp(ref rtp) = packet.message.packet else {
+        unreachable!("an RTP packet")
+    };
+    let sequence_number = rtp.header.sequence_number;
+    packet.message.add(Attribute::Retransmitted {
+        ssrc: 0x5678,
+        sequence_number: sequence_number.wrapping_add(1000),
+    });
+    packet
+}
+
+/// How a retransmission reaches the generator in [`the_next_loss_after_a_late_retransmission`].
+#[derive(Clone, Copy, Debug)]
+enum Repair {
+    /// Rewritten from RTX before the chain (`Attribute::Retransmitted`), as the peer
+    /// connection hands it on.
+    Rewritten,
+    /// Still on the RTX payload type, on the media SSRC.
+    OnRtxPayloadType,
+    /// The original packet again, on a stream without RTX.
+    Original,
+}
+
+/// The sequence ParolNet's deterministic simulation found (run 47500210344: NACKs at 5 to 9
+/// a second, then none for ten seconds, every loss a PLI). A video stream, a packet every
+/// 20 ms; 2 is lost and asked for at once; the receiving application gives it up 300 ms
+/// later (its sample builder's bound) and moves its horizon past it (`NackControl::Horizon`),
+/// so the generator stops asking for it; then its retransmission arrives, 300 ms after its gap
+/// opened. Returns what the generator asked for at once on the packet that revealed the next
+/// loss (40, missing when 41 arrives).
+///
+/// RFC 4588 6.3 delays a first request "to allow for reordering", the path's. A retransmission
+/// is not the path reordering: counted as a packet 300 ms late, it gave the stream an
+/// allowance of 375 ms, longer than the application waits, and no gap was asked for until it
+/// aged out of the ten-second window.
+fn the_next_loss_after_a_late_retransmission(repair: Repair) -> Vec<u16> {
+    let builder = NackGeneratorBuilder::new().with_max_packet_age(None);
+    let info = match repair {
+        Repair::Original => stream_info(),
+        Repair::Rewritten | Repair::OnRtxPayloadType => stream_info_rtx(),
+    };
+    let mut chain = generator_for(builder, info);
+    let base = Instant::now();
+    let at = |seq: u16| base + Duration::from_millis(20) * u32::from(seq);
+    let mut asked_for_two = 0;
+    let mut given_up = false;
+    let mut count_two = |asked: Vec<u16>, given_up: bool| {
+        let two = asked.iter().filter(|&&asked| asked == 2).count();
+        assert!(
+            !(given_up && two > 0),
+            "{repair:?}: 2 asked for after it was given up"
+        );
+        asked_for_two += two;
+        asked
+    };
+    for seq in 1..=41u16 {
+        let now = at(seq);
+        chain.handle_timeout(now).unwrap();
+        let asked = count_two(written_nacks(&mut chain), given_up);
+        assert!(
+            asked.iter().all(|&asked| asked == 2),
+            "{repair:?}: {asked:?}"
+        );
+        if seq == 2 || seq == 40 {
+            continue;
+        }
+        if seq == 17 {
+            // 300 ms after the gap opened (at 3): the application gives 2 up.
+            chain
+                .handle_write(
+                    NackControl::Horizon {
+                        media_ssrc: SSRC,
+                        oldest_useful: Some(3),
+                    }
+                    .into_packet(now),
+                )
+                .unwrap();
+            // Only the carrier goes on.
+            assert!(written_nacks(&mut chain).is_empty());
+            given_up = true;
+        }
+        if seq == 18 {
+            // The retransmission of 2 arrives, 300 ms after its gap opened.
+            let late = match repair {
+                Repair::Rewritten => retransmitted(rtp(now, 2)),
+                Repair::OnRtxPayloadType => {
+                    let mut packet = rtp(now, 2);
+                    if let Packet::Rtp(ref mut rtp) = packet.message.packet {
+                        rtp.header.payload_type = RTX_PAYLOAD_TYPE;
+                    }
+                    packet
+                }
+                Repair::Original => rtp(now, 2),
+            };
+            chain.handle_read(late).unwrap();
+            while chain.poll_read().is_some() {}
+        }
+        chain.handle_read(rtp(now, seq)).unwrap();
+        while chain.poll_read().is_some() {}
+        let asked = written_nacks(&mut chain);
+        if seq == 41 {
+            drop(count_two);
+            assert!(asked_for_two > 0, "{repair:?}: 2 was asked for");
+            return asked;
+        }
+        // 2 is asked for when 3 reveals its gap; nothing else is missing.
+        let asked = count_two(asked, given_up);
+        assert!(
+            asked.iter().all(|&asked| asked == 2),
+            "{repair:?}: {asked:?}"
+        );
+    }
+    unreachable!()
+}
+
+/// A retransmission that arrives after the application gave its packet up is not taken for
+/// the path's reordering: the allowance stays as it was (none), and the next loss is asked
+/// for at once, whichever way the retransmission came.
+#[test]
+fn a_retransmission_after_the_gap_was_given_up_leaves_the_allowance_alone() {
+    for repair in [
+        Repair::Rewritten,
+        Repair::OnRtxPayloadType,
+        Repair::Original,
+    ] {
+        assert_eq!(
+            vec![40],
+            the_next_loss_after_a_late_retransmission(repair),
+            "{repair:?}: the next loss is asked for when it is found"
+        );
+    }
+}
+
+/// RFC 4585 3.5.2: feedback for an event is sent early. A gap is asked for on the packet that
+/// reveals it, not at the next look (here a second away), and the NACK is due at once for a
+/// driver that sleeps until `poll_timeout`.
+#[test]
+fn a_gap_is_asked_for_on_the_packet_that_reveals_it() {
+    let mut chain = generator(NackGeneratorBuilder::new().with_interval(Duration::from_secs(1)));
+    let base = Instant::now();
+    chain.handle_read(rtp(base, 1)).unwrap();
+    while chain.poll_read().is_some() {}
+    assert!(written_nacks(&mut chain).is_empty());
+    chain
+        .handle_read(rtp(base + Duration::from_millis(20), 4))
+        .unwrap();
+    while chain.poll_read().is_some() {}
+    assert!(
+        chain
+            .poll_timeout()
+            .is_some_and(|due| due <= base + Duration::from_millis(20)),
+        "the NACK is due at once"
+    );
+    assert_eq!(vec![2, 3], written_nacks(&mut chain));
+    // In order, nothing more is missing: nothing is asked for.
+    chain
+        .handle_read(rtp(base + Duration::from_millis(40), 5))
+        .unwrap();
+    while chain.poll_read().is_some() {}
+    assert!(written_nacks(&mut chain).is_empty());
+}
+
+/// A first request held back by the reordering allowance leaves the moment the allowance has
+/// passed: the generator asks to be woken then, not at its next look.
+#[test]
+fn a_held_back_first_request_leaves_when_the_allowance_has_passed() {
+    let mut chain = generator(
+        NackGeneratorBuilder::new()
+            .with_interval(Duration::from_secs(1))
+            .with_reorder_delay(Duration::from_millis(150)),
+    );
+    let base = Instant::now();
+    chain.handle_read(rtp(base, 1)).unwrap();
+    chain.handle_read(rtp(base, 3)).unwrap();
+    while chain.poll_read().is_some() {}
+    assert!(written_nacks(&mut chain).is_empty());
+    assert_eq!(
+        Some(base + Duration::from_millis(150)),
+        chain.poll_timeout()
+    );
+    chain
+        .handle_timeout(base + Duration::from_millis(149))
+        .unwrap();
+    assert!(written_nacks(&mut chain).is_empty());
+    chain
+        .handle_timeout(base + Duration::from_millis(150))
+        .unwrap();
+    assert_eq!(vec![2], written_nacks(&mut chain));
 }

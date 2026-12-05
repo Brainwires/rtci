@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A retransmission is no longer taken for path reordering by the NACK generator: a
+  retransmission that arrived after the receiver gave its gap up stopped every NACK for ten
+  seconds** (`fix/nack-reordering`; RFC 4588 section 6.3, audit row RFC4588-6.3-4). The
+  generator learns each stream's reordering (how late its out-of-order packets come) and holds a
+  first request back by 1.25 times the latest in ten seconds, at most 500 ms. A packet that was
+  asked for was left out of that, but "asked for" came from the requests the generator still
+  kept, and those end when the application moves its NACK horizon past a packet
+  (`NackControl::Horizon`). A retransmission arriving just after that counted as a packet 300 ms
+  or more late: an allowance of 375 to 500 ms, longer than a 300 ms sample-builder bound, so no
+  gap was asked for until the entry aged out (ParolNet's deterministic simulation, run
+  47500210344: NACKs at 5 to 9 a second, then none, every loss a PLI). Now no repair counts: a
+  retransmission rewritten from RTX before the chain (`Attribute::Retransmitted`) or still on
+  the RTX payload type, a packet rebuilt from FEC (`Attribute::RecoveredByFec`), and, on a stream
+  without RTX (where a retransmission is the original packet again), a packet that was asked
+  for, which the generator now remembers past the end of its requests for as long as its receive
+  log covers it. On a stream with RTX an original that was asked for and comes late, unrepaired,
+  is still the path's reordering. Tests:
+  `rtci-interceptor/tests/nack_request_policy.rs::{a_retransmission_after_the_gap_was_given_up_leaves_the_allowance_alone,
+  a_stream_that_reorders_has_its_gaps_asked_for_after_its_reordering}`.
+  Performance: nack-first-at-once
+
+### Behaviour changes
+
+- **The NACK generator asks for a gap on the packet that reveals it, and looks for requests due
+  again every 20 ms with a 100 ms round trip assumed until one is measured**
+  (`fix/nack-reordering`; RFC 4585 section 3.5.2, RFC 4588 section 6.3). The first request for a
+  missing packet waited for the generator's next look, up to 100 ms later. Now it is made on
+  the packet that reveals the gap, as libwebrtc's `NackRequester::OnReceivedPacket` does
+  (feedback for an event is sent early, RFC 4585 3.5.2; the RTCP session still decides whether
+  it leaves in an Early packet or the next Regular one), or, on a stream with a reordering
+  allowance, the moment the allowance has passed (the generator asks to be woken then). The
+  NACK is due at once for a driver (`poll_timeout`). The look only repeats requests: every 20 ms
+  by default (was 100 ms; libwebrtc's `NackPeriodicProcessor::kUpdateInterval`,
+  `modules/video_coding/nack_requester.h` @ a222406d; neither RFC sets one), a round trip after
+  the last request, with 100 ms assumed until the RTCP session measures one (libwebrtc's
+  `kDefaultRtt`; before, a packet was asked for again at every look until a measurement). On a
+  stream with FEC, a packet the FEC would rebuild may now be asked for before the repair packet
+  arrives, as in libwebrtc; it is not asked for again once rebuilt. Tests:
+  `rtci-interceptor/tests/nack_request_policy.rs::{a_gap_is_asked_for_on_the_packet_that_reveals_it,
+  a_held_back_first_request_leaves_when_the_allowance_has_passed}`.
+  Performance: nack-first-at-once
+
+### Added
+
+- **`DefaultInterceptorOptions::nack_interval` and `nack_initial_rtt`** (`fix/nack-reordering`;
+  the struct is `#[non_exhaustive]`: additive): the NACK generator's look interval (20 ms) and
+  the round trip it assumes until one is measured (100 ms), so an application need not replace
+  the `Slot::NackGenerator` slot to set them. The defaults are
+  `rtci_interceptor::NACK_DEFAULT_INTERVAL` and `NACK_DEFAULT_ROUND_TRIP_TIME`, also
+  `NackGeneratorBuilder`'s. Both are left alone by the behaviour profiles (libwebrtc's values,
+  `docs/behaviour-profiles.md`). Test:
+  `tests/default_interceptor_nack_options.rs::the_nack_interval_and_initial_rtt_options_reach_the_nack_generator`.
+
 ## [0.6.7] - 2026-12-04
 
 A patch release of the 0.6 line with additions only and no API break. Both crypto providers gain

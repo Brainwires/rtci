@@ -175,8 +175,8 @@ This section compares this sans-I/O implementation with the async-based webrtc c
 | **Bit Indexing**     | `(seq % size) / 64`, `(seq % size) % 64`          | Same approach                                  |
 | **Skip Last N**      | ✅ Supported                                       | ✅ Supported                                    |
 | **Max NACKs/Packet** | ❌ Not implemented                                 | ✅ `max_nacks_per_packet` option                |
-| **Interval**         | Default 100ms (async timer)                       | Default 100ms (poll_timeout)                   |
-| **NACK Generation**  | Background `tokio::spawn` loop                    | `handle_timeout()` triggers `generate_nacks()` |
+| **Interval**         | Default 100ms (async timer)                       | Default 20ms (poll_timeout), repeats only      |
+| **NACK Generation**  | Background `tokio::spawn` loop                    | First request on the packet revealing the gap; `handle_timeout()` repeats a round trip later |
 
 **Key Difference**: This sans-I/O implementation adds `max_nacks_per_packet` to limit
 retransmission attempts per missing sequence number. This prevents infinite NACK loops

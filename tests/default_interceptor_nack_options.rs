@@ -230,13 +230,18 @@ const LOST: u16 = 5;
 
 /// The remote sends a video stream with NACK, a packet every 50 ms for eight seconds, and
 /// packet [`LOST`] never arrives. Returns how many NACKs that leave the chain ask for it. The
-/// generator looks for gaps every 100 ms and, with no round trip measured, asks again each
-/// time; the RTCP session (joined at the start) merges the requests waiting for one compound
-/// packet into one NACK, so the count is that of the compound packets that carry a request
-/// for it.
+/// generator asks for it when the next packet reveals the gap and again a round trip after
+/// each request (100 ms assumed, no round trip being measured here), looking every 20 ms; the
+/// RTCP session (joined at the start) merges the requests waiting for one compound packet into
+/// one NACK, so the count is that of the compound packets that carry a request for it.
 fn requests_for_a_lost_packet(max_nacks_per_packet: u16) -> usize {
     let mut options = DefaultInterceptorOptions::default();
     options.nack_max_nacks_per_packet = max_nacks_per_packet;
+    requests_for_a_lost_packet_with(options)
+}
+
+/// [`requests_for_a_lost_packet`] with the chain `options` build.
+fn requests_for_a_lost_packet_with(options: DefaultInterceptorOptions) -> usize {
     let mut chain = default_chain(options);
     chain.bind_local_stream(&stream_info(LOCAL_SSRC, None));
     chain.bind_remote_stream(&stream_info(REMOTE_SSRC, None));
@@ -305,5 +310,36 @@ fn the_max_requests_per_packet_option_reaches_the_nack_generator() {
     assert!(
         unlimited >= 4,
         "asked for {unlimited} times without a limit"
+    );
+}
+
+/// `nack_initial_rtt` and `nack_interval` reach the NACK generator. A lost packet is asked for
+/// when the next packet reveals its gap, then again once the assumed round trip has passed,
+/// found at the next look: with a 5 s round trip assumed, or with a look every 5 s, that is
+/// at most twice in the eight seconds (once if both left in one compound packet), against
+/// again and again with the defaults (100 ms and 20 ms). A registry that gave the generator its
+/// defaults instead would keep asking.
+#[test]
+fn the_nack_interval_and_initial_rtt_options_reach_the_nack_generator() {
+    let mut options = DefaultInterceptorOptions::default();
+    options.nack_initial_rtt = Duration::from_secs(5);
+    let slow_round_trip = requests_for_a_lost_packet_with(options);
+    assert!(
+        (1..=2).contains(&slow_round_trip),
+        "asked for {slow_round_trip} times with a 5 s round trip assumed"
+    );
+
+    let mut options = DefaultInterceptorOptions::default();
+    options.nack_interval = Duration::from_secs(5);
+    let slow_look = requests_for_a_lost_packet_with(options);
+    assert!(
+        (1..=2).contains(&slow_look),
+        "asked for {slow_look} times with a look every 5 s"
+    );
+
+    let defaults = requests_for_a_lost_packet_with(DefaultInterceptorOptions::default());
+    assert!(
+        defaults >= 4,
+        "asked for {defaults} times with the defaults"
     );
 }
