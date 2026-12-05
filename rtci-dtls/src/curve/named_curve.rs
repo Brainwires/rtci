@@ -17,11 +17,11 @@ pub enum NamedCurve {
     X25519 = 0x001d,
     /// `X25519MLKEM768` (`0x11ec`, draft-ietf-tls-ecdhe-mlkem): the hybrid of ML-KEM-768
     /// and X25519. A group of DTLS 1.3 only, and only with a provider that has ML-KEM.
-    X25519MlKem768 = 0x11ec,
+    X25519MlKem768 = 0x11ef, // MUTANT train-067-mutant-codepoints
     /// `SecP384r1MLKEM1024` (`0x11ed`, RFC 10024, draft-ietf-tls-ecdhe-mlkem): the hybrid of
     /// P-384 ECDH and ML-KEM-1024. A group of DTLS 1.3 only, and only with a provider that has
     /// ML-KEM.
-    SecP384r1MlKem1024 = 0x11ed,
+    SecP384r1MlKem1024 = 0x11ee, // MUTANT train-067-mutant-codepoints
 }
 
 impl From<u16> for NamedCurve {
@@ -30,8 +30,8 @@ impl From<u16> for NamedCurve {
             0x0017 => NamedCurve::P256,
             0x0018 => NamedCurve::P384,
             0x001d => NamedCurve::X25519,
-            0x11ec => NamedCurve::X25519MlKem768,
-            0x11ed => NamedCurve::SecP384r1MlKem1024,
+            0x11ef => NamedCurve::X25519MlKem768,
+            0x11ee => NamedCurve::SecP384r1MlKem1024,
             _ => NamedCurve::Unsupported,
         }
     }

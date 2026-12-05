@@ -126,7 +126,7 @@ pub static RING_KX_GROUPS_PREFER_POST_QUANTUM_1024: &[&dyn SupportedKxGroup] = &
 pub static X25519MLKEM768: &dyn SupportedKxGroup = &CryptoKxGroup {
     backend: Backend::Ring,
     algorithm: KeyExchangeAlgorithm::X25519MlKem768,
-    code: 0x11ec,
+    code: 0x11ef, // MUTANT train-067-mutant-codepoints
 };
 
 /// SecP384r1MLKEM1024 (RFC 10024; 0x11ED) for rustls, on `rtci-crypto`'s ring provider
@@ -138,7 +138,7 @@ pub static X25519MLKEM768: &dyn SupportedKxGroup = &CryptoKxGroup {
 pub static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &CryptoKxGroup {
     backend: Backend::Ring,
     algorithm: KeyExchangeAlgorithm::SecP384r1MlKem1024,
-    code: 0x11ed,
+    code: 0x11ee, // MUTANT train-067-mutant-codepoints
 };
 
 /// SecP384r1MLKEM1024 whose client side also offers an X25519MLKEM768 share (both on ring):
@@ -158,7 +158,7 @@ pub static SECP384R1MLKEM1024_WITH_X25519MLKEM768: &dyn SupportedKxGroup = &With
 pub static AWS_LC_RS_SECP384R1MLKEM1024: &dyn SupportedKxGroup = &CryptoKxGroup {
     backend: Backend::AwsLcRs,
     algorithm: KeyExchangeAlgorithm::SecP384r1MlKem1024,
-    code: 0x11ed,
+    code: 0x11ee, // MUTANT train-067-mutant-codepoints
 };
 
 /// [`AWS_LC_RS_SECP384R1MLKEM1024`] whose client side also offers a share of rustls's
