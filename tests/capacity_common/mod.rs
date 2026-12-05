@@ -1174,6 +1174,24 @@ impl Peer {
             })
     }
 
+    /// The NACKs this peer's outbound streams received, their retransmissions and the PLIs
+    /// they received (W3C webrtc-stats `nackCount`, `retransmittedPacketsSent`, `pliCount`),
+    /// summed over the streams.
+    pub fn repair_counts(&mut self, now: Instant) -> (u64, u64, u64) {
+        self.pc
+            .get_stats(now, StatsSelector::None)
+            .iter()
+            .filter_map(|entry| match entry {
+                RTCStatsReportEntry::OutboundRtp(out) => Some((
+                    u64::from(out.nack_count),
+                    out.retransmitted_packets_sent,
+                    u64::from(out.pli_count.unwrap_or(0)),
+                )),
+                _ => None,
+            })
+            .fold((0, 0, 0), |sum, row| (sum.0 + row.0, sum.1 + row.1, sum.2 + row.2))
+    }
+
     /// The estimator's delay-based and loss-based halves.
     pub fn halves(&self) -> (u32, u32) {
         let stats = match (&self.gcc, &self.handles) {
@@ -1582,8 +1600,9 @@ impl World {
             self.next_target += Duration::from_millis(100);
             let link = &self.uplinks[0];
             let (delay_based, loss_based) = self.peers[0].halves();
+            let (nacks, rtx_made, plis) = self.peers[0].repair_counts(now);
             self.trace.push(format!(
-                "{:6.1} target {:7} estimate {:7} delay {:7} loss {:7} callee {:7} queue {:3} ms drops {:5} audio {:4} rtx {:5}/{:5} lost padding {:5} usable {:5} unusable {:4}",
+                "{:6.1} target {:7} estimate {:7} delay {:7} loss {:7} callee {:7} queue {:3} ms drops {:5} audio {:4} rtx {:5}/{:5} lost padding {:5} usable {:5} unusable {:4} | nacks {:4} rtxmade {:4} plis {:3} kfreq {:3} kf {:3} enginekf {:3}",
                 at.as_secs_f64(),
                 self.peers[0].target_bps,
                 self.peers[0].estimate().unwrap_or(0),
@@ -1599,6 +1618,12 @@ impl World {
                 link.padding_sent,
                 self.peers[1].usable_at.len(),
                 self.peers[1].unusable,
+                nacks,
+                rtx_made,
+                plis,
+                self.peers[1].keyframe_requests.len(),
+                self.peers[0].keyframes_sent.len(),
+                self.peers[0].local_key_requests.len(),
             ));
             for peer in self.peers.iter_mut() {
                 // Only a peer connection whose chain tells it the estimate has one to report.
