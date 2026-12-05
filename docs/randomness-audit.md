@@ -15,7 +15,7 @@
 | Candidate ID | Local uniqueness and diagnostics | Retains the direct CSPRNG helper. It is neither a credential nor a cryptographic identity, and passing a provider solely for this field would add unnecessary coupling. |
 | Candidate foundation | Candidate grouping and redundancy elimination | Deterministic CRC32C over candidate properties. It is intentionally not random or secret. |
 | mDNS host name | Privacy-preserving local alias | Retains UUID v4 generation through the UUID crate's secure random source. The mDNS subsystem does not naturally own the provider. |
-| mDNS delays (first query, probe start, delayed responses) | Desynchronising hosts on a link (RFC 6762 sections 5.2, 6, 8.1); nothing secret | `rtci-mdns` draws them from a SplitMix64 generator seeded from the process's hash seed (`std::collections::hash_map::RandomState`), or from `MdnsConfig::with_jitter_seed` for a reproducible run. Not a CSPRNG and not routed through the provider: predictability of a delay gains an attacker nothing. |
+| mDNS delays (first query, probe start, delayed responses) | Desynchronising hosts on a link (RFC 6762 sections 5.2, 6, 8.1); nothing secret | `rtci-mdns` draws them from a SplitMix64 generator seeded from `shared::random` (a test's deterministic source when one is active), or from `MdnsConfig::with_jitter_seed` for a reproducible run. Not a CSPRNG and not routed through the provider: predictability of a delay gains an attacker nothing. |
 | Explicit configuration and test values | Application policy and deterministic fixtures | Preserved exactly as supplied. Tests may use deterministic `RTCRandom` implementations to verify provider routing and error propagation. |
 
 ## SCTP
@@ -38,7 +38,7 @@
 | --- | --- | --- |
 | RTCP report interval variation, early-feedback dither (RFC 3550 6.3.1, RFC 4585 3.5.2) | None; it desynchronises reporters | The RTCP session's `RtcpRandom`. The peer connection's fallback session (`configure_rtcp_reports_from`, installed when the registry has none) and the default set with `DefaultInterceptorOptions::rtcp_random` draw from the crypto provider's `random()`; the default set without it, and `configure_rtcp_reports`, from `rand`. A seeded provider in both the setting engine and `rtcp_random` makes a session's report times, and everything they drive, the same every run (`the_same_seed_gives_the_same_run`). |
 | RTCP session SSRC and CNAME (RFC 3550 8.1, RFC 7022) | Unique per session; the CNAME is not to be traceable | The same `RtcpRandom`. |
-| Report and feedback sender SSRCs of the interceptors (NACK generator, RFC 8888 sender, TWCC recorder, receiver report stream, REMB) | Identifiers, nothing secret | `shared::random` (`rand`, or a test's deterministic source, below). The NACK generator's (`nack/generator.rs`) still calls `rand` directly: the one engine draw a deterministic source does not reach yet; it is on the wire only in a NACK. |
+| Report and feedback sender SSRCs of the interceptors (NACK generator, RFC 8888 sender, TWCC recorder, receiver report stream, REMB) | Identifiers, nothing secret | `shared::random` (`rand`, or a test's deterministic source, below). |
 | XR receipt-time origin, FlexFEC / ULPFEC initial sequence number and timestamp, pause/resume fallback SSRC, NACK responder's RTX sequence start | Starting values (RFC 3550 5.1 asks for random initial values) | `shared::random`, unless configured. Values only. |
 
 ## Provider boundary decision
@@ -84,7 +84,7 @@ SSRCs, a certificate) is used as given.
 **Order.** One stream for both ends of a call is deterministic only if the order of the draws
 is: the mock runtime runs every task on one thread in wake order, and the engine's maps whose
 iteration decides what is sent (or drawn) first are ordered (`BTreeMap` / `BTreeSet`): every map
-of `rtci-interceptor` but the NACK generator's, the core's SCTP handler, data channel registry,
+of `rtci-interceptor`, the core's SCTP handler, data channel registry,
 gathering and TURN state, negotiated header extensions, and the DTLS endpoint's connections.
 
 **The test.** `examples/stream-driver/tests/deterministic.rs` runs a call (a data channel and a
