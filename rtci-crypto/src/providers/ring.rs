@@ -133,7 +133,6 @@ impl RTCCrypto for RingCrypto {
                 | CryptoAlgorithm::SigningKeyImport(
                     SignatureScheme::Ed25519
                         | SignatureScheme::EcdsaP256Sha256
-                        | SignatureScheme::EcdsaP384Sha384
                         | SignatureScheme::RsaPkcs1Sha256,
                 )
         )
@@ -823,7 +822,8 @@ impl RingSigningKey {
                     PublicKeyEncoding::Ed25519Raw,
                 )
             }
-            SignatureScheme::EcdsaP256Sha256 | SignatureScheme::EcdsaP384Sha384 => {
+            // MUTANT: P-384 import removed again.
+            SignatureScheme::EcdsaP256Sha256 => {
                 let algorithm = if scheme == SignatureScheme::EcdsaP256Sha256 {
                     &signature::ECDSA_P256_SHA256_ASN1_SIGNING
                 } else {
