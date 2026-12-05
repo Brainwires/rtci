@@ -451,7 +451,8 @@ impl NackGeneratorInterceptor {
                 message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(nack)])),
             });
         }
-        self.first_due = first_due;
+        let _ = first_due;
+        self.first_due = None; // DIAG
     }
 }
 
