@@ -35,7 +35,7 @@ jobs:
   # labels (the fork's run still needs a maintainer's approval, and a fork can edit this file:
   # review `runs-on` and `.github/` changes before approving one).
   runners:
-    name: pick runners (macOS)
+    name: pick macOS runners
     runs-on: ubuntu-latest
     if: >-
       github.event_name != 'pull_request_target' &&
