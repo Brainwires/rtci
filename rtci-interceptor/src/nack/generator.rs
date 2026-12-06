@@ -42,14 +42,25 @@ pub struct NackGeneratorBuilder {
     reorder_delay: Duration,
     /// The round-trip time assumed until one is measured.
     round_trip_time: Option<Duration>,
+    /// How often requests are repeated at most.
+    repeat_interval: Duration,
 }
 
-/// How often the generator looks for packets to ask for again, by default: 20 ms, libwebrtc's
+/// How often the generator looks for first requests to make, by default: 20 ms, libwebrtc's
 /// `NackPeriodicProcessor::kUpdateInterval` (`modules/video_coding/nack_requester.h` at
 /// a222406d, lines 44-45). RFC 4585 and RFC 4588 set no interval: a first request leaves when
-/// its gap is found (RFC 4585 3.5.2, early feedback), and a request is repeated once a round
-/// trip has passed (RFC 4588 6.3), which the look finds within this interval.
+/// its gap is found (RFC 4585 3.5.2, early feedback), or at the look after its reordering
+/// allowance; repeats keep their own cadence ([`DEFAULT_REPEAT_INTERVAL`]).
 pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(20);
+/// How often requests are repeated at most, by default: 100 ms, the engine's look interval
+/// until 0.6.8, and a request is repeated at such a look once a round trip has passed (RFC
+/// 4588 6.3). Not libwebrtc's, which repeats at its 20 ms look: measured in the capacity
+/// instrument, repeats at 20 ms looks after a round trip measured before a queue built up
+/// (about 20 ms against 100 to 300 ms of queue) put about 45 % more repeat requests out and
+/// about 13 more retransmissions a call into the queue, nearly all of them dropped there
+/// (`cap/nopacer/gap0/up/q300/rl0` medians 20 -> 33 sent, 17.5 -> 30 dropped, 2 -> 2 arrived),
+/// with no picture gained.
+pub const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
 /// The round-trip time assumed until the RTCP session measures one, by default: 100 ms,
 /// libwebrtc's `kDefaultRtt` (`modules/video_coding/nack_requester.cc` at a222406d, line 36).
 /// RFC 4588 6.3 bases the time between two requests for one packet on the observed round trip
@@ -151,6 +162,7 @@ impl Default for NackGeneratorBuilder {
             max_packet_age: None,
             reorder_delay: Duration::ZERO,
             round_trip_time: Some(DEFAULT_ROUND_TRIP_TIME),
+            repeat_interval: DEFAULT_REPEAT_INTERVAL,
         }
     }
 }
@@ -170,14 +182,23 @@ impl NackGeneratorBuilder {
     }
 
     /// Set the interval between NACK generation cycles: how often the generator looks for
-    /// packets to ask for again (a round trip after the last request, RFC 4588 6.3).
+    /// packets to ask for.
     ///
     /// A gap is asked for when it is found, on the packet that reveals it (RFC 4585 3.5.2:
     /// feedback for an event is sent early; libwebrtc's `NackRequester::OnReceivedPacket`), or
-    /// the moment the stream's reordering allowance has passed when it has one; the cycles only
-    /// repeat requests. Default: [`DEFAULT_INTERVAL`], 20 ms, libwebrtc's (neither RFC sets one).
+    /// the moment the stream's reordering allowance has passed when it has one; a request is
+    /// repeated at a look at most every [`with_repeat_interval`](Self::with_repeat_interval).
+    /// Default: [`DEFAULT_INTERVAL`], 20 ms, libwebrtc's (neither RFC sets one).
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
+        self
+    }
+
+    /// Set how often requests are repeated at most: a missing packet is asked for again at a
+    /// look this long after the last repeating look, once a round trip has passed since its
+    /// last request (RFC 4588 6.3). Default: [`DEFAULT_REPEAT_INTERVAL`], 100 ms.
+    pub fn with_repeat_interval(mut self, repeat_interval: Duration) -> Self {
+        self.repeat_interval = repeat_interval;
         self
     }
 
@@ -265,6 +286,7 @@ impl NackGeneratorBuilder {
         interceptor.max_packet_age = self.max_packet_age;
         interceptor.reorder_delay = self.reorder_delay;
         interceptor.round_trip_time = self.round_trip_time;
+        interceptor.repeat_interval = self.repeat_interval;
         interceptor
     }
 }
@@ -278,6 +300,9 @@ pub struct NackGeneratorInterceptor {
     /// Configuration
     size: u16,
     interval: Duration,
+    repeat_interval: Duration,
+    /// When the next look may repeat requests.
+    next_repeat: Option<Instant>,
     skip_last_n: u16,
     max_nacks_per_packet: u16,
 
@@ -327,6 +352,8 @@ impl NackGeneratorInterceptor {
             read_queue: VecDeque::new(),
             size,
             interval,
+            repeat_interval: DEFAULT_REPEAT_INTERVAL,
+            next_repeat: None,
             skip_last_n,
             max_nacks_per_packet,
             next_timeout: None,
@@ -612,7 +639,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
             && now >= next_timeout
         {
             self.next_timeout = Some(now + self.interval);
-            self.generate_nacks(now, Pass::Every, None);
+            // First requests at every look; repeats at most every `repeat_interval`.
+            if self.next_repeat.is_none_or(|next| now >= next) {
+                self.next_repeat = Some(now + self.repeat_interval);
+                self.generate_nacks(now, Pass::Every, None);
+            } else {
+                self.generate_nacks(now, Pass::FirstRequests, None);
+            }
         } else if self.first_due.is_some_and(|due| now >= due) {
             self.generate_nacks(now, Pass::FirstRequests, None);
         }

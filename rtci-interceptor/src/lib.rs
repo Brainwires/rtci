@@ -382,6 +382,7 @@ pub use keyframe::{FirCommands, KeyFrameRequestInterceptor, LocalKeyFrameRequest
 pub use nack::NackControl;
 pub use nack::generator::{
     DEFAULT_INTERVAL as NACK_DEFAULT_INTERVAL,
+    DEFAULT_REPEAT_INTERVAL as NACK_DEFAULT_REPEAT_INTERVAL,
     DEFAULT_ROUND_TRIP_TIME as NACK_DEFAULT_ROUND_TRIP_TIME, NackGeneratorBuilder,
     NackGeneratorInterceptor,
     SUGGESTED_MAX_NACKS_PER_PACKET as NACK_SUGGESTED_MAX_NACKS_PER_PACKET,

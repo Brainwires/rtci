@@ -614,3 +614,43 @@ fn a_held_back_first_request_leaves_when_the_allowance_has_passed() {
         .unwrap();
     assert_eq!(vec![2], written_nacks(&mut chain));
 }
+
+/// First requests and repeats keep their own cadences. A gap is asked for at once, and the
+/// generator looks every 20 ms; but with a round trip of 20 ms measured, a missing packet is
+/// asked for again only every 100 ms (`NACK_DEFAULT_REPEAT_INTERVAL`), not at every look: a
+/// round trip measured before a queue built up would otherwise have it asked for five times as
+/// often while its repair waits in the queue. A gap found meanwhile is still asked for at once.
+#[test]
+fn repeats_keep_their_own_cadence_while_first_requests_are_made_at_once() {
+    let mut chain = generator(
+        NackGeneratorBuilder::new()
+            .with_max_packet_age(None)
+            .with_round_trip_time(Duration::from_millis(20)),
+    );
+    let base = Instant::now();
+    let ms = |ms: u64| Duration::from_millis(ms);
+    chain.handle_read(rtp(base, 1)).unwrap();
+    chain.handle_read(rtp(base, 3)).unwrap();
+    while chain.poll_read().is_some() {}
+    assert_eq!(vec![2], written_nacks(&mut chain), "asked for at once");
+    let mut repeated = vec![];
+    for step in 1..=25u64 {
+        let now = base + ms(20 * step);
+        if step == 7 {
+            // A new gap, at 140 ms: asked for when found, whatever the repeats' cadence.
+            chain.handle_read(rtp(now, 4)).unwrap();
+            chain.handle_read(rtp(now, 6)).unwrap();
+            while chain.poll_read().is_some() {}
+            assert_eq!(vec![5], written_nacks(&mut chain), "a new gap at once");
+        }
+        chain.handle_timeout(now).unwrap();
+        if written_nacks(&mut chain).contains(&2) {
+            repeated.push(20 * step);
+        }
+    }
+    assert!(repeated.len() >= 4, "asked for again: {repeated:?}");
+    assert!(
+        repeated.windows(2).all(|pair| pair[1] - pair[0] >= 100),
+        "at most every 100 ms: {repeated:?}"
+    );
+}

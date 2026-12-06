@@ -84,23 +84,35 @@ determinism: seed 7 twice, seeds 7 and 8, seed 11 in a second process
 
 ### Behaviour changes
 
-- **The NACK generator asks for a gap on the packet that reveals it, and looks for requests due
-  again every 20 ms with a 100 ms round trip assumed until one is measured**
+- **The NACK generator asks for a gap on the packet that reveals it, looks for first requests
+  every 20 ms, and repeats requests at most every 100 ms, with a 100 ms round trip assumed
+  until one is measured**
   (`fix/nack-reordering`; RFC 4585 section 3.5.2, RFC 4588 section 6.3). The first request for a
   missing packet waited for the generator's next look, up to 100 ms later. Now it is made on
   the packet that reveals the gap, as libwebrtc's `NackRequester::OnReceivedPacket` does
   (feedback for an event is sent early, RFC 4585 3.5.2; the RTCP session still decides whether
   it leaves in an Early packet or the next Regular one), or, on a stream with a reordering
   allowance, the moment the allowance has passed (the generator asks to be woken then). The
-  NACK is due at once for a driver (`poll_timeout`). The look only repeats requests: every 20 ms
-  by default (was 100 ms; libwebrtc's `NackPeriodicProcessor::kUpdateInterval`,
-  `modules/video_coding/nack_requester.h` @ a222406d; neither RFC sets one), a round trip after
-  the last request, with 100 ms assumed until the RTCP session measures one (libwebrtc's
-  `kDefaultRtt`; before, a packet was asked for again at every look until a measurement). On a
+  NACK is due at once for a driver (`poll_timeout`). The generator looks every 20 ms by default
+  (was 100 ms; libwebrtc's `NackPeriodicProcessor::kUpdateInterval`,
+  `modules/video_coding/nack_requester.h` @ a222406d; neither RFC sets one) for first requests
+  whose allowance has passed; it repeats a request, a round trip after the last one (100 ms
+  assumed until the RTCP session measures one, libwebrtc's `kDefaultRtt`), only at a look at
+  least 100 ms after the last repeating one (`NackGeneratorBuilder::with_repeat_interval`,
+  `NACK_DEFAULT_REPEAT_INTERVAL`): the engine's cadence before 0.6.8, not libwebrtc's. Measured
+  (capacity instrument, diagnostic runs 47604515103 / 47604518524 / 47604526991): repeating at
+  the 20 ms look, after a round trip measured before a queue built up (about 20 ms against 100
+  to 300 ms of queue), put about 45 % more repeat requests out and about 13 more
+  retransmissions a call into the queue, nearly all dropped there
+  (`cap/nopacer/gap0/up/q300/rl0` medians 20 -> 33 sent, 17.5 -> 30 dropped, 2 -> 2 arrived),
+  with no picture gained; the immediate first request is what the gains came from
+  (`cap/paced/gap300/up/q100/rl0` unusable frames 13 -> 0, ParolNet's worst freeze 0.83 ->
+  0.31 s). On a
   stream with FEC, a packet the FEC would rebuild may now be asked for before the repair packet
   arrives, as in libwebrtc; it is not asked for again once rebuilt. Tests:
   `rtci-interceptor/tests/nack_request_policy.rs::{a_gap_is_asked_for_on_the_packet_that_reveals_it,
-  a_held_back_first_request_leaves_when_the_allowance_has_passed}`.
+  a_held_back_first_request_leaves_when_the_allowance_has_passed,
+  repeats_keep_their_own_cadence_while_first_requests_are_made_at_once}`.
   Performance: nack-first-at-once
 - **A key-frame request from the receiver drops the repairs still waiting for room**
   (`fix/nack-reordering`; RFC 4585 6.3.1, RFC 5104 4.3.1, RFC 4588 section 7). A PLI or FIR
