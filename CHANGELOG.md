@@ -105,9 +105,19 @@ determinism: seed 7 twice, seeds 7 and 8, seed 11 in a second process
   to 300 ms of queue), put about 45 % more repeat requests out and about 13 more
   retransmissions a call into the queue, nearly all dropped there
   (`cap/nopacer/gap0/up/q300/rl0` medians 20 -> 33 sent, 17.5 -> 30 dropped, 2 -> 2 arrived),
-  with no picture gained; the immediate first request is what the gains came from
-  (`cap/paced/gap300/up/q100/rl0` unusable frames 13 -> 0, ParolNet's worst freeze 0.83 ->
-  0.31 s). On a
+  with no picture gained, and repeating at 20 ms would bring ParolNet's worst freeze from 0.47
+  to 0.31 s only at that cost. The immediate first request is what the gains come from
+  (`cap/paced/gap300/up/q100/rl0` unusable frames 13 -> 9.5 and gaps given up 43.5 -> 16.5 a
+  call, ParolNet's 48-seed sweep worst freeze 0.83 -> 0.47 s), at about 4 retransmissions a
+  call more in the paced cells and about 3 in ParolNet's (the capacity instrument's `rtx`
+  baseline is re-recorded for it). **Decided against:** letting a retransmission sent under a
+  target the congestion controller has since collapsed from out of the responder's rate window
+  (RFC 4588 section 7, the rate judged when it was sent): measured, it let about 13 more
+  retransmissions a call into the queue the collapse had filled (`cap/nopacer/gap0/up/q300/rl0`
+  20 -> 33 sent, `cap/parolnet/gap300/up/q300/rl0` 21 -> 33.5), for one gain
+  (`cap/paced/gap300/up/q100/rl0` unusable frames 9.5 -> 0) and no other (median freezes the
+  same, ParolNet's sweep 0.47 s either way); bounded to retransmissions the congestion feedback
+  reported received it changed nothing (almost none are, in a collapse). On a
   stream with FEC, a packet the FEC would rebuild may now be asked for before the repair packet
   arrives, as in libwebrtc; it is not asked for again once rebuilt. Tests:
   `rtci-interceptor/tests/nack_request_policy.rs::{a_gap_is_asked_for_on_the_packet_that_reveals_it,
