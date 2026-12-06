@@ -640,7 +640,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for NackGeneratorInterceptor {
         {
             self.next_timeout = Some(now + self.interval);
             // First requests at every look; repeats at most every `repeat_interval`.
-            if self.next_repeat.is_none_or(|next| now >= next) {
+            if true || self.next_repeat.is_none_or(|next| now >= next) { // MUTANT
                 self.next_repeat = Some(now + self.repeat_interval);
                 self.generate_nacks(now, Pass::Every, None);
             } else {
