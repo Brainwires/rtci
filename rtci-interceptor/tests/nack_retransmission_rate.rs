@@ -806,3 +806,39 @@ fn a_retransmission_waiting_in_the_pacer_is_not_made_again() {
     pump(&mut chain);
     assert_eq!(3, count(), "50 ms after it left: made again");
 }
+/// A key-frame request from the receiver (PLI, RFC 4585 6.3.1) says it decodes again from the
+/// next key frame: the requests still waiting for room in the rate limit are for packets of no
+/// use to it any more and are dropped (RFC 4588 section 7, "selectively retransmit only the
+/// packets that it deems important"), so the room goes to what is asked for after. At 80 kbit/s
+/// with libwebrtc's rule nine of twenty requests leave; the other eleven wait for the window and
+/// are dropped with the PLI; a request after it leaves when the window has room.
+#[test]
+fn a_key_frame_request_drops_the_requests_waiting_for_room() {
+    let base = Instant::now();
+    let mut chain = responder(up_to_target());
+    send(&mut chain, base, 30);
+    let lost: Vec<u16> = (0..20).collect();
+    let at = base + Duration::from_millis(300);
+    assert_eq!(9, nack(&mut chain, at, &lost, Some(80_000.0)));
+    let due = chain.poll_timeout().expect("eleven wait");
+    chain
+        .handle_read(TaggedPacket {
+            now: at + Duration::from_millis(10),
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(
+                rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
+                    sender_ssrc: 1,
+                    media_ssrc: SSRC,
+                },
+            )])),
+        })
+        .unwrap();
+    while chain.poll_read().is_some() {}
+    chain.handle_timeout(due).unwrap();
+    assert_eq!(0, drain(&mut chain).retransmitted, "the eleven are dropped");
+    assert_eq!(
+        1,
+        nack(&mut chain, due, &[25], None),
+        "a later request leaves"
+    );
+}

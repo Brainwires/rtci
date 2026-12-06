@@ -2110,6 +2110,16 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "RFC 8083 4.5: a ceased flow is restarted by the breaker on the receiver's reports that the cause has gone, on in every profile that has a breaker (cb.enabled); off leaves every restart to the application. libwebrtc has no circuit breaker",
     },
     NotGoverned {
+        setting: "DefaultInterceptorOptions::nack_interval",
+        class: NotGovernedClass::Same,
+        note: "20 ms in every profile, libwebrtc's: NackPeriodicProcessor::kUpdateInterval (modules/video_coding/nack_requester.h @ a222406d, lines 44-45), the period of NackRequester::ProcessNacks (nack_requester.cc lines 116-124), which repeats a request once a round trip has passed (GetNackBatch kTimeOnly, lines 235-265). RFC 4585 and RFC 4588 set no interval: a first request leaves when its gap is found, on the packet that reveals it (RFC 4585 3.5.2; NackRequester::OnReceivedPacket, lines 175-184, kSeqNumOnly), or when the reordering allowance has passed",
+    },
+    NotGoverned {
+        setting: "DefaultInterceptorOptions::nack_initial_rtt",
+        class: NotGovernedClass::Same,
+        note: "100 ms in every profile, libwebrtc's kDefaultRtt (modules/video_coding/nack_requester.cc @ a222406d, line 36), the time between two requests for one packet until a round trip is measured (UpdateRtt, lines 201-204). RFC 4588 6.3 bases that time on the observed round trip and gives no value before one is observed",
+    },
+    NotGoverned {
         setting: "DefaultInterceptorOptions::rtcp_random",
         class: NotGovernedClass::Input,
         note: "an injected random source for the RTCP sessions (report interval variation, RFC 3550 6.3.1; early feedback dither, RFC 4585 3.5.2; SSRC and CNAME), for runs a seeded provider makes repeatable; `None` (rand) in every profile",

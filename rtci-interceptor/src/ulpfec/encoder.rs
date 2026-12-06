@@ -4,7 +4,7 @@ use super::UlpfecError;
 use super::header::{LONG_MASK_BITS, SHORT_MASK_BITS, UlpfecLevel, UlpfecPacket};
 use bytes::Bytes;
 use shared::marshal::Marshal;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// Octets of the fixed RTP header, which the FEC header protects; level payloads start after it.
@@ -102,7 +102,7 @@ impl UlpfecEncoder {
         media: &[rtp::Packet],
         levels: &[ProtectionLevel],
     ) -> Result<UlpfecPacket, UlpfecError> {
-        let mut images = HashMap::with_capacity(media.len());
+        let mut images = BTreeMap::new();
         for packet in media {
             images.insert(packet.header.sequence_number, wire_image(packet)?);
         }
@@ -112,7 +112,7 @@ impl UlpfecEncoder {
     /// [`encode`](Self::encode) over packets already serialised.
     pub(crate) fn encode_images(
         &self,
-        images: &HashMap<u16, Bytes>,
+        images: &BTreeMap<u16, Bytes>,
         levels: &[ProtectionLevel],
     ) -> Result<UlpfecPacket, UlpfecError> {
         if levels.is_empty() || levels.iter().any(|level| level.sequence_numbers.is_empty()) {
@@ -205,7 +205,7 @@ impl UlpfecEncoder {
 /// Rule c is not checked here because it cannot be broken: a FEC packet's levels are a list.
 pub fn validate_scheme(packets: &[&[ProtectionLevel]]) -> Result<(), UlpfecError> {
     // (level, sequence number) -> the protection length it was first protected with.
-    let mut seen: HashMap<(usize, u16), u16> = HashMap::new();
+    let mut seen: BTreeMap<(usize, u16), u16> = BTreeMap::new();
     for levels in packets {
         if levels.is_empty() {
             return Err(UlpfecError::NothingToProtect);

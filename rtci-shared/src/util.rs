@@ -6,7 +6,6 @@
 //!
 //! [RFC 7983]: https://datatracker.ietf.org/doc/html/rfc7983
 use crate::error::{Error, Result};
-use rand::{RngExt, rng};
 use std::net::{SocketAddr, ToSocketAddrs};
 
 // match_range is a MatchFunc that accepts packets with the first byte in [lower..upper]
@@ -113,16 +112,10 @@ pub fn math_rand_alpha_number(n: usize) -> String {
 ///
 /// Used for values that must be unguessable, such as ICE credentials and SDP identifiers.
 pub fn generate_crypto_random_string(n: usize, runes: &[u8]) -> String {
-    let mut rng = rng();
-
-    let rand_string: String = (0..n)
-        .map(|_| {
-            let idx = rng.random_range(0..runes.len());
-            runes[idx] as char
-        })
-        .collect();
-
-    rand_string
+    // From `crate::random`: `rand`'s CSPRNG, or a test's deterministic source.
+    (0..n)
+        .map(|_| runes[crate::random::below(runes.len() as u64) as usize] as char)
+        .collect()
 }
 
 #[cfg(test)]

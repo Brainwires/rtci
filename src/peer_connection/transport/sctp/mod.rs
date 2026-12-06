@@ -6,7 +6,7 @@ use crate::peer_connection::transport::sctp::state::RTCSctpTransportState;
 use sctp::{Association, AssociationHandle};
 use shared::error::{Error, Result};
 use shared::{TransportContext, TransportProtocol};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) mod capabilities;
@@ -140,7 +140,7 @@ pub(crate) struct SctpTransport {
 
     pub(crate) sctp_endpoint: Option<::sctp::Endpoint>,
     pub(crate) sctp_transport_config: Option<::sctp::TransportConfig>,
-    pub(crate) sctp_associations: HashMap<AssociationHandle, Association>,
+    pub(crate) sctp_associations: BTreeMap<AssociationHandle, Association>,
 
     // SCTPTransportState doesn't have an enum to distinguish between New/Connecting
     // so we need a dedicated field
@@ -291,7 +291,7 @@ impl SctpTransport {
             dtls_transport_id,
             sctp_endpoint: None,
             sctp_transport_config: None,
-            sctp_associations: HashMap::new(),
+            sctp_associations: BTreeMap::new(),
 
             is_started: false,
             described: false,

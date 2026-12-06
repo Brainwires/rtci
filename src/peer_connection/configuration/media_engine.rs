@@ -463,7 +463,6 @@ use crate::rtp_transceiver::{
 use sdp::MediaDescription;
 use sdp::description::session::SessionDescription;
 use shared::error::{Error, Result};
-use std::collections::HashMap;
 use unicase::UniCase;
 
 /// H.264 video codec MIME type.
@@ -725,7 +724,8 @@ pub struct MediaEngine {
     pub(crate) sframe_payload_types: Vec<PayloadType>,
 
     pub(crate) header_extensions: Vec<MediaEngineHeaderExtension>,
-    pub(crate) negotiated_header_extensions: HashMap<u16, MediaEngineHeaderExtension>,
+    pub(crate) negotiated_header_extensions:
+        std::collections::BTreeMap<u16, MediaEngineHeaderExtension>,
     /// The header extension mappings (id, URI) of this endpoint's pending offer (RFC 9429
     /// section 5.9: "For each specified RTP header extension, establish a mapping between
     /// the extension ID and URI"): what a packet that arrives before the answer is read with

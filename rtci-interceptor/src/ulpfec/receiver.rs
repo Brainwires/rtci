@@ -9,7 +9,7 @@ use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
 use bytes::Bytes;
 use sansio::Protocol;
 use shared::error::Error;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -190,14 +190,14 @@ impl UlpfecReceiveBuilder {
             decode_every_stream: self.decode_every_stream,
             filter: self.filter,
             zero_mutable_extensions: self.zero_mutable_extensions,
-            zeroed_extensions: HashMap::new(),
-            decoders: HashMap::new(),
-            carriages: HashMap::new(),
-            in_red: HashMap::new(),
-            reported: HashMap::new(),
-            repair_to_media: HashMap::new(),
-            media_transport: HashMap::new(),
-            media_payload_type: HashMap::new(),
+            zeroed_extensions: BTreeMap::new(),
+            decoders: BTreeMap::new(),
+            carriages: BTreeMap::new(),
+            in_red: BTreeMap::new(),
+            reported: BTreeMap::new(),
+            repair_to_media: BTreeMap::new(),
+            media_transport: BTreeMap::new(),
+            media_payload_type: BTreeMap::new(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
         }
@@ -231,26 +231,26 @@ pub struct UlpfecReceiveInterceptor {
     /// See [`UlpfecReceiveBuilder::with_mutable_extensions_zeroed`].
     zero_mutable_extensions: bool,
     /// With it: the ids of each protected stream's extensions zeroed in the decoder's copies.
-    zeroed_extensions: HashMap<u32, Vec<u8>>,
+    zeroed_extensions: BTreeMap<u32, Vec<u8>>,
     /// Decoders keyed by the media SSRC they protect.
-    decoders: HashMap<u32, UlpfecDecoder>,
+    decoders: BTreeMap<u32, UlpfecDecoder>,
     /// How each protected stream's FEC travels, with the payload types its section
     /// negotiated (the builder's when the section lists none, or lists them under those
     /// numbers).
-    carriages: HashMap<u32, Carriage>,
+    carriages: BTreeMap<u32, Carriage>,
     /// FEC blocks (and their octets) read from each protected stream's RED packets.
-    in_red: HashMap<u32, (u64, u64)>,
+    in_red: BTreeMap<u32, (u64, u64)>,
     /// What was last passed on about each protected stream ([`UlpfecReceiveStats`]).
-    reported: HashMap<u32, UlpfecReceiveStats>,
+    reported: BTreeMap<u32, UlpfecReceiveStats>,
     /// Separate stream: repair SSRC (and its payload type) to the media SSRC.
-    repair_to_media: HashMap<u32, (u32, u8)>,
+    repair_to_media: BTreeMap<u32, (u32, u8)>,
     /// Where each protected stream's media last arrived from. A packet rebuilt from a FEC
     /// packet is media of that stream, and the FEC may have come over another transport (a
     /// FEC session of its own, RFC 5109 section 14.1).
-    media_transport: HashMap<u32, shared::TransportContext>,
+    media_transport: BTreeMap<u32, shared::TransportContext>,
     /// The payload type of each protected stream's last media packet, which a FEC-only packet
     /// of the stream goes on under, emptied ([`UlpfecRepair`]).
-    media_payload_type: HashMap<u32, u8>,
+    media_payload_type: BTreeMap<u32, u8>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }

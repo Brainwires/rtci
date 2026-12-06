@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::io::Read;
 use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use std::{fmt, io};
 
 use url::Url;
@@ -650,7 +650,9 @@ impl SessionDescription {
     /// attribute carries an assertion (RFC 8827 section 5). An application that has one
     /// adds it with `with_typed(&Identity)`.
     pub fn new_jsep_session_description(_identity: bool) -> Self {
-        let since_unix_epoch = SystemTime::now() // Exemption: wall-clock is correct here: RFC 8866 section 5.2 recommends a timestamp for the session version
+        // RFC 8866 section 5.2 recommends a timestamp for the session version (a test's fixed
+        // clock under a deterministic source, `shared::random::Deterministic`).
+        let since_unix_epoch = shared::time::wall_clock_now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_else(|_| Duration::from_secs(0));
         Self::new_jsep_session_description_with_origin(Origin::jsep(

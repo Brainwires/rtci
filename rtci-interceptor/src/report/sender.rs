@@ -9,7 +9,7 @@ use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::time::SystemInstant;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Builder for the SenderReportInterceptor.
@@ -175,7 +175,7 @@ pub struct SenderReportInterceptor {
     /// [`SenderReportBuilder::with_wall_clock`].
     wall_clock: Option<SystemInstant>,
 
-    streams: HashMap<u32, SenderStream>,
+    streams: BTreeMap<u32, SenderStream>,
 
     /// The latest instant handed in, for stamping the goodbye of a stream unbound without one.
     last_now: Option<Instant>,
@@ -184,7 +184,7 @@ pub struct SenderReportInterceptor {
     /// SSRC it came from: the compact NTP timestamp and when it arrived. Answered with a DLRR
     /// block (section 4.5) in every sender report's compound packet, whether or not anything
     /// was negotiated, until the participant leaves (an RTCP BYE for its SSRC).
-    reference_times: HashMap<u32, (u32, Instant)>,
+    reference_times: BTreeMap<u32, (u32, Instant)>,
 
     /// Streams unbound since the chain was last polled, with the goodbye each says. A stream
     /// bound again with the same SSRC before then (a renegotiation re-binding it with a new
@@ -206,13 +206,13 @@ impl SenderReportInterceptor {
 
             wall_clock: None,
 
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
 
             last_now: None,
 
             departing: Vec::new(),
 
-            reference_times: HashMap::new(),
+            reference_times: BTreeMap::new(),
 
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),

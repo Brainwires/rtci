@@ -24,7 +24,7 @@ impl Clone for Box<dyn Sequencer> {
 /// number
 pub fn new_random_sequencer() -> impl Sequencer {
     let c = Counters {
-        sequence_number: Arc::new(AtomicU16::new(rand::random::<u16>())),
+        sequence_number: Arc::new(AtomicU16::new(shared::random::random::<u16>())),
         roll_over_count: Arc::new(AtomicU64::new(0)),
     };
     SequencerImpl(c)

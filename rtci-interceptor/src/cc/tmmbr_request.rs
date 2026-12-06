@@ -31,7 +31,7 @@
 use super::tmmbr::{TmmbEntry, bounding_set};
 use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
 use shared::TransportContext;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -116,7 +116,7 @@ impl Remote {
 /// The receiver side of TMMBR for every remote stream. See the module documentation.
 #[derive(Debug, Default)]
 pub(crate) struct TmmbrRequester {
-    remotes: HashMap<u32, Remote>,
+    remotes: BTreeMap<u32, Remote>,
     negotiated_maximum: Option<u64>,
     /// Whether the transport runs over IPv6, from the last packet's address.
     ipv6: bool,

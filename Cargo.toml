@@ -45,7 +45,7 @@ opt-level = 2
 opt-level = 2
 
 [workspace.package]
-version = "0.6.7"
+version = "0.6.8"
 authors = ["The rtci authors"]
 edition = "2024"
 # The lowest toolchain the workspace builds on (checked by the MSRV job of cargo.yml).
@@ -54,23 +54,23 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Brainwires/rtci"
 
 [workspace.dependencies]
-crypto = { version = "0.6.7", path = "rtci-crypto", package = "rtci-crypto", default-features = false }
-datachannel = { version = "0.6.7", path = "rtci-datachannel", package = "rtci-datachannel" }
-dtls = { version = "0.6.7", path = "rtci-dtls", package = "rtci-dtls", default-features = false }
-ice = { version = "0.6.7", path = "rtci-ice", package = "rtci-ice", default-features = false }
-interceptor = { version = "0.6.7", path = "rtci-interceptor", package = "rtci-interceptor" }
-interceptor-derive = { version = "0.6.7", path = "rtci-interceptor-derive", package = "rtci-interceptor-derive" }
-mdns = { version = "0.6.7", path = "rtci-mdns", package = "rtci-mdns" }
-media = { version = "0.6.7", path = "rtci-media", package = "rtci-media" }
-rtcp = { version = "0.6.7", path = "rtci-rtcp", package = "rtci-rtcp" }
-rtp = { version = "0.6.7", path = "rtci-rtp", package = "rtci-rtp" }
-sctp = { version = "0.6.7", path = "rtci-sctp", package = "rtci-sctp" }
-sdp = { version = "0.6.7", path = "rtci-sdp", package = "rtci-sdp" }
-sframe = { version = "0.6.7", path = "rtci-sframe", package = "rtci-sframe", default-features = false }
-shared = { version = "0.6.7", path = "rtci-shared", package = "rtci-shared", default-features = false }
-srtp = { version = "0.6.7", path = "rtci-srtp", package = "rtci-srtp", default-features = false }
-stun = { version = "0.6.7", path = "rtci-stun", package = "rtci-stun", default-features = false }
-turn = { version = "0.6.7", path = "rtci-turn", package = "rtci-turn", default-features = false }
+crypto = { version = "0.6.8", path = "rtci-crypto", package = "rtci-crypto", default-features = false }
+datachannel = { version = "0.6.8", path = "rtci-datachannel", package = "rtci-datachannel" }
+dtls = { version = "0.6.8", path = "rtci-dtls", package = "rtci-dtls", default-features = false }
+ice = { version = "0.6.8", path = "rtci-ice", package = "rtci-ice", default-features = false }
+interceptor = { version = "0.6.8", path = "rtci-interceptor", package = "rtci-interceptor" }
+interceptor-derive = { version = "0.6.8", path = "rtci-interceptor-derive", package = "rtci-interceptor-derive" }
+mdns = { version = "0.6.8", path = "rtci-mdns", package = "rtci-mdns" }
+media = { version = "0.6.8", path = "rtci-media", package = "rtci-media" }
+rtcp = { version = "0.6.8", path = "rtci-rtcp", package = "rtci-rtcp" }
+rtp = { version = "0.6.8", path = "rtci-rtp", package = "rtci-rtp" }
+sctp = { version = "0.6.8", path = "rtci-sctp", package = "rtci-sctp" }
+sdp = { version = "0.6.8", path = "rtci-sdp", package = "rtci-sdp" }
+sframe = { version = "0.6.8", path = "rtci-sframe", package = "rtci-sframe", default-features = false }
+shared = { version = "0.6.8", path = "rtci-shared", package = "rtci-shared", default-features = false }
+srtp = { version = "0.6.8", path = "rtci-srtp", package = "rtci-srtp", default-features = false }
+stun = { version = "0.6.8", path = "rtci-stun", package = "rtci-stun", default-features = false }
+turn = { version = "0.6.8", path = "rtci-turn", package = "rtci-turn", default-features = false }
 # The examples' signalling helper is not published: path only, so `cargo publish` drops the
 # root crate's dev-dependency on it.
 signal = { path = "examples/signal", package = "rtci-signal" }
@@ -222,6 +222,13 @@ performance-defaults = []
 # nonce is the default (docs/conformance/audit/rfc8446.md, RFC8446-C.3-1). With the setting
 # on and the feature off, the DTLS transport refuses to start and says so.
 ecdsa-rfc6979 = ["crypto/ecdsa-rfc6979"]
+# A test's deterministic source (`shared::random::Deterministic`): while one is active on a
+# thread, every random number the engine draws there (identifiers, starting values, the RTCP
+# session's timing, the crypto provider's `random()`, the ring provider's keys and signatures)
+# and the wall clock it reads come from a seed. `rtci-stream-driver`'s `runtime-mock` turns it on
+# for `MockRuntime::deterministic`. Never in a shipped default: under it every key is
+# predictable; without an active source nothing changes. docs/randomness-audit.md.
+deterministic = ["shared/deterministic", "crypto/deterministic"]
 crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs", "dtls/crypto-aws-lc-rs", "rustls/aws-lc-rs", "rcgen/aws_lc_rs", "ice/crypto-aws-lc-rs", "stun/crypto-aws-lc-rs", "srtp/crypto-aws-lc-rs", "turn/crypto-aws-lc-rs", "sframe/crypto-aws-lc-rs"]
 
 [dependencies]

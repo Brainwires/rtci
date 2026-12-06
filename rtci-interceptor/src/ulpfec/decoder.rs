@@ -5,7 +5,7 @@ use super::encoder::{RTP_FIXED_HEADER, level_slice, protected_bit_string, wire_i
 use super::header::UlpfecPacket;
 use bytes::Bytes;
 use shared::marshal::Unmarshal;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 /// How far behind (and ahead of) the newest media sequence number packets are kept.
 ///
@@ -196,7 +196,7 @@ struct HeldFec {
 pub struct UlpfecDecoder {
     ssrc: u32,
     one_level_only: bool,
-    media: HashMap<u16, Entry>,
+    media: BTreeMap<u16, Entry>,
     fec: VecDeque<HeldFec>,
     /// The highest media sequence number seen, wrap taken into account.
     newest: Option<u16>,
@@ -212,7 +212,7 @@ impl UlpfecDecoder {
         Self {
             ssrc,
             one_level_only: false,
-            media: HashMap::new(),
+            media: BTreeMap::new(),
             fec: VecDeque::new(),
             newest: None,
             stray: None,

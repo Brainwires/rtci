@@ -27,7 +27,7 @@ use crate::stream_info::StreamInfo;
 use crate::{Packet, TaggedPacket};
 use sansio::Protocol;
 use shared::error::Error;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Default playout depth: enough to absorb ordinary network jitter without adding audible delay.
@@ -149,7 +149,7 @@ struct Stream {
     clock_rate: u32,
     anchor: Option<Anchor>,
     /// Playout instant per held packet, keyed by extended sequence number.
-    deadlines: HashMap<u64, Instant>,
+    deadlines: BTreeMap<u64, Instant>,
 }
 
 impl Stream {
@@ -161,7 +161,7 @@ impl Stream {
             // unnegotiated rate as the RTP video default rather than refusing to buffer.
             clock_rate: if clock_rate == 0 { 90_000 } else { clock_rate },
             anchor: None,
-            deadlines: HashMap::new(),
+            deadlines: BTreeMap::new(),
         }
     }
 
@@ -191,7 +191,7 @@ impl Stream {
 pub struct JitterBufferInterceptor {
     depth: Duration,
     capacity: usize,
-    streams: HashMap<u32, Stream>,
+    streams: BTreeMap<u32, Stream>,
     /// Where each stream's discards are counted, when the application asked for them.
     discards: Option<JitterBufferDiscards>,
     /// Packets whose playout instant has come, waiting to join the belt.
@@ -211,7 +211,7 @@ impl JitterBufferInterceptor {
             due: VecDeque::new(),
             depth,
             capacity,
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
             discards: None,
         }
     }

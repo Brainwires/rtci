@@ -4,7 +4,7 @@ use super::header::{FLEXFEC_RECOVERY_SIZE, FlexFecHeader, RTP_FIXED_HEADER_SIZE}
 use super::params::FlexFecParameters;
 use bytes::Bytes;
 use shared::marshal::{Marshal, MarshalSize, Unmarshal};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The repair window a decoder assumes when none is signalled: 10 s, the value libwebrtc
@@ -163,7 +163,7 @@ pub struct FlexFecDecoderStats {
 #[derive(Debug)]
 pub struct FlexFecDecoder {
     config: FlexFecDecoderConfig,
-    sources: HashMap<u32, SourceBuffer>,
+    sources: BTreeMap<u32, SourceBuffer>,
     repairs: VecDeque<PendingRepair>,
     /// Source packets named by the pending repair packets, summed.
     protected_entries: usize,
@@ -175,7 +175,7 @@ impl FlexFecDecoder {
     pub fn new(config: FlexFecDecoderConfig) -> Self {
         Self {
             config,
-            sources: HashMap::new(),
+            sources: BTreeMap::new(),
             repairs: VecDeque::new(),
             protected_entries: 0,
             stats: FlexFecDecoderStats::default(),

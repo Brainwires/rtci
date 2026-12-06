@@ -8,7 +8,7 @@ use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::time::SystemInstant;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Builder for the ReceiverReportInterceptor.
@@ -132,9 +132,9 @@ pub struct ReceiverReportInterceptor {
     interval: Duration,
     next_timeout: Option<Instant>,
 
-    streams: HashMap<u32, ReceiverStream>,
+    streams: BTreeMap<u32, ReceiverStream>,
     /// The remote streams that negotiated receiver reference times.
-    rrtr_streams: HashSet<u32>,
+    rrtr_streams: BTreeSet<u32>,
     /// Wall-clock time taken once, for the NTP timestamps of the reference time blocks.
     time_baseline: Option<SystemInstant>,
 
@@ -149,8 +149,8 @@ impl ReceiverReportInterceptor {
             interval,
             next_timeout: None,
 
-            streams: HashMap::new(),
-            rrtr_streams: HashSet::new(),
+            streams: BTreeMap::new(),
+            rrtr_streams: BTreeSet::new(),
             time_baseline: None,
 
             read_queue: VecDeque::new(),

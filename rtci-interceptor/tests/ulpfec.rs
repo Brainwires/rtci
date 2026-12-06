@@ -1002,7 +1002,7 @@ fn an_unbound_stream_is_left_as_it_arrives() {
 
 /// The FEC packet has a sequence number of the media stream. Passed on (emptied), it fills that
 /// number in the NACK generator's log; swallowed, it would be asked for as if it were lost
-/// media. Nor is a rebuilt packet asked for.
+/// media. Nor is a rebuilt packet asked for again.
 #[test]
 fn the_nack_generator_asks_for_neither_the_fec_packet_nor_what_it_rebuilt() {
     const NACK_INTERVAL: Duration = Duration::from_millis(100);
@@ -1034,7 +1034,27 @@ fn the_nack_generator_asks_for_neither_the_fec_packet_nor_what_it_rebuilt() {
         )
         .build();
     receiver.bind_remote_stream(&stream_info("video/VP8", false));
-    receive(&mut receiver, now, &wire);
+    // 203 reveals 202's gap and has it asked for at once (RFC 4585 3.5.2; the generator does
+    // not wait for FEC, as libwebrtc's does not); the FEC packet after it rebuilds 202.
+    receive(&mut receiver, now, &wire[..2]);
+    let mut asked_at_once = Vec::new();
+    receive(&mut receiver, now, &wire[2..3]);
+    while let Some(packet) = receiver.poll_write() {
+        if let Packet::Rtcp(rtcp_packets) = &packet.message.packet {
+            for rtcp_packet in rtcp_packets {
+                if let Some(nack) = rtcp_packet
+                    .as_any()
+                    .downcast_ref::<rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack>(
+                    ) {
+                    for pair in &nack.nacks {
+                        asked_at_once.extend(pair.packet_list());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(vec![202], asked_at_once);
+    receive(&mut receiver, now, &wire[3..]);
     receiver.handle_timeout(now + NACK_INTERVAL * 2).unwrap();
 
     let mut asked_for = Vec::new();

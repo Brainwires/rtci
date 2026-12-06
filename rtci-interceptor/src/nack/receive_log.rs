@@ -113,6 +113,12 @@ impl ReceiveLog {
         self.get_received(seq)
     }
 
+    /// Whether `seq` is within the window the log tracks (the newest `size` sequence numbers).
+    pub(crate) fn covers(&self, seq: u16) -> bool {
+        let diff = self.end.wrapping_sub(seq);
+        diff < UINT16_SIZE_HALF && diff < self.size
+    }
+
     /// Get missing sequence numbers, optionally skipping the last N packets.
     ///
     /// Returns a vector of missing sequence numbers between `last_consecutive + 1`

@@ -15,7 +15,6 @@ use mdns::MdnsConfig;
 pub use mdns::MdnsRateLimit;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 use shared::error::Result;
 
@@ -76,9 +75,10 @@ impl MulticastDnsPublishing {
 pub(crate) fn generate_multicast_dns_name() -> String {
     // https://tools.ietf.org/id/draft-ietf-rtcweb-mdns-ice-candidates-02.html#gathering
     // The unique name MUST consist of a version 4 UUID as defined in [RFC4122], followed by “.local”.
-    // This is a short-lived privacy alias, not a credential. `Uuid::new_v4` obtains randomness
-    // from the UUID crate's secure random source without forcing provider ownership into mDNS.
-    let u = Uuid::new_v4();
+    // This is a short-lived privacy alias, not a credential. The version 4 UUID draws its randomness
+    // from `rand`'s thread-local CSPRNG (`shared::random`, a test's deterministic source when one
+    // is active) without forcing provider ownership into mDNS.
+    let u = uuid::Builder::from_random_bytes(shared::random::random()).into_uuid();
     format!("{u}.local")
 }
 

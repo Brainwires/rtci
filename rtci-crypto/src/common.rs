@@ -135,7 +135,15 @@ mod rc {
 /// OpenSSL buffer internally. A deployment that requires every byte of entropy to come from a
 /// validated module supplies its own [`RTCRandom`](crate::RTCRandom) implementation; that is what
 /// the trait is for.
+///
+/// While a deterministic source is active on the thread (feature `deterministic`,
+/// `shared::random::Deterministic`) the bytes come from that source instead.
 pub(crate) fn fill_random(output: &mut [u8]) -> Result<(), CryptoError> {
+    #[cfg(feature = "deterministic")]
+    if shared::random::is_deterministic() {
+        shared::random::fill(output);
+        return Ok(());
+    }
     rand::fill(output);
     Ok(())
 }

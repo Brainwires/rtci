@@ -1,0 +1,257 @@
+name: cargo-macos
+
+# The macOS jobs of `cargo.yml`, in a workflow of their own with the same triggers. GitHub
+# cancels whole workflow runs, not single jobs: while they were in `cargo.yml`, moving a macOS
+# job stuck on our runner to GitHub's (the runner scheduler re-runs it elsewhere) meant waiting
+# for, or cancelling, the rest of the cargo run (8 of 38 minutes of the 0.6.6 release run). Here
+# a macOS run can be cancelled and re-run alone.
+#
+# The job names are the ones they had in `cargo.yml` (branch rules and the pull-request wait
+# scripts match check runs by name, not by workflow). The steps are copies of `cargo.yml`'s
+# (`test_platforms`, `key_residue`): YAML anchors do not cross files, so a change to those steps
+# there is made here too.
+
+on:
+  push:
+    branches: [ master, v0.20.x, v0.21.x, v1.x ]
+  pull_request:
+    branches: [ master, v0.20.x, v0.21.x, v1.x ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # As in cargo.yml: the real-multicast mDNS tests run or fail on the systems named, never skip.
+  RTCI_EXPECT_HOST_MULTICAST: linux
+
+jobs:
+  # Self-hosted runners only take a push or a pull request from a branch of this repository. A
+  # pull request from a fork runs the `*_fork` jobs on GitHub's runners and never names our
+  # labels (the fork's run still needs a maintainer's approval, and a fork can edit this file:
+  # review `runs-on` and `.github/` changes before approving one).
+  runners:
+    name: pick macOS runners
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      plan: ${{ steps.pick.outputs.plan }}
+    steps:
+      - id: pick
+        uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
+        with:
+          jobs: test_macos=macos-arm64 build_macos=macos-arm64 residue_macos=macos-arm64
+          vars: ${{ toJSON(vars) }}
+          runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
+
+  # macOS: on our runner first (the runners job's pick), GitHub's macos-latest when ours is busy.
+  # GitHub's hosted macOS arm64 capacity left these jobs without a runner ("The job was not
+  # acquired by Runner of type hosted even after multiple attempts", runs 46516236657,
+  # 46652631195, 46697657482). The job keeps its old name, `Build (macos-latest)`.
+  build_macos:
+    timeout-minutes: 20
+    name: Build (macos-latest)
+    needs: runners
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      !cancelled()
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').build_macos || 'macos-latest' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build
+        run: cargo build --verbose
+
+  # A pull request from a fork: the macOS build on GitHub's runner only.
+  build_macos_fork:
+    timeout-minutes: 20
+    name: Build (macos-latest, fork pull request)
+    # runners-first: a fork's pull request must never reach our pools (scripts/check-workflow-pins.py; moved from cargo.yml unchanged)
+    runs-on: macos-latest
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build
+        run: cargo build --verbose
+
+  # The whole workspace's tests with default features on macOS: `cargo.yml`'s `test_platforms`
+  # (which keeps Windows), on our runner first (GitHub's when ours is busy). A one-entry matrix
+  # so the check keeps its name, `Test (macOS, default features)`.
+  test_macos:
+    name: Test (${{ matrix.name }}, default features)
+    needs: runners
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || matrix.github }}
+    # Self-hosted only for a push or a same-repository pull request; never for
+    # pull_request_target.
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      !cancelled()
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    strategy: &macos-strategy
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            key: test_macos
+            # runners-first: GitHub's runner only when the plan has none of ours free, and for a fork's pull request (moved from cargo.yml unchanged)
+            github: macos-latest
+    steps: &macos-steps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      # GitHub's runners only (see cargo.yml's `test_platforms`): on our macOS runner the
+      # workspace build takes as long with a restored cache as without.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
+      # On GitHub's macOS image the multicast route leads to an interface that cannot carry it:
+      # an mDNS send fails with "No route to host" and the mDNS interop tests time out. Both
+      # peers of those tests are on this machine, so the route is moved to loopback. Our own
+      # runners are left alone.
+      - name: Multicast route over loopback (GitHub-hosted macOS)
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
+        run: |
+          netstat -rn -f inet | grep -E '^(224|default)' || true
+          sudo route -nq delete -net 224.0.0.0/4 || true
+          sudo route -nq add -net 224.0.0.0/4 -interface lo0
+          netstat -rn -f inet | grep -E '^224' || true
+      - name: Test workspace
+        run: cargo test --workspace --no-fail-fast --verbose
+        env:
+          # macOS (its multicast route over loopback on GitHub's image; our runners deliver)
+          # runs the real-multicast mDNS tests: there they must not skip.
+          RTCI_EXPECT_HOST_MULTICAST: linux,macos
+      # The driver's mDNS on virtual time (`runtime-mock` is not a default feature): two
+      # publishing drivers must connect, which catches a return of 0.1.0's socket matching on
+      # every platform, not only where real multicast runs.
+      - name: Stream driver mDNS on virtual time
+        run: cargo test --package rtci-stream-driver --features runtime-mock --test mdns_virtual_time --verbose
+      - name: Doctests
+        run: cargo test --workspace --doc --verbose
+      - name: Disk left after the build
+        if: always()
+        run: df -h
+
+  # A pull request from a fork: the same tests on GitHub's runner only.
+  test_macos_fork:
+    name: Test (${{ matrix.name }}, default features, fork pull request)
+    runs-on: ${{ matrix.github }}
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    strategy: *macos-strategy
+    steps: *macos-steps
+
+  # AArch64 macOS key residue: `cargo.yml`'s `key_residue` steps (see the comment there for what
+  # they measure), on our runner first (the runners job's pick), GitHub's macos-latest when ours
+  # is busy. GitHub's hosted macOS arm64 capacity left these jobs without a runner (runs
+  # 46516236657, 46652631195, 46697657482). Names unchanged.
+  key_residue_macos:
+    timeout-minutes: 45
+    name: SRTP and DTLS key residue (${{ matrix.os }}, ${{ matrix.toolchain }}, ${{ matrix.profile }})
+    needs: runners
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      !cancelled()
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ 'macos-latest' ]
+        toolchain: [ 'stable' ]
+        profile: [ 'unoptimised', 'optimised' ]
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').residue_macos || 'macos-latest' }}
+    env: &residue-env
+      CARGO_INCREMENTAL: 0
+      # With the rust-version toolchain, as in the `msrv` job: dependencies resolve to versions
+      # that support it. With stable, as in every other job.
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: ${{ matrix.toolchain == 'rust-version' && 'fallback' || 'allow' }}
+      RELEASE: ${{ matrix.profile == 'optimised' && '--release' || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps: &residue-steps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: The toolchain to measure with
+        id: toolchain
+        shell: bash
+        run: |
+          if [ "${{ matrix.toolchain }}" = rust-version ]; then
+            echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=stable" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ steps.toolchain.outputs.version }}-${{ matrix.profile }}
+      - name: No SRTP key is left in a dead stack frame
+        run: |
+          rustc --version
+          cargo test $RELEASE --package rtci-srtp --features crypto-aws-lc-rs --test key_residue --verbose -- --nocapture
+      - name: No DTLS key is left in a dead stack frame
+        # Every record path is asserted with every compiler and build, AES-CCM included: each
+        # record of the paths that left keys (AWS-LC's AEAD and HMAC, ring's ChaCha20-Poly1305,
+        # AES-CCM) runs under the stack overwrite of crypto::set_record_stack_erasure (must-3).
+        run: |
+          rustc --version
+          cargo test $RELEASE --package rtci-dtls --features crypto-aws-lc-rs --test key_residue --verbose -- --nocapture
+      - name: Each record path dirties no more stack than its overwrite
+        # The high-water probe behind rtci-crypto's record_depth (meaningful when optimised).
+        run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --lib record_stack_erasure_tests -- --nocapture
+      - name: HMAC-SHA1 computed in the keyed object (RFC 2202, object reuse)
+        run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --test hmac_sha1_vectors --verbose
+      - name: AWS-LC overwrites every block of its C heap before releasing it (Linux)
+        # Hooks AWS-LC's release path through its weak `sdallocx` (crypto/mem.c); elsewhere the
+        # test compiles to nothing. RFC7714-13.1-3, owner ruling 2026-11-29.
+        run: cargo test $RELEASE --package rtci-crypto --features crypto-aws-lc-rs --test aws_lc_heap_erasure -- --nocapture
+      - name: The providers resolve to the versions the erasure evidence cites
+        run: python3 scripts/check-provider-versions.py
+
+  # A pull request from a fork: the macOS residue measurement on GitHub's runner only.
+  key_residue_macos_fork:
+    timeout-minutes: 45
+    name: SRTP and DTLS key residue (${{ matrix.os }}, ${{ matrix.toolchain }}, ${{ matrix.profile }}, fork pull request)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ 'macos-latest' ]
+        toolchain: [ 'stable' ]
+        profile: [ 'unoptimised', 'optimised' ]
+    # runners-first: a fork's pull request must never reach our pools (scripts/check-workflow-pins.py; moved from cargo.yml unchanged)
+    runs-on: macos-latest
+    env: *residue-env
+    defaults:
+      run:
+        shell: bash
+    steps: *residue-steps

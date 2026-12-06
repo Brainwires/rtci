@@ -7,6 +7,189 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-05
+
+A patch release of the 0.6 line with additions only and no API break, and a default behaviour
+change in NACK. The NACK generator no longer takes a retransmission for path reordering (one that
+arrived after the receiver gave its gap up stopped every NACK for ten seconds in ParolNet's
+simulation), asks for a gap on the packet that reveals it, looks for first requests every 20 ms,
+repeats a request at most every 100 ms and assumes a 100 ms round trip until one is measured
+(`DefaultInterceptorOptions::nack_interval` / `nack_initial_rtt`,
+`NackGeneratorBuilder::with_repeat_interval`). A PLI or FIR drops the NACK responder's repairs
+still waiting for room, so the key frame's repairs are not held behind them. New for tests:
+`MockRuntime::deterministic(seed)` hands the engine a seeded random source and a fixed wall clock,
+so two peer connections on it exchange the same datagrams byte for byte in every run and process
+(the `deterministic` features, off by default; `shared::random`, `shared::time::wall_clock_now`);
+the engine's maps that decide what is sent first are ordered. Publication order: rtci-shared now
+comes before rtci-crypto (docs/releasing.md). CI: the macOS jobs run in `cargo-macos.yml`. Mutation
+runs (agent-test, each failing its predicted tests): NACK 47502470691, 47502473738, 47523543395,
+47524928667. Cell evidence (`cap/nopacer/gap300/up/q100/rl0`, seeds 1-20): one more key frame in 3
+runs -> 1 with the PLI/FIR drop (47524235349), the receiver-side horizon measured and refused
+(47524242275). ParolNet's 48-seed sweep: worst freeze 0.827 s on v0.6.7, 0.467 s on this release
+(0.313 s with repeats at every 20 ms look and the rate window uncharged after a collapse, both
+measured and refused for the retransmissions they cost: see Behaviour changes). Capacity-compare
+against v0.6.7 holds: 47650111620 (NACK, as released), 47505844126 (deterministic engine); the
+capacity instrument's baseline (`tests/fixtures/capacity-instrument-baseline.tsv`) is re-recorded
+on this release's head for the immediate first request (runs 47681628721, 47681633787,
+47681637827; it was train 37's): `rtx` thresholds rise in the cells it costs repairs in, and the
+picture figures the trains since have improved tighten. Known limits, on the same runs: both
+directions capped, 90 of 200 calls miss the picture requirement (119 before), oldest picture 2.4
+s in the median; a 1000 ms queue, 51 of 200 (109 before). Trace
+determinism: seed 7 twice, seeds 7 and 8, seed 11 in a second process
+(`examples/stream-driver/tests/deterministic.rs`).
+
+### Added
+
+- **A deterministic engine on the mock runtime: `MockRuntime::deterministic(seed)`**
+  (`rtci-stream-driver`, feature `runtime-mock`). The runtime hands the engine a seeded random
+  source and a fixed wall clock (`shared::random::Deterministic`, rtci-shared's new
+  `deterministic` feature, also in rtci-crypto and rtci; off by default, turned on by
+  `runtime-mock`): while it is active on the runtime's thread, every random number the engine
+  draws (ICE credentials, STUN transaction IDs, DTLS randoms and cookies, SSRCs, first sequence
+  numbers and RTP timestamps, SCTP tags, the RTCP session's timing, SSRC and CNAME, certificate
+  names and serials) comes from the seed, the ring provider's key generation, key exchanges
+  and signatures use a fixed byte drawn from it, and the wall clock (NTP times, the SDP session
+  version, `gmt_unix_time`, certificate validity) is 2026-01-01 00:00:00 UTC plus the virtual
+  time. Two peer connections built and driven on it exchange the same datagrams, byte for byte,
+  in every run and every process; another seed gives other bytes
+  (`examples/stream-driver/tests/deterministic.rs`). An application no longer wires a seeded
+  provider, an RTCP `with_random`, a wall clock, a certificate and its own SSRC and sequence
+  sources for that. Test only: under it every key is predictable; without an active source
+  nothing changes, and a build without the feature cannot make one.
+  docs/randomness-audit.md, "Deterministic runs".
+- `shared::random` (`random`, `fill`, `below`, `is_deterministic`), the one source of the
+  engine's own random draws, and `shared::time::wall_clock_now`, its one read of wall-clock
+  fields that have no monotonic instant (DTLS `gmt_unix_time`, the SDP session version, X.509
+  validity checks). `SystemInstant::now` and `SystemInstant::shared` follow a deterministic
+  source when one is active.
+- **`DefaultInterceptorOptions::nack_interval` and `nack_initial_rtt`** (`fix/nack-reordering`;
+  the struct is `#[non_exhaustive]`: additive): the NACK generator's look interval (20 ms) and
+  the round trip it assumes until one is measured (100 ms), so an application need not replace
+  the `Slot::NackGenerator` slot to set them. The defaults are
+  `rtci_interceptor::NACK_DEFAULT_INTERVAL` and `NACK_DEFAULT_ROUND_TRIP_TIME`, also
+  `NackGeneratorBuilder`'s. Both are left alone by the behaviour profiles (libwebrtc's values,
+  `docs/behaviour-profiles.md`). Test:
+  `tests/default_interceptor_nack_options.rs::the_nack_interval_and_initial_rtt_options_reach_the_nack_generator`.
+
+### Changed
+
+- The engine's random draws that called `rand` directly (`rtci-rtp`'s sequencer, packetizer and
+  VP9 picture ids, the interceptors' SSRCs and starting values, `rtci-stun` transaction IDs,
+  `rtci-sctp`'s fallback source and state cookies, `rtci-sdp` session ids, `rtci-ice` mDNS
+  names, the core's SSRCs, nonces, track ids, certificate serials, DTMF and SRV ordering,
+  `shared::util::generate_crypto_random_string`) and the built-in providers' `random()` /
+  `fill_secret` go through `shared::random`: `rand`'s thread-local CSPRNG as before, unless a
+  test's deterministic source is active. The mDNS jitter's default seed is drawn there too
+  instead of from the process's hash seed. The NACK generator's sender SSRC too (train 0.6.8,
+  after the NACK fix landed).
+- Ordered maps where iteration order decides what is sent first: every `HashMap` / `HashSet` of
+  `rtci-interceptor` (the NACK generator's too, after the NACK fix; the RTCP session, the RTP session wrapper,
+  NACK responder, TWCC, congestion control, GCC / REMB, reports, XR, pause/resume, pacing, the
+  jitter buffers, RFC 8888, FEC, RED, TST), the core's SCTP handler, data channel registry,
+  gathering and TURN state and negotiated header extensions, and `rtci-dtls`'s endpoint are
+  `BTreeMap` / `BTreeSet`. Report blocks, compound packets and per-stream work are now in SSRC
+  (or key) order instead of the process's hash order.
+
+### Behaviour changes
+
+- **The NACK generator asks for a gap on the packet that reveals it, looks for first requests
+  every 20 ms, and repeats requests at most every 100 ms, with a 100 ms round trip assumed
+  until one is measured**
+  (`fix/nack-reordering`; RFC 4585 section 3.5.2, RFC 4588 section 6.3). The first request for a
+  missing packet waited for the generator's next look, up to 100 ms later. Now it is made on
+  the packet that reveals the gap, as libwebrtc's `NackRequester::OnReceivedPacket` does
+  (feedback for an event is sent early, RFC 4585 3.5.2; the RTCP session still decides whether
+  it leaves in an Early packet or the next Regular one), or, on a stream with a reordering
+  allowance, the moment the allowance has passed (the generator asks to be woken then). The
+  NACK is due at once for a driver (`poll_timeout`). The generator looks every 20 ms by default
+  (was 100 ms; libwebrtc's `NackPeriodicProcessor::kUpdateInterval`,
+  `modules/video_coding/nack_requester.h` @ a222406d; neither RFC sets one) for first requests
+  whose allowance has passed; it repeats a request, a round trip after the last one (100 ms
+  assumed until the RTCP session measures one, libwebrtc's `kDefaultRtt`), only at a look at
+  least 100 ms after the last repeating one (`NackGeneratorBuilder::with_repeat_interval`,
+  `NACK_DEFAULT_REPEAT_INTERVAL`): the engine's cadence before 0.6.8, not libwebrtc's. Measured
+  (capacity instrument, diagnostic runs 47604515103 / 47604518524 / 47604526991): repeating at
+  the 20 ms look, after a round trip measured before a queue built up (about 20 ms against 100
+  to 300 ms of queue), put about 45 % more repeat requests out and about 13 more
+  retransmissions a call into the queue, nearly all dropped there
+  (`cap/nopacer/gap0/up/q300/rl0` medians 20 -> 33 sent, 17.5 -> 30 dropped, 2 -> 2 arrived),
+  with no picture gained, and repeating at 20 ms would bring ParolNet's worst freeze from 0.47
+  to 0.31 s only at that cost. The immediate first request is what the gains come from
+  (`cap/paced/gap300/up/q100/rl0` unusable frames 13 -> 9.5 and gaps given up 43.5 -> 16.5 a
+  call, ParolNet's 48-seed sweep worst freeze 0.83 -> 0.47 s), at about 4 retransmissions a
+  call more in the paced cells and about 3 in ParolNet's (the capacity instrument's `rtx`
+  baseline is re-recorded for it). **Decided against:** letting a retransmission sent under a
+  target the congestion controller has since collapsed from out of the responder's rate window
+  (RFC 4588 section 7, the rate judged when it was sent): measured, it let about 13 more
+  retransmissions a call into the queue the collapse had filled (`cap/nopacer/gap0/up/q300/rl0`
+  20 -> 33 sent, `cap/parolnet/gap300/up/q300/rl0` 21 -> 33.5), for one gain
+  (`cap/paced/gap300/up/q100/rl0` unusable frames 9.5 -> 0) and no other (median freezes the
+  same, ParolNet's sweep 0.47 s either way); bounded to retransmissions the congestion feedback
+  reported received it changed nothing (almost none are, in a collapse). On a
+  stream with FEC, a packet the FEC would rebuild may now be asked for before the repair packet
+  arrives, as in libwebrtc; it is not asked for again once rebuilt. Tests:
+  `rtci-interceptor/tests/nack_request_policy.rs::{a_gap_is_asked_for_on_the_packet_that_reveals_it,
+  a_held_back_first_request_leaves_when_the_allowance_has_passed,
+  repeats_keep_their_own_cadence_while_first_requests_are_made_at_once}`.
+  Performance: nack-first-at-once
+- **A key-frame request from the receiver drops the repairs still waiting for room**
+  (`fix/nack-reordering`; RFC 4585 6.3.1, RFC 5104 4.3.1, RFC 4588 section 7). A PLI or FIR
+  says the receiver decodes the video stream again from the next key frame, so the packets it
+  asked for before are of no use to it; the NACK responder now drops a video stream's requests
+  still waiting for room in the rate limit when it reads one for that stream (section 7: the
+  sender may "selectively retransmit only the packets that it deems important").
+  Retransmissions already sent and the send buffer are untouched. Without it the room the
+  window had after a collapse went, oldest first, to repairs of frames the receiver had given
+  up, sent into a queue still full, before the key frame's (`cap/nopacer/gap300/up/q100/rl0`,
+  seeds 1-20: runs with one more key frame 3 -> 1, run 47524235349 against 142f0258a).
+  libwebrtc's sender keeps no such queue (it retransmits when the NACK is read, or not at
+  all). **Decided against:** the same at the receiver, the NACK generator ending its requests
+  for the packets up to the newest received when this endpoint sends a PLI or FIR (an
+  implicit horizon). Measured it made the cell worse (19 of 20 runs with one more key frame,
+  run 47524242275): a key frame can already be on its way when the application's request
+  leaves (here the sender's own, asked for when the responder gave a collapsed backlog up,
+  `LocalKeyFrameRequest::RepairGivenUp`), and the packets of it lost before the request,
+  numbered below the newest received, were then never asked for. libwebrtc ends those
+  requests only once the key frame is continuous (`NackRequester::ClearUpTo` from
+  `RtpVideoStreamReceiver2::FrameContinuous`, `video/rtp_video_stream_receiver2.cc:1679-1689`
+  @ a222406d), which a codec-agnostic generator cannot see; an application that can tells it
+  with `NackControl::Horizon`. Test:
+  `rtci-interceptor/tests/nack_retransmission_rate.rs::a_key_frame_request_drops_the_requests_waiting_for_room`.
+  Performance: nack-first-at-once
+
+### Fixed
+
+- **A retransmission is no longer taken for path reordering by the NACK generator: a
+  retransmission that arrived after the receiver gave its gap up stopped every NACK for ten
+  seconds** (`fix/nack-reordering`; RFC 4588 section 6.3, audit row RFC4588-6.3-4). The
+  generator learns each stream's reordering (how late its out-of-order packets come) and holds a
+  first request back by 1.25 times the latest in ten seconds, at most 500 ms. A packet that was
+  asked for was left out of that, but "asked for" came from the requests the generator still
+  kept, and those end when the application moves its NACK horizon past a packet
+  (`NackControl::Horizon`). A retransmission arriving just after that counted as a packet 300 ms
+  or more late: an allowance of 375 to 500 ms, longer than a 300 ms sample-builder bound, so no
+  gap was asked for until the entry aged out (ParolNet's deterministic simulation, run
+  47500210344: NACKs at 5 to 9 a second, then none, every loss a PLI). Now no repair counts: a
+  retransmission rewritten from RTX before the chain (`Attribute::Retransmitted`) or still on
+  the RTX payload type, a packet rebuilt from FEC (`Attribute::RecoveredByFec`), and, on a stream
+  without RTX (where a retransmission is the original packet again), a packet that was asked
+  for, which the generator now remembers past the end of its requests for as long as its receive
+  log covers it. On a stream with RTX an original that was asked for and comes late, unrepaired,
+  is still the path's reordering. Tests:
+  `rtci-interceptor/tests/nack_request_policy.rs::{a_retransmission_after_the_gap_was_given_up_leaves_the_allowance_alone,
+  a_stream_that_reorders_has_its_gaps_asked_for_after_its_reordering}`.
+  Performance: nack-first-at-once
+
+### CI
+
+- The macOS jobs (`Build (macos-latest)`, `Test (macOS, default features)`, the two AArch64
+  `SRTP and DTLS key residue (macos-latest, stable, ...)` jobs and their fork pull request
+  forms) moved from `cargo.yml` to `cargo-macos.yml`, with the same triggers and the same job
+  names, so a macOS job stuck on a runner can be cancelled and moved to GitHub's without
+  cancelling the whole cargo run (GitHub cancels runs, not jobs: 8 of 38 minutes on 0.6.6).
+  `cargo.yml` keeps Windows in `test_platforms` and picks runners for Windows and the video job
+  only.
+
 ## [0.6.7] - 2026-12-04
 
 A patch release of the 0.6 line with additions only and no API break. Both crypto providers gain

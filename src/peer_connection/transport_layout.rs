@@ -34,7 +34,6 @@ use crate::peer_connection::transport::ice::candidate::rtc_ice_candidates_from_i
 use crate::peer_connection::transport::{RTCDtlsTransport, RTCTransportId, TransportKind};
 use ::sdp::description::common::Attribute;
 use ::sdp::description::session::{ATTR_KEY_GROUP, SessionDescription};
-use rand::RngExt;
 
 /// The ICE attributes that belong to a transport (RFC 8859 category TRANSPORT): each
 /// transport's sections carry its own.
@@ -145,7 +144,7 @@ impl RTCPeerConnection {
             .crypto_provider
             .clone()
             .unwrap_or_else(|| self.dtls_transport().crypto_provider.clone());
-        let nonce: u64 = rand::rng().random();
+        let nonce: u64 = shared::random::random();
         let ice_transport_id = RTCTransportId::new(nonce, TransportKind::Ice);
         let dtls_transport_id = RTCTransportId::new(nonce, TransportKind::Dtls);
         let mut ice_transport =

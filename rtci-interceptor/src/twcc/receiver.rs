@@ -11,7 +11,7 @@ use sansio::Protocol;
 use shared::TransportContext;
 use shared::error::Error;
 use shared::marshal::Unmarshal;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Default interval for sending TWCC feedback.
@@ -190,11 +190,11 @@ pub struct TwccReceiverInterceptor {
     recorder: Option<Recorder>,
 
     /// Remote stream state per SSRC.
-    streams: HashMap<u32, RemoteStream>,
+    streams: BTreeMap<u32, RemoteStream>,
 
     /// SSRCs of streams whose feedback is RFC 8888: never reported here, even when their
     /// packets carry a transport-wide sequence number (RFC 8888 section 6).
-    rfc8888_ssrcs: HashSet<u32>,
+    rfc8888_ssrcs: BTreeSet<u32>,
 
     /// Transport-wide CC header extension ID negotiated on this transport.
     ///
@@ -226,8 +226,8 @@ impl TwccReceiverInterceptor {
             cadence: FeedbackCadence::new(interval, adaptive_interval),
             start_time: None,
             recorder: None,
-            streams: HashMap::new(),
-            rfc8888_ssrcs: HashSet::new(),
+            streams: BTreeMap::new(),
+            rfc8888_ssrcs: BTreeSet::new(),
             transport_hdr_ext_id: None,
             write_queue: VecDeque::new(),
             rereport_received: false,
@@ -296,7 +296,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for TwccReceiverInterceptor {
                 if self.recorder.is_none() {
                     // Use a random sender SSRC for feedback
                     self.recorder = Some(
-                        Recorder::new(rand::random())
+                        Recorder::new(shared::random::random())
                             .with_rereport_received(self.rereport_received),
                     );
                     self.start_time = Some(msg.now);

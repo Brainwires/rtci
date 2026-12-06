@@ -4,7 +4,7 @@ use crate::rtcp_session::{RtcpBandwidth, RtcpBandwidthShare, RtcpSessionControl}
 use crate::stream_info::StreamInfo;
 use crate::{Packet, TaggedPacket};
 use shared::marshal::MarshalSize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The share of the rate it is sized to that congestion control feedback may take: the 5%
@@ -146,13 +146,13 @@ pub(crate) struct FeedbackCadence {
     /// This endpoint's share of the RTCP bandwidth, bits per second.
     rtcp_share: Option<f64>,
     /// The reported media streams by SSRC: whether each is video.
-    streams: HashMap<u32, bool>,
+    streams: BTreeMap<u32, bool>,
     /// When feedback was last built.
     last_feedback: Option<Instant>,
     /// RFC 8836 section 2, requirement 8c: the interval stretches while the path is stable.
     stability_stretch: bool,
     /// Each reported stream's arrivals, for the stability of the path.
-    arrivals: HashMap<u32, StreamArrivals>,
+    arrivals: BTreeMap<u32, StreamArrivals>,
     /// A packet went missing since the last report.
     lost_since_report: bool,
     /// Reports in a row that saw a stable path.
@@ -174,10 +174,10 @@ impl FeedbackCadence {
             feedback_octets: INITIAL_FEEDBACK_OCTETS,
             send_estimate: None,
             rtcp_share: None,
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
             last_feedback: None,
             stability_stretch: false,
-            arrivals: HashMap::new(),
+            arrivals: BTreeMap::new(),
             lost_since_report: false,
             stable_reports: 0,
         }

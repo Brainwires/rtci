@@ -51,7 +51,7 @@
 
 use crate::rtpfb::acknowledgement::Acknowledgement;
 use crate::{Attribute, Packet, TaggedPacket};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Smoothed loss under which no repair packet is sent: it would not help recover anything.
@@ -100,7 +100,7 @@ pub enum LossPattern {
 struct LossRuns {
     /// By space (`None`: transport-wide): the newest sequence number read and the length of the
     /// run of lost packets it ends, if it was lost.
-    spaces: HashMap<Option<u32>, (u16, u32)>,
+    spaces: BTreeMap<Option<u32>, (u16, u32)>,
     /// The lengths of the most recent runs that ended, oldest first.
     runs: VecDeque<u32>,
 }
