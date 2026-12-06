@@ -102,25 +102,6 @@ determinism: seed 7 twice, seeds 7 and 8, seed 11 in a second process
   `rtci-interceptor/tests/nack_request_policy.rs::{a_gap_is_asked_for_on_the_packet_that_reveals_it,
   a_held_back_first_request_leaves_when_the_allowance_has_passed}`.
   Performance: nack-first-at-once
-- **A packet is asked for again only once its repair could have come: the round trip with
-  the queue the stream shows, or the longest a repair of the stream took lately**
-  (`rel/0.6.8`; RFC 4588 section 6.3: the timer "shall be based on the observed round-trip
-  time"). The repeat waited the round trip the RTCP session measured last, which predates a
-  queue that built up since (20 ms measured on the open path, 100 to 300 ms of queue under
-  the cap), and with the look every 20 ms the receiver asked again before the first repair
-  could arrive: the capacity instrument's `rtx` figure went up in every cell (medians, base
-  -> 0.6.8 before this change: `cap/nopacer/gap0/up/q300/rl0` 20 -> 33 sent, 17.5 -> 30
-  dropped at the full queue, 2 -> 2 arrived; `cap/paced/gap300/up/q300/rl0` 2 -> 6 sent, 2
-  -> 3 arrived; runs 47532941640 / 47532945492), almost all of them dropped. The repeat now
-  waits the round trip plus how much later than their least the stream's packets arrive
-  (RFC 3550 A.8 relative transit, least over 10 s; a repair goes through the same queue),
-  or the longest a repair of a packet asked for once took in the last 2 s (Karn's rule, RFC
-  6298 section 3), whichever is longer. libwebrtc repeats on the largest round trip of its
-  recent reports (`VideoReceiveStream2::OnRttUpdate` passes `max_rtt_ms` to
-  `NackRequester::UpdateRtt`, `video/video_receive_stream2.cc:932-936` @ a222406d). The
-  first request is unchanged: still at once. Test:
-  `rtci-interceptor/tests/nack_request_policy.rs::a_repeated_request_waits_for_the_queue_the_stream_shows`.
-  Performance: nack-first-at-once
 - **A retransmission sent under a target the congestion controller has since collapsed from no
   longer counts against the retransmission window under the new one** (`fix/nack-reordering`;
   RFC 4588 section 7: the rate of originals and retransmissions is judged when they are sent).
