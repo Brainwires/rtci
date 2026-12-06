@@ -29,7 +29,12 @@ runs -> 1 with the PLI/FIR drop (47524235349), the receiver-side horizon measure
 (0.313 s with repeats at every 20 ms look and the rate window uncharged after a collapse, both
 measured and refused for the retransmissions they cost: see Behaviour changes). Capacity-compare
 against v0.6.7 holds: 47650111620 (NACK, as released), 47505844126 (deterministic engine); the
-capacity instrument's `rtx` baseline is re-recorded for the immediate first request. Trace
+capacity instrument's baseline (`tests/fixtures/capacity-instrument-baseline.tsv`) is re-recorded
+on this release's head for the immediate first request (runs 47681628721, 47681633787,
+47681637827; it was train 37's): `rtx` thresholds rise in the cells it costs repairs in, and the
+picture figures the trains since have improved tighten. Known limits, on the same runs: both
+directions capped, 90 of 200 calls miss the picture requirement (119 before), oldest picture 2.4
+s in the median; a 1000 ms queue, 51 of 200 (109 before). Trace
 determinism: seed 7 twice, seeds 7 and 8, seed 11 in a second process
 (`examples/stream-driver/tests/deterministic.rs`).
 

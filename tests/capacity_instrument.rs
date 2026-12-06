@@ -1453,13 +1453,13 @@ fn on_demand_requirement_resume_after_an_outage_without_the_pacer() -> Result<()
 // neither is asserted on pull requests; the cell's tripwires hold its level.
 
 #[test]
-#[ignore = "AT THE BOUND, on demand: 4 of 200 runs on master 0ca11557 (14 before the repairs stopped repeating), required at most 5 %; passes or fails by the draw"]
+#[ignore = "AT THE BOUND, on demand: 0 of 200 runs on rtci 0.6.8 (fix/rel068-cand e7f3cdaff, run 47681633787; 4 on master 0ca11557, 14 before the repairs stopped repeating), required at most 5 %; passes or fails by the draw"]
 fn on_demand_requirement_picture_without_the_pacer() -> Result<()> {
     PICTURE.test(WITHOUT_PACER)
 }
 
 #[test]
-#[ignore = "AT THE BOUND, on demand: 2 of 200 runs on master 0ca11557 (11 before the repairs stopped repeating), required at most 5 %; passes or fails by the draw"]
+#[ignore = "AT THE BOUND, on demand: 0 of 200 runs on rtci 0.6.8 (fix/rel068-cand e7f3cdaff, run 47681633787; 2 on master 0ca11557, 11 before the repairs stopped repeating), required at most 5 %; passes or fails by the draw"]
 fn on_demand_requirement_freeze_without_the_pacer() -> Result<()> {
     FREEZE.test(WITHOUT_PACER)
 }
@@ -1505,7 +1505,7 @@ fn on_demand_requirement_freeze_in_the_default_chain_with_a_receiver_without_a_b
 }
 
 #[test]
-#[ignore = "KNOWN LIMIT: a picture older than 2 s is on the screen for more than 0.5 s in 119 of 200 runs with the backlog flushed (200 of 200 before; required: at most 5 %); 2.6 s in the median: the estimate falls only by the missing-feedback rule (docs/capacity-collapse.md)"]
+#[ignore = "KNOWN LIMIT: a picture older than 2 s is on the screen for more than 0.5 s in 90 of 200 runs on rtci 0.6.8 (run 47681633787; 119 with the backlog flushed, 200 of 200 before; required: at most 5 %); 2.4 s in the median (2.6 s): the estimate falls only by the missing-feedback rule (docs/capacity-collapse.md)"]
 fn known_limit_picture_with_both_directions_capped() -> Result<()> {
     PICTURE.test(BOTH_DIRECTIONS)
 }
