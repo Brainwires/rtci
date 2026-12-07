@@ -276,6 +276,15 @@ impl ConfigBuilder {
     /// negotiated with, the rest what DTLS 1.2 is. A list without a TLS 1.3 suite therefore
     /// negotiates DTLS 1.2 only, and one with nothing else DTLS 1.3 only. The default list
     /// has both.
+    ///
+    /// `Tls_Aes_128_Ccm_8_Sha256` is not in the default list, and an application that adds it
+    /// takes on its integrity limit: with a 64-bit tag RFC 9147 section 4.5.3 gives no figure
+    /// and asks for one "based on an understanding of any additional forgery protections";
+    /// this crate closes a DTLS 1.3 association after 2^7 records fail authentication under
+    /// one key (`Suite13::integrity_limit`), the count that keeps a forgery's chance at the
+    /// 2^-57 the other suites' limits aim for. Anyone who can put the peer's address on a
+    /// datagram can send such records, so 128 of them end an association on that suite
+    /// (security review F-7); the AES-GCM and ChaCha20-Poly1305 suites allow 2^36.
     pub fn with_cipher_suites(mut self, cipher_suites: Vec<CipherSuiteId>) -> Self {
         self.cipher_suites = cipher_suites;
         self
