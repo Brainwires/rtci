@@ -45,20 +45,8 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
-## [0.6.10] - 2026-12-07
-
 ### Security
 
-- pause/resume interceptor (hardening): the map of when each remote
-  SSRC was last heard from took SSRCs from the peer's RTP and RTCP without a bound (an opt-in
-  interceptor, from the authenticated peer). It holds at most 1024 sources (the RTCP session's
-  member bound); an overflow keeps the requesters of the local streams, the only entries the
-  time-out of RFC 7728 section 6.3.2 reads, so no behaviour changes.
-- `SettingEngineBuilder::with_require_post_quantum_key_exchange` now covers TURN over TLS and
-  `stuns:` (rustls) too: TLS 1.3 alone, X25519MLKEM768 and SecP384r1MLKEM1024 alone (in the
-  order `with_prefer_post_quantum_1024` gives), no classical key share; a server that selects
-  anything else, or has neither hybrid, fails the handshake and is not used. In 0.6.9 such a
-  server got X25519 with the setting on.
 - Published GitHub security advisories for the fixes in 0.4.1 and 0.6.9:
   [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9)
   (DTLS 1.2 forged ChangeCipherSpec, `rtci-dtls` / `rtci` < 0.4.1) and
@@ -110,13 +98,6 @@ merged"; the first definition of a label is the one that counts. -->
 - `examples/stun-server`: the server on UDP and TCP listeners (IPv4 and IPv6, IPv6-only sockets
   so both share a port), with the per-source rate limit, a TCP connection cap and an idle
   timeout (`cargo run --example stun-server`). A TURN server is still to come (#117).
-- `dtls::rustls_provider::require_post_quantum_key_exchange(provider)` (a rustls provider with
-  its key exchange groups retained to the hybrids, for rustls used on its own) and
-  `dtls::rustls_provider::is_post_quantum_hybrid(group)`.
-- `oss-fuzz/project.yaml`, and `oss-fuzz/Dockerfile` in the form OSS-Fuzz builds (it clones the
-  repository); `oss-fuzz/build.sh` writes each target's seed corpus (the committed corpus and
-  regressions) and a `malloc_limit_mb = 512` options file. `docs/oss-fuzz.md`: the fuzzing
-  tiers and how to build and submit the project. The project is not enrolled yet.
 - Application starter template (`templates/app`): `cargo generate --git
   https://github.com/Brainwires/rtci templates/app` gives an axum signaling server (rooms, trickle
   ICE relay, STUN and coturn REST TURN credentials), a native peer on `rtci` and
@@ -159,7 +140,6 @@ merged"; the first definition of a label is the one that counts. -->
   "Open MUST rows: N (...)", which `scripts/audit-count.py --check` reads);
   `docs/performance.md` opens with what the ledger is; "train" is replaced with release wording
   in `docs/interop.md` and the README.
-
 - README: a new first screen. What rtci is, its status (`0.x`, one maintainer, not externally
   audited), what it does, its limitations (no codecs, Rust only, the browsers CI covers, the
   `Chrome` profile toward browsers, post-quantum with browsers), its relationship to webrtc-rs,
@@ -227,6 +207,48 @@ merged"; the first definition of a label is the one that counts. -->
   key exchange group, Rust offers` covers the other DTLS role (the browser as client). Both
   annotate their matrix cell with the version, group and rtci's role, and the matrix lists them
   per browser build (`scripts/test-env/interop/matrix.mjs`).
+- Unsafe hygiene (roadmap #113): every `unsafe` block, `unsafe impl`, `unsafe extern` block and
+  `#[unsafe(...)]` attribute has a `// SAFETY:` comment and every `unsafe fn` a `# Safety`
+  section; the sixteen library crates without unsafe code `#![forbid(unsafe_code)]` and the four
+  with it `#![deny(unsafe_op_in_unsafe_fn)]`. `scripts/check-unsafe.py` (and its unit tests)
+  checks all of it, and the inventory in `docs/memory-safety.md`, in the Test inventory job.
+- memory-safety.yml (new; release gate only: a push to a `train/`, `rel/` or `release/` branch
+  that changes Rust code or a manifest, or a dispatch): Miri over the pure-Rust crates' unit
+  tests in three groups, AddressSanitizer over every library crate's unit tests,
+  ThreadSanitizer over the stream driver, on `nightly-2026-12-05` (`scripts/memory-safety.sh`).
+- platforms.yml (new; roadmap #109): every pull request that touches Rust code checks
+  wasm32-unknown-unknown (the crates that build there), x86_64-unknown-freebsd and
+  aarch64-linux-android (every crate's own code) in one Linux job; the release gate adds the
+  whole workspace natively on aarch64 Linux and for aarch64-apple-ios / x86_64-apple-ios
+  (`scripts/check-platforms.sh`).
+
+## [0.6.10] - 2026-12-07
+
+### Security
+
+- pause/resume interceptor (hardening): the map of when each remote
+  SSRC was last heard from took SSRCs from the peer's RTP and RTCP without a bound (an opt-in
+  interceptor, from the authenticated peer). It holds at most 1024 sources (the RTCP session's
+  member bound); an overflow keeps the requesters of the local streams, the only entries the
+  time-out of RFC 7728 section 6.3.2 reads, so no behaviour changes.
+- `SettingEngineBuilder::with_require_post_quantum_key_exchange` now covers TURN over TLS and
+  `stuns:` (rustls) too: TLS 1.3 alone, X25519MLKEM768 and SecP384r1MLKEM1024 alone (in the
+  order `with_prefer_post_quantum_1024` gives), no classical key share; a server that selects
+  anything else, or has neither hybrid, fails the handshake and is not used. In 0.6.9 such a
+  server got X25519 with the setting on.
+
+### Added
+
+- `dtls::rustls_provider::require_post_quantum_key_exchange(provider)` (a rustls provider with
+  its key exchange groups retained to the hybrids, for rustls used on its own) and
+  `dtls::rustls_provider::is_post_quantum_hybrid(group)`.
+- `oss-fuzz/project.yaml`, and `oss-fuzz/Dockerfile` in the form OSS-Fuzz builds (it clones the
+  repository); `oss-fuzz/build.sh` writes each target's seed corpus (the committed corpus and
+  regressions) and a `malloc_limit_mb = 512` options file. `docs/oss-fuzz.md`: the fuzzing
+  tiers and how to build and submit the project. The project is not enrolled yet.
+
+### CI
+
 - fuzz.yml: the release gate (a push to master, a tag, a dispatch, a `train/` / `rel/` /
   `release/` pull request) builds every one of the 167 fuzz targets and runs each, the stateful
   and parser targets for 60 s and the other 122, which no CI job had run, for 30 s, in 21 jobs
@@ -244,20 +266,6 @@ merged"; the first definition of a label is the one that counts. -->
   since fixed, two costs since removed or accepted, and one shift at the threshold's size).
   `scripts/bench-noise.py` repeats the measurement from job logs.
   Performance: bench-7-sctp-gate-noise
-- Unsafe hygiene (roadmap #113): every `unsafe` block, `unsafe impl`, `unsafe extern` block and
-  `#[unsafe(...)]` attribute has a `// SAFETY:` comment and every `unsafe fn` a `# Safety`
-  section; the sixteen library crates without unsafe code `#![forbid(unsafe_code)]` and the four
-  with it `#![deny(unsafe_op_in_unsafe_fn)]`. `scripts/check-unsafe.py` (and its unit tests)
-  checks all of it, and the inventory in `docs/memory-safety.md`, in the Test inventory job.
-- memory-safety.yml (new; release gate only: a push to a `train/`, `rel/` or `release/` branch
-  that changes Rust code or a manifest, or a dispatch): Miri over the pure-Rust crates' unit
-  tests in three groups, AddressSanitizer over every library crate's unit tests,
-  ThreadSanitizer over the stream driver, on `nightly-2026-12-05` (`scripts/memory-safety.sh`).
-- platforms.yml (new; roadmap #109): every pull request that touches Rust code checks
-  wasm32-unknown-unknown (the crates that build there), x86_64-unknown-freebsd and
-  aarch64-linux-android (every crate's own code) in one Linux job; the release gate adds the
-  whole workspace natively on aarch64 Linux and for aarch64-apple-ios / x86_64-apple-ios
-  (`scripts/check-platforms.sh`).
 
 ## [0.6.9] - 2026-12-07
 
