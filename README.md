@@ -1143,8 +1143,9 @@ For example: `1.0.0-alpha.1`, then `1.0.0-beta.1`, `1.0.0-rc.1` and `1.0.0`.
 
 ## Contributing
 
-Issues and pull requests go to the repository. Report security problems privately, as [SECURITY.md](SECURITY.md)
-describes.
+Issues and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and
+what a change needs, and the [Code of Conduct](CODE_OF_CONDUCT.md) applies. Report security problems
+privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## License
 

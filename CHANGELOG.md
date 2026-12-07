@@ -120,6 +120,9 @@ merged"; the first definition of a label is the one that counts. -->
   rel/0.6.2, with no change to the code that bench drives): accepted as code placement, with
   the runs and figures.
   Performance: sctp-recv-gap-blocks-0-6-2
+- `CONTRIBUTING.md` (reporting, what a change needs, the checks), `CODE_OF_CONDUCT.md`
+  (Contributor Covenant 2.1), and issue forms for bugs and feature requests, with the security
+  form linked from the issue chooser.
 
 ### CI
 

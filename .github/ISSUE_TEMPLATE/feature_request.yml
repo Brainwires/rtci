@@ -1,0 +1,20 @@
+name: Feature request
+description: A capability, setting or API rtci does not have yet.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The problem you are solving, and what rtci would have to do for it.
+    validations:
+      required: true
+  - type: textarea
+    id: spec
+    attributes:
+      label: Specification or reference behaviour
+      description: The RFC or W3C section, or what libwebrtc or another stack does, if it applies.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
