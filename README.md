@@ -754,7 +754,7 @@ routes between connections: by the ufrag the first Binding request names (RFC 84
 
 ## Feeding ICE Candidates
 
-Because RTC does no I/O, it also does no candidate gathering: **you** bind the sockets, so **you** tell the connection
+Because rtci does no I/O, it also does no candidate gathering: **you** bind the sockets, so **you** tell the connection
 which local candidates exist. Build them with the `rtci-ice` candidate constructors and hand each one to
 `add_local_candidate`. A host candidate's address is a concrete local address, and it is the `local_addr` of every
 datagram you then feed for it (see "The local address of a datagram" above: not `0.0.0.0:port` for a wildcard-bound
@@ -765,14 +765,19 @@ use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::transport::{
     CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
 };
-use std::time::Instant;
+use std::net::SocketAddr;
 
-fn gather(pc: &mut rtci::peer_connection::RTCPeerConnection) -> Result<(), Box<dyn std::error::Error>> {
+// `local` is the concrete address of a UDP socket you bound (its `local_addr()`, resolved to the
+// interface address if you bound a wildcard).
+fn gather(
+    pc: &mut rtci::peer_connection::RTCPeerConnection,
+    local: SocketAddr,
+) -> Result<(), Box<dyn std::error::Error>> {
     let candidate = CandidateHostConfig {
         base_config: CandidateConfig {
             network: "udp".to_owned(),
-            address: "192.168.1.100".to_string(),
-            port: 8080,
+            address: local.ip().to_string(),
+            port: local.port(),
             component: 1,
             ..Default::default()
         },
