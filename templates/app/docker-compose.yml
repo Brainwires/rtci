@@ -1,0 +1,80 @@
+# The signaling server and coturn (STUN + TURN) on one host.
+#
+#   cp .env.example .env     # then set TURN_SECRET, TURN_EXTERNAL_IP, TURN_REALM, the URIs
+#   docker compose up -d
+#
+# The signaling server listens on 127.0.0.1:8080 only: put a TLS reverse proxy in front of it
+# (README, "Deploy behind TLS"). Browsers refuse WebRTC on a plain-HTTP page that is not
+# localhost.
+#
+# coturn's STUN can be replaced by rtci's own STUN server (examples/stun-server in the rtci
+# repository) when you do not need TURN.
+services:
+  signal:
+    build: .
+    restart: unless-stopped
+    environment:
+      LISTEN: 0.0.0.0:8080
+      STUN_URIS: ${STUN_URIS:-}
+      TURN_URIS: ${TURN_URIS:-}
+      TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET in .env}
+      TURN_TTL: ${TURN_TTL:-3600}
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  coturn:
+    image: coturn/coturn:4
+    restart: unless-stopped
+    # TURN allocates relay ports on the host's address: host networking, no port mapping.
+    # Open 3478/udp, 3478/tcp and 49160-49200/udp in the host's and the provider's firewall.
+    network_mode: host
+    command:
+      - -n                                   # no config file: everything is on this list
+      - --log-file=stdout
+      - --listening-port=3478
+      - --min-port=49160
+      - --max-port=49200
+      - --realm=${TURN_REALM:?set TURN_REALM in .env}
+      - --external-ip=${TURN_EXTERNAL_IP:?set TURN_EXTERNAL_IP in .env}
+      # Short-lived credentials minted by the signaling server (the TURN REST scheme); no
+      # static users.
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?set TURN_SECRET in .env}
+      - --fingerprint
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --no-multicast-peers
+      - --stale-nonce=600
+      # Quotas: allocations per user (credential) and in total, and a bandwidth cap per session
+      # (bytes per second).
+      - --user-quota=10
+      - --total-quota=1000
+      - --max-bps=1000000
+      # Never relay to private, loopback, link-local or otherwise special addresses: an open
+      # relay into your own network is the classic TURN misconfiguration. Add the host's own
+      # public IP too if other services listen on it.
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.0.0.0-192.0.0.255
+      - --denied-peer-ip=192.0.2.0-192.0.2.255
+      - --denied-peer-ip=192.88.99.0-192.88.99.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=198.18.0.0-198.19.255.255
+      - --denied-peer-ip=198.51.100.0-198.51.100.255
+      - --denied-peer-ip=203.0.113.0-203.0.113.255
+      - --denied-peer-ip=224.0.0.0-255.255.255.255
+      - --denied-peer-ip=::-::ffff
+      - --denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+      - --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+      - --denied-peer-ip=64:ff9b:1::-64:ff9b:1:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=100::-100::ffff:ffff:ffff:ffff
+      - --denied-peer-ip=2001::-2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=ff00::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff

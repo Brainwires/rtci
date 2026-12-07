@@ -882,6 +882,7 @@ engine cannot express.
 
 The repository has examples for the common cases (they are not part of the published crate):
 
+- [templates/app](templates/app/) - A starter application in one command (`cargo generate --git https://github.com/Brainwires/rtci templates/app`): signaling server, native peer, browser page, coturn
 - [data-channels-offer-answer](examples/data-channels-offer-answer/) -
   Complete data channel setup with signaling
 - [data-channels-flow-control](examples/data-channels-flow-control/) -

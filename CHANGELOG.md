@@ -98,6 +98,12 @@ merged"; the first definition of a label is the one that counts. -->
   repository); `oss-fuzz/build.sh` writes each target's seed corpus (the committed corpus and
   regressions) and a `malloc_limit_mb = 512` options file. `docs/oss-fuzz.md`: the fuzzing
   tiers and how to build and submit the project. The project is not enrolled yet.
+- Application starter template (`templates/app`): `cargo generate --git
+  https://github.com/Brainwires/rtci templates/app` gives an axum signaling server (rooms, trickle
+  ICE relay, STUN and coturn REST TURN credentials), a native peer on `rtci` and
+  `rtci-stream-driver` (data channel echo, ICE restart and rejoin, clean shutdown), a plain
+  browser page and a hardened coturn `docker-compose.yml`; `template.yml` generates, checks and
+  smoke-tests it.
 
 ### Fixed
 
