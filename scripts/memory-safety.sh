@@ -95,7 +95,9 @@ case "${1:-}" in
         ;;
     tsan)
         sanitizer_flags thread
-        export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=1:second_deadlock_stack=1}"
+        # The suppressions cover races ordered by the kernel (epoll) that TSan cannot see, each
+        # with its reason in the file; none in rtci's code.
+        export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=1:second_deadlock_stack=1:suppressions=$(pwd)/scripts/tsan-suppressions.txt}"
         # The three test targets' required features (examples/stream-driver/Cargo.toml):
         # task needs peer + runtime-mock, runtimes peer + runtime-tokio + runtime-smol, loopback
         # runtime-tokio.

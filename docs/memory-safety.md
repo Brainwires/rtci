@@ -65,7 +65,7 @@ pinned by date; `scripts/memory-safety.sh` holds the commands, which run the sam
 |---|---|---|
 | Miri | the unit tests of rtci-sdp, rtci-rtp, rtci-rtcp, rtci-media, rtci-shared (not its interface tables), the codecs of rtci-sctp (chunks, parameters, packets) and rtci-stun (attributes), rtci-sframe's header codec, rtci-crypto's provider-neutral types | undefined behaviour in Rust code: out-of-bounds or misaligned access, use after free, invalid values, data races, leaks |
 | AddressSanitizer (+ LeakSanitizer) | every library crate's unit tests, the stream driver's included (x86_64 Linux) | out-of-bounds access, use after free, leaks, in Rust code and in what it hands the C it links |
-| ThreadSanitizer | the stream driver's unit tests and its `task`, `runtimes` and `loopback` tests, with the standard library rebuilt instrumented | data races between the driver's threads and tasks |
+| ThreadSanitizer | the stream driver's unit tests and its `task`, `runtimes` and `loopback` tests, with the standard library rebuilt instrumented | data races between the driver's threads and tasks; `scripts/tsan-suppressions.txt` names the races TSan reports that the kernel orders (tokio's epoll handoff), none in rtci's code |
 
 What they do not cover:
 
