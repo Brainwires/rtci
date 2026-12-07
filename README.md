@@ -15,8 +15,8 @@ it. Nothing in it waits or reads a clock, so a whole session replays determinist
 reference socket driver, [`rtci-stream-driver`](examples/stream-driver/README.md), runs it on tokio,
 smol or a runtime of your own when you would rather not write the loop.
 
-**Status:** `0.x` (a minor release may still break the API), one maintainer, not externally audited,
-no known production deployments outside the maintainer's own projects.
+**Status:** `0.x` (a minor release may still break the API), one maintainer, not externally audited.
+In use in two Brainwires applications ([Built with rtci](#built-with-rtci)).
 
 - [What it does](#what-it-does)
 - [Limitations](#limitations)
@@ -84,6 +84,21 @@ project's own, not a certification.
   ([docs/interop.md](docs/interop.md#browsers-dtls-version-and-key-exchange-group)). Until then,
   assume a browser call is classical. Authentication is classical (ECDSA certificates) everywhere.
 - **API churn.** The 0.x line has moved fast; see [Semantic Versioning](#semantic-versioning).
+
+## Built with rtci
+
+Two Brainwires applications run their calls and connections on rtci:
+
+- **[ParolNet](https://parol.social)** ([source](https://github.com/Brainwires/parol-social)):
+  end-to-end encrypted messaging, voice and video calls, file transfer and screen share, with no
+  account, no phone number and no email. Its native clients (the desktop app and its headless
+  client core) make their calls and connections with rtci and `rtci-stream-driver`, and talk to
+  browsers running its web app; calls between its native clients negotiate DTLS 1.3 with the
+  X25519MLKEM768 hybrid key exchange.
+- **[ReachMyDevice](https://reachmy.dev)** ([source](https://github.com/Brainwires/reachmydevice)):
+  remote desktop. The host, on rtci, sends the screen as an H.264 video track and exchanges
+  control and input on a data channel, peer to peer, with TURN only when a direct path fails;
+  viewers connect from a native app (also rtci) or from a browser.
 
 ## Relationship to webrtc-rs
 
