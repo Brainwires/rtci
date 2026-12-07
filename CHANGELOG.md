@@ -101,6 +101,17 @@ merged"; the first definition of a label is the one that counts. -->
   open-MUST table's last column is "of them being worked on". Downstream product names are left
   only where they name a test configuration (the `parolnet` chain of the capacity instrument);
   elsewhere they read "a downstream application". Released CHANGELOG sections are unchanged.
+- The README no longer says the default build needs no C toolchain: the ring provider
+  (`rtci-ring`, like ring) compiles C and assembly and needs a C compiler; aws-lc-rs needs one
+  and, on some targets, CMake and NASM. It also says the default graph carries two copies of
+  ring's code (`rtci-ring` for rtci's cryptography, upstream `ring` through rustls,
+  rustls-webpki and rcgen) and which one erases RSA key limbs.
+- `with_require_post_quantum_key_exchange`'s documentation (and its row in
+  `docs/behaviour-profiles.md`) no longer says every browser is DTLS 1.2 and that the setting
+  fails every browser call.
+- `docs/interop.md`: the matrix is the train 0.6.10 release gate's, as `matrix.mjs` wrote it
+  (run 47885015906: 307 pass, 0 fail), with the browser builds (Chromium 156.0.8078.4,
+  Firefox 157.0, WebKit 27.2 under Playwright 1.64.1), in place of the train 10 peer table.
 
 ### CI
 

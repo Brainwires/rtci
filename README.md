@@ -293,12 +293,21 @@ All cryptography goes through a pluggable [`RTCCryptoProvider`]. Two built-in pr
 Cargo features are **additive**: enabling both builds, and `ring` is preferred when both are on:
 
 ```toml
-# Default: the ring provider, no C toolchain required.
+# Default: the ring provider. Like ring, it compiles C and assembly with the `cc` crate, so the
+# build needs a C compiler (cc, clang or MSVC); no CMake and no system library.
 rtci = "0.6"
 
-# aws-lc-rs instead (pulls in the aws-lc-sys C toolchain).
+# aws-lc-rs instead: aws-lc-sys builds AWS-LC (C), with a C compiler and, on some targets,
+# CMake (and NASM on Windows); see aws-lc-rs's platform requirements.
 rtci = { version = "0.6", default-features = false, features = ["crypto-aws-lc-rs"] }
 ```
+
+The default graph carries two copies of ring's code. rtci's own cryptography uses
+[`rtci-ring`](https://github.com/Brainwires/rtci-ring) 0.17.14, rtci's fork of ring 0.17.14 that
+overwrites an RSA key pair's heap limbs before freeing them (its `RTCI-FORK.md` lists the change;
+[docs/key-erasure.md](docs/key-erasure.md) the reason). Upstream `ring` 0.17.14 comes in through
+rustls, rustls-webpki and rcgen (TURN over TLS, certificate verification and certificate
+generation) and does not have that erasure.
 
 There is **no process-global provider to install**. The provider is selected per peer connection through
 `SettingEngine::set_crypto_provider`, so two peer connections in one process may use different ones. Applications

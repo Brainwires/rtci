@@ -3159,7 +3159,9 @@ impl SettingEngineBuilder {
     /// SecP384r1MLKEM1024) of the peer connection's DTLS associations and of TURN over
     /// DTLS: a handshake that would negotiate a classical curve, or DTLS 1.2, fails instead.
     /// Off by default: the RFCs' negotiation stands, a peer without the hybrids gets a curve
-    /// and a DTLS 1.2 peer (every browser today) gets DTLS 1.2. On, this side speaks DTLS 1.3
+    /// and a DTLS 1.2 peer gets DTLS 1.2 (Chromium, Firefox and WebKit negotiate DTLS 1.3 with
+    /// the engine; which group each takes is recorded by the test environment's browser
+    /// cells, `docs/interop.md`). On, this side speaks DTLS 1.3
     /// only and offers the two hybrids alone, with a key share for each (the ClientHello is
     /// three datagrams at the default MTU, as with
     /// [`Self::with_prefer_post_quantum_1024`], which still orders them): as the DTLS server
@@ -3168,8 +3170,8 @@ impl SettingEngineBuilder {
     /// (`illegal_parameter`) or DTLS 1.2 (`protocol_version`), and either failure is the
     /// transport's `Failed` state. For a peer known to speak DTLS 1.3 with the hybrids
     /// (another engine of this kind) it closes the classical fallback that a configuration
-    /// error or a peer's downgrade would otherwise take silently; against browsers it fails
-    /// every call. TURN over TLS and `stuns:` (through rustls) take it too: the client offers
+    /// error or a peer's downgrade would otherwise take silently; against a browser it fails
+    /// the call unless the browser offers a hybrid group. TURN over TLS and `stuns:` (through rustls) take it too: the client offers
     /// TLS 1.3 alone with the two hybrids alone (no classical key share, not even a hybrid's
     /// classical half) and fails a handshake with a server that has neither, so such a TURN
     /// server is not used. `dtls::config::ConfigBuilder::with_require_post_quantum_key_exchange`
