@@ -96,7 +96,11 @@ case "${1:-}" in
     tsan)
         sanitizer_flags thread
         export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=1:second_deadlock_stack=1}"
+        # The three test targets' required features (examples/stream-driver/Cargo.toml):
+        # task needs peer + runtime-mock, runtimes peer + runtime-tokio + runtime-smol, loopback
+        # runtime-tokio.
         run cargo test --no-fail-fast -Zbuild-std --target "$HOST" -p rtci-stream-driver \
+            --features peer,runtime-mock,runtime-tokio,runtime-smol \
             --lib --test task --test runtimes --test loopback
         ;;
     *)
