@@ -120,6 +120,31 @@ From the round's `DTLS and SRTP: *`, `DTLS 1.3: *` and `RTCP: *` cells (both sid
 | ICE | full; trickle; restart; TURN over UDP, TCP, TLS; passive ICE-TCP only; mDNS | full; trickle; restart; active ICE-TCP (application-driven); no TURN, no mDNS | full (aioice); no trickle, no restart; TURN over UDP, TCP, TLS (TLS 1.3 with the image's coturn 4.6.3); no ICE-TCP |
 | Transports | one per PeerConnection (bundles everything) | one per session (bundles everything) | a transport per section with max-compat |
 
+## Browsers: DTLS version and key exchange group
+
+What the browser cells of the test environment (`scripts/test-env/interop/webrtc.spec.mjs`,
+Playwright 1.64.1 on Linux) negotiate with rtci in its default configuration. The version and
+suites are from the train 0.6.10 run (each browser's own transport stats and rtci's); the key
+exchange group is rtci's `RTCStatsReport::tls_group`, which the browsers' stats do not report.
+
+| | Chromium 156.0.8078.4 | Firefox 157.0 | WebKit 27.2 (Linux) |
+|---|---|---|---|
+| DTLS version | 1.3 (`FEFC`) | 1.3 (`FEFC`) | 1.3 (`FEFC`) |
+| DTLS suite | TLS_AES_128_GCM_SHA256 | TLS_AES_128_GCM_SHA256 | TLS_AES_128_GCM_SHA256 |
+| SRTP profile | SRTP_AES128_CM_HMAC_SHA1_80 | SRTP_AEAD_AES_128_GCM | SRTP_AES128_CM_HMAC_SHA1_80 |
+| Key exchange group | not yet recorded | not yet recorded | not yet recorded |
+
+The key exchange group was not logged before train 0.6.11. From that train, the cells `DTLS and
+SRTP are negotiated` (the browser offers, rtci is the DTLS client and sends key shares for
+X25519MLKEM768 and secp256r1) and `DTLS key exchange group, Rust offers` (the browser is the DTLS
+client and rtci, the server, picks from its key shares) record the group and the browser build in
+the interop matrix (the gate job's step summary and `interop-matrix.md`), and fail on a missing
+or unknown group. Until that run's figures are entered here, do not assume a browser call is
+post-quantum: rtci offers X25519MLKEM768 first, and whether a browser takes it depends on that
+browser's build and configuration. Between rtci peers over DTLS 1.3 the group is X25519MLKEM768
+by default (`tests/dtls13_peer_connections.rs`). Authentication is classical (ECDSA certificates)
+in every case.
+
 ## Findings
 
 Each failing cell of round 1, which side is off and why (the RFC text decides).

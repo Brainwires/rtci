@@ -4,7 +4,8 @@
 //
 //   node matrix.mjs results.json [interop-summary.json]
 //
-// Summary cells: { test, file, browser, status, reason?, cite?, detail? } with status "pass",
+// Summary cells: { test, file, browser, status, reason?, cite?, detail?, negotiated?,
+// browserVersion? } with status "pass",
 // "fail", "na-browser", "na-env", "na-peer", "na-uncited" (skipped without a cited na.mjs reason) or
 // "missing" (the browser ran tests from that file but not this one).
 import { readFileSync, writeFileSync } from "node:fs";
@@ -30,6 +31,12 @@ const walk = (suite, file) => {
         const notes = [...(t.annotations || []), ...(res.annotations || [])];
         const defect = notes.find((a) => a.type === "known-browser-defect");
         if (defect) cell.detail = defect.description;
+        // What a DTLS cell negotiated (webrtc.spec.mjs recordNegotiated): the DTLS version and
+        // key exchange group from rtci's stats, and the browser's build.
+        const negotiated = notes.find((a) => a.type === "negotiated");
+        if (negotiated) cell.negotiated = negotiated.description;
+        const version = notes.find((a) => a.type === "browser-version");
+        if (version) cell.browserVersion = version.description;
       } else if (t.status === "expected" && res.status === "failed") {
         // test.fail(): an expected failure, a known gap with its verdict ("engine-gap: <reason>
         // [<citation>]"). Once it passes, Playwright reports it unexpected, and the gate fails
@@ -80,7 +87,9 @@ const text = (c) =>
   (c.status === "pass"
     ? c.detail
       ? `pass after a retry (${c.detail})`
-      : "pass"
+      : c.negotiated
+        ? `pass (${c.negotiated})`
+        : "pass"
     : (c.status.startsWith("na-") && c.status !== "na-uncited") || c.status === "xfail"
       ? `${c.status} (${c.reason})`
       : `${c.status.toUpperCase()}: ${c.detail || ""}`
@@ -102,6 +111,16 @@ for (const [g, group] of groups) {
   console.log(`| test | ${cols.join(" | ")} |`);
   console.log(`|---|${cols.map(() => "---").join("|")}|`);
   for (const [title, r] of rows) console.log(`| ${title} | ${cols.map((c) => r[c] || "-").join(" | ")} |`);
+}
+// The negotiated DTLS version and key exchange group per browser build (issue #106).
+const negotiatedCells = cells.filter((c) => c.negotiated);
+if (negotiatedCells.length) {
+  console.log("\n### DTLS version and key exchange group (rtci's tlsGroup)\n");
+  console.log("| browser | build | test | negotiated |");
+  console.log("|---|---|---|---|");
+  for (const c of negotiatedCells) {
+    console.log(`| ${c.browser} | ${c.browserVersion || "-"} | ${c.test} | ${c.negotiated} |`);
+  }
 }
 const n = (pred) => cells.filter(pred).length;
 const cited = ["pass", "na-browser", "na-env", "na-peer", "xfail"];

@@ -73,8 +73,22 @@ merged"; the first definition of a label is the one that counts. -->
   regressions) and a `malloc_limit_mb = 512` options file. `docs/oss-fuzz.md`: the fuzzing
   tiers and how to build and submit the project. The project is not enrolled yet.
 
+### Documentation
+
+- Post-quantum key exchange with browsers: earlier entries (0.6.x) and the README said browsers
+  speak DTLS 1.2 to rtci, so a browser call is classical. The test environment's browser cells
+  show Chromium, Firefox and WebKit (Playwright 1.64.1) negotiating DTLS 1.3 with rtci; which key
+  exchange group each settles on was not recorded. The README and `docs/interop.md` now say that
+  and no more, until the browser cells (CI, below) record the group.
+
 ### CI
 
+- test-env: the browser DTLS cells record the key exchange group (issue #106). `DTLS and SRTP
+  are negotiated` now also reads rtci's view (`RTCStatsReport::tls_group`, from the interop peer's
+  report), requires a known group and the same DTLS version on both sides, and a new cell `DTLS
+  key exchange group, Rust offers` covers the other DTLS role (the browser as client). Both
+  annotate their matrix cell with the version, group and rtci's role, and the matrix lists them
+  per browser build (`scripts/test-env/interop/matrix.mjs`).
 - fuzz.yml: the release gate (a push to master, a tag, a dispatch, a `train/` / `rel/` /
   `release/` pull request) builds every one of the 167 fuzz targets and runs each, the stateful
   and parser targets for 60 s and the other 122, which no CI job had run, for 30 s, in 21 jobs

@@ -139,8 +139,36 @@ test("ICE restart keeps the data channel", async ({ page }) => {
   expect(r.echoed).toBe(20);
 });
 
-test("DTLS and SRTP are negotiated", async ({ page }) => {
-  const t = await page.evaluate(async (ws) => {
+// The key exchange group of a browser call (issue #106). The browsers' own transport stats
+// have no tlsGroup member, so the group is rtci's view: RTCStatsReport::tls_group, which the
+// interop peer's report carries as stats.transports[].tlsGroup (the IANA "Description" name). No
+// particular group is required here: the cell records which one each browser build settles on
+// (the matrix shows it, with the build), and fails only on a missing or unknown group or a
+// version the two sides disagree on.
+const TLS_GROUPS = ["X25519MLKEM768", "SecP384r1MLKEM1024", "x25519", "secp256r1", "secp384r1"];
+function recordNegotiated(browser, t, rust) {
+  const project = test.info().project.name;
+  const version = browser.version();
+  console.log(
+    `[${project}] ${version}: negotiated tlsVersion=${t?.tlsVersion} dtlsCipher=${t?.dtlsCipher} srtpCipher=${t?.srtpCipher} ` +
+      `rust tlsVersion=${rust?.tlsVersion} tlsGroup=${rust?.tlsGroup} dtlsRole=${rust?.dtlsRole}`,
+  );
+  expect(rust, "rtci's connected transport in its stats report").toBeTruthy();
+  expect(["FEFD", "FEFC"]).toContain(rust.tlsVersion);
+  if (t?.tlsVersion !== undefined) expect(String(t.tlsVersion).toUpperCase()).toBe(rust.tlsVersion);
+  expect(TLS_GROUPS, `rtci's tlsGroup (${rust.tlsVersion})`).toContain(rust.tlsGroup);
+  const dtls = rust.tlsVersion === "FEFC" ? "DTLS 1.3" : "DTLS 1.2";
+  test.info().annotations.push(
+    { type: "negotiated", description: `${dtls}, ${rust.tlsGroup}, rtci ${rust.dtlsRole ?? "?"}` },
+    { type: "browser-version", description: version },
+  );
+}
+
+const connectedTransport = (report) =>
+  (report?.stats?.transports || []).find((x) => x.dtlsState === "connected") || null;
+
+test("DTLS and SRTP are negotiated", async ({ page, browser }) => {
+  const r = await page.evaluate(async (ws) => {
     const s = await Interop.open(ws, { media: "reflect", video: "VP8" });
     const tr = s.pc.addTransceiver(Interop.canvasStream().getVideoTracks()[0], { direction: "sendrecv" });
     Interop.prefer(tr, "video", "video/VP8");
@@ -148,18 +176,42 @@ test("DTLS and SRTP are negotiated", async ({ page }) => {
     await s.connected();
     await Interop.sleep(1000);
     const t = await Interop.transport(s.pc);
+    const report = await s.report();
     s.close();
-    return t;
+    return { t, report };
   }, WS);
+  const t = r.t;
   expect(t.dtlsState).toBe("connected");
-  // Which version, suite and SRTP profile each browser cell settled on, for the train's log:
-  // the engine offers AEAD_AES_256_GCM first and the TLS 1.3 suites before the 1.2 ones.
-  console.log(
-    `[${test.info().project.name}] negotiated tlsVersion=${t.tlsVersion} dtlsCipher=${t.dtlsCipher} srtpCipher=${t.srtpCipher}`,
-  );
+  // Which version, suite, SRTP profile and group each browser cell settled on, for the train's
+  // log and the matrix: the engine offers AEAD_AES_256_GCM first, the TLS 1.3 suites before the
+  // 1.2 ones, and in DTLS 1.3 the groups X25519MLKEM768 and secp256r1 with key shares.
+  recordNegotiated(browser, t, connectedTransport(r.report));
   // Chromium and Firefox report the negotiated suites; WebKit may not fill them in.
   if (t.dtlsCipher !== undefined) expect(t.dtlsCipher).toMatch(/AES_128_GCM|AES_256_GCM|CHACHA20/);
   if (t.srtpCipher !== undefined) expect(t.srtpCipher).toMatch(/AES|AEAD/);
+});
+
+// The other DTLS role: Rust offers (actpass) and the browser answers, so the browser's
+// ClientHello (its own key shares) starts the handshake and rtci, the server, picks the group.
+test("DTLS key exchange group, Rust offers", async ({ page, browser }) => {
+  const r = await page.evaluate(async (ws) => {
+    const s = await Interop.open(ws, {});
+    const got = new Promise((res) => {
+      s.pc.ondatachannel = (e) => {
+        e.channel.onmessage = (m) => res([e.channel.label, m.data]);
+      };
+    });
+    s.send({ type: "request-offer" });
+    const result = await Promise.race([got, Interop.sleep(20000).then(() => "timeout")]);
+    await s.connected();
+    const t = await Interop.transport(s.pc);
+    const report = await s.report();
+    s.close();
+    return { result, t, report, errors: s.errors };
+  }, WS);
+  expect(r.errors).toEqual([]);
+  expect(r.result).toEqual(["from-rust", "hello-from-rust"]);
+  recordNegotiated(browser, r.t, connectedTransport(r.report));
 });
 
 // ---- media: the browser sends, Rust reflects ----
