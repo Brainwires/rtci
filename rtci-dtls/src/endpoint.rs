@@ -1727,7 +1727,28 @@ mod tests {
         fragment_length: usize,
         fill: u8,
     ) -> BytesMut {
-        let mut body = vec![11];
+        handshake_fragment_datagram(
+            11,
+            record_sequence,
+            message_sequence,
+            length,
+            offset,
+            fragment_length,
+            fill,
+        )
+    }
+
+    /// A plaintext record of one fragment of a handshake message of `handshake_type`.
+    fn handshake_fragment_datagram(
+        handshake_type: u8,
+        record_sequence: u64,
+        message_sequence: u16,
+        length: usize,
+        offset: usize,
+        fragment_length: usize,
+        fill: u8,
+    ) -> BytesMut {
+        let mut body = vec![handshake_type];
         body.extend_from_slice(&(length as u32).to_be_bytes()[1..]);
         body.extend_from_slice(&message_sequence.to_be_bytes());
         body.extend_from_slice(&(offset as u32).to_be_bytes()[1..]);
@@ -1844,12 +1865,20 @@ mod tests {
     /// ClientHello, and with the cookie exchange the HelloRetryRequest and the ClientHello that
     /// echoes its cookie (RFC 9147 section 5.1). The server has sent its flight and waits for
     /// the client's, which never comes. Returns the message_seq the association expects next.
+    /// The client's datagrams are 128 bytes long, so its first ClientHello comes in fragments:
+    /// the server makes an association for the unverified address to put them together, and
+    /// that association answers with a HelloRetryRequest itself and waits for the second
+    /// ClientHello from unprotected records (the one state in which a server association
+    /// takes handshake fragments in the clear: after its own flight it drops them, security
+    /// review F-1). The loop stops as soon as the association exists.
     fn dtls13_server_association(
         server: &mut Endpoint,
         now: Instant,
         remote: SocketAddr,
     ) -> Result<u16> {
-        let client_config = crate::dtls13::handshake_test::client_builder().build(true, None)?;
+        let client_config = crate::dtls13::handshake_test::client_builder()
+            .with_mtu(128)
+            .build(true, None)?;
         let mut client = Endpoint::new(remote, TransportProtocol::UDP, None);
         client.connect(now, server_addr(), Arc::new(client_config), None)?;
         for _ in 0..4 {
@@ -1861,6 +1890,11 @@ mod tests {
                 .get(&remote)
                 .and_then(|conn| conn.v13.as_deref())
             {
+                assert_eq!(
+                    v13.state,
+                    crate::dtls13::conn::HandshakeState::ServerWaitClientHello,
+                    "the association waits for the second ClientHello in the clear"
+                );
                 return Ok(v13.next_receive_seq_for_test());
             }
             while let Some(transmit) = server.poll_transmit() {
@@ -1882,11 +1916,13 @@ mod tests {
         ))
     }
 
-    /// One byte, at offset 1, of an unprotected Certificate `message_sequence` claiming the
+    /// One byte, at offset 1, of an unprotected ClientHello `message_sequence` claiming the
     /// longest length a DTLS 1.3 association takes unprotected (16 KiB): a DTLS 1.3 association
-    /// holds that much for it from its first fragment on.
+    /// waiting for a ClientHello holds that much for it from its first fragment on (a
+    /// ClientHello: the one type it holds from unprotected records, F-1).
     fn dtls13_junk_datagram(record_sequence: u64, message_sequence: u16) -> BytesMut {
-        certificate_fragment_datagram(
+        handshake_fragment_datagram(
+            1,
             record_sequence,
             message_sequence,
             crate::dtls13::conn::MAX_PLAINTEXT_MESSAGE,

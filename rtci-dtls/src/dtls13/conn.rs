@@ -539,6 +539,11 @@ pub(crate) struct Conn13 {
     handshake_started: Option<Instant>,
     /// The peer repeated a flight this side has answered: the answer is sent again.
     peer_retransmitted: bool,
+    /// An unauthenticated record (a plaintext ACK, a repeated hello in the clear after the
+    /// hellos) asked for the flight again: answered at the next `drive`, once per timer
+    /// interval ([`Self::resend_flight_unauthenticated`]), unless the peer's own repeat
+    /// (`peer_retransmitted`) draws the flight in that same `drive`.
+    flight_asked_unauthenticated: bool,
     /// Application data has arrived ahead of the peer's Finished, and the flight has been
     /// sent again for it.
     early_data_seen: bool,
@@ -688,6 +693,7 @@ impl Conn13 {
             resent_for_unauthenticated: false,
             handshake_started: None,
             peer_retransmitted: false,
+            flight_asked_unauthenticated: false,
             early_data_seen: false,
             answered: None,
             received_records: vec![],
@@ -1253,6 +1259,9 @@ impl Conn13 {
         };
         flight.retransmissions += 1;
         flight.first_sent = None;
+        // A transmission of the flight: an unauthenticated request may draw it once more
+        // before the next (as after the timer).
+        self.resent_for_unauthenticated = false;
         let result = self.transmit(&mut flight);
         self.flight = Some(flight);
         result
@@ -1267,7 +1276,10 @@ impl Conn13 {
     /// timer fires or a new flight goes out, out of the timer's budget rather than the flight's
     /// (`maximum_retransmit_number`), which a flood of forgeries used to spend (F-3). A
     /// HelloRetryRequest is not sent again this way (it is answered to a repeated ClientHello
-    /// in the hello state itself, section 5.1).
+    /// in the hello state itself, section 5.1). Called from [`Self::drive`], after a repeat the
+    /// peer authenticated has had its say: the plaintext ServerHello of a server's repeated
+    /// flight arrives with the flight's protected records, and the one retransmission those
+    /// draw (`peer_retransmitted`) is the answer to both.
     fn resend_flight_unauthenticated(&mut self) -> Result<()> {
         if self.resent_for_unauthenticated || self.failed || self.closed {
             return Ok(());
@@ -1307,7 +1319,7 @@ impl Conn13 {
         });
         if numbers.is_empty() || names_flight {
             debug!("<- plaintext ACK: the flight again, once");
-            let _ = self.resend_flight_unauthenticated();
+            self.flight_asked_unauthenticated = true;
         }
     }
 
@@ -1523,14 +1535,21 @@ impl Conn13 {
                 .min(self.cfg.maximum_retransmit_interval);
         }
 
+        let asked_unauthenticated = std::mem::take(&mut self.flight_asked_unauthenticated);
         if std::mem::take(&mut self.peer_retransmitted)
             && self.flight.as_ref().is_some_and(|flight| {
                 flight.kind == FlightKind::HelloRetryRequest
                     || flight.retransmissions < self.cfg.maximum_retransmit_number
             })
         {
-            // RFC 9147 section 5.8.1: the peer sent its flight again, so ours was lost.
+            // RFC 9147 section 5.8.1: the peer sent its flight again, so ours was lost. This
+            // one transmission also answers an unauthenticated request read with it (the
+            // plaintext ServerHello that heads a server's repeated flight).
             self.retransmit_handshake_flight()?;
+        } else if asked_unauthenticated {
+            // A plaintext ACK or a repeated hello in the clear, nobody's word: the flight once
+            // per timer interval, out of no budget (F-3).
+            self.resend_flight_unauthenticated()?;
         }
 
         if self.established && self.established_at.is_none() {
@@ -1791,7 +1810,7 @@ impl Conn13 {
                         debug!(
                             "<- a repeated hello in the clear after the hellos: the flight again"
                         );
-                        let _ = self.resend_flight_unauthenticated();
+                        self.flight_asked_unauthenticated = true;
                     } else {
                         debug!("discarded an unprotected handshake record after the hellos");
                     }
