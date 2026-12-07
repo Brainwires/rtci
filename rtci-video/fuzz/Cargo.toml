@@ -1,0 +1,28 @@
+[package]
+name = "rtci-video-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+# Without the `engine` default feature: the receive path alone (assembly, reference finding,
+# the jitter buffer, key-frame requests), no dependency on the engine.
+[dependencies.rtci-video]
+path = ".."
+default-features = false
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "frame_assembly"
+path = "fuzz_targets/frame_assembly.rs"
+test = false
+doc = false
+bench = false
