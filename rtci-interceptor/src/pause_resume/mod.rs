@@ -687,20 +687,7 @@ impl PauseResumeInterceptor {
     /// a new SSRC would take it past [`MAX_HEARD_SOURCES`], only the requesters of the local
     /// streams (whose time-out reads the map) and `ssrc` itself are kept.
     fn heard(&mut self, ssrc: u32, now: Instant) {
-        if self.last_heard.len() >= MAX_HEARD_SOURCES && !self.last_heard.contains_key(&ssrc) {
-            let requesters: BTreeSet<u32> = self
-                .senders
-                .values()
-                .filter_map(|stream| match stream.state {
-                    SenderState::Paused { requester }
-                    | SenderState::Pausing { requester, .. }
-                    | SenderState::PausingAtBoundary { requester, .. } => Some(requester),
-                    _ => None,
-                })
-                .collect();
-            self.last_heard
-                .retain(|source, _| requesters.contains(source));
-        }
+        // MUTANT (train/0.6.10-mutant-i3): the bound of I-3 removed.
         self.last_heard.insert(ssrc, now);
     }
 
