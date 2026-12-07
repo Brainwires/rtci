@@ -1,7 +1,7 @@
 //! Deterministic ECDSA (RFC 6979) for a certificate's signing key.
 //!
 //! RFC 8446 appendix C.3: "It is RECOMMENDED that implementations implement "deterministic
-//! ECDSA" as specified in [RFC6979]." Neither provider signs that way: ring and AWS-LC draw the
+//! ECDSA" as specified in \[RFC6979\]." Neither provider signs that way: ring and AWS-LC draw the
 //! nonce `k` from their random source, mixed with the private key and the digest (a hedged
 //! nonce, as BoringSSL's `crypto/fipsmodule/ecdsa/ecdsa.cc.inc` does). RFC 9846 (Standards
 //! Track, July 2026), which obsoletes RFC 8446, keeps the recommendation in its appendix C.3 and

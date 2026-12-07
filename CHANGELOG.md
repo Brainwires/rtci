@@ -112,9 +112,14 @@ merged"; the first definition of a label is the one that counts. -->
 - `docs/interop.md`: the matrix is the train 0.6.10 release gate's, as `matrix.mjs` wrote it
   (run 47885015906: 307 pass, 0 fail), with the browser builds (Chromium 156.0.8078.4,
   Firefox 157.0, WebKit 27.2 under Playwright 1.64.1), in place of the train 10 peer table.
+- Rustdoc: the 38 warnings of `cargo doc --workspace --no-deps` are gone (unresolved intra-doc
+  links from quoted `[RFCxxxx]` references and W3C `[[slot]]` names, links to private items,
+  two unclosed HTML tags, redundant link targets), so no broken link reaches docs.rs.
 
 ### CI
 
+- cargo.yml: the `rustfmt_and_clippy` job also builds the workspace's documentation with
+  `RUSTDOCFLAGS=-D warnings` (`cargo doc --workspace --no-deps`), so a rustdoc warning fails CI.
 - test-env: the browser DTLS cells record the key exchange group (issue #106). `DTLS and SRTP
   are negotiated` now also reads rtci's view (`RTCStatsReport::tls_group`, from the interop peer's
   report), requires a known group and the same DTLS version on both sides, and a new cell `DTLS

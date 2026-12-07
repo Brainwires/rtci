@@ -1,4 +1,4 @@
-//! Codec backends behind features: each implements [`VideoDecoder`](crate::decoder::VideoDecoder)
+//! Codec backends behind features: each implements [`crate::decoder::VideoDecoder`]
 //! and [`VideoEncoder`](crate::encoder::VideoEncoder) on 8-bit I420.
 //!
 //! | Feature | Decode | Encode | Pure Rust |
@@ -8,7 +8,7 @@
 //! | `libvpx` (opt-in) | VP8, VP9 (libvpx, loaded at run time) | VP8, VP9 | no: C, loaded at run time |
 //! | `dav1d` (opt-in) | AV1 (libdav1d, loaded at run time) | - | no: C, loaded at run time |
 //! | `openh264` (opt-in) | H.264 (Cisco's OpenH264 binary, loaded at run time) | H.264 | no: Cisco's binary |
-//! | `isolation` (opt-in) | any decoder above, in a child process ([`isolated`]) | - | yes |
+//! | `isolation` (opt-in) | any decoder above, in a child process (`isolated`) | - | yes |
 //!
 //! The default build has no codec: it receives, assembles and times every payload format and
 //! decodes nothing until the application enables a codec or registers its own decoder.

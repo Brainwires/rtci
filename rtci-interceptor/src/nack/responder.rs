@@ -307,7 +307,7 @@ impl NackResponderBuilder {
 
     /// Set how old a packet may be and still be repaired: a NACK for a packet written to the
     /// responder longer ago is declined (RFC 8834 section 6.1: "the likelihood of them
-    /// arriving in time to be useful need[s] to be considered before RTP retransmission is
+    /// arriving in time to be useful need\[s\] to be considered before RTP retransmission is
     /// used"; RFC 4588 section 7: the sender "MAY selectively retransmit only the packets that
     /// it deems important and ignore NACK messages for other packets").
     ///

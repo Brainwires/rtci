@@ -688,7 +688,7 @@ impl EcnValidation {
     /// first one is the receiver the probes are confirmed by (the unicast optimisation).
     /// Another CNAME makes the session a group: while the success is provisional "the sender
     /// MUST fallback to only ECT-marking a small fraction of its RTP packets, while it
-    /// determines if ECN can be supported following the full procedure" ([`Group`]), and an
+    /// determines if ECN can be supported following the full procedure" (`Group`), and an
     /// initiation in progress follows the full procedure from then on. Each new CNAME is a
     /// change of the membership.
     pub fn on_remote_cname(&mut self, now: Instant, cname: &str) {

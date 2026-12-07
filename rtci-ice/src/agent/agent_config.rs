@@ -198,7 +198,7 @@ impl PacingGroup {
 pub enum ConsentResponseWait {
     /// RFC 7675 Section 5.1 (the default): "An endpoint SHOULD await a binding response for
     /// each request it sends for a time based on the estimated round-trip time (RTT) (see
-    /// Section 7.2.1 of [RFC5389]) with an allowance for variation in network delay." The
+    /// Section 7.2.1 of \[RFC5389\]) with an allowance for variation in network delay." The
     /// wait is what RFC 8489 Section 6.2.1 gives a transaction after its last request, `Rm`
     /// (16) times the RTO, the RTO being the pair's (RFC 6298: the smoothed round-trip time
     /// plus four times its variation, 500 ms at least, from every request that was answered
@@ -543,7 +543,7 @@ pub struct AgentConfig {
     /// `QueryAndGather`: leave unwrapped a host address the application marked as an RFC 4941
     /// temporary IPv6 address ([`crate::Agent::set_temporary_ipv6_addresses`])
     /// (draft-ietf-mmusic-mdns-ice-candidates Section 3.1.2.3: "implementations MAY choose to
-    /// not conceal [RFC4941] addresses with mDNS names as a tradeoff for improved
+    /// not conceal \[RFC4941\] addresses with mDNS names as a tradeoff for improved
     /// peer-to-peer connectivity"). Off by default, in every behaviour profile; no effect in
     /// the other modes. The engine cannot tell a temporary address from a stable one by its
     /// bits: only an address the application marked is unwrapped, and never one

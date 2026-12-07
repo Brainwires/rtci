@@ -417,7 +417,7 @@ impl PacerBuilder {
 /// and the retransmissions of what the path dropped take 8 s to leave at 100 to 250 kbit/s
 /// (`tests/capacity_instrument.rs`: the picture on the screen was 9 s old in the median),
 /// against a key frame of a few packets. RFC 8834 section 6.1 asks a sender to consider "the
-/// likelihood of [retransmissions] arriving in time to be useful"; RFC 8836 section 2 gives
+/// likelihood of \[retransmissions\] arriving in time to be useful"; RFC 8836 section 2 gives
 /// interactive media "no more delay than hundreds of milliseconds end-to-end"; RFC 8298
 /// section 3 lets a sender whose queues grow rapidly discard encoded frames "to ensure that
 /// the RTP queues are drained quickly". A decoder refresh point "completely resets the

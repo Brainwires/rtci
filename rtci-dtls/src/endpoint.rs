@@ -247,7 +247,7 @@ impl Endpoint {
     /// "SHOULD be erased as soon as possible"; and, the labels being known, each inner value
     /// "as soon as it is known that it will not be needed again"). From then on
     /// [`State::export_keying_material`] fails with
-    /// [`Error::ExporterSecretForgotten`](shared::error::Error::ExporterSecretForgotten). The
+    /// [`shared::error::Error::ExporterSecretForgotten`]. The
     /// `rtci` peer connection calls it right after it exports the DTLS-SRTP keys, its only
     /// export. `false` when there is no such association. Nothing for DTLS 1.2.
     pub fn forget_exporter_secret(&mut self, remote: SocketAddr) -> bool {

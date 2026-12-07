@@ -693,7 +693,7 @@ pub struct SettingEngine {
 #[non_exhaustive]
 pub enum AnswerIceOptions {
     /// RFC 9429 section 5.3.1: the line, "with the "trickle" option as specified in
-    /// [RFC8840], Section 4.1.3 and the "ice2" option as specified in [RFC8445], Section 10,
+    /// \[RFC8840\], Section 4.1.3 and the "ice2" option as specified in \[RFC8445\], Section 10,
     /// is only included if such an option was present in the offer". An offer with neither
     /// gets no `a=ice-options` line (the attribute has at least one option, RFC 8839 section
     /// 5.6); a browser's offer (`trickle`) gets `trickle`. The default: RFC 9429 governs a JSEP
@@ -1094,8 +1094,8 @@ impl SettingEngineBuilder {
     /// connection belongs to, for an embedder that has one (a script runtime). The constructor
     /// then refuses, with `InvalidAccessError`, a certificate whose `[[Origin]]`
     /// ([`RTCCertificate::origin`](crate::peer_connection::certificate::RTCCertificate::origin))
-    /// is another origin: "If certificate.[[Origin]] is not same origin with
-    /// connection.[[DocumentOrigin]], throw an InvalidAccessError". Origins are compared as
+    /// is another origin: "If certificate.\[\[Origin\]\] is not same origin with
+    /// connection.\[\[DocumentOrigin\]\], throw an InvalidAccessError". Origins are compared as
     /// the strings given (their serializations). `None` (the default): the connection has no
     /// origin and takes any certificate.
     pub fn with_document_origin(mut self, origin: impl Into<String>) -> Self {
@@ -1737,7 +1737,7 @@ impl SettingEngineBuilder {
     /// ECDSA certificate key by RFC 6979 "deterministic ECDSA": the nonce is derived from the
     /// private key and the message, with no randomness. RFC 8446 appendix C.3: "It is
     /// RECOMMENDED that implementations implement "deterministic ECDSA" as specified in
-    /// [RFC6979]."
+    /// \[RFC6979\]."
     ///
     /// Off by default, and in the `Rfc`, `Chrome` and `Performance` profiles; on in
     /// `StrictRfc`. Off, the crypto provider signs with its hedged nonce (ring and AWS-LC mix
@@ -2085,10 +2085,10 @@ impl SettingEngineBuilder {
     /// address flag there has been shown to tell a temporary address from the stable one, so
     /// the driver marks nothing and every address stays hidden.
     ///
-    /// draft-ietf-mmusic-mdns-ice-candidates section 3.1.2.3: "the [RFC4941] IPv6 addresses
+    /// draft-ietf-mmusic-mdns-ice-candidates section 3.1.2.3: "the \[RFC4941\] IPv6 addresses
     /// recommended for WebRTC have inherent privacy protections, namely a short lifetime and
     /// the lack of any stateful information. Accordingly, implementations MAY choose to not
-    /// conceal [RFC4941] addresses with mDNS names as a tradeoff for improved peer-to-peer
+    /// conceal \[RFC4941\] addresses with mDNS names as a tradeoff for improved peer-to-peer
     /// connectivity." The engine cannot tell a temporary address by its bits: an address not
     /// marked stays hidden, and a marked one is unwrapped only if it is a global unicast
     /// address (`ice::mdns::is_global_unicast`).
@@ -2931,7 +2931,7 @@ impl SettingEngineBuilder {
     /// The default is the RFC form. RFC 9143 section 7.1.3: "In the initial BUNDLE offer, the
     /// offerer MUST NOT include IDENTICAL and TRANSPORT multiplexing category SDP attributes
     /// (BUNDLE attributes) in bundle-only "m=" sections", and section 9.3.1.1: "the offerer
-    /// MUST include an SDP 'rtcp-mux' attribute [RFC5761] in each bundled "m=" section
+    /// MUST include an SDP 'rtcp-mux' attribute \[RFC5761\] in each bundled "m=" section
     /// (excluding any bundle-only "m=" sections)" (`rtcp-mux` is IDENTICAL, RFC 8859). Chromium,
     /// WebKit and Firefox refuse that form (browser matrix, test-env run 45900172027):
     /// Chromium and WebKit with "Failed to set local answer sdp: rtcp-mux must be enabled when
@@ -2950,7 +2950,7 @@ impl SettingEngineBuilder {
     /// ICE credential lines are the departure; the session-level
     /// fingerprints are RFC form (RFC 8122 section 5: "either a session-level or a media-level
     /// SDP attribute"; RFC 9429 section 5.2.1: the m= sections "MUST all have the same
-    /// fingerprint value or values [RFC8122], or these values MUST be session-level
+    /// fingerprint value or values \[RFC8122\], or these values MUST be session-level
     /// attributes"). With the default, a browser takes no initial offer of this engine that
     /// has a bundle-only section: `max-bundle` with more than one m= section, or `balanced`
     /// with two sections of one media type.
@@ -2983,7 +2983,7 @@ impl SettingEngineBuilder {
     /// answerer MUST be prepared to receive media for recvonly or sendrecv streams using any
     /// media formats listed for those streams in the answer"). They are live: the offerer may
     /// switch to one (WebKit did), and they are among the offerer's send codecs (W3C
-    /// [[SendCodecs]]). `docs/conformance.md` lists this default as a standing departure from
+    /// \[\[SendCodecs\]\]). `docs/conformance.md` lists this default as a standing departure from
     /// that MUST sentence, with the reasons.
     ///
     /// An answer with codec preferences is not affected: it lists the preferences that were
@@ -3106,7 +3106,7 @@ impl SettingEngineBuilder {
     /// The exchange proves that the client receives at the address it sends from, so that a
     /// server answers no spoofed address with its large first flight. RFC 9147 section 5.1:
     /// "If the server is being operated in an environment where amplification is not a
-    /// problem, e.g., where ICE [RFC8445] has been used to establish bidirectional
+    /// problem, e.g., where ICE \[RFC8445\] has been used to establish bidirectional
     /// connectivity, the server MAY be configured not to perform a cookie exchange." A peer
     /// connection's DTLS runs over ICE, and its DTLS server takes datagrams only from the
     /// remote candidate of a valid pair (an address an ICE check of this agent was answered
@@ -4059,7 +4059,7 @@ impl SettingEngineBuilder {
     /// W3C webrtc-pc: the sender of a transceiver a remote offer creates starts with
     /// `[[LastStableRidlessSendEncodings]]` "initialized to null" ("create an RTCRtpSender");
     /// the slot is set only when an offer is applied in stable, before that transceiver
-    /// exists, and a rollback restores it only "If [[LastStableRidlessSendEncodings]] is not
+    /// exists, and a rollback restores it only "If \[\[LastStableRidlessSendEncodings\]\] is not
     /// null". So by default the sender keeps the encodings the offer proposed. WPT
     /// `webrtc/simulcast/negotiation-encodings.https.html`, "sRD(simulcast offer), addTrack,
     /// then rollback brings us back to having a single encoding" (written for
@@ -4112,7 +4112,7 @@ impl SettingEngineBuilder {
     /// session description" that failed such an offer ("This specification does not allow
     /// remotely initiated RID renegotiation"). By default the offer is applied: the sender's
     /// encodings stay, the answer leaves out "any RID not found in the corresponding
-    /// transceiver's [[Sender]].[[SendEncodings]]", and applying the answer removes the
+    /// transceiver's \[\[Sender\]\].\[\[SendEncodings\]\]", and applying the answer removes the
     /// encodings it does not list (all but the first when it lists none). `true` takes the form
     /// of the Recommendation of 13 March 2025 without its candidate corrections, which refused
     /// the offer ("If the description attempted to renegotiate RIDs ... reject p with a newly

@@ -1191,7 +1191,7 @@ impl Association {
     /// Bounds the rate new DATA is sent at to `bits_per_second` (DATA chunks on the wire), or
     /// lifts the bound with `None` (the default). The association's own congestion control
     /// runs as ever (RFC 9260 7.2) and new DATA goes when both it and the bound let it: a
-    /// token bucket that fills at the rate, holds at most [`SEND_RATE_BURST`] of it (and two
+    /// token bucket that fills at the rate, holds at most `SEND_RATE_BURST` of it (and two
     /// PMDCS at least), and lets the chunk out that takes it below empty, the last. A window
     /// held under cwnd by the bound is not in full use, so cwnd does not grow meanwhile (7.2.1,
     /// 7.2.2). Retransmissions are not held. The caller wakes the association

@@ -4048,7 +4048,7 @@ impl RTCPeerConnection {
     /// for the new size and sends a waiting flight again at once; SCTP, only when the quote
     /// was checked (RFC 8899 section 6.2.3.4: SCTP cannot check one itself; section 4.6.2:
     /// a validated report "MUST NOT be used directly to set the PLPMTU"); and the application,
-    /// as [`RTCPeerConnectionEvent::OnPathMtuExceeded`]. Returns whether it was taken.
+    /// as [`OnPathMtuExceeded`](event::RTCPeerConnectionEvent::OnPathMtuExceeded). Returns whether it was taken.
     ///
     /// The headers taken off the MTU are the IP header, UDP's and, on a relayed local
     /// candidate, TURN ChannelData's 4 bytes. A report for a relayed path is matched on the

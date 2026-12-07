@@ -17,9 +17,9 @@
 //!    Note that if the set of STUN servers changes, any cached information SHOULD be
 //!    discarded, as the new set may return different results."
 //! 2. **An RFC 4941 temporary IPv6 address** ([`AgentConfig::multicast_dns_expose_temporary_ipv6_addresses`]).
-//!    Section 3.1.2.3: "the [RFC4941] IPv6 addresses recommended for WebRTC have inherent
+//!    Section 3.1.2.3: "the \[RFC4941\] IPv6 addresses recommended for WebRTC have inherent
 //!    privacy protections, namely a short lifetime and the lack of any stateful information.
-//!    Accordingly, implementations MAY choose to not conceal [RFC4941] addresses with mDNS
+//!    Accordingly, implementations MAY choose to not conceal \[RFC4941\] addresses with mDNS
 //!    names as a tradeoff for improved peer-to-peer connectivity."
 //!
 //! Neither ever unwraps an address that [`is_global_unicast`] refuses (private, loopback,

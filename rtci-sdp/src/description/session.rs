@@ -303,7 +303,7 @@ impl fmt::Display for Origin {
 
 /// The seconds from the NTP epoch (1900-01-01 UTC) to the Unix epoch: RFC 8866 section 5.2
 /// recommends "a timestamp, in seconds since January 1, 1900 UTC" for `<sess-id>` and, "as
-/// with <sess-id>", for `<sess-version>`.
+/// with \<sess-id>", for `<sess-version>`.
 pub const NTP_UNIX_EPOCH_OFFSET_SECS: u64 = 2_208_988_800;
 
 impl Origin {
@@ -664,7 +664,7 @@ impl SessionDescription {
     /// [`new_jsep_session_description`](Self::new_jsep_session_description) with the `o=`
     /// line the caller gives, for a session whose origin is kept across descriptions (RFC
     /// 9429 section 5.2.2: "The fields of the "o=" line MUST stay the same except for the
-    /// <session-version> field") or drawn from sources the caller controls.
+    /// \<session-version> field") or drawn from sources the caller controls.
     pub fn new_jsep_session_description_with_origin(origin: Origin) -> Self {
         SessionDescription {
             version: 0,
