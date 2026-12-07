@@ -394,7 +394,11 @@ jobs:
       # events (docs/observability.md). The workspace jobs build without it; clippy builds it
       # (`--all-features`).
       - name: The tracing feature's tests (observability)
-        run: cargo test --package rtci --features tracing --lib observability --verbose
+        # One thread: tracing caches each callsite's interest globally, and a test thread that
+        # registers a callsite with no subscriber can race this test's scoped one (the
+        # connection span went missing on ef4ab0c). nextest runs one process per test; this
+        # step uses cargo test.
+        run: cargo test --package rtci --features tracing --lib observability --verbose -- --test-threads=1
 
   # The `ecdsa-rfc6979` feature (off by default): RFC 6979 deterministic ECDSA for the
   # certificate key (RFC 8446 appendix C.3, `SettingEngineBuilder::with_deterministic_ecdsa`,
