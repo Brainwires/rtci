@@ -20,6 +20,7 @@ In use in two Brainwires applications ([Built with rtci](#built-with-rtci)).
 
 - [What it does](#what-it-does)
 - [Limitations](#limitations)
+- [Built with rtci](#built-with-rtci)
 - [Relationship to webrtc-rs](#relationship-to-webrtc-rs)
 - [Install](#install)
 - [Quick start: a data channel with a browser](#quick-start-a-data-channel-with-a-browser)
