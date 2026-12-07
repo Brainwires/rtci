@@ -115,6 +115,11 @@ merged"; the first definition of a label is the one that counts. -->
 - Rustdoc: the 38 warnings of `cargo doc --workspace --no-deps` are gone (unresolved intra-doc
   links from quoted `[RFCxxxx]` references and W3C `[[slot]]` names, links to private items,
   two unclosed HTML tags, redundant link targets), so no broken link reaches docs.rs.
+- `docs/performance.md`: a ledger row for the `SCTP/recv-gap-blocks/middle-*` shift that shipped
+  in 0.6.2 unrecorded (about x1.10 on ubuntu-latest in five bench runs of train/40 and
+  rel/0.6.2, with no change to the code that bench drives): accepted as code placement, with
+  the runs and figures.
+  Performance: sctp-recv-gap-blocks-0-6-2
 
 ### CI
 
