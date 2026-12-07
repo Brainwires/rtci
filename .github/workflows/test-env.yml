@@ -14,6 +14,12 @@ name: test-env
 # (entry.sh, RTC_TESTENV_UNIT_SHARD), `env`, and `interop` in four shards (interop/run.sh,
 # RTC_INTEROP_SHARD: chromium, firefox, webkit, peers), whose results `interop-gate` merges and
 # gates as one matrix. A dispatch's `stages` picks the jobs.
+#
+# The `unit` shards run `cargo test --workspace` a fifth time per push (the testing audit of
+# 2026-12-07; cargo.yml's suite jobs run it with the same features): they run on the release
+# gate only (a push, a dispatch, a pull request from a `train/`, `rel/` or `release/` branch).
+# What is unique to them, the layer crate `scripts/test-env/peers/layers` (rtci-dtls against
+# dimpl, rtci-ice against rice-proto), runs on every pull request as the `layers` job.
 on:
   push:
     branches: [ master, v0.21.x, v1.x ]
@@ -22,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       stages:
-        description: 'Stages to run (unit env interop)'
+        description: 'Stages to run (unit env interop; layers is the layer crate alone)'
         required: false
         default: 'unit env interop'
 
@@ -77,13 +83,18 @@ jobs:
     # GitHub's runner, not our docker pool: the topology mounts sysfs inside network namespaces
     # of a nested container, which a rootless Docker daemon (the pool's, by design) cannot allow.
     runs-on: ubuntu-latest
-    # Never for pull_request_target; a fork's pull request uses test_env_fork.
+    # Never for pull_request_target; a fork's pull request uses test_env_fork. The release gate
+    # only (see the top of the file); an ordinary pull request runs `layers`.
     if: >-
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
       !cancelled() &&
-      contains(format(' {0} ', inputs.stages || 'unit env interop'), ' unit ')
+      contains(format(' {0} ', inputs.stages || 'unit env interop'), ' unit ') &&
+      (github.event_name != 'pull_request' ||
+       startsWith(github.head_ref, 'train/') ||
+       startsWith(github.head_ref, 'rel/') ||
+       startsWith(github.head_ref, 'release/'))
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -128,8 +139,8 @@ jobs:
           read -r -a stages <<< "$STAGES"
           for stage in "${stages[@]}"; do
             case "$stage" in
-              unit|env|interop) ;;
-              *) echo "::error::unknown stage: $stage (expected unit, env or interop)"; exit 1 ;;
+              unit|layers|env|interop) ;;
+              *) echo "::error::unknown stage: $stage (expected unit, layers, env or interop)"; exit 1 ;;
             esac
           done
           # This job's own stages (the job's TESTENV_STAGES; the input picked the job).
@@ -158,6 +169,31 @@ jobs:
             target/test-env/browser-sdp/*.sdp
             target/test-env/peers/**
           if-no-files-found: ignore
+
+  # The layer crate alone (`scripts/test-env/peers/layers`: rtci-dtls against dimpl, rtci-ice
+  # against rice-proto), on the pull requests the `unit` shards do not run on: about five
+  # minutes where the four shards took 38.
+  layers:
+    name: layers (dimpl, rice-proto)
+    needs: [image]
+    # runners-first: the environment needs a rootful Docker daemon for its network namespaces, which the docker pool's rootless one cannot give (as the other test-env jobs)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !cancelled() &&
+      !(startsWith(github.head_ref, 'train/') ||
+        startsWith(github.head_ref, 'rel/') ||
+        startsWith(github.head_ref, 'release/'))
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_REPO: ghcr.io/brainwires/rtc-testenv
+      TESTENV_STAGES: layers
+      TESTENV_PART: layers
+    steps: *test-env-steps
 
   # The real-network tests (tests/testenv_*.rs, the reference driver's example, GStreamer's
   # decode of what they received). It also runs when the `stages` input names no known stage,

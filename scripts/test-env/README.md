@@ -160,8 +160,9 @@ job pulling the image and running `run.sh` with its own stage, so each has the w
 
 | Job | Runs | Expected time |
 |---|---|---|
-| `unit (1/4)` | `RTC_TESTENV_UNIT_SHARD=1/4`: builds what `cargo test --workspace` builds (`--no-run`), then the library and binary unit tests (`--lib --bins`), the doc tests and the layer crate | 12-15 min |
+| `unit (1/4)` (release gate: a push, a dispatch, a `train/`, `rel/` or `release/` pull request) | `RTC_TESTENV_UNIT_SHARD=1/4`: builds what `cargo test --workspace` builds (`--no-run`), then the library and binary unit tests (`--lib --bins`), the doc tests and the layer crate | 12-15 min |
 | `unit (2/4)` to `unit (4/4)` | the same build, then a third each of the integration test targets that build listed (`--workspace --test <name> ...`): the three that take minutes (`circuit_breaker_reordering_rtc2rtc`, `capacity_cap_video_rtc2rtc`, `capacity_instrument`, `UNIT_HEAVY` in `entry.sh`) one to a job, the rest round robin in name order | 9-12 min |
+| `layers (dimpl, rice-proto)` (pull requests off the release gate) | the `layers` stage: the layer crate `peers/layers` alone, rtci-dtls against dimpl and rtci-ice against rice-proto; what the `unit` shards hold that cargo.yml's suite jobs do not | about 5 min |
 | `env` | the `env` stage | 7-9 min |
 | `interop (chromium)`, `(firefox)`, `(webkit)` | `RTC_INTEROP_SHARD=<browser>`: the interop peer's build, then that browser's WAN and `-mdns` projects; its own gate over that browser | 7-9 min |
 | `interop (peers)` | `RTC_INTEROP_SHARD=peers`: the interop peer, aiortc, pion and str0m built, then their projects | 7-10 min |
@@ -175,7 +176,7 @@ the artifact `test-env-<job part>-<attempt>` (`test-env-unit-2-1`, `test-env-int
 whole run is about the slowest job (15 min) plus the queue for nine GitHub-hosted runners at once.
 
 A dispatch's `stages` input (default `unit env interop`) picks the jobs: `stages: "interop"` runs
-the four interop parts and the gate. A word other than `unit`, `env` or `interop` fails the run
+the four interop parts and the gate. A word other than `unit`, `layers`, `env` or `interop` fails the run
 (an input that names no known stage starts the `env` job so that its check can fail). A push or a
 pull request cancels the earlier run on its ref; a dispatch cancels only an earlier dispatch of
 the same `stages` on its ref, so one ref can run `stages: "unit"` and `stages: "interop"` side by

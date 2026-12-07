@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One command for the whole rtci test environment:
 #
-#   scripts/test-env/run.sh [stage ...]        stages: unit env interop (default: all three)
+#   scripts/test-env/run.sh [stage ...]        stages: unit env interop (default: all three);
+#                                              layers runs the layer crate alone (part of unit)
 #
 # Builds the image (scripts/test-env/Dockerfile) if needed, then runs entry.sh in a throwaway
 # container that holds the network namespaces, NAT routers, coturn, netem and the browsers.
