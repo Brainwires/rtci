@@ -146,13 +146,8 @@ where
     T: Default + Copy,
 {
     fn from(buffer: BufferRef<'a, T, Deinterleaved>) -> Self {
-        let mut samples = vec![T::default(); buffer.samples.len()];
-        layout::interleaved_by(
-            buffer.samples,
-            &mut samples[..],
-            buffer.info.channels(),
-            |sample| *sample,
-        );
+        let samples =
+            layout::interleaved_by(buffer.samples, buffer.info.channels(), |sample| *sample);
 
         let info = buffer.info.into();
         Self { samples, info }
@@ -173,31 +168,30 @@ where
     T: Default + Copy,
 {
     fn from(buffer: BufferRef<'a, T, Interleaved>) -> Self {
-        let mut samples = vec![T::default(); buffer.samples.len()];
-        layout::deinterleaved_by(
-            buffer.samples,
-            &mut samples[..],
-            buffer.info.channels(),
-            |sample| *sample,
-        );
+        let samples =
+            layout::deinterleaved_by(buffer.samples, buffer.info.channels(), |sample| *sample);
 
         let info = buffer.info.into();
         Self { samples, info }
     }
 }
 
-/// The 16-bit samples of `bytes` in byte order `B`, in the order they are stored.
+/// The 16-bit samples of `bytes`, undecoded, in the order they are stored.
 ///
 /// `Err` when `channels` is zero or `bytes` does not hold a whole number of frames of `channels`
 /// samples (it used to panic).
-fn i16_samples<B: ByteOrder>(bytes: &[u8], channels: usize) -> Result<Vec<i16>, ()> {
+fn i16_chunks(bytes: &[u8], channels: usize) -> Result<&[[u8; 2]], ()> {
     const STRIDE: usize = std::mem::size_of::<i16>();
     if channels == 0 || !bytes.len().is_multiple_of(STRIDE * channels) {
         return Err(());
     }
-    Ok(bytes
-        .as_chunks::<STRIDE>()
-        .0
+    Ok(bytes.as_chunks::<STRIDE>().0)
+}
+
+/// The 16-bit samples of `bytes` in byte order `B`, in the order they are stored
+/// ([`i16_chunks`]'s errors).
+fn i16_samples<B: ByteOrder>(bytes: &[u8], channels: usize) -> Result<Vec<i16>, ()> {
+    Ok(i16_chunks(bytes, channels)?
         .iter()
         .map(|chunk| B::read_i16(chunk))
         .collect())
@@ -221,9 +215,9 @@ impl FromBytes<Deinterleaved> for Buffer<i16, Interleaved> {
     type Error = ();
 
     fn from_bytes<B: ByteOrder>(bytes: &[u8], channels: usize) -> Result<Self, Self::Error> {
-        let stored = i16_samples::<B>(bytes, channels)?;
-        let mut samples = vec![0; stored.len()];
-        layout::interleaved_by(&stored, &mut samples, channels, |sample| *sample);
+        let samples = layout::interleaved_by(i16_chunks(bytes, channels)?, channels, |chunk| {
+            B::read_i16(chunk)
+        });
 
         let info = {
             let frames = samples.len() / channels;
@@ -251,9 +245,9 @@ impl FromBytes<Interleaved> for Buffer<i16, Deinterleaved> {
     type Error = ();
 
     fn from_bytes<B: ByteOrder>(bytes: &[u8], channels: usize) -> Result<Self, Self::Error> {
-        let stored = i16_samples::<B>(bytes, channels)?;
-        let mut samples = vec![0; stored.len()];
-        layout::deinterleaved_by(&stored, &mut samples, channels, |sample| *sample);
+        let samples = layout::deinterleaved_by(i16_chunks(bytes, channels)?, channels, |chunk| {
+            B::read_i16(chunk)
+        });
 
         let info = {
             let frames = samples.len() / channels;
