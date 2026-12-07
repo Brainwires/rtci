@@ -1,0 +1,18 @@
+# OSS-Fuzz project file for rtci: copy to projects/rtci/project.yaml in google/oss-fuzz, with
+# build.sh and Dockerfile from this directory (docs/oss-fuzz.md, "Submitting").
+homepage: "https://github.com/Brainwires/rtci"
+main_repo: "https://github.com/Brainwires/rtci"
+language: rust
+# The maintainer's address for OSS-Fuzz's reports and ClusterFuzz access (a Google account). It is
+# not in this repository on purpose (SECURITY.md routes reports through GitHub's private
+# vulnerability reporting): fill it in the copy submitted to google/oss-fuzz.
+primary_contact: "REPLACE-WITH-MAINTAINER-ADDRESS"
+auto_ccs: []
+# Rust on OSS-Fuzz: libFuzzer with AddressSanitizer (cargo-fuzz). The targets are memory-safe
+# Rust apart from the crypto backends' C and assembly (ring, AWS-LC), which ASan instruments.
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address
+# Bugs stay private until fixed (OSS-Fuzz's default disclosure: 90 days, or 30 days after a fix).
+file_github_issue: false

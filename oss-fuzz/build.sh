@@ -55,8 +55,27 @@ for CRATE in "${FUZZ_CRATES[@]}"; do
             --debug-assertions \
             "$TARGET"
 
-        # Copy the compiled binary to $OUT
+        # Copy the compiled binary to $OUT, with its committed seeds and regressions as the
+        # seed corpus OSS-Fuzz starts from (`<fuzzer>_seed_corpus.zip`).
         OUTPUT_PATH="$OUT/${CRATE//-/_}_$TARGET"
+        # Flat, one name per file: an upstream crash case is in both directories, so the
+        # regressions are prefixed.
+        SEEDS=$(mktemp -d)
+        if [ -d "corpus/$TARGET" ]; then
+            find "corpus/$TARGET" -type f -exec cp {} "$SEEDS/" \;
+        fi
+        if [ -d "regressions/$TARGET" ]; then
+            for FILE in "regressions/$TARGET"/*; do
+                if [ -f "$FILE" ]; then cp "$FILE" "$SEEDS/regression-$(basename "$FILE")"; fi
+            done
+        fi
+        if [ -n "$(ls -A "$SEEDS")" ]; then
+            (cd "$SEEDS" && zip -q "${OUTPUT_PATH}_seed_corpus.zip" ./*)
+        fi
+        rm -rf "$SEEDS"
+        # The CI's allocation bound (fuzz.yml): one allocation sized by a length field is a
+        # finding, not an out-of-memory.
+        printf '[libfuzzer]\nmalloc_limit_mb = 512\n' > "${OUTPUT_PATH}.options"
         if [ -f "target/x86_64-unknown-linux-gnu/release/$TARGET" ]; then
             cp "target/x86_64-unknown-linux-gnu/release/$TARGET" "$OUTPUT_PATH"
         elif [ -f "target/release/fuzzing/$TARGET" ]; then
@@ -71,4 +90,4 @@ for CRATE in "${FUZZ_CRATES[@]}"; do
 done
 
 echo "OSS-Fuzz build complete. Targets in $OUT:"
-ls "$OUT/" | grep -v '\.options$' || true
+ls "$OUT/" | grep -v -e '\.options$' -e '_seed_corpus\.zip$' || true

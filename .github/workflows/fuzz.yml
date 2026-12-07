@@ -1,78 +1,123 @@
 name: Fuzz
 
-# No schedule (our CI rule: no cron workflows). The stateful targets run, time-boxed, on pull
-# requests that touch the code they reach and on dispatch; a dispatch can also run every target.
-# Our self-hosted Linux pool first, GitHub's ubuntu-latest only when it is busy. On a pull
-# request only the crates that changed, and the crates that depend on them, are fuzzed
-# (`scripts/fuzz-crates-changed.py` from the compare API's file list; the `rtci` crate's own
-# targets when `src/`, `fuzz/` or any crate changed; everything on a change to this file, the
-# OSS-Fuzz build, the manifests or the toolchain, and on a dispatch or when the list cannot be
-# read): a change to one crate used to fuzz all fifteen.
+# No schedule (our CI rule: no cron workflows). Three tiers (docs/releasing.md):
 #
-# Self-hosted runners only take a dispatch or a pull request from a branch of this repository. A
-# pull request from a fork runs `fuzz_fork` on GitHub's ubuntu-latest and never names our labels
-# (the fork's run still needs a maintainer's approval, and a fork can edit this file: review
-# `runs-on` and `.github/` changes before approving one).
+# * an ordinary pull request fuzzes the crates it changed, and the crates that depend on them
+#   (`scripts/fuzz-crates-changed.py` from the compare API's file list; the `rtci` crate's own
+#   targets when `src/`, `fuzz/` or any crate changed; everything on a change to this file, the
+#   OSS-Fuzz build, the manifests or the toolchain; nothing when no crate changed), running each
+#   crate's `stateful` and `parsers` lists (60 s each);
+# * the release gate (a push to master, a tag, a dispatch, or a pull request from a `train/`,
+#   `rel/` or `release/` branch) builds EVERY target of every fuzz crate and runs each for a
+#   short bounded time (the stateful and parser targets 60 s, every other target 30 s), sharded
+#   by `scripts/fuzz-plan.py` into jobs of at most ten minutes of fuzzing, so all 167 targets
+#   run before each cut at about the wall time of one shard;
+# * a dispatch may ask for `stateful`, `all` (every target, the time boxes below) or a long run.
+#
+# OSS-Fuzz (oss-fuzz/, docs/oss-fuzz.md) is the continuous, long-running half; this workflow is
+# the per-change and per-release smoke run.
+#
+# Each fuzz crate's target directory is cached (Swatinem/rust-cache over `<crate>/fuzz/target`,
+# one key per crate, saved by the gate's run on master only, restored everywhere).
+#
+# Self-hosted runners only take a push, a dispatch or a pull request from a branch of this
+# repository. A pull request from a fork runs `fuzz_fork` on GitHub's ubuntu-latest and never
+# names our labels (the fork's run still needs a maintainer's approval, and a fork can edit this
+# file: review `runs-on` and `.github/` changes before approving one).
+#
+# No `paths:` filter on pull requests: it would also keep a train's pull request that touches no
+# crate from the gate. The per-crate selection in the `plan` job is the filter; a pull request
+# that reaches no fuzz crate costs that one short job.
 on:
+  push:
+    branches: [ master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ master, v0.21.x, v1.x ]
-    paths:
-      - 'rtci-dtls/**'
-      - 'rtci-srtp/**'
-      - 'rtci-ice/**'
-      - 'rtci-turn/**'
-      - 'rtci-stun/**'
-      - 'rtci-sctp/**'
-      - 'rtci-rtp/**'
-      - 'rtci-rtcp/**'
-      - 'rtci-sdp/**'
-      - 'rtci-sframe/**'
-      - 'rtci-mdns/**'
-      - 'rtci-datachannel/**'
-      - 'rtci-media/**'
-      - 'rtci-interceptor/**'
-      - 'rtci-shared/**'
-      - 'rtci-crypto/**'
-      - 'rtci-video/**'
-      # The peer-connection targets (./fuzz) reach the whole of the `rtci` crate.
-      - 'src/**'
-      - 'fuzz/**'
-      - 'oss-fuzz/**'
-      - '.github/workflows/fuzz.yml'
-      - 'scripts/fuzz-crates-changed.py'
   workflow_dispatch:
     inputs:
       duration:
-        description: 'Fuzzing time per target, in seconds'
+        description: 'Fuzzing time per stateful target, in seconds (parsers get at most 60)'
         required: false
-        default: '120'
+        default: '60'
       targets:
-        description: 'stateful (the state-machine targets) or all (every target of every crate)'
+        description: 'gate (every target, 60 s stateful / 30 s others, sharded), stateful (the state-machine and parser lists), or all (every target at the time boxes above)'
         required: false
-        default: 'stateful'
+        default: 'gate'
         type: choice
-        options: [ stateful, all ]
+        options: [ gate, stateful, all ]
       long_minutes:
-        description: 'Long run: minutes per target for every selected target, parsers included (0 = the time boxes above). Minutes x targets must fit the 350-minute job limit: use it with targets=stateful, or with all on one crate at a time'
+        description: 'Long run: minutes per target for every selected target (0 = the time boxes above); shards of at most 300 minutes'
         required: false
         default: '0'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # A pull request gets 60 s per stateful target and 60 s per round-trip parser target; a
-  # dispatch what it asks for (long_minutes: that many minutes for every target).
-  FUZZ_DURATION: ${{ github.event.inputs.duration || '60' }}
-  FUZZ_TARGETS: ${{ github.event.inputs.targets || 'stateful' }}
-  FUZZ_LONG_MINUTES: ${{ github.event.inputs.long_minutes || '0' }}
 
 jobs:
+  # What this run fuzzes: the mode, the crates, and the shards (`scripts/fuzz-plan.py`). No
+  # secret and no self-hosted runner, so it serves fork pull requests too.
+  plan:
+    name: plan
+    # runners-first: a few seconds of API calls and Python, no build; not worth a pool slot
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request_target'
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: plan
+        name: The mode, the fuzz crates this change reaches, and their shards
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The dispatch inputs arrive through the environment; fuzz-plan.py accepts only
+          # whole numbers and the three modes.
+          DURATION: ${{ github.event.inputs.duration || '60' }}
+          TARGETS: ${{ github.event.inputs.targets || '' }}
+          LONG_MINUTES: ${{ github.event.inputs.long_minutes || '0' }}
+          # The crate matrix: each fuzz crate, its runner key, the targets that drive a whole
+          # state machine (`stateful`: handshakes, agents, associations, reassembly, the readers
+          # and decoders that keep state across a stream, a whole peer connection) and the
+          # single-message parsers whose oracle is more than "no panic" (`parsers`: round trips,
+          # declared lengths). A crate's other targets are single-message parsers that run on
+          # the gate. The `rtci` crate's own fuzz crate is ./fuzz. Every target is also in
+          # oss-fuzz/build.sh; `scripts/check-fuzz-registry.py` keeps the three in step. Each
+          # target starts from its committed seed corpus (fuzz/corpus/<target>,
+          # fuzz/corpus/README.md) and its committed regressions (fuzz/regressions/<target>,
+          # replayed by each crate's ordinary tests too).
+          MATRIX: '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""},{"crate":"rtci-video","key":"video","stateful":"frame_assembly","parsers":""}]'
+        run: |
+          set -euo pipefail
+          mode=stateful
+          case "$EVENT" in pull_request) ;; *) mode=gate ;; esac
+          case "$HEAD_REF" in train/*|rel/*|release/*) mode=gate ;; esac
+          if [ "$EVENT" = workflow_dispatch ]; then
+            case "$TARGETS" in gate|stateful|all) mode=$TARGETS ;; *) echo "::error::targets must be gate, stateful or all"; exit 1 ;; esac
+          fi
+          if [ "$EVENT" = pull_request ] && [ "$mode" = stateful ] \
+             && files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.files[].filename'); then
+            keys=$(printf '%s\n' "$files" | python3 scripts/fuzz-crates-changed.py)
+          else
+            keys=$(python3 scripts/fuzz-crates-changed.py --all)
+          fi
+          matrix=$(python3 scripts/fuzz-plan.py --mode "$mode" --keys "$keys" --matrix "$MATRIX" \
+                     --duration "$DURATION" --long-minutes "$LONG_MINUTES")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "mode $mode, fuzz crates $keys"
+
   runners:
     name: pick runners
     runs-on: ubuntu-latest
@@ -85,7 +130,6 @@ jobs:
       actions: read
     outputs:
       plan: ${{ steps.pick.outputs.plan }}
-      keys: ${{ steps.crates.outputs.keys }}
     steps:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
@@ -97,53 +141,26 @@ jobs:
             sframe=linux-x64 video=linux-x64
           vars: ${{ toJSON(vars) }}
           runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - id: crates
-        name: The fuzz crates this change reaches
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT" = pull_request ] && files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.files[].filename'); then
-            keys=$(printf '%s\n' "$files" | python3 scripts/fuzz-crates-changed.py)
-          else
-            keys=$(python3 scripts/fuzz-crates-changed.py --all)
-          fi
-          echo "keys=$keys" >> "$GITHUB_OUTPUT"
-          echo "fuzz crates: $keys"
 
   fuzz:
-    name: Fuzz ${{ matrix.crate }}
-    needs: runners
+    name: Fuzz ${{ matrix.name }}
+    needs: [ plan, runners ]
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || 'ubuntu-latest' }}
-    # Self-hosted only for a dispatch or a same-repository pull request; never for
+    # Self-hosted only for a push, a dispatch or a same-repository pull request; never for
     # pull_request_target.
     if: >-
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
-      contains(fromJSON(needs.runners.outputs.keys || '[]'), matrix.key) &&
+      needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]' &&
       !cancelled()
-    # The build (~5 min) plus every target's time box, with margin; a hang cannot hold a runner.
-    timeout-minutes: ${{ github.event.inputs.long_minutes != '' && github.event.inputs.long_minutes != '0' && 350 || github.event.inputs.targets == 'all' && 240 || 45 }}
+    # The build plus the shard's time boxes, with margin (fuzz-plan.py); a hang cannot hold a
+    # runner.
+    timeout-minutes: ${{ matrix.timeout }}
     strategy: &fuzz-strategy
       fail-fast: false
-      # `stateful` names the targets that drive a whole state machine (handshakes, agents,
-      # associations, reassembly, the readers and decoders that keep state across a stream, a
-      # whole peer connection). `parsers` names the single-message parsers whose oracle is more
-      # than "no panic" (round trips, declared lengths): they run with the stateful ones, on
-      # pull requests too. A crate's other targets are single-message parsers and run with
-      # `targets: all`. The `rtci` crate's own fuzz crate (data channels, remote descriptions,
-      # the interceptor chain, a peer connection's handle_read) is ./fuzz. Every target is also
-      # in oss-fuzz/build.sh. Each target starts from its committed seed corpus
-      # (fuzz/corpus/<target>, fuzz/corpus/README.md) and its committed regressions
-      # (fuzz/regressions/<target>, replayed by each crate's ordinary tests too).
       matrix:
-        include: ${{ fromJSON(github.event.inputs.targets == 'all' && '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""},{"crate":"rtci-video","key":"video","stateful":"frame_assembly","parsers":""}]' || '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"},{"crate":"rtci-video","key":"video","stateful":"frame_assembly","parsers":""}]') }}
+        include: ${{ fromJSON(needs.plan.outputs.matrix || '[]') }}
     steps: &fuzz-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -155,33 +172,40 @@ jobs:
         with:
           tool: cargo-fuzz
 
-      - name: Run fuzz targets (${{ matrix.crate }})
-        working-directory: ${{ matrix.crate == 'rtci' && '.' || matrix.crate }}/fuzz
+      # The fuzz crate's target directory (its own workspace), one key per crate: every shard
+      # of a crate builds the same binaries. Saved on a push to master only, so the cache holds
+      # one copy per crate and pull requests restore master's.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.dir }} -> target
+          shared-key: fuzz-${{ matrix.crate }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+
+      - name: Run fuzz targets (${{ matrix.name }})
+        working-directory: ${{ matrix.dir }}
         # --debug-assertions plus overflow checks turn silent wraparound into a finding, and
         # -malloc_limit_mb turns one allocation sized by the input (a length field believed) into
         # one too, long before it could exhaust the runner.
         shell: bash
         env:
           RUSTFLAGS: -C overflow-checks=on
-          STATEFUL: ${{ matrix.stateful }}
-          PARSERS: ${{ matrix.parsers }}
+          RUNS: ${{ matrix.runs }}
+          BUILD_ALL: ${{ matrix.build_all }}
         run: |
           set -euo pipefail
-          # The dispatch inputs arrive through the environment; accept only what they may be.
-          case "$FUZZ_DURATION" in ''|*[!0-9]*) echo "::error::duration must be a whole number of seconds"; exit 1 ;; esac
-          case "$FUZZ_TARGETS" in stateful|all) ;; *) echo "::error::targets must be stateful or all"; exit 1 ;; esac
-          case "$FUZZ_LONG_MINUTES" in ''|*[!0-9]*) echo "::error::long_minutes must be a whole number of minutes"; exit 1 ;; esac
-          if [ "$FUZZ_TARGETS" = all ]; then TARGETS=$(cargo fuzz list); else TARGETS="$STATEFUL $PARSERS"; fi
-          # A stateful target gets the whole duration; a single-message parser saturates sooner and
-          # gets at most 60 s (the 100% budget: 300 s per stateful target, 60 s per parser). A
-          # long run gives every target long_minutes.
-          PARSER_DURATION=$(( FUZZ_DURATION < 60 ? FUZZ_DURATION : 60 ))
-          for TARGET in $TARGETS; do
-            case " $STATEFUL " in
-              *" $TARGET "*) DURATION=$FUZZ_DURATION ;;
-              *) DURATION=$PARSER_DURATION ;;
-            esac
-            if [ "$FUZZ_LONG_MINUTES" -gt 0 ]; then DURATION=$(( FUZZ_LONG_MINUTES * 60 )); fi
+          # --target: the prebuilt cargo-fuzz is a musl binary and would default to its own
+          # triple, which has no sanitizer runtime here.
+          if [ "$BUILD_ALL" = true ]; then
+            # The gate builds every target of the crate, those of the other shards included, so
+            # a target that no longer builds fails here whichever shard runs it.
+            echo "==> Building every target"
+            cargo fuzz build --debug-assertions --target x86_64-unknown-linux-gnu
+          fi
+          for RUN in $RUNS; do
+            TARGET=${RUN%:*}
+            DURATION=${RUN##*:}
+            case "$DURATION" in ''|*[!0-9]*) echo "::error::bad run $RUN"; exit 1 ;; esac
             # Start from the committed seeds; libFuzzer writes what it finds to the first
             # directory and only reads the regressions.
             mkdir -p "corpus/$TARGET"
@@ -189,8 +213,6 @@ jobs:
             if [ -d "regressions/$TARGET" ]; then CORPORA="$CORPORA regressions/$TARGET"; fi
             echo "==> Fuzzing $TARGET for ${DURATION}s from $(find $CORPORA -type f | wc -l) committed inputs"
             # pipefail (above): without it the `| tail` hid every crash (the pipeline's status was tail's).
-            # --target: the prebuilt cargo-fuzz is a musl binary and would default to its own
-            # triple, which has no sanitizer runtime here.
             # shellcheck disable=SC2086 # CORPORA is a list of directories
             cargo fuzz run --debug-assertions --target x86_64-unknown-linux-gnu "$TARGET" $CORPORA -- \
               -max_total_time="${DURATION}" \
@@ -203,17 +225,19 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: fuzz-crashes-${{ matrix.crate }}
-          path: ${{ matrix.crate == 'rtci' && '.' || matrix.crate }}/fuzz/artifacts/**
+          name: fuzz-crashes-${{ matrix.crate }}-${{ strategy.job-index }}
+          path: ${{ matrix.dir }}/artifacts/**
           if-no-files-found: ignore
 
-  # A pull request from a fork: the same targets and time boxes on GitHub's runners.
+  # A pull request from a fork: the same plan on GitHub's runners.
   fuzz_fork:
-    name: Fuzz ${{ matrix.crate }} (fork pull request)
+    name: Fuzz ${{ matrix.name }} (fork pull request)
+    needs: plan
     runs-on: ubuntu-latest
     if: >-
       github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name != github.repository
-    timeout-minutes: 45
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      needs.plan.outputs.matrix != '' && needs.plan.outputs.matrix != '[]'
+    timeout-minutes: ${{ matrix.timeout }}
     strategy: *fuzz-strategy
     steps: *fuzz-steps

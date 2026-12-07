@@ -251,8 +251,9 @@ where it lives (line 12), ring's key objects (line 45), SRTP and DTLS stack meas
 
 - Everything above is self-assessed. The clause audit, mutation proofs and erasure
   measurements were designed and judged by the project.
-- Fuzzing is short: 60 s per target per pull request; no continuous campaign. The project is
-  not enrolled in OSS-Fuzz (`oss-fuzz/README.md`).
+- Fuzzing is short: 60 s per stateful target per pull request, and 30 to 60 s for every target
+  on the release gate; no continuous campaign. The project is not enrolled in OSS-Fuzz yet
+  (`docs/oss-fuzz.md`).
 - The stateful DTLS fuzz targets use a deterministic provider whose key exchange always
   derives the same secret and whose signatures are a hash of the message
   (`rtci-crypto/src/fuzzing.rs:1-9`): they reach deep handshake states, not the real
