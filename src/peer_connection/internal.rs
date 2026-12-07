@@ -320,6 +320,7 @@ impl RTCPeerConnection {
         let streams_settings = setting_engine.streams;
         let turn_tls = setting_engine.turn_tls.clone();
         let prefer_post_quantum_1024 = setting_engine.prefer_post_quantum_1024;
+        let require_post_quantum = setting_engine.require_post_quantum_key_exchange;
 
         // Each media section negotiates its own codecs unless the application asked for one
         // codec set (RFC 9429 section 5.10 answers every m= section from its own formats).
@@ -358,7 +359,7 @@ impl RTCPeerConnection {
             &agent_config.urls,
             streams_settings.reflexive,
             turn_tls
-                .client_config_with(prefer_post_quantum_1024)
+                .client_config_with(prefer_post_quantum_1024, require_post_quantum)
                 .ok()
                 .flatten(),
         );
@@ -367,6 +368,7 @@ impl RTCPeerConnection {
             streams_settings.turn,
             turn_tls,
             prefer_post_quantum_1024,
+            require_post_quantum,
         );
         engine_turn.tcp_relay = streams_settings.turn_tcp_relay;
         engine_turn.relay_gathering = streams_settings.relay;

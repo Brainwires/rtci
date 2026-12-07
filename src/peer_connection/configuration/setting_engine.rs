@@ -3169,9 +3169,12 @@ impl SettingEngineBuilder {
     /// transport's `Failed` state. For a peer known to speak DTLS 1.3 with the hybrids
     /// (another engine of this kind) it closes the classical fallback that a configuration
     /// error or a peer's downgrade would otherwise take silently; against browsers it fails
-    /// every call. TURN over TLS (`turn_tls`, through rustls) is not covered by this setting
-    /// yet: its groups are the rustls provider's. `dtls::config::ConfigBuilder::with_require_post_quantum_key_exchange`
-    /// is the same setting for `rtci-dtls` used on its own.
+    /// every call. TURN over TLS and `stuns:` (through rustls) take it too: the client offers
+    /// TLS 1.3 alone with the two hybrids alone (no classical key share, not even a hybrid's
+    /// classical half) and fails a handshake with a server that has neither, so such a TURN
+    /// server is not used. `dtls::config::ConfigBuilder::with_require_post_quantum_key_exchange`
+    /// is the same setting for `rtci-dtls` used on its own, and
+    /// `dtls::rustls_provider::require_post_quantum_key_exchange` for rustls.
     pub fn with_require_post_quantum_key_exchange(mut self, require: bool) -> Self {
         self.0.require_post_quantum_key_exchange = require;
         self
