@@ -844,6 +844,9 @@ impl RTCPeerConnection {
             .interceptor_handler_context
             .arrival_mids = self.active_transport_mids();
         let mut intermediate_routs = VecDeque::<TaggedRTCMessageInternal>::new();
+        // The datagram's 5-tuple, for the capture: past the ICE handler the messages carry an
+        // unspecified one (DTLS is tunneled, `IceHandler::handle_read`).
+        let arrival = msg.as_ref().map(|msg| msg.transport);
 
         if let Some(msg) = msg {
             intermediate_routs.push_back(msg);
@@ -864,7 +867,7 @@ impl RTCPeerConnection {
             }
         }), [get_demuxer_handler, get_ice_handler, get_dtls_handler]);
         // Plaintext capture (off by default): what DTLS decrypted, SCTP packets.
-        self.capture_inbound(CapturePoint::Dtls, &intermediate_routs);
+        self.capture_inbound(CapturePoint::Dtls, arrival, &intermediate_routs);
         if carries_data {
             process_handler_list!(call_macro: process_handler!(self, handler, {
             while let Some(msg) = intermediate_routs.pop_front() {
@@ -888,7 +891,7 @@ impl RTCPeerConnection {
             }
         }), [get_srtp_handler]);
         // Plaintext capture (off by default): what SRTP decrypted, RTP and RTCP.
-        self.capture_inbound(CapturePoint::Srtp, &intermediate_routs);
+        self.capture_inbound(CapturePoint::Srtp, arrival, &intermediate_routs);
         process_handler_list!(call_macro: process_handler!(self, handler, {
             while let Some(msg) = intermediate_routs.pop_front() {
                 if let Err(err) = handler.handle_read(msg) {

@@ -52,8 +52,9 @@ pub struct RTCCapturedPacket {
     pub kind: RTCCapturedKind,
     /// The 5-tuple: for an inbound packet the datagram's own; for an outbound one the
     /// transport's selected candidate pair (`local_addr` this side's candidate, `peer_addr`
-    /// the remote's), or unspecified addresses while none is selected. A packet that arrived
-    /// on the association a new one replaced has unspecified addresses.
+    /// the remote's), or unspecified addresses while none is selected. An inbound packet the
+    /// engine held and released outside a datagram's read (on a timer or an event) has
+    /// unspecified addresses.
     pub transport: TransportContext,
     /// The plaintext.
     pub data: Bytes,

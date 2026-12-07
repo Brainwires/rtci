@@ -175,9 +175,10 @@ A `PeerDriver` application reaches the connection with `driver.pc_mut()`.
 - **The packets.** Inbound RTP and RTCP are serialized again from what the engine parsed: the
   same bytes but for header extension padding. Not captured: DTLS handshakes and alerts, STUN,
   TURN framing (none of it is encrypted media or data), and packets SRTP refuses.
-- **The 5-tuple.** Inbound: the datagram's own (`local_addr` the local candidate's). Outbound:
-  the transport's selected candidate pair, or unspecified addresses before one is selected. A
-  packet that arrived on the DTLS association a new one replaced has unspecified addresses.
+- **The 5-tuple.** Inbound: the datagram's own (`local_addr` the local candidate's), also for a
+  packet of the DTLS association a new one replaced; unspecified addresses for one the engine
+  held and released outside a datagram's read (on a timer or an event). Outbound: the
+  transport's selected candidate pair, or unspecified addresses before one is selected.
 - **Capacity.** Past `capacity` waiting packets the newest are dropped and counted
   (`plaintext_capture_dropped`). `disable_plaintext_capture` discards what is waiting.
 

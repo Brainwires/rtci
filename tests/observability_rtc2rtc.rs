@@ -392,15 +392,34 @@ fn a_call_is_captured_in_the_clear_and_logged() -> Result<()> {
         "the message is not on the wire in the clear"
     );
 
-    // The 5-tuple: an inbound packet's own, an outbound one's the selected pair.
-    let inbound = receiving
-        .captured
-        .iter()
-        .find(|p| p.direction == RTCCaptureDirection::Inbound && p.kind == RTCCapturedKind::Rtp)
-        .expect("an inbound packet");
-    assert_eq!(
-        (inbound.transport.local_addr, inbound.transport.peer_addr),
-        (receiving.addr, sending.addr)
+    // The 5-tuple: an inbound packet's own (RTP and RTCP past SRTP, SCTP past DTLS, on both
+    // sides), an outbound one's the selected pair.
+    for (peer, other) in [(receiving, sending), (sending, receiving)] {
+        let inbound: Vec<_> = peer
+            .captured
+            .iter()
+            .filter(|p| p.direction == RTCCaptureDirection::Inbound)
+            .collect();
+        assert!(inbound.iter().any(|p| p.kind == RTCCapturedKind::Sctp));
+        for packet in inbound {
+            assert_eq!(
+                (
+                    packet.transport.local_addr,
+                    packet.transport.peer_addr,
+                    packet.transport.transport_protocol
+                ),
+                (peer.addr, other.addr, TransportProtocol::UDP),
+                "inbound {:?}",
+                packet.kind
+            );
+        }
+    }
+    assert!(
+        receiving
+            .captured
+            .iter()
+            .any(|p| p.direction == RTCCaptureDirection::Inbound && p.kind == RTCCapturedKind::Rtp),
+        "an inbound RTP packet"
     );
     let outbound = sending
         .captured

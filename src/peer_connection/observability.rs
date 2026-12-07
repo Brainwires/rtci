@@ -129,10 +129,18 @@ impl RTCPeerConnection {
         );
     }
 
-    /// Copies the plaintext among `messages`, which just came up the pipeline past `point`.
+    /// Copies the plaintext among `messages`, which just came up the pipeline past `point`,
+    /// addressed with `arrival`, the 5-tuple of the datagram whose read is being pumped.
+    ///
+    /// The messages' own contexts cannot say: the ICE handler hands DTLS, and what DTLS
+    /// carries, an unspecified context (the association is tunneled, bound to the ICE transport
+    /// and not to a 5-tuple), and SRTP keeps the one it was given. Outside a datagram's read
+    /// (packets held and released on a timer or an event) the messages' own, unspecified,
+    /// context stays.
     pub(crate) fn capture_inbound(
         &mut self,
         point: CapturePoint,
+        arrival: Option<TransportContext>,
         messages: &VecDeque<TaggedRTCMessageInternal>,
     ) {
         let Some(capture) = self.pipeline_context.observability.capture.as_mut() else {
@@ -144,7 +152,7 @@ impl RTCPeerConnection {
                     now: message.now,
                     direction: RTCCaptureDirection::Inbound,
                     kind,
-                    transport: message.transport,
+                    transport: arrival.unwrap_or(message.transport),
                     data,
                 });
             }
@@ -376,12 +384,12 @@ mod tests {
         .into_iter()
         .collect();
 
-        pc.capture_inbound(CapturePoint::Srtp, &messages);
+        pc.capture_inbound(CapturePoint::Srtp, None, &messages);
         assert_eq!(pc.poll_plaintext_capture(), None, "off: nothing kept");
 
         pc.enable_plaintext_capture(16);
-        pc.capture_inbound(CapturePoint::Srtp, &messages);
-        pc.capture_inbound(CapturePoint::Dtls, &messages);
+        pc.capture_inbound(CapturePoint::Srtp, None, &messages);
+        pc.capture_inbound(CapturePoint::Dtls, None, &messages);
         let default = pc.pipeline_context.transports.default_id();
         pc.capture_outbound(default, CapturePoint::Dtls, &messages);
         let captured: Vec<_> = std::iter::from_fn(|| pc.poll_plaintext_capture())
@@ -414,8 +422,37 @@ mod tests {
         );
         assert_eq!(pc.plaintext_capture_dropped(), 0);
         pc.disable_plaintext_capture();
-        pc.capture_inbound(CapturePoint::Dtls, &messages);
+        pc.capture_inbound(CapturePoint::Dtls, None, &messages);
         assert_eq!(pc.poll_plaintext_capture(), None);
+        Ok(())
+    }
+
+    /// An inbound packet is addressed with the datagram it came in (the messages past ICE
+    /// carry an unspecified context); without one, with the message's own.
+    #[test]
+    fn inbound_capture_takes_the_datagrams_five_tuple() -> Result<()> {
+        let now = Instant::now();
+        let mut pc = RTCPeerConnectionBuilder::new().build(now)?;
+        pc.enable_plaintext_capture(16);
+        let messages: VecDeque<_> = [TaggedRTCMessageInternal {
+            now,
+            transport: TransportContext::default(),
+            message: RTCMessageInternal::Dtls(DTLSMessage::Raw(BytesMut::from(&b"sctp"[..]))),
+        }]
+        .into_iter()
+        .collect();
+        let arrival = TransportContext {
+            local_addr: "10.0.0.2:5000".parse()?,
+            peer_addr: "10.0.0.1:5000".parse()?,
+            ecn: None,
+            transport_protocol: TransportProtocol::UDP,
+        };
+        pc.capture_inbound(CapturePoint::Dtls, Some(arrival), &messages);
+        pc.capture_inbound(CapturePoint::Dtls, None, &messages);
+        let transports: Vec<_> = std::iter::from_fn(|| pc.poll_plaintext_capture())
+            .map(|p| p.transport)
+            .collect();
+        assert_eq!(transports, vec![arrival, TransportContext::default()]);
         Ok(())
     }
 

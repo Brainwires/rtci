@@ -74,7 +74,10 @@ merged"; the first definition of a label is the one that counts. -->
     application the call in the clear**: `RTCPeerConnection::enable_plaintext_capture(capacity)` /
     `poll_plaintext_capture` / `plaintext_capture_dropped` / `disable_plaintext_capture`, RTP and
     RTCP after SRTP decryption or before encryption and SCTP packets as DTLS carries them
-    (`rtci::observability::RTCCapturedPacket`). `rtci_stream_driver::pcapng::PcapngWriter` writes
+    (`rtci::observability::RTCCapturedPacket`), each with its 5-tuple: an inbound packet the
+    datagram's own (taken where the read enters the pipeline: past ICE the tunneled DTLS
+    association and what it carries have none), an outbound one the selected candidate pair.
+    `rtci_stream_driver::pcapng::PcapngWriter` writes
     them as pcapng (raw IP, synthetic UDP / IP headers, direction flags) that Wireshark opens.
 - `benchmarks/compare/` (#100, #101): a harness that runs the same scenarios (data channel
   throughput and round trips, SRTP media, forwarding and fan-out, setup, idle cost) for rtci,
