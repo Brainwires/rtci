@@ -75,6 +75,18 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Documentation
 
+- README: a new first screen. What rtci is, its status (`0.x`, one maintainer, not externally
+  audited), what it does, its limitations (no codecs, Rust only, the browsers CI covers, the
+  `Chrome` profile toward browsers, post-quantum with browsers), its relationship to webrtc-rs,
+  install, and a quick start that opens a data channel with a browser through `PeerDriver` with
+  the `Chrome` profile: `cargo run -p rtci-stream-driver --example browser-data-channel`
+  (`examples/stream-driver/examples/browser-data-channel.rs`; the README's copy is checked
+  against the file by `examples/stream-driver/tests/readme_quick_start.rs`).
+- The clause audit's status table moved from the README to `docs/conformance-status.md`, which
+  `scripts/audit-count.py --check` and `scripts/behaviour-profiles.py --check` now read.
+- The docs.rs front page of `rtci` is titled "rtci: sans-I/O WebRTC in Rust" (was "RTC"), and the
+  crate docs no longer name async-std (discontinued); FORK.md's release row and the README's
+  crate list no longer stop at 0.6.8.
 - Post-quantum key exchange with browsers: earlier entries (0.6.x) and the README said browsers
   speak DTLS 1.2 to rtci, so a browser call is classical. The test environment's browser cells
   show Chromium, Firefox and WebKit (Playwright 1.64.1) negotiating DTLS 1.3 with rtci; which key

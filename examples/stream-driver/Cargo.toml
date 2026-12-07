@@ -10,6 +10,8 @@ repository.workspace = true
 keywords = ["webrtc", "tokio", "tcp", "ice-tcp", "turn"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
+# Reads the workspace README, which is not in the package.
+exclude = ["tests/readme_quick_start.rs"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -134,3 +136,8 @@ required-features = ["peer", "runtime-mock"]
 [[test]]
 name = "deterministic"
 required-features = ["peer", "runtime-mock"]
+
+# The README's quick start: a data channel with a browser, signalled by copy and paste.
+[[example]]
+name = "browser-data-channel"
+required-features = ["peer", "runtime-tokio"]

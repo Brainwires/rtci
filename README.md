@@ -8,16 +8,29 @@
 **rtci** (an RTC implementation) descends from webrtc-rs [`rtc`](https://github.com/webrtc-rs/rtc) as of upstream commit `0fbcaa74` and is developed independently; [FORK.md](FORK.md) lists what it carries over upstream. Its crates were renamed from `rtc` / `rtc-*` to `rtci` / `rtci-*` at 0.1.0. Upstream's licence and copyright notices are retained.
 <!-- rtci-lineage:end -->
 
-Forked from [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc); its original authors are Rain Liu and the webrtc-rs contributors, whose copyright notice (WebRTC.rs) the licence files keep.
+**rtci** is a WebRTC engine in Rust that does no I/O of its own. You own the sockets, the threads
+and the clock; it runs ICE, DTLS, SRTP, SCTP data channels, RTP / RTCP and JSEP negotiation as a
+state machine that you hand datagrams and the time, and it tells you what to send and when to wake
+it. Nothing in it waits or reads a clock, so a whole session replays deterministically in a test. A
+reference socket driver, [`rtci-stream-driver`](examples/stream-driver/README.md), runs it on tokio,
+smol or a runtime of your own when you would rather not write the loop.
 
-- [Overview](#overview)
-- [Status](#status)
-- [Installation](#installation)
+**Status:** `0.x` (a minor release may still break the API), one maintainer, not externally audited,
+no known production deployments outside the maintainer's own projects.
+
+- [What it does](#what-it-does)
+- [Limitations](#limitations)
+- [Relationship to webrtc-rs](#relationship-to-webrtc-rs)
+- [Install](#install)
+- [Quick start: a data channel with a browser](#quick-start-a-data-channel-with-a-browser)
+- [Why sans-I/O](#why-sans-io)
+- [Crypto providers](#crypto-providers)
 - [Sans-I/O Event Loop Pattern](#sans-io-event-loop-pattern)
 - [Driving the Engine](#driving-the-engine)
 - [Feeding ICE Candidates](#feeding-ice-candidates)
 - [Back-Pressure](#back-pressure)
 - [Features](#features)
+- [Behaviour profiles](#behaviour-profiles)
 - [Examples](#examples)
 - [Crates](#crates)
 - [Common Use Cases](#common-use-cases)
@@ -28,69 +41,215 @@ Forked from [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc); its original auth
 - [Contributing](#contributing)
 - [License](#license)
 
-## Overview
+## What it does
 
-`rtci` is a Rust implementation of [WebRTC](https://www.w3.org/TR/webrtc/) with a **sans-I/O architecture**: the
-protocol logic is separate from all I/O, so the application controls networking, threading and the async runtime.
+- **ICE**: full and lite agents, trickle, restart, ICE-TCP (active, passive, simultaneous open) and
+  mDNS candidates; the engine gathers server-reflexive and relayed candidates itself, with TURN over
+  UDP, TCP, TLS and DTLS.
+- **DTLS 1.3 and 1.2** (1.3 preferred, 1.2 fallback), DTLS-SRTP, SRTP / SRTCP with AES-GCM and
+  Cryptex. Hybrid post-quantum key exchange (X25519MLKEM768, SecP384r1MLKEM1024, RFC 10024) in
+  DTLS 1.3 and TURN over TLS: between rtci peers it is the default (see [Limitations](#limitations)
+  for browsers).
+- **Data channels** over SCTP (RFC 8831, RFC 8832), reliable and partially reliable, with I-DATA
+  interleaving.
+- **RTP / RTCP**: NACK and RTX, transport-wide and RFC 8888 congestion feedback, GCC congestion
+  control with a pacer, FlexFEC and ULPFEC, simulcast, SVC signalling and W3C `getStats`.
+- **Behaviour profiles**: the defaults follow the RFCs; `BehaviourProfile::Chrome` takes
+  libwebrtc's choice wherever the two differ, which is the profile to use toward browsers.
+- **Pluggable cryptography**: ring (default) or aws-lc-rs built in, or a provider of your own.
 
-### What is Sans-I/O?
+How it is checked: about 8,300 tests; interop in CI against Chromium, Firefox and WebKit
+(Playwright, Linux) and against Pion, str0m and aiortc ([docs/interop.md](docs/interop.md));
+167 fuzz targets; and a clause-by-clause self-audit against 114 specifications, each row naming its
+code and test ([docs/conformance-status.md](docs/conformance-status.md)). The audit is the
+project's own, not a certification.
 
-Sans-I/O (without I/O) is a design pattern where the library handles protocol logic but **you** control all I/O
-operations. Instead of the library performing network reads and writes directly, you feed it network data and it tells
-you what to send.
+## Limitations
 
-**Benefits:**
+- **No codecs.** rtci is the transport: encoding, decoding, capture and playout are the
+  application's. The receive-side video pipeline (`rtci-video`) is in development and not
+  published.
+- **Rust API only.** A C / C++ API is planned ([#112](https://github.com/Brainwires/rtci/issues/112)).
+- **Browser coverage** is Playwright's Linux builds of Chromium, Firefox and WebKit: not Safari on
+  Apple platforms, not mobile browsers, not H.264 with Firefox.
+- **Talking to browsers? Use the `Chrome` profile.** The default profile is RFC-first: toward a peer
+  without I-DATA (every browser) a data channel `send` over 16 KiB fails (RFC 8831 section 6.6),
+  and browsers refuse its `max-bundle` offers with more than one m= section (the RFC 9143 form of
+  bundle-only sections). The bare
+  `RTCPeerConnectionBuilder::new()` has no congestion control either:
+  `register_default_interceptors` adds NACK, TWCC, GCC and the pacer.
+- **Post-quantum with browsers is being measured.** Chromium, Firefox and WebKit negotiate DTLS 1.3
+  with rtci in CI; which key exchange group each one settles on is recorded from train 0.6.11
+  ([docs/interop.md](docs/interop.md#browsers-dtls-version-and-key-exchange-group)). Until then,
+  assume a browser call is classical. Authentication is classical (ECDSA certificates) everywhere.
+- **API churn.** The 0.x line has moved fast; see [Semantic Versioning](#semantic-versioning).
 
-- **Runtime independent**: works with tokio, async-std, smol or blocking I/O
-- **Control**: the application decides threading, scheduling and I/O multiplexing
-- **Testable**: the protocol logic runs in tests without a network
-- **Embeddable**: it fits into existing networking code
+## Relationship to webrtc-rs
 
-There is no ambient clock, either: every method that needs the time takes an `Instant` from you. That is what makes a
-whole session reproducible in a test without a socket or a sleep.
+rtci is a fork of [webrtc-rs/rtc](https://github.com/webrtc-rs/rtc), the sans-I/O WebRTC stack by
+Rain Liu and the webrtc-rs contributors, taken at upstream commit `0fbcaa74`. It was forked to make
+changes that reach across the whole engine faster than they could be reviewed upstream: DTLS 1.3,
+ICE-TCP and TURN over TCP / TLS inside the engine, congestion control, and RFC conformance checked
+clause by clause. Fixes were offered upstream as pull requests (34 across `webrtc-rs/rtc` and
+`webrtc-rs/webrtc`; none was merged), and the fork keeps taking upstream changes that apply. Upstream
+is a good choice too; [FORK.md](FORK.md) lists what differs. The licence files keep upstream's
+copyright notice (WebRTC.rs).
 
-## Status
-
-As of 2026-11-30 the workspace is audited clause by clause against 114 specifications (the W3C WebRTC
-API, statistics, extensions, encoded transform and SVC specifications, and the IETF RFCs and drafts
-WebRTC uses); every row names the code and the test that proves it. From
-[docs/conformance/audit/COUNTS.md](docs/conformance/audit/COUNTS.md), of the rows that bind this engine:
-
-| Level | Rows that apply | RFC behaviour tested | Tested as the default |
-| --- | ---: | ---: | ---: |
-| MUST | 5245 | 5244 (100.0 %) | 5204 (99.2 %) |
-| SHOULD | 1074 | 1074 (100.0 %) | 1057 (98.4 %) |
-| MAY | 612 | 513 (83.8 %) | 510 (83.3 %) |
-
-"RFC behaviour tested" includes the clauses whose RFC behaviour is selected by a named setting because a
-browser or a deployed peer cannot interoperate with it by default. 1 MUST rows are open (0 untested,
-1 partial, 0 missing, none violated); each, with its class and reason, is in [docs/conformance/audit/OPEN-MUST.md](docs/conformance/audit/OPEN-MUST.md); what
-is not implemented on purpose is in [docs/conformance.md](docs/conformance.md). Three defaults depart from a MUST
-although a peer could take the RFC form; docs/conformance.md ("Standing departures from a MUST") gives each one's
-ground (the standards bodies' work, then libwebrtc, then a measurement in this repository) and the setting that
-gives the RFC form (the `StrictRfc` profile sets all three): the formats of an answer (RFC 9429 section 5.3.1, whose
-"MUST be added after all existing formats" the next bullet's "MAY include formats that are locally supported but not
-present in the offer" contradicts: answers list only the offered formats, as libwebrtc's do;
-`SettingEngineBuilder::with_answer_offered_formats_only(false)`), the H.264 de-interleaving order (**this default
-does not follow RFC 6184 section 7.2**: PDON does not start at 0, which would deliver a stream's DON 0 last; libwebrtc
-has no interleaved mode, so this is a choice of rtci's default profile; `MediaEngine::set_h264_literal_pdon(true)`)
-and the RTP circuit breaker's packet size (RFC 8083 section 3; libwebrtc has no circuit breaker, so this is a choice
-of rtci's default profile, on a measurement; `DefaultInterceptorOptions::circuit_breaker_packet_size`, the
-`LastFrames` form). Known issues are tracked
-in the repository's [issues](https://github.com/Brainwires/rtci/issues), security problems as
-[SECURITY.md](SECURITY.md) describes.
-
-## Installation
+## Install
 
 ```toml
 [dependencies]
 rtci = "0.6"
+# The socket driver the quick start uses (optional: the engine runs without it).
+rtci-stream-driver = "0.6"
 ```
 
-The crates use Rust edition 2024; the minimum supported Rust version is 1.89 (`rust-version` in the manifests,
-checked by CI's MSRV job).
+The crates use Rust edition 2024; the minimum supported Rust version is 1.89 (`rust-version` in the
+manifests, checked by CI's MSRV job).
 
-### Crypto Providers
+## Quick start: a data channel with a browser
+
+[`examples/stream-driver/examples/browser-data-channel.rs`](examples/stream-driver/examples/browser-data-channel.rs),
+compiled by CI with the rest of the workspace:
+
+```bash
+cargo run -p rtci-stream-driver --example browser-data-channel
+```
+
+It prints a snippet to paste into a browser's developer console; you carry the browser's offer
+and rtci's answer across by copy and paste, then the browser and rtci exchange messages over a
+data channel. `PeerDriver` binds the UDP sockets on the default route's interface and gathers the
+local candidates; the program only signals and reads events.
+
+```rust,ignore
+//! A data channel with a browser: the README's quick start.
+//!
+//! `PeerDriver` owns the sockets and gathers the local candidates; the application only
+//! signals (here, by copy and paste) and reads events. The connection uses the `Chrome`
+//! behaviour profile, the one to start from when the peer is a browser.
+//!
+//! 1. `cargo run -p rtci-stream-driver --example browser-data-channel`
+//! 2. In a browser's developer console (any page), paste the JavaScript this program prints,
+//!    then copy the offer it logs into this program and press Enter.
+//! 3. Paste the answer this program prints into the console as `answer("...")`.
+//!
+//! The browser sends "hello from the browser"; this program answers every message with an
+//! echo, and exits when the browser closes the connection.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rtci::interceptor::Registry;
+use rtci::peer_connection::RTCPeerConnectionBuilder;
+use rtci::peer_connection::configuration::BehaviourProfile;
+use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtci::peer_connection::configuration::media_engine::MediaEngine;
+use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
+use rtci::peer_connection::message::RTCMessage;
+use rtci::peer_connection::sdp::RTCSessionDescription;
+use rtci::peer_connection::state::{RTCIceGatheringState, RTCPeerConnectionState};
+use rtci::sansio::Protocol;
+use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
+use rtci_stream_driver::sockets::AddressSelection;
+use std::time::{Duration, Instant};
+
+const BROWSER: &str = r#"const pc = new RTCPeerConnection();
+const dc = pc.createDataChannel("chat");
+dc.onopen = () => dc.send("hello from the browser");
+dc.onmessage = (e) => console.log("rtci says:", e.data);
+await pc.setLocalDescription();
+await new Promise((r) => pc.iceGatheringState === "complete" ? r() :
+  pc.addEventListener("icegatheringstatechange", () => pc.iceGatheringState === "complete" && r()));
+console.log(btoa(pc.localDescription.sdp));
+var answer = (b64) => pc.setRemoteDescription({ type: "answer", sdp: atob(b64) });"#;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The Chrome profile: libwebrtc's choice wherever an RFC and Chrome differ.
+    let profile = BehaviourProfile::Chrome;
+    let mut media_engine = MediaEngine::for_profile(profile);
+    media_engine.register_default_codecs()?;
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+    let pc = RTCPeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_behaviour_profile(profile)
+                .build(),
+        )
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .build(Instant::now())?;
+    // Host candidates on the default route's interface, read from the host.
+    let mut driver = PeerDriver::new(pc, PeerDriverConfig::on_interfaces(AddressSelection::new()));
+
+    println!("Paste this into the browser's console:\n\n{BROWSER}\n\nThen paste its offer here:");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let offer = String::from_utf8(BASE64.decode(line.trim())?)?;
+
+    let now = Instant::now();
+    driver
+        .pc_mut()
+        .set_remote_description(now, RTCSessionDescription::offer(offer)?)?;
+    let answer = driver.pc_mut().create_answer(None)?;
+    driver.pc_mut().set_local_description(now, answer)?;
+
+    let mut answered = false;
+    loop {
+        driver.step(Duration::from_millis(20)).await?;
+        while let Some(event) = driver.poll_event() {
+            match event {
+                // The answer goes out once it lists every local candidate (no trickling over
+                // copy and paste).
+                RTCPeerConnectionEvent::OnIceGatheringStateChangeEvent(
+                    RTCIceGatheringState::Complete,
+                ) if !answered => {
+                    let sdp = driver.pc().local_description().ok_or("no answer")?.sdp;
+                    println!(
+                        "\nIn the browser's console:\n\nanswer(\"{}\")\n",
+                        BASE64.encode(sdp)
+                    );
+                    answered = true;
+                }
+                RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
+                    println!("connection: {state}");
+                    if matches!(
+                        state,
+                        RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+                    ) {
+                        return Ok(());
+                    }
+                }
+                RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(id)) => {
+                    println!("data channel {id:?} open");
+                }
+                _ => {}
+            }
+        }
+        while let Some(read) = driver.pc_mut().poll_read() {
+            if let RTCMessage::DataChannelMessage(id, message) = read.message {
+                let text = String::from_utf8_lossy(&message.data).into_owned();
+                println!("browser says: {text}");
+                if let Some(mut channel) = driver.pc_mut().data_channel(id) {
+                    channel.send_text(Instant::now(), format!("echo: {text}"))?;
+                }
+            }
+        }
+    }
+}
+```
+
+## Why sans-I/O
+
+- **Any runtime, or none**: tokio and smol through the reference driver (`runtime-tokio`,
+  `runtime-smol`), any other through its `Runtime` trait (`examples/custom-runtime`), or blocking I/O
+  on your own loop
+- **Control**: the application decides threading, scheduling and I/O multiplexing
+- **Testable**: the protocol logic runs in tests without a network, and with no ambient clock (every
+  method that needs the time takes an `Instant`), a whole session is reproducible
+- **Embeddable**: it fits into existing networking code
+
+## Crypto providers
 
 All cryptography goes through a pluggable [`RTCCryptoProvider`]. Two built-in providers ship with the crate and the
 Cargo features are **additive**: enabling both builds, and `ring` is preferred when both are on:
@@ -710,8 +869,8 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 | [`rtci-stream-driver`](examples/stream-driver/README.md) | The tokio driver for the engine's stream transports (it does I/O) |
 
 These are the crates published to crates.io ([docs/releasing.md](docs/releasing.md) has the order). Not published:
-`rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not part of
-the 0.6.8 release); the fuzz crates, the benchmark and the test environment's peers.
+`rtci-signal`, the examples' signalling helper; `rtci-video`, the video pipeline (in development, not
+published); the fuzz crates, the benchmark and the test environment's peers.
 
 ## Common Use Cases
 

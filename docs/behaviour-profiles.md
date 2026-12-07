@@ -405,7 +405,7 @@ What Chrome does that no setting of the engine can express, and what it would ta
   between profiles, and the `StrictRfc` refusals.
 - `scripts/behaviour-profiles.py --check` (a Python gate of `cargo.yml`): this document is
   what the code says, every standing departure from a MUST of `docs/conformance.md` has a
-  governed behaviour whose `StrictRfc` value differs from its `Rfc` one, and README's
-  sentence on those departures names each of them with the right count.
+  governed behaviour whose `StrictRfc` value differs from its `Rfc` one, and the status
+  page's (`docs/conformance-status.md`) sentence on those departures names each of them with the right count.
 - The browser matrix runs the core scenarios with the Rust peer under `Chrome`
   (`examples/interop-peer`, `profile=chrome`).

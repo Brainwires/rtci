@@ -58,9 +58,10 @@ It writes ``docs/conformance/audit/COUNTS.md``, which reports for each level bot
 tested" (``tested`` + ``setting`` + ``conflict``) and "tested as the default" (``tested``). ``--check`` writes nothing and fails when that
 file is not what it would write (CI runs it that way).
 
-``--check`` also compares README.md's status figures with what it computes (the status table's
+``--check`` also compares docs/conformance-status.md's status figures (moved out of README.md
+for 0.6.11) with what it computes (the status table's
 MUST / SHOULD / MAY rows, "N MUST rows are open (...)", "audited ... against N specifications"),
-naming the line and both figures; the train integrator's README updater writes the same patterns.
+naming the line and both figures.
 Self-test: ``python3 scripts/test_audit_count.py``.
 
 Usage: ``python3 scripts/audit-count.py [--check]``. Standard library only.
@@ -466,16 +467,16 @@ def render(per_file: dict[str, dict[str, dict[str, int]]]) -> str:
     return "\n".join(out) + "\n"
 
 
-README = os.path.join(ROOT, "README.md")
+STATUS = os.path.join(ROOT, "docs", "conformance-status.md")
+STATUS_NAME = "docs/conformance-status.md"
 
 
 def readme_count_errors(counts_text: str, specifications: int, readme_text: str) -> list[str]:
-    """README.md's figures that come from the audit, against `counts_text` (COUNTS.md as this
+    """docs/conformance-status.md's figures that come from the audit, against `counts_text` (COUNTS.md as this
     script renders it) and the number of audited specifications: the status table's MUST /
     SHOULD / MAY rows, the open-MUST sentence and "audited ... against N specifications". The
-    patterns are the ones the train integrator's README updater (handoff/train36/tools/
-    readme_counts.py) reads and writes, so the two agree. Each error names README's line and
-    both figures."""
+    patterns are the ones a release's status updater reads and writes. Each error names the
+    file's line and both figures."""
     errors: list[str] = []
     lines = readme_text.split("\n")
 
@@ -508,9 +509,9 @@ def readme_count_errors(counts_text: str, specifications: int, readme_text: str)
         want = f"| {lvl} | {a} | {b} ({bp} %) | {d} ({dp} %) |"
         no = line_of(rf"^\| {lvl} \| \d+ \| \d+ \([\d.]+ %\) \| \d+ \([\d.]+ %\) \|$")
         if no is None:
-            errors.append(f"README.md: no status table row for {lvl} (COUNTS.md: {want})")
+            errors.append(f"{STATUS_NAME}: no status table row for {lvl} (COUNTS.md: {want})")
         elif lines[no - 1] != want:
-            errors.append(f"README.md:{no}: {lines[no - 1]!r}, COUNTS.md gives {want!r}")
+            errors.append(f"{STATUS_NAME}:{no}: {lines[no - 1]!r}, COUNTS.md gives {want!r}")
     if "MUST" in tot:
         _tested, _setting, _conflict, untested, partial, missing, violated, _na, _rows = tot["MUST"]
         opn = untested + partial + missing + violated
@@ -520,16 +521,16 @@ def readme_count_errors(counts_text: str, specifications: int, readme_text: str)
         m = re.search(r"\d+ MUST rows are open \(\d+ untested, \d+ partial, \d+ missing, [^)]*\)", flat)
         no = line_of(r"\d+ MUST rows are open")
         if m is None:
-            errors.append(f"README.md: no open-MUST sentence (COUNTS.md: {want})")
+            errors.append(f"{STATUS_NAME}: no open-MUST sentence (COUNTS.md: {want})")
         elif m.group(0) != want:
-            errors.append(f"README.md:{no}: {m.group(0)!r}, COUNTS.md gives {want!r}")
+            errors.append(f"{STATUS_NAME}:{no}: {m.group(0)!r}, COUNTS.md gives {want!r}")
     m = re.search(r"audited clause by clause against (\d+) specifications", readme_text)
     no = line_of(r"audited clause by clause against \d+ specifications")
     if m is None:
-        errors.append(f"README.md: no 'audited clause by clause against N specifications' ({specifications})")
+        errors.append(f"{STATUS_NAME}: no 'audited clause by clause against N specifications' ({specifications})")
     elif int(m.group(1)) != specifications:
         errors.append(
-            f"README.md:{no}: {m.group(1)} specifications, the audit has {specifications} "
+            f"{STATUS_NAME}:{no}: {m.group(1)} specifications, the audit has {specifications} "
             "(the files of docs/conformance/audit/ with clause tables)"
         )
     return errors
@@ -562,7 +563,7 @@ def main() -> int:
                 file=sys.stderr,
             )
             errors.append("stale COUNTS.md")
-        with open(README, encoding="utf-8") as f:
+        with open(STATUS, encoding="utf-8") as f:
             for e in readme_count_errors(text, len(per_file), f.read()):
                 print(f"audit-count: {e}", file=sys.stderr)
                 errors.append(e)

@@ -1,8 +1,11 @@
-//! # RTC - Sans-I/O WebRTC Implementation
+//! # rtci: sans-I/O WebRTC in Rust
 //!
 //! A Rust implementation of the [WebRTC specification](https://www.w3.org/TR/webrtc/) using a
-//! **sans-I/O architecture**. This crate provides full WebRTC functionality while giving you
-//! complete control over networking, threading, and async runtime integration.
+//! **sans-I/O architecture**: the engine does no I/O and reads no clock, so you keep control
+//! over networking, threading and the async runtime. For a ready-made socket loop, see the
+//! reference driver [`rtci-stream-driver`](https://docs.rs/rtci-stream-driver) and the
+//! repository's quick start, a data channel with a browser
+//! (`examples/stream-driver/examples/browser-data-channel.rs`).
 //!
 //! ## What is Sans-I/O?
 //!
@@ -10,7 +13,8 @@
 //! Instead of the library performing network reads and writes directly, **you** provide the
 //! network data and handle the output. This gives you:
 //!
-//! - **Runtime Independence**: Works with tokio, async-std, smol, or blocking I/O
+//! - **Runtime Independence**: tokio or smol through the reference driver, any runtime through
+//!   its `Runtime` trait, or blocking I/O on your own loop
 //! - **Full Control**: You control threading, scheduling, and I/O multiplexing
 //! - **Testability**: Protocol logic can be tested without real network I/O
 //! - **Flexibility**: Easy integration with existing networking code
