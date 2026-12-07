@@ -83,6 +83,12 @@
 //! [`task`] runs a [`peer::PeerDriver`] as a task driven through channels, from any runtime
 //! or an OS thread; [`negotiation`] is W3C perfect negotiation over a peer connection.
 //!
+//! # Packet capture
+//!
+//! [`pcapng`] writes the plaintext an `rtci` connection captures
+//! (`RTCPeerConnection::enable_plaintext_capture`, off by default: it exposes the call in the
+//! clear) as a pcapng file Wireshark opens.
+//!
 //! # Runtime
 //!
 //! The driver's sockets, tasks, timers and name lookups belong to the [`runtime::Runtime`] it
@@ -118,6 +124,7 @@ mod mdns_io;
 pub mod nat_mapping;
 #[cfg(feature = "peer")]
 pub mod negotiation;
+pub mod pcapng;
 #[cfg(feature = "peer")]
 pub mod peer;
 pub mod runtime;

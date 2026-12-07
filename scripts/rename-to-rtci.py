@@ -58,6 +58,9 @@ UPSTREAM_REPO_URL = "https://github.com/webrtc-rs/rtc"
 EXCLUDED_PATHS: list[tuple[str, str]] = [
     # Third-party content copied into the tree.
     ("scripts/test-env/peers/aiortc/image/**", "vendored third-party file"),
+    # The comparison harness's webrtc-rs driver (benchmarks/compare, #100): webrtc-rs's `webrtc`
+    # crate is built on upstream's `rtc` crate, which it names by that name.
+    ("benchmarks/compare/webrtc-rs/**", "webrtc-rs comparison driver (upstream's `rtc` crate)"),
     # Recorded data: SDP, packets, corpora.
     ("**/fixtures/**", "fixture data"),
     ("**/*.sdp", "recorded SDP"),
@@ -1421,8 +1424,13 @@ def main(argv=None) -> int:
             new_texts[p] = t.replace(anchor, repl, 1)
             one_time.append(Event(p, 0, category, anchor.strip()[:60], repl.strip()[:60]))
 
-    # Committed lock files naming the old crates.
-    locks = [p for p in files if p.endswith("Cargo.lock")]
+    # Committed lock files naming the old crates. A lock under a path excluded for a reason of
+    # its own (a driver built on upstream's crates) names them rightly.
+    locks = [
+        p
+        for p in files
+        if p.endswith("Cargo.lock") and (excluded(p) or "").startswith("lock file")
+    ]
     stale_locks = []
     for p in locks:
         t = (root / p).read_text(encoding="utf-8", errors="replace")

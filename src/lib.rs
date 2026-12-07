@@ -867,6 +867,7 @@ pub mod data_channel;
 #[cfg(fuzzing)]
 pub mod fuzzing;
 pub mod media_stream;
+pub mod observability;
 pub mod peer_connection;
 pub mod rtp_transceiver;
 pub mod statistics;
