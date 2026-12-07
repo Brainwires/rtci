@@ -2711,7 +2711,27 @@ impl Conn13 {
             + 1;
         self.install_read_epoch(epoch, next.as_ref())?;
         self.remote_traffic_secret = Some(next);
+        // At most two application read epochs: the one announced and the one before it,
+        // kept until a record under the new keys arrives (RFC 9147 section 8). The refusal
+        // of a KeyUpdate under old keys (`on_post_handshake_message`) already holds the
+        // number there; this is the bound itself, whatever path installs an epoch (F-2). The
+        // handshake epoch stays as long as its own deadline keeps it.
+        self.read
+            .retain(|read| read.epoch < EPOCH_APPLICATION || read.epoch.saturating_add(1) >= epoch);
         Ok(())
+    }
+
+    /// How many epochs this side holds read keys for: the fuzz oracle of F-2 (the handshake
+    /// epoch, at most two application epochs, and 0-RTT's until the peer's application data).
+    #[cfg(any(fuzzing, test))]
+    pub(crate) fn read_epoch_count(&self) -> usize {
+        self.read.len()
+    }
+
+    /// The epochs this side holds read keys for, in the order they were installed.
+    #[cfg(test)]
+    pub(crate) fn read_epochs_for_test(&self) -> Vec<u64> {
+        self.read.iter().map(|read| read.epoch).collect()
     }
 
     /// Sends a NewConnectionId with `connection_ids` for the peer to use in records to this
@@ -2848,6 +2868,22 @@ impl Conn13 {
             }
             KEY_UPDATE => {
                 let update_requested = parse_key_update(body)?;
+                // RFC 9147 section 8: a sender "MUST NOT send records with the new keys or
+                // send a new KeyUpdate until the previous KeyUpdate has been acknowledged",
+                // and once it has been it uses the new keys. A KeyUpdate under keys older
+                // than the newest this side reads is therefore one the peer sent in breach of
+                // that, or anyone's who holds an old key: it is refused rather than given yet
+                // another read epoch. Each one used to install fresh keys, a replay window and
+                // a copy of the traffic secret, without bound (security review F-2).
+                if self.read.iter().any(|read| read.epoch > self.message_epoch) {
+                    return Err(refuse(
+                        alert::UNEXPECTED_MESSAGE,
+                        Error::Other(
+                            "a KeyUpdate under old keys after a KeyUpdate announced new ones"
+                                .to_owned(),
+                        ),
+                    ));
+                }
                 self.awaiting_peer_key_update = false;
                 self.advance_read_keys()
                     .map_err(|err| refuse(alert::INTERNAL_ERROR, err))?;

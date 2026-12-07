@@ -652,6 +652,67 @@ fn a_key_update_takes_effect_once_acknowledged() -> Result<()> {
     Ok(())
 }
 
+/// RFC 9147 section 8: a sender "MUST NOT send records with the new keys or send a new
+/// KeyUpdate until the previous KeyUpdate has been acknowledged", and once it has been it
+/// sends under the new keys. A peer that sends KeyUpdate after KeyUpdate under its old keys
+/// never moves, and each one used to install read keys of its own, a replay window and a copy
+/// of the traffic secret: `Conn13::read` grew without bound, by about a kilobyte per 35 bytes
+/// on the wire (security review F-2). The first KeyUpdate is taken; the second, under the keys
+/// the first was sent with, is an unexpected_message, and the read epochs never pass the
+/// handshake's plus two.
+#[test]
+fn a_key_update_under_old_keys_after_another_is_refused() -> Result<()> {
+    let mut pair = no_cookies()?.complete();
+    assert_eq!(
+        pair.server_conn().read_epochs_for_test(),
+        vec![EPOCH_HANDSHAKE, EPOCH_APPLICATION],
+        "the server keeps the handshake keys for a repeat of the client's last flight"
+    );
+    // Three KeyUpdates sealed under the client's epoch-3 keys, with consecutive message_seq:
+    // what a client that never switches keys sends (the API refuses to, so they are made by
+    // hand).
+    let mut key_updates = vec![];
+    for _ in 0..3 {
+        let message_seq = pair.client_conn().next_send_seq;
+        pair.client_conn().next_send_seq = message_seq.wrapping_add(1);
+        let body = messages::key_update(false);
+        let fragment =
+            messages::handshake_fragment(messages::KEY_UPDATE, body.len(), message_seq, 0, &body);
+        let record = pair
+            .client_conn()
+            .seal_for_fuzzing(CONTENT_TYPE_HANDSHAKE, &fragment)
+            .expect("sealed under the client's keys");
+        assert_eq!(record[0] & 0x03, 3, "epoch 3");
+        key_updates.push(BytesMut::from(&record[..]));
+    }
+
+    // The first is the peer's word: epoch 4 is installed and the message acknowledged.
+    pair.deliver_to_server(vec![key_updates[0].clone()]);
+    assert!(pair.server_error.is_none(), "{:?}", pair.server_error);
+    assert_eq!(
+        pair.server_conn().read_epochs_for_test(),
+        vec![EPOCH_HANDSHAKE, EPOCH_APPLICATION, EPOCH_APPLICATION + 1]
+    );
+    assert_eq!(record_count(&take(&mut pair.server)), 1, "the ACK");
+
+    // The second, still under epoch 3 while epoch 4 is announced: refused, and no epoch 5.
+    pair.deliver_to_server(vec![key_updates[1].clone()]);
+    assert!(pair.server.is_connection_failed(&client_addr()));
+    assert_eq!(
+        pair.server_conn().fatal_alerts(),
+        (Some(alert::UNEXPECTED_MESSAGE), None)
+    );
+    assert!(
+        pair.server_conn().read_epoch_count() <= 3,
+        "{:?}",
+        pair.server_conn().read_epochs_for_test()
+    );
+    // The third changes nothing: the association is over.
+    pair.deliver_to_server(vec![key_updates[2].clone()]);
+    assert!(pair.server_conn().read_epoch_count() <= 3);
+    Ok(())
+}
+
 #[test]
 fn a_lost_key_update_is_sent_again() -> Result<()> {
     let mut pair = no_cookies()?.complete();

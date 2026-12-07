@@ -158,6 +158,21 @@ pub(crate) fn conn_handle_datagrams(
         return;
     }
     let mut now = start;
+    // Oracle (security review F-2): whatever the peer sent, an association holds read keys
+    // for at most four epochs: the handshake's, 0-RTT's until the peer's application data,
+    // and two application epochs (the one announced by a KeyUpdate and the one before it).
+    let read_epochs_bounded = |endpoint: &mut Endpoint, remote: &SocketAddr| {
+        if let Some(v13) = endpoint
+            .connection_mut(remote)
+            .and_then(|conn| conn.v13.as_deref())
+        {
+            assert!(
+                v13.read_epoch_count() <= 4,
+                "{} read epochs held",
+                v13.read_epoch_count()
+            );
+        }
+    };
     let exchange = |client: &mut Endpoint, server: &mut Endpoint, now: Instant| {
         while let Some(transmit) = client.poll_transmit() {
             let _ = server.read(now, client_addr, None, transmit.message);
@@ -165,6 +180,8 @@ pub(crate) fn conn_handle_datagrams(
         while let Some(transmit) = server.poll_transmit() {
             let _ = client.read(now, server_addr, None, transmit.message);
         }
+        read_epochs_bounded(client, &server_addr);
+        read_epochs_bounded(server, &client_addr);
     };
     for _ in 0..(rounds % 8) {
         exchange(&mut client, &mut server, now);
