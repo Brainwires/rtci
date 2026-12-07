@@ -1,5 +1,15 @@
 # Performance ledger
 
+**In short.** This page is the maintainers' record of changes that made rtci faster or slower.
+Whenever a change moves a measured number (how much bandwidth a call recovers after congestion,
+how long a micro-benchmark takes, how much CI time a job uses), it gets a row here: what changed,
+the number before and after, why the change was kept or refused, and the test or CI job that
+would catch it moving again. Most rows are about congestion control and call quality under a
+simulated bandwidth cap, measured by the capacity instrument (`tests/capacity_instrument.rs`);
+others are micro-benchmarks (`cargo bench`) and CI costs. It does not compare rtci with other
+WebRTC stacks: the harness for that is [benchmarks/compare](../benchmarks/compare/README.md), and
+no results are published yet ("Comparison with other stacks" below).
+
 Every performance decision that was **measured** and then accepted, and every measured
 alternative that was refused, one row each, newest first. A refused alternative is a decision
 too: its row says what it would have cost. Figures are quoted from the source named in the row,

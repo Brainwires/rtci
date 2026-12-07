@@ -2,8 +2,8 @@
 
 STUN messages and attributes, message integrity (HMAC-SHA1 and HMAC-SHA256),
 fingerprints, long-term credentials with the password algorithms and USERHASH, a validator
-that exposes only the attributes the integrity check covers, and a client transaction layer
-with the RFC 8489 retransmission timer.
+that exposes only the attributes the integrity check covers, a client transaction layer
+with the RFC 8489 retransmission timer, and a Binding server with a per-source rate limiter.
 
 ## Specifications
 
@@ -17,12 +17,14 @@ Clause-by-clause status, with the test that proves each clause: [rfc8489](../doc
 ## Use
 
 `message::Message` builds, marshals and parses messages; `validated::Validator` checks
-integrity and fingerprint before an attribute is read; `client::Client` runs transactions.
+integrity and fingerprint before an attribute is read; `client::Client` runs transactions;
+`server::BindingServer` answers Binding requests (a datagram and its source in, the response
+out; [`examples/stun-server`](../examples/stun-server) runs it on UDP and TCP).
 `rtci-ice` and `rtci-turn` are built on it.
 
 ## Sans-I/O
 
-The client is a state machine driven by the caller's datagrams and `Instant`s. The crate does no I/O and reads no clock: every call that depends on time takes an `Instant` from the caller. Integrity uses `rtci-crypto`'s provider.
+The client and the server are state machines driven by the caller's datagrams and `Instant`s. The crate does no I/O and reads no clock: every call that depends on time takes an `Instant` from the caller. Integrity uses `rtci-crypto`'s provider.
 
 ## Licence
 

@@ -91,6 +91,22 @@ merged"; the first definition of a label is the one that counts. -->
   (`benchmarks/compare/run.sh`, the `bench-compare` workflow, `docs/performance.md`
   "Comparison with other stacks"). Its shared Rust code's unit tests run in the test inventory
   job when a pull request touches it.
+- STUN server. `rtci_stun::server::BindingServer`, a sans-I/O Binding server (RFC 8489 section
+  6.3): a datagram and its source address in, the response (or nothing) out. It answers a
+  Binding request with XOR-MAPPED-ADDRESS (IPv4 and IPv6), SOFTWARE (default `rtci`, settable
+  or off) and FINGERPRINT, and a request with an unknown comprehension-required attribute with
+  420 and UNKNOWN-ATTRIBUTES. With `with_short_term_credentials` it requires USERNAME and
+  MESSAGE-INTEGRITY or MESSAGE-INTEGRITY-SHA256 (400 when missing, 401 when wrong, the request's
+  algorithm in the answer). Everything else is dropped without an answer: input that is not
+  STUN, a wrong FINGERPRINT, indications, responses, other methods, RFC 3489 requests. The
+  answer copies nothing from the request (at most 60 bytes with the default SOFTWARE).
+  `handle_limited` consults a `RateLimiter` first; `PerSourceRateLimiter` is a token bucket per
+  IPv4 address or IPv6 /64 with a bounded table, the time passed in. `stream_message_len`
+  frames STUN over TCP (RFC 8489 section 6.2.2). Tests include RFC 5769 sections 2.1 to 2.3
+  through the server; a new fuzz target, `server_handle_datagram` (rtci-stun).
+- `examples/stun-server`: the server on UDP and TCP listeners (IPv4 and IPv6, IPv6-only sockets
+  so both share a port), with the per-source rate limit, a TCP connection cap and an idle
+  timeout (`cargo run --example stun-server`). A TURN server is still to come (#117).
 - `dtls::rustls_provider::require_post_quantum_key_exchange(provider)` (a rustls provider with
   its key exchange groups retained to the hybrids, for rustls used on its own) and
   `dtls::rustls_provider::is_post_quantum_hybrid(group)`.
@@ -118,6 +134,28 @@ merged"; the first definition of a label is the one that counts. -->
   where it used to panic.
 
 ### Documentation
+
+- README, for newcomers: badges; an install block that works (clone and run, or the
+  dependencies for a crate of your own: `rtci`, `rtci-stream-driver`, `tokio` with `macros` and
+  `rt`, `base64`); the quick start as numbered steps with the output to expect, what to do when
+  it stays `connecting` (same machine or LAN, an ICE server on both sides, mDNS) and why it uses
+  the `Chrome` profile; that `data-channels-offer` needs `data-channels-answer`; a note that the
+  comparison harness (`benchmarks/compare`) has no published results yet; a STUN server now
+  ships as an example. The TURN re-allocation notes moved to `docs/turn-reallocation.md` and the
+  stream interface's details and the driver's server socket choices to `docs/streams.md`.
+- The quick start example (`browser-data-channel`) takes an optional STUN or TURN server
+  (`-- stun:host:port`, or `-- turn:host:port user password`) and gives the same one to the
+  browser; it reads the offer as several lines up to an empty line, or from a file, so a long
+  paste is not cut by a terminal's line limit; the browser snippet can be pasted again in the
+  same console.
+- `rtci-stream-driver`'s README and crate documentation start with `PeerDriver`; the docs.rs
+  landing page of `rtci` points to the browser quick start first, and its examples use a
+  `LOCAL_IP` placeholder instead of a hard-coded address; the docs.rs logo is rtci.dev's.
+- FORK.md's title and introduction describe rtci as developed independently from a fork of
+  webrtc-rs/rtc. `docs/conformance-status.md` opens in plain words (its open-MUST sentence is now
+  "Open MUST rows: N (...)", which `scripts/audit-count.py --check` reads);
+  `docs/performance.md` opens with what the ledger is; "train" is replaced with release wording
+  in `docs/interop.md` and the README.
 
 - README: a new first screen. What rtci is, its status (`0.x`, one maintainer, not externally
   audited), what it does, its limitations (no codecs, Rust only, the browsers CI covers, the

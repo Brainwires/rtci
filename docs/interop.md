@@ -44,8 +44,8 @@ RFC text.
 
 ## Matrix
 
-The matrix of the train 0.6.10 release gate: test-env run
-[47885015906](https://github.com/Brainwires/rtci/actions/runs/47885015906) on `train/0.6.10` at
+The matrix of the release gate run for 0.6.10 (the full CI run a release candidate must pass): test-env run
+[47885015906](https://github.com/Brainwires/rtci/actions/runs/47885015906) on the 0.6.10 candidate branch at
 `619f98b6` (2026-12-07), as its `interop gate` job wrote it (`scripts/test-env/interop/matrix.mjs`,
 the `test-env-gate-1` artifact's `interop-matrix.md`), unedited.
 
@@ -214,7 +214,7 @@ From the round's `DTLS and SRTP: *`, `DTLS 1.3: *` and `RTCP: *` cells (both sid
 
 What the browser cells of the test environment (`scripts/test-env/interop/webrtc.spec.mjs`,
 Playwright 1.64.1 on Linux) negotiate with rtci in its default configuration. The version and
-suites are from the train 0.6.10 run (each browser's own transport stats and rtci's); the key
+suites are from that 0.6.10 release gate run (each browser's own transport stats and rtci's); the key
 exchange group is rtci's `RTCStatsReport::tls_group`, which the browsers' stats do not report.
 
 | | Chromium 156.0.8078.4 | Firefox 157.0 | WebKit 27.2 (Linux) |
@@ -224,7 +224,7 @@ exchange group is rtci's `RTCStatsReport::tls_group`, which the browsers' stats 
 | SRTP profile | SRTP_AES128_CM_HMAC_SHA1_80 | SRTP_AEAD_AES_128_GCM | SRTP_AES128_CM_HMAC_SHA1_80 |
 | Key exchange group | not yet recorded | not yet recorded | not yet recorded |
 
-The key exchange group was not logged before train 0.6.11. From that train, the cells `DTLS and
+The key exchange group was not logged before release 0.6.11. From that release, the cells `DTLS and
 SRTP are negotiated` (the browser offers, rtci is the DTLS client and sends key shares for
 X25519MLKEM768 and secp256r1) and `DTLS key exchange group, Rust offers` (the browser is the DTLS
 client and rtci, the server, picks from its key shares) record the group and the browser build in

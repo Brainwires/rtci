@@ -60,7 +60,7 @@ file is not what it would write (CI runs it that way).
 
 ``--check`` also compares docs/conformance-status.md's status figures (moved out of README.md
 for 0.6.11) with what it computes (the status table's
-MUST / SHOULD / MAY rows, "N MUST rows are open (...)", "audited ... against N specifications"),
+MUST / SHOULD / MAY rows, "Open MUST rows: N (...)", "audited ... against N specifications"),
 naming the line and both figures.
 Self-test: ``python3 scripts/test_audit_count.py``.
 
@@ -516,10 +516,10 @@ def readme_count_errors(counts_text: str, specifications: int, readme_text: str)
         _tested, _setting, _conflict, untested, partial, missing, violated, _na, _rows = tot["MUST"]
         opn = untested + partial + missing + violated
         viol = "none violated" if violated == 0 else f"{violated} violated"
-        want = f"{opn} MUST rows are open ({untested} untested, {partial} partial, {missing} missing, {viol})"
+        want = f"Open MUST rows: {opn} ({untested} untested, {partial} partial, {missing} missing, {viol})"
         flat = " ".join(readme_text.split())
-        m = re.search(r"\d+ MUST rows are open \(\d+ untested, \d+ partial, \d+ missing, [^)]*\)", flat)
-        no = line_of(r"\d+ MUST rows are open")
+        m = re.search(r"Open MUST rows: \d+ \(\d+ untested, \d+ partial, \d+ missing, [^)]*\)", flat)
+        no = line_of(r"Open MUST rows: \d+")
         if m is None:
             errors.append(f"{STATUS_NAME}: no open-MUST sentence (COUNTS.md: {want})")
         elif m.group(0) != want:

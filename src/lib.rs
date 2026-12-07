@@ -2,10 +2,17 @@
 //!
 //! A Rust implementation of the [WebRTC specification](https://www.w3.org/TR/webrtc/) using a
 //! **sans-I/O architecture**: the engine does no I/O and reads no clock, so you keep control
-//! over networking, threading and the async runtime. For a ready-made socket loop, see the
-//! reference driver [`rtci-stream-driver`](https://docs.rs/rtci-stream-driver) and the
-//! repository's quick start, a data channel with a browser
-//! (`examples/stream-driver/examples/browser-data-channel.rs`).
+//! over networking, threading and the async runtime.
+//!
+//! **New here? Start with the [quick start: a data channel with a
+//! browser](https://github.com/Brainwires/rtci#quick-start-a-data-channel-with-a-browser).** It is
+//! one program (`examples/stream-driver/examples/browser-data-channel.rs`, run from a clone with
+//! `cargo run -p rtci-stream-driver --example browser-data-channel`) that connects to a browser
+//! tab by copy and paste, with step-by-step instructions and the output to expect. It runs the
+//! engine through the reference socket driver,
+//! [`rtci-stream-driver`](https://docs.rs/rtci-stream-driver)'s `PeerDriver`, which binds the
+//! sockets and gathers the candidates for you. The sections below show the engine on its own,
+//! with the loop written by hand.
 //!
 //! ## What is Sans-I/O?
 //!
@@ -19,7 +26,12 @@
 //! - **Testability**: Protocol logic can be tested without real network I/O
 //! - **Flexibility**: Easy integration with existing networking code
 //!
-//! ## Quick Start
+//! ## The engine on its own
+//!
+//! Without a driver, the application binds its sockets and tells the connection which local
+//! candidates exist. `LOCAL_IP` below stands for the address of one of the host's interfaces,
+//! the one a socket is bound to (not `0.0.0.0`: a candidate is a concrete address, and so is
+//! the `local_addr` of every datagram fed for it).
 //!
 //! ```no_run
 //! # use std::time::Instant;
@@ -55,12 +67,12 @@
 //! let answer = RTCSessionDescription::answer(answer_sdp)?;
 //! pc.set_remote_description(Instant::now(), answer)?;
 //!
-//! // 4. Add local ICE candidate
-//! # use std::net::{IpAddr, Ipv4Addr};
+//! // 4. Add a local ICE candidate: the address and port of a UDP socket you bound.
+//! # const LOCAL_IP: &str = "192.0.2.10";
 //! let candidate = CandidateHostConfig {
 //!     base_config: CandidateConfig {
 //!         network: "udp".to_owned(),
-//!         address: "192.168.1.100".to_string(),
+//!         address: LOCAL_IP.to_string(),
 //!         port: 8080,
 //!         component: 1,
 //!         ..Default::default()
@@ -113,8 +125,10 @@
 //!
 //! // Bind UDP socket for network I/O, on the concrete address of the host candidate you add:
 //! // `local_addr` must be a local candidate's address, and a socket bound to 0.0.0.0 reports
-//! // 0.0.0.0:port, which none is (README, "The local address of a datagram").
-//! let socket = UdpSocket::bind("192.168.1.100:0").await?;
+//! // 0.0.0.0:port, which none is (README, "The local address of a datagram"). `LOCAL_IP` is
+//! // one of the host's interface addresses.
+//! # const LOCAL_IP: &str = "192.0.2.10";
+//! let socket = UdpSocket::bind((LOCAL_IP, 0)).await?;
 //! let local_addr = socket.local_addr()?;
 //!
 //! let mut buf = vec![0u8; 2000];
@@ -282,11 +296,12 @@
 //! // 2. Set local description
 //! offerer.set_local_description(Instant::now(), offer.clone())?;
 //!
-//! // 3. Add local ICE candidate
+//! // 3. Add a local ICE candidate (`LOCAL_IP`: the interface address your UDP socket is bound to)
+//! # const LOCAL_IP: &str = "192.0.2.10";
 //! let candidate = CandidateHostConfig {
 //!     base_config: CandidateConfig {
 //!         network: "udp".to_owned(),
-//!         address: "192.168.1.100".to_string(),
+//!         address: LOCAL_IP.to_string(),
 //!         port: 8080,
 //!         component: 1,
 //!         ..Default::default()
@@ -850,7 +865,8 @@
 //! - [MDN WebRTC API](https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API) - Browser WebRTC documentation
 
 #![doc(
-    html_logo_url = "https://raw.githubusercontent.com/webrtc-rs/webrtc-rs.github.io/master/res/rtc.png"
+    html_logo_url = "https://rtci.dev/favicon.svg",
+    html_favicon_url = "https://rtci.dev/favicon.svg"
 )]
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]
