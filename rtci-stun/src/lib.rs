@@ -141,7 +141,6 @@ pub mod nonce_cookie;
 pub mod opaque;
 /// The `PASSWORD-ALGORITHM` and `PASSWORD-ALGORITHMS` attributes.
 pub mod password_algorithm;
-/// A Sans-I/O STUN Binding server (RFC 8489 section 6.3) and its rate limiter.
 pub mod server;
 /// Text-valued attributes such as `USERNAME`, `REALM` and `SOFTWARE`.
 pub mod textattrs;

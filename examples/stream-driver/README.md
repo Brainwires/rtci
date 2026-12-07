@@ -1,34 +1,29 @@
 # rtci-stream-driver
 
-The reference driver for the stream half of the `rtci` engine's sans-I/O interface: it owns
-the TCP sockets, on the async runtime it is given, and carries out what the engine asks (listen, connect, close, reset,
-resolve a name or SRV / NAPTR records), and reports back what happened. The engine decides
-everything else: which ICE-TCP candidates exist (RFC 6544), RFC 4571 framing, TURN over TCP
-and TLS, the Happy Eyeballs race (RFC 8305).
+The socket driver for the [`rtci`](https://docs.rs/rtci) WebRTC engine. The engine does no I/O;
+this crate does it for you on tokio, smol or a runtime of your own.
 
-It also has what a server decides and the engine does not (`sockets`): port ranges, which
-local addresses get candidates, one UDP port and one passive ICE-TCP port shared by many peer
-connections; and an opt-in PCP / NAT-PMP client for NAT-assisted candidates (`nat_mapping`,
-RFC 6887, RFC 6886).
-
-## Use
+**Most applications want `peer::PeerDriver`:** give it an `RTCPeerConnection` and it binds the
+UDP and TCP sockets, gathers the local candidates, carries STUN, TURN and mDNS, and steps the
+connection, so the application only signals and reads events. The repository's
+[quick start](https://github.com/Brainwires/rtci#quick-start-a-data-channel-with-a-browser)
+(`examples/browser-data-channel.rs`) is a complete `PeerDriver` program that talks to a browser:
 
 ```text
-while let Some(command) = pc.poll_stream_command() { driver.execute(command) }
-while let Some(transmit) = pc.poll_stream_transmit() { driver.write(transmit) }
-match driver.next().await {
-    DriverInput::Event(event) => pc.handle_stream_event(now, event)?,
-    DriverInput::Read { id, data } => pc.handle_stream_read(now, id, &data)?,
-    DriverInput::Accepted(accepted) => { /* pc.handle_stream_accepted, then driver.adopt */ }
+let mut driver = PeerDriver::new(pc, PeerDriverConfig::on_interfaces(AddressSelection::new()));
+// signal: set the remote description, create and set the answer, then
+loop {
+    driver.step(Duration::from_millis(20)).await?;
+    while let Some(event) = driver.poll_event() { /* connection state, data channel open, ... */ }
+    while let Some(read) = driver.pc_mut().poll_read() { /* data channel messages, media */ }
 }
 ```
 
-The crate documentation has the command table and the complete loop; the root crate's
-`stream-driver-loopback` example runs two peer connections over loopback TCP through it.
-Feature `dns-records` adds SRV / NAPTR lookups and per-family answers to `TokioRuntime`
-through hickory-resolver (0.26.2 or later, which has no open RustSec advisory; the lookups are
-those of a stub resolver asking the system's name servers, without DNSSEC validation);
-without it, records are answered as none and names through the system resolver.
+Below it is the stream driver (`StreamDriver`), the TCP half of the engine's interface, for an
+application that runs its own UDP loop and only wants the engine's TCP (ICE-TCP, TURN over TCP
+and TLS) carried; and `sockets`, what a server decides and the engine does not (port ranges,
+which local addresses get candidates, one port shared by many peer connections), with an
+opt-in PCP / NAT-PMP client for NAT-assisted candidates (`nat_mapping`, RFC 6887, RFC 6886).
 
 ## A whole peer connection
 
@@ -72,6 +67,30 @@ binds the host's mDNS sockets (port 5353, the IPv4 and, where available, IPv6 gr
 every driver of the process sends its mDNS within one message budget
 (`peer::process_mdns_rate_limit`), the implementation-wide rate limit of
 draft-ietf-mmusic-mdns-ice-candidates section 7.1.
+
+## The stream half
+
+The stream driver owns the TCP sockets and carries out what the engine asks (listen, connect,
+close, reset, resolve a name or SRV / NAPTR records), and reports back what happened. The
+engine decides everything else: which ICE-TCP candidates exist (RFC 6544), RFC 4571 framing,
+TURN over TCP and TLS, the Happy Eyeballs race (RFC 8305).
+
+```text
+while let Some(command) = pc.poll_stream_command() { driver.execute(command) }
+while let Some(transmit) = pc.poll_stream_transmit() { driver.write(transmit) }
+match driver.next().await {
+    DriverInput::Event(event) => pc.handle_stream_event(now, event)?,
+    DriverInput::Read { id, data } => pc.handle_stream_read(now, id, &data)?,
+    DriverInput::Accepted(accepted) => { /* pc.handle_stream_accepted, then driver.adopt */ }
+}
+```
+
+The crate documentation has the command table and the complete loop; the root crate's
+`stream-driver-loopback` example runs two peer connections over loopback TCP through it.
+Feature `dns-records` adds SRV / NAPTR lookups and per-family answers to `TokioRuntime`
+through hickory-resolver (0.26.2 or later, which has no open RustSec advisory; the lookups are
+those of a stub resolver asking the system's name servers, without DNSSEC validation);
+without it, records are answered as none and names through the system resolver.
 
 ## I/O, and bringing your own runtime
 

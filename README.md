@@ -4,6 +4,14 @@
  <strong>Sans-I/O WebRTC implementation in Rust</strong>
 </p>
 
+<p align="center">
+ <a href="https://crates.io/crates/rtci"><img alt="crates.io" src="https://img.shields.io/crates/v/rtci.svg"></a>
+ <a href="https://docs.rs/rtci"><img alt="docs.rs" src="https://docs.rs/rtci/badge.svg"></a>
+ <a href="https://github.com/Brainwires/rtci/actions/workflows/cargo.yml"><img alt="CI" src="https://github.com/Brainwires/rtci/actions/workflows/cargo.yml/badge.svg"></a>
+ <a href="#license"><img alt="licence: MIT OR Apache-2.0" src="https://img.shields.io/crates/l/rtci.svg"></a>
+ <img alt="MSRV 1.89" src="https://img.shields.io/badge/MSRV-1.89-blue.svg">
+</p>
+
 <!-- rtci-lineage:start -->
 **rtci** (an RTC implementation) descends from webrtc-rs [`rtc`](https://github.com/webrtc-rs/rtc) as of upstream commit `0fbcaa74` and is developed independently; [FORK.md](FORK.md) lists what it carries over upstream. Its crates were renamed from `rtc` / `rtc-*` to `rtci` / `rtci-*` at 0.1.0. Upstream's licence and copyright notices are retained.
 <!-- rtci-lineage:end -->
@@ -61,9 +69,11 @@ no known production deployments outside the maintainer's own projects.
 
 How it is checked: about 8,300 tests; interop in CI against Chromium, Firefox and WebKit
 (Playwright, Linux) and against Pion, str0m and aiortc ([docs/interop.md](docs/interop.md));
-167 fuzz targets; and a clause-by-clause self-audit against 114 specifications, each row naming its
+168 fuzz targets; and a clause-by-clause self-audit against 114 specifications, each row naming its
 code and test ([docs/conformance-status.md](docs/conformance-status.md)). The audit is the
-project's own, not a certification.
+project's own, not a certification. Performance: a harness that compares rtci with str0m,
+webrtc-rs, Pion and libdatachannel is in [benchmarks/compare](benchmarks/compare/README.md); no
+results are published yet.
 
 ## Limitations
 
@@ -80,7 +90,7 @@ project's own, not a certification.
   `RTCPeerConnectionBuilder::new()` has no congestion control either:
   `register_default_interceptors` adds NACK, TWCC, GCC and the pacer.
 - **Post-quantum with browsers is being measured.** Chromium, Firefox and WebKit negotiate DTLS 1.3
-  with rtci in CI; which key exchange group each one settles on is recorded from train 0.6.11
+  with rtci in CI; which key exchange group each one settles on is recorded from release 0.6.11
   ([docs/interop.md](docs/interop.md#browsers-dtls-version-and-key-exchange-group)). Until then,
   assume a browser call is classical. Authentication is classical (ECDSA certificates) everywhere.
 - **API churn.** The 0.x line has moved fast; see [Semantic Versioning](#semantic-versioning).
@@ -108,35 +118,92 @@ copyright notice (WebRTC.rs).
 - **Only with `crypto-aws-lc-rs`:** what aws-lc-sys needs: a C compiler and, on some targets, CMake
   (and NASM on Windows); see aws-lc-rs's platform requirements.
 - **To run the quick start:** a desktop browser (Chrome, Firefox or Safari) on the same machine or
-  LAN. Connecting across NATs needs a STUN server on both sides, and some networks need TURN; rtci
-  is the client side of both and ships no server. Any standard one works, for example
-  [coturn](https://github.com/coturn/coturn) for STUN and TURN.
+  LAN. Connecting across NATs needs a STUN server on both sides, and some networks need TURN.
+  rtci is the client side of both; a STUN server ships as an example
+  ([`examples/stun-server`](examples/stun-server/README.md)), a TURN server not yet
+  ([#117](https://github.com/Brainwires/rtci/issues/117)). Any standard server works, for
+  example [coturn](https://github.com/coturn/coturn) for STUN and TURN.
 
 ### Dependencies
+
+To try the quick start, clone the repository and run it there:
+
+```bash
+git clone https://github.com/Brainwires/rtci && cd rtci
+cargo run -p rtci-stream-driver --example browser-data-channel
+```
+
+To use the same code in a crate of your own:
 
 ```toml
 [dependencies]
 rtci = "0.6"
-# The socket driver the quick start uses (optional: the engine runs without it).
+# The socket driver the quick start uses (optional: the engine runs without it). Its default
+# features, `peer` and `runtime-tokio`, are the ones the quick start needs.
 rtci-stream-driver = "0.6"
+# What the quick start itself uses: the tokio main function, and base64 for copy and paste.
+tokio = { version = "1", features = ["macros", "rt"] }
+base64 = "0.22"
 ```
 
 The minimum supported Rust version, 1.89, is the `rust-version` in the manifests; CI's MSRV job
-builds with it.
+builds with it. The [Features](#features) section lists the optional features; the quick start
+needs none.
 
 ## Quick start: a data channel with a browser
 
 [`examples/stream-driver/examples/browser-data-channel.rs`](examples/stream-driver/examples/browser-data-channel.rs),
-compiled by CI with the rest of the workspace:
+compiled by CI with the rest of the workspace, connects rtci to a browser over a data channel. Check
+the [prerequisites](#prerequisites) first. The browser and rtci exchange the offer and the answer
+by copy and paste; `PeerDriver` binds the UDP sockets on the default route's interface and gathers
+the local candidates, so the program only signals and reads events.
 
-```bash
-cargo run -p rtci-stream-driver --example browser-data-channel
+1. Run it (from a clone of the repository):
+
+   ```bash
+   cargo run -p rtci-stream-driver --example browser-data-channel
+   ```
+
+2. Open the developer console of a browser on the same machine or LAN (any page; F12, or
+   Cmd-Option-J / Cmd-Option-K on macOS) and paste the JavaScript the program prints. Chrome and
+   Firefox refuse the first paste into a console until you type `allow pasting` and press Enter;
+   do that, then paste again.
+3. The console logs the browser's offer as several lines of base64. Copy them all into the
+   terminal where the program runs, then press Enter on an empty line. (A file holding the offer
+   works too: paste its path instead.)
+4. The program prints a line `answer("...")`. Paste it into the browser's console.
+
+The terminal then shows:
+
+```text
+connection: connecting
+connection: connected
+data channel 0 open
+browser says: hello from the browser
 ```
 
-It prints a snippet to paste into a browser's developer console; you carry the browser's offer
-and rtci's answer across by copy and paste, then the browser and rtci exchange messages over a
-data channel. `PeerDriver` binds the UDP sockets on the default route's interface and gathers the
-local candidates; the program only signals and reads events.
+and the browser's console `connection: connected` and `rtci says: echo: hello from the browser`.
+Everything the browser sends on the channel comes back with `echo: ` in front
+(`dc.send("hi")` in the console); the program exits when the browser closes the connection
+(`pc.close()`, or closing the tab).
+
+**If it stays `connecting`:**
+
+- **Different networks.** Without a STUN or TURN server the two sides only find each other on the
+  same machine or LAN. Give the program a server on the command line and it gives the same one to
+  the browser in the JavaScript it prints:
+  `cargo run -p rtci-stream-driver --example browser-data-channel -- stun:stun.example.org:3478`,
+  or for TURN `... -- turn:turn.example.org:3478 <username> <password>`.
+- **mDNS.** Chrome and Firefox hide their own host addresses behind `<uuid>.local` names, which rtci
+  resolves with mDNS (multicast on UDP 5353) on the local link. A firewall or a VPN that blocks it
+  leaves rtci without the browser's address; allow UDP 5353, or give both sides a STUN server
+  (above).
+
+**Why the `Chrome` profile.** The default behaviour profile follows the RFCs, and some of its
+choices are ones browsers do not accept (see [Limitations](#limitations)). `BehaviourProfile::Chrome`
+takes libwebrtc's choice wherever the two differ; use it whenever the peer is a browser. The
+`chrome-defaults` cargo feature makes it the default for a whole build, which the quick start does
+not need ([Behaviour profiles](#behaviour-profiles)).
 
 ```rust,ignore
 //! A data channel with a browser: the README's quick start.
@@ -146,9 +213,11 @@ local candidates; the program only signals and reads events.
 //! behaviour profile, the one to start from when the peer is a browser.
 //!
 //! 1. `cargo run -p rtci-stream-driver --example browser-data-channel`
-//! 2. In a browser's developer console (any page), paste the JavaScript this program prints,
-//!    then copy the offer it logs into this program and press Enter.
-//! 3. Paste the answer this program prints into the console as `answer("...")`.
+//!    (optionally followed by a STUN or TURN URL, and for TURN its user name and password).
+//! 2. In a browser's developer console (any page), paste the JavaScript this program prints.
+//!    Copy the offer it logs (several lines) into this program, then press Enter on an empty
+//!    line. A file holding the offer works too: give its path instead.
+//! 3. Paste the `answer("...")` line this program prints into the console.
 //!
 //! The browser sends "hello from the browser"; this program answers every message with an
 //! echo, and exits when the browser closes the connection.
@@ -157,37 +226,110 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rtci::interceptor::Registry;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
-use rtci::peer_connection::configuration::BehaviourProfile;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtci::peer_connection::configuration::{BehaviourProfile, RTCConfigurationBuilder};
 use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::state::{RTCIceGatheringState, RTCPeerConnectionState};
+use rtci::peer_connection::transport::RTCIceServer;
 use rtci::sansio::Protocol;
 use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
 use rtci_stream_driver::sockets::AddressSelection;
+use std::io::BufRead;
 use std::time::{Duration, Instant};
 
-const BROWSER: &str = r#"const pc = new RTCPeerConnection();
-const dc = pc.createDataChannel("chat");
-dc.onopen = () => dc.send("hello from the browser");
-dc.onmessage = (e) => console.log("rtci says:", e.data);
-await pc.setLocalDescription();
-await new Promise((r) => pc.iceGatheringState === "complete" ? r() :
-  pc.addEventListener("icegatheringstatechange", () => pc.iceGatheringState === "complete" && r()));
-console.log(btoa(pc.localDescription.sdp));
-var answer = (b64) => pc.setRemoteDescription({ type: "answer", sdp: atob(b64) });"#;
+// `ICE_SERVERS` is replaced with the servers given on the command line (none: `[]`). The
+// offer is logged in lines of 64 characters, which a terminal takes whole when pasted.
+const BROWSER: &str = r#"(async () => {
+  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  const dc = pc.createDataChannel("chat");
+  dc.onopen = () => dc.send("hello from the browser");
+  dc.onmessage = (e) => console.log("rtci says:", e.data);
+  pc.onconnectionstatechange = () => console.log("connection:", pc.connectionState);
+  window.answer = (b64) => pc.setRemoteDescription({ type: "answer", sdp: atob(b64) });
+  await pc.setLocalDescription();
+  await new Promise((r) => pc.iceGatheringState === "complete" ? r() :
+    pc.addEventListener("icegatheringstatechange", () => pc.iceGatheringState === "complete" && r()));
+  console.log(btoa(pc.localDescription.sdp).match(/.{1,64}/g).join("\n"));
+})();"#;
+
+/// A JavaScript string literal of `s`.
+fn js(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The offer: lines up to an empty line (or the end of input), or the file the first line
+/// names.
+fn read_offer() -> Result<String, Box<dyn std::error::Error>> {
+    let mut text = String::new();
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() {
+            if text.is_empty() {
+                continue;
+            }
+            break;
+        }
+        if text.is_empty() && std::path::Path::new(line).is_file() {
+            text = std::fs::read_to_string(line)?;
+            break;
+        }
+        text.push_str(line);
+    }
+    text.retain(|c| !c.is_whitespace());
+    Ok(String::from_utf8(BASE64.decode(text)?)?)
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Optional: a STUN or TURN server for both sides, to connect across NATs.
+    // `-- stun:stun.example.org:3478` or `-- turn:turn.example.org:3478 user password`.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let ice_servers: Vec<RTCIceServer> = match args.as_slice() {
+        [] => vec![],
+        [url] => vec![RTCIceServer {
+            urls: vec![url.clone()],
+            ..Default::default()
+        }],
+        [url, username, credential] => vec![RTCIceServer {
+            urls: vec![url.clone()],
+            username: username.clone(),
+            credential: credential.clone(),
+        }],
+        _ => return Err("arguments: [URL [USERNAME CREDENTIAL]]".into()),
+    };
+    let browser_servers = ice_servers
+        .iter()
+        .map(|s| {
+            if s.username.is_empty() {
+                format!("{{ urls: {} }}", js(&s.urls[0]))
+            } else {
+                format!(
+                    "{{ urls: {}, username: {}, credential: {} }}",
+                    js(&s.urls[0]),
+                    js(&s.username),
+                    js(&s.credential)
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
     // The Chrome profile: libwebrtc's choice wherever an RFC and Chrome differ.
     let profile = BehaviourProfile::Chrome;
     let mut media_engine = MediaEngine::for_profile(profile);
     media_engine.register_default_codecs()?;
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
     let pc = RTCPeerConnectionBuilder::new()
+        .with_configuration(
+            RTCConfigurationBuilder::new()
+                .with_ice_servers(ice_servers)
+                .build(),
+        )
         .with_setting_engine(
             SettingEngineBuilder::new()
                 .with_behaviour_profile(profile)
@@ -199,10 +341,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Host candidates on the default route's interface, read from the host.
     let mut driver = PeerDriver::new(pc, PeerDriverConfig::on_interfaces(AddressSelection::new()));
 
-    println!("Paste this into the browser's console:\n\n{BROWSER}\n\nThen paste its offer here:");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    let offer = String::from_utf8(BASE64.decode(line.trim())?)?;
+    let browser = BROWSER.replace("ICE_SERVERS", &format!("[{browser_servers}]"));
+    println!("Paste this into the browser's console:\n\n{browser}\n");
+    println!("Then paste the offer it logs here, and press Enter on an empty line:");
+    let offer = read_offer()?;
 
     let now = Instant::now();
     driver
@@ -268,7 +410,7 @@ What can be checked in this repository:
   the stack ([docs/key-erasure.md](docs/key-erasure.md)). An application that requires
   post-quantum key exchange sets `SettingEngineBuilder::with_require_post_quantum_key_exchange`:
   DTLS 1.3 with a hybrid group, or no handshake.
-- **Fuzzing.** 167 cargo-fuzz targets in 16 fuzz crates, among them stateful targets for DTLS,
+- **Fuzzing.** 168 cargo-fuzz targets in 16 fuzz crates, among them stateful targets for DTLS,
   SCTP, ICE, TURN, mDNS, SRTP, SFrame, data channels and a whole peer connection. The release
   gate of `.github/workflows/fuzz.yml` builds and runs every target; `scripts/check-fuzz-registry.py`
   fails CI when a target is not built or not run; committed crash inputs are replayed by
@@ -374,33 +516,11 @@ the application may then close. With one socket the old allocation is released f
 (`OnTurnAllocationReplacedInPlace`). After the restart, re-send your host candidates to the peer
 (a candidate kept across the restart is not announced again).
 
-**Re-allocating on the same socket after a release.** A TURN allocation is its 5-tuple's (RFC
-8656 section 3.2), and an Allocate on a 5-tuple that still has one is refused with 437 (section
-7.2). On a 437 the client "SHOULD pick another client transport address", tries three, and then
-"SHOULD NOT try to create another allocation on the server for 2 minutes" (section 7.4), so no
-client retries on the refused 5-tuple. RFC 8656 section 8.2 has the server delete an allocation
-as soon as it answers the Refresh of LIFETIME 0; coturn does not: it answers, keeps the
-allocation for one more second (`refresh_relay_connection` floors the lifetime at 1 s) and
-answers an Allocate on that 5-tuple meanwhile with 437. Observed live (a consumer, 2026-11-27,
-production coturn): on two back-to-back restarts an Allocate about 140 ms after a confirmed
-release got 437 and one 3.0 s later succeeded, both times.
-- *Engine-run TURN* (`RelayGathering::Engine`, the default): within one peer connection (an ICE
-  restart with new TURN credentials and one UDP socket) the engine allocates again on a released
-  5-tuple only once the server has answered the release, and
-  `SettingEngineBuilder::with_turn_reallocation_delay` makes it wait longer after that answer
-  (2 s covers coturn; the default, zero, is RFC 8656's). On a 437 it raises
-  `OnTurnRequestRejected { method: "Allocate", error_code: 437, .. }`, moves the Allocate to
-  another UDP host candidate's base of the transport if there is one (up to three), and
-  otherwise leaves that server alone for two minutes: that ICE generation has no relayed
-  candidate from it, and an ICE restart after the two minutes allocates again. A *new* peer
-  connection on the socket of one that was closed does not know of the old one's release:
-  after `OnTurnAllocationReleased` wait for the server's hold (2 s for coturn) before it
-  gathers, or give it another UDP socket (a second host candidate) as well.
-- *Application-run TURN* (`RelayGathering::Application`, your own `rtci::turn::client::Client`):
-  the same rules are yours. Delete with `Relay::close` and wait for
-  `Event::AllocationReleased`, then for the server's hold, before an `allocate` from the same
-  local address to the same server; on an `AllocateError` with code 437, allocate from another
-  socket, or leave the server for two minutes.
+**Re-allocating on the same socket after a release.** A TURN server refuses an Allocate on a
+5-tuple whose allocation it still holds (437), and some servers (coturn) hold a released one for
+a second more. What the engine does about it, the setting that waits longer
+(`SettingEngineBuilder::with_turn_reallocation_delay`) and the rules for an application that runs
+its own TURN client: [docs/turn-reallocation.md](docs/turn-reallocation.md).
 
 `handle_event` is also part of the trait, but `RTCEvent` is currently uninhabited: no value of it can be constructed,
 so there is nothing to call it with. It exists so the signature is already right when the first inbound event variant
@@ -584,40 +704,11 @@ pc.handle_stream_accepted(now, listener, local, remote)   // Some(id), or None: 
 pc.handle_stream_read(now, id, &bytes)?;                  // any piece size; the engine reassembles
 ```
 
-Once the application serves this interface, the engine gathers a passive, a simultaneous-open
-and an active TCP candidate for each UDP host address it is given (RFC 6544; per transport when
-sections are not bundled), frames with RFC 4571, connects to `turn:...?transport=tcp` and
-`turns:` servers (names resolved through `StreamCommand::Resolve`, Happy Eyeballs across the
-addresses) and closes the connections ICE no longer needs. For each TCP / TLS server it also makes a TCP allocation
-(RFC 6062): a passive and an active relayed TCP candidate, each peer's connection on a data
-connection to the server (`with_turn_tcp_relay(false)` turns this off). Once ICE has completed
-it closes the TURN connections whose relayed candidate is not selected, and reconnects and
-restarts ICE when the selected one's is lost (RFC 6544 section 11.2). A `turns:...?transport=udp` server is reached over DTLS
-(RFC 7350) from a UDP host candidate's base without the stream interface: its records go out
-through `poll_write` and come back through `handle_read` like any datagram (a name still needs
-`Resolve`). A plain `turn:` server over UDP is allocated on the same way, from each transport's
-UDP host candidate's base: an unauthenticated Allocate to each of the server's addresses (RFC
-8656 section 3.9), the first answered kept; the engine takes out of `handle_read` only the
-answers to its own transactions and the Data indications and ChannelData of its own
-allocations. An application that runs its own TURN client sets
-`with_relay_gathering(RelayGathering::Application)`; one that adds a relayed candidate for a
-server (its `url`) has that server left to it. With `stun:` / `stuns:` servers
-configured it also gathers the server-reflexive candidates: a Binding request from each UDP host
-candidate (out of `poll_write`, the answer taken out of `handle_read`; this needs no stream
-interface for a server given by address) and over TCP / TLS from its ICE-TCP listeners
-(`ReflexiveGathering::Application` leaves it to the application). A driver may answer a
-`Resolve` per family (`StreamEvent::ResolvedFamily`, AAAA and A as each arrives) so the race
-starts on the first answer (RFC 8305 section 3), or once with `StreamEvent::Resolved`. For a
-server URI without a port the engine first asks for its NAPTR and SRV records
-(`StreamCommand::ResolveRecords`, answered with `StreamEvent::ResolvedRecords`; RFC 5928, RFC
-8489 section 8); a driver that cannot look records up answers with none. `StreamEvent::Written` is the
-back-pressure signal: the engine holds a window of unacknowledged bytes per connection.
-`SettingEngineBuilder::with_tcp_candidate_gathering(false)` keeps the engine's TCP off; an
-application that never polls the stream interface gets no TCP candidate and nothing changes.
-Poll it before adding the end of candidates: the end of gathering waits for the listeners only
-of an application that has served the interface; one that ends its candidates first gets no TCP
-candidate (none may follow the end of candidates, RFC 8838 section 13), a warning in the log,
-and a `StopListening` after each `Listen` once it does poll.
+Once the application serves this interface, the engine gathers ICE-TCP candidates (RFC 6544),
+runs TURN over TCP and TLS (with RFC 6062 TCP allocations), STUN over TCP and TLS, name
+resolution through the driver and back-pressure; an application that never polls it gets no TCP
+candidate and nothing changes. What it does in detail, and when to poll it relative to the end of
+candidates: [docs/streams.md](docs/streams.md).
 
 **What is engine and what is driver.** The engine (`rtci`) decides and runs every protocol:
 which TCP candidates exist, which connections to open and when to close them, RFC 4571 and
@@ -632,17 +723,8 @@ its UDP sockets, signalling and the loop.
 engine) implements the stream half on tokio; its crate documentation has the command table and the
 loop. `cargo run --example stream-driver-loopback` runs two peer connections over loopback TCP
 through it with a data channel, the smallest complete program (the test environment runs it).
-The driver also has the socket choices a server makes:
-
-| Need | Where |
-| --- | --- |
-| Ports from a range (firewall rules) | `DriverConfig::tcp_port_range`, `sockets::bind_udp_in_range` / `bind_tcp_listener_in_range` with `PortRange::new(min, max)` |
-| One UDP port for many peer connections | `sockets::UfragMux`: register every `pc.ice_username_fragments()` entry after each local description; `route(from, datagram)` picks the connection |
-| One passive ICE-TCP port for many peer connections | `DriverConfig::shared_passive`, `sockets::accept_by_ufrag`, then `StreamDriver::adopt_shared` on the connection the first check names |
-| Which local addresses get candidates | `sockets::AddressFilter` (`bind_addresses`, `include_loopback`, `include_link_local`, `interface_filter`, `ip_filter`) and `local_addresses()` |
-| mDNS on loopback on Windows (off by default: it leaves the group's route on loopback for the whole host) | `PeerDriverConfig::mdns_on_loopback_on_windows` |
-| SRV / NAPTR lookups and per-family answers | feature `dns-records` (hickory-resolver) |
-| A server behind a 1:1 NAT | `SettingEngineBuilder::with_nat_1to1_ips(vec![external_ip], RTCIceCandidateType::Host)` (or `Srflx` to add a server-reflexive candidate beside each host one); it applies to the engine's TCP candidates too |
+The driver's socket choices for a server (port ranges, one port for many peer connections,
+which local addresses get candidates, 1:1 NAT) are in [docs/streams.md](docs/streams.md#the-reference-drivers-socket-choices).
 
 Inside one peer connection the engine routes between its transports the same way a shared port
 routes between connections: by the ufrag the first Binding request names (RFC 8445 section
@@ -896,12 +978,17 @@ The repository has examples for the common cases (they are not part of the publi
 - [broadcast](examples/broadcast) - Broadcast a video to multiple peers
 - [stats](examples/stats) - Statistical information about a
   PeerConnection
+- [stun-server](examples/stun-server/README.md) - A STUN server (UDP and TCP, IPv4 and IPv6)
+  for your clients' `iceServers`
 
-Run one with its registered example name:
+Run one with its registered example name. `data-channels-offer` and `data-channels-answer` are
+the two halves of one connection: start the answer side, then the offer side in a second
+terminal (the [example's README](examples/data-channels-offer-answer/README.md) has the
+signalling):
 
 ```bash
-cargo run --example data-channels-offer
 cargo run --example data-channels-answer
+cargo run --example data-channels-offer
 ```
 
 ## Crates
@@ -915,7 +1002,7 @@ The engine is the root crate, `rtci`; each protocol is a crate of its own, usabl
 | [`rtci-crypto`](rtci-crypto/README.md) | The provider-neutral cryptography interface, with the ring and aws-lc-rs providers |
 | [`rtci-shared`](rtci-shared/README.md) | Marshalling traits, transport context, replay detection, the stream transport interface |
 | [`rtci-ice`](rtci-ice/README.md) | The ICE agent (RFC 8445), trickle ICE, ICE-TCP, consent freshness |
-| [`rtci-stun`](rtci-stun/README.md) | STUN messages, integrity and a client (RFC 8489) |
+| [`rtci-stun`](rtci-stun/README.md) | STUN messages, integrity, a client and a Binding server (RFC 8489) |
 | [`rtci-turn`](rtci-turn/README.md) | The TURN client (RFC 8656, RFC 6062) |
 | [`rtci-mdns`](rtci-mdns/README.md) | mDNS querier and responder (RFC 6762) |
 | [`rtci-dtls`](rtci-dtls/README.md) | DTLS 1.2 and 1.3, DTLS-SRTP key export |
@@ -1101,6 +1188,10 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 - [Security review brief](docs/security-review-brief.md) - Scope, threat model, attack surface, evidence and known
   limits for an external security review; [key erasure](docs/key-erasure.md) and
   [randomness](docs/randomness-audit.md) in detail; [SECURITY.md](SECURITY.md) for reporting a problem
+- [Streams](docs/streams.md) - What the engine runs over its stream interface (ICE-TCP, TURN and STUN over TCP and
+  TLS, name resolution) and the reference driver's socket choices for servers
+- [TURN re-allocation](docs/turn-reallocation.md) - Releasing a TURN allocation and allocating again from the same socket
+- [STUN server](examples/stun-server/README.md) - Running the STUN server example, and what it answers
 - [Examples](examples/) - Working code examples
 - [Sans-I/O Pattern](https://sans-io.readthedocs.io/) - The sans-I/O design
 - [FORK.md](FORK.md) - What this code base carries over upstream, and why

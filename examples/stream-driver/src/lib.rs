@@ -1,8 +1,35 @@
-//! The reference driver for the stream half of WebRTC.rs's sans-I/O engine
-//! (`rtci_shared::stream`): it owns the TCP sockets, on the async runtime it is given
-//! ([`runtime`]), and does what the engine asks.
+//! The socket driver for the `rtci` WebRTC engine, which does no I/O of its own: this crate
+//! does it, on the async runtime it is given ([`runtime`]).
 //!
-//! # Engine and driver
+//! **Most applications want [`peer::PeerDriver`]:** give it an `RTCPeerConnection` and it binds
+//! the sockets, gathers the local candidates, carries STUN, TURN and mDNS and steps the
+//! connection, so the application only signals and reads events. The repository's [quick
+//! start](https://github.com/Brainwires/rtci#quick-start-a-data-channel-with-a-browser)
+//! (`examples/browser-data-channel.rs` in this crate) is a complete `PeerDriver` program that
+//! talks to a browser.
+//!
+//! The rest of the crate is the stream driver ([`StreamDriver`]), the TCP half of the engine's
+//! interface (`rtci_shared::stream`), for an application that runs its own UDP loop; and
+//! [`sockets`], the socket choices of a server.
+//!
+//! # A whole peer connection: `PeerDriver`
+//!
+//! [`peer::PeerDriver`] (feature `peer`, on by default) drives an `rtci` peer connection over
+//! sockets it owns, its UDP host sockets included, and gathers for it: at the first local
+//! description, and again on its own when a transport needs a new set of local candidates
+//! (`OnLocalCandidatesNeeded`: a new DTLS association runs on a new 3-tuple, RFC 8842 section
+//! 5.1), closing the previous sockets once a pair on the new ones is selected.
+//!
+//! Its addresses are the ones given, or chosen from the host's interfaces at every gathering
+//! ([`sockets::AddressSelection`]: RFC 8445 section 5.1.1.1's rules for whoever owns the
+//! sockets). STUN and TURN over UDP are the engine's own: it sends from the driver's sockets,
+//! and [`peer::PeerDriver::shutdown`] waits for its TURN allocations to be deleted before the
+//! sockets close.
+//!
+//! [`task`] runs a [`peer::PeerDriver`] as a task driven through channels, from any runtime
+//! or an OS thread; [`negotiation`] is W3C perfect negotiation over a peer connection.
+//!
+//! # The stream half: engine and driver
 //!
 //! The engine (`rtci::peer_connection::RTCPeerConnection`) performs no I/O. For its datagrams
 //! the application reads and writes its own UDP sockets (`handle_read` / `poll_write`). For
@@ -65,23 +92,6 @@
 //! [`nat_mapping`] (opt-in, no dependency) asks the gateway for a port mapping with PCP (RFC
 //! 6887), falling back to NAT-PMP (RFC 6886); the application adds the mapped address as a
 //! server-reflexive candidate ([`nat_mapping::candidate_line`], RFC 6544 section 5.3).
-//!
-//! # A whole peer connection
-//!
-//! [`peer::PeerDriver`] (feature `peer`, on by default) drives an `rtci` peer connection over
-//! sockets it owns, its UDP host sockets included, and gathers for it: at the first local
-//! description, and again on its own when a transport needs a new set of local candidates
-//! (`OnLocalCandidatesNeeded`: a new DTLS association runs on a new 3-tuple, RFC 8842 section
-//! 5.1), closing the previous sockets once a pair on the new ones is selected.
-//!
-//! Its addresses are the ones given, or chosen from the host's interfaces at every gathering
-//! ([`sockets::AddressSelection`]: RFC 8445 section 5.1.1.1's rules for whoever owns the
-//! sockets). STUN and TURN over UDP are the engine's own: it sends from the driver's sockets,
-//! and [`peer::PeerDriver::shutdown`] waits for its TURN allocations to be deleted before the
-//! sockets close.
-//!
-//! [`task`] runs a [`peer::PeerDriver`] as a task driven through channels, from any runtime
-//! or an OS thread; [`negotiation`] is W3C perfect negotiation over a peer connection.
 //!
 //! # Runtime
 //!

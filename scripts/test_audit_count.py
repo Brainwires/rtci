@@ -42,13 +42,13 @@ class ReadmeCounts(unittest.TestCase):
     def test_a_changed_open_must_count_is_named(self):
         import re
 
-        m = re.search(r"(\d+) MUST rows are open", README)
-        changed = README.replace(m.group(0), f"{int(m.group(1)) + 5} MUST rows are open", 1)
+        m = re.search(r"Open MUST rows: (\d+)", README)
+        changed = README.replace(m.group(0), f"Open MUST rows: {int(m.group(1)) + 5}", 1)
         errors = self.errors(changed)
         self.assertEqual(len(errors), 1, errors)
         self.assertRegex(errors[0], r"^docs/conformance-status\.md:\d+: ")
-        self.assertIn(f"{int(m.group(1)) + 5} MUST rows are open", errors[0])
-        self.assertIn(f"{m.group(1)} MUST rows are open", errors[0])
+        self.assertIn(f"Open MUST rows: {int(m.group(1)) + 5}", errors[0])
+        self.assertIn(f"Open MUST rows: {m.group(1)}", errors[0])
 
     def test_a_changed_status_table_figure_is_named(self):
         import re
@@ -70,7 +70,7 @@ class ReadmeCounts(unittest.TestCase):
         self.assertIn(f"{int(m.group(1)) - 2} specifications, the audit has {specifications()}", errors[0])
 
     def test_a_missing_sentence_is_reported(self):
-        changed = README.replace("MUST rows are open", "MUST rows remain")
+        changed = README.replace("Open MUST rows:", "MUST rows remaining:")
         self.assertTrue(any("no open-MUST sentence" in e for e in self.errors(changed)))
 
 
