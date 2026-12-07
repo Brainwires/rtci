@@ -89,6 +89,8 @@ package is named).
 - ✅ [ICE TCP Active-Passive](ice-tcp-active-passive): Example ice-tcp-active-passive demonstrates the engine's ICE-TCP
   active mode (`ice-tcp-active-offer` and `ice-tcp-passive-answer`).
 - ✅ [Stats](stats): Stats demonstrates how to use the WebRTC statistics implementation provided by rtci.
+- ✅ [Event Log Dump](event-log-dump): Prints an event log written from `RTCPeerConnection::poll_event_log`
+  (`cargo run --example event-log-dump -- call.rtcievlog`); the format is in `docs/observability.md`.
 - ✅ [Perfect Negotiation](perfect-negotiation): Glare-free renegotiation with rollback (W3C "perfect negotiation"),
   two engines against each other; its README analyses the pattern.
 

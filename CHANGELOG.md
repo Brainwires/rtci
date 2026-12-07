@@ -65,6 +65,32 @@ merged"; the first definition of a label is the one that counts. -->
 
 ### Added
 
+- Observability (#111, `docs/observability.md`), within the sans-I/O rules (no clock read, no
+  I/O; every time is one the application passed in):
+  - Feature `tracing` (off by default; without it nothing is compiled in): a span per connection
+    (`rtci.peer_connection`, entered by every `sansio::Protocol` call and the description calls)
+    and per transport (`rtci.transport`), and a `DEBUG` event on target `rtci::event` with
+    structured fields (`kind`, `transport`, `state`) for every ICE, DTLS, SCTP and connection
+    state change, candidate pair change, description, key frame request and congestion decision.
+    The engine's other diagnostics stay on `log`.
+  - An event log in the spirit of libwebrtc's `RtcEventLog`:
+    `RTCPeerConnection::enable_event_log(start, capacity)` / `poll_event_log` /
+    `disable_event_log`, typed records (`rtci::observability::RTCEventLogRecord`,
+    `RTCEventLogEvent`) in a documented, versioned binary format
+    (`encode_event_log_header`, `RTCEventLogRecord::encode` / `decode`, `RTCEventLogReader`),
+    no addresses or payloads in it. Example `event-log-dump` prints a log.
+  - Plaintext capture, **off by default and never turned on by a behaviour profile: it hands the
+    application the call in the clear**: `RTCPeerConnection::enable_plaintext_capture(capacity)` /
+    `poll_plaintext_capture` / `plaintext_capture_dropped` / `disable_plaintext_capture`, RTP and
+    RTCP after SRTP decryption or before encryption and SCTP packets as DTLS carries them
+    (`rtci::observability::RTCCapturedPacket`). `rtci_stream_driver::pcapng::PcapngWriter` writes
+    them as pcapng (raw IP, synthetic UDP / IP headers, direction flags) that Wireshark opens.
+- `benchmarks/compare/` (#100, #101): a harness that runs the same scenarios (data channel
+  throughput and round trips, SRTP media, forwarding and fan-out, setup, idle cost) for rtci,
+  str0m, webrtc-rs, rustrtc, Pion and libdatachannel, each pinned, on one machine
+  (`benchmarks/compare/run.sh`, the `bench-compare` workflow, `docs/performance.md`
+  "Comparison with other stacks"). Its shared Rust code's unit tests run in the test inventory
+  job when a pull request touches it.
 - `dtls::rustls_provider::require_post_quantum_key_exchange(provider)` (a rustls provider with
   its key exchange groups retained to the hybrids, for rustls used on its own) and
   `dtls::rustls_provider::is_post_quantum_hybrid(group)`.
@@ -127,6 +153,10 @@ merged"; the first definition of a label is the one that counts. -->
 - Rustdoc: the 38 warnings of `cargo doc --workspace --no-deps` are gone (unresolved intra-doc
   links from quoted `[RFCxxxx]` references and W3C `[[slot]]` names, links to private items,
   two unclosed HTML tags, redundant link targets), so no broken link reaches docs.rs.
+- `docs/security-review-brief.md` counts the fuzzing as 167 cargo-fuzz targets in 16 fuzz crates (it said
+  166 in 15) and names `scripts/check-fuzz-registry.py`, which prints the current count.
+- README: the "Event Loop Example" binds its UDP socket to the host address given as its first
+  argument (loopback by default) instead of `192.168.1.100`, an address few hosts have.
 - `docs/performance.md`: a ledger row for the `SCTP/recv-gap-blocks/middle-*` shift that shipped
   in 0.6.2 unrecorded (about x1.10 on ubuntu-latest in five bench runs of train/40 and
   rel/0.6.2, with no change to the code that bench drives): accepted as code placement, with

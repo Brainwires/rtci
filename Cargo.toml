@@ -200,7 +200,7 @@ include = [
 ]
 
 [package.metadata.docs.rs]
-features = ["crypto-ring", "crypto-aws-lc-rs", "ecdsa-rfc6979", "pem", "turn-tls-webpki-roots"]
+features = ["crypto-ring", "crypto-aws-lc-rs", "ecdsa-rfc6979", "pem", "turn-tls-webpki-roots", "tracing"]
 
 [features]
 default = ["crypto-ring"]
@@ -237,6 +237,10 @@ ecdsa-rfc6979 = ["crypto/ecdsa-rfc6979"]
 # predictable; without an active source nothing changes. docs/randomness-audit.md.
 deterministic = ["shared/deterministic", "crypto/deterministic"]
 crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs", "dtls/crypto-aws-lc-rs", "rustls/aws-lc-rs", "rcgen/aws_lc_rs", "ice/crypto-aws-lc-rs", "stun/crypto-aws-lc-rs", "srtp/crypto-aws-lc-rs", "turn/crypto-aws-lc-rs", "sframe/crypto-aws-lc-rs"]
+# Structured `tracing` spans and events (docs/observability.md): a span per connection and per
+# transport, an event per state change, candidate pair change and description. Off by default;
+# without it no `tracing` code is compiled in. The engine's other diagnostics stay on `log`.
+tracing = ["dep:tracing"]
 
 [dependencies]
 shared = { workspace = true, default-features = false, features = ["marshal", "replay"] }
@@ -271,6 +275,9 @@ rustls = { workspace = true, features = ["tls12"] }
 url.workspace = true
 # Feature `turn-tls-webpki-roots`: the Mozilla roots for TURN over TLS.
 webpki-roots = { version = "1", optional = true }
+# Feature `tracing`: spans and structured events (docs/observability.md). `std` only: no
+# attributes macro, no `log` bridge.
+tracing = { version = "0.1.44", optional = true, default-features = false, features = ["std"] }
 hex.workspace = true
 base64.workspace = true
 pem.workspace = true
@@ -323,6 +330,11 @@ libc = "0.2"
 [[example]]
 name = "interop-peer"
 path = "examples/interop-peer/interop-peer.rs"
+bench = false
+
+[[example]]
+name = "event-log-dump"
+path = "examples/event-log-dump/event-log-dump.rs"
 bench = false
 
 [[example]]

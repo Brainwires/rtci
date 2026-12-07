@@ -257,6 +257,8 @@ pub(crate) mod handler;
 pub mod identity;
 mod internal;
 mod object_model;
+/// The event log and plaintext capture of [`crate::observability`], on the connection.
+mod observability;
 /// webrtc-extensions 7: the pairs removed when the engine frees an unused candidate.
 mod pair_removal;
 pub mod priority;
@@ -1517,6 +1519,18 @@ impl RTCPeerConnection {
     pub fn set_local_description(
         &mut self,
         now: Instant,
+        local_description: RTCSessionDescription,
+    ) -> Result<()> {
+        crate::observability::enter_connection_span!(self);
+        let sdp_type = local_description.sdp_type;
+        let applied = self.set_local_description_unobserved(now, local_description);
+        self.observe_description(now, true, sdp_type, &applied);
+        applied
+    }
+
+    fn set_local_description_unobserved(
+        &mut self,
+        now: Instant,
         mut local_description: RTCSessionDescription,
     ) -> Result<()> {
         if self.peer_connection_state == RTCPeerConnectionState::Closed {
@@ -2041,8 +2055,11 @@ impl RTCPeerConnection {
         now: Instant,
         remote_description: RTCSessionDescription,
     ) -> Result<()> {
-        let is_answer = remote_description.sdp_type == RTCSdpType::Answer;
+        crate::observability::enter_connection_span!(self);
+        let sdp_type = remote_description.sdp_type;
+        let is_answer = sdp_type == RTCSdpType::Answer;
         let applied = self.set_remote_description_with_rollback(now, remote_description);
+        self.observe_description(now, false, sdp_type, &applied);
         if applied.is_ok() {
             self.discard_peer_identity_if_fingerprints_changed();
             // RFC 9429 section 5.11: "If the description is of type "answer" and there are

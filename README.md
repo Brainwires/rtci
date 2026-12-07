@@ -423,6 +423,7 @@ use rtci::peer_connection::sdp::RTCSessionDescription;
 use rtci::peer_connection::transport::RTCIceServer;
 use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
 use rtci::sansio::Protocol;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use bytes::BytesMut;
@@ -448,10 +449,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //   let answer = RTCSessionDescription::answer(answer_sdp)?;
     //   pc.set_remote_description(Instant::now(), answer)?;
 
-    // 3. You own the socket. Bind a concrete local address, the one you add as a host
-    //    candidate ("Feeding ICE Candidates"): `local_addr` below must be a local candidate's
-    //    address, and a socket bound to 0.0.0.0 reports 0.0.0.0:port, which none is.
-    let socket = UdpSocket::bind("192.168.1.100:0").await?;
+    // 3. You own the socket. Bind it to a concrete address of this host (here the program's
+    //    first argument, loopback by default), the one you add as a host candidate ("Feeding
+    //    ICE Candidates"): `local_addr` below must be a local candidate's address, and a
+    //    socket bound to 0.0.0.0 reports 0.0.0.0:port, which none is.
+    let host_ip: IpAddr = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
+        .parse()?;
+    let socket = UdpSocket::bind(SocketAddr::new(host_ip, 0)).await?;
     let local_addr = socket.local_addr()?;
     let mut buf = vec![0u8; 2000];
     const DEFAULT_TIMEOUT: Duration = Duration::from_secs(86400);
@@ -1096,6 +1102,8 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
   and every upstream test is accounted for
 - [Mutation testing](docs/mutation-testing.md) - The `mutants.yml` gate: how a cargo-mutants run is started and read,
   and how missed mutants are taken into the clause audit
+- [Observability](docs/observability.md) - `tracing` spans and events (feature `tracing`), the event log and its
+  format, and opt-in plaintext capture to pcapng for Wireshark
 - [OSS-Fuzz](docs/oss-fuzz.md) - The fuzzing tiers of `fuzz.yml` and the files an OSS-Fuzz enrolment submits
 - [Platforms](docs/platforms.md) and [memory safety](docs/memory-safety.md) - The targets CI builds and tests, and the `unsafe` inventory with what Miri and the sanitizers cover
 - [Security review brief](docs/security-review-brief.md) - Scope, threat model, attack surface, evidence and known
