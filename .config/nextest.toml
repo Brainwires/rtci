@@ -1,0 +1,12 @@
+# cargo-nextest (the suite jobs of .github/workflows/cargo.yml run the workspace with it, one
+# process per test, in parallel). Tests that bind fixed ports cannot run beside each other:
+# rtci-sctp's endpoint tests open UDP sockets on fixed loopback addresses (endpoint_test.rs,
+# `TestEndpoint::new`), and in parallel they fail with AddrInUse. They run one at a time here;
+# every other socket test binds port 0.
+
+[test-groups]
+fixed-ports = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(rtci-sctp) & test(/^endpoint::endpoint_test::/)'
+test-group = 'fixed-ports'
