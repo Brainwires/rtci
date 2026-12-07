@@ -1,0 +1,109 @@
+name: memory-safety
+
+# Miri and the sanitizers (roadmap #113, docs/memory-safety.md, scripts/memory-safety.sh): Miri
+# over the pure-Rust crates' unit tests in three groups, AddressSanitizer over every library
+# crate's unit tests, ThreadSanitizer over the stream driver. On the release gate only: a push to
+# a train, rel or release branch, or a dispatch; never on an ordinary pull request (CI time), and
+# only when Rust code, a manifest or this workflow changed. No schedule, by the CI rule.
+#
+# The unsafe hygiene gate (scripts/check-unsafe.py: every unsafe has a SAFETY comment, unsafe-free
+# crates forbid unsafe code) is Python only and runs on every pull request, in cargo.yml's
+# `test_inventory` job.
+on:
+  push:
+    branches: [ 'train/**', 'rel/**', 'release/**' ]
+    paths:
+      - '**.rs'
+      - '**/Cargo.toml'
+      - 'rust-toolchain*'
+      - 'scripts/memory-safety.sh'
+      - '.github/workflows/memory-safety.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned by date: Miri and the sanitizer flags are nightly-only, and a new nightly must not turn
+  # a train red on its own. Move it on purpose (one line), with the nightly's Miri available
+  # (https://rust-lang.github.io/rustup-components-history/).
+  NIGHTLY: nightly-2026-12-05
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  # Our Linux pool first, GitHub's ubuntu-latest when it is busy. No pull request reaches this
+  # workflow, so no fork pull request can reach our pools from it.
+  runners:
+    name: pick runners
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      plan: ${{ steps.pick.outputs.plan }}
+    steps:
+      - id: pick
+        uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
+        with:
+          jobs: miri_codecs=linux-x64 miri_rtp=linux-x64 miri_chunks=linux-x64 asan=linux-x64 tsan=linux-x64
+          vars: ${{ toJSON(vars) }}
+          runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
+
+  miri:
+    name: Miri (${{ matrix.group }})
+    needs: runners
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || 'ubuntu-latest' }}
+    if: github.event_name != 'pull_request_target' && !cancelled()
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { group: codecs, key: miri_codecs }
+          - { group: rtp, key: miri_rtp }
+          - { group: chunks, key: miri_chunks }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+          components: miri, rust-src
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest
+      - name: Miri over the ${{ matrix.group }} group's unit tests
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}
+        run: scripts/memory-safety.sh miri ${{ matrix.group }}
+
+  sanitizers:
+    name: ${{ matrix.name }}
+    needs: runners
+    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || 'ubuntu-latest' }}
+    if: github.event_name != 'pull_request_target' && !cancelled()
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 'AddressSanitizer (library unit tests)', key: asan, mode: asan }
+          - { name: 'ThreadSanitizer (stream driver)', key: tsan, mode: tsan }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+          components: rust-src
+      - name: ${{ matrix.name }}
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.NIGHTLY }}
+        run: scripts/memory-safety.sh ${{ matrix.mode }}
+      - name: Disk left after the build
+        if: always()
+        run: df -h

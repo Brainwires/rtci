@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Miri and the sanitizers over rtci's tests (roadmap #113, docs/memory-safety.md). The
+# memory-safety workflow runs it on a nightly toolchain pinned by date (NIGHTLY there); locally:
+#
+#   rustup toolchain install <nightly> --component miri,rust-src
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri codecs   # sdp, rtcp, shared, media
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri rtp      # rtp, sframe headers, crypto
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh miri chunks   # sctp and stun codecs
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh asan          # AddressSanitizer (x86_64 Linux)
+#   RUSTUP_TOOLCHAIN=<nightly> scripts/memory-safety.sh tsan          # ThreadSanitizer (x86_64 Linux)
+#
+# Miri runs the unit tests of the pure-Rust crates (each test in its own Miri process, in
+# parallel, through cargo-nextest). It cannot run foreign code, so the tests that reach ring or
+# aws-lc-rs (their C and assembly), the operating system's interface tables (rtci-shared's
+# `ifaces`) or real sockets are left out by the filters below; the crypto crates' own unsafe
+# code (rtci-crypto's erasure helpers, which read dead stack on purpose) is covered by the key
+# residue tests instead.
+#
+# AddressSanitizer (with LeakSanitizer) runs every library crate's unit tests, the stream
+# driver's included; the integration tests are left out because the key residue and erasure
+# tests measure the stack and the heap the sanitizer reshapes, and so is rtci-crypto's unit test
+# of the record paths' stack depth (`record_stack_erasure_tests`) for the same reason. ThreadSanitizer runs the stream
+# driver, the threaded part of rtci (tokio worker threads, socket tasks), with the standard
+# library rebuilt instrumented (`-Zbuild-std`, as ThreadSanitizer requires).
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+HOST=x86_64-unknown-linux-gnu
+
+run() {
+    echo "==> $*"
+    "$@"
+}
+
+miri() {
+    # Isolation off: a few tests read the wall clock (`SystemTime`). The engine's own clock is
+    # the caller's `Instant`, which Miri's isolated clock would also give.
+    export MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
+    run cargo miri setup
+    local nextest=(cargo miri nextest run --no-fail-fast --no-tests=fail)
+    case "$1" in
+        codecs)
+            run "${nextest[@]}" -p rtci-sdp --lib
+            run "${nextest[@]}" -p rtci-rtcp --lib
+            # Not `ifaces`: the interface tables come from the operating system (ioctl,
+            # getifaddrs, GetAdaptersAddresses), which Miri does not provide.
+            run "${nextest[@]}" -p rtci-shared --lib -E 'not test(/^ifaces::/)'
+            run "${nextest[@]}" -p rtci-media --lib
+            ;;
+        rtp)
+            run "${nextest[@]}" -p rtci-rtp --lib
+            # The header codec (RFC 9605 section 4.3) and its vectors; the AEAD and the key
+            # schedule call the crypto provider.
+            run "${nextest[@]}" -p rtci-sframe --lib -E 'test(/^header/)'
+            # The provider-neutral types (Secret, the constant-time comparison) and the erased
+            # stack's plumbing; the providers call ring's C.
+            run "${nextest[@]}" -p rtci-crypto --lib -E 'test(/^(tests|erased_stack)::/)'
+            ;;
+        chunks)
+            # The chunk and parameter codecs and the packet framing (RFC 9260 section 3); the
+            # association runs the cookie HMAC on the provider.
+            run "${nextest[@]}" -p rtci-sctp --lib -E 'test(/^(chunk|param|packet)::/)'
+            # The attribute codecs (RFC 8489 section 14); MESSAGE-INTEGRITY and the long-term
+            # credentials call the provider.
+            run "${nextest[@]}" -p rtci-stun --lib -E 'test(/^(addr|xoraddr|error_code|textattrs|uattrs|uri|fingerprint|attributes)::/)'
+            ;;
+        *)
+            echo "miri: unknown group '$1' (codecs, rtp, chunks)"
+            exit 2
+            ;;
+    esac
+}
+
+sanitizer_flags() {
+    # The sanitizer instruments rtci's Rust code and its Rust dependencies for the target; build
+    # scripts and proc macros (built for the host without `--target`'s flags) stay plain.
+    export RUSTFLAGS="-Zsanitizer=$1 -Cforce-frame-pointers=yes"
+    export RUSTDOCFLAGS="-Zsanitizer=$1"
+    export CARGO_INCREMENTAL=0
+}
+
+case "${1:-}" in
+    miri)
+        miri "${2:-}"
+        ;;
+    asan)
+        sanitizer_flags address
+        export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
+        run cargo test --no-fail-fast --target "$HOST" --lib \
+            -p rtci -p rtci-crypto -p rtci-datachannel -p rtci-dtls -p rtci-ice -p rtci-interceptor \
+            -p rtci-mdns -p rtci-media -p rtci-rtcp -p rtci-rtp -p rtci-sctp -p rtci-sdp \
+            -p rtci-sframe -p rtci-shared -p rtci-srtp -p rtci-stun -p rtci-turn -p rtci-stream-driver \
+            -- --skip record_stack_erasure_tests
+        ;;
+    tsan)
+        sanitizer_flags thread
+        export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=1:second_deadlock_stack=1}"
+        run cargo test --no-fail-fast -Zbuild-std --target "$HOST" -p rtci-stream-driver \
+            --lib --test task --test runtimes --test loopback
+        ;;
+    *)
+        sed -n '2,25p' "$0"
+        exit 2
+        ;;
+esac

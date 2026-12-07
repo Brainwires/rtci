@@ -62,8 +62,12 @@ static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct Recording;
 
+// SAFETY: every method hands the caller's arguments to `System` (or, for a block kept
+// back, frees nothing) and returns what `System` returns, so `System`'s `GlobalAlloc`
+// guarantees hold; the bookkeeping around it allocates nothing.
 unsafe impl GlobalAlloc for Recording {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's arguments, unchanged, under the same `GlobalAlloc` contract.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() && TRACKING.load(Ordering::SeqCst) {
             let slot = LIVE.iter().position(|(address, _)| {
@@ -117,6 +121,8 @@ unsafe impl GlobalAlloc for Recording {
                 }
             }
         }
+        // SAFETY: `ptr` and `layout` are the caller's, unchanged: a block `System` allocated
+        // with this layout, freed once.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

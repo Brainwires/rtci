@@ -38,6 +38,7 @@
 //! libwebrtc and the specifications, and the phases.
 
 #![warn(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
 // The only `unsafe` code is the calls into C APIs: rav1d's (`codec::av1`), and libdav1d's and
 // libvpx's loaded at run time (`codec::dav1d`, `codec::libvpx`).
 #![deny(unsafe_code)]

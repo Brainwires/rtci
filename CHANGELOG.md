@@ -73,6 +73,18 @@ merged"; the first definition of a label is the one that counts. -->
   regressions) and a `malloc_limit_mb = 512` options file. `docs/oss-fuzz.md`: the fuzzing
   tiers and how to build and submit the project. The project is not enrolled yet.
 
+### Fixed
+
+- rtci-shared (Windows): the interface enumeration's buffer for `GetAdaptersAddresses` is a
+  `Vec<u64>`, so the first `IP_ADAPTER_ADDRESSES` it holds is 8-byte aligned (a `Vec<u8>` only
+  promised alignment 1 before it was read as that structure); every unsafe block of the Windows
+  FFI now says why it is sound.
+- rtci-media: the audio buffer conversions (`Buffer` between layouts, `FromBytes` for `i16`) no
+  longer turn a `Vec<MaybeUninit<T>>` into a `Vec<T>` with `transmute` (a layout std does not
+  guarantee) or view bytes through raw pointers; the crate has no unsafe code. `from_bytes`
+  returns `Err(())` for a byte count that is not a whole number of frames, or zero channels,
+  where it used to panic.
+
 ### Documentation
 
 - README: a new first screen. What rtci is, its status (`0.x`, one maintainer, not externally
@@ -123,6 +135,10 @@ merged"; the first definition of a label is the one that counts. -->
 - `CONTRIBUTING.md` (reporting, what a change needs, the checks), `CODE_OF_CONDUCT.md`
   (Contributor Covenant 2.1), and issue forms for bugs and feature requests, with the security
   form linked from the issue chooser.
+- `docs/memory-safety.md`: the `unsafe` inventory per crate (generated and checked by
+  `scripts/check-unsafe.py`), what Miri and the sanitizers run and what they do not cover.
+  `docs/platforms.md`: the platform tier table (tested, builds, builds own code, unknown) and the
+  crates that build for wasm32-unknown-unknown.
 
 ### CI
 
@@ -151,6 +167,20 @@ merged"; the first definition of a label is the one that counts. -->
   since fixed, two costs since removed or accepted, and one shift at the threshold's size).
   `scripts/bench-noise.py` repeats the measurement from job logs.
   Performance: bench-7-sctp-gate-noise
+- Unsafe hygiene (roadmap #113): every `unsafe` block, `unsafe impl`, `unsafe extern` block and
+  `#[unsafe(...)]` attribute has a `// SAFETY:` comment and every `unsafe fn` a `# Safety`
+  section; the sixteen library crates without unsafe code `#![forbid(unsafe_code)]` and the four
+  with it `#![deny(unsafe_op_in_unsafe_fn)]`. `scripts/check-unsafe.py` (and its unit tests)
+  checks all of it, and the inventory in `docs/memory-safety.md`, in the Test inventory job.
+- memory-safety.yml (new; release gate only: a push to a `train/`, `rel/` or `release/` branch
+  that changes Rust code or a manifest, or a dispatch): Miri over the pure-Rust crates' unit
+  tests in three groups, AddressSanitizer over every library crate's unit tests,
+  ThreadSanitizer over the stream driver, on `nightly-2026-12-05` (`scripts/memory-safety.sh`).
+- platforms.yml (new; roadmap #109): every pull request that touches Rust code checks
+  wasm32-unknown-unknown (the crates that build there), x86_64-unknown-freebsd and
+  aarch64-linux-android (every crate's own code) in one Linux job; the release gate adds the
+  whole workspace natively on aarch64 Linux and for aarch64-apple-ios / x86_64-apple-ios
+  (`scripts/check-platforms.sh`).
 
 ## [0.6.9] - 2026-12-07
 

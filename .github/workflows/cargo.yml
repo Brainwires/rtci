@@ -349,6 +349,8 @@ jobs:
         run: python3 scripts/test_mutants_summary.py
       - name: Every criterion benchmark has a name of its own that starts with its crate (scripts/check-bench-names.py)
         run: python3 scripts/test_check_bench_names.py && python3 scripts/check-bench-names.py
+      - name: Every unsafe has a SAFETY comment; unsafe-free crates forbid unsafe code (docs/memory-safety.md)
+        run: python3 scripts/test_check_unsafe.py && python3 scripts/check-unsafe.py
 
   # The `chrome-defaults` feature makes `BehaviourProfile::default()` Chrome, and with it every
   # default of the setting engine, media engine and interceptor options. One job, not a test

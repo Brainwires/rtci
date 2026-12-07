@@ -1081,6 +1081,7 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 - [Mutation testing](docs/mutation-testing.md) - The `mutants.yml` gate: how a cargo-mutants run is started and read,
   and how missed mutants are taken into the clause audit
 - [OSS-Fuzz](docs/oss-fuzz.md) - The fuzzing tiers of `fuzz.yml` and the files an OSS-Fuzz enrolment submits
+- [Platforms](docs/platforms.md) and [memory safety](docs/memory-safety.md) - The targets CI builds and tests, and the `unsafe` inventory with what Miri and the sanitizers cover
 - [Security review brief](docs/security-review-brief.md) - Scope, threat model, attack surface, evidence and known
   limits for an external security review; [key erasure](docs/key-erasure.md) and
   [randomness](docs/randomness-audit.md) in detail; [SECURITY.md](SECURITY.md) for reporting a problem

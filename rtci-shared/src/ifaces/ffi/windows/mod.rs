@@ -28,6 +28,8 @@ const PREALLOC_ADAPTERS_LEN: usize = 15 * 1024;
 
 use crate::ifaces::{Interface, Kind, NextHop};
 
+// SAFETY: the declaration matches `GetAdaptersAddresses` in iphlpapi.h (Windows SDK): five
+// arguments of these widths, `ULONG` result, the `system` (stdcall / win64) calling convention.
 #[link(name = "iphlpapi")]
 unsafe extern "system" {
     pub fn GetAdaptersAddresses(
@@ -248,7 +250,16 @@ pub enum TunnelType {
     IpHttps = 15,
 }
 
+/// The IPv4 address of `unicast_addr`.
+///
+/// # Safety
+///
+/// `unicast_addr.address.lpSockaddr` must point to a readable, initialised `SOCKADDR_IN`
+/// (`is_ipv4_enabled` returned true for it).
 unsafe fn v4_socket_from_adapter(unicast_addr: &IpAdapterUnicastAddress) -> SocketAddrV4 {
+    // SAFETY: the caller guarantees `lpSockaddr` points to a `SOCKADDR_IN`; `SOCKADDR` and
+    // `SOCKADDR_IN` are both 16 bytes of plain integers, so the copy and the transmute read
+    // initialised memory of the right size, and `S_addr` is the union's only member.
     unsafe {
         let socket_addr = &unicast_addr.address;
 
@@ -266,7 +277,16 @@ unsafe fn v4_socket_from_adapter(unicast_addr: &IpAdapterUnicastAddress) -> Sock
     }
 }
 
+/// The IPv6 address, flow information and scope of `unicast_addr`.
+///
+/// # Safety
+///
+/// `unicast_addr.address.lpSockaddr` must point to a readable, initialised `SOCKADDR_IN6`
+/// (`is_ipv6_enabled` returned true for it).
 unsafe fn v6_socket_from_adapter(unicast_addr: &IpAdapterUnicastAddress) -> SocketAddrV6 {
+    // SAFETY: the caller guarantees `lpSockaddr` points to a whole `SOCKADDR_IN6` (28 bytes,
+    // integers only), which is copied out; `Byte` and `sin6_scope_id` read union members that
+    // are plain bytes and integers, valid for any bit pattern.
     unsafe {
         let socket_addr = &unicast_addr.address;
 
@@ -284,45 +304,62 @@ unsafe fn v6_socket_from_adapter(unicast_addr: &IpAdapterUnicastAddress) -> Sock
     }
 }
 
-unsafe fn local_ifaces_with_buffer(buffer: &mut Vec<u8>) -> io::Result<()> {
-    unsafe {
-        let mut length = buffer.capacity() as u32;
+/// Fills `buffer`'s capacity with the adapter list of `GetAdaptersAddresses`, growing it until
+/// the list fits. `buffer`'s length stays 0: the list is read through `buffer.as_ptr()`.
+///
+/// The buffer holds `u64`s so the first `IP_ADAPTER_ADDRESSES` (8-byte aligned: it holds
+/// pointers and 64-bit fields) is aligned; a `Vec<u8>` only promises alignment 1.
+fn local_ifaces_with_buffer(buffer: &mut Vec<u64>) -> io::Result<()> {
+    let mut length = u32::try_from(buffer.capacity() * mem::size_of::<u64>()).unwrap_or(u32::MAX);
 
-        let ret_code = GetAdaptersAddresses(
+    // SAFETY: `buffer.as_mut_ptr()` is valid for writes of `capacity * 8 >= length` bytes, and
+    // `length` is a live `u32` the call updates; the other arguments are plain values.
+    let ret_code = unsafe {
+        GetAdaptersAddresses(
             AF_UNSPEC as u32,
             0,
             ptr::null_mut(),
-            buffer.as_mut_ptr(),
+            buffer.as_mut_ptr().cast::<u8>(),
             &mut length,
-        );
-        match ret_code {
-            ERROR_SUCCESS => Ok(()),
-            ERROR_ADDRESS_NOT_ASSOCIATED => Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "An address has not yet been associated with the network endpoint.",
-            )),
-            ERROR_BUFFER_OVERFLOW => {
-                buffer.reserve_exact(length as usize);
+        )
+    };
+    match ret_code {
+        ERROR_SUCCESS => Ok(()),
+        ERROR_ADDRESS_NOT_ASSOCIATED => Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "An address has not yet been associated with the network endpoint.",
+        )),
+        ERROR_BUFFER_OVERFLOW => {
+            // The length is 0, so this makes the capacity at least `length` bytes.
+            buffer.reserve_exact((length as usize).div_ceil(mem::size_of::<u64>()));
 
-                local_ifaces_with_buffer(buffer)
-            }
-            ERROR_INVALID_PARAMETER => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "One of the parameters is invalid.",
-            )),
-            ERROR_NOT_ENOUGH_MEMORY => Err(io::Error::other(
-                "Insufficient memory resources are available to complete the operation.",
-            )),
-            ERROR_NO_DATA => Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "No addresses were found for the requested parameters.",
-            )),
-            _ => Err(io::Error::other("Some Other Error Occurred.")),
+            local_ifaces_with_buffer(buffer)
         }
+        ERROR_INVALID_PARAMETER => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "One of the parameters is invalid.",
+        )),
+        ERROR_NOT_ENOUGH_MEMORY => Err(io::Error::other(
+            "Insufficient memory resources are available to complete the operation.",
+        )),
+        ERROR_NO_DATA => Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "No addresses were found for the requested parameters.",
+        )),
+        _ => Err(io::Error::other("Some Other Error Occurred.")),
     }
 }
 
+/// The interfaces of the adapter list at `adapter_addr`.
+///
+/// # Safety
+///
+/// `adapter_addr` must be null or the head of a list `GetAdaptersAddresses` wrote that is still
+/// alive: every `next`, `first_unicast_address` and `lpSockaddr` pointer in it is null or valid.
 unsafe fn map_adapter_addresses(mut adapter_addr: *const IpAdapterAddresses) -> Vec<Interface> {
+    // SAFETY: the caller guarantees every non-null pointer followed here points into the live
+    // list `GetAdaptersAddresses` wrote; each is checked for null before it is dereferenced, and
+    // an address is converted only after `is_ipv4_enabled` / `is_ipv6_enabled` read its family.
     unsafe {
         let mut adapter_addresses = Vec::new();
 
@@ -370,14 +407,14 @@ unsafe fn map_adapter_addresses(mut adapter_addr: *const IpAdapterAddresses) -> 
 
 /// Query the local system for all interface addresses.
 pub fn ifaces() -> Result<Vec<Interface>, ::std::io::Error> {
-    let mut adapters_list = Vec::with_capacity(PREALLOC_ADAPTERS_LEN);
-    unsafe {
-        local_ifaces_with_buffer(&mut adapters_list)?;
+    let mut adapters_list: Vec<u64> =
+        Vec::with_capacity(PREALLOC_ADAPTERS_LEN / mem::size_of::<u64>());
+    local_ifaces_with_buffer(&mut adapters_list)?;
 
-        Ok(map_adapter_addresses(
-            adapters_list.as_ptr() as *const IpAdapterAddresses
-        ))
-    }
+    // SAFETY: `local_ifaces_with_buffer` succeeded, so the buffer holds the list
+    // `GetAdaptersAddresses` wrote (its pointers point into the buffer, which outlives the
+    // walk), starting at the buffer's 8-byte aligned first byte.
+    Ok(unsafe { map_adapter_addresses(adapters_list.as_ptr().cast::<IpAdapterAddresses>()) })
 }
 
 /// The local IPv6 addresses the operating system reports as RFC 4941 temporary addresses:
@@ -418,7 +455,14 @@ pub fn deprecated_ipv6_addresses() -> io::Result<Vec<std::net::Ipv6Addr>> {
     ))
 }
 
+/// Whether `unicast_addr` holds an IPv4 address.
+///
+/// # Safety
+///
+/// `unicast_addr.address.lpSockaddr` must point to a readable `SOCKADDR` when `length` is
+/// non-zero.
 unsafe fn is_ipv4_enabled(unicast_addr: &IpAdapterUnicastAddress) -> bool {
+    // SAFETY: the caller guarantees `lpSockaddr` is readable; only its family field is read.
     unsafe {
         if unicast_addr.length != 0 {
             let socket_addr = &unicast_addr.address;
@@ -431,7 +475,14 @@ unsafe fn is_ipv4_enabled(unicast_addr: &IpAdapterUnicastAddress) -> bool {
     }
 }
 
+/// Whether `unicast_addr` holds an IPv6 address.
+///
+/// # Safety
+///
+/// `unicast_addr.address.lpSockaddr` must point to a readable `SOCKADDR` when `length` is
+/// non-zero.
 unsafe fn is_ipv6_enabled(unicast_addr: &IpAdapterUnicastAddress) -> bool {
+    // SAFETY: the caller guarantees `lpSockaddr` is readable; only its family field is read.
     unsafe {
         if unicast_addr.length != 0 {
             let socket_addr = &unicast_addr.address;
@@ -451,9 +502,11 @@ mod tests {
 
     fn convert_ipv6_address(ip: Ipv6Addr, scope_id: u32, flowinfo: u32) -> SocketAddrV6 {
         // The Windows structure stores IPv6 addresses as network-order bytes.
+        // SAFETY: `SOCKADDR_IN6` is integers and unions of integers: all zero is valid.
         let mut socket: SOCKADDR_IN6 = unsafe { mem::zeroed() };
         socket.sin6_family = AF_INET6 as u16;
         socket.sin6_flowinfo = flowinfo;
+        // SAFETY: writes to union members of plain bytes and integers.
         unsafe {
             *socket.sin6_addr.u.Byte_mut() = ip.octets();
             *socket.u.sin6_scope_id_mut() = scope_id;
@@ -464,12 +517,13 @@ mod tests {
                 lpSockaddr: (&mut socket as *mut SOCKADDR_IN6).cast(),
                 iSockaddrLength: mem::size_of::<SOCKADDR_IN6>() as i32,
             },
-            // All enum fields have a valid zero discriminant; unused pointers
+            // SAFETY: all enum fields have a valid zero discriminant; unused pointers
             // remain null. The conversion only reads the address field.
             ..unsafe { mem::zeroed() }
         };
 
-        // The backing socket stays alive throughout the actual conversion.
+        // SAFETY: `lpSockaddr` points to `socket`, a whole `SOCKADDR_IN6` that stays alive
+        // throughout the conversion.
         unsafe { v6_socket_from_adapter(&adapter) }
     }
 
