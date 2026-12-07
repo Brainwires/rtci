@@ -23,6 +23,7 @@ no known production deployments outside the maintainer's own projects.
 - [Relationship to webrtc-rs](#relationship-to-webrtc-rs)
 - [Install](#install)
 - [Quick start: a data channel with a browser](#quick-start-a-data-channel-with-a-browser)
+- [Security](#security)
 - [Why sans-I/O](#why-sans-io)
 - [Crypto providers](#crypto-providers)
 - [Sans-I/O Event Loop Pattern](#sans-io-event-loop-pattern)
@@ -238,6 +239,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 ```
+
+## Security
+
+What can be checked in this repository:
+
+- **DTLS 1.3 and 1.2.** DTLS 1.3 (RFC 9147) is offered first, with DTLS 1.2 as the fallback; a
+  peer connection offers only AEAD cipher suites by default. Finished messages, cookies, binders and the SRTP
+  and STUN authentication tags are compared in constant time (`rtci_crypto::constant_time_eq`, on
+  `subtle`); record sequence numbers stop at 2^48 - 1, and SRTP refuses packets past a master
+  key's lifetime. Secret keys are erased when dropped, and tests measure it on the heap and on
+  the stack ([docs/key-erasure.md](docs/key-erasure.md)). An application that requires
+  post-quantum key exchange sets `SettingEngineBuilder::with_require_post_quantum_key_exchange`:
+  DTLS 1.3 with a hybrid group, or no handshake.
+- **Fuzzing.** 167 cargo-fuzz targets in 16 fuzz crates, among them stateful targets for DTLS,
+  SCTP, ICE, TURN, mDNS, SRTP, SFrame, data channels and a whole peer connection. The release
+  gate of `.github/workflows/fuzz.yml` builds and runs every target; `scripts/check-fuzz-registry.py`
+  fails CI when a target is not built or not run; committed crash inputs are replayed by
+  `cargo test`. The OSS-Fuzz project files are in [`oss-fuzz/`](oss-fuzz/); the project is not
+  enrolled in OSS-Fuzz yet.
+- **Dependencies.** `cargo deny` checks advisories, licences and sources on every pull request
+  (`.github/workflows/audit.yml`).
+- **Published advisories.**
+
+  | Advisory | Affected | Fixed in |
+  | --- | --- | --- |
+  | [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 |
+  | [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 |
+
+- **Supported versions.** 0.6.x from 0.6.9 receives fixes; older releases do not
+  ([SECURITY.md](SECURITY.md#supported-versions)).
+- **Not done.** There has been no external security audit; the checks above are the project's own.
+  [docs/security-review-brief.md](docs/security-review-brief.md) sets out the scope, threat model
+  and known limits for one.
+
+**Reporting a vulnerability:** privately, through GitHub's
+[private vulnerability reporting](https://github.com/Brainwires/rtci/security/advisories/new), not
+in a public issue. [SECURITY.md](SECURITY.md) says what to include and what to expect.
 
 ## Why sans-I/O
 

@@ -92,6 +92,9 @@ merged"; the first definition of a label is the one that counts. -->
   show Chromium, Firefox and WebKit (Playwright 1.64.1) negotiating DTLS 1.3 with rtci; which key
   exchange group each settles on was not recorded. The README and `docs/interop.md` now say that
   and no more, until the browser cells (CI, below) record the group.
+- README: a Security section with what can be checked in the repository (DTLS 1.3 / 1.2
+  hardening, the fuzzing gate, dependency checks), the published advisories, the supported
+  versions, that no external audit has been done, and how to report a vulnerability.
 
 ### CI
 
