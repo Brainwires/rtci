@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+<!-- The link definitions of the rtci releases live here, before the first section, so that
+the released sections below stay byte for byte what their tags have
+(scripts/check-changelog-released.py). A release adds its line here. The webrtc-rs 0.20.x
+definitions at the end of the file belong to the upstream entries under "Upstream changes
+merged"; the first definition of a label is the one that counts. -->
+
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.8...HEAD
+[0.6.8]: https://github.com/Brainwires/rtci/compare/v0.6.7...v0.6.8
+[0.6.7]: https://github.com/Brainwires/rtci/compare/v0.6.6...v0.6.7
+[0.6.6]: https://github.com/Brainwires/rtci/compare/v0.6.5...v0.6.6
+[0.6.5]: https://github.com/Brainwires/rtci/compare/v0.6.4...v0.6.5
+[0.6.4]: https://github.com/Brainwires/rtci/compare/v0.6.3...v0.6.4
+[0.6.3]: https://github.com/Brainwires/rtci/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/Brainwires/rtci/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/Brainwires/rtci/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/Brainwires/rtci/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/Brainwires/rtci/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/Brainwires/rtci/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/Brainwires/rtci/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/Brainwires/rtci/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/Brainwires/rtci/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/Brainwires/rtci/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Brainwires/rtci/releases/tag/v0.1.0
+[0.22.0+brainwires.6]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.5...v0.22.0+brainwires.6
+[0.22.0+brainwires.5]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.4...v0.22.0+brainwires.5
+[0.22.0+brainwires.4]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.3...v0.22.0+brainwires.4
+[0.22.0+brainwires.3]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.2...v0.22.0+brainwires.3
+[0.22.0+brainwires.2]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.1...v0.22.0+brainwires.2
+[0.22.0+brainwires.1]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.6...v0.22.0+brainwires.1
+[0.21.1+brainwires.6]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.5...v0.21.1+brainwires.6
+[0.21.1+brainwires.5]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.4...v0.21.1+brainwires.5
+[0.21.1+brainwires.4]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.3...v0.21.1+brainwires.4
+[0.21.1+brainwires.3]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.2...v0.21.1+brainwires.3
+[0.21.1+brainwires.2]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.1...v0.21.1+brainwires.2
+[0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
+
 ## [Unreleased]
 
 ## [0.6.8] - 2026-12-05

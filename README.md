@@ -917,12 +917,12 @@ cd rtci-sctp/fuzz && cargo fuzz run --debug-assertions endpoint_handle_datagrams
 
 This project follows [Semantic Versioning](https://semver.org/):
 
-- **Patch** (`0.x.Y`): Bug fixes and internal improvements with no public API changes.
-- **Minor** (`0.X.0`): Backwards-compatible additions or deprecations to the public API.
-- **Major** (`X.0.0`): Breaking changes to the public API.
-
-While the version is `0.x`, the minor version acts as the major: a minor bump may include breaking changes. Once
-`1.0.0` is released, full semver stability guarantees apply.
+- **While `0.x`**: the minor (`0.X.0`) may break the public API; a patch (`0.x.Y`) never breaks it and may
+  add to it (0.6.6 added `RTCStatsReport::tls_group`, 0.6.7 `with_prefer_post_quantum_1024`, 0.6.8
+  `MockRuntime::deterministic` and `NackGeneratorBuilder::with_repeat_interval`). Each release's CHANGELOG
+  entry says which it is, and the SemVer Check job compares every published crate with the last tag.
+- **From `1.0.0`**: a patch (`x.y.Z`) is fixes only, a minor (`x.Y.0`) backwards-compatible additions or
+  deprecations, a major (`X.0.0`) breaking changes.
 
 Pre-release versions are published with the following suffixes, in order of increasing stability:
 
