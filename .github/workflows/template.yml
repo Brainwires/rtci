@@ -92,6 +92,10 @@ jobs:
           tar xzf "$archive" -C "$RUNNER_TEMP/bin" cargo-generate
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Generate a project from the template
+        # cargo-generate fills the authors placeholder from $USER and stops when it is unset, as it
+        # is on GitHub's hosted runners.
+        env:
+          USER: ci
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/rtci-app-ci"
