@@ -95,6 +95,12 @@ merged"; the first definition of a label is the one that counts. -->
 - README: a Security section with what can be checked in the repository (DTLS 1.3 / 1.2
   hardening, the fuzzing gate, dependency checks), the published advisories, the supported
   versions, that no external audit has been done, and how to report a vulnerability.
+- The public files no longer point at the maintainer's private working notes: every
+  `handoff/...` path is gone from the docs, the audit tables, code comments and scripts (the
+  facts they supported stay, with their CI run ids), "coordinator" reads "maintainer", and the
+  open-MUST table's last column is "of them being worked on". Downstream product names are left
+  only where they name a test configuration (the `parolnet` chain of the capacity instrument);
+  elsewhere they read "a downstream application". Released CHANGELOG sections are unchanged.
 
 ### CI
 

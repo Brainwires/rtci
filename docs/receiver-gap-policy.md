@@ -129,7 +129,7 @@ whatever is missing before it, which is rule 3. That receiver is `rtci-video`'s
 
 ## Measured
 
-In `tests/capacity_cap_video_rtc2rtc.rs` (and ParolNet's simulation it is ported from) the
+In `tests/capacity_cap_video_rtc2rtc.rs` (and a downstream simulation it is ported from) the
 receiver used `SampleBuilder::new(256, ..)` when that had no time bound. When packets went
 missing for good (a pacer that discarded queued media at a rate drop), the picture stayed frozen
 for about 8.6 s: the time 256 packets took to arrive at the floor rate, after which the builder

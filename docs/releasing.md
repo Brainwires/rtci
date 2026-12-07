@@ -354,7 +354,7 @@ Nothing is rolled back: the crates already published stay published.
 - **The rename, for dependents**: announce the `rtci` crates with the migration table of
   `docs/rename.md` ("For dependents": crate names and versions, `use` paths, feature
   references, `RUST_LOG` targets, or a `package =` rename on the dependent's side) in the
-  GitHub release text and to the known dependents (ParolNet, the Denext binding). Their git
+  GitHub release text and to the known downstream dependents. Their git
   dependencies on the old repository URL keep working through GitHub's redirect, but should
   move to the crates.io release.
 - **The repository**: the rename and the detach of steps 4 and 8 are done; check that the

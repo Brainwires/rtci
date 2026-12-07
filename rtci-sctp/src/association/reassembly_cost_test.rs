@@ -459,8 +459,7 @@ fn a_cumulative_tsn_jump_looks_at_no_stream_without_a_candidate_orphan() -> Resu
 /// insertion grows dearer: after perf-1 the indexes added for later passes (a byte-sum treap and
 /// a cut set per message, the per-message facts) made every fragment remove its key from the
 /// treap before putting it in and rewrite every index of its message, and the bench went from
-/// 398 µs to 3.14 ms at 4,096 fragments with no test noticing
-/// (`handoff/sctp-reassembly-regression.md`). Bounded here, per case:
+/// 398 µs to 3.14 ms at 4,096 fragments with no test noticing. Bounded here, per case:
 ///
 /// * tree nodes entered (`aug_tree::visits`). DATA keeps its runs in a map of runs and needs no
 ///   byte sums (every removal is at an end of a run): none for unordered DATA, one per

@@ -6,7 +6,7 @@
 //! up. A key left in a dead frame is not erased: the next value built over that frame and
 //! moved into the heap carries it in bytes no field owns (padding, the payload of a `None`,
 //! the unused arm of a union), and the heap frees that block unerased. Two such leaks were
-//! seen on Windows (handoff notes of the train-35 DTLS rows: an exporter output carried by an
+//! seen on Windows (the train-35 DTLS rows: an exporter output carried by an
 //! `Option<Instant>`, an AES-CCM write key by a 692-byte buffer); this measures the source.
 //!
 //! How it measures. Each step of an association runs on a worker thread of its own whose

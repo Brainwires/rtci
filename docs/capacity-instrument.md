@@ -19,7 +19,7 @@ documentation; this page says how the instrument is used and what it found.
 |---|---|---|
 | unit tests, determinism | the figures' and the statistics' arithmetic; the same seed twice gives the same figures | every `cargo test`, every platform |
 | tripwires | each cell of the pull-request ensemble against the recorded baseline | the `capacity_instrument` job (release build) |
-| requirements the engine meets | picture, freeze and audio in ParolNet's chain, 300 runs | the same job |
+| requirements the engine meets | picture, freeze and audio in the `parolnet` chain, 300 runs | the same job |
 | a requirement met, too large for the job; requirements at the bound | the outage without the pacer; picture and freeze without the pacer; 300 runs each | on demand: `-- --ignored on_demand_` |
 | requirements the engine does not meet | `known_limit_*`: ignored, with the measured share in the attribute | they fail when run: `-- --ignored known_limit_` |
 | the audio guard | no run of the default chain's reference cells ends with a flow left ceased by the circuit breaker or its audio silent (`ensemble_requirement_no_flow_is_left_ceased_and_audio_is_alive_at_the_end`) | the same job, on every pull request since the circuit breaker's rules were corrected (breaker-1; before, 8.9 % of runs ended so) |
@@ -43,9 +43,9 @@ violating (exact binomial: a tree at 5 % passes with probability 0.951, a tree a
 630 runs: the reference cell (default chain, the receiver with the 300 ms bound) 60, the
 receiver without a bound 40, the pacer-less chain 40 and 20, both directions capped 30 and 20,
 the queue at 100 and 1000 ms and 5 % loss on the reverse path 12 each, the outage 20 and 20,
-ParolNet's chain 20, 3 % loss on the forward path with no change of capacity 12 and 12 (default
-chain, ParolNet's: the guard that ordinary loss is repaired and asks for no key frames) and, for
-ParolNet's three requirement tests, 300. A run costs 1.7 to 7.4 s of one
+the `parolnet` chain 20, 3 % loss on the forward path with no change of capacity 12 and 12 (default
+chain, the `parolnet` one: the guard that ordinary loss is repaired and asks for no key frames) and, for
+the `parolnet` chain's three requirement tests, 300. A run costs 1.7 to 7.4 s of one
 core (measured on hosted runners). Measured (hosted run 45516163858, the job's steps on master
 687ac4a7): the ensemble 5 min 14 s, the whole job 8 min 49 s with the release build; allow
 twelve minutes, and twice that on a slow hosted runner (the same 2000-run measurement took
@@ -53,9 +53,9 @@ twelve minutes, and twice that on a slow hosted runner (the same 2000-run measur
 (`expect: fail` runs): with the pacer's pause removed the tripwire `discards` > 0 fails in every
 cell of the default chain (60 of 60 runs in the reference cell where the baseline has 0 of 1000)
 and the picture tripwires of the receiver without a bound in 40 of 40 (45516199691); with
-retransmissions not rate limited the picture and freeze requirements of ParolNet's chain fail
+retransmissions not rate limited the picture and freeze requirements of the `parolnet` chain fail
 (49 and 95 of 300 runs, at most 21 allowed) and 37 tripwires with them (45516206263). At this size the job notices: a requirement that
-ParolNet's chain stops meeting (a share of 10 % fails with 0.95); in every other cell a gross
+the `parolnet` chain stops meeting (a share of 10 % fails with 0.95); in every other cell a gross
 regression (a threshold that a tenth of the baseline was beyond fails once a quarter to 40 % of
 the runs are beyond it; in the reference cell that is a picture about a second older); a flow
 ceased by the circuit breaker or a peer that leaves Connected where the baseline had none; a run
@@ -293,7 +293,7 @@ Requirements on master, by cell:
 | default chain, reference receiver | MISSED: 100 % (oldest picture 9.0 s in the median) | MISSED: 100 % (8.7 s) | met since breaker-1: 0 of 1000 (was 8.9 %: audio ceased by the circuit breaker and never restarted) | |
 | default chain, receiver without a bound | MISSED: 100 % (8.3 s) | MISSED: 27.2 % (29.1 % with breaker-1: the calls whose audio was dead froze less) | met since breaker-1: 0 of 1000 (was 8.9 %) | |
 | pacer-less chain, reference receiver | at the bound: 7.0 % (4.2 to 11.4) | at the bound: 5.5 % (3.1 to 9.6) | met: 0 of 200 | |
-| ParolNet's chain, reference receiver | met: 0 of 200 (1.33 s) | met: 0 of 200 | met: 0 of 200 | |
+| the `parolnet` chain, reference receiver | met: 0 of 200 (1.33 s) | met: 0 of 200 | met: 0 of 200 | |
 | both directions capped, default chain | MISSED: 100 % (20.4 s; 8.5 % never back) | MISSED: 100 % | 2.5 % | |
 | both directions capped, pacer-less | MISSED: 32 % (28.5 % never back) | MISSED: 32 % | met | |
 | outage, default chain | | | | MISSED: 67 % |
@@ -303,7 +303,7 @@ Master against v0.1.0: nothing moved in the default chain (oldest picture 9.00 a
 the share of the old freeze over 2 s 27.2 against 29.6 %). Train 26 against the master before
 it, per seed: picture -0.03 +-0.04 s, the target under the cap +7.1 +-1.6 kbit/s, 15 to 25 s
 after it +27 +-13 kbit/s, audio and circuit breaker unchanged in the default chain; in
-ParolNet's chain 8.8 +-1.1 more audio packets lost at the drop (20.3 to 29.1, 0.18 s of audio),
+the `parolnet` chain 8.8 +-1.1 more audio packets lost at the drop (20.3 to 29.1, 0.18 s of audio),
 which breaks the merge-point rule's audio margin, and in the pacer-less chain the target 15 to
 25 s after the cap is 46 +-16 kbit/s lower.
 
@@ -316,7 +316,7 @@ default chain (oldest picture 7.9 s in the median, per seed -1.22 +-0.05 s), too
 freeze over 2 s with the receiver without a bound from 272 to 15 of 1000 runs (that requirement
 is now met there; the picture on the screen is still 7.2 s old), and did not slow the
 recovery after the cap: the target 15 to 25 s after it moved by -0.1 +-17 kbit/s in the default
-chain, +14 +-20 without the pacer and -30 +-23 in ParolNet's chain, the time to recover the rate
+chain, +14 +-20 without the pacer and -30 +-23 in the `parolnet` chain, the time to recover the rate
 by +0.03 +-0.31, -0.17 +-0.22 and +0.31 +-0.24 s. The merge-point rule holds. The picture
 requirement is still missed in every run of the default chain, and the audio is still left dead
 in 8.9 %.
@@ -362,7 +362,7 @@ seeds 1 to 200 of that tree (45608102463). Its RTCP rows are as measured before 
 | both capped: audio gap over 1 s; packets lost | 2; 63.6 | 6; 69.0 (+5.4 +-7.7) | 2; 64.8 (+1.3 +-4.0) | 0; 82.1 (default 61.6: +20.5 +-3.8) |
 | both capped: time to recover; over 20 s | 16.61; 2 | 16.30 (-0.31 +-0.31); 1 | 16.56 (-0.05 +-0.28); 1 | 15.06 (default 16.52: -1.47 +-0.46); 0 |
 
-A hand-built chain (ParolNet's, `parolnet`) takes no profile: 52.6 kbit/s of RTCP open, 68.8
+A hand-built chain (`parolnet`) takes no profile: 52.6 kbit/s of RTCP open, 68.8
 under the cap.
 
 - **Default.** The picture is about 8 s old at its worst, one call in eight needs more than

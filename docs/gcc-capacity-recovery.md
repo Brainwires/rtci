@@ -1,7 +1,7 @@
 # Congestion control after a capacity cap lifts
 
 Measured on `conf/gcc-1-cap-recovery` (and on the release, v0.22.0+brainwires.6) with the
-TWCC-driven GCC (`rtci-interceptor/src/gcc/twcc_gcc`, no pacer: ParolNet's chain), in ParolNet's
+TWCC-driven GCC (`rtci-interceptor/src/gcc/twcc_gcc`, no pacer: the `parolnet` chain), in a downstream application's
 simulation `m1::the_estimate_follows_a_cap_that_comes_and_goes` and in its port
 `tests/capacity_cap_video_rtc2rtc.rs`. A finding for the congestion-control work; nothing here
 is changed yet.
@@ -25,7 +25,7 @@ the estimate at the moment the path opens:
   to 0.5 Mbit/s.
 
 The cut happens when the estimate has climbed back to the link's capacity before the cap goes.
-ParolNet trace, first bad commit `ee4217b2` (per 100 ms: time, cap, target kbit/s | GCC
+a downstream trace, first bad commit `ee4217b2` (per 100 ms: time, cap, target kbit/s | GCC
 over/normal/under, loss % | caller's packets sent video/RTX/audio/RTCP, dropped at the queue the
 same, queue ms):
 
@@ -58,7 +58,7 @@ brainwires.5 asked for every lost packet every 100 ms without limit, its retrans
 reported loss over 10% until about 29 s, and the estimate was still climbing (250 kbit/s) when the
 cap went. With requests a round trip apart (RFC 4588 6.3, since `ee4217b2`) the loss ends about
 six seconds earlier and the estimate reaches the capacity before the cap goes. Removing the round
-trip between requests on the release restored 1.03 to 1.06 Mbit/s in ParolNet's simulation,
+trip between requests on the release restored 1.03 to 1.06 Mbit/s in a downstream simulation,
 which confirms the timing; it is not a fix (the RFC asks for that wait).
 
 ## The draft

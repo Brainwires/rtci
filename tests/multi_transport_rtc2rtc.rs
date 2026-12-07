@@ -4443,7 +4443,7 @@ fn the_others_do_not_wait_for_a_ticket_that_does_not_come() -> Result<()> {
     Ok(())
 }
 
-/// The peer connection resumes in DTLS 1.3 only (coordinator decision after review F3, F6).
+/// The peer connection resumes in DTLS 1.3 only (maintainer decision after review F3, F6).
 /// With DTLS 1.2 only on both sides no transport takes part: none asks for a ticket, offers
 /// or resumes a session, and none waits. With a DTLS 1.2-only server and a client that has
 /// the session on, the client's transports take part, the first handshake comes out DTLS

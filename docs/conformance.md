@@ -112,8 +112,7 @@ behaviour profiles cite) and the citations below re-checked at c048ba6a (2026-11
 register of the maintainers' draft work, contradictions included, is
 [conformance/draft-work.md](conformance/draft-work.md); defects found in the specifications and
 their upstream state are in [conformance/spec-issues.md](conformance/spec-issues.md). Erratum
-drafts for the entries below are written and not filed (`handoff/errata/` in the coordinator's
-working area).
+drafts for the entries below are written and not filed.
 
 | Clause | Ground | The default | The RFC form | On the wire | Test |
 |---|---|---|---|---|---|
@@ -165,7 +164,7 @@ passed on, both give the same order.
 3. **Standards work: none found.** RFC 6184's errata are 3318 (Verified, section 8.1), 4713 and
    4714 (Rejected, sections 8.1 and 8.2.2): none on section 7.2. No bis draft. Checked in
    `errata.json` and the datatracker on 2026-11-27 and again on 2026-11-29 (draft-work.md
-   row 16). Erratum draft written, not filed: `handoff/errata/erratum-rfc6184-7.2.2.md`.
+   row 16). An erratum is drafted, not filed.
 4. **The literal RFC form:** `MediaEngine::set_h264_literal_pdon(true)` (`h264.literal-pdon`),
    read by `MediaEngine::h264_depacketizer` and `RTCRtpReceiver::h264_depacketizer`; in
    `rtci-rtp`, `H264DeinterleavingBuffer::with_literal_pdon(true)`. `BehaviourProfile::StrictRfc`
@@ -212,8 +211,8 @@ default `true`).
 3. **Standards work: none found.** No erratum on RFC 9429 or on RFC 8829, which it obsoletes and
    which has the same text (`errata.json` 2026-11-27, re-checked 2026-11-29); no bis draft;
    `rtcweb-wg/jsep` unchanged since 2023-09-24, with no issue on it (draft-work.md row 13,
-   spec-issues.md row 2). Erratum draft written, not filed:
-   `handoff/errata/erratum-rfc9429-5.3.1.md`.
+   spec-issues.md row 2). An erratum is drafted, not
+   filed.
 4. **The literal RFC form:** `with_answer_offered_formats_only(false)`
    (`jsep.answer-offered-formats-only`), the default up to 0.2.x: every other registered media
    format is added after the offered ones. `BehaviourProfile::StrictRfc` selects it.
@@ -252,7 +251,7 @@ sent in that window). Constant-size flows get the same s under both forms.
    2026-11-29); no bis or successor draft (datatracker, 2026-11-29: RFC 8083 came from
    draft-ietf-avtcore-rtp-circuit-breakers, AVTCORE; the RMCAT working group has concluded)
    (draft-work.md row 17). Because the rule is deliberate, a note to the AVTCORE working group
-   is drafted rather than an erratum, not sent: `handoff/errata/avtcore-note-rfc8083-3-packet-size.md`.
+   is drafted rather than an erratum, not sent.
 4. **The literal RFC form:** `DefaultInterceptorOptions::circuit_breaker_packet_size` /
    `CircuitBreakerBuilder::with_packet_size(PacketSize::LastFrames)` (`cb.packet-size`).
    `BehaviourProfile::StrictRfc` selects it.

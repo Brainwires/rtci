@@ -162,7 +162,7 @@ def render(rows: list[dict[str, str]], classes: dict[str, dict[str, str]]) -> st
         + ", ".join(f"{by_verdict[v]} {v}" for v in OPEN)
         + ".",
         "",
-        "| Class | Meaning | Rows | of them owned by a running agent |",
+        "| Class | Meaning | Rows | of them being worked on |",
         "|---|---|---|---|",
     ]
     for cls, meaning in CLASSES.items():

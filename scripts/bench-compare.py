@@ -25,7 +25,7 @@ and decides, per benchmark:
 A benchmark the base does not have is not compared with the base, so it is not guarded until a
 base has it: every branch of a release cycle may measure it as new against a base from before
 it was added (the SCTP benches of perf-1 went from 398 µs to 3.14 ms and then 3.75 ms over three
-runs, each "new"; `handoff/sctp-reassembly-regression.md`). `benches/recorded-figures.toml`
+runs, each "new"). `benches/recorded-figures.toml`
 records the figure such a benchmark had on a given kind of runner (operating system and
 machine), and a ``new`` benchmark with a figure recorded for this kind of runner is compared
 with it: ``slower`` (by ``recorded``) when the head's median exceeds the figure by more than

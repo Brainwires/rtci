@@ -7,8 +7,8 @@
 #   bash scripts/dev/lal-ci.sh call    # the 5 % loss call twin over 40 seeds, engine logs on failure
 #
 # `mut` runs the lost-address tests at the branch head and at each mutation commit through
-# scripts/dev/run-at-commits.sh. The head must pass; each mutant must fail (see
-# handoff/lost-address-and-loss.md for which test each one breaks):
+# scripts/dev/run-at-commits.sh. The head must pass; each mutant must fail (the rows
+# each one breaks):
 #
 #   mut/lost-address-v2-1  TURN links through a lost address left       RFC8656-8-2, RFC8445-5.1.1.4-3
 #   mut/lost-address-v2-2  the release from a lost address retransmitted RFC8656-8-2
