@@ -33,8 +33,9 @@ const MAX_PACKETS: usize = 2048;
 /// - bit 7: the playout-delay extension `(min, max)` is `(0, len % 64)` tens of ms.
 ///
 /// After every packet the key-frame request and the statistics are polled, so the policy's
-/// transitions run under every arrival pattern.
-pub fn frame_assembly(mut data: &[u8]) {
+/// transitions run under every arrival pattern. `start` is the clock's origin (the target's
+/// `Instant::now()`; the pipeline reads no clock of its own).
+pub fn frame_assembly(mut data: &[u8], start: Instant) {
     let Some((&selector, rest)) = data.split_first() else {
         return;
     };
@@ -46,7 +47,6 @@ pub fn frame_assembly(mut data: &[u8]) {
         3 => Codec::H264,
         _ => Codec::H265,
     };
-    let start = Instant::now();
     let mut now = start;
     let mut pipeline = ReceivePipeline::new(codec, now, ReceiveConfig::default());
     let mut timestamp: u32 = 0;

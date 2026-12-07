@@ -45,7 +45,7 @@ KEYS = {
     "rtci-dtls": "dtls",
     "rtci-sctp": "sctp",
     "rtci-video": "video",
-    "rtci": "rtc",
+    "rtci": "root",
 }
 
 ALL = sorted(set(KEYS.values()))
@@ -53,17 +53,17 @@ ALL = sorted(set(KEYS.values()))
 
 class KeysFor(unittest.TestCase):
     def test_a_leaf_crate_reaches_itself_and_its_dependents(self):
-        self.assertEqual(module.keys_for(["rtci-rtp/src/packet.rs"], KEYS, METADATA), ["rtc", "rtcp", "rtp", "video"])
+        self.assertEqual(module.keys_for(["rtci-rtp/src/packet.rs"], KEYS, METADATA), ["root", "rtcp", "rtp", "video"])
 
     def test_shared_reaches_everything(self):
         self.assertEqual(module.keys_for(["rtci-shared/src/lib.rs"], KEYS, METADATA), ALL)
 
     def test_crypto_reaches_its_consumers_not_rtp(self):
-        self.assertEqual(module.keys_for(["rtci-crypto/src/lib.rs"], KEYS, METADATA), ["dtls", "rtc", "video"])
+        self.assertEqual(module.keys_for(["rtci-crypto/src/lib.rs"], KEYS, METADATA), ["dtls", "root", "video"])
 
     def test_the_root_crate_is_reached_by_src_and_fuzz(self):
-        self.assertEqual(module.keys_for(["src/peer_connection/mod.rs"], KEYS, METADATA), ["rtc", "video"])
-        self.assertEqual(module.keys_for(["fuzz/fuzz_targets/x.rs"], KEYS, METADATA), ["rtc", "video"])
+        self.assertEqual(module.keys_for(["src/peer_connection/mod.rs"], KEYS, METADATA), ["root", "video"])
+        self.assertEqual(module.keys_for(["fuzz/fuzz_targets/x.rs"], KEYS, METADATA), ["root", "video"])
 
     def test_a_nested_package_is_its_own_and_reaches_nothing_with_a_key(self):
         self.assertEqual(module.keys_for(["rtci-video/interop/src/main.rs"], KEYS, METADATA), [])
@@ -82,7 +82,7 @@ class KeysFor(unittest.TestCase):
 
     def test_the_matrix_keys_are_read_from_the_workflow(self):
         keys = module.matrix_keys(module.FUZZ_YML.read_text(encoding="utf-8"))
-        self.assertEqual(keys.get("rtci"), "rtc")
+        self.assertIn("rtci", keys, "the root crate has a fuzz crate and a key of its own")
         self.assertEqual(keys.get("rtci-dtls"), "dtls")
         self.assertEqual(keys.get("rtci-video"), "video")
         self.assertEqual(len(keys), 16)

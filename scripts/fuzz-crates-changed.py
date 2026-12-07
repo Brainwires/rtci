@@ -2,12 +2,12 @@
 """Which fuzz crates a change reaches.
 
 Reads changed paths (one per line) on stdin and prints a JSON list of the ``key`` values of
-``.github/workflows/fuzz.yml``'s matrix (``dtls``, ``sctp``, ``rtc``, ...) whose crate the change
-reaches: the crate whose directory a path is under, and every workspace crate that depends on
+``.github/workflows/fuzz.yml``'s matrix (``dtls``, ``sctp``, the root crate's key, ...) whose
+crate the change reaches: the crate whose directory a path is under, and every workspace crate that depends on
 it (transitively, from ``cargo metadata --no-deps``: a change to ``rtci-shared`` reaches every
 crate; ``rtci-crypto`` reaches the crates that forward its provider features and the engine).
-The ``rtci`` crate's own fuzz crate (``./fuzz``, key ``rtc``) is reached by ``src/``, ``fuzz/``
-and by any crate it depends on. Every key is printed when a path is global (this script, the
+The ``rtci`` crate's own fuzz crate (``./fuzz``, under the key the matrix gives it) is reached
+by ``src/``, ``fuzz/`` and by any crate it depends on. Every key is printed when a path is global (this script, the
 workflow, ``oss-fuzz/``, the root ``Cargo.toml``, ``Cargo.lock``, ``rust-toolchain*``), when
 ``--all`` is given (a dispatch, or a file list that could not be read), or when ``cargo
 metadata`` fails. Paths outside every crate (docs, other scripts) reach nothing.
