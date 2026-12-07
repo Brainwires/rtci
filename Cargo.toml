@@ -200,7 +200,7 @@ include = [
 ]
 
 [package.metadata.docs.rs]
-features = ["crypto-ring", "crypto-aws-lc-rs", "pem", "turn-tls-webpki-roots"]
+features = ["crypto-ring", "crypto-aws-lc-rs", "ecdsa-rfc6979", "pem", "turn-tls-webpki-roots"]
 
 [features]
 default = ["crypto-ring"]

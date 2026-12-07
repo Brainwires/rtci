@@ -68,6 +68,8 @@
 //! that re-exports it. `rtci-interceptor`'s `GccInterceptor` and jitter buffer are built
 //! with them.)
 
+#![warn(missing_docs)]
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, Ident, ImplItem, ItemImpl, Type, parse_macro_input};

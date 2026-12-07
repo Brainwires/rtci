@@ -17,6 +17,8 @@
 //! provider's ML-KEM-768 (the X25519MLKEM768 hybrid key exchange; ring has no ML-KEM) is
 //! RustCrypto's `ml-kem`, whose decapsulation key erases itself when dropped.
 
+#![warn(missing_docs)]
+
 mod algorithm;
 mod erased_stack;
 mod error;
