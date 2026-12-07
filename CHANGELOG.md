@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.9...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.10...HEAD
+[0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/Brainwires/rtci/compare/v0.6.8...v0.6.9
 [0.6.8]: https://github.com/Brainwires/rtci/compare/v0.6.7...v0.6.8
 [0.6.7]: https://github.com/Brainwires/rtci/compare/v0.6.6...v0.6.7
@@ -44,9 +45,11 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+## [0.6.10] - 2026-12-07
+
 ### Security
 
-- pause/resume interceptor (security review I-3, Informational): the map of when each remote
+- pause/resume interceptor (hardening): the map of when each remote
   SSRC was last heard from took SSRCs from the peer's RTP and RTCP without a bound (an opt-in
   interceptor, from the authenticated peer). It holds at most 1024 sources (the RTCP session's
   member bound); an overflow keeps the requesters of the local streams, the only entries the
@@ -237,7 +240,7 @@ merged"; the first definition of a label is the one that counts. -->
   Performance: ci-capacity-compare-quick
 - The sctp shard of the bench comparison is kept as it is, on measurement: on unchanged SCTP
   code its separations stay at least 7 points under the threshold over the confirmation rounds,
-  and the 11 failures the testing audit counted were real differences between the trees (layout,
+  and the 11 failures counted in the CI history were real differences between the trees (layout,
   since fixed, two costs since removed or accepted, and one shift at the threshold's size).
   `scripts/bench-noise.py` repeats the measurement from job logs.
   Performance: bench-7-sctp-gate-noise
