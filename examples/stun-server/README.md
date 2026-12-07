@@ -55,7 +55,7 @@ in the configuration's ICE servers. The host needs UDP and TCP 3478 open inbound
 
 ## What it answers
 
-Binding requests only: a success response with XOR-MAPPED-ADDRESS, SOFTWARE and FINGERPRINT;
+Binding requests only: a success response with SOFTWARE, XOR-MAPPED-ADDRESS and FINGERPRINT;
 420 (Unknown Attribute) for a request with a comprehension-required attribute it does not know
 (RFC 5780's CHANGE-REQUEST among them: no NAT behaviour discovery). Anything else is dropped
 without an answer: input that is not STUN, indications, responses, other methods (TURN's

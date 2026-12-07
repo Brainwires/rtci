@@ -59,7 +59,7 @@
 //! A STUN server answers a source address it cannot verify, so a spoofed request turns it
 //! into a reflector. This one never answers anything but a well-formed request, never copies
 //! the request's attributes into its answer (only their types, in a 420), and keeps its
-//! success response to header + XOR-MAPPED-ADDRESS + SOFTWARE + FINGERPRINT (at most 60
+//! success response to header + SOFTWARE + XOR-MAPPED-ADDRESS + FINGERPRINT (at most 60
 //! bytes with the default SOFTWARE, for a request of at least 20). What it can add is a limit
 //! on how often one source is answered: [`BindingServer::handle_limited`] consults a
 //! [`RateLimiter`] (such as [`PerSourceRateLimiter`], a token bucket per source) before it
@@ -274,20 +274,20 @@ impl BindingServer {
         source: SocketAddr,
         algorithm: Option<IntegrityAlgorithm>,
     ) -> Option<Vec<u8>> {
-        let mut setters: Vec<Box<dyn Setter + '_>> = vec![
-            Box::new(BINDING_SUCCESS),
-            Box::new(request.transaction_id),
-            Box::new(XorMappedAddress {
-                ip: canonical_ip(source.ip()),
-                port: source.port(),
-            }),
-        ];
+        // SOFTWARE before XOR-MAPPED-ADDRESS, the order of RFC 5769's sample responses (any order
+        // is valid; only MESSAGE-INTEGRITY and FINGERPRINT must come last).
+        let mut setters: Vec<Box<dyn Setter + '_>> =
+            vec![Box::new(BINDING_SUCCESS), Box::new(request.transaction_id)];
         if let Some(software) = &self.software {
             setters.push(Box::new(TextAttribute::new(
                 ATTR_SOFTWARE,
                 software.clone(),
             )));
         }
+        setters.push(Box::new(XorMappedAddress {
+            ip: canonical_ip(source.ip()),
+            port: source.port(),
+        }));
         if let (Some(algorithm), Some(credentials)) = (algorithm, &self.credentials) {
             setters.push(integrity(algorithm, credentials));
         }

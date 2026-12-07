@@ -187,7 +187,7 @@ fn test_software_can_be_turned_off_and_is_bounded() {
     );
 }
 
-/// The success response is header, XOR-MAPPED-ADDRESS, SOFTWARE and FINGERPRINT whatever the
+/// The success response is header, SOFTWARE, XOR-MAPPED-ADDRESS and FINGERPRINT whatever the
 /// request carries: a large request is not echoed back, and the largest answer (IPv6, the
 /// default SOFTWARE) is 60 bytes.
 #[test]

@@ -166,7 +166,7 @@ pub fn message_roundtrip(data: &[u8]) {
 /// framer (the rate limiter takes time, which an oracle has none of; its unit tests cover it).
 /// Oracles: no panic; nothing but a Binding request is answered; an answer is a Binding
 /// success or error response of the request's transaction with a valid FINGERPRINT; a success
-/// is never larger than header, XOR-MAPPED-ADDRESS, SOFTWARE, integrity and FINGERPRINT (96
+/// is never larger than header, SOFTWARE, XOR-MAPPED-ADDRESS, integrity and FINGERPRINT (96
 /// bytes), an error never larger than the request plus 64 bytes (no reflection
 /// amplification); the same input gets the same answer.
 pub fn server_handle_datagram(data: &[u8]) {
