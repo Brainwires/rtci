@@ -29,6 +29,7 @@ FUZZ_CRATES=(
     rtci-media
     rtci-shared
     rtci-sframe
+    rtci-video
     rtci
 )
 

@@ -158,6 +158,21 @@ pub(crate) fn conn_handle_datagrams(
         return;
     }
     let mut now = start;
+    // Oracle (security review F-2): whatever the peer sent, an association holds read keys
+    // for at most four epochs: the handshake's, 0-RTT's until the peer's application data,
+    // and two application epochs (the one announced by a KeyUpdate and the one before it).
+    let read_epochs_bounded = |endpoint: &mut Endpoint, remote: &SocketAddr| {
+        if let Some(v13) = endpoint
+            .connection_mut(remote)
+            .and_then(|conn| conn.v13.as_deref())
+        {
+            assert!(
+                v13.read_epoch_count() <= 4,
+                "{} read epochs held",
+                v13.read_epoch_count()
+            );
+        }
+    };
     let exchange = |client: &mut Endpoint, server: &mut Endpoint, now: Instant| {
         while let Some(transmit) = client.poll_transmit() {
             let _ = server.read(now, client_addr, None, transmit.message);
@@ -165,6 +180,8 @@ pub(crate) fn conn_handle_datagrams(
         while let Some(transmit) = server.poll_transmit() {
             let _ = client.read(now, server_addr, None, transmit.message);
         }
+        read_epochs_bounded(client, &server_addr);
+        read_epochs_bounded(server, &client_addr);
     };
     for _ in 0..(rounds % 8) {
         exchange(&mut client, &mut server, now);
@@ -182,9 +199,30 @@ pub(crate) fn conn_handle_datagrams(
             (&mut server, &mut client, client_addr, server_addr)
         };
         match (flags >> 1) & 7 {
-            // The bytes as they are.
+            // The bytes as they are. Oracle (security review F-1, F-3, F-4): a datagram that
+            // starts with a plaintext record never fails an association that is past its
+            // hellos (RFC 9147 section 5.1: nothing of the peer's is unprotected from then on,
+            // so such a record is anyone's and is dropped). Only a plaintext first record is
+            // judged: what follows one is also unauthenticated, and a datagram that begins
+            // with a unified header is left to the record layer's own checks.
             0 | 1 => {
+                let unfailed_past_hellos = |endpoint: &mut Endpoint| {
+                    endpoint
+                        .connection_mut(&receiver_remote)
+                        .and_then(|conn| conn.v13.as_deref())
+                        .is_some_and(|v13| v13.past_hellos_for_fuzzing() && !v13.failed)
+                };
+                let plaintext_first = payload
+                    .first()
+                    .is_some_and(|first| !crate::dtls13::record::is_unified_header(*first));
+                let guarded = plaintext_first && unfailed_past_hellos(receiver);
                 let _ = receiver.read(now, receiver_remote, None, BytesMut::from(payload));
+                if guarded {
+                    assert!(
+                        unfailed_past_hellos(receiver),
+                        "a plaintext record failed an association past its hellos"
+                    );
+                }
             }
             // Protected under the sender's keys: content type and content from the input.
             2..=4 => {

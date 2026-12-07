@@ -531,9 +531,19 @@ pub(crate) struct Conn13 {
     /// The flight has been sent again, at once, for such a report: not again before its
     /// timer fires or a new flight replaces it.
     resent_for_too_big: bool,
+    /// The flight has been sent again for an unauthenticated request: a plaintext ACK, or a
+    /// repeat of a hello in the clear after the hellos, either of which anyone who can put
+    /// the peer's address on a datagram can send. Not again before the timer fires or a new
+    /// flight replaces it, and never out of the flight's budget of retransmissions (F-3).
+    resent_for_unauthenticated: bool,
     handshake_started: Option<Instant>,
     /// The peer repeated a flight this side has answered: the answer is sent again.
     peer_retransmitted: bool,
+    /// An unauthenticated record (a plaintext ACK, a repeated hello in the clear after the
+    /// hellos) asked for the flight again: answered at the next `drive`, once per timer
+    /// interval ([`Self::resend_flight_unauthenticated`]), unless the peer's own repeat
+    /// (`peer_retransmitted`) draws the flight in that same `drive`.
+    flight_asked_unauthenticated: bool,
     /// Application data has arrived ahead of the peer's Finished, and the flight has been
     /// sent again for it.
     early_data_seen: bool,
@@ -680,8 +690,10 @@ impl Conn13 {
             handshake_mtu: cfg.maximum_transmission_unit,
             datagram_limit: cfg.maximum_transmission_unit,
             resent_for_too_big: false,
+            resent_for_unauthenticated: false,
             handshake_started: None,
             peer_retransmitted: false,
+            flight_asked_unauthenticated: false,
             early_data_seen: false,
             answered: None,
             received_records: vec![],
@@ -978,6 +990,13 @@ impl Conn13 {
         self.next_receive_seq
     }
 
+    /// Whether the hellos are over for this side ([`Self::past_hellos`]): the fuzz oracle
+    /// "a plaintext record never fails an association past its hellos" (F-1, F-3, F-4).
+    #[cfg(any(fuzzing, test))]
+    pub(crate) fn past_hellos_for_fuzzing(&self) -> bool {
+        self.past_hellos()
+    }
+
     /// Reads the handshake fragments `content` as from a record numbered `number` that
     /// deprotected (`authenticated`) or arrived in the clear, past the record layer: for the
     /// tests of what reassembly holds. Whether a fragment of it was kept, or the alert it
@@ -1179,6 +1198,7 @@ impl Conn13 {
     /// Sends a new flight of the handshake, which replaces the one before it.
     pub(crate) fn send_flight(&mut self, mut flight: Flight) -> Result<()> {
         self.resent_for_too_big = false;
+        self.resent_for_unauthenticated = false;
         self.transmit(&mut flight)?;
         self.flight = Some(flight);
         // RFC 9147 section 7: what was received of the peer's flight is answered by this
@@ -1239,26 +1259,98 @@ impl Conn13 {
         };
         flight.retransmissions += 1;
         flight.first_sent = None;
+        // A transmission of the flight: an unauthenticated request may draw it once more
+        // before the next (as after the timer).
+        self.resent_for_unauthenticated = false;
         let result = self.transmit(&mut flight);
         self.flight = Some(flight);
         result
+    }
+
+    /// Sends the flight again for a request nobody has authenticated: a plaintext ACK (RFC
+    /// 9147 section 7.1: a client that has the ServerHello and can read nothing else of the
+    /// flight sends an empty one, in epoch 0 when it has no keys), or a repeat of a hello in
+    /// the clear once the hellos are over (section 5.8.1: a repeated flight says the answer to
+    /// it was lost). Anyone who can put the peer's address on a datagram can send either, so
+    /// the request is treated as the retransmission timer firing early: at most once until the
+    /// timer fires or a new flight goes out, out of the timer's budget rather than the flight's
+    /// (`maximum_retransmit_number`), which a flood of forgeries used to spend (F-3). A
+    /// HelloRetryRequest is not sent again this way (it is answered to a repeated ClientHello
+    /// in the hello state itself, section 5.1). Called from [`Self::drive`], after a repeat the
+    /// peer authenticated has had its say: the plaintext ServerHello of a server's repeated
+    /// flight arrives with the flight's protected records, and the one retransmission those
+    /// draw (`peer_retransmitted`) is the answer to both.
+    fn resend_flight_unauthenticated(&mut self) -> Result<()> {
+        if self.resent_for_unauthenticated || self.failed || self.closed {
+            return Ok(());
+        }
+        let Some(mut flight) = self
+            .flight
+            .take_if(|flight| flight.kind != FlightKind::HelloRetryRequest)
+        else {
+            return Ok(());
+        };
+        self.resent_for_unauthenticated = true;
+        flight.first_sent = None;
+        let result = self.transmit(&mut flight);
+        self.flight = Some(flight);
+        result
+    }
+
+    /// Takes an ACK that arrived in the clear (epoch 0). It is nobody's word: it acknowledges
+    /// nothing (an acknowledgement cannot be taken back, section 7.2, so a forged one would
+    /// keep the records it names from ever being sent again), and it asks for the flight once
+    /// (see [`Self::resend_flight_unauthenticated`]) when it is the empty ACK of section 7.1
+    /// or names a plaintext record of the flight (the ServerHello the client has while the
+    /// rest did not arrive). Anything else in it is ignored, a malformed one with it.
+    fn handle_unauthenticated_ack(&mut self, content: &[u8]) {
+        let numbers = match decode_ack(content) {
+            Ok(numbers) => numbers,
+            Err(err) => {
+                debug!("discarded malformed plaintext ACK: {err}");
+                return;
+            }
+        };
+        let names_flight = self.flight.as_ref().is_some_and(|flight| {
+            flight
+                .sent
+                .iter()
+                .any(|(number, ..)| number.epoch == 0 && numbers.contains(number))
+        });
+        if numbers.is_empty() || names_flight {
+            debug!("<- plaintext ACK: the flight again, once");
+            self.flight_asked_unauthenticated = true;
+        }
+    }
+
+    /// Whether `content`, the handshake fragments of a plaintext record read after the
+    /// hellos, repeats the peer's hello (the message type the peer's role sends in the clear,
+    /// with a message_seq already taken): RFC 9147 section 5.8.1, the peer sent its flight
+    /// again, so the answer may have been lost. Nothing else in the record is looked at: no
+    /// fragment of it is buffered or dispatched.
+    fn repeats_a_hello(&self, content: &[u8]) -> bool {
+        let hello = if self.is_client {
+            SERVER_HELLO
+        } else {
+            CLIENT_HELLO
+        };
+        HandshakeFragment::parse_all(content).is_ok_and(|fragments| {
+            fragments.iter().any(|fragment| {
+                fragment.handshake_type == hello && fragment.message_seq < self.next_receive_seq
+            })
+        })
     }
 
     /// Takes an ACK: the bytes that went out in the records it names are acknowledged and
     /// are not sent again (RFC 9147 section 7.2). `ack_epoch` is the epoch of the record
     /// that carried it, which bounds what it can acknowledge (section 7).
     fn handle_ack(&mut self, ack_epoch: u64, content: &[u8]) -> std::result::Result<(), Refusal> {
-        let numbers = match decode_ack(content) {
-            Ok(numbers) => numbers,
-            Err(err) if ack_epoch == 0 => {
-                debug!("discarded malformed plaintext ACK: {err}");
-                return Ok(());
-            }
-            Err(err) => return Err(decode_error(err)),
-        };
+        // A plaintext ACK is anyone's: [`Self::handle_unauthenticated_ack`].
+        debug_assert!(ack_epoch > 0, "an epoch-0 ACK is never the peer's word");
+        let numbers = decode_ack(content).map_err(decode_error)?;
         // RFC 9147 section 7: during the handshake an ACK travels in an epoch no lower than
-        // the records it names, so a plaintext one cannot acknowledge protected records.
-        // After it the epochs of the two directions move apart, and there is no such order.
+        // the records it names. After it the epochs of the two directions move apart, and
+        // there is no such order.
         let numbers: Vec<RecordNumber> = numbers
             .into_iter()
             .filter(|number| number.epoch <= ack_epoch || ack_epoch >= EPOCH_APPLICATION)
@@ -1443,14 +1535,21 @@ impl Conn13 {
                 .min(self.cfg.maximum_retransmit_interval);
         }
 
+        let asked_unauthenticated = std::mem::take(&mut self.flight_asked_unauthenticated);
         if std::mem::take(&mut self.peer_retransmitted)
             && self.flight.as_ref().is_some_and(|flight| {
                 flight.kind == FlightKind::HelloRetryRequest
                     || flight.retransmissions < self.cfg.maximum_retransmit_number
             })
         {
-            // RFC 9147 section 5.8.1: the peer sent its flight again, so ours was lost.
+            // RFC 9147 section 5.8.1: the peer sent its flight again, so ours was lost. This
+            // one transmission also answers an unauthenticated request read with it (the
+            // plaintext ServerHello that heads a server's repeated flight).
             self.retransmit_handshake_flight()?;
+        } else if asked_unauthenticated {
+            // A plaintext ACK or a repeated hello in the clear, nobody's word: the flight once
+            // per timer interval, out of no budget (F-3).
+            self.resend_flight_unauthenticated()?;
         }
 
         if self.established && self.established_at.is_none() {
@@ -1568,6 +1667,7 @@ impl Conn13 {
             if flight.timer.is_some_and(|at| now >= at) {
                 expired = true;
                 self.resent_for_too_big = false;
+                self.resent_for_unauthenticated = false;
                 flight.timer = None;
                 flight.retransmissions += 1;
                 flight.first_sent = None;
@@ -1696,8 +1796,24 @@ impl Conn13 {
         let number = RecordNumber { epoch: 0, sequence };
         match content_type {
             CONTENT_TYPE_HANDSHAKE => {
-                // Unprotected handshake messages are the hellos, and they come first.
-                if self.peer_uses_keys && self.established {
+                // Unprotected handshake messages are the hellos, and they come first. After
+                // them nothing of the peer's handshake travels in the clear (RFC 9147 section
+                // 5.1), so a plaintext handshake record is not the peer's: it is dropped
+                // without reaching the handshake, as DTLS 1.2 drops an out-of-place epoch-0
+                // message (`expects_handshake_type`; RFC 6347 section 4.1.2.7). One complete
+                // forged message at the expected message_seq used to be dispatched, and ended
+                // the handshake with unexpected_message (F-1). A repeat of the peer's hello
+                // still says the peer may not have this side's answer (section 5.8.1): the
+                // flight goes out again, once per timer interval, as for a plaintext ACK.
+                if self.past_hellos() {
+                    if self.repeats_a_hello(fragment) {
+                        debug!(
+                            "<- a repeated hello in the clear after the hellos: the flight again"
+                        );
+                        self.flight_asked_unauthenticated = true;
+                    } else {
+                        debug!("discarded an unprotected handshake record after the hellos");
+                    }
                     return Ok(());
                 }
                 match self.read_handshake_record(number, fragment, false) {
@@ -1727,9 +1843,16 @@ impl Conn13 {
                 }
             }
             CONTENT_TYPE_ALERT => {
-                // An unprotected alert is the peer's word only until it has shown that it
-                // holds the handshake keys: from then on anyone else's.
-                if self.peer_uses_keys || self.established {
+                // An unprotected alert is the peer's word in the hello states only (a server
+                // with no suite in common answers a ClientHello with a plaintext
+                // handshake_failure; a client answers a HelloRetryRequest it cannot take).
+                // After the hellos the peer has the handshake keys and sends its alerts under
+                // them (RFC 8446 section 6, RFC 9147 section 4), so a plaintext one is anyone
+                // else's: ignored, where it used to fail the association (F-4). OpenSSL and
+                // BoringSSL honour it; nothing requires that, and RFC 6347 section 4.1.2.7
+                // lets an invalid unprotected record go.
+                if self.past_hellos() {
+                    debug!("discarded an unprotected alert after the hellos");
                     return Ok(());
                 }
                 if let [_level, description] = fragment
@@ -1744,13 +1867,40 @@ impl Conn13 {
                 Ok(())
             }
             CONTENT_TYPE_ACK => {
-                if self.peer_uses_keys {
+                // A plaintext ACK has two legitimate senders: a server acknowledging fragments
+                // of a ClientHello before its ServerHello (RFC 9147 section 7, to a client
+                // still waiting for the ServerHello), and a client that has the ServerHello
+                // but no keys yet for the rest of the flight (section 7.1: the empty ACK, to a
+                // server waiting for the client's flight). Once the peer has shown it holds
+                // keys, or the client has the ServerHello, nothing of the peer's is in epoch
+                // 0. Either way it is nobody's word: `handle_unauthenticated_ack` acknowledges
+                // nothing and asks for the flight once per timer interval (F-3).
+                if self.peer_uses_keys
+                    || self.established
+                    || (self.is_client && self.state != HandshakeState::ClientWaitServerHello)
+                {
                     return Ok(());
                 }
-                self.handle_ack(0, fragment)
+                self.handle_unauthenticated_ack(fragment);
+                Ok(())
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether the hellos are over for this side: the client has taken the ServerHello (not
+    /// a HelloRetryRequest, which the second ClientHello and the ServerHello still answer in
+    /// the clear), the server has sent its first flight after the ClientHello, or the peer has
+    /// shown that it holds keys. From then on "all remaining handshake messages" are protected
+    /// (RFC 9147 section 5.1), and so are the peer's alerts and ACKs: an unprotected record is
+    /// not the peer's.
+    fn past_hellos(&self) -> bool {
+        self.peer_uses_keys
+            || self.established
+            || !matches!(
+                self.state,
+                HandshakeState::ClientWaitServerHello | HandshakeState::ServerWaitClientHello
+            )
     }
 
     fn read_ciphertext(
@@ -2135,6 +2285,13 @@ impl Conn13 {
                 }
                 continue;
             }
+            // The only handshake messages that travel in the clear are the hellos (RFC 9147
+            // section 5.1). A fragment of any other type in an unprotected record is nobody's:
+            // it is not held (a reading of it would take a place among the bounded readings
+            // of the message), not counted as a repeat, and not dispatched (F-1).
+            if !authenticated && !matches!(fragment.handshake_type, CLIENT_HELLO | SERVER_HELLO) {
+                continue;
+            }
             // RFC 9147 section 5.2: an older message is discarded, a later one queued.
             if fragment.message_seq < self.next_receive_seq {
                 outcome.repeated = true;
@@ -2345,10 +2502,20 @@ impl Conn13 {
     }
 
     /// Whether a refusal of an unprotected message is better not acted on: a message that
-    /// does not parse can be a forgery, and answering it with a fatal alert would let anyone
-    /// end the handshake. A message that parses and is refused for what it says is answered.
+    /// does not parse, or a hello the state does not expect (a ClientHello at a client, a
+    /// ServerHello at a server), can be a forgery, and answering it with a fatal alert would
+    /// let anyone end the handshake (F-1). A message that parses and is refused for what it
+    /// says is answered, and so is a second HelloRetryRequest: RFC 8446 section 4.1.4 says
+    /// the client "MUST abort the handshake with an "unexpected_message" alert", and it is
+    /// told apart from an out-of-place hello by its error.
     fn forgives_plaintext(&self, refusal: &Refusal) -> bool {
-        refusal.alert == alert::DECODE_ERROR
+        match refusal.alert {
+            alert::DECODE_ERROR => true,
+            alert::UNEXPECTED_MESSAGE => {
+                matches!(refusal.error, Error::ErrUnhandledContextType)
+            }
+            _ => false,
+        }
     }
 
     // ------------------------------------------------------------------------------------
@@ -2563,7 +2730,27 @@ impl Conn13 {
             + 1;
         self.install_read_epoch(epoch, next.as_ref())?;
         self.remote_traffic_secret = Some(next);
+        // At most two application read epochs: the one announced and the one before it,
+        // kept until a record under the new keys arrives (RFC 9147 section 8). The refusal
+        // of a KeyUpdate under old keys (`on_post_handshake_message`) already holds the
+        // number there; this is the bound itself, whatever path installs an epoch (F-2). The
+        // handshake epoch stays as long as its own deadline keeps it.
+        self.read
+            .retain(|read| read.epoch < EPOCH_APPLICATION || read.epoch.saturating_add(1) >= epoch);
         Ok(())
+    }
+
+    /// How many epochs this side holds read keys for: the fuzz oracle of F-2 (the handshake
+    /// epoch, at most two application epochs, and 0-RTT's until the peer's application data).
+    #[cfg(any(fuzzing, test))]
+    pub(crate) fn read_epoch_count(&self) -> usize {
+        self.read.len()
+    }
+
+    /// The epochs this side holds read keys for, in the order they were installed.
+    #[cfg(test)]
+    pub(crate) fn read_epochs_for_test(&self) -> Vec<u64> {
+        self.read.iter().map(|read| read.epoch).collect()
     }
 
     /// Sends a NewConnectionId with `connection_ids` for the peer to use in records to this
@@ -2700,6 +2887,22 @@ impl Conn13 {
             }
             KEY_UPDATE => {
                 let update_requested = parse_key_update(body)?;
+                // RFC 9147 section 8: a sender "MUST NOT send records with the new keys or
+                // send a new KeyUpdate until the previous KeyUpdate has been acknowledged",
+                // and once it has been it uses the new keys. A KeyUpdate under keys older
+                // than the newest this side reads is therefore one the peer sent in breach of
+                // that, or anyone's who holds an old key: it is refused rather than given yet
+                // another read epoch. Each one used to install fresh keys, a replay window and
+                // a copy of the traffic secret, without bound (security review F-2).
+                if self.read.iter().any(|read| read.epoch > self.message_epoch) {
+                    return Err(refuse(
+                        alert::UNEXPECTED_MESSAGE,
+                        Error::Other(
+                            "a KeyUpdate under old keys after a KeyUpdate announced new ones"
+                                .to_owned(),
+                        ),
+                    ));
+                }
                 self.awaiting_peer_key_update = false;
                 self.advance_read_keys()
                     .map_err(|err| refuse(alert::INTERNAL_ERROR, err))?;

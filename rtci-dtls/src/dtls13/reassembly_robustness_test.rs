@@ -86,9 +86,11 @@ fn first_plaintext_record(datagram: &[u8]) -> (u64, Vec<u8>) {
 /// record itself), and the handshake waited for a message that never came (S13 c). RFC 9147
 /// section 5.5 lets a receiver check retransmitted bytes and abort on a change; for an
 /// unprotected fragment, which anyone can send, that would let anyone end the handshake, and
-/// BoringSSL (`dtls1_get_incoming_message`) does end it on another type or length. Here the
-/// forged fragment is a reading of its own, the genuine one completes beside it, and only a
-/// record that delivered a message moves the window for unprotected records.
+/// BoringSSL (`dtls1_get_incoming_message`) does end it on another type or length. Here a
+/// forged fragment of the hello's type is a reading of its own, the genuine one completes
+/// beside it, and only a record that delivered a message moves the window for unprotected
+/// records; a fragment of another type is not held at all, since only the hellos travel in
+/// the clear (RFC 9147 section 5.1; security review F-1).
 #[test]
 fn a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out() -> Result<()> {
     for forgery in ["another length", "another type", "other bytes"] {
@@ -138,11 +140,18 @@ fn a_forged_fragment_of_the_next_message_does_not_keep_the_genuine_one_out() -> 
         let forged = plaintext_record(CONTENT_TYPE_HANDSHAKE, sequence + 1000, &forged);
         pair.deliver_to_client(vec![BytesMut::from(&forged[..])]);
         assert!(pair.client_error.is_none(), "{forgery}: no alert for it");
-        assert_eq!(
-            pair.client_conn().reassembly_seqs_for_test(),
-            [hello.message_seq],
-            "{forgery}: the forged fragment is held"
-        );
+        if forgery == "another type" {
+            assert!(
+                pair.client_conn().reassembly_seqs_for_test().is_empty(),
+                "{forgery}: nothing but a hello is held from an unprotected record"
+            );
+        } else {
+            assert_eq!(
+                pair.client_conn().reassembly_seqs_for_test(),
+                [hello.message_seq],
+                "{forgery}: the forged fragment is held"
+            );
+        }
 
         pair.deliver_to_client(flight);
         assert!(

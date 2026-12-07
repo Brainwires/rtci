@@ -103,6 +103,9 @@ A fix needed after step 5 (the tag) is a new commit and a patch release (`0.1.1`
    empty `## [Unreleased]` above it. The version in `[workspace.package]` and in every
    `[workspace.dependencies]` requirement on a workspace crate is `X.Y.Z`.
 3. `SECURITY.md`'s supported-versions table names the new line if it is a new minor version.
+   The performance ledger (`docs/performance.md`): every `queued` row whose branch the release
+   ships becomes `master`, naming the branch it came from in its change column
+   (`scripts/check-performance-ledger.py` then asks that its files and tests exist on the tree).
 4. The draft-work register (`docs/conformance/draft-work.md`) is re-checked: for each entry,
    the W3C editor's draft and its `amendments.json`, the issues and PRs it names, the RFC errata
    and the datatracker; dates updated, and a default whose draft work has moved is changed (or

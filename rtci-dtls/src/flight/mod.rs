@@ -106,3 +106,5 @@ pub(crate) trait Flight: fmt::Display + fmt::Debug + Send + Sync {
         cfg: &HandshakeConfig,
     ) -> Result<Vec<Packet>, (Option<Alert>, Option<Error>)>;
 }
+#[cfg(test)]
+mod flight3_test;

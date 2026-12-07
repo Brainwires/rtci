@@ -570,7 +570,7 @@ that ported code trips over first:
 - **Interceptors** - Composable RTP/RTCP pipeline: the RTCP session (reports, CNAME, BYE, RFC 3550 / RFC 4585 timing, compound packets), NACK, TWCC and RFC 8888 feedback,
   bandwidth estimation (GCC) with a pacer, the RTP circuit breaker and key-frame requests by default; the jitter buffer, FlexFEC and ULPFEC are opt-in.
   The encoder's target: `register_default_interceptors_with_handles` (`DefaultInterceptorHandles::congestion_control`) or `RTCRtpSender::target_bitrates`
-- **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider; both built-ins offer the hybrid post-quantum key exchanges of RFC 10024 in DTLS 1.3 and TURN over TLS: X25519MLKEM768 first, and SecP384r1MLKEM1024 (P-384 and ML-KEM-1024), which `SettingEngineBuilder::with_prefer_post_quantum_1024` puts first
+- **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider; both built-ins offer the hybrid post-quantum key exchanges of RFC 10024 in DTLS 1.3 and TURN over TLS: X25519MLKEM768 first, and SecP384r1MLKEM1024 (P-384 and ML-KEM-1024), which `SettingEngineBuilder::with_prefer_post_quantum_1024` puts first; `with_require_post_quantum_key_exchange` makes a hybrid the only key exchange the DTLS associations accept (off by default: browsers are DTLS 1.2)
 
 Each claim above, with its specification section, where it is implemented and the test that proves it, is in
 [docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption
@@ -889,7 +889,8 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 # Build the library
 cargo build
 
-# Run tests
+# Run tests (CI's suite jobs run the workspace with cargo-nextest, one process per test; doc
+# tests with `cargo test --workspace --doc`)
 cargo test
 
 # Build with the aws-lc-rs crypto provider instead of ring
@@ -917,12 +918,13 @@ cd rtci-sctp/fuzz && cargo fuzz run --debug-assertions endpoint_handle_datagrams
 
 This project follows [Semantic Versioning](https://semver.org/):
 
-- **Patch** (`0.x.Y`): Bug fixes and internal improvements with no public API changes.
-- **Minor** (`0.X.0`): Backwards-compatible additions or deprecations to the public API.
-- **Major** (`X.0.0`): Breaking changes to the public API.
-
-While the version is `0.x`, the minor version acts as the major: a minor bump may include breaking changes. Once
-`1.0.0` is released, full semver stability guarantees apply.
+- **While `0.x`**: the minor (`0.X.0`) may break the public API; a patch (`0.x.Y`) never breaks it and may
+  add to it (0.6.6 added `RTCStatsReport::tls_group`, 0.6.7 `with_prefer_post_quantum_1024`, 0.6.8
+  `MockRuntime::deterministic` and `NackGeneratorBuilder::with_repeat_interval`, 0.6.9
+  `with_require_post_quantum_key_exchange`). Each release's CHANGELOG
+  entry says which it is, and the SemVer Check job compares every published crate with the last tag.
+- **From `1.0.0`**: a patch (`x.y.Z`) is fixes only, a minor (`x.Y.0`) backwards-compatible additions or
+  deprecations, a major (`X.0.0`) breaking changes.
 
 Pre-release versions are published with the following suffixes, in order of increasing stability:
 

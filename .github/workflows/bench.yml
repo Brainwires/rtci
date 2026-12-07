@@ -5,6 +5,29 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+    # The crates with criterion benchmarks, the benches and the comparison itself: a pull
+    # request that touches none of them (about half of them, by the testing audit) is not
+    # compared. A push to master always runs `benchmark` and `publish`.
+    paths:
+      - 'rtci-rtp/**'
+      - 'rtci-rtcp/**'
+      - 'rtci-stun/**'
+      - 'rtci-sdp/**'
+      - 'rtci-srtp/**'
+      - 'rtci-turn/**'
+      - 'rtci-media/**'
+      - 'rtci-dtls/**'
+      - 'rtci-interceptor/**'
+      - 'rtci-sctp/**'
+      - 'rtci-crypto/**'
+      - 'rtci-shared/**'
+      - 'benches/**'
+      - 'scripts/bench-compare.sh'
+      - 'scripts/bench-compare.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/bench.yml'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -116,6 +139,11 @@ jobs:
     name: Benchmarks compared with the base (${{ matrix.shard }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    # Blocking on the train (a pull request from a `train/`, `rel/` or `release/` branch),
+    # advisory on any other pull request: the sctp shard separated on a different benchmark in
+    # 11 of 45 runs on hosted runners (the testing audit), which a real regression does not do,
+    # and the train measures again before a cut.
+    continue-on-error: ${{ !(startsWith(github.head_ref, 'train/') || startsWith(github.head_ref, 'rel/') || startsWith(github.head_ref, 'release/')) }}
     strategy:
       fail-fast: false
       matrix:

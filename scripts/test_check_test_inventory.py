@@ -227,6 +227,10 @@ class FeatureGatedTest(unittest.TestCase):
     def test_a_matrix_expression_is_left_out(self) -> None:
         self.assert_runs("cargo test -p video --features vp8 ${{ matrix.args }}")
 
+    def test_cargo_nextest_run_is_a_test_run(self) -> None:
+        self.assert_runs("cargo nextest run -p video --features vp8 --no-fail-fast")
+        self.assert_unrun("cargo nextest run --workspace --no-fail-fast", "cargo nextest list -p video --features vp8")
+
 
 CRYPTO_MANIFEST = """[package]
 name = "crypto"

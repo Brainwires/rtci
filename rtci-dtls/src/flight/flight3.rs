@@ -650,6 +650,22 @@ pub(crate) fn handle_server_key_exchange(
     cfg: &HandshakeConfig,
     h: &HandshakeMessageServerKeyExchange,
 ) -> Result<(), (Option<Alert>, Option<Error>)> {
+    // RFC 8422 section 5.4: the server "MUST" select a curve the client listed in its
+    // supported_groups; a ServerKeyExchange naming any other, or a TLS 1.3-only group (the
+    // hybrid ML-KEM code points, which no DTLS 1.2 ECDHE exchange is specified for), is an
+    // illegal_parameter. The client used to run the key exchange over whatever curve the
+    // message named (security review F-6). A PSK exchange names no curve.
+    if cfg.local_psk_callback.is_none()
+        && (h.named_curve.is_tls13_only() || !cfg.local_named_curves.contains(&h.named_curve))
+    {
+        return Err((
+            Some(Alert {
+                alert_level: AlertLevel::Fatal,
+                alert_description: AlertDescription::IllegalParameter,
+            }),
+            Some(Error::ErrInvalidNamedCurve),
+        ));
+    }
     if let Some(local_psk_callback) = &cfg.local_psk_callback {
         let psk = match local_psk_callback(&h.identity_hint) {
             Ok(psk) => crypto::SecretVec::new(psk),

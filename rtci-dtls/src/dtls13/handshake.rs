@@ -539,6 +539,12 @@ impl Conn13 {
                     .into_iter()
                     .find(|keypair| keypair.curve as u16 == group)
                     .ok_or_else(|| illegal(Error::ErrInvalidNamedCurve))?;
+                // A client that requires a post-quantum key exchange sent shares for the
+                // hybrid groups alone, so the check above already refuses anything else;
+                // this says so on its own, should the offer ever carry another share.
+                if self.cfg.require_post_quantum_key_exchange && !keypair.curve.is_tls13_only() {
+                    return Err(illegal(Error::ErrInvalidNamedCurve));
+                }
                 let secret = keypair
                     .complete(key_exchange)
                     .map_err(key_exchange_refusal)?;
@@ -584,9 +590,14 @@ impl Conn13 {
         body: &[u8],
     ) -> std::result::Result<(), Refusal> {
         // RFC 8446 section 4.1.4, RFC 9147 section 5.1: a second HelloRetryRequest is an
-        // unexpected_message.
+        // unexpected_message, and the client "MUST abort". Its error is not the dispatch
+        // table's, so that `Conn13::forgives_plaintext` answers it (an out-of-place hello in
+        // the clear, which anyone can send, is dropped instead).
         if self.hello_retry_seen {
-            return Err(unexpected());
+            return Err(refuse(
+                alert::UNEXPECTED_MESSAGE,
+                Error::Other("a second HelloRetryRequest".to_owned()),
+            ));
         }
         let mut cookie = None;
         let mut group = None;

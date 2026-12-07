@@ -103,7 +103,8 @@ fn a_dtls13_association_holds_at_most_its_bound_and_drops_the_messages_furthest_
 /// What a message holds is its length, the ranges of what has arrived, one per gap a sender
 /// leaves between fragments, and the records it came in (the latest 64, acknowledged once it is
 /// processed): fragments one byte apart cannot grow what is held past the bound by their
-/// bookkeeping, unseen. Unprotected fragments (anyone's) of a message ahead.
+/// bookkeeping, unseen. Unprotected fragments (anyone's) of a message ahead: a ClientHello, the
+/// one type a server takes in the clear (F-1).
 #[test]
 fn the_ranges_between_fragments_count_toward_what_is_held() -> Result<()> {
     const FRAGMENTS: usize = 100;
@@ -117,7 +118,7 @@ fn the_ranges_between_fragments_count_toward_what_is_held() -> Result<()> {
             sequence: 1000 + i as u64,
         };
         let fragment =
-            messages::handshake_fragment(messages::CERTIFICATE, length, next + 1, offset, &[0xee]);
+            messages::handshake_fragment(messages::CLIENT_HELLO, length, next + 1, offset, &[0xee]);
         assert_eq!(
             conn.read_handshake_record_for_test(number, &fragment, false),
             Ok(true)
@@ -151,7 +152,7 @@ fn gapped_fragments_cost_work_in_proportion_to_their_number() -> Result<()> {
         sequence += 1;
         let number = RecordNumber { epoch: 0, sequence };
         let fragment =
-            messages::handshake_fragment(messages::CERTIFICATE, length, next + 1, offset, &[0xee]);
+            messages::handshake_fragment(messages::CLIENT_HELLO, length, next + 1, offset, &[0xee]);
         assert_eq!(
             conn.read_handshake_record_for_test(number, &fragment, false),
             Ok(true)

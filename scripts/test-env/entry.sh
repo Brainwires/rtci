@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Inside the test container (run.sh starts it): builds the topology, starts coturn, makes the
-# media fixtures, then runs the requested stages and writes /artifacts/report.md.
+# media fixtures, then runs the requested stages (unit, layers, env, interop) and writes
+# /artifacts/report.md.
 set -uo pipefail
 
 STAGES=("$@")
@@ -155,15 +156,25 @@ stage_unit() {
   grep -E '^test .* (FAILED|ignored, )' "$A/unit.log" | sed 's/^/    /' >> "$REPORT"
   # Shards 2..n leave the layer tests to shard 1.
   if [ -n "$k" ] && [ "$k" -ne 1 ]; then return $rc; fi
-  # The layer interop tests (scripts/test-env/peers/layers): rtci-dtls against dimpl, rtci-ice
-  # against librice's rice-proto, in a crate outside the workspace.
+  local lrc
+  stage_layers
+  lrc=$?
+  [ $rc -eq 0 ] && rc=$lrc
+  return $rc
+}
+
+# The layer interop tests (scripts/test-env/peers/layers): rtci-dtls against dimpl, rtci-ice
+# against librice's rice-proto, in a crate outside the workspace. A stage of its own
+# (`run.sh layers`; the workflow's `layers` job on pull requests), and the end of the `unit`
+# stage (its first shard).
+stage_layers() {
+  log "stage layers: scripts/test-env/peers/layers (dimpl, rice-proto)"
   cargo test --locked --manifest-path "$HERE/peers/layers/Cargo.toml" --target-dir "${CARGO_TARGET_DIR:-/target}/peers" \
     --no-fail-fast > "$A/layers.log" 2>&1
   local lrc=$?
   echo "## layers (dimpl, rice-proto): $(summarise "$A/layers.log") (exit $lrc)" >> "$REPORT"
   grep -E '^test .* FAILED' "$A/layers.log" | sed 's/^/    /' >> "$REPORT"
-  [ $rc -eq 0 ] && rc=$lrc
-  return $rc
+  return $lrc
 }
 
 stage_env() {

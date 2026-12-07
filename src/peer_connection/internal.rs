@@ -277,6 +277,8 @@ pub(super) fn new_dtls_transport(
     dtls_transport.flight_interval_rule = setting_engine.dtls_flight_interval;
     dtls_transport.cookie_exchange = setting_engine.dtls_cookie_exchange;
     dtls_transport.prefer_post_quantum_1024 = setting_engine.prefer_post_quantum_1024;
+    dtls_transport.require_post_quantum_key_exchange =
+        setting_engine.require_post_quantum_key_exchange;
     dtls_transport.connection_id_length = setting_engine.dtls_connection_id_length;
     dtls_transport.alpn = !setting_engine.dtls_alpn_off;
     dtls_transport.srtp_server_preference = !setting_engine.dtls_srtp_client_preference;

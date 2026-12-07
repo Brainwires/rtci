@@ -1,10 +1,19 @@
 name: cargo
 
+# Two tiers (docs/releasing.md, the testing audit of 2026-12-07): every pull request runs the
+# suites once per feature set (default, aws-lc-rs, both), the feature-profile jobs, MSRV, the
+# Windows build with the tests compiled, the inventory scripts and the capacity instrument. The
+# release gate, the same checks plus the full Windows test and every key-residue matrix (here
+# and in cargo-macos.yml), runs on a push to a release branch, on a dispatch, and on a pull
+# request from a `train/`, `rel/` or `release/` branch (the integration train before a cut).
+# A pull request that touches the crypto crates runs the key-residue matrices too (`changes`).
+# No schedule, by the CI rule.
 on:
   push:
     branches: [ master, v0.20.x, v0.21.x, v1.x ]
   pull_request:
     branches: [ master, v0.20.x, v0.21.x, v1.x ]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,17 +31,75 @@ env:
   RTCI_EXPECT_HOST_MULTICAST: linux
 
 jobs:
+  # What this run is and what it touched: `gate` is true on the release gate (a push, a
+  # dispatch, or a pull request from a `train/`, `rel/` or `release/` branch), `crypto` when a
+  # pull request changes the crypto crates, the manifests or the toolchain (a push or a
+  # dispatch counts as touching everything). The files come from the compare API (the
+  # merge-base diff, no history needed); if it cannot be read, everything counts as touched.
+  changes:
+    name: What changed
+    # runners-first: a five-second API call with no checkout and no build, as the `pick runners` job; not worth a pool slot
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      gate: ${{ steps.classify.outputs.gate }}
+      crypto: ${{ steps.classify.outputs.crypto }}
+    steps:
+      - id: classify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gate=false
+          case "$EVENT" in pull_request) ;; *) gate=true ;; esac
+          case "$HEAD_REF" in train/*|rel/*|release/*) gate=true ;; esac
+          crypto=true
+          if [ "$EVENT" = pull_request ]; then
+            if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.files[].filename'); then
+              crypto=false
+              while IFS= read -r f; do
+                case "$f" in
+                  rtci-crypto/*|rtci-dtls/*|rtci-srtp/*|rtci-sframe/*|Cargo.toml|Cargo.lock|rust-toolchain*|.github/workflows/cargo.yml|.github/workflows/cargo-macos.yml) crypto=true ;;
+                esac
+              done <<< "$files"
+            else
+              echo "::warning::could not list the pull request's files; every job runs"
+            fi
+          fi
+          echo "gate=$gate" >> "$GITHUB_OUTPUT"
+          echo "crypto=$crypto" >> "$GITHUB_OUTPUT"
+          echo "gate=$gate crypto=$crypto"
+
   build:
-    timeout-minutes: 20
+    # The Windows leg also compiles every test of the workspace (`cargo test --no-run`): the
+    # platform-gated compile breaks the full Windows test used to catch on every pull request
+    # show here, and the tests themselves run on the release gate (`test_platforms`).
+    timeout-minutes: 45
     name: Build
     strategy:
       matrix:
         os: [ 'ubuntu-latest', 'windows-latest' ]
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build
         run: cargo build --verbose
+      - name: Compile the workspace's tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --no-run
+      - name: Disk left after the build (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: Get-PSDrive C
 
   # The macOS jobs (`Build (macos-latest)`, `Test (macOS, default features)`, the two AArch64
   # key residue measurements and their fork pull request forms) are in cargo-macos.yml, a
@@ -40,8 +107,14 @@ jobs:
   # moved without cancelling this whole run.
 
   test:
-    timeout-minutes: 45
+    timeout-minutes: 60
     # The name master's branch rules require (it carried the matrix's OS suffix before).
+    # The whole workspace's suite with the default features, once: this job used to run the
+    # root crate's tests while `Workspace (default)`, `Workspace (ring only)` and `Crypto
+    # baseline (crypto-ring)` each ran the workspace's again on the same dependency graph
+    # (the testing audit: the default suite six times per push). `Workspace (default)` keeps
+    # its name for the branch rules and builds `--all-targets` (the dyn-compatibility guard)
+    # without running the tests again.
     name: Test (default backend) (ubuntu-latest)
     runs-on: ubuntu-latest
     # No incremental cache and no debug info (panics still print file:line): the test build of
@@ -52,8 +125,20 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Run tests
-        run: cargo test --verbose
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: suite-default
+      # cargo-nextest (MIT OR Apache-2.0) runs the test binaries in parallel, one process per
+      # test, where `cargo test` runs the 340 binaries one after another (about eleven minutes
+      # of serial test time per suite job, measured by the audit). Doc tests stay with `cargo
+      # test --doc`, which nextest does not run.
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest
+      - name: Test workspace
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: Doctests
+        run: cargo test --workspace --doc --verbose
       # rtci-stream-driver's optional DNS lookups (hickory-resolver) against a name server on
       # loopback: no other job turns the feature on.
       - name: Stream driver with dns-records
@@ -116,14 +201,16 @@ jobs:
 
   test_platforms:
     name: Test (${{ matrix.name }}, default features)
-    needs: runners
+    needs: [runners, changes]
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.key] || matrix.github }}
     # Self-hosted only for a push or a same-repository pull request; never for
-    # pull_request_target.
+    # pull_request_target. The release gate only (`changes`): an ordinary pull request compiles
+    # the tests on Windows in `build` instead.
     if: >-
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.changes.outputs.gate == 'true' &&
       !cancelled()
     timeout-minutes: 90
     # No incremental cache and no debug info (panics still print file:line): the test build of
@@ -234,6 +321,8 @@ jobs:
         run: python3 scripts/check-suite-ledgers.py
       - name: Every fuzz target is built and run
         run: python3 scripts/check-fuzz-registry.py
+      - name: The fuzz-crate selection's unit tests (scripts/fuzz-crates-changed.py, fuzz.yml)
+        run: python3 scripts/test_fuzz_crates_changed.py
       - name: Every registered test-vector set is run with its case count (docs/conformance/vectors.tsv)
         run: python3 scripts/test_check_vector_registry.py && python3 scripts/check-vector-registry.py --check
       - name: Actions pinned, self-hosted runners kept from fork pull requests
@@ -467,6 +556,10 @@ jobs:
   key_residue:
     timeout-minutes: 45
     name: SRTP and DTLS key residue (${{ matrix.os }}, ${{ matrix.toolchain }}, ${{ matrix.profile }})
+    # The release gate, and any pull request that touches the crypto crates, the manifests or
+    # the toolchain (`changes`); about 60 % of pull requests touch none of them.
+    needs: changes
+    if: needs.changes.outputs.gate == 'true' || needs.changes.outputs.crypto == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -551,6 +644,9 @@ jobs:
     # The SRTP step alone ran 4,911 s under `max` without AES-NI (run 46330505768).
     timeout-minutes: 180
     name: Key residue on portable code paths (qemu ${{ matrix.name }})
+    # As `key_residue`: the release gate, or a pull request that touches the crypto crates.
+    needs: changes
+    if: needs.changes.outputs.gate == 'true' || needs.changes.outputs.crypto == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -614,42 +710,12 @@ jobs:
           cargo test --release --package rtci-sframe --features crypto-aws-lc-rs --test key_erasure
           cargo test --release --package rtci --test dtls_secret_erasure --test dtls_srtp_keying_material_erasure
 
-  crypto_backend_baseline:
-    # 75: on 0.6.0 the both-provider leg took 35-37 min; slow hosted runners pushed it past 45.
-    timeout-minutes: 75
-    name: Crypto baseline (${{ matrix.backend }})
-    runs-on: ubuntu-latest
-    # The whole workspace's test build of every feature set outgrew the hosted runner's disk
-    # ("No space left on device"): no incremental cache and no debug info (panics still print
-    # file:line). The `df -h` step at the end measures the headroom.
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [ crypto-ring, crypto-aws-lc-rs ]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Test workspace
-        run: cargo test --workspace --no-fail-fast --lib --bins --examples --tests --no-default-features --features rtci/${{ matrix.backend }} --verbose
-      - name: Test workspace documentation
-        run: cargo test --workspace --doc --no-default-features --features rtci/${{ matrix.backend }} --verbose
-      - name: Build standalone crypto consumers
-        shell: bash
-        run: |
-          cargo check --package rtci-dtls --no-default-features --features ${{ matrix.backend }} --verbose
-          cargo check --package rtci-srtp --no-default-features --features ${{ matrix.backend }} --verbose
-          cargo check --package rtci-stun --no-default-features --features ${{ matrix.backend }} --verbose
-          cargo check --package rtci-sframe --no-default-features --features ${{ matrix.backend }} --verbose
-      - name: Disk left after the build
-        if: always()
-        run: df -h
+  # The `Crypto baseline (<backend>)` jobs of releases up to 0.6.8 ran the workspace's suite a
+  # third time per backend (`--no-default-features --features rtci/<backend>` resolves to the
+  # same graph as `Workspace (ring only)` / `Workspace (aws-lc-rs only)`) and checked the four
+  # standalone crypto consumers, which `Standalone crates (<backend>)` checks with every target.
+  # They are gone: the suites run once per feature set, here (`test`) and in
+  # `workspace_provider_matrix`.
 
   rtci_crypto_provider_matrix:
     timeout-minutes: 20
@@ -731,33 +797,47 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     strategy:
       fail-fast: false
+      # One suite run per feature set. `default` (the name the branch rules require) builds
+      # every target, the dyn-compatibility guard with them, and runs no test: `Test (default
+      # backend)` runs that suite. `ring only` resolved to the same graph as `default` and is
+      # gone. `aws-lc-rs only` and `ring + aws-lc-rs` are the other two graphs, each run once
+      # (the `Crypto baseline` jobs that repeated them are gone).
       matrix:
         include:
           - name: default
             args: ""
-          - name: ring only
-            args: --no-default-features --features crypto-ring
+            test: false
           - name: aws-lc-rs only
             args: --no-default-features --features crypto-aws-lc-rs
+            test: true
           # Both backends in one graph. This was a `compile_error!` before G3; it is now the
           # regression guard for Cargo feature additivity, since feature unification can enable
           # both from unrelated dependencies.
           - name: ring + aws-lc-rs
             args: --features crypto-ring,crypto-aws-lc-rs
+            test: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: workspace-${{ matrix.name }}
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        if: matrix.test
+        with:
+          tool: cargo-nextest
       # Compiles the `assert_dyn_compatible` guard in rtci-crypto/src/lib.rs under this feature
       # set. `Arc<dyn RTCCryptoProvider>` is load-bearing for the whole design, and object
       # safety is lost silently by adding one generic method — possibly behind a feature flag.
       - name: Build workspace and dyn-compatibility guard
         run: cargo build --workspace --all-targets ${{ matrix.args }} --verbose
       - name: Test workspace
-        run: cargo test --workspace --no-fail-fast ${{ matrix.args }} --verbose
+        if: matrix.test
+        run: cargo nextest run --workspace --no-fail-fast ${{ matrix.args }}
       - name: Doctests
+        if: matrix.test
         run: cargo test --workspace --doc ${{ matrix.args }} --verbose
       - name: Disk left after the build
         if: always()

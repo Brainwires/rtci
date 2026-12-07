@@ -52,6 +52,10 @@ pub mod engine;
 #[cfg(feature = "engine")]
 mod engine_send;
 pub mod frame;
+/// Entry points for stateful fuzz targets. Gated behind `cfg(fuzzing)`; not part of the
+/// supported API.
+#[cfg(fuzzing)]
+pub mod fuzzing;
 pub mod keyframe;
 pub mod payload;
 pub mod picture;

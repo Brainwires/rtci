@@ -2,7 +2,12 @@ name: Fuzz
 
 # No schedule (our CI rule: no cron workflows). The stateful targets run, time-boxed, on pull
 # requests that touch the code they reach and on dispatch; a dispatch can also run every target.
-# Our self-hosted Linux pool first, GitHub's ubuntu-latest only when it is busy.
+# Our self-hosted Linux pool first, GitHub's ubuntu-latest only when it is busy. On a pull
+# request only the crates that changed, and the crates that depend on them, are fuzzed
+# (`scripts/fuzz-crates-changed.py` from the compare API's file list; the `rtci` crate's own
+# targets when `src/`, `fuzz/` or any crate changed; everything on a change to this file, the
+# OSS-Fuzz build, the manifests or the toolchain, and on a dispatch or when the list cannot be
+# read): a change to one crate used to fuzz all fifteen.
 #
 # Self-hosted runners only take a dispatch or a pull request from a branch of this repository. A
 # pull request from a fork runs `fuzz_fork` on GitHub's ubuntu-latest and never names our labels
@@ -28,11 +33,13 @@ on:
       - 'rtci-interceptor/**'
       - 'rtci-shared/**'
       - 'rtci-crypto/**'
+      - 'rtci-video/**'
       # The peer-connection targets (./fuzz) reach the whole of the `rtci` crate.
       - 'src/**'
       - 'fuzz/**'
       - 'oss-fuzz/**'
       - '.github/workflows/fuzz.yml'
+      - 'scripts/fuzz-crates-changed.py'
   workflow_dispatch:
     inputs:
       duration:
@@ -78,6 +85,7 @@ jobs:
       actions: read
     outputs:
       plan: ${{ steps.pick.outputs.plan }}
+      keys: ${{ steps.crates.outputs.keys }}
     steps:
       - id: pick
         uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
@@ -86,9 +94,27 @@ jobs:
             dtls=linux-x64 srtp=linux-x64 ice=linux-x64 turn=linux-x64 sctp=linux-x64
             rtp=linux-x64 rtc=linux-x64 stun=linux-x64 rtcp=linux-x64 sdp=linux-x64
             mdns=linux-x64 datachannel=linux-x64 media=linux-x64 shared=linux-x64
-            sframe=linux-x64
+            sframe=linux-x64 video=linux-x64
           vars: ${{ toJSON(vars) }}
           runner-token: ${{ secrets.RUNNER_STATUS_TOKEN }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: crates
+        name: The fuzz crates this change reaches
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ] && files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.files[].filename'); then
+            keys=$(printf '%s\n' "$files" | python3 scripts/fuzz-crates-changed.py)
+          else
+            keys=$(python3 scripts/fuzz-crates-changed.py --all)
+          fi
+          echo "keys=$keys" >> "$GITHUB_OUTPUT"
+          echo "fuzz crates: $keys"
 
   fuzz:
     name: Fuzz ${{ matrix.crate }}
@@ -100,6 +126,7 @@ jobs:
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
+      contains(fromJSON(needs.runners.outputs.keys || '[]'), matrix.key) &&
       !cancelled()
     # The build (~5 min) plus every target's time box, with margin; a hang cannot hold a runner.
     timeout-minutes: ${{ github.event.inputs.long_minutes != '' && github.event.inputs.long_minutes != '0' && 350 || github.event.inputs.targets == 'all' && 240 || 45 }}
@@ -116,7 +143,7 @@ jobs:
       # (fuzz/corpus/<target>, fuzz/corpus/README.md) and its committed regressions
       # (fuzz/regressions/<target>, replayed by each crate's ordinary tests too).
       matrix:
-        include: ${{ fromJSON(github.event.inputs.targets == 'all' && '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""}]' || '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"}]') }}
+        include: ${{ fromJSON(github.event.inputs.targets == 'all' && '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""},{"crate":"rtci-video","key":"video","stateful":"frame_assembly","parsers":""}]' || '[{"crate":"rtci-dtls","key":"dtls","stateful":"conn_handle_records dtls13_conn_handle_datagrams","parsers":"record_roundtrip handshake_roundtrip"},{"crate":"rtci-srtp","key":"srtp","stateful":"context_decrypt context_decrypt_cryptex","parsers":""},{"crate":"rtci-ice","key":"ice","stateful":"agent_handle_inbound agent_mdns_and_tcp","parsers":""},{"crate":"rtci-turn","key":"turn","stateful":"client_handle_inbound data_connection_handle_read","parsers":"proto_attributes"},{"crate":"rtci-sctp","key":"sctp","stateful":"endpoint_handle_datagrams association_handle_chunks association_handle_chunks_interleaved","parsers":"packet_roundtrip chunks_roundtrip"},{"crate":"rtci-rtp","key":"rtp","stateful":"depacketize_sequence smpte336m_depacketize telephone_event red","parsers":"header_roundtrip"},{"crate":"rtci","key":"rtc","stateful":"data_channel_handle_dcep sdp_set_remote_description interceptor_inbound peer_connection_handle_read flexfec_decoders flexfec_receive ulpfec_receive","parsers":""},{"crate":"rtci-mdns","key":"mdns","stateful":"mdns_handle_inbound","parsers":""},{"crate":"rtci-datachannel","key":"datachannel","stateful":"data_channel_handle_read","parsers":""},{"crate":"rtci-media","key":"media","stateful":"ogg_reader ivf_reader h26x_reader h26x_sample_reader sample_builder","parsers":""},{"crate":"rtci-shared","key":"shared","stateful":"tcp_frame_decoder turn_stream_decoder replay_detector","parsers":""},{"crate":"rtci-sframe","key":"sframe","stateful":"context_decrypt","parsers":""},{"crate":"rtci-stun","key":"stun","stateful":"","parsers":"message_roundtrip message_attributes"},{"crate":"rtci-rtcp","key":"rtcp","stateful":"","parsers":"packet_roundtrip packet_unmarshal_lenient compound_packet_validate"},{"crate":"rtci-sdp","key":"sdp","stateful":"","parsers":"description_roundtrip"},{"crate":"rtci-video","key":"video","stateful":"frame_assembly","parsers":""}]') }}
     steps: &fuzz-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

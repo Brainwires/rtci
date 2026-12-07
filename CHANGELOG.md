@@ -5,7 +5,141 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+<!-- The link definitions of the rtci releases live here, before the first section, so that
+the released sections below stay byte for byte what their tags have
+(scripts/check-changelog-released.py). A release adds its line here. The webrtc-rs 0.20.x
+definitions at the end of the file belong to the upstream entries under "Upstream changes
+merged"; the first definition of a label is the one that counts. -->
+
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.9...HEAD
+[0.6.9]: https://github.com/Brainwires/rtci/compare/v0.6.8...v0.6.9
+[0.6.8]: https://github.com/Brainwires/rtci/compare/v0.6.7...v0.6.8
+[0.6.7]: https://github.com/Brainwires/rtci/compare/v0.6.6...v0.6.7
+[0.6.6]: https://github.com/Brainwires/rtci/compare/v0.6.5...v0.6.6
+[0.6.5]: https://github.com/Brainwires/rtci/compare/v0.6.4...v0.6.5
+[0.6.4]: https://github.com/Brainwires/rtci/compare/v0.6.3...v0.6.4
+[0.6.3]: https://github.com/Brainwires/rtci/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/Brainwires/rtci/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/Brainwires/rtci/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/Brainwires/rtci/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/Brainwires/rtci/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/Brainwires/rtci/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/Brainwires/rtci/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/Brainwires/rtci/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/Brainwires/rtci/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/Brainwires/rtci/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Brainwires/rtci/releases/tag/v0.1.0
+[0.22.0+brainwires.6]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.5...v0.22.0+brainwires.6
+[0.22.0+brainwires.5]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.4...v0.22.0+brainwires.5
+[0.22.0+brainwires.4]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.3...v0.22.0+brainwires.4
+[0.22.0+brainwires.3]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.2...v0.22.0+brainwires.3
+[0.22.0+brainwires.2]: https://github.com/Brainwires/rtci/compare/v0.22.0+brainwires.1...v0.22.0+brainwires.2
+[0.22.0+brainwires.1]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.6...v0.22.0+brainwires.1
+[0.21.1+brainwires.6]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.5...v0.21.1+brainwires.6
+[0.21.1+brainwires.5]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.4...v0.21.1+brainwires.5
+[0.21.1+brainwires.4]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.3...v0.21.1+brainwires.4
+[0.21.1+brainwires.3]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.2...v0.21.1+brainwires.3
+[0.21.1+brainwires.2]: https://github.com/Brainwires/rtci/compare/v0.21.1+brainwires.1...v0.21.1+brainwires.2
+[0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
+
 ## [Unreleased]
+
+## [0.6.9] - 2026-12-07
+
+A patch release of the 0.6 line with additions only and no API break, from the security review
+of v0.6.8 (`handoff/audits/security-review-rtci.md`: F-1 to F-7), the documentation audit and
+the testing audit of 2026-12-07. The DTLS 1.3 handshake no longer lets anyone who can put the
+peer's address on a datagram end or stall it with unprotected records after the hellos; a peer's
+KeyUpdates can no longer grow the read keys without bound; the TLS dependency floors reach the
+2026 advisory fixes; a DTLS 1.2 client refuses a ServerKeyExchange over a curve it did not
+offer; and `with_require_post_quantum_key_exchange` (DTLS `ConfigBuilder` and
+`SettingEngineBuilder`, off by default) makes a hybrid post-quantum key exchange the only one
+accepted. CI runs each feature set's suite once, with cargo-nextest, and moves coverage, the
+key-residue matrices, the full Windows test, the benchmark comparison (advisory off the train)
+and test-env's unit shards to the release gate (a push, a dispatch, or a `train/` / `rel/` /
+`release/` pull request); fuzzing covers the crates a change reaches, rtci-video's receive path
+now among them.
+
+### Security
+
+- DTLS 1.3 (F-1, High): a complete forged plaintext handshake message of any type at the
+  expected message_seq, after the hellos, ended the handshake with a fatal unexpected_message.
+  After the ServerHello "all remaining handshake messages" are protected (RFC 9147 section 5.1),
+  so a plaintext handshake record after the hellos is dropped without reaching the handshake
+  (as DTLS 1.2's `expects_handshake_type` drops an out-of-place epoch-0 message, RFC 6347
+  section 4.1.2.7); in the hello states only the peer's hello type is taken from unprotected
+  records, and a hello the state does not expect is forgiven like a message that does not parse
+  (a second HelloRetryRequest keeps its alert, RFC 8446 section 4.1.4). A repeat of the peer's
+  hello in the clear still draws the flight again (section 5.8.1), once per timer interval.
+- DTLS 1.3 (F-4, Medium): a plaintext fatal alert after the hellos failed the association until
+  the peer's first protected record had been read; it is ignored after the hellos (the peer
+  sends its alerts under the handshake keys, RFC 8446 section 6) and honoured only in them.
+- DTLS 1.3 (F-3, Medium): a plaintext empty ACK (RFC 9147 section 7.1's shape), or one naming
+  the ServerHello's record, retransmitted the whole flight at once and spent its budget of
+  retransmissions; an unauthenticated ACK now acknowledges nothing and asks for the flight at
+  most once until the timer fires, out of no budget; a client ignores plaintext ACKs once it has
+  the ServerHello.
+- DTLS 1.3 (F-2, Medium): a KeyUpdate under keys older than the newest read epoch (sent in
+  breach of RFC 9147 section 8, "MUST NOT ... send a new KeyUpdate until the previous KeyUpdate
+  has been acknowledged") installed another read epoch each time, without bound; it is refused
+  with unexpected_message, and at most two application read epochs are held.
+- Dependencies (F-5, Medium): `rustls >= 0.23.46` (RUSTSEC-2026-0285, 0346, 0347, 0348, 0349,
+  the last a post-quantum downgrade through an unauthenticated ServerHello) and `rustls-webpki
+  >= 0.103.16` (RUSTSEC-2026-0382, 0104); the TURN-over-TLS client runs them.
+- DTLS 1.2 (F-6, Low): the client ran its ECDH over whatever curve the ServerKeyExchange named,
+  the TLS 1.3-only hybrid code points included; a curve it did not offer, or a TLS 1.3-only
+  group, is an illegal_parameter (RFC 8422 section 5.4).
+- `ConfigBuilder::with_cipher_suites` documents what enabling `TLS_AES_128_CCM_8_SHA256` costs:
+  its integrity limit of 2^7 forgeries closes an association on that suite (F-7, Low; not a
+  default suite).
+
+### Added
+
+- `dtls::config::ConfigBuilder::with_require_post_quantum_key_exchange` and
+  `SettingEngineBuilder::with_require_post_quantum_key_exchange` (off by default): DTLS 1.3
+  only, the hybrid groups X25519MLKEM768 and SecP384r1MLKEM1024 alone with a key share for each
+  (in the order `with_prefer_post_quantum_1024` gives them), no psk_ke; a server refuses a client
+  without the hybrids with insufficient_security (RFC 8446 section 6.2), a client refuses a
+  ServerHello that selects anything else (illegal_parameter) or DTLS 1.2 (protocol_version); a
+  configuration that cannot offer the hybrids does not build. For the peer connection's DTLS and
+  TURN over DTLS; TURN over TLS (rustls) is not covered yet. Browsers are DTLS 1.2, so it fails
+  every call to one: for peers known to have the hybrids.
+- `rtci-video/fuzz`: `frame_assembly`, the receive path (assembly, reference finding, the
+  jitter buffer, key-frame requests, statistics) under a fuzzed packet stream.
+- Fuzz oracles in the stateful DTLS 1.3 harness: a plaintext record never fails an association
+  past its hellos; read epochs never pass four.
+
+### Changed
+
+- README's SemVer section states the 0.x policy as practised: a patch never breaks the public
+  API and may add to it. CHANGELOG link definitions point at Brainwires/rtci releases (placed
+  before the first section; the released sections stay what their tags have).
+- `examples/README.md`: the engine gathers ICE-TCP itself, `rtci-stream-driver` ships single-port
+  multiplexing, no links to `TODO` / `N/A`, the driver, loopback, custom-runtime, interop-peer,
+  perfect-negotiation, signal and simulcast_bidirection examples listed. `docs/semver.md`
+  updated (17 subcrates, no `webrtc/` copy, the inventory dated); `docs/performance.md`'s
+  `nack-first-at-once` row is `master` and `docs/releasing.md` says a release flips the rows it
+  ships; FORK.md records the upstream v0.21.3 triage.
+
+### CI
+
+- cargo.yml: `Test (default backend) (ubuntu-latest)` runs the whole workspace with
+  cargo-nextest (doc tests with `cargo test --doc`); `Workspace (default)` builds
+  `--all-targets` only; `Workspace (ring only)` and the `Crypto baseline` jobs are gone;
+  `Workspace (aws-lc-rs only)` and `(ring + aws-lc-rs)` use nextest. A `changes` job (the
+  compare API) tells the release gate from an ordinary pull request and whether the crypto
+  crates changed: the full Windows test runs on the gate (an ordinary pull request compiles the
+  tests on Windows in `Build`), the key-residue matrices (x86-64, qemu, macOS) on the gate or a
+  crypto-touching pull request; `workflow_dispatch` added, never a schedule.
+- test-env.yml: the `unit` shards on the release gate; a `layers` job (the layer crate alone,
+  `run.sh layers`) on other pull requests. grcov.yml: coverage on the release gate. bench.yml:
+  the comparison on pull requests that touch a crate with benchmarks, advisory off the train.
+  semver.yml: a concurrency group. fuzz.yml: only the crates a change reaches
+  (`scripts/fuzz-crates-changed.py`), rtci-video added.
+- Expected saving, from the audit's medians: about 330 of 590 job-minutes per ordinary
+  pull-request push (suites once: ~87; test-env unit shards: ~33; coverage: ~60; nextest: ~20;
+  key residue: ~40 on average; benchmark comparison: ~30 on average; fuzz: ~35 on average;
+  Windows: ~25). The train keeps every check.
 
 ## [0.6.8] - 2026-12-05
 

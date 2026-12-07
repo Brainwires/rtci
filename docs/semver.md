@@ -5,8 +5,8 @@ and the specific decisions taken before 1.0. It exists because `#[non_exhaustive
 sealing **cannot be introduced after 1.0** — adding either is itself a breaking change, so
 the window closes when the major version lands.
 
-The async wrapper keeps its own copy of this policy plus its trait decisions in
-`webrtc/docs/semver.md`.
+This repository holds the sans-I/O engine alone (the async wrapper that once kept its own copy of
+this policy is not part of it).
 
 ## The rule
 
@@ -21,11 +21,11 @@ that crate's examples, integration tests, and benchmarks, which are separate com
 units. It also blocks downstream struct-literal construction of a non-exhaustive variant, and
 makes an irrefutable `let` destructure of a single-variant enum illegal.
 
-Because `rtci` re-exports all 15 protocol subcrates wholesale —
+Because `rtci` re-exports all 17 protocol subcrates wholesale (`src/lib.rs`) —
 
 ```rust
-pub use {datachannel, dtls, ice, interceptor, mdns, media, rtcp, rtp,
-         sansio, sctp, sdp, shared, srtp, stun, turn};
+pub use {crypto, datachannel, dtls, ice, interceptor, mdns, media, rtcp, rtp,
+         sansio, sctp, sdp, sframe, shared, srtp, stun, turn};
 ```
 
 — their entire public surface is part of `rtci`'s public API and is frozen at 1.0 alongside it.
@@ -33,15 +33,19 @@ The subcrates are in scope for this policy, not an afterthought.
 
 ## Inventory
 
-142 public enums, all with an explicit decision:
+As of the policy's writing (the `0.22.0+brainwires` line, 2026-11-23): 142 public enums, all with an
+explicit decision. The core has grown since (at v0.6.8 `src/` declares 58 `pub enum`, every one
+`#[non_exhaustive]`, and the `crypto` and `sframe` subcrates were added); the rule above governs
+each new one, and the SemVer Check job (`.github/workflows/semver.yml`) compares every published
+crate with the last release tag.
 
 | Area | `#[non_exhaustive]` | Kept exhaustive |
 |---|---:|---:|
-| `rtc/src` | 34 | 0 |
+| `rtci` `src/` | 34 | 0 |
 | protocol subcrates | 83 | 25 |
 | **total** | **117** | **25** |
 
-### `rtc/src` — all 34 marked
+### `rtci` `src/` — all 34 marked
 
 Every directly declared enum in the core is `#[non_exhaustive]`: the W3C-facing state,
 configuration, transport, statistics, event, and message enums. All of these track external
