@@ -1,10 +1,16 @@
 name: coverage
 
+# Coverage runs the whole suite a third time per backend, instrumented (about 60 job-minutes
+# a push, measured by the testing audit of 2026-12-07): on the release gate only, that is a
+# push to a release branch, a dispatch, or a pull request from a `train/`, `rel/` or
+# `release/` branch. An ordinary pull request gets no Codecov comment; the train and master
+# keep the history. No schedule, by the CI rule.
 on:
   push:
     branches: [ master, v0.20.x, v0.21.x, v1.x ]
   pull_request:
     branches: [ master, v0.20.x, v0.21.x, v1.x ]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,6 +27,8 @@ jobs:
     timeout-minutes: 60
     name: Coverage (${{ matrix.crypto.name }})
     runs-on: ${{ matrix.os }}
+    if: >-
+      github.event_name != 'pull_request' || startsWith(github.head_ref, 'train/') || startsWith(github.head_ref, 'rel/') || startsWith(github.head_ref, 'release/')
     strategy:
       fail-fast: false
       matrix:

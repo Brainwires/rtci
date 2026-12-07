@@ -139,8 +139,9 @@ tripwires that run on every pull request (job "Capacity instrument (release ense
 RTCP timing. Everything about it, including when to re-record the baseline, is in
 [`capacity-instrument.md`](capacity-instrument.md); most rows above quote its figures.
 
-**Per-operation cost: the criterion micro-benchmarks, compared on every pull request.** The job
-"Benchmarks compared with the base" of `.github/workflows/bench.yml` builds the pull request and
+**Per-operation cost: the criterion micro-benchmarks, compared on the pull requests that touch a
+crate with benchmarks (blocking on a `train/`, `rel/` or `release/` branch, advisory elsewhere).**
+The job "Benchmarks compared with the base" of `.github/workflows/bench.yml` builds the pull request and
 its base on the **same runner** (`scripts/bench-compare.sh`: a second worktree with its own target
 directory) and runs every bench of `rtci-stun`, `rtci-rtcp`, `rtci-turn`, `rtci-rtp`, `rtci-sdp`,
 `rtci-media`, `rtci-srtp`, `rtci-dtls`, `rtci-interceptor` and `rtci-sctp` (with its `bench`
