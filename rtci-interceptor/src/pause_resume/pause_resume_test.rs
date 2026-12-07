@@ -534,6 +534,54 @@ fn the_requesters_time_out_resumes_the_stream() {
     assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Playing));
 }
 
+/// The sender reads RTP from `count` SSRCs it has never seen, starting at `first`.
+fn rtp_from_unknown_sources(pair: &mut Pair, first: u32, count: u32) {
+    for ssrc in first..first + count {
+        pair.sender
+            .handle_read(TaggedPacket {
+                now: pair.now,
+                transport: TransportContext::default(),
+                message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+                    header: Header {
+                        ssrc,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
+            })
+            .unwrap();
+        while pair.sender.poll_read().is_some() {}
+    }
+}
+
+/// Security review I-3: the SSRCs whose last word the interceptor keeps come from the peer's
+/// RTP and RTCP, so a peer that sends from ever new SSRCs must not grow the map without bound.
+#[test]
+fn rtp_from_ever_new_ssrcs_keeps_the_heard_map_bounded() {
+    let mut pair = Pair::new("pause", "pause");
+    rtp_from_unknown_sources(&mut pair, 0x1000_0000, 4 * MAX_HEARD_SOURCES as u32);
+    assert!(
+        pair.sender.last_heard.len() <= MAX_HEARD_SOURCES,
+        "{} remote SSRCs remembered, at most {MAX_HEARD_SOURCES} allowed",
+        pair.sender.last_heard.len()
+    );
+}
+
+/// Section 6.3.2 under the bound of I-3: the requester of a paused stream is kept when the map
+/// overflows, so its time-out still resumes the stream.
+#[test]
+fn a_requester_outlives_an_overflow_of_the_heard_map() {
+    let mut pair = Pair::new("pause nowait", "pause nowait");
+    pair.receiver_handle.pause(MEDIA);
+    pair.advance(Duration::from_millis(1));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Paused));
+    rtp_from_unknown_sources(&mut pair, 0x1000_0000, 2 * MAX_HEARD_SOURCES as u32);
+    assert!(pair.sender.last_heard.contains_key(&RECEIVER));
+    assert!(pair.sender.last_heard.len() <= MAX_HEARD_SOURCES);
+    pair.advance(PAUSE_DEFAULT_REPORT_INTERVAL * 5 + Duration::from_millis(1));
+    assert_eq!(pair.sender_handle.state(MEDIA), Some(PauseState::Playing));
+}
+
 /// Section 8.1: a PAUSE that gets neither PAUSED nor REFUSED is retransmitted with the same
 /// PauseID after `2 * RTT + T_dither_max`.
 #[test]

@@ -609,6 +609,13 @@ struct ReceiverStream {
 /// How often a request is retransmitted before the receiver gives up.
 const MAX_REQUEST_TRIES: u8 = 5;
 
+/// How many remote SSRCs [`PauseResumeInterceptor`] remembers hearing from. The SSRCs come
+/// from the peer's RTP and RTCP, unchecked against any member table, so the map is bounded here
+/// (the RTCP session bounds its own members the same way, `MAX_MEMBERS`). Only a requester's
+/// entry is ever read (section 6.3.2), so an overflow keeps the requesters of the local streams
+/// and forgets the rest: a source that pauses a stream later is heard again in its PAUSE.
+const MAX_HEARD_SOURCES: usize = 1024;
+
 /// RFC 7728 pause and resume for the streams that negotiated `ccm pause`; see the module
 /// documentation.
 pub struct PauseResumeInterceptor {
@@ -624,7 +631,8 @@ pub struct PauseResumeInterceptor {
     /// SSRCs MAY be used").
     local_ssrcs: Vec<u32>,
     /// When each remote SSRC was last heard from (RTP or RTCP), for the time-out of a
-    /// requester (section 6.3.2).
+    /// requester (section 6.3.2). At most [`MAX_HEARD_SOURCES`] entries besides the
+    /// requesters ([`Self::heard`]).
     last_heard: BTreeMap<u32, Instant>,
     /// The round trip the RTCP session measured to the receiver of each local SSRC.
     round_trips: BTreeMap<u32, Duration>,
@@ -673,6 +681,27 @@ impl PauseResumeInterceptor {
         cnames
             .next()
             .is_some_and(|first| cnames.any(|other| other != first))
+    }
+
+    /// Records that `ssrc` was heard from at `now`, keeping [`Self::last_heard`] bounded: when
+    /// a new SSRC would take it past [`MAX_HEARD_SOURCES`], only the requesters of the local
+    /// streams (whose time-out reads the map) and `ssrc` itself are kept.
+    fn heard(&mut self, ssrc: u32, now: Instant) {
+        if self.last_heard.len() >= MAX_HEARD_SOURCES && !self.last_heard.contains_key(&ssrc) {
+            let requesters: BTreeSet<u32> = self
+                .senders
+                .values()
+                .filter_map(|stream| match stream.state {
+                    SenderState::Paused { requester }
+                    | SenderState::Pausing { requester, .. }
+                    | SenderState::PausingAtBoundary { requester, .. } => Some(requester),
+                    _ => None,
+                })
+                .collect();
+            self.last_heard
+                .retain(|source, _| requesters.contains(source));
+        }
+        self.last_heard.insert(ssrc, now);
     }
 
     fn request_ssrc(&self) -> u32 {
@@ -1204,7 +1233,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
         match &msg.message.packet {
             Packet::Rtp(packet) => {
                 let ssrc = packet.header.ssrc;
-                self.last_heard.insert(ssrc, now);
+                self.heard(ssrc, now);
                 // Section 8.3: a RESUME is retransmitted until RTP of the stream arrives.
                 if let Some(stream) = self.receivers.get_mut(&ssrc)
                     && matches!(
@@ -1223,7 +1252,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                 for packet in packets {
                     if let Some(message) = packet.as_any().downcast_ref::<PauseResume>() {
                         deliver = true;
-                        self.last_heard.insert(message.sender_ssrc, now);
+                        self.heard(message.sender_ssrc, now);
                         let message = message.clone();
                         self.on_requests(now, message.sender_ssrc, &message.entries);
                         self.on_answers(now, &message.entries);
@@ -1251,10 +1280,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PauseResumeInterceptor {
                             }
                         }
                     } else if let Some(report) = packet.as_any().downcast_ref::<ReceiverReport>() {
-                        self.last_heard.insert(report.ssrc, now);
+                        self.heard(report.ssrc, now);
                         self.observe_report_blocks(&report.reports);
                     } else if let Some(report) = packet.as_any().downcast_ref::<SenderReport>() {
-                        self.last_heard.insert(report.ssrc, now);
+                        self.heard(report.ssrc, now);
                         self.observe_report_blocks(&report.reports);
                     }
                 }
