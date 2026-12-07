@@ -1,0 +1,6 @@
+# `cargo generate --git https://github.com/Brainwires/rtci templates/app`
+[template]
+cargo_generate_version = ">=0.23.0"
+# Only these files have placeholders; everything else is copied as it is (the page's script and
+# the Rust sources are never run through the template engine).
+include = ["README.md", "signal/Cargo.toml", "peer/Cargo.toml"]
