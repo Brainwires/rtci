@@ -2413,13 +2413,21 @@ fn a_completed_new_association_replaces_the_old_one() -> Result<()> {
 /// processed (`dtls13/reassembly_robustness_test.rs::records_trimmed_from_reassembly_are_sent_again`).
 #[test]
 fn a_discarded_handshake_message_is_not_acknowledged() -> Result<()> {
-    let mut pair = Pair::new(client_builder(), no_cookies())?;
-    let up = take(&mut pair.client);
-    pair.deliver_to_server(up);
-    take(&mut pair.server);
+    // A server that reads from unprotected records: one whose association answered a
+    // fragmented first ClientHello with a HelloRetryRequest and waits for the second (after
+    // its own flight it takes no handshake message in the clear at all, F-1). The messages
+    // are ClientHellos, the one type the server buffers in the clear.
+    let mut pair = Pair::new(client_builder().with_mtu(128), server_builder())?;
+    let (_, hello_retry_request) = pair.round();
+    assert!(!hello_retry_request.is_empty(), "a HelloRetryRequest");
+    take(&mut pair.client);
+    assert_eq!(
+        pair.server_conn().state,
+        HandshakeState::ServerWaitClientHello
+    );
     let next = pair.server_conn().next_receive_seq_for_test();
-    let beyond = handshake_datagram(messages::CERTIFICATE, next + 9, &[0, 0, 0, 0], 40);
-    let inside = handshake_datagram(messages::CERTIFICATE, next + 1, &[0, 0, 0, 0], 41);
+    let beyond = handshake_datagram(messages::CLIENT_HELLO, next + 9, &[0, 0, 0, 0], 40);
+    let inside = handshake_datagram(messages::CLIENT_HELLO, next + 1, &[0, 0, 0, 0], 41);
     pair.deliver_to_server(vec![beyond, inside]);
     let noted = pair.server_conn().acknowledgeable_records().to_vec();
     assert!(!noted.contains(&RecordNumber {

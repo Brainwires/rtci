@@ -584,9 +584,14 @@ impl Conn13 {
         body: &[u8],
     ) -> std::result::Result<(), Refusal> {
         // RFC 8446 section 4.1.4, RFC 9147 section 5.1: a second HelloRetryRequest is an
-        // unexpected_message.
+        // unexpected_message, and the client "MUST abort". Its error is not the dispatch
+        // table's, so that `Conn13::forgives_plaintext` answers it (an out-of-place hello in
+        // the clear, which anyone can send, is dropped instead).
         if self.hello_retry_seen {
-            return Err(unexpected());
+            return Err(refuse(
+                alert::UNEXPECTED_MESSAGE,
+                Error::Other("a second HelloRetryRequest".to_owned()),
+            ));
         }
         let mut cookie = None;
         let mut group = None;
