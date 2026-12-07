@@ -1,5 +1,6 @@
 #![warn(rust_2018_idioms)]
 #![warn(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![allow(dead_code)]
 
 //! Shared types and utilities for the Sans-I/O WebRTC stack.

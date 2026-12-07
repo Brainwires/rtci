@@ -18,6 +18,7 @@
 //! RustCrypto's `ml-kem`, whose decapsulation key erases itself when dropped.
 
 #![warn(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod algorithm;
 mod erased_stack;

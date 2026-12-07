@@ -112,6 +112,7 @@
 //! current-thread runtime on a thread that entered a network namespace keeps them there.
 
 #![warn(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(feature = "peer")]
 mod mdns_io;

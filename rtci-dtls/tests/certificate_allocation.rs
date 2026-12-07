@@ -28,23 +28,31 @@ fn record(size: usize) {
     }
 }
 
+// SAFETY: every method hands the caller's arguments to `System` (or, for a block kept
+// back, frees nothing) and returns what `System` returns, so `System`'s `GlobalAlloc`
+// guarantees hold; the bookkeeping around it allocates nothing.
 unsafe impl GlobalAlloc for LargestAllocation {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
+        // SAFETY: the caller's arguments, unchanged, under the same `GlobalAlloc` contract.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
+        // SAFETY: the caller's arguments, unchanged, under the same `GlobalAlloc` contract.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record(new_size);
+        // SAFETY: the caller's arguments, unchanged, under the same `GlobalAlloc` contract.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` and `layout` are the caller's, unchanged: a block `System` allocated
+        // with this layout, freed once.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
