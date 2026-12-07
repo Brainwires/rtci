@@ -44,6 +44,15 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Security
+
+- Published GitHub security advisories for the fixes in 0.4.1 and 0.6.9:
+  [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9)
+  (DTLS 1.2 forged ChangeCipherSpec, `rtci-dtls` / `rtci` < 0.4.1) and
+  [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445)
+  (DTLS 1.3 forged unprotected records, < 0.6.9), and submitted both to RustSec. SECURITY.md
+  lists the published advisories, and its supported-versions table now reads 0.6.x from 0.6.9.
+
 ## [0.6.9] - 2026-12-07
 
 A patch release of the 0.6 line with additions only and no API break, from the security review

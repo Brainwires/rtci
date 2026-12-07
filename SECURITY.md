@@ -32,12 +32,25 @@ release may contain breaking changes (see the README's "Semantic Versioning").
 
 | Version                                   | Supported |
 | ----------------------------------------- | --------- |
-| newest `0.x` minor release, from 0.1.0    | yes       |
-| older `0.x` minor releases                | no        |
+| 0.6.x, from 0.6.9                         | yes       |
+| 0.6.0 to 0.6.8                            | no (see the advisories below; upgrade to 0.6.9 or later) |
+| 0.5.x and older `0.x` minor releases      | no        |
 | `0.22.0+brainwires.N` and earlier builds  | no        |
 
 The `0.22.0+brainwires.N` and `0.21.1+brainwires.N` builds are git tags of this repository
 under the earlier crate names; move to the current release line to receive fixes.
+
+## Published advisories
+
+| Advisory | Affected | Patched | Severity |
+| -------- | -------- | ------- | -------- |
+| [GHSA-xrh4-9crw-x4p9](https://github.com/Brainwires/rtci/security/advisories/GHSA-xrh4-9crw-x4p9): DTLS 1.2, a forged ChangeCipherSpec ends an established association without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.4.0 | 0.4.1 | Medium (CVSS 3.1: 5.9) |
+| [GHSA-qj4c-qcw2-j445](https://github.com/Brainwires/rtci/security/advisories/GHSA-qj4c-qcw2-j445): DTLS 1.3, forged unprotected handshake, alert and ACK records end or stall the handshake without keys | `rtci-dtls`, `rtci` 0.1.0 to 0.6.8 | 0.6.9 | Medium (CVSS 3.1: 5.9) |
+
+All advisories are listed on the repository's
+[Security advisories](https://github.com/Brainwires/rtci/security/advisories) page. Each one is
+also submitted to the [RustSec advisory database](https://github.com/rustsec/advisory-db), so
+that `cargo audit` and `cargo deny` report the affected versions once it is merged there.
 
 ## Upstream
 
