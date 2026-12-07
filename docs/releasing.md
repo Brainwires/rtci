@@ -98,7 +98,10 @@ A fix needed after step 5 (the tag) is a new commit and a patch release (`0.1.1`
 
 ## Before
 
-1. The release commit is on `master` and its CI is green (cargo, fuzz, test environment).
+1. The release commit is on `master` and its CI is green (cargo, fuzz, test environment). The
+   fuzz run is the release gate's (every target, `docs/oss-fuzz.md`), and the cut's capacity
+   comparison is a `capacity-compare.yml` dispatch with `scope: full` (1000 gate and 100 star
+   seeds; the default `quick` is for iterating, ledger row `ci-capacity-compare-quick`).
 2. `CHANGELOG.md`: the `## [Unreleased]` section becomes `## [X.Y.Z] - YYYY-MM-DD`, with a new
    empty `## [Unreleased]` above it. The version in `[workspace.package]` and in every
    `[workspace.dependencies]` requirement on a workspace crate is `X.Y.Z`.

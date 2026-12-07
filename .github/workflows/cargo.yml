@@ -342,7 +342,7 @@ jobs:
       - name: The committed nested Cargo.lock files resolve their manifests (--locked)
         run: python3 scripts/check-nested-locks.py
       - name: The performance ledger names its CHANGELOG tags, files and tests (docs/performance.md)
-        run: python3 scripts/test_check_performance_ledger.py && python3 scripts/check-performance-ledger.py
+        run: python3 scripts/test_check_performance_ledger.py && python3 scripts/check-performance-ledger.py && python3 scripts/test_bench_noise.py
       - name: No test talks to the public internet (public STUN/TURN servers, off-machine addresses)
         run: python3 scripts/test_check_no_public_network_in_tests.py && python3 scripts/check-no-public-network-in-tests.py
       - name: The mutation-run summary's unit tests (scripts/mutants-summary.py, mutants.yml)
