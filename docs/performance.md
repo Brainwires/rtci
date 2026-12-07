@@ -195,3 +195,59 @@ with `scripts/bench-noise.py` (row `bench-7-sctp-gate-noise`: the sctp shard's r
 code stay at least 7 points under the separation threshold over the confirmation rounds). To
 measure a branch before queueing it, dispatch
 `scripts/bench-compare.sh <base sha> <crate>:<bench> ...` through `agent-test.yml`.
+
+## Comparison with other stacks
+
+**Method.** `benchmarks/compare/` (its README holds the full definitions and the configuration of
+every stack) runs the same scenarios for rtci and for str0m, webrtc-rs (`webrtc`), rustrtc, Pion
+and libdatachannel, each pinned to a release (exact version and committed lock, `go.sum`, or a
+tag's commit), each driven through its own API the way its examples drive it, all on one
+machine, one program at a time, both ends of every connection in one process, host candidates
+on 127.0.0.1, UDP. One command reproduces a table: `benchmarks/compare/run.sh all --profile full`;
+on GitHub the `bench-compare` workflow (`workflow_dispatch` only, GitHub-hosted `ubuntu-latest`)
+runs the same script and attaches `results.json` and `results.md`.
+
+- Scenarios: data-channel throughput (reliable, ordered; 1 KiB, 16 KiB and 64 KiB messages; 1 KiB
+  unordered and over ten connections; 200 B for the message rate) between 1 MiB / 512 KiB
+  `bufferedAmount` watermarks, webrtc-rs's 2026 method; data-channel round trips (one message
+  outstanding, p50 and p99); SRTP media at 1,000 packets a second of 1,200 bytes per connection;
+  forwarding from one publisher to 1, 10 and 100 subscribers (1,000 in the `scale` profile); setup
+  from creating the connections to the data channel open at both ends; and idle connections
+  (1 to 5,000 pairs) for memory and CPU per connection.
+- Figures: process CPU from `getrusage` (both ends, and for forwarding the whole process); RSS
+  and PSS from `/proc`; allocations from a counting global allocator (Rust drivers), Go's
+  `runtime.MemStats` (Pion), none for libdatachannel, in runs of their own because counting
+  costs. CPU per Mbit/s is core-seconds per gigabit carried; media cost is CPU microseconds per
+  delivered packet and packets per core-second.
+- Rules for a published table: five runs of every cell (`full`), the median and the range; the
+  runner's CPU model, core count, kernel and governor stated (the harness records them); every
+  stack measured in the same job, since hosted runners differ by up to 2x between machines (see
+  "How to measure"), so figures from two runs are never compared; an `n/a` carries its reason.
+  rtci's media figures are taken with its congestion controller floored at twice the offered
+  rate (its pacer would otherwise hold a 10 Mbit/s stream to the controller's ramp); the other
+  stacks pace nothing by default.
+- What follows from a table: issue #100 asks that rtci be within 10 % of the best on
+  throughput, round trips, message rate and media cost, or that a ledger row above say why not;
+  a fix found by profiling a losing cell is a ledger row like any other.
+
+**Results.** None yet: no table has been published from a run of the harness.
+
+| scenario | figure | rtci | str0m | webrtc-rs | rustrtc | Pion | libdatachannel |
+|---|---|---:|---:|---:|---:|---:|---:|
+| throughput, 1 KiB, ordered | Mbit/s | | | | | | |
+| throughput, 16 KiB, ordered | Mbit/s | | | | | | |
+| throughput, 64 KiB, ordered | Mbit/s | | | | | | |
+| throughput, 1 KiB, unordered | Mbit/s | | | | | | |
+| throughput, 1 KiB, 10 connections | Mbit/s | | | | | | |
+| message rate, 200 B | messages/s | | | | | | |
+| CPU per Mbit/s, 1 KiB | core-s per Gbit | | | | | | |
+| round trip, 200 B | p50 / p99 us | | | | | | |
+| SRTP media, 1,000 pps x 1,200 B | CPU us per packet | | | | | | |
+| forwarding, 1 to 1 / 10 / 100 | packets per core-s | | | | | | |
+| setup, offer to open | p50 / p99 ms | | | | | | |
+| idle, 1 / 100 / 1,000 pairs | RSS bytes per connection | | | | | | |
+| idle, 1,000 pairs | CPU us per connection per s | | | | | | |
+| allocations, SRTP media | per packet | | | | | | |
+| allocations, 1 KiB messages | per message | | | | | | |
+
+Runner, kernel, governor and versions: to be stated with the first table.

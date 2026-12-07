@@ -1,0 +1,32 @@
+# The rtci driver of the comparison harness (benchmarks/compare/README.md): the tree it sits in,
+# by path, so a run measures the commit checked out. Its own workspace: nothing here enters the
+# engine's lock file.
+[package]
+name = "bench-rtci"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "bench-rtci"
+path = "src/main.rs"
+
+[dependencies]
+bench-common = { path = "../common" }
+rtci = { path = "../../.." }
+# The reference socket driver, each peer connection run as a task of its own (`task::task`).
+rtci-stream-driver = { path = "../../../examples/stream-driver", default-features = false, features = ["peer", "runtime-tokio"] }
+bytes = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# The same release profile for every Rust driver.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"

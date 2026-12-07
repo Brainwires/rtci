@@ -1,0 +1,36 @@
+# The str0m driver of the comparison harness (benchmarks/compare/README.md): str0m pinned with
+# its default crypto (aws-lc-rs) and without the `examples` feature. str0m does no I/O; this
+# driver owns the sockets (mio) and the clock. Its own workspace; Cargo.lock committed.
+[package]
+name = "bench-str0m"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "bench-str0m"
+path = "src/main.rs"
+
+[features]
+default = ["aws-lc-rs"]
+# str0m's default crypto provider (what a run measures).
+aws-lc-rs = ["str0m/aws-lc-rs"]
+# Pure-Rust crypto: for a check without a C toolchain only, never for a run of the harness.
+rust-crypto = ["str0m/rust-crypto"]
+
+[dependencies]
+bench-common = { path = "../common" }
+str0m = { version = "=0.26.0", default-features = false }
+mio = { version = "1", features = ["os-poll", "net"] }
+serde_json = "1"
+
+# The same release profile for every Rust driver.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
