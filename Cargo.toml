@@ -119,10 +119,17 @@ subtle = "2.6.1"
 num-bigint = "0.4.6"
 x509-parser = "0.16.0"
 der-parser = "9.0.0"
-rustls = { version = "0.23.27", default-features = false, features = ["std"] }
+# Floors at the fixes of the 2026 advisories (security review F-5): rustls 0.23.46 for
+# RUSTSEC-2026-0285 (TLS 1.3 handshake messages across encryption levels, fixed in 0.23.45),
+# 0346, 0347, 0348 and 0349 (an unauthenticated ServerHello downgrading later connections to a
+# classical key exchange); rustls-webpki 0.103.16 for RUSTSEC-2026-0382 (distrusted intermediates
+# accepted) and 0104 (a reachable panic in CRL parsing, fixed in 0.103.13). A consumer whose lock
+# file pins an older version is moved up by these floors. The TURN-over-TLS client
+# (`rustls_provider`, `turn_tls`) is what runs rustls here.
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 # rustls's certificate verification crate, at the version rustls 0.23.48 requires (rtci-dtls's
 # `rustls_provider` names its ring signature algorithms).
-webpki = { package = "rustls-webpki", version = "0.103.14", default-features = false, features = ["alloc"] }
+webpki = { package = "rustls-webpki", version = "0.103.16", default-features = false, features = ["alloc"] }
 rkyv = "0.8.17"
 bytecheck = "0.8"
 url = "2.5.0"
