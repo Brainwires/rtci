@@ -15,14 +15,15 @@ name: template
 # our labels (the fork's run still needs a maintainer's approval, and a fork can edit this file:
 # review `runs-on` and `.github/` changes before approving one). No schedule, by the CI rule.
 on:
+  # Every push to master or a train / release branch builds the template against the current API
+  # (an API change elsewhere can break it); a pull request only when it touches the template.
   push:
     branches: [ master, 'train/**', 'rel/**', 'release/**' ]
-    paths: &paths
-      - 'templates/**'
-      - '.github/workflows/template.yml'
   pull_request:
     branches: [ master, v0.20.x, v0.21.x, v1.x ]
-    paths: *paths
+    paths:
+      - 'templates/**'
+      - '.github/workflows/template.yml'
   workflow_dispatch:
 
 concurrency:
