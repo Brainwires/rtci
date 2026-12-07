@@ -160,3 +160,63 @@ pub fn message_roundtrip(data: &[u8]) {
     again.encode();
     assert_eq!(again.raw, encoded.raw, "encoding is a fixed point");
 }
+
+/// One datagram through the Binding server ([`crate::server`]), without and with short-term
+/// credentials, from an IPv4 or IPv6 source (the first byte picks), and through the stream
+/// framer (the rate limiter takes time, which an oracle has none of; its unit tests cover it).
+/// Oracles: no panic; nothing but a Binding request is answered; an answer is a Binding
+/// success or error response of the request's transaction with a valid FINGERPRINT; a success
+/// is never larger than header, XOR-MAPPED-ADDRESS, SOFTWARE, integrity and FINGERPRINT (96
+/// bytes), an error never larger than the request plus 64 bytes (no reflection
+/// amplification); the same input gets the same answer.
+pub fn server_handle_datagram(data: &[u8]) {
+    use crate::message::{BINDING_ERROR, BINDING_REQUEST, BINDING_SUCCESS, MESSAGE_HEADER_SIZE};
+    use crate::server::{BindingServer, DEFAULT_MAX_STREAM_MESSAGE, stream_message_len};
+    use std::net::SocketAddr;
+
+    let Some((&selector, datagram)) = data.split_first() else {
+        return;
+    };
+    let source: SocketAddr = if selector & 1 == 0 {
+        "198.51.100.7:40000".parse().unwrap()
+    } else {
+        "[2001:db8::7]:40001".parse().unwrap()
+    };
+    let provider = crypto::default_provider().expect("a built-in crypto provider");
+    let servers = [
+        BindingServer::new(),
+        BindingServer::new()
+            .with_short_term_credentials("user", "password", provider)
+            .unwrap(),
+    ];
+    let is_request = datagram.len() >= MESSAGE_HEADER_SIZE
+        && u16::from_be_bytes([datagram[0], datagram[1]]) == BINDING_REQUEST.value();
+    for server in &servers {
+        let Some(response) = server.handle(datagram, source) else {
+            continue;
+        };
+        assert!(is_request, "only a Binding request is answered");
+        assert_eq!(server.handle(datagram, source).as_ref(), Some(&response));
+        let mut m = Message::new();
+        m.unmarshal_binary(&response).expect("the answer decodes");
+        assert_eq!(&m.transaction_id.0[..], &datagram[8..MESSAGE_HEADER_SIZE]);
+        FingerprintAttr
+            .check(&m)
+            .expect("the answer's FINGERPRINT is right");
+        if m.typ == BINDING_SUCCESS {
+            assert!(response.len() <= 96, "success of {} bytes", response.len());
+            XorMappedAddress::default()
+                .get_from(&m)
+                .expect("a success carries XOR-MAPPED-ADDRESS");
+        } else {
+            assert_eq!(m.typ, BINDING_ERROR);
+            assert!(response.len() <= datagram.len() + 64);
+        }
+    }
+
+    match stream_message_len(datagram, DEFAULT_MAX_STREAM_MESSAGE) {
+        Ok(Some(n)) => assert!((MESSAGE_HEADER_SIZE..=DEFAULT_MAX_STREAM_MESSAGE).contains(&n)),
+        Ok(None) => assert!(datagram.len() < MESSAGE_HEADER_SIZE),
+        Err(_) => {}
+    }
+}

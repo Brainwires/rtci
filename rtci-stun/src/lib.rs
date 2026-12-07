@@ -30,6 +30,8 @@
 //!   `ALTERNATE-DOMAIN` and the redirection-loop rule.
 //! * [`agent`], [`client`] — transaction tracking and a Sans-I/O client for talking to a
 //!   STUN server, with the retransmission timer of RFC 8489 section 6.2.1.
+//! * [`server`] — a Sans-I/O Binding server: answers Binding requests with the address they
+//!   came from, with a per-source rate limiter (`examples/stun-server` runs it on UDP and TCP).
 //! * [`uri`] — parsing `stun:`/`stuns:` URLs.
 //! * [`checks`] — validation helpers for received messages.
 //!
@@ -139,6 +141,8 @@ pub mod nonce_cookie;
 pub mod opaque;
 /// The `PASSWORD-ALGORITHM` and `PASSWORD-ALGORITHMS` attributes.
 pub mod password_algorithm;
+/// A Sans-I/O STUN Binding server (RFC 8489 section 6.3) and its rate limiter.
+pub mod server;
 /// Text-valued attributes such as `USERNAME`, `REALM` and `SOFTWARE`.
 pub mod textattrs;
 /// The retransmission timer of RFC 8489 section 6.2, shared by every transaction layer.
