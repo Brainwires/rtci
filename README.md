@@ -98,6 +98,22 @@ copyright notice (WebRTC.rs).
 
 ## Install
 
+### Prerequisites
+
+- **Rust 1.89 or newer** (edition 2024), from [rustup](https://rustup.rs).
+- **A C compiler.** The default crypto provider, ring, compiles C and assembly: `cc`/`clang` on
+  Linux and the BSDs (`build-essential` on Debian/Ubuntu), the Xcode command line tools on macOS
+  (`xcode-select --install`), MSVC build tools on Windows. No CMake, no OpenSSL, no other system
+  library.
+- **Only with `crypto-aws-lc-rs`:** what aws-lc-sys needs: a C compiler and, on some targets, CMake
+  (and NASM on Windows); see aws-lc-rs's platform requirements.
+- **To run the quick start:** a desktop browser (Chrome, Firefox or Safari) on the same machine or
+  LAN. Connecting across NATs needs a STUN server on both sides, and some networks need TURN; rtci
+  is the client side of both and ships no server. Any standard one works, for example
+  [coturn](https://github.com/coturn/coturn) for STUN and TURN.
+
+### Dependencies
+
 ```toml
 [dependencies]
 rtci = "0.6"
@@ -105,8 +121,8 @@ rtci = "0.6"
 rtci-stream-driver = "0.6"
 ```
 
-The crates use Rust edition 2024; the minimum supported Rust version is 1.89 (`rust-version` in the
-manifests, checked by CI's MSRV job).
+The minimum supported Rust version, 1.89, is the `rust-version` in the manifests; CI's MSRV job
+builds with it.
 
 ## Quick start: a data channel with a browser
 
