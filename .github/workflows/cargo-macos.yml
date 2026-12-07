@@ -16,6 +16,7 @@ on:
     branches: [ master, v0.20.x, v0.21.x, v1.x ]
   pull_request:
     branches: [ master, v0.20.x, v0.21.x, v1.x ]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -30,6 +31,49 @@ env:
   RTCI_EXPECT_HOST_MULTICAST: linux
 
 jobs:
+  # As cargo.yml's `changes`: `gate` on the release gate (a push, a dispatch, a pull request
+  # from a `train/`, `rel/` or `release/` branch), `crypto` when a pull request touches the
+  # crypto crates, the manifests or the toolchain. The key-residue matrix runs on either; the
+  # macOS build and the macOS suite run on every pull request.
+  changes:
+    name: What changed (macOS)
+    # runners-first: a five-second API call with no checkout and no build, as the `pick macOS runners` job; not worth a pool slot
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      gate: ${{ steps.classify.outputs.gate }}
+      crypto: ${{ steps.classify.outputs.crypto }}
+    steps:
+      - id: classify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gate=false
+          case "$EVENT" in pull_request) ;; *) gate=true ;; esac
+          case "$HEAD_REF" in train/*|rel/*|release/*) gate=true ;; esac
+          crypto=true
+          if [ "$EVENT" = pull_request ]; then
+            if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.files[].filename'); then
+              crypto=false
+              while IFS= read -r f; do
+                case "$f" in
+                  rtci-crypto/*|rtci-dtls/*|rtci-srtp/*|rtci-sframe/*|Cargo.toml|Cargo.lock|rust-toolchain*|.github/workflows/cargo.yml|.github/workflows/cargo-macos.yml) crypto=true ;;
+                esac
+              done <<< "$files"
+            else
+              echo "::warning::could not list the pull request's files; every job runs"
+            fi
+          fi
+          echo "gate=$gate" >> "$GITHUB_OUTPUT"
+          echo "crypto=$crypto" >> "$GITHUB_OUTPUT"
+          echo "gate=$gate crypto=$crypto"
+
   # Self-hosted runners only take a push or a pull request from a branch of this repository. A
   # pull request from a fork runs the `*_fork` jobs on GitHub's runners and never names our
   # labels (the fork's run still needs a maintainer's approval, and a fork can edit this file:
@@ -173,11 +217,13 @@ jobs:
   key_residue_macos:
     timeout-minutes: 45
     name: SRTP and DTLS key residue (${{ matrix.os }}, ${{ matrix.toolchain }}, ${{ matrix.profile }})
-    needs: runners
+    needs: [runners, changes]
+    # The release gate, or a pull request that touches the crypto crates (`changes`).
     if: >-
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
+      (needs.changes.outputs.gate == 'true' || needs.changes.outputs.crypto == 'true') &&
       !cancelled()
     strategy:
       fail-fast: false

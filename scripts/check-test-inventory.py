@@ -14,7 +14,7 @@ A test that never runs proves nothing and looks like coverage. This script fails
   exist on some platform;
 
 * an integration test target with ``required-features`` (a ``[[test]]`` of a ``Cargo.toml``) that
-  no ``cargo test`` command in ``.github/workflows/cargo.yml`` runs: one that selects the package
+  no ``cargo test`` (or ``cargo nextest run``) command in ``.github/workflows/cargo.yml`` runs: one that selects the package
   (``--package`` / ``-p``, or ``--workspace``), turns every required feature on (the package's
   default features unless ``--no-default-features``, ``--features``, ``--all-features``, each
   feature's own implications) and runs the target (no target selection, ``--tests``, or
@@ -423,7 +423,7 @@ def matrix_values(job: list[str]) -> dict[str, list[str]]:
 
 
 def cargo_test_commands(workflow_text: str) -> list[list[str]]:
-    """The arguments after each `cargo test` of a workflow (shell continuations joined, the
+    """The arguments after each `cargo test` or `cargo nextest run` of a workflow (shell continuations joined, the
     command cut at `;`, `&&`, `||`, `|`, `>`, a quote), once per value of each matrix key it
     names (`${{ matrix.key }}`, from its job's matrix). Any other GitHub expression is left out:
     it cannot be read here."""
@@ -437,7 +437,9 @@ def cargo_test_commands(workflow_text: str) -> list[list[str]]:
         matrix = matrix_values(job)
         text = re.sub(r"\\\n\s*", " ", "\n".join(job))
         for line in text.splitlines():
-            for m in re.finditer(r"\bcargo\s+test\b(?P<rest>[^\n]*)", line):
+            # `cargo nextest run` takes cargo's package, feature and target selection as
+            # `cargo test` does (the suite jobs run it; doc tests stay with `cargo test --doc`).
+            for m in re.finditer(r"\bcargo\s+(?:test|nextest\s+run)\b(?P<rest>[^\n]*)", line):
                 rest = re.split(r";|&&|\|\||\||>|'|\"", m.group("rest"))[0]
                 variants = [rest]
                 for key in dict.fromkeys(re.findall(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", rest)):

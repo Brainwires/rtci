@@ -889,7 +889,8 @@ Which sections of each are implemented, and which are not, is in [docs/conforman
 # Build the library
 cargo build
 
-# Run tests
+# Run tests (CI's suite jobs run the workspace with cargo-nextest, one process per test; doc
+# tests with `cargo test --workspace --doc`)
 cargo test
 
 # Build with the aws-lc-rs crypto provider instead of ring
