@@ -66,8 +66,14 @@ moves from 8 % to 12 %, or anything in the cells it does not run. That is the co
 
 `capacity-compare.yml` (workflow_dispatch: `head`, `base` = master) measures both trees with
 the dispatching ref's instrument: the two gate cells (default chain, receiver with and without
-the bound) on seeds 1 to 1000 and twelve star cells on seeds 1 to 100, about 40 minutes a side
-on hosted runners, and applies the merge-point rule. Any cell, seed range or phase:
+the bound) and twelve star cells, and applies the merge-point rule. With `scope: full` (a
+release gate) the gate cells run seeds 1 to 1000 and the star cells 1 to 100, about 30 to 48
+minutes a side on hosted runners; the default `scope: quick` (iterating on a branch) runs 1 to
+250 and 1 to 30, about a quarter of that (ledger row `ci-capacity-compare-quick`). The rule's
+false-alarm level does not depend on the seed count, so a quick run that breaks it has found
+something; the half-widths below are for the full run and about double for a quick one
+(√(1000/250); √(100/30) for the star cells), so a quick run that holds it has ruled out only
+about twice the shift. Any cell, seed range or phase:
 
     RTC_INSTR_CELLS=cap/paced/gap300/up/q300/rl0 RTC_INSTR_SEEDS=1-1000 \
       cargo test --release -p rtci --test capacity_instrument -- --ignored --nocapture --exact measure > rows.log

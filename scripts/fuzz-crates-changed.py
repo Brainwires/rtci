@@ -8,7 +8,7 @@ it (transitively, from ``cargo metadata --no-deps``: a change to ``rtci-shared``
 crate; ``rtci-crypto`` reaches the crates that forward its provider features and the engine).
 The ``rtci`` crate's own fuzz crate (``./fuzz``, under the key the matrix gives it) is reached
 by ``src/``, ``fuzz/`` and by any crate it depends on. Every key is printed when a path is global (this script, the
-workflow, ``oss-fuzz/``, the root ``Cargo.toml``, ``Cargo.lock``, ``rust-toolchain*``), when
+workflow, ``scripts/fuzz-plan.py``, ``oss-fuzz/``, the root ``Cargo.toml``, ``Cargo.lock``, ``rust-toolchain*``), when
 ``--all`` is given (a dispatch, or a file list that could not be read), or when ``cargo
 metadata`` fails. Paths outside every crate (docs, other scripts) reach nothing.
 
@@ -33,6 +33,7 @@ GLOBAL_PREFIXES = (
     ".github/workflows/fuzz.yml",
     "oss-fuzz/",
     "scripts/fuzz-crates-changed.py",
+    "scripts/fuzz-plan.py",
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain",

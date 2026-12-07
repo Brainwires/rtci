@@ -11,7 +11,8 @@ the released sections below stay byte for byte what their tags have
 definitions at the end of the file belong to the upstream entries under "Upstream changes
 merged"; the first definition of a label is the one that counts. -->
 
-[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.9...HEAD
+[Unreleased]: https://github.com/Brainwires/rtci/compare/v0.6.10...HEAD
+[0.6.10]: https://github.com/Brainwires/rtci/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/Brainwires/rtci/compare/v0.6.8...v0.6.9
 [0.6.8]: https://github.com/Brainwires/rtci/compare/v0.6.7...v0.6.8
 [0.6.7]: https://github.com/Brainwires/rtci/compare/v0.6.6...v0.6.7
@@ -43,6 +44,51 @@ merged"; the first definition of a label is the one that counts. -->
 [0.21.1+brainwires.1]: https://github.com/Brainwires/rtci/releases/tag/v0.21.1+brainwires.1
 
 ## [Unreleased]
+
+## [0.6.10] - 2026-12-07
+
+### Security
+
+- pause/resume interceptor (hardening): the map of when each remote
+  SSRC was last heard from took SSRCs from the peer's RTP and RTCP without a bound (an opt-in
+  interceptor, from the authenticated peer). It holds at most 1024 sources (the RTCP session's
+  member bound); an overflow keeps the requesters of the local streams, the only entries the
+  time-out of RFC 7728 section 6.3.2 reads, so no behaviour changes.
+- `SettingEngineBuilder::with_require_post_quantum_key_exchange` now covers TURN over TLS and
+  `stuns:` (rustls) too: TLS 1.3 alone, X25519MLKEM768 and SecP384r1MLKEM1024 alone (in the
+  order `with_prefer_post_quantum_1024` gives), no classical key share; a server that selects
+  anything else, or has neither hybrid, fails the handshake and is not used. In 0.6.9 such a
+  server got X25519 with the setting on.
+
+### Added
+
+- `dtls::rustls_provider::require_post_quantum_key_exchange(provider)` (a rustls provider with
+  its key exchange groups retained to the hybrids, for rustls used on its own) and
+  `dtls::rustls_provider::is_post_quantum_hybrid(group)`.
+- `oss-fuzz/project.yaml`, and `oss-fuzz/Dockerfile` in the form OSS-Fuzz builds (it clones the
+  repository); `oss-fuzz/build.sh` writes each target's seed corpus (the committed corpus and
+  regressions) and a `malloc_limit_mb = 512` options file. `docs/oss-fuzz.md`: the fuzzing
+  tiers and how to build and submit the project. The project is not enrolled yet.
+
+### CI
+
+- fuzz.yml: the release gate (a push to master, a tag, a dispatch, a `train/` / `rel/` /
+  `release/` pull request) builds every one of the 167 fuzz targets and runs each, the stateful
+  and parser targets for 60 s and the other 122, which no CI job had run, for 30 s, in 21 jobs
+  of at most ten minutes of fuzzing each (`scripts/fuzz-plan.py`, unit-tested in the Test inventory
+  job). Ordinary pull requests keep the per-crate selection and the stateful lists; the
+  workflow-level `paths:` filter is replaced by that selection, so a train's pull request always
+  gets the gate. The fuzz crates' target directories are cached (saved by master's runs).
+  Dispatch's `targets` defaults to `gate`.
+- capacity-compare.yml: `scope` input, `quick` by default (250 gate and 30 star seeds, about a
+  third of the job time) and `full` (1000 and 100) for a release gate.
+  Performance: ci-capacity-compare-quick
+- The sctp shard of the bench comparison is kept as it is, on measurement: on unchanged SCTP
+  code its separations stay at least 7 points under the threshold over the confirmation rounds,
+  and the 11 failures counted in the CI history were real differences between the trees (layout,
+  since fixed, two costs since removed or accepted, and one shift at the threshold's size).
+  `scripts/bench-noise.py` repeats the measurement from job logs.
+  Performance: bench-7-sctp-gate-noise
 
 ## [0.6.9] - 2026-12-07
 

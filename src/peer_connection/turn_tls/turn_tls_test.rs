@@ -567,3 +567,161 @@ fn turn_over_tls_falls_back_to_x25519_where_the_server_lacks_the_hybrid() {
         assert_eq!(client_got, vec![stun(0, 1)], "{name}");
     }
 }
+
+/// The groups of a ClientHello's `supported_groups` (RFC 8446 section 4.2.7).
+fn supported_groups(hello: &Hello) -> Vec<u16> {
+    hello
+        .extensions
+        .iter()
+        .find(|(k, _)| *k == 10)
+        .map(|(_, b)| {
+            b[2..]
+                .chunks(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect()
+        })
+        .expect("supported_groups")
+}
+
+/// The versions of a ClientHello's `supported_versions` (RFC 8446 section 4.2.1).
+fn supported_versions(hello: &Hello) -> Vec<u16> {
+    hello
+        .extensions
+        .iter()
+        .find(|(k, _)| *k == 43)
+        .map(|(_, b)| {
+            b[1..]
+                .chunks(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect()
+        })
+        .expect("supported_versions")
+}
+
+/// `SettingEngineBuilder::with_require_post_quantum_key_exchange` for TURN over TLS: the
+/// engine's configuration (`client_config_with`, as the peer connection builds it for `turns:`
+/// and `stuns:`) offers TLS 1.3 alone, lists the two hybrids alone (X25519MLKEM768 0x11EC, then
+/// SecP384r1MLKEM1024 0x11ED; the other way round when SecP384r1MLKEM1024 is preferred) and
+/// carries no classical key share, not even the hybrid's X25519 half. The same on each backend's
+/// provider through `hybrids_only`, the filter `rtci_dtls::rustls_provider` exports too.
+#[test]
+fn requiring_post_quantum_offers_the_hybrids_alone_over_tls13() {
+    let (_, roots) = server("turn.rtc.test");
+    let tls = TurnTlsConfig {
+        roots: Some(roots.clone()),
+        ..Default::default()
+    };
+    for (prefer_1024, groups, shares) in [
+        (false, vec![0x11ec, 0x11ed], vec![(0x11ec, 1216)]),
+        (
+            true,
+            vec![0x11ed, 0x11ec],
+            vec![(0x11ed, 1665), (0x11ec, 1216)],
+        ),
+    ] {
+        let hello = client_hello(
+            tls.client_config_with(prefer_1024, true).unwrap().unwrap(),
+            "turn.rtc.test",
+        );
+        assert_eq!(supported_versions(&hello), vec![0x0304], "TLS 1.3 alone");
+        assert_eq!(
+            supported_groups(&hello),
+            groups,
+            "prefer 1024: {prefer_1024}"
+        );
+        assert_eq!(key_shares(&hello), shares, "prefer 1024: {prefer_1024}");
+        // Not required: TLS 1.2 is offered and the curves are listed.
+        let hello = client_hello(
+            tls.client_config_with(prefer_1024, false).unwrap().unwrap(),
+            "turn.rtc.test",
+        );
+        assert_eq!(supported_versions(&hello), vec![0x0304, 0x0303]);
+        assert!(supported_groups(&hello).contains(&0x001d));
+    }
+    for (name, provider, _) in backends() {
+        let required = Arc::new(hybrids_only((*provider).clone()));
+        let names: Vec<rustls::NamedGroup> = required.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::from(0x11ed)
+            ],
+            "{name}"
+        );
+        let hello = client_hello(
+            tls.client_config_versions(required, true).unwrap().unwrap(),
+            "turn.rtc.test",
+        );
+        assert_eq!(supported_groups(&hello), vec![0x11ec, 0x11ed], "{name}");
+        assert_eq!(key_shares(&hello), vec![(0x11ec, 1216)], "{name}");
+    }
+}
+
+/// With the requirement, a server that has the hybrids negotiates X25519MLKEM768 in TLS 1.3 and
+/// TURN messages cross; a server with the curves alone gets no handshake at all (no group in
+/// common, where the default falls back to X25519), and the connection is reset before any TURN
+/// message reaches it. On either backend.
+#[test]
+fn requiring_post_quantum_refuses_a_server_without_the_hybrids() {
+    for (name, provider, _) in backends() {
+        let required = Arc::new(hybrids_only((*provider).clone()));
+
+        let (server_config, roots) = server_on("turn.rtc.test", provider.clone());
+        let client = TurnTlsConfig {
+            roots: Some(roots),
+            ..Default::default()
+        }
+        .client_config_versions(required.clone(), true)
+        .unwrap()
+        .unwrap();
+        let mut pipe = Pipe::new(client, server_config);
+        let allocate = stun(24, 3);
+        pipe.table.send(pipe.id, &allocate).unwrap();
+        let (_, server_got) = pipe.pump().unwrap();
+        assert_eq!(server_got, allocate, "{name}");
+        assert_eq!(
+            pipe.server
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "{name}"
+        );
+        assert_eq!(
+            pipe.server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "{name}"
+        );
+
+        let (server_config, roots) = server_on("turn.rtc.test", without_hybrid(&provider));
+        let client = TurnTlsConfig {
+            roots: Some(roots),
+            ..Default::default()
+        }
+        .client_config_versions(required, true)
+        .unwrap()
+        .unwrap();
+        let mut pipe = Pipe::new(client, server_config);
+        pipe.table.send(pipe.id, &stun(24, 4)).unwrap();
+        assert!(
+            pipe.pump().is_err(),
+            "{name}: the server finds no group in common"
+        );
+        assert!(
+            pipe.server.negotiated_key_exchange_group().is_none(),
+            "{name}"
+        );
+        // The server's alert reaches the client, which fails and resets the connection.
+        let mut alert = vec![];
+        while pipe.server.wants_write() {
+            pipe.server.write_tls(&mut alert).unwrap();
+        }
+        assert!(!alert.is_empty(), "{name}: an alert");
+        assert!(pipe.table.read(pipe.id, &alert).is_err(), "{name}");
+        let mut reset = false;
+        while let Some(c) = pipe.table.poll_command() {
+            reset |= c == StreamCommand::Reset { id: pipe.id };
+        }
+        assert!(reset, "{name}");
+    }
+}

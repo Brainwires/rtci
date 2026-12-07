@@ -55,14 +55,52 @@ impl std::fmt::Debug for TurnTlsConfig {
 /// first too, no SecP384r1MLKEM1024, and the curves in another order; a rustls feature could
 /// change it for every rustls user of the process, which this does not).
 pub(crate) fn rustls_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
-    rustls_provider_with(false)
+    rustls_provider_with(false, false)
 }
 
 /// [`rustls_provider`], preferring SecP384r1MLKEM1024 when `prefer_post_quantum_1024`
 /// (`SettingEngineBuilder::with_prefer_post_quantum_1024`): the groups
 /// `[SecP384r1MLKEM1024, X25519MLKEM768, X25519, secp256r1, secp384r1]`, with key shares for
-/// both hybrids (`rtci_dtls::rustls_provider`). The process default is taken as it is.
+/// both hybrids (`rtci_dtls::rustls_provider`). With `require_post_quantum`
+/// (`SettingEngineBuilder::with_require_post_quantum_key_exchange`) the groups are retained to
+/// the two hybrids, in that order ([`hybrids_only`]), the process default's too: one without them has no group left, and no TLS configuration is
+/// made on it.
 pub(crate) fn rustls_provider_with(
+    prefer_post_quantum_1024: bool,
+    require_post_quantum: bool,
+) -> Option<Arc<rustls::crypto::CryptoProvider>> {
+    let provider = engine_rustls_provider(prefer_post_quantum_1024)?;
+    Some(if require_post_quantum {
+        Arc::new(hybrids_only(Arc::unwrap_or_clone(provider)))
+    } else {
+        provider
+    })
+}
+
+/// `provider` with its key exchange groups retained to the hybrid post-quantum groups
+/// X25519MLKEM768 (0x11EC) and SecP384r1MLKEM1024 (0x11ED), in their order: what
+/// `rtci_dtls::rustls_provider::require_post_quantum_key_exchange` does, here without a crypto
+/// backend too (a process-default provider).
+pub(crate) fn hybrids_only(
+    provider: rustls::crypto::CryptoProvider,
+) -> rustls::crypto::CryptoProvider {
+    rustls::crypto::CryptoProvider {
+        kx_groups: provider
+            .kx_groups
+            .iter()
+            .copied()
+            .filter(|group| {
+                let name = group.name();
+                name == rustls::NamedGroup::X25519MLKEM768
+                    || name == rustls::NamedGroup::from(0x11ed)
+            })
+            .collect(),
+        ..provider
+    }
+}
+
+/// The provider of [`rustls_provider_with`] before a requirement is applied.
+fn engine_rustls_provider(
     prefer_post_quantum_1024: bool,
 ) -> Option<Arc<rustls::crypto::CryptoProvider>> {
     #[cfg(feature = "crypto-ring")]
@@ -128,19 +166,23 @@ pub(crate) fn aws_lc_rs_rustls_provider_with(
 impl TurnTlsConfig {
     /// The rustls client configuration, or `None` when nothing could verify a server.
     pub(crate) fn client_config(&self) -> Result<Option<Arc<rustls::ClientConfig>>> {
-        self.client_config_with(false)
+        self.client_config_with(false, false)
     }
 
     /// The rustls client configuration, preferring SecP384r1MLKEM1024 when
-    /// `prefer_post_quantum_1024`, or `None` when nothing could verify a server.
+    /// `prefer_post_quantum_1024` and requiring a hybrid post-quantum key exchange when
+    /// `require_post_quantum` (the hybrids alone, TLS 1.3 alone: [`rustls_provider_with`]), or
+    /// `None` when nothing could verify a server.
     pub(crate) fn client_config_with(
         &self,
         prefer_post_quantum_1024: bool,
+        require_post_quantum: bool,
     ) -> Result<Option<Arc<rustls::ClientConfig>>> {
-        let Some(provider) = rustls_provider_with(prefer_post_quantum_1024) else {
+        let Some(provider) = rustls_provider_with(prefer_post_quantum_1024, require_post_quantum)
+        else {
             return Ok(None);
         };
-        self.client_config_on(provider)
+        self.client_config_versions(provider, require_post_quantum)
     }
 
     /// The rustls client configuration on `provider`, or `None` when nothing could verify a
@@ -149,11 +191,22 @@ impl TurnTlsConfig {
         &self,
         provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> Result<Option<Arc<rustls::ClientConfig>>> {
-        let versions: &[&'static rustls::SupportedProtocolVersion] = if self.disable_tls12 {
-            &[&rustls::version::TLS13]
-        } else {
-            &[&rustls::version::TLS13, &rustls::version::TLS12]
-        };
+        self.client_config_versions(provider, false)
+    }
+
+    /// [`Self::client_config_on`], offering TLS 1.3 alone when `tls13_only` (a required
+    /// post-quantum key exchange: the hybrids are TLS 1.3 groups) or `disable_tls12`.
+    fn client_config_versions(
+        &self,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        tls13_only: bool,
+    ) -> Result<Option<Arc<rustls::ClientConfig>>> {
+        let versions: &[&'static rustls::SupportedProtocolVersion] =
+            if self.disable_tls12 || tls13_only {
+                &[&rustls::version::TLS13]
+            } else {
+                &[&rustls::version::TLS13, &rustls::version::TLS12]
+            };
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .map_err(|e| Error::Other(format!("TURN TLS versions: {e}")))?;

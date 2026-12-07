@@ -7,8 +7,9 @@ repository (`fuzz/` for the `rtci` crate, `<crate>/fuzz/` for the others) this f
 * a ``[[bin]]`` entry points at a file that does not exist;
 * a file in ``fuzz_targets/`` that defines a target (``fuzz_target!``) has no ``[[bin]]``;
 * the crate is missing from ``oss-fuzz/build.sh`` (``FUZZ_CRATES``);
-* the crate is missing from ``.github/workflows/fuzz.yml``'s ``targets: all`` matrix, or its
-  runner key from the ``pick runners`` job;
+* the crate is missing from ``.github/workflows/fuzz.yml``'s crate matrix (the ``MATRIX`` of its
+  ``plan`` job, which ``scripts/fuzz-plan.py`` shards: every target of a crate in it runs on the
+  release gate), or its runner key from the ``pick runners`` job;
 * a name in a matrix ``stateful`` or ``parsers`` list is not a target of that crate;
 * a directory in ``<fuzz>/regressions/`` or ``<fuzz>/corpus/`` is not named after a target of
   that crate, or a ``regressions/<target>`` directory is not replayed by the crate's
@@ -55,8 +56,7 @@ def bins(manifest: Path) -> dict[str, str]:
 
 
 def matrices(text: str) -> list[list[dict]]:
-    """The JSON matrices fuzz.yml's `include:` expression holds (the `all` one and the
-    `stateful` one)."""
+    """The JSON crate matrices fuzz.yml holds (one: the ``MATRIX`` of the ``plan`` job)."""
     return [json.loads(m) for m in re.findall(r"'(\[\{.*?\}\])'", text)]
 
 
@@ -88,7 +88,7 @@ def main() -> int:
             errors.append(f"{crate}: not in oss-fuzz/build.sh FUZZ_CRATES")
         entries = [e for e in all_matrix if e.get("crate") == crate]
         if not entries:
-            errors.append(f"{crate}: not in fuzz.yml's `targets: all` matrix")
+            errors.append(f"{crate}: not in fuzz.yml's crate matrix")
         for entry in entries:
             if entry.get("key") not in picker_keys:
                 errors.append(f"{crate}: runner key {entry.get('key')!r} is not in fuzz.yml's pick-runners jobs")

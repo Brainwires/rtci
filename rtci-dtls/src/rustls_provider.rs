@@ -38,6 +38,16 @@
 //! two shares, so there is no room for X25519's as well: a server with curves only answers with
 //! a HelloRetryRequest for its curve (one round trip more), where the default ClientHello needs
 //! none.
+//!
+//! **Requiring a post-quantum key exchange** (`require_post_quantum_key_exchange`, the rustls
+//! form of `ConfigBuilder::with_require_post_quantum_key_exchange`): any of the providers above
+//! with its key exchange groups retained to the two hybrids, in its order. The ClientHello then
+//! lists X25519MLKEM768 and SecP384r1MLKEM1024 alone and carries no classical share (rustls sends
+//! a hybrid's classical half only when that curve is one of the provider's groups), and the client
+//! refuses a ServerHello or HelloRetryRequest that names any other group, the hybrid's own
+//! classical half included (rustls finds no such group in the provider). The hybrids are TLS 1.3
+//! groups, so a TLS 1.2 server shares none with such a client: a configuration that requires them
+//! offers TLS 1.3 alone.
 
 #[cfg(feature = "crypto-ring")]
 use crate::crypto_provider::RTCRandom;
@@ -93,6 +103,37 @@ pub fn ring_crypto_provider_prefer_post_quantum_1024() -> CryptoProvider {
         ..ring_crypto_provider()
     }
 }
+
+/// Whether `group` is one of the hybrid post-quantum key exchange groups of the engine's rustls
+/// providers: X25519MLKEM768 (0x11EC) or SecP384r1MLKEM1024 (0x11ED).
+#[must_use]
+pub fn is_post_quantum_hybrid(group: NamedGroup) -> bool {
+    group == NamedGroup::X25519MLKEM768 || group == NamedGroup::from(SECP384R1MLKEM1024_CODE)
+}
+
+/// `provider` requiring a post-quantum key exchange: its key exchange groups retained to the
+/// hybrids ([`is_post_quantum_hybrid`]), in their order, everything else as it is. A rustls
+/// client on it offers the hybrids alone and fails a handshake whose server selects anything
+/// else; a server on it refuses a client that offers neither (see the module documentation).
+/// Use it with TLS 1.3 alone: the hybrids are TLS 1.3 groups.
+#[must_use]
+pub fn require_post_quantum_key_exchange(
+    provider: rustls::crypto::CryptoProvider,
+) -> rustls::crypto::CryptoProvider {
+    rustls::crypto::CryptoProvider {
+        kx_groups: provider
+            .kx_groups
+            .iter()
+            .copied()
+            .filter(|group| is_post_quantum_hybrid(group.name()))
+            .collect(),
+        ..provider
+    }
+}
+
+/// The code point of SecP384r1MLKEM1024 (draft-ietf-tls-ecdhe-mlkem), which rustls 0.23.48 has
+/// no `NamedGroup` variant for.
+const SECP384R1MLKEM1024_CODE: u16 = 0x11ed;
 
 /// The key exchange groups the engine's rustls provider on ring offers, in order: the hybrid
 /// post-quantum groups first (X25519MLKEM768, then SecP384r1MLKEM1024, which a client lists

@@ -9,7 +9,13 @@ name: capacity-compare
 #   head: conf/some-branch   base: master
 #
 # GitHub-hosted runners only. Two gate cells at `seeds` runs each and twelve star cells at
-# `star_seeds` each: about 40 minutes a side with the defaults, the two sides side by side.
+# `star_seeds` each, the two sides side by side. `scope` sets the seeds (docs/performance.md, row
+# ci-capacity-compare-quick): `quick` (the default, for iterating on a branch) 250 gate seeds and
+# 30 star seeds, about 10 to 14 minutes a side; `full` (a release gate: the train's and the cut's
+# comparison, docs/releasing.md) 1000 and 100, about 30 to 48 minutes a side. Every cell runs in
+# both. Fewer seeds lose power, never confidence: the rule's family-wise level (1 %) holds at any
+# seed count, so a quick run that breaks the rule is as real as a full one, and a quick run that
+# holds it says less. `seeds` and `star_seeds` override the scope when given.
 on:
   workflow_dispatch:
     inputs:
@@ -22,18 +28,24 @@ on:
         required: false
         default: master
         type: string
-      seeds:
-        description: Seeds 1..N of each gate cell (the reference receiver and the one without a bound, paced chain)
+      scope:
+        description: quick (250 gate / 30 star seeds, for iterating) or full (1000 / 100, for a release gate)
         required: false
-        default: '1000'
+        default: quick
+        type: choice
+        options: [ quick, full ]
+      seeds:
+        description: Seeds 1..N of each gate cell (the reference receiver and the one without a bound, paced chain); empty = the scope's
+        required: false
+        default: ''
         type: string
       star_seeds:
-        description: Seeds 1..N of each star cell (pacer-less chain, both directions, queue depths, reverse loss, outage)
+        description: Seeds 1..N of each star cell (pacer-less chain, both directions, queue depths, reverse loss, outage); empty = the scope's
         required: false
-        default: '100'
+        default: ''
         type: string
 
-run-name: "capacity-compare ${{ inputs.head }} against ${{ inputs.base }}"
+run-name: "capacity-compare ${{ inputs.head }} against ${{ inputs.base }} (${{ inputs.scope || 'quick' }})"
 
 permissions:
   contents: read
@@ -80,16 +92,22 @@ jobs:
         run: cargo test --release --package rtci --test capacity_instrument --no-run
       - name: Gate cells
         env:
+          SCOPE: ${{ inputs.scope || 'quick' }}
           SEEDS: ${{ inputs.seeds }}
         run: |
+          case "$SCOPE" in quick) default=250 ;; full) default=1000 ;; *) echo "::error::scope is quick or full"; exit 2;; esac
+          SEEDS=${SEEDS:-$default}
           case "$SEEDS" in ''|*[!0-9]*) echo "::error::seeds is a number"; exit 2;; esac
           RTC_INSTR_CELLS="$GATE_CELLS" RTC_INSTR_SEEDS="1-$SEEDS" \
             cargo test --release --package rtci --test capacity_instrument -- --ignored --nocapture --exact measure > gate.log
           grep -c 'IROW ' gate.log
       - name: Star cells
         env:
+          SCOPE: ${{ inputs.scope || 'quick' }}
           SEEDS: ${{ inputs.star_seeds }}
         run: |
+          case "$SCOPE" in quick) default=30 ;; full) default=100 ;; *) echo "::error::scope is quick or full"; exit 2;; esac
+          SEEDS=${SEEDS:-$default}
           case "$SEEDS" in ''|*[!0-9]*) echo "::error::star_seeds is a number"; exit 2;; esac
           RTC_INSTR_CELLS="$STAR_CELLS" RTC_INSTR_SEEDS="1-$SEEDS" \
             cargo test --release --package rtci --test capacity_instrument -- --ignored --nocapture --exact measure > star.log
@@ -121,8 +139,10 @@ jobs:
         env:
           HEAD_REF: ${{ inputs.head }}
           BASE_REF: ${{ inputs.base }}
+          SCOPE: ${{ inputs.scope || 'quick' }}
         run: |
           status=0
+          echo "Scope: $SCOPE (a quick run that holds the rule is not a release gate's verdict; docs/performance.md)" >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/capacity-instrument.py compare \
             --base rows-base/gate.log rows-base/star.log --base-label "$BASE_REF" \
             --head rows-head/gate.log rows-head/star.log --head-label "$HEAD_REF" > comparison.md || status=$?
