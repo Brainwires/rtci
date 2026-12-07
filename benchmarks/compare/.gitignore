@@ -1,0 +1,9 @@
+target/
+/build/
+/results/
+# The competitor drivers pin their dependency trees (the repository ignores Cargo.lock).
+!Cargo.lock
+# The rtci driver builds the tree it sits in, resolved like the workspace; the shared crate is
+# a library.
+/rtci/Cargo.lock
+/common/Cargo.lock
