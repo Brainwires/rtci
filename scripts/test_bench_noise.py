@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("bench_noise", HERE / "bench-noise.py")
 module = importlib.util.module_from_spec(spec)
+# Registered before exec_module: the module declares dataclasses, which look themselves up there.
+sys.modules["bench_noise"] = module
 spec.loader.exec_module(module)
 
 T = "2026-12-07T10:00:00.0000000Z "
