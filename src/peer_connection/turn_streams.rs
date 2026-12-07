@@ -3290,7 +3290,10 @@ impl RTCPeerConnection {
                 CipherSuiteId::Tls_ChaCha20_Poly1305_Sha256,
             ])
             .with_extended_master_secret(dtls::config::ExtendedMasterSecretType::Request)
-            .with_prefer_post_quantum_1024(self.setting_engine.prefer_post_quantum_1024);
+            .with_prefer_post_quantum_1024(self.setting_engine.prefer_post_quantum_1024)
+            .with_require_post_quantum_key_exchange(
+                self.setting_engine.require_post_quantum_key_exchange,
+            );
         if let Some(verifier) = &tls.verifier {
             builder = builder.with_server_cert_verifier(verifier.clone());
         } else if let Some(roots) = &tls.roots {

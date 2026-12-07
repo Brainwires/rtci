@@ -680,6 +680,8 @@ pub struct SettingEngine {
     pub(crate) dtls_cookie_exchange: bool,
     /// [`SettingEngineBuilder::with_prefer_post_quantum_1024`].
     pub(crate) prefer_post_quantum_1024: bool,
+    /// [`SettingEngineBuilder::with_require_post_quantum_key_exchange`].
+    pub(crate) require_post_quantum_key_exchange: bool,
 }
 
 /// What an answer's `a=ice-options` line says of the `trickle` and `ice2` options
@@ -866,6 +868,7 @@ impl SettingEngine {
             dtls_flight_interval: Default::default(),
             dtls_cookie_exchange: false,
             prefer_post_quantum_1024: false,
+            require_post_quantum_key_exchange: false,
             // Master's fields of the train-12 merge, at the value the derive gave them.
             own_payload_types_in_answers: Default::default(),
             audio_redundancy: Default::default(),
@@ -3149,6 +3152,28 @@ impl SettingEngineBuilder {
     /// setting for `rtci-dtls` and rustls used on their own.
     pub fn with_prefer_post_quantum_1024(mut self, prefer_post_quantum_1024: bool) -> Self {
         self.0.prefer_post_quantum_1024 = prefer_post_quantum_1024;
+        self
+    }
+
+    /// Requires a hybrid post-quantum key exchange (RFC 10024: X25519MLKEM768 or
+    /// SecP384r1MLKEM1024) of the peer connection's DTLS associations and of TURN over
+    /// DTLS: a handshake that would negotiate a classical curve, or DTLS 1.2, fails instead.
+    /// Off by default: the RFCs' negotiation stands, a peer without the hybrids gets a curve
+    /// and a DTLS 1.2 peer (every browser today) gets DTLS 1.2. On, this side speaks DTLS 1.3
+    /// only and offers the two hybrids alone, with a key share for each (the ClientHello is
+    /// three datagrams at the default MTU, as with
+    /// [`Self::with_prefer_post_quantum_1024`], which still orders them): as the DTLS server
+    /// it refuses a client that offers neither with `insufficient_security` (RFC 8446
+    /// section 6.2), as the client it refuses a ServerHello that selects anything else
+    /// (`illegal_parameter`) or DTLS 1.2 (`protocol_version`), and either failure is the
+    /// transport's `Failed` state. For a peer known to speak DTLS 1.3 with the hybrids
+    /// (another engine of this kind) it closes the classical fallback that a configuration
+    /// error or a peer's downgrade would otherwise take silently; against browsers it fails
+    /// every call. TURN over TLS (`turn_tls`, through rustls) is not covered by this setting
+    /// yet: its groups are the rustls provider's. `dtls::config::ConfigBuilder::with_require_post_quantum_key_exchange`
+    /// is the same setting for `rtci-dtls` used on its own.
+    pub fn with_require_post_quantum_key_exchange(mut self, require: bool) -> Self {
+        self.0.require_post_quantum_key_exchange = require;
         self
     }
 

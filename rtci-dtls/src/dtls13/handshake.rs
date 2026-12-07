@@ -539,6 +539,12 @@ impl Conn13 {
                     .into_iter()
                     .find(|keypair| keypair.curve as u16 == group)
                     .ok_or_else(|| illegal(Error::ErrInvalidNamedCurve))?;
+                // A client that requires a post-quantum key exchange sent shares for the
+                // hybrid groups alone, so the check above already refuses anything else;
+                // this says so on its own, should the offer ever carry another share.
+                if self.cfg.require_post_quantum_key_exchange && !keypair.curve.is_tls13_only() {
+                    return Err(illegal(Error::ErrInvalidNamedCurve));
+                }
                 let secret = keypair
                     .complete(key_exchange)
                     .map_err(key_exchange_refusal)?;

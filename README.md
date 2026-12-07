@@ -570,7 +570,7 @@ that ported code trips over first:
 - **Interceptors** - Composable RTP/RTCP pipeline: the RTCP session (reports, CNAME, BYE, RFC 3550 / RFC 4585 timing, compound packets), NACK, TWCC and RFC 8888 feedback,
   bandwidth estimation (GCC) with a pacer, the RTP circuit breaker and key-frame requests by default; the jitter buffer, FlexFEC and ULPFEC are opt-in.
   The encoder's target: `register_default_interceptors_with_handles` (`DefaultInterceptorHandles::congestion_control`) or `RTCRtpSender::target_bitrates`
-- **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider; both built-ins offer the hybrid post-quantum key exchanges of RFC 10024 in DTLS 1.3 and TURN over TLS: X25519MLKEM768 first, and SecP384r1MLKEM1024 (P-384 and ML-KEM-1024), which `SettingEngineBuilder::with_prefer_post_quantum_1024` puts first
+- **Pluggable crypto** - `ring` or `aws-lc-rs` built in, or bring your own provider; both built-ins offer the hybrid post-quantum key exchanges of RFC 10024 in DTLS 1.3 and TURN over TLS: X25519MLKEM768 first, and SecP384r1MLKEM1024 (P-384 and ML-KEM-1024), which `SettingEngineBuilder::with_prefer_post_quantum_1024` puts first; `with_require_post_quantum_key_exchange` makes a hybrid the only key exchange the DTLS associations accept (off by default: browsers are DTLS 1.2)
 
 Each claim above, with its specification section, where it is implemented and the test that proves it, is in
 [docs/conformance.md](docs/conformance.md), which also lists what is not implemented on purpose (media coding, DTLS 1.3 resumption

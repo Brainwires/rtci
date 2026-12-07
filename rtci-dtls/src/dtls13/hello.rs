@@ -388,10 +388,18 @@ pub(crate) fn negotiate(
                 .map(|g| (*g, None))
         })
         .ok_or_else(|| {
-            refuse(
-                alert::HANDSHAKE_FAILURE,
-                Error::ErrNoSupportedEllipticCurves,
-            )
+            // RFC 8446 section 6.2: insufficient_security is "returned instead of
+            // "handshake_failure" when a negotiation has failed specifically because the
+            // server requires parameters more secure than those supported by the client":
+            // a server that requires a post-quantum key exchange
+            // (`ConfigBuilder::with_require_post_quantum_key_exchange`) lists the hybrid
+            // groups alone, so no group in common means the client has none of them.
+            let alert = if cfg.require_post_quantum_key_exchange {
+                alert::INSUFFICIENT_SECURITY
+            } else {
+                alert::HANDSHAKE_FAILURE
+            };
+            refuse(alert, Error::ErrNoSupportedEllipticCurves)
         })?;
 
     let server_name = match hello.extension(EXT_SERVER_NAME) {

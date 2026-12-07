@@ -2462,3 +2462,180 @@ fn a_server_answers_use_srtp_with_its_own_most_preferred_profile() -> Result<()>
     }
     Ok(())
 }
+
+/// `ConfigBuilder::with_require_post_quantum_key_exchange`: a handshake that would not
+/// negotiate a hybrid post-quantum group fails instead of falling back. Off (the default,
+/// above: `secp384r1mlkem1024_is_listed_by_default_and_negotiated_when_preferred` and its
+/// "prefer / curves only" case) a classical-only server gets secp256r1. On, the groups are the
+/// hybrids alone with a share for each and DTLS 1.3 the only version: two ends with it on
+/// negotiate X25519MLKEM768 (SecP384r1MLKEM1024 when preferred), one end with it on and a
+/// default peer too (a default peer has the hybrids), a server with it on answers a client
+/// without the hybrids with insufficient_security (RFC 8446 section 6.2), a client with it on
+/// is refused by a classical-only server (handshake_failure, no group in common) and by a DTLS
+/// 1.2-only server (protocol_version), and a configuration that cannot offer the hybrids does
+/// not build.
+#[test]
+fn a_required_post_quantum_key_exchange_is_negotiated_or_the_handshake_fails() -> Result<()> {
+    use crate::curve::named_curve::NamedCurve::*;
+
+    for (name, provider) in &built_in_providers() {
+        let required = hybrid_client(provider)
+            .with_require_post_quantum_key_exchange(true)
+            .build(true, None)?;
+        assert_eq!(
+            required.local_tls13_groups,
+            vec![X25519MlKem768, SecP384r1MlKem1024],
+            "{name}: the hybrids alone"
+        );
+        assert_eq!(
+            required.local_tls13_key_share_groups,
+            vec![X25519MlKem768, SecP384r1MlKem1024],
+            "{name}: a share for each"
+        );
+        assert_eq!(required.min_version, DtlsVersion::Dtls1_3, "{name}");
+        assert!(required.require_post_quantum_key_exchange);
+        let preferred = hybrid_client(provider)
+            .with_require_post_quantum_key_exchange(true)
+            .with_prefer_post_quantum_1024(true)
+            .build(true, None)?;
+        assert_eq!(
+            preferred.local_tls13_key_share_groups,
+            vec![SecP384r1MlKem1024, X25519MlKem768],
+            "{name}"
+        );
+        // psk_ke would be a handshake with no key exchange at all: not with the setting.
+        let no_psk_ke = hybrid_client(provider)
+            .with_require_post_quantum_key_exchange(true)
+            .with_psk_without_key_exchange(true)
+            .build(true, None)?;
+        assert!(!no_psk_ke.psk_without_key_exchange, "{name}");
+
+        // What cannot be met does not build.
+        assert!(
+            hybrid_client(provider)
+                .with_require_post_quantum_key_exchange(true)
+                .with_post_quantum_key_share(false)
+                .build(true, None)
+                .is_err(),
+            "{name}: without the hybrids"
+        );
+        assert!(
+            hybrid_client(provider)
+                .with_require_post_quantum_key_exchange(true)
+                .with_protocol_versions(DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_2)
+                .build(true, None)
+                .is_err(),
+            "{name}: without DTLS 1.3"
+        );
+        assert!(
+            hybrid_server(provider)
+                .with_require_post_quantum_key_exchange(true)
+                .with_post_quantum_key_share(false)
+                .build(false, None)
+                .is_err(),
+            "{name}: a server without the hybrids"
+        );
+
+        // Negotiated: both required, one required, preferred and required.
+        let client = |require: bool, prefer: bool| {
+            hybrid_client(provider)
+                .with_require_post_quantum_key_exchange(require)
+                .with_prefer_post_quantum_1024(prefer)
+                .build(true, None)
+        };
+        let server = |require: bool, prefer: bool| {
+            hybrid_server(provider)
+                .with_cookie_exchange(false)
+                .with_require_post_quantum_key_exchange(require)
+                .with_prefer_post_quantum_1024(prefer)
+                .build(false, None)
+        };
+        for (what, client, server, group) in [
+            (
+                "required / required",
+                client(true, false)?,
+                server(true, false)?,
+                X25519MlKem768,
+            ),
+            (
+                "required / default",
+                client(true, false)?,
+                server(false, false)?,
+                X25519MlKem768,
+            ),
+            (
+                "default / required",
+                client(false, false)?,
+                server(true, false)?,
+                X25519MlKem768,
+            ),
+            (
+                "required+prefer / required+prefer",
+                client(true, true)?,
+                server(true, true)?,
+                SecP384r1MlKem1024,
+            ),
+            (
+                "required+prefer / required",
+                client(true, true)?,
+                server(true, false)?,
+                SecP384r1MlKem1024,
+            ),
+        ] {
+            let negotiated = negotiate13(client, server)?;
+            assert_eq!(
+                negotiated.groups,
+                (Some(group), Some(group)),
+                "{name}: {what}"
+            );
+            assert!(!negotiated.retry, "{name}: {what}: no HelloRetryRequest");
+        }
+
+        // A server that requires it, a client that offers no hybrid: insufficient_security
+        // in the clear, and no handshake.
+        let classical_client = hybrid_client(provider)
+            .with_post_quantum_key_share(false)
+            .build(true, None)?;
+        let mut pair = Pair::with(Arc::new(classical_client), Arc::new(server(true, false)?))?;
+        let client_hello = take(&mut pair.client);
+        pair.deliver_to_server(client_hello);
+        let down = take(&mut pair.server);
+        assert_eq!(
+            plaintext_alerts(&down),
+            vec![(2, alert::INSUFFICIENT_SECURITY)],
+            "{name}"
+        );
+        pair.deliver_to_client(down);
+        assert!(pair.client.is_connection_failed(&server_addr()), "{name}");
+        assert!(!pair.client_complete && !pair.server_complete, "{name}");
+
+        // A client that requires it, a server with the curves alone: no group in common.
+        let mut classical_server = server(false, false)?;
+        classical_server.local_tls13_groups = vec![P256, X25519, P384];
+        let mut pair = Pair::with(Arc::new(client(true, false)?), Arc::new(classical_server))?;
+        let client_hello = take(&mut pair.client);
+        pair.deliver_to_server(client_hello);
+        let down = take(&mut pair.server);
+        assert_eq!(
+            plaintext_alerts(&down),
+            vec![(2, alert::HANDSHAKE_FAILURE)],
+            "{name}"
+        );
+        pair.deliver_to_client(down);
+        assert!(pair.client.is_connection_failed(&server_addr()), "{name}");
+        assert!(!pair.client_complete && !pair.server_complete, "{name}");
+
+        // A client that requires it, a DTLS 1.2-only server: the ClientHello offers DTLS 1.3
+        // alone, so the handshake ends as between a DTLS 1.3-only client and that server
+        // (`the_version_is_negotiated_between_dtls_1_2_and_1_3`): the client fails it.
+        let dtls12_server = hybrid_server(provider)
+            .with_cookie_exchange(false)
+            .with_protocol_versions(DtlsVersion::Dtls1_2, DtlsVersion::Dtls1_2)
+            .build(false, None)?;
+        let mut pair = Pair::with(Arc::new(client(true, false)?), Arc::new(dtls12_server))?;
+        pair.run();
+        assert!(!pair.client_complete && !pair.server_complete, "{name}");
+        assert!(pair.client.is_connection_failed(&server_addr()), "{name}");
+    }
+    Ok(())
+}

@@ -1521,6 +1521,11 @@ pub(crate) static NOT_GOVERNED: &[NotGoverned] = &[
         note: "SecP384r1MLKEM1024 (RFC 10024, 0x11ED) first with its key share, X25519MLKEM768's second, in DTLS 1.3 and TURN over TLS; off in every profile: RFC 10024 sets no order between the hybrids, so the default keeps X25519MLKEM768 first, the hybrid browsers speak, and a peer with it needs no HelloRetryRequest; when on, a peer that has X25519MLKEM768 and not SecP384r1MLKEM1024 takes the second share, also with no HelloRetryRequest",
     },
     NotGoverned {
+        setting: "SettingEngineBuilder::with_require_post_quantum_key_exchange",
+        class: NotGovernedClass::EngineOnly,
+        note: "DTLS 1.3 with a hybrid post-quantum group (RFC 10024) or no handshake at all, for the peer connection's DTLS and TURN over DTLS; off in every profile: RFC 8446 negotiation lets a peer without the hybrids take a curve and a DTLS 1.2 peer take DTLS 1.2, which every browser is; when on, a server answers a client without the hybrids with insufficient_security (RFC 8446 6.2) and a client refuses a classical ServerHello or DTLS 1.2, for peers known to have them",
+    },
+    NotGoverned {
         setting: "SettingEngineBuilder::with_disable_sdp_tls_id",
         class: NotGovernedClass::EngineOnly,
         note: "a=tls-id (RFC 8842) is written; libwebrtc writes and reads none (api/webrtc_sdp.cc @ a222406d has no tls-id)",

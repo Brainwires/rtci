@@ -169,6 +169,7 @@ pub struct ConfigBuilder {
     invalid_record_limit: Option<u64>,
     post_quantum_key_share: bool,
     prefer_post_quantum_1024: bool,
+    require_post_quantum_key_exchange: bool,
     psk: Option<PskCallback>,
     psk_identity_hint: Option<Vec<u8>>,
     session_tickets: u8,
@@ -223,6 +224,7 @@ impl Default for ConfigBuilder {
             invalid_record_limit: None,
             post_quantum_key_share: true,
             prefer_post_quantum_1024: false,
+            require_post_quantum_key_exchange: false,
             psk: None,
             psk_identity_hint: None,
             session_tickets: 0,
@@ -540,6 +542,27 @@ impl ConfigBuilder {
     /// without ML-KEM, it does nothing.
     pub fn with_prefer_post_quantum_1024(mut self, prefer_post_quantum_1024: bool) -> Self {
         self.prefer_post_quantum_1024 = prefer_post_quantum_1024;
+        self
+    }
+
+    /// Whether a handshake that does not negotiate a hybrid post-quantum key exchange fails.
+    /// Off by default: a peer without the hybrids gets a classical curve and DTLS 1.2 peers
+    /// (every browser) get DTLS 1.2, as the RFCs' negotiation allows. On, this side speaks
+    /// DTLS 1.3 only and offers nothing but the hybrid groups (X25519MLKEM768 and
+    /// SecP384r1MLKEM1024, in the order [`Self::with_prefer_post_quantum_1024`] gives them,
+    /// with key shares for both): a server refuses a client that offers neither with
+    /// `insufficient_security` (RFC 8446 section 6.2: "the server requires parameters more
+    /// secure than those supported by the client"), and a client refuses a ServerHello that
+    /// selects anything else (`illegal_parameter`, RFC 8446 section 4.2.8: a group it sent no
+    /// share for) or a DTLS 1.2 one (`protocol_version`). A PSK handshake keeps its (EC)DHE
+    /// exchange (`psk_dhe_ke`; [`Self::with_psk_without_key_exchange`] is ignored). Building
+    /// the configuration fails when the setting cannot be met: the hybrids switched off
+    /// ([`Self::with_post_quantum_key_share`]), a provider without ML-KEM, or versions
+    /// ([`Self::with_protocol_versions`]) that do not reach DTLS 1.3. The peer connection's
+    /// `SettingEngineBuilder::with_require_post_quantum_key_exchange` is this setting for
+    /// its DTLS associations.
+    pub fn with_require_post_quantum_key_exchange(mut self, require: bool) -> Self {
+        self.require_post_quantum_key_exchange = require;
         self
     }
 
@@ -1116,24 +1139,43 @@ impl ConfigBuilder {
                 local_tls13_groups.sort_by_key(|group| *group != NamedCurve::SecP384r1MlKem1024);
             }
         }
-        local_tls13_groups.extend_from_slice(&local_named_curves);
+        // Requiring a post-quantum key exchange (`with_require_post_quantum_key_exchange`):
+        // the hybrids are the only groups, with a share for each, and DTLS 1.3 the only
+        // version. A configuration that cannot offer that is refused here rather than
+        // failing every handshake.
+        let require_post_quantum = self.require_post_quantum_key_exchange;
+        if require_post_quantum {
+            if local_tls13_groups.is_empty() {
+                return Err(Error::ErrNoSupportedEllipticCurves);
+            }
+            if max_version != DtlsVersion::Dtls1_3 {
+                return Err(Error::ErrUnsupportedProtocolVersion);
+            }
+        } else {
+            local_tls13_groups.extend_from_slice(&local_named_curves);
+        }
         // The groups a client sends key shares for (RFC 8446 section 4.2.8): the first two
         // of `local_tls13_groups`, leaving SecP384r1MLKEM1024 listed without one unless it
         // is preferred (it is then first, and X25519MLKEM768's share goes second, so that a
-        // server without the larger group needs no HelloRetryRequest).
+        // server without the larger group needs no HelloRetryRequest) or required (a
+        // HelloRetryRequest is then the only alternative to a share).
         let local_tls13_key_share_groups: Vec<NamedCurve> = local_tls13_groups
             .iter()
             .copied()
             .filter(|group| {
-                self.prefer_post_quantum_1024 || *group != NamedCurve::SecP384r1MlKem1024
+                self.prefer_post_quantum_1024
+                    || require_post_quantum
+                    || *group != NamedCurve::SecP384r1MlKem1024
             })
             .take(crate::dtls13::hello::KEY_SHARES_OFFERED)
             .collect();
 
-        // A list with TLS 1.3 suites only leaves nothing to negotiate DTLS 1.2 with.
-        let min_version = if max_version == DtlsVersion::Dtls1_3
-            && !self.cipher_suites.is_empty()
-            && self.configured_suites(false).is_empty()
+        // A list with TLS 1.3 suites only leaves nothing to negotiate DTLS 1.2 with; so does
+        // a required post-quantum key exchange, which DTLS 1.2 has no group for.
+        let min_version = if require_post_quantum
+            || (max_version == DtlsVersion::Dtls1_3
+                && !self.cipher_suites.is_empty()
+                && self.configured_suites(false).is_empty())
         {
             DtlsVersion::Dtls1_3
         } else {
@@ -1340,7 +1382,10 @@ impl ConfigBuilder {
                 .min(crate::session::MAX_TICKET_LIFETIME),
             dtls12_resumption: self.dtls12_resumption,
             external_psks,
-            psk_without_key_exchange: self.psk_without_key_exchange,
+            // A required post-quantum key exchange leaves no room for psk_ke (RFC 8446
+            // section 4.2.9: a PSK handshake with no key exchange at all).
+            psk_without_key_exchange: self.psk_without_key_exchange && !require_post_quantum,
+            require_post_quantum_key_exchange: require_post_quantum,
             post_handshake_auth: is_client && self.post_handshake_auth,
             max_early_data: if is_client { 0 } else { self.max_early_data },
             #[cfg(test)]
@@ -1453,6 +1498,11 @@ pub struct HandshakeConfig {
     pub(crate) dtls12_resumption: bool,
     pub(crate) external_psks: Vec<crate::session::ExternalPsk>,
     pub(crate) psk_without_key_exchange: bool,
+    /// DTLS 1.3 only, and only a hybrid post-quantum group
+    /// (`ConfigBuilder::with_require_post_quantum_key_exchange`): `local_tls13_groups` then
+    /// holds the hybrids alone, and a server answers a client without them with
+    /// insufficient_security.
+    pub(crate) require_post_quantum_key_exchange: bool,
     /// DTLS 1.3 client: it offers post-handshake authentication.
     pub(crate) post_handshake_auth: bool,
     /// DTLS 1.3 server: the most 0-RTT data it takes with a ticket.
@@ -1553,6 +1603,7 @@ impl HandshakeConfig {
             dtls12_resumption: true,
             external_psks: vec![],
             psk_without_key_exchange: false,
+            require_post_quantum_key_exchange: false,
             post_handshake_auth: false,
             max_early_data: 0,
             #[cfg(test)]
