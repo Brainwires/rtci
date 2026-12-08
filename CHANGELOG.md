@@ -73,6 +73,37 @@ merged"; the first definition of a label is the one that counts. -->
     negotiated header extensions for every packet.
   Performance: interceptor-chain-idle-passes, interceptor-windowed-sums, media-path-allocations
 
+### Performance
+
+- **rtci-stream-driver: work the connection wants done now is done now** (#121).
+  When the connection asked to be called back at once (a connectivity check after a candidate
+  is added, the DTLS client's first flight once a candidate pair is selected), `PeerDriver::step`
+  still set a runtime timer for "now", and tokio's timers fire on the next millisecond tick: each
+  such moment of a connection's start waited up to a millisecond for nothing, on both sides. A
+  step whose deadline is already due now runs it
+  without a timer (datagrams, stream input and commands that are waiting still go first). After
+  32 such steps in a row with nothing read or written in between, it waits for the timer again
+  as before, so that a deadline that never clears cannot keep the loop busy.
+  Performance: driver-due-deadline-at-once
+- **rtci-stream-driver: a step keeps its timer and its waits between rounds** (#121). Each
+  step made a new timer and registered a new wait on each of its queues (datagrams, stream
+  input, and in `PeerTask` the commands), and dropped them when a datagram or a command ended
+  the step. The timer is now kept while its deadline holds, and the queues are polled so that
+  their waits outlive the step.
+  Performance: driver-step-keeps-timer
+- **rtci-stream-driver: no mDNS receive queue for a connection without mDNS** (#121). Every
+  `PeerDriver` made a bounded queue for received mDNS datagrams with room for 256 of them
+  (about 32 KiB, held from the start); it is now made when the first mDNS socket is bound.
+  Performance: driver-mdns-queue-lazy
+- **Less memory per connection: about 85 KB less heap for each peer connection** (#121).
+  A connection's one SCTP association sat in a map whose first node holds room for eleven
+  associations of about 4 KB each (48 KB); the map now holds each association behind a pointer.
+  The same for its DTLS association (a 23 KB node, now 9 KB): the bulk of the association's state
+  is held behind a pointer. And `rtci-stream-driver`'s `PeerTask` stored its driver (about 14 KB,
+  the connection included) three times over in the task's future; it now holds it behind a
+  pointer, once.
+  Performance: idle-memory-maps-and-task
+
 ## [0.6.12] - 2026-12-08
 
 ### Added

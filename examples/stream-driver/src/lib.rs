@@ -284,7 +284,8 @@ pub struct StreamDriver {
     runtime: Arc<dyn Runtime>,
     config: DriverConfig,
     inputs_tx: async_channel::Sender<DriverInput>,
-    inputs: async_channel::Receiver<DriverInput>,
+    /// Pinned so that it can be polled as a stream ([`Self::poll_next_input`]).
+    inputs: std::pin::Pin<Box<async_channel::Receiver<DriverInput>>>,
     listeners: HashMap<ListenerId, Box<dyn JoinHandle>>,
     connections: HashMap<StreamId, Connection>,
     /// The engine's listener answered with the shared passive address.
@@ -324,7 +325,7 @@ impl StreamDriver {
             runtime,
             config,
             inputs_tx,
-            inputs,
+            inputs: Box::pin(inputs),
             listeners: HashMap::new(),
             connections: HashMap::new(),
             shared_listener: None,
@@ -591,6 +592,21 @@ impl StreamDriver {
     /// The next input for the engine, if one is ready.
     pub fn try_next(&mut self) -> Option<DriverInput> {
         self.inputs.try_recv().ok()
+    }
+
+    /// [`next`](Self::next) as a poll, for a loop that waits on several things at once
+    /// (`PeerDriver`'s step): the receiver keeps its waiting listener from one poll to the
+    /// next, so a step that ends for another reason leaves nothing to register again.
+    #[cfg(feature = "peer")]
+    pub(crate) fn poll_next_input(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<DriverInput> {
+        use futures_core::Stream;
+        self.inputs
+            .as_mut()
+            .poll_next(cx)
+            .map(|input| input.expect("the driver keeps its own sender"))
     }
 
     /// Connections and listeners open.

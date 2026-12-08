@@ -131,6 +131,7 @@ use crate::runtime::{self, AsyncUdpSocket, JoinHandle, Runtime, Transmit};
 use crate::sockets::{self, AddressSelection, PortRange};
 use crate::{DriverConfig, DriverInput, StreamDriver};
 use bytes::BytesMut;
+use futures_core::Stream;
 use rtci::ice::mdns::{MulticastDnsMode, MulticastDnsPublishing};
 use rtci::mdns::{MDNS_MULTICAST_IPV4, MDNS_PORT, MdnsRateLimit};
 use rtci::peer_connection::RTCPeerConnection;
@@ -147,9 +148,9 @@ use rtci::sansio::Protocol;
 use rtci::shared::error::{Error, IoError, Result};
 use rtci::shared::{EcnCodepoint, TaggedBytesMut, TransportContext, TransportProtocol};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -720,10 +721,12 @@ pub struct PeerDriver {
     config: PeerDriverConfig,
     sockets: Vec<HostSocket>,
     datagrams_tx: async_channel::Sender<Received>,
-    datagrams: async_channel::Receiver<Received>,
-    /// What the mDNS sockets received: bounded, the oldest dropped.
-    mdns_tx: async_channel::Sender<Received>,
-    mdns_rx: async_channel::Receiver<Received>,
+    /// Pinned so that the step polls it as a stream (its listener kept between steps).
+    datagrams: Pin<Box<async_channel::Receiver<Received>>>,
+    /// What the mDNS sockets received: bounded, the oldest dropped. Made when the first mDNS
+    /// socket is bound: a bounded channel holds its places from the start (256 datagrams,
+    /// about 32 KiB), which a connection without mDNS never uses.
+    mdns_channel: Option<MdnsChannel>,
     /// Received mDNS datagrams dropped from a full queue ([`Self::mdns_datagrams_dropped`]).
     mdns_dropped: Arc<AtomicU64>,
     /// The driver's own events ([`Self::poll_driver_event`]).
@@ -770,7 +773,81 @@ pub struct PeerDriver {
     next_interface_check: Option<Instant>,
     /// The monotonic and wall clocks at the monitor's last look, for wake detection.
     wall_mark: Option<(Instant, std::time::SystemTime)>,
+    /// The step's timer, kept from one step to the next while its deadline still holds (a
+    /// step that ends for a datagram or a command leaves it armed): no timer is made and
+    /// registered again at every step.
+    timer: Option<StepTimer>,
+    /// Steps in a row that ran a deadline already due without waiting
+    /// ([`MAX_IMMEDIATE_STEPS`]).
+    immediate_steps: u32,
 }
+
+/// The queue of what the mDNS sockets received: its sender (the readers') and its receiver,
+/// pinned so that the step polls it as a stream.
+type MdnsChannel = (
+    async_channel::Sender<Received>,
+    Pin<Box<async_channel::Receiver<Received>>>,
+);
+
+/// The timer a step waits on ([`PeerDriver::step`]): when it fires, and whether that is the
+/// step's longest wait (`soft`: firing earlier only costs a step that finds nothing due) or a
+/// deadline of the connection or the driver (fired exactly then).
+struct StepTimer {
+    at: Instant,
+    soft: bool,
+    sleep: runtime::BoxFuture<'static, ()>,
+}
+
+/// How a step waits ([`plan_wait`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitPlan {
+    /// Not at all: its deadline is due (`soft`: it is the step's longest wait, zero).
+    Immediate { soft: bool },
+    /// On the timer already armed.
+    Armed,
+    /// On a new timer at `at`.
+    Arm { at: Instant, soft: bool },
+}
+
+/// How a step at `now` waits: until the earliest deadline of the connection and the driver
+/// (`hard`), and at most `wait`. A deadline already due runs at once (the inputs are still
+/// looked at first), with no timer, whose runtime would round "now" up to its next tick, unless
+/// `immediate_steps` steps in a row did so already ([`MAX_IMMEDIATE_STEPS`]); a step asked
+/// not to wait at all (`wait` zero) does not wait either. Otherwise the timer `armed` (when it
+/// fires, whether it was a longest wait) still serves when it fires at the deadline, or when
+/// it is a longest wait that fires before it (the step then finds nothing due and waits
+/// again); else a new one is armed.
+fn plan_wait(
+    now: Instant,
+    hard: Option<Instant>,
+    wait: Duration,
+    armed: Option<(Instant, bool)>,
+    immediate_steps: u32,
+) -> WaitPlan {
+    let longest = now + wait;
+    let (deadline, soft) = match hard {
+        Some(at) if at < longest => (at.max(now), false),
+        _ => (longest, true),
+    };
+    if deadline <= now && (soft || immediate_steps < MAX_IMMEDIATE_STEPS) {
+        return WaitPlan::Immediate { soft };
+    }
+    match armed {
+        Some((at, armed_soft)) if at == deadline || (armed_soft && at <= deadline) => {
+            WaitPlan::Armed
+        }
+        _ => WaitPlan::Arm { at: deadline, soft },
+    }
+}
+
+/// Steps in a row that run a deadline already due at once, without a timer. A runtime timer
+/// does not fire "now": tokio's rounds every deadline up to the next millisecond, so each
+/// "at once" of the connection (a connectivity check after a candidate is added, the next step
+/// of a handshake) cost up to a millisecond of waiting. Past this many in a row with nothing
+/// read or written in between, a due deadline waits for the runtime's timer again, as before,
+/// so that a deadline the connection keeps reporting due (which no timeout clears) cannot spin
+/// the loop.
+const MAX_IMMEDIATE_STEPS: u32 = 32;
 
 impl PeerDriver {
     /// A driver for `pc` on tokio ([`runtime::TokioRuntime::new`]: it must be used inside a
@@ -796,16 +873,14 @@ impl PeerDriver {
         let virtual_clock = runtime.virtual_clock();
         let runtime_now = runtime.now();
         let (datagrams_tx, datagrams) = async_channel::unbounded();
-        let (mdns_tx, mdns_rx) = async_channel::bounded(MAX_QUEUED_MDNS_RECEIVED);
         Self {
             streams: StreamDriver::with_runtime(runtime.clone(), config.streams),
             runtime,
             pc,
             sockets: Vec::new(),
             datagrams_tx,
-            datagrams,
-            mdns_tx,
-            mdns_rx,
+            datagrams: Box::pin(datagrams),
+            mdns_channel: None,
             mdns_dropped: Arc::new(AtomicU64::new(0)),
             driver_events: VecDeque::new(),
             mdns_send_failures: 0,
@@ -834,6 +909,8 @@ impl PeerDriver {
             monitored: None,
             next_interface_check: None,
             wall_mark: None,
+            timer: None,
+            immediate_steps: 0,
         }
     }
 
@@ -1074,18 +1151,36 @@ impl PeerDriver {
     pub(crate) async fn step_flushed(&mut self, wait: Duration) -> Result<()> {
         let now = self.runtime.now();
         let engine_deadline = self.pc.poll_timeout();
-        let deadline = engine_deadline
+        let hard = engine_deadline
             .into_iter()
             .chain(self.mdns_egress.next_ready(now))
             .chain(self.next_interface_check)
             .chain(self.next_socket_close())
-            .fold(now + wait, Instant::min)
-            .max(now);
+            .min();
+        let plan = plan_wait(
+            now,
+            hard,
+            wait,
+            self.timer.as_ref().map(|t| (t.at, t.soft)),
+            self.immediate_steps,
+        );
+        let (immediate, soft) = match plan {
+            WaitPlan::Immediate { soft } => (true, soft),
+            WaitPlan::Armed => (false, false),
+            WaitPlan::Arm { at, soft } => {
+                self.timer = Some(StepTimer {
+                    at,
+                    soft,
+                    sleep: self.runtime.sleep_until(at),
+                });
+                (false, soft)
+            }
+        };
         let woke = {
-            let mut datagram = std::pin::pin!(self.datagrams.recv());
-            let mut mdns = std::pin::pin!(self.mdns_rx.recv());
-            let mut input = std::pin::pin!(self.streams.next());
-            let mut timer = self.runtime.sleep_until(deadline);
+            let datagrams = &mut self.datagrams;
+            let mut mdns = self.mdns_channel.as_mut().map(|(_, rx)| rx);
+            let streams = &mut self.streams;
+            let timer = &mut self.timer;
             let sockets = &mut self.sockets;
             let mdns_sockets = &mut self.mdns_sockets;
             std::future::poll_fn(|cx| {
@@ -1103,20 +1198,44 @@ impl PeerDriver {
                         }
                     }
                 }
-                if let Poll::Ready(Ok(received)) = datagram.as_mut().poll(cx) {
+                // Polled as streams: a receiver keeps its listener across steps.
+                if let Poll::Ready(Some(received)) = datagrams.as_mut().poll_next(cx) {
                     return Poll::Ready(Woke::Datagram(received));
                 }
-                if let Poll::Ready(Ok(received)) = mdns.as_mut().poll(cx) {
+                if let Some(rx) = mdns.as_mut()
+                    && let Poll::Ready(Some(received)) = rx.as_mut().poll_next(cx)
+                {
                     return Poll::Ready(Woke::Mdns(received));
                 }
-                if let Poll::Ready(input) = input.as_mut().poll(cx) {
+                if let Poll::Ready(input) = streams.poll_next_input(cx) {
                     return Poll::Ready(Woke::Stream(input));
                 }
-                timer.as_mut().poll(cx).map(|()| Woke::Timer)
+                if immediate {
+                    return Poll::Ready(Woke::Timer);
+                }
+                match timer.as_mut() {
+                    Some(t) => t.sleep.as_mut().poll(cx).map(|()| Woke::Timer),
+                    None => Poll::Pending,
+                }
             })
             .await
         };
-        let timer_fired = matches!(woke, Woke::Timer);
+        // When the wait ended for its timer: the time it was armed for (a longest wait armed
+        // by an earlier step may fire before this step's deadline).
+        let mut fired_at = None;
+        if matches!(woke, Woke::Timer) {
+            if immediate {
+                if !soft {
+                    self.immediate_steps += 1;
+                }
+                fired_at = Some(now);
+            } else {
+                // A timer that fired is done with: polled again it may not be ready again.
+                fired_at = self.timer.take().map(|t| t.at);
+            }
+        } else {
+            self.immediate_steps = 0;
+        }
         match woke {
             Woke::Datagram(received) => {
                 self.feed(received);
@@ -1127,7 +1246,11 @@ impl PeerDriver {
             Woke::Mdns(received) => {
                 self.mdns_received += 1;
                 self.feed(received);
-                while let Ok(received) = self.mdns_rx.try_recv() {
+                while let Some(received) = self
+                    .mdns_channel
+                    .as_ref()
+                    .and_then(|(_, rx)| rx.try_recv().ok())
+                {
                     self.mdns_received += 1;
                     self.feed(received);
                 }
@@ -1147,7 +1270,7 @@ impl PeerDriver {
         // or one that came due while something else woke the step. One that fails is the
         // connection's to report (its states).
         let now = self.runtime.now();
-        let due_by = if timer_fired { deadline.max(now) } else { now };
+        let due_by = fired_at.map_or(now, |at| at.max(now));
         if engine_deadline.is_some_and(|at| at <= due_by) {
             self.engine_time = self.engine_time.max(now);
             let _ = self.pc.handle_timeout(now);
@@ -1155,6 +1278,13 @@ impl PeerDriver {
         self.close_due_sockets(now);
         self.check_interfaces(now, false);
         self.flush()
+    }
+
+    /// Something other than the loop's own timers happened (an application command, in the
+    /// task loop): the next deadline already due runs at once again
+    /// ([`MAX_IMMEDIATE_STEPS`]).
+    pub(crate) fn note_progress(&mut self) {
+        self.immediate_steps = 0;
     }
 
     /// Hands a received datagram to the engine, with the time the reader took it off the
@@ -1558,7 +1688,14 @@ impl PeerDriver {
                 .and_then(|socket| Ok((socket.local_addr()?, socket)));
             match bound {
                 Ok((local, socket)) => {
-                    let tx = self.mdns_tx.clone();
+                    let tx = self
+                        .mdns_channel
+                        .get_or_insert_with(|| {
+                            let (tx, rx) = async_channel::bounded(MAX_QUEUED_MDNS_RECEIVED);
+                            (tx, Box::pin(rx))
+                        })
+                        .0
+                        .clone();
                     let dropped = self.mdns_dropped.clone();
                     let reader = self.runtime.spawn(Box::pin(read_loop(
                         self.runtime.clone(),
@@ -2426,6 +2563,113 @@ async fn read_loop(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// A deadline of the connection already due runs at once, without a timer (a runtime timer
+    /// rounds "now" up to its next tick: up to a millisecond on tokio), the inputs still looked
+    /// at first; past `MAX_IMMEDIATE_STEPS` in a row it waits for a timer again.
+    #[test]
+    fn a_due_deadline_runs_at_once_up_to_the_limit() {
+        let now = Instant::now();
+        let wait = Duration::from_secs(1);
+        let past = now.checked_sub(Duration::from_millis(3)).unwrap_or(now);
+        for due in [now, past] {
+            assert_eq!(
+                plan_wait(now, Some(due), wait, None, 0),
+                WaitPlan::Immediate { soft: false }
+            );
+            assert_eq!(
+                plan_wait(now, Some(due), wait, None, MAX_IMMEDIATE_STEPS - 1),
+                WaitPlan::Immediate { soft: false }
+            );
+            // At the limit: a timer at now (never in the past), as before.
+            assert_eq!(
+                plan_wait(now, Some(due), wait, None, MAX_IMMEDIATE_STEPS),
+                WaitPlan::Arm {
+                    at: now,
+                    soft: false
+                }
+            );
+        }
+        // A step asked not to wait does not, whatever the count.
+        assert_eq!(
+            plan_wait(now, None, Duration::ZERO, None, MAX_IMMEDIATE_STEPS),
+            WaitPlan::Immediate { soft: true }
+        );
+        // A deadline in the future is waited for.
+        let later = now + Duration::from_millis(1);
+        assert_eq!(
+            plan_wait(now, Some(later), wait, None, 0),
+            WaitPlan::Arm {
+                at: later,
+                soft: false
+            }
+        );
+    }
+
+    /// The step's timer is kept while it still fires in time: at the very deadline, or as a
+    /// longest wait before it; a timer that would fire late, or a deadline's that has moved
+    /// (a spurious early step), is replaced.
+    #[test]
+    fn the_armed_timer_is_kept_only_while_it_fires_in_time() {
+        let now = Instant::now();
+        let wait = Duration::from_secs(1);
+        let at = now + Duration::from_millis(40);
+        // The same deadline of the connection: kept.
+        assert_eq!(
+            plan_wait(now, Some(at), wait, Some((at, false)), 0),
+            WaitPlan::Armed
+        );
+        // A deadline that moved later: replaced, not fired early for nothing.
+        let moved = at + Duration::from_millis(10);
+        assert_eq!(
+            plan_wait(now, Some(moved), wait, Some((at, false)), 0),
+            WaitPlan::Arm {
+                at: moved,
+                soft: false
+            }
+        );
+        // A deadline that moved earlier: replaced (the armed timer would fire late).
+        let sooner = now + Duration::from_millis(5);
+        assert_eq!(
+            plan_wait(now, Some(sooner), wait, Some((at, false)), 0),
+            WaitPlan::Arm {
+                at: sooner,
+                soft: false
+            }
+        );
+        // An earlier step's longest wait, before this step's: kept (it bounds the wait).
+        let earlier_longest = now + Duration::from_millis(900);
+        assert_eq!(
+            plan_wait(now, None, wait, Some((earlier_longest, true)), 0),
+            WaitPlan::Armed
+        );
+        assert_eq!(
+            plan_wait(
+                now,
+                Some(now + wait - Duration::from_millis(1)),
+                wait,
+                Some((earlier_longest, true)),
+                0
+            ),
+            WaitPlan::Armed
+        );
+        // A longest wait after a deadline of the connection: replaced.
+        assert_eq!(
+            plan_wait(now, Some(sooner), wait, Some((earlier_longest, true)), 0),
+            WaitPlan::Arm {
+                at: sooner,
+                soft: false
+            }
+        );
+        // No deadline: the longest wait.
+        assert_eq!(
+            plan_wait(now, None, wait, None, 0),
+            WaitPlan::Arm {
+                at: now + wait,
+                soft: true
+            }
+        );
+    }
 
     /// RFC 8888 section 3 ("the arrival time at the receiver needs to be recorded at the
     /// earliest available opportunity") and RFC 6679 section 7.2.1 (receivers "listen for

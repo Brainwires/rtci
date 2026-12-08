@@ -122,7 +122,8 @@ str0m, Pion or libdatachannel by default; the throughput figures are payload byt
 
 `profile.sh` runs the rtci driver under `perf record` for the scenarios named (`throughput` 16
 KiB, `throughput-1k`, `rtt` 200 B, `media` 1 x 1000 pps x 1200 B, `forward` 1 -> 1, `idle` 100
-pairs, `setup`), recording from the end of the warm-up, and writes for each
+pairs, `setup`; all but `throughput-1k` by default), recording from the end of the warm-up
+(from the start for `rtt` and `setup`, which have none), and writes for each
 `<scenario>.folded`, `<scenario>.svg` (inferno), `<scenario>.self.txt` (`perf report
 --no-children`) and the driver's JSON line, then `summary.md` (`profile_summary.py`). On GitHub:
 the `bench-profile` workflow (`workflow_dispatch` only), which builds the driver with frame
@@ -131,7 +132,9 @@ for rtci unprofiled and the engine's own benchmarks without the driver
 (`benches/peer_connection.rs`: `RTCI/media-1200`, `RTCI/dc-1024`, `RTCI/dc-16384`,
 `RTCI/idle-wake`, `RTCI/poll-timeout`: two peer connections in memory on a virtual clock). An
 engine benchmark next to the harness's figure for the same unit says how much of the cost is
-the driver's (tasks, channels, sockets) and how much the engine's.
+the driver's (tasks, channels, sockets) and how much the engine's. With its `heap` input (on by
+default) it also runs `idle --conns 100` under heaptrack and lists the allocation sites of the
+peak heap (`idle-heap.txt`, `idle-heap.svg`): what an idle connection holds, by owner.
 
 ```console
 $ benchmarks/compare/run.sh build rtci     # RUSTFLAGS="-C force-frame-pointers=yes" for --call-graph fp

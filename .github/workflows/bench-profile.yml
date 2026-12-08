@@ -17,7 +17,7 @@ on:
       scenarios:
         description: Comma-separated (throughput, throughput-1k, rtt, media, forward, idle, setup)
         required: false
-        default: throughput,rtt,media,forward,idle
+        default: throughput,rtt,media,forward,idle,setup
         type: string
       seconds:
         description: Recording window per scenario, seconds
@@ -37,6 +37,11 @@ on:
         type: boolean
       figures:
         description: Run the harness's quick profile for rtci (unprofiled) on the same runner
+        required: false
+        default: true
+        type: boolean
+      heap:
+        description: What idle connections hold on the heap, by allocation site (heaptrack, idle 100 pairs)
         required: false
         default: true
         type: boolean
@@ -106,6 +111,39 @@ jobs:
           benchmarks/compare/profile.sh --scenarios "$SCENARIOS" --seconds "$SECONDS_" \
             --call-graph "$CALL_GRAPH" --out "$PWD/bench-profile"
           cat bench-profile/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Heap of idle connections (heaptrack)
+        if: inputs.heap
+        # A diagnostic: a heaptrack that cannot run on the runner does not fail the profile.
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y -q heaptrack
+          out="$PWD/bench-profile"
+          heaptrack -o "$out/idle-heap" benchmarks/compare/build/bin/bench-rtci \
+            idle --conns 100 --seconds 5 --warmup 2 >"$out/idle-heap.stdout"
+          data=$(find "$out" -maxdepth 1 -name 'idle-heap*' \( -name '*.zst' -o -name '*.gz' \) | head -n 1)
+          # The peak: 200 connections up and idle (and what connecting 50 pairs at a time left).
+          heaptrack_print -f "$data" --print-peaks 1 --print-allocators 0 --print-temporary 0 \
+            --print-leaks 0 --peak-limit 40 --sub-peak-limit 8 >"$out/idle-heap.txt"
+          heaptrack_print -f "$data" --print-peaks 0 --print-allocators 0 --print-temporary 0 \
+            --print-leaks 0 --print-flamegraph "$out/idle-heap.folded" \
+            --flamegraph-cost-type peak >/dev/null
+          inferno-flamegraph --title "bench-rtci idle --conns 100: peak heap" --countname bytes \
+            <"$out/idle-heap.folded" >"$out/idle-heap.svg" || true
+          {
+            echo '## Idle heap, peak (heaptrack, idle --conns 100)'
+            echo
+            echo '```'
+            grep -m 1 '^{' "$out/idle-heap.stdout" || true
+            grep -E '^(peak heap memory consumption|peak RSS|total memory leaked)' "$out/idle-heap.txt" || true
+            echo '```'
+            echo
+            echo '<details><summary>peak consumers</summary>'
+            echo
+            echo '```'
+            sed -n '/PEAK MEMORY CONSUMERS/,$p' "$out/idle-heap.txt" | head -n 400
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Quick figures (unprofiled)
         if: inputs.figures
         run: |
