@@ -56,6 +56,16 @@ merged"; the first definition of a label is the one that counts. -->
   section 5, RFC 9260 section 7.2.5), and a pair selected again over the same route (an ICE
   restart that keeps the addresses) no longer resets them.
 
+### Performance
+
+- **SCTP packets go to DTLS without a copy** (#115). The SCTP handler copied every packet an
+  association sent (DATA, SACK, control and the endpoint's own answers) into a new `BytesMut`
+  before DTLS, which reads it as a slice and builds its record from it anyway; it now hands the
+  association's buffer on (`BytesMut::from(Bytes)` takes over a buffer it holds alone). One
+  allocation and one copy of up to the packet size (1191 bytes, more with path MTU discovery)
+  fewer per packet sent.
+  Performance: sctp-send-no-packet-copy
+
 ## [0.6.11] - 2026-12-07
 
 ### Security

@@ -1210,7 +1210,7 @@ impl<'a> SctpHandler<'a> {
                                 now: transmit.now,
                                 transport: transmit.transport,
                                 message: RTCMessageInternal::Dtls(DTLSMessage::Raw(
-                                    BytesMut::from(&raw[..]),
+                                    BytesMut::from(raw),
                                 )),
                             });
                         }
@@ -1427,7 +1427,7 @@ impl<'a>
                                     now: transmit.now,
                                     transport: transmit.transport,
                                     message: RTCMessageInternal::Dtls(DTLSMessage::Raw(
-                                        BytesMut::from(&raw[..]),
+                                        BytesMut::from(raw),
                                     )),
                                 });
                             }
@@ -1440,7 +1440,7 @@ impl<'a>
                 self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
                     now,
                     transport: msg.transport,
-                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(BytesMut::from(&raw[..]))),
+                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(BytesMut::from(raw))),
                 });
             }
 
