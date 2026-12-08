@@ -511,10 +511,50 @@ fn max_burst_limits_what_is_released_at_once() {
         a.cwnd = 40 * CHUNK as u32;
         let sent = send(&mut a, now);
         assert_eq!(packets, sent.len(), "Max.Burst {max_burst:?}");
-        if max_burst.is_some() {
-            assert_eq!(3 * pmdcs, a.cwnd, "nothing outstanding plus three packets");
-        }
+        // RFC 9260 6.1 D: "cwnd SHOULD NOT be changed permanently". It was cut to what was
+        // outstanding plus the burst.
+        assert_eq!(
+            40 * CHUNK as u32,
+            a.cwnd,
+            "cwnd as it was: Max.Burst {max_burst:?}"
+        );
+        assert_eq!(1416, pmdcs);
     }
+}
+
+/// RFC 9260 6.1 D: Max.Burst limits what one time to transmit sends, and each SACK taken is
+/// one. An owner that takes two SACKs and then asks for packets (it read two datagrams, then
+/// writes) gets two bursts, what a sender answering each SACK at once would have sent; a pass
+/// with no SACK before it, one. The congestion window, never in full use here, stays as it
+/// was: the limit is the pass's (#115: cut to one burst above what was outstanding after a
+/// batch of SACKs, it held a bulk transfer to a few packets a round of reads).
+#[test]
+fn max_burst_is_one_burst_per_sack_taken_and_leaves_cwnd_alone() {
+    let now = Instant::now();
+    let mut a = sender(config().with_max_burst(Some(2)), 64, now);
+    let cwnd = 64 * WIRE as u32;
+    a.cwnd = cwnd;
+
+    let first = send(&mut a, now);
+    assert_eq!(first.len(), 2, "no SACK yet: one burst of two packets");
+    let tsns: Vec<u32> = first.concat();
+    assert_eq!(tsns.len(), 2, "one chunk a packet");
+
+    sack(&mut a, tsns[0], &[], now);
+    sack(&mut a, tsns[1], &[], now);
+    assert_eq!(flight(&a), 0);
+    let second = send(&mut a, now);
+    assert_eq!(second.len(), 4, "two SACKs taken: two bursts");
+
+    let third = send(&mut a, now);
+    assert_eq!(
+        third.len(),
+        2,
+        "no SACK since: one burst on top of the flight"
+    );
+    assert_eq!(flight(&a), 6 * WIRE as u32);
+
+    assert_eq!(a.congestion_window(), cwnd, "cwnd is not changed");
 }
 
 /// A bound from outside on the send rate (`set_max_send_rate`, for a controller that shares one

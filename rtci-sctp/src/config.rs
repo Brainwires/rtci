@@ -470,11 +470,11 @@ impl TransportConfig {
         self.sack_delay
     }
 
-    /// Sets Max.Burst (RFC 9260 sections 6.1 D and 16): before DATA is sent the congestion
-    /// window is brought down to what is outstanding plus this many packets, so that one
-    /// SACK for many packets does not release as many at once. Defaults to 4, the value the
-    /// RFC recommends. `None` applies no limit: a peer that acknowledges in batches (one that
-    /// reads its socket in bursts) otherwise has this side's window cut back on every SACK.
+    /// Sets Max.Burst (RFC 9260 sections 6.1 D and 16): a sending pass sends new DATA up to
+    /// what is outstanding plus this many packets for each SACK taken since the last pass
+    /// (one when none was), so that one SACK for many packets does not release as many at
+    /// once. The congestion window itself is not changed (6.1 D: "cwnd SHOULD NOT be changed
+    /// permanently"). Defaults to 4, the value the RFC recommends. `None` applies no limit.
     pub fn with_max_burst(mut self, value: Option<u32>) -> Self {
         self.max_burst = value;
         self

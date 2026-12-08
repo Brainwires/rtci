@@ -46,6 +46,43 @@ merged"; the first definition of a label is the one that counts. -->
 
 ## [Unreleased]
 
+### Fixed
+
+- SCTP path changes (#118): the SCTP handler's per-packet path-change check compared 5-tuples
+  that are always the ICE handler's placeholder (DTLS is bound to the ICE transport, not to an
+  address), so it never fired; it is gone. The association now learns of a path change from the
+  selected candidate pair's route alone (local base, remote address, transport): a pair over
+  another route resets its congestion window, ssthresh, RTO and path MTU discovery (RFC 8831
+  section 5, RFC 9260 section 7.2.5), and a pair selected again over the same route (an ICE
+  restart that keeps the addresses) no longer resets them.
+
+### Performance
+
+- **SCTP packets go to DTLS without a copy** (#115). The SCTP handler copied every packet an
+  association sent (DATA, SACK, control and the endpoint's own answers) into a new `BytesMut`
+  before DTLS, which reads it as a slice and builds its record from it anyway; it now hands the
+  association's buffer on (`BytesMut::from(Bytes)` takes over a buffer it holds alone). One
+  allocation and one copy of up to the packet size (1191 bytes, more with path MTU discovery)
+  fewer per packet sent.
+  Performance: sctp-send-no-packet-copy
+- **A peer connection's SCTP receive window is 5 MiB** (#115), libwebrtc's (dcSCTP
+  `max_receiver_window_buffer_size`), where it was the rtci-sctp default of 1 MiB. A sender has
+  at most one window unacknowledged, so a data channel carried at most 1 MiB a round trip:
+  about 170 Mbit/s over a 50 ms path whatever the link; now about 840 Mbit/s. The memory is
+  held only while the application leaves messages unread. `with_sctp_max_receive_buffer_size`
+  sets another; the rtci-sctp crate's own default is unchanged.
+  Performance: sctp-receive-window-5mib
+- **rtci-sctp: Max.Burst no longer cuts the congestion window** (#115). Before new DATA was
+  sent, cwnd was set to what was outstanding plus Max.Burst (4) packets and stayed there, which
+  RFC 9260 6.1 D allows only "temporarily" ("cwnd SHOULD NOT be changed permanently"). The
+  peer connection takes every datagram of a read before it sends (one flush a batch), so after
+  a batch of SACKs little was outstanding and cwnd was cut to a few packets on every round of
+  reads, so a bulk data channel could run well under its window (not yet measured). The limit is now the sending pass's
+  alone, one burst for each SACK taken since the last pass (each is a time to transmit), so a
+  batch sends what a sender answering each SACK at once would; cwnd is left as the RFC 9260
+  7.2 rules set it.
+  Performance: sctp-max-burst-per-sack
+
 ## [0.6.11] - 2026-12-07
 
 ### Security

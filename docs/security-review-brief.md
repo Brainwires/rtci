@@ -186,7 +186,7 @@ another transport.
 | DTLS fragments per message / messages buffered / message length | 256 / 32 / 128 KiB (1.2); 256 KiB (1.3) | `rtci-dtls/src/fragment_buffer/mod.rs:37,42,46`; `rtci-dtls/src/dtls13/conn.rs:47` |
 | DTLS unverified associations | 32, 120 s idle lifetime | `rtci-dtls/src/endpoint.rs:78-90` |
 | DTLS early encrypted records; pre-handshake application data | 64; 16 packets / 64 KiB | `rtci-dtls/src/conn/mod.rs:90,96,98` |
-| SCTP incomplete inbound messages, one association | 64 MiB default, plus a 1 MiB receive buffer | `src/peer_connection/transport/sctp/mod.rs:39`; `src/peer_connection/configuration/setting_engine.rs:3525-3542` |
+| SCTP incomplete inbound messages, one association | 64 MiB default, plus a 5 MiB receive buffer | `src/peer_connection/transport/sctp/mod.rs:44,48`; `src/peer_connection/configuration/setting_engine.rs:3525-3542` |
 | SCTP receive TSN window; reconfiguration requests | 65535; 64 pending / 64 completed / 64 outstanding | `rtci-sctp/src/queue/payload_queue.rs:12`; `rtci-sctp/src/association/mod.rs:96,100,127` |
 | SCTP out-of-the-blue responses queued | 16 | `rtci-sctp/src/endpoint/mod.rs:105` |
 | ICE candidate pairs; pending binding requests; local peer-reflexive candidates | 100; 50; 16 | `rtci-ice/src/agent/agent_config.rs:37,100,40` |

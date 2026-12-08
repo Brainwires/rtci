@@ -34,6 +34,15 @@ pub(crate) const MAX_MESSAGE_SIZE_WITHOUT_INTERLEAVING: u32 = 16 * 1024;
 /// (`bufferedAmountLowThreshold`) behaves the same against both.
 pub(crate) const DEFAULT_SEND_BUFFER_SIZE: u32 = 16 * 1024 * 1024;
 
+/// The SCTP receive buffer of a peer connection's associations unless the application sets one
+/// (`SettingEngineBuilder::with_sctp_max_receive_buffer_size`): the window advertised as
+/// `a_rwnd` (RFC 9260 section 6.2). 5 MiB, libwebrtc's (dcSCTP `DcSctpOptions::
+/// max_receiver_window_buffer_size`). A sender can have at most this much unacknowledged, so
+/// a data channel carries at most this much a round trip: 1 MiB, the rtci-sctp default,
+/// held a 50 ms path to about 170 Mbit/s whatever the link. Memory is held only while the
+/// application leaves messages unread.
+pub(crate) const DEFAULT_RECEIVE_BUFFER_SIZE: u32 = 5 * 1024 * 1024;
+
 /// The default ceiling on the bytes of incomplete inbound messages held above an association
 /// (`SettingEngineBuilder::with_sctp_inbound_reassembly_limit`): 64 MiB.
 pub(crate) const DEFAULT_INBOUND_REASSEMBLY_LIMIT: usize = 64 * 1024 * 1024;
@@ -41,6 +50,21 @@ pub(crate) const DEFAULT_INBOUND_REASSEMBLY_LIMIT: usize = 64 * 1024 * 1024;
 /// The SCTP port this side advertises (`a=sctp-port`) for its first association: the value
 /// every browser uses.
 pub(crate) const DEFAULT_SCTP_PORT: u16 = 5000;
+
+/// Where the selected ICE candidate pair's packets travel: the local candidate's base (the
+/// address they leave from, RFC 8445 section 5.1.1; a relayed candidate's own address, which
+/// names its allocation), the remote candidate's address, and the transport.
+///
+/// RFC 8831 section 5: "SCTP SHOULD be notified when an address change has happened." Two
+/// selected pairs with the same route are one path to SCTP: an ICE restart whose new
+/// generation selects a pair over the same addresses (the same sockets, new credentials)
+/// changes no address, and the association keeps what it learned of the path.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct SctpRoute {
+    pub(crate) local: std::net::SocketAddr,
+    pub(crate) remote: std::net::SocketAddr,
+    pub(crate) tcp: bool,
+}
 
 /// What lies under the SCTP association, as far as the size of its packets goes: the selected
 /// ICE candidate pair and the DTLS record protection.
@@ -170,7 +194,7 @@ pub(crate) struct SctpTransport {
     pub(crate) max_buffer_size_override: Option<u32>,
 
     // Optional override for the SCTP receive-buffer size (a_rwnd flow-control window),
-    // in bytes. None uses the sctp crate default (INITIAL_RECV_BUF_SIZE, 1 MiB).
+    // in bytes. None uses DEFAULT_RECEIVE_BUFFER_SIZE (5 MiB).
     pub(crate) max_receive_buffer_size: Option<u32>,
 
     // Optional override for the outbound SCTP DATA-packet budget, applied to the endpoint's
@@ -876,9 +900,10 @@ impl SctpTransport {
                 ::sctp::PathMtuDiscoveryConfig::default()
                     .with_max_path_mtu(self.max_packet_budget().unwrap_or(0))
             }));
-        if let Some(recv_buf) = self.max_receive_buffer_size {
-            sctp_transport_config = sctp_transport_config.with_max_receive_buffer_size(recv_buf);
-        }
+        sctp_transport_config = sctp_transport_config.with_max_receive_buffer_size(
+            self.max_receive_buffer_size
+                .unwrap_or(DEFAULT_RECEIVE_BUFFER_SIZE),
+        );
         if let Some(streams) = self.max_streams {
             sctp_transport_config = sctp_transport_config
                 .with_max_num_outbound_streams(streams)
@@ -1273,13 +1298,13 @@ mod tests {
                 5000,
             )
             .expect("start");
-        // `None` keeps the sctp crate default (INITIAL_RECV_BUF_SIZE = 1 MiB).
+        // `None` is the peer connection's default, libwebrtc's 5 MiB.
         assert_eq!(
             transport
                 .sctp_transport_config
                 .expect("client transport config")
                 .max_receive_buffer_size(),
-            1024 * 1024
+            5 * 1024 * 1024
         );
     }
 

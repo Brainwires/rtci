@@ -15,15 +15,51 @@ mod dc_common;
 
 use anyhow::{Result, bail, ensure};
 use bytes::BytesMut;
-use dc_common::Pair;
+use dc_common::{Pair, Peer};
 use rtci::data_channel::RTCDataChannelId;
+use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::transport::RTCDtlsRole;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SIZE: usize = 64 * 1024;
 /// The messages of the second channel: enough to number past whatever the first channel's
 /// sender had queued when the close came (its old numbers would collide with these).
 const SECOND: u32 = 80;
+
+/// The receiver's SCTP receive window: the 20 messages buffered when the close comes (1.25
+/// MiB) are more than it holds, so some are still in the sender's queue. The peer
+/// connection's default window (5 MiB) would hold them all.
+const RECEIVE_WINDOW: u32 = 1024 * 1024;
+
+/// [`Pair::connected`] with a `control` channel open, both peers' receive windows `window`.
+fn with_window(window: u32) -> Result<Pair> {
+    let now = Instant::now();
+    let settings = |role| {
+        SettingEngineBuilder::new()
+            .with_answering_dtls_role(role)
+            .with_sctp_max_receive_buffer_size(window)
+    };
+    let mut p = Pair::of(
+        Peer::with_setting_engine(
+            "127.0.0.1:50010".parse()?,
+            settings(RTCDtlsRole::Server),
+            now,
+        )?,
+        Peer::with_setting_engine(
+            "127.0.0.1:50011".parse()?,
+            settings(RTCDtlsRole::Client),
+            now,
+        )?,
+        now,
+    );
+    p.offerer.pc.create_data_channel("control", None)?;
+    p.negotiate()?;
+    ensure!(
+        p.run_until(|p| !p.offerer.opened().is_empty() && !p.answerer.opened().is_empty())?,
+        "the control channel never opened"
+    );
+    Ok(p)
+}
 
 /// A message's bytes: its number, then a pattern that depends on it.
 fn msg(id: u32) -> Vec<u8> {
@@ -99,7 +135,7 @@ fn drive(
 }
 
 fn close_and_reopen(close_after: usize) -> Result<()> {
-    let (mut p, _control) = Pair::connected(RTCDtlsRole::Client, "control")?;
+    let mut p = with_window(RECEIVE_WINDOW)?;
 
     // The receiving side (the offerer) opens the first file channel.
     let file1 = p.offerer.pc.create_data_channel("file-1", None)?.id();

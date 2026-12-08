@@ -529,7 +529,7 @@ pub struct SettingEngine {
     /// Determines the max size of any message that may be sent through an SCTP transport.
     pub(crate) sctp_max_message_size: SctpMaxMessageSize,
     /// Overrides the SCTP receive-buffer size (the a_rwnd flow-control window), in bytes.
-    /// `None` uses the rtci-sctp default (`INITIAL_RECV_BUF_SIZE`, 1 MiB).
+    /// `None` uses the peer connection's default, 5 MiB (libwebrtc's).
     pub(crate) sctp_max_receive_buffer_size: Option<u32>,
     /// Overrides the outbound SCTP DATA-packet budget, converted to a payload
     /// budget via rtci-sctp's `max_payload_size_for_mtu`. `None` uses the rtci-sctp
@@ -3457,7 +3457,12 @@ impl SettingEngineBuilder {
     /// 64 KiB): a buffer smaller than one message cannot hold it for reassembly, so a
     /// full-size inbound message would stall that receive direction. `0` here is *not*
     /// "unbounded" (unlike some other knobs) — to keep the default window, leave this
-    /// unset (the default is `INITIAL_RECV_BUF_SIZE`, 1 MiB).
+    /// unset.
+    ///
+    /// **Default.** 5 MiB, libwebrtc's (dcSCTP `max_receiver_window_buffer_size`); the
+    /// rtci-sctp crate on its own defaults to 1 MiB. A data channel carries at most one
+    /// window a round trip: 5 MiB is about 840 Mbit/s over a 50 ms path, where 1 MiB held it
+    /// to about 170 Mbit/s.
     pub fn with_sctp_max_receive_buffer_size(mut self, size: u32) -> Self {
         // RFC 9260 §3.3.2 (INIT) and §3.3.3 (INIT ACK) forbid advertising an initial a_rwnd
         // below 1500 bytes ("The Advertised Receiver Window Credit MUST NOT be smaller than
@@ -3591,8 +3596,8 @@ impl SettingEngineBuilder {
     /// than ordinary use keeps in flight at once, and a quarter of what a peer could pin
     /// with 65535 streams of 1 KiB each. The worst case one association holds for inbound
     /// data is then its SCTP receive buffer
-    /// ([`with_sctp_max_receive_buffer_size`](Self::with_sctp_max_receive_buffer_size), 1 MiB
-    /// by default) plus this limit: 65 MiB with the defaults. A value below the advertised
+    /// ([`with_sctp_max_receive_buffer_size`](Self::with_sctp_max_receive_buffer_size), 5 MiB
+    /// by default) plus this limit: 69 MiB with the defaults. A value below the advertised
     /// `max-message-size` is raised to it, so that a single message that size always fits.
     pub fn with_sctp_inbound_reassembly_limit(mut self, bytes: usize) -> Self {
         self.0.sctp_inbound_reassembly_limit = Some(bytes);
